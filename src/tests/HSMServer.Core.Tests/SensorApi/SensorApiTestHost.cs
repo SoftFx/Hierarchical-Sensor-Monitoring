@@ -305,7 +305,7 @@ namespace HSMServer.Core.Tests.SensorApi
         }
 
 
-        // `agent` and `webRoot` are for the agent directives (#1660 step 5): the auto-update
+        // `agent` and `webRoot` are for the agent directives (#1660 step 5): the agent settings
         // setting and the folder whose agent/version.txt names the staged agent.
         // `largeFiles` is the store the history read describes large file values from (#1885).
         // `tables` and `tableSensors` are for the table connection (#1845): the block service its
