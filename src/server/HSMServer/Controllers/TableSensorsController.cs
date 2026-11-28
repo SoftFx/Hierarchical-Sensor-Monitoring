@@ -8,9 +8,9 @@ using System.Threading.Tasks;
 namespace HSMServer.Controllers
 {
     /// <summary>
-    /// The rows of a table sensor for the web UI (#1847): its chart and the download of a range. Signed in by cookie;
-    /// access, limits and answers are <see cref="TablePageService"/>'s. Both actions only read, so neither takes an
-    /// antiforgery token, like the other chart reads of the UI (<c>SensorHistoryController.ChartHistory</c>,
+    /// The rows of a table sensor for the web UI (#1847): its chart, a page of its rows and the download of a range.
+    /// Signed in by cookie; access, limits and answers are <see cref="TablePageService"/>'s. Every action only reads, so
+    /// none takes an antiforgery token, like the other chart reads of the UI (<c>SensorHistoryController.ChartHistory</c>,
     /// <c>NodeChartHistory</c>).
     /// </summary>
     [Authorize]
@@ -30,6 +30,12 @@ namespace HSMServer.Controllers
         [RequestSizeLimit(TablePageService.MaxChartBodyBytes)]
         public Task<IActionResult> Chart([FromBody] TableChartRequest request) =>
             _pages.ChartAsync(HttpContext, CurrentUser, request, ModelState.IsValid);
+
+        /// <summary>POST /TableSensors/Rows: one page of the rows of a range, newest first, for the rows view of the page.</summary>
+        [HttpPost]
+        [RequestSizeLimit(TablePageService.MaxChartBodyBytes)]
+        public Task<IActionResult> Rows([FromBody] TableRowsRequest request) =>
+            _pages.RowsAsync(HttpContext, CurrentUser, request, ModelState.IsValid);
 
         /// <summary>GET /TableSensors/Download?id=&amp;from=&amp;to=: the rows of a range as CSV.</summary>
         [HttpGet]

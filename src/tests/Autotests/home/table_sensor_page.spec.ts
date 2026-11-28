@@ -8,8 +8,8 @@ import { uniqueName, cleanup } from '../fixtures.ts';
 
 const baseURL = process.env.PLAYWRIGHT_TEST_BASE_URL || 'https://localhost:443';
 
-// The page of a table sensor (#1847): its schema, the chart of its rows, the notes, the download, and the
-// answer to a user who may not see it. There is no production collector of tables yet, so the rows are
+// The page of a table sensor (#1847): its schema (collapsed), the chart of its rows, the rows view, the column
+// chooser and the legend toggle, the notes, the download, and the answer to a user who may not see it. There is no production collector of tables yet, so the rows are
 // sent by tools/TableSeeder: a small .NET client of the collector session's table connection built on the
 // repo's own HSMTableBlocks (no block or protocol code here, no test-only endpoint in the server).
 const seederProject = fileURLToPath(new URL('../tools/TableSeeder/TableSeeder.csproj', import.meta.url));
@@ -153,7 +153,11 @@ test('The page of a table sensor with rows: schema, chart, facts, notes, downloa
   await login(page, testConfig.admin_user, testConfig.admin_user_password, testConfig.apiUrl);
   quotesId = await openSensor(page, 'eurusd');
 
-  // The schema.
+  // The schema, collapsed until its summary is clicked.
+  const details = page.locator(`#tableSchema_${quotesId}`);
+  await expect(details.locator('summary')).toContainText('Table schema: 3 columns, id 0x');
+  await expect(details).not.toHaveAttribute('open', '');
+  await details.locator('summary').click();
   const schema = page.locator('table').filter({ has: page.getByRole('columnheader', { name: 'Column' }) });
   await expect(schema.getByRole('row')).toHaveCount(4);
   for (const name of ['time', 'bid', 'ask'])
@@ -255,6 +259,12 @@ test('A sensor the user may not see is not found, on the route and on the page',
     });
     expect(response.status()).toBe(404);
     expect(await response.text()).toBe('No table sensor with this id.');
+
+    const rows = await outsider.request.post('/TableSensors/Rows', {
+      data: { id: quotesId, from: new Date(now - 3600e3).toISOString(), to: new Date(now).toISOString() },
+    });
+    expect(rows.status()).toBe(404);
+    expect(await rows.text()).toBe('No table sensor with this id.');
   } finally {
     await context.close();
   }
@@ -352,6 +362,11 @@ test('Only value columns are offered, and odd column names show literally', asyn
 
   await expect(page.locator(`#tableFacts_${oddId}`)).toContainText('50 rows');
   const graph = page.locator(`#tableGraph_${oddId}`);
+
+  // The legend is off by default; its button shows it.
+  await expect(graph.locator('.legendtext')).toHaveCount(0);
+  await page.locator(`#tableLegend_${oddId}`).click();
+  await expect(page.locator(`#tableLegend_${oddId}`)).toHaveAttribute('aria-pressed', 'true');
   await expect(graph.locator('.legendtext')).toHaveText(oddColumns);
 
   for (let curve = 0; curve < oddColumns.length; curve++) {
@@ -359,6 +374,71 @@ test('Only value columns are offered, and odd column names show literally', asyn
     await expect(graph.locator('.hoverlayer .hovertext')).toContainText(`${oddColumns[curve]}: `);
   }
   await expect(graph.locator('b')).toHaveCount(0);
+});
+
+test('The Table view shows the rows newest first, page by page, with the chosen columns', async ({ page }) => {
+  test.setTimeout(120_000);
+  expect(quotesId).not.toBe('');
+
+  await login(page, testConfig.admin_user, testConfig.admin_user_password, testConfig.apiUrl);
+  const sensorId = await openSensor(page, 'eurusd');
+  await expect(page.locator(`#tableFacts_${sensorId}`)).toContainText(`${rowCount} rows`);
+
+  const view = page.locator(`#tableRowsView_${sensorId}`);
+  await expect(view).toBeHidden();
+
+  const first = page.waitForResponse(r => r.url().includes('/TableSensors/Rows'));
+  await page.locator(`label[for="tableViewRows_${sensorId}"]`).click();
+  expect((await first).status()).toBe(200);
+  await expect(view).toBeVisible();
+  await expect(page.locator(`#tableChartView_${sensorId}`)).toBeHidden();
+  await expect(page.locator(`#tableLegend_${sensorId}`)).toBeHidden();
+
+  // Every row of the range, after as many "Load more" as it takes.
+  const more = page.locator(`#tableRowsMore_${sensorId}`);
+  const info = page.locator(`#tableRowsInfo_${sensorId}`);
+  await expect(info).toContainText('newest first');
+  while (await more.isVisible()) {
+    const next = page.waitForResponse(r => r.url().includes('/TableSensors/Rows'));
+    await more.click();
+    expect((await next).status()).toBe(200);
+    await expect(info).toContainText('newest first');
+  }
+  await expect(info).toHaveText(`All ${rowCount} rows of the range, newest first.`);
+
+  const body = view.locator('tbody tr');
+  await expect(body).toHaveCount(rowCount);
+  await expect(view.locator('thead th')).toHaveText(['time (UTC)', 'bid', 'ask']);
+
+  // Newest first; the null ask is an empty cell; numbers are right-aligned.
+  const times = await body.locator('td:first-child').allTextContents();
+  expect([...times].sort().reverse()).toEqual(times);
+  await expect(view.locator('tbody td:nth-child(3):empty')).toHaveCount(1);
+  await expect(view.locator('tbody tr').first().locator('td').nth(1)).toHaveClass(/num/);
+
+  // The columns chooser: one control with a count, "Select none" leaves the times only.
+  const toggle = page.locator(`#tableColumnsToggle_${sensorId}`);
+  await expect(toggle).toContainText('Columns 2/2');
+  await toggle.click();
+  const reloaded = page.waitForResponse(r => r.url().includes('/TableSensors/Rows'));
+  await page.locator(`#tableColumnsNone_${sensorId}`).click();
+  expect((await reloaded).status()).toBe(200);
+  await expect(toggle).toContainText('Columns 0/2');
+  await expect(view.locator('thead th')).toHaveText(['time (UTC)']);
+
+  const all = page.waitForResponse(r => r.url().includes('/TableSensors/Rows'));
+  await page.locator(`#tableColumnsAll_${sensorId}`).click();
+  expect((await all).status()).toBe(200);
+  await expect(toggle).toContainText('Columns 2/2');
+  await expect(view.locator('thead th')).toHaveText(['time (UTC)', 'bid', 'ask']);
+  await page.keyboard.press('Escape');
+
+  // Back to the chart: drawn hidden it had no width, so it is asked for again.
+  const chart = chartRequest(page);
+  await page.locator(`label[for="tableViewChart_${sensorId}"]`).click();
+  expect((await chart).status()).toBe(200);
+  await expect(page.locator(`#tableChartView_${sensorId}`)).toBeVisible();
+  await expect(view).toBeHidden();
 });
 
 test('The facts use the exact first and last time of the answer, and without them round a bucket bound outwards', async ({ page }) => {

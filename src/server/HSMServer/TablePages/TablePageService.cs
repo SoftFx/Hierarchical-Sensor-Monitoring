@@ -41,6 +41,28 @@ namespace HSMServer.TablePages
     }
 
 
+    /// <summary>The body of <c>POST /TableSensors/Rows</c>: one page of rows, newest first.</summary>
+    public sealed class TableRowsRequest
+    {
+        /// <summary>The sensor's id, as the tree's encoded id.</summary>
+        public string Id { get; set; }
+
+        /// <summary>
+        /// The range <c>[From, To)</c>; a time without a kind is UTC. Both are required. The next page asks for the same
+        /// <c>From</c> and the <c>before</c> of the previous answer as <c>To</c>.
+        /// </summary>
+        public DateTime? From { get; set; }
+
+        public DateTime? To { get; set; }
+
+        /// <summary>Ordinals of the columns after the time; null for every one of them, empty for the times only.</summary>
+        public int[] Columns { get; set; }
+
+        /// <summary>The rows of the page; 0 for <see cref="TablePageService.DefaultRowsPage"/>, at most <see cref="TablePageService.MaxRowsPage"/>.</summary>
+        public int Limit { get; set; }
+    }
+
+
     /// <summary>
     /// What the web UI reads of a table sensor's rows (#1847): the chart of a range and the download of a range as CSV. The
     /// controller only hands requests over; this service checks access, bounds the request, takes a turn of the shared
@@ -72,6 +94,16 @@ namespace HSMServer.TablePages
 
         // Retry-After of a 503: the block store cannot be read now (the read route's value).
         public const int RetryAfterSeconds = TableReadService.RetryAfterSeconds;
+
+        // The rows view: the rows of a page by default and at most.
+        public const int DefaultRowsPage = 200;
+        public const int MaxRowsPage = 500;
+
+        // The rows view reads backwards in windows: the first window, the most rows one window read returns (a window
+        // with more is read again shorter), and the most reads of one page.
+        public static readonly TimeSpan InitialRowsSpan = TimeSpan.FromMinutes(1);
+        public const int RowsWindowReadRows = 10_000;
+        public const int MaxRowsReads = 64;
 
         // The largest magnitude a JavaScript number holds exactly.
         internal const long MaxExactInteger = 1L << 53;
@@ -288,6 +320,218 @@ namespace HSMServer.TablePages
 
         private static int[] DoubleColumns(TableSchema schema) =>
             Enumerable.Range(1, schema.Columns.Count - 1).Where(c => schema.Columns[c].Type == TableColumnType.Double).ToArray();
+
+
+        // === The rows view ===
+
+        /// <summary>
+        /// One page of the rows of <c>[From, To)</c>, newest first (the rows view of the page). The store reads forward
+        /// only, so the page is read backwards in windows that end where the rows read so far begin: the first window is
+        /// <see cref="InitialRowsSpan"/> before <c>To</c>, a window with too few rows is followed by a longer one (estimated
+        /// from the rows it held), a window with more rows than one read returns is read again shorter. A page never cuts
+        /// the rows of one time: all of them are in it, so it can hold a few more than <c>Limit</c>. The answer's
+        /// <c>before</c> is where the next page ends (asked for as its <c>To</c>); null when the range holds no more rows.
+        /// </summary>
+        /// <param name="bound">False when the binding of the request reported an error (a value of the wrong type).</param>
+        public async Task<IActionResult> RowsAsync(HttpContext context, User user, TableRowsRequest request, bool bound)
+        {
+            var token = context.RequestAborted;
+            NoStore(context);
+
+            if (request is null)
+                return Refuse(StatusCodes.Status400BadRequest, "The body cannot be read as a rows request.");
+
+            if (Resolve(user, request.Id, out var table) is { } refused)
+                return refused;
+
+            // After the access check, so an outsider gets the same 404 for every id.
+            if (!bound || request.From is not { } fromTime || request.To is not { } toTime)
+                return Refuse(StatusCodes.Status400BadRequest, RangeRequiredText);
+
+            if (request.Columns is { Length: > MaxChartColumns })
+                return Refuse(StatusCodes.Status400BadRequest, $"At most {MaxChartColumns} columns can be named.");
+
+            var from = Utc(fromTime);
+            var to = Utc(toTime);
+
+            if (from >= to)
+                return Refuse(StatusCodes.Status400BadRequest, "From must be before To: the range is [From, To).");
+
+            var schema = table.Schema.Columns;
+            var columns = request.Columns ?? Enumerable.Range(1, schema.Count - 1).ToArray();
+
+            if (ColumnsError(schema, columns) is { } wrong)
+                return Refuse(StatusCodes.Status400BadRequest, wrong);
+
+            var limit = request.Limit <= 0 ? DefaultRowsPage : Math.Min(request.Limit, MaxRowsPage);
+            TableRowsPage page;
+
+            try
+            {
+                var (read, error) = await ReadNewestAsync(table.Id, from.Ticks, to.Ticks, columns, limit, token);
+
+                // The sensor was removed since it was resolved: answered as an unknown id (the read's text names its path).
+                if (error is not null)
+                {
+                    _logger.Debug($"The rows of table sensor {table.Id} are answered 404: {error}");
+                    return Refuse(StatusCodes.Status404NotFound, NotFoundText);
+                }
+
+                page = read;
+            }
+            catch (TableBlockStoreException ex)
+            {
+                _logger.Debug($"The rows of table sensor {table.Id} are answered 503: {ex.Message}");
+                return StoreFault();
+            }
+            catch (TableReadChangedException ex)
+            {
+                _logger.Info(ex.Message);
+                return new StoreChangedResult();
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return new EmptyResult();
+            }
+
+            return new JsonResult(new
+            {
+                from = TableRowsText.Time(from.Ticks),
+                to = TableRowsText.Time(to.Ticks),
+                columns = columns.Select(c => new { ordinal = c, name = schema[c].Name, type = TableRowsText.TypeName(schema[c].Type) }).ToArray(),
+                rows = page.Rows,
+                rowCount = page.Rows.Count,
+                before = page.BeforeTicks is { } before ? TableRowsText.Time(before) : null,
+                rowsAtTimeOmitted = page.RowsAtTimeOmitted,
+                blocksFailed = page.BlocksFailed,
+                batchesFailed = page.BatchesFailed,
+            }, JsonOptions);
+        }
+
+        // A list of column ordinals the rows view can show: any column after the time, each once.
+        private static string ColumnsError(IReadOnlyList<TableSchemaColumn> schema, int[] columns)
+        {
+            var seen = new HashSet<int>();
+
+            foreach (var column in columns)
+            {
+                if (column < 1 || column >= schema.Count)
+                    return $"Column {column} is not a column after the time: they are 1..{schema.Count - 1}.";
+
+                if (!seen.Add(column))
+                    return $"Column {column} is named twice.";
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// The rows of a page, newest first, each the time and the cells of <paramref name="columns"/> as text; read
+        /// backwards from <paramref name="toTicks"/> as <see cref="RowsAsync"/> describes. An error text when the read
+        /// refused the request (the sensor was removed meanwhile).
+        /// </summary>
+        internal async Task<(TableRowsPage Page, string Error)> ReadNewestAsync(Guid sensorId, long fromTicks, long toTicks, IReadOnlyList<int> columns,
+            int limit, CancellationToken token)
+        {
+            var rows = new List<string[]>(limit);
+            var cap = Math.Max(1, Math.Min(_maxReadRows, RowsWindowReadRows));
+            var end = toTicks;
+            var span = Math.Min(InitialRowsSpan.Ticks, toTicks - fromTicks);
+            int blocksFailed = 0, batchesFailed = 0, reads = 0;
+            var omitted = false;
+
+            // A bound on the reads of one page: a page that needs more ends early and says where the next one ends.
+            while (end > fromTicks && rows.Count < limit && reads++ < MaxRowsReads)
+            {
+                var start = Math.Max(fromTicks, end - span);
+                var result = await ReadAsync(sensorId, Time(start), Time(end), cap, token);
+
+                if (!result.IsOk)
+                    return (null, result.Error);
+
+                var window = result.Value;
+                blocksFailed += window.BlocksFailed;
+                batchesFailed += window.BatchesFailed;
+
+                if (window.Truncated)
+                {
+                    // One tick, one time with more rows than a read returns: its first ones are shown, the rest left out.
+                    if (end - start <= 1)
+                    {
+                        AddNewestFirst(rows, window, 0, columns);
+                        omitted = true;
+                        end = start;
+                        continue;
+                    }
+
+                    // More rows than one read returns: read a shorter window, from the density of the rows read.
+                    var covered = (window.NextFromTicks ?? end) - start;
+                    var need = limit - rows.Count;
+                    var estimate = window.RowCount > 0 ? (long)Math.Min(span, (double)covered * 2 * need / window.RowCount) : span / 4;
+                    span = Math.Max(1, Math.Min(span / 2, estimate));
+                    continue;
+                }
+
+                var wanted = limit - rows.Count;
+
+                if (window.RowCount > wanted)
+                {
+                    // The newest rows of the window, never a part of the rows of one time.
+                    var time = window.Time;
+                    var first = window.RowCount - wanted;
+
+                    while (first > 0 && time[first - 1] == time[first])
+                        first--;
+
+                    AddNewestFirst(rows, window, first, columns);
+                    end = first > 0 ? time[first] : start;
+                    break;
+                }
+
+                AddNewestFirst(rows, window, 0, columns);
+                end = start;
+
+                // Too few rows: a longer window next, by the rows this one held (at most 16 times as long).
+                var remaining = limit - rows.Count;
+                var factor = window.RowCount == 0 ? 16 : Math.Clamp((int)Math.Ceiling(1.5 * remaining / window.RowCount), 2, 16);
+                span = span > (toTicks - fromTicks) / factor ? toTicks - fromTicks : span * factor;
+            }
+
+            return (new TableRowsPage(rows, end > fromTicks ? end : null, omitted, blocksFailed, batchesFailed), null);
+        }
+
+        private static void AddNewestFirst(List<string[]> page, TableRows window, int first, IReadOnlyList<int> columns)
+        {
+            var time = window.Time;
+
+            for (int row = window.RowCount - 1; row >= first; row--)
+            {
+                var cells = new string[columns.Count + 1];
+                cells[0] = TableRowsText.Time(time[row]);
+
+                for (int c = 0; c < columns.Count; c++)
+                    cells[c + 1] = columns[c] < window.Columns.Count ? Cell(window.Columns[columns[c]], row) : null;
+
+                page.Add(cells);
+            }
+        }
+
+        // A cell as text, as the CSV writes it; null for a null cell.
+        private static string Cell(TableRowsColumn column, int row)
+        {
+            if (column.IsNull(row))
+                return null;
+
+            return column.Type switch
+            {
+                TableColumnType.Time => TableRowsText.Time(column.Int64Values[row]),
+                TableColumnType.Int64 => column.Int64Values[row].ToString(CultureInfo.InvariantCulture),
+                _ => TableRowsText.NonFinite(column.DoubleValues[row]) ?? column.DoubleValues[row].ToString("R", CultureInfo.InvariantCulture),
+            };
+        }
+
+        /// <summary>A page of the rows view: its rows newest first, and where the next page ends (null: no more rows).</summary>
+        internal sealed record TableRowsPage(List<string[]> Rows, long? BeforeTicks, bool RowsAtTimeOmitted, int BlocksFailed, int BatchesFailed);
 
 
         // === The download ===

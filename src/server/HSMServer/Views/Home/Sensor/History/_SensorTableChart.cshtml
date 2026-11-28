@@ -8,9 +8,9 @@
 @inject ITreeValuesCache Cache
 @inject IServerConfig Config
 
-@* The rows of a table sensor (#1847): a chart of a range, reduced on the server (POST /TableSensors/Chart), and the
-   download of that range as CSV (GET /TableSensors/Download). Both routes are read by cookie; no access key is
-   involved. Times are UTC, as everywhere in the UI (the node Chart tab, the history). The contract of the routes is
+@* The rows of a table sensor (#1847): a chart of a range, reduced on the server (POST /TableSensors/Chart), or a
+   table of its rows, newest first, page by page (POST /TableSensors/Rows), and the download of that range as CSV
+   (GET /TableSensors/Download). The routes are read by cookie; no access key is involved. Times are UTC, as everywhere in the UI (the node Chart tab, the history). The contract of the routes is
    aicontext/features/server/table-sensors-ui/feature.md. *@
 
 @{
@@ -37,9 +37,21 @@
     }
 }
 
+<style>
+    /* The rows view: a sticky header and time column, scrolled both ways inside its box. */
+    .hsm-table-rows { max-height: 65vh; overflow: auto; }
+    .hsm-table-rows table { width: auto; min-width: 100%; }
+    .hsm-table-rows th, .hsm-table-rows td { white-space: nowrap; padding: 0.15rem 0.6rem; font-size: 0.85em; }
+    .hsm-table-rows thead th { position: sticky; top: 0; z-index: 2; background: var(--bs-body-bg, #fff); box-shadow: inset 0 -1px 0 var(--bs-border-color, #dee2e6); }
+    .hsm-table-rows th:first-child, .hsm-table-rows td:first-child { position: sticky; left: 0; z-index: 1; background: var(--bs-body-bg, #fff); }
+    .hsm-table-rows thead th:first-child { z-index: 3; }
+    .hsm-table-rows .num { text-align: right; font-variant-numeric: tabular-nums; }
+</style>
+
 <div class="mt-3" id="tableChart_@sensorId"
      data-sensor-id="@sensorId"
      data-chart-url="@Url.Action("Chart", "TableSensors")"
+     data-rows-url="@Url.Action("Rows", "TableSensors")"
      data-download-url="@Url.Action("Download", "TableSensors")"
      data-login-url="@Url.Action("Index", "Account", new { ReturnUrl = "/Home" })"
      data-max-download-rows="@maxDownloadRows">
@@ -67,6 +79,54 @@
             <span class="text-muted small">UTC</span>
         </div>
 
+        @* Chart (the default) or Table: the rows of the shown range, newest first, page by page. *@
+        <div class="btn-group btn-group-sm" role="group" aria-label="View">
+            <input type="radio" class="btn-check" name="tableView_@sensorId" id="tableViewChart_@sensorId" autocomplete="off" checked
+                   onchange="setTableView('@sensorId', 'chart')">
+            <label class="btn btn-outline-secondary" for="tableViewChart_@sensorId"><i class="fa-solid fa-chart-line"></i> Chart</label>
+            <input type="radio" class="btn-check" name="tableView_@sensorId" id="tableViewRows_@sensorId" autocomplete="off"
+                   onchange="setTableView('@sensorId', 'rows')">
+            <label class="btn btn-outline-secondary" for="tableViewRows_@sensorId"><i class="fa-solid fa-table"></i> Table</label>
+        </div>
+
+        @* The columns of both views, behind one control: a schema of a few dozen columns would take lines of checkboxes. *@
+        <div class="dropdown">
+            <button type="button" id="tableColumnsToggle_@sensorId" class="btn btn-outline-secondary btn-sm dropdown-toggle"
+                    data-bs-toggle="dropdown" data-bs-auto-close="outside" aria-expanded="false" title="Choose the columns to show">
+                Columns <span id="tableColumnsCount_@sensorId"></span>
+            </button>
+            <div class="dropdown-menu p-2" style="max-height: 60vh; overflow-y: auto; min-width: 16rem;">
+                <div class="d-flex gap-3 small mb-1 px-1">
+                    <a href="javascript:void(0)" id="tableColumnsAll_@sensorId" onclick="setTableColumns('@sensorId', true)">Select all</a>
+                    <a href="javascript:void(0)" id="tableColumnsNone_@sensorId" onclick="setTableColumns('@sensorId', false)">Select none</a>
+                </div>
+                <div id="tableColumns_@sensorId">
+                    @for (var i = 1; i < Model.TableColumns.Count; i++)
+                    {
+                        var column = Model.TableColumns[i];
+
+                        // Only value columns can be drawn: a further time column is not offered.
+                        if (column.Type is not (TableColumnType.Double or TableColumnType.Int64))
+                            continue;
+
+                        @* Double columns are drawn by default; int64 columns (counters, sizes) are chosen by hand. *@
+                        <div class="form-check m-0 px-1 ps-4 text-nowrap">
+                            <input class="form-check-input" type="checkbox" id="tableCol_@(sensorId)_@i" value="@i"
+                                   data-column-name="@column.Name" checked="@(column.Type == TableColumnType.Double)"
+                                   onchange="onTableColumnsChange('@sensorId')">
+                            <label class="form-check-label small" for="tableCol_@(sensorId)_@i">@column.Name <span class="text-muted">(@column.Type)</span></label>
+                        </div>
+                    }
+                </div>
+            </div>
+        </div>
+
+        @* The Plotly legend is off by default: with many columns it takes more room than the plot; the hover names the series. *@
+        <button type="button" id="tableLegend_@sensorId" class="btn btn-outline-secondary btn-sm" aria-pressed="false"
+                title="Show or hide the legend of the chart" onclick="toggleTableLegend('@sensorId')">
+            <i class="fa-solid fa-list"></i> Legend
+        </button>
+
         <button type="button" id="tableResetZoom_@sensorId" class="btn btn-outline-secondary btn-sm d-none"
                 title="Return to the selected range" onclick="resetTableZoom('@sensorId')">
             Reset zoom
@@ -78,37 +138,37 @@
         </button>
     </div>
 
-    <div class="d-flex align-items-center gap-3 flex-wrap mt-2" id="tableColumns_@sensorId">
-        <span class="text-muted small">Columns:</span>
-        @for (var i = 1; i < Model.TableColumns.Count; i++)
-        {
-            var column = Model.TableColumns[i];
-
-            // Only value columns can be drawn: a further time column is not offered.
-            if (column.Type is not (TableColumnType.Double or TableColumnType.Int64))
-                continue;
-
-            @* Double columns are drawn by default; int64 columns (counters, sizes) are chosen by hand. *@
-            <div class="form-check form-check-inline m-0">
-                <input class="form-check-input" type="checkbox" id="tableCol_@(sensorId)_@i" value="@i"
-                       data-column-name="@column.Name" checked="@(column.Type == TableColumnType.Double)"
-                       onchange="loadTableChart('@sensorId', false)">
-                <label class="form-check-label small" for="tableCol_@(sensorId)_@i">@column.Name <span class="text-muted">(@column.Type)</span></label>
-            </div>
-        }
-    </div>
-
     <div id="tableFacts_@sensorId" class="mt-2 small"></div>
     <div id="tableStatus_@sensorId" class="mt-1 small text-muted d-none"></div>
-    <div id="tableWarning_@sensorId" class="mt-1 d-none" style="color: #b8860b; font-size: 0.85em;"></div>
-    <div id="tableNulls_@sensorId" class="mt-1 text-muted d-none" style="font-size: 0.85em;"></div>
     <div id="tableDownloadNote_@sensorId" class="mt-1 small d-none"></div>
 
-    <div id="tableNoData_@sensorId" class="d-none justify-content-center align-items-center noData-label mt-2">
-        <label></label>
+    <div id="tableChartView_@sensorId">
+        <div id="tableWarning_@sensorId" class="mt-1 d-none" style="color: #b8860b; font-size: 0.85em;"></div>
+        <div id="tableNulls_@sensorId" class="mt-1 text-muted d-none" style="font-size: 0.85em;"></div>
+
+        <div id="tableNoData_@sensorId" class="d-none justify-content-center align-items-center noData-label mt-2">
+            <label></label>
+        </div>
+
+        <div class="mt-2" id="@graphId" style="width: 100%; height: 450px;"></div>
     </div>
 
-    <div class="mt-2" id="@graphId" style="width: 100%; height: 450px;"></div>
+    <div id="tableRowsView_@sensorId" class="d-none mt-2">
+        <div id="tableRowsScroll_@sensorId" class="hsm-table-rows border rounded">
+            <table class="table table-sm table-hover mb-0">
+                <thead></thead>
+                <tbody></tbody>
+            </table>
+        </div>
+        <div class="d-flex align-items-center gap-2 mt-1 small">
+            <span id="tableRowsInfo_@sensorId" class="text-muted"></span>
+            <button type="button" id="tableRowsMore_@sensorId" class="btn btn-outline-secondary btn-sm d-none"
+                    onclick="loadMoreTableRows('@sensorId')">
+                Load more
+            </button>
+        </div>
+        <div id="tableRowsNote_@sensorId" class="mt-1 small d-none"></div>
+    </div>
 
     @if (feedNodeId is not null)
     {
@@ -130,6 +190,7 @@
         const maxBusyRetries = 3;
         const requestTimeoutMs = 120e3;
         const markersUpTo = 300;
+        const rowsPage = 200;
         const plotMargin = { l: 60, r: 20, t: 20, b: 40 };
 
         // The live visit of each sensor's panel, by sensor id. Every render of the panel is a new visit: the tree
@@ -251,6 +312,68 @@
                 resetZoom(visit);
         };
 
+        // Chart (the default) or Table. The plot is drawn only while the chart is shown: one drawn hidden has no width.
+        window.setTableView = function (id, view) {
+            const visit = live(id);
+            if (!visit || visit.view === view)
+                return;
+
+            visit.view = view;
+            show(visit.el('tableChartView'), view === 'chart');
+            show(visit.el('tableRowsView'), view === 'rows');
+            show(visit.el('tableLegend'), view === 'chart');
+
+            if (view === 'chart') {
+                if (visit.chartStale)
+                    request(visit);
+                return;
+            }
+
+            // The rows already shown stay while they are of the shown range and columns.
+            if (!visit.rows || visit.rows.key !== rowsKey(visit))
+                startRows(visit);
+        };
+
+        window.onTableColumnsChange = function (id) {
+            const visit = live(id);
+            if (!visit)
+                return;
+
+            updateColumnsCount(visit);
+            load(visit, false);
+        };
+
+        window.setTableColumns = function (id, all) {
+            const visit = live(id);
+            if (!visit)
+                return;
+
+            columnBoxes(visit).forEach(box => { box.checked = all; });
+            window.onTableColumnsChange(id);
+        };
+
+        window.toggleTableLegend = function (id) {
+            const visit = live(id);
+            if (!visit)
+                return;
+
+            visit.legend = !visit.legend;
+
+            const button = visit.el('tableLegend');
+            button.classList.toggle('active', visit.legend);
+            button.setAttribute('aria-pressed', String(visit.legend));
+
+            const graph = visit.el('tableGraph');
+            if (graph && graph.data && window.Plotly)
+                window.Plotly.relayout(graph, { showlegend: visit.legend });
+        };
+
+        window.loadMoreTableRows = function (id) {
+            const visit = live(id);
+            if (visit && visit.rows && visit.rows.before)
+                sendRowsPage(visit, true);
+        };
+
         window.downloadTableRows = function (id) {
             const visit = live(id);
             if (visit)
@@ -290,8 +413,18 @@
             return visit.zoom || visit.selected || selectedRange(visit);
         }
 
+        function columnBoxes(visit) {
+            return Array.from(visit.container.querySelectorAll(`#tableColumns_${visit.id} input[type=checkbox]`));
+        }
+
         function chosenColumns(visit) {
-            return Array.from(visit.container.querySelectorAll(`#tableColumns_${visit.id} input[type=checkbox]:checked`)).map(c => Number(c.value));
+            return columnBoxes(visit).filter(c => c.checked).map(c => Number(c.value));
+        }
+
+        // "Columns 22/22" on the dropdown's button.
+        function updateColumnsCount(visit) {
+            const boxes = columnBoxes(visit);
+            visit.el('tableColumnsCount').textContent = `${boxes.filter(c => c.checked).length}/${boxes.length}`;
         }
 
         function bucketsFor(visit) {
@@ -315,9 +448,18 @@
         }
 
         // Debounced: a burst of changes (a zoom drag, several checkboxes) sends one request.
+        // The chart is asked for in both views (its answer is the facts line and the download's limit); the rows only
+        // in the Table view, from the first page.
         function request(visit) {
             dropRequest(visit);
+            dropRows(visit);
             clearTimeout(visit.timer);
+
+            // The rows shown are of the previous range or columns: no Load more of them during the debounce.
+            if (visit.rows) {
+                visit.rows = null;
+                show(visit.el('tableRowsMore'), false);
+            }
 
             visit.timer = setTimeout(() => {
                 if (visit.disposed)
@@ -326,6 +468,11 @@
                 const req = { controller: new AbortController(), retries: 0, retryTimer: null, timeout: null, dropped: false, range: shownRange(visit) };
                 visit.current = req;
                 send(visit, req);
+
+                if (visit.view === 'rows')
+                    startRows(visit);
+                else
+                    visit.rows = null;
             }, debounceMs);
 
             show(visit.el('tableResetZoom'), !!visit.zoom);
@@ -657,7 +804,12 @@
             const graph = visit.el('tableGraph');
 
             visit.answer = answer;
+            visit.answerRange = req.range;
             visit.el('tableFacts').textContent = facts(answer);
+
+            // The total of the rows shown, now that the chart has counted the range.
+            if (visit.rows && visit.rows.started && !visit.rowsCurrent)
+                visit.el('tableRowsInfo').innerHTML = rowsInfoText(visit, visit.rows);
             setNote(visit.el('tableWarning'), warnings(answer));
             setNote(visit.el('tableNulls'), nullNotes(answer));
             updateDownload(visit);
@@ -681,11 +833,20 @@
 
             hideMessage(visit);
 
+            // Hidden, the plot would be drawn without a width: it is asked for again when the chart is shown.
+            if (visit.view !== 'chart') {
+                purge(graph);
+                visit.chartStale = true;
+                return;
+            }
+
+            visit.chartStale = false;
+
             const layout = {
                 autosize: true,
                 margin: plotMargin,
                 hovermode: 'closest',
-                showlegend: true,
+                showlegend: visit.legend,
                 legend: { orientation: 'h', x: 0, y: 1.08, yanchor: 'bottom' },
                 xaxis: { type: 'date', autorange: false, range: [plotlyTime(req.range.from), plotlyTime(req.range.to)] },
                 yaxis: { autorange: true }
@@ -738,6 +899,221 @@
 
             visit.zoom = { from: from, to: to };
             request(visit);
+        }
+
+        // === The rows view ===
+
+        // What the rows shown were asked for: a change of the range or of the columns asks for the first page again.
+        function rowsKey(visit) {
+            const range = shownRange(visit);
+            return `${range.from.toISOString()}|${range.to.toISOString()}|${chosenColumns(visit).join(',')}`;
+        }
+
+        function dropRows(visit) {
+            const current = visit.rowsCurrent;
+            visit.rowsCurrent = null;
+
+            if (current) {
+                current.dropped = true;
+                current.controller.abort('superseded');
+                clearTimeout(current.retryTimer);
+                clearTimeout(current.timeout);
+            }
+        }
+
+        // The first page of the shown range and columns: the table is emptied and asked for again.
+        function startRows(visit) {
+            const range = shownRange(visit);
+
+            visit.rows = { key: rowsKey(visit), range: range, columns: chosenColumns(visit), before: null, count: 0, started: false, notes: [] };
+            visit.el('tableRowsView').querySelector('thead').innerHTML = '';
+            visit.el('tableRowsView').querySelector('tbody').innerHTML = '';
+            visit.el('tableRowsScroll').scrollTop = 0;
+            setRowsNote(visit, '', false);
+            sendRowsPage(visit, false);
+        }
+
+        function sendRowsPage(visit, more) {
+            dropRows(visit);
+
+            const req = { controller: new AbortController(), retries: 0, retryTimer: null, timeout: null, dropped: false, state: visit.rows, more: more };
+            visit.rowsCurrent = req;
+            sendRows(visit, req);
+        }
+
+        function isCurrentRows(visit, req) {
+            return !visit.disposed && !req.dropped && visit.rowsCurrent === req && visit.rows === req.state && visit.container.isConnected;
+        }
+
+        function setRowsNote(visit, text, isError) {
+            const note = visit.el('tableRowsNote');
+            note.textContent = text || '';
+            note.classList.toggle('text-danger', !!isError);
+            note.classList.toggle('text-muted', !isError);
+            show(note, !!text);
+        }
+
+        function setRowsInfo(visit, html, more) {
+            visit.el('tableRowsInfo').innerHTML = html;
+            const button = visit.el('tableRowsMore');
+            show(button, !!more);
+            button.disabled = false;
+        }
+
+        async function sendRows(visit, req) {
+            const state = req.state;
+            const body = {
+                id: visit.container.dataset.sensorId,
+                from: state.range.from.toISOString(),
+                // The next page ends where the previous one began, exactly as the server wrote it (to the tick).
+                to: req.more ? state.before : state.range.to.toISOString(),
+                columns: state.columns,
+                limit: rowsPage
+            };
+
+            const attempt = new AbortController();
+            req.controller.signal.addEventListener('abort', () => attempt.abort(req.controller.signal.reason), { once: true });
+            clearTimeout(req.timeout);
+            req.timeout = setTimeout(() => attempt.abort('timeout'), requestTimeoutMs);
+
+            setRowsInfo(visit, '<span class="spinner-border spinner-border-sm me-1" role="status"></span>Loading rows…', req.more);
+            visit.el('tableRowsMore').disabled = true;
+
+            let response, payload;
+
+            try {
+                response = await fetch(visit.container.dataset.rowsUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    credentials: 'same-origin',
+                    cache: 'no-store',
+                    redirect: 'manual',
+                    body: JSON.stringify(body),
+                    signal: attempt.signal
+                });
+
+                if (!isCurrentRows(visit, req))
+                    return;
+
+                if (signedOut(response, 'application/json')) {
+                    rowsFailed(visit, req, null, true);
+                    return;
+                }
+
+                payload = response.ok ? await response.json() : await response.text();
+            } catch (e) {
+                if (isCurrentRows(visit, req))
+                    rowsFailed(visit, req, attempt.signal.reason === 'timeout'
+                        ? 'The server did not answer in time.'
+                        : 'The rows could not be loaded (no connection to the server).');
+                return;
+            } finally {
+                clearTimeout(req.timeout);
+            }
+
+            if (!isCurrentRows(visit, req))
+                return;
+
+            if (response.ok) {
+                visit.rowsCurrent = null;
+                addRows(visit, state, payload);
+                return;
+            }
+
+            if (response.status === 503 && req.retries < maxBusyRetries) {
+                const after = Math.min(Math.max(Number(response.headers.get('Retry-After')) || 5, 1), 120);
+                req.retries++;
+                setRowsInfo(visit, `The server is busy, trying again in ${after} s (attempt ${req.retries} of ${maxBusyRetries})…`, false);
+                req.retryTimer = setTimeout(() => { if (isCurrentRows(visit, req)) sendRows(visit, req); }, after * 1000);
+                return;
+            }
+
+            rowsFailed(visit, req, response.status === 404
+                ? 'This table sensor no longer exists or is not visible to you.'
+                : response.status === 400
+                    ? (payload || 'The server refused the request.')
+                    : `The rows could not be loaded (${response.status}): ${payload || response.statusText}`,
+                false, response.status !== 404 && response.status !== 400);
+        }
+
+        // An error under the table, with a link that asks for the same page again (or, for an ended session, signs in).
+        function rowsFailed(visit, req, text, isSignedOut, retry = true) {
+            visit.rowsCurrent = null;
+            const state = req.state;
+            setRowsInfo(visit, state.started ? rowsInfoText(visit, state) : '', false);
+
+            const note = visit.el('tableRowsNote');
+
+            if (isSignedOut) {
+                note.classList.add('text-danger');
+                note.classList.remove('text-muted');
+                showSignIn(note, visit, 'Your session has ended.', false);
+                return;
+            }
+
+            setRowsNote(visit, text, true);
+
+            if (retry) {
+                const link = document.createElement('a');
+                link.href = 'javascript:void(0)';
+                link.className = 'ms-2';
+                link.textContent = 'Retry';
+                link.onclick = () => { if (visit.rows === state) sendRowsPage(visit, req.more); };
+                note.appendChild(link);
+            }
+        }
+
+        function cell(value, type, cls) {
+            if (value === null || value === undefined)
+                return `<td class="${cls}"></td>`;
+
+            return `<td class="${cls}">${escapeHtml(type === 'time' ? formatIso(value) : value)}</td>`;
+        }
+
+        // A page appended below the rows shown: the time first, then the columns; an empty cell is a null.
+        function addRows(visit, state, answer) {
+            const view = visit.el('tableRowsView');
+            const head = view.querySelector('thead');
+
+            if (!state.started) {
+                head.innerHTML = '<tr><th>time (UTC)</th>' +
+                    answer.columns.map(c => `<th class="${c.type === 'time' ? '' : 'num'}" title="${escapeHtml(c.type)}">${escapeHtml(c.name)}</th>`).join('') +
+                    '</tr>';
+                state.started = true;
+            }
+
+            const html = answer.rows.map(row => '<tr>' + cell(row[0], 'time', '') +
+                answer.columns.map((c, i) => cell(row[i + 1], c.type, c.type === 'time' ? '' : 'num')).join('') + '</tr>').join('');
+            view.querySelector('tbody').insertAdjacentHTML('beforeend', html);
+
+            state.count += answer.rowCount;
+            state.before = answer.before;
+
+            if (answer.blocksFailed > 0 || answer.batchesFailed > 0)
+                state.notes.push(`The rows of ${plural(answer.blocksFailed, 'damaged block', 'damaged blocks')} and ${plural(answer.batchesFailed, 'damaged batch', 'damaged batches')} are missing.`);
+            if (answer.rowsAtTimeOmitted)
+                state.notes.push('One time holds more rows than one read returns: some of its rows are left out.');
+
+            setRowsNote(visit, state.notes.join(' '), false);
+            setRowsInfo(visit, rowsInfoText(visit, state), !!state.before);
+        }
+
+        // "200 of 697 rows, newest first." The total is the chart's, when it is of the same range.
+        function rowsInfoText(visit, state) {
+            if (state.count === 0)
+                return state.before ? 'No rows yet, newest first.' : 'No rows in the range.';
+
+            const answer = visit.answer;
+            const sameRange = answer && visit.answerRange &&
+                visit.answerRange.from.getTime() === state.range.from.getTime() && visit.answerRange.to.getTime() === state.range.to.getTime();
+            const total = sameRange && !answer.completeTo ? answer.rowCount : null;
+
+            if (!state.before)
+                return `All ${plural(state.count, 'row', 'rows')} of the range, newest first.`;
+
+            return total !== null && total >= state.count
+                ? `${state.count.toLocaleString('en-US')} of ${plural(total, 'row', 'rows')}, newest first.`
+                : `${plural(state.count, 'row', 'rows')}, newest first.`;
         }
 
         // The button is disabled when the chart already says the range holds more rows than one download writes.
@@ -838,6 +1214,7 @@
 
             visit.disposed = true;
             dropRequest(visit);
+            dropRows(visit);
             clearTimeout(visit.timer);
             visit.downloads.forEach(c => c.abort('left'));
             visit.downloads.clear();
@@ -871,6 +1248,12 @@
             selected: null,
             answer: null,
             drawing: false,
+            view: 'chart',
+            legend: false,
+            chartStale: false,
+            rows: null,
+            rowsCurrent: null,
+            answerRange: null,
             disposed: false,
             el: name => container.querySelector(`#${name}_${sensorId}`)
         };
@@ -884,6 +1267,7 @@
         visit.observer.observe(document.body, { childList: true, subtree: true });
 
         charts[sensorId] = visit;
+        updateColumnsCount(visit);
         load(visit, true);
     })();
 </script>

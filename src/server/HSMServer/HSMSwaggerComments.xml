@@ -1224,14 +1224,17 @@
         </member>
         <member name="T:HSMServer.Controllers.TableSensorsController">
             <summary>
-            The rows of a table sensor for the web UI (#1847): its chart and the download of a range. Signed in by cookie;
-            access, limits and answers are <see cref="T:HSMServer.TablePages.TablePageService"/>'s. Both actions only read, so neither takes an
-            antiforgery token, like the other chart reads of the UI (<c>SensorHistoryController.ChartHistory</c>,
+            The rows of a table sensor for the web UI (#1847): its chart, a page of its rows and the download of a range.
+            Signed in by cookie; access, limits and answers are <see cref="T:HSMServer.TablePages.TablePageService"/>'s. Every action only reads, so
+            none takes an antiforgery token, like the other chart reads of the UI (<c>SensorHistoryController.ChartHistory</c>,
             <c>NodeChartHistory</c>).
             </summary>
         </member>
         <member name="M:HSMServer.Controllers.TableSensorsController.Chart(HSMServer.TablePages.TableChartRequest)">
             <summary>POST /TableSensors/Chart: the chart of a range of one table sensor. Its body is a few hundred bytes.</summary>
+        </member>
+        <member name="M:HSMServer.Controllers.TableSensorsController.Rows(HSMServer.TablePages.TableRowsRequest)">
+            <summary>POST /TableSensors/Rows: one page of the rows of a range, newest first, for the rows view of the page.</summary>
         </member>
         <member name="M:HSMServer.Controllers.TableSensorsController.Download(System.String,System.Nullable{System.DateTime},System.Nullable{System.DateTime})">
             <summary>GET /TableSensors/Download?id=&amp;from=&amp;to=: the rows of a range as CSV.</summary>
@@ -5874,6 +5877,24 @@
         <member name="P:HSMServer.TablePages.TableChartRequest.Buckets">
             <summary>The width of the plot in pixels; clamped to <see cref="F:HSMServer.TablePages.TablePageService.MinBuckets"/>..<see cref="F:HSMServer.TablePages.TablePageService.MaxBuckets"/>.</summary>
         </member>
+        <member name="T:HSMServer.TablePages.TableRowsRequest">
+            <summary>The body of <c>POST /TableSensors/Rows</c>: one page of rows, newest first.</summary>
+        </member>
+        <member name="P:HSMServer.TablePages.TableRowsRequest.Id">
+            <summary>The sensor's id, as the tree's encoded id.</summary>
+        </member>
+        <member name="P:HSMServer.TablePages.TableRowsRequest.From">
+            <summary>
+            The range <c>[From, To)</c>; a time without a kind is UTC. Both are required. The next page asks for the same
+            <c>From</c> and the <c>before</c> of the previous answer as <c>To</c>.
+            </summary>
+        </member>
+        <member name="P:HSMServer.TablePages.TableRowsRequest.Columns">
+            <summary>Ordinals of the columns after the time; null for every one of them, empty for the times only.</summary>
+        </member>
+        <member name="P:HSMServer.TablePages.TableRowsRequest.Limit">
+            <summary>The rows of the page; 0 for <see cref="F:HSMServer.TablePages.TablePageService.DefaultRowsPage"/>, at most <see cref="F:HSMServer.TablePages.TablePageService.MaxRowsPage"/>.</summary>
+        </member>
         <member name="T:HSMServer.TablePages.TablePageService">
             <summary>
             What the web UI reads of a table sensor's rows (#1847): the chart of a range and the download of a range as CSV. The
@@ -5887,6 +5908,30 @@
         </member>
         <member name="M:HSMServer.TablePages.TablePageService.ChartAsync(Microsoft.AspNetCore.Http.HttpContext,HSMServer.Model.Authentication.User,HSMServer.TablePages.TableChartRequest,System.Boolean)">
             <param name="bound">False when the binding of the request reported an error (a value of the wrong type).</param>
+        </member>
+        <member name="M:HSMServer.TablePages.TablePageService.RowsAsync(Microsoft.AspNetCore.Http.HttpContext,HSMServer.Model.Authentication.User,HSMServer.TablePages.TableRowsRequest,System.Boolean)">
+            <summary>
+            One page of the rows of <c>[From, To)</c>, newest first (the rows view of the page). The store reads forward
+            only, so the page is read backwards in windows that end where the rows read so far begin: the first window is
+            <see cref="F:HSMServer.TablePages.TablePageService.InitialRowsSpan"/> before <c>To</c>, a window with too few rows is followed by a longer one (estimated
+            from the rows it held), a window with more rows than one read returns is read again shorter. A page never cuts
+            the rows of one time: all of them are in it, so it can hold a few more than <c>Limit</c>. The answer's
+            <c>before</c> is where the next page ends (asked for as its <c>To</c>); null when the range holds no more rows.
+            </summary>
+            <param name="bound">False when the binding of the request reported an error (a value of the wrong type).</param>
+        </member>
+        <member name="M:HSMServer.TablePages.TablePageService.ReadNewestAsync(System.Guid,System.Int64,System.Int64,System.Collections.Generic.IReadOnlyList{System.Int32},System.Int32,System.Threading.CancellationToken)">
+            <summary>
+            The rows of a page, newest first, each the time and the cells of <paramref name="columns"/> as text; read
+            backwards from <paramref name="toTicks"/> as <see cref="M:HSMServer.TablePages.TablePageService.RowsAsync(Microsoft.AspNetCore.Http.HttpContext,HSMServer.Model.Authentication.User,HSMServer.TablePages.TableRowsRequest,System.Boolean)"/> describes. An error text when the read
+            refused the request (the sensor was removed meanwhile).
+            </summary>
+        </member>
+        <member name="T:HSMServer.TablePages.TablePageService.TableRowsPage">
+            <summary>A page of the rows view: its rows newest first, and where the next page ends (null: no more rows).</summary>
+        </member>
+        <member name="M:HSMServer.TablePages.TablePageService.TableRowsPage.#ctor(System.Collections.Generic.List{System.String[]},System.Nullable{System.Int64},System.Boolean,System.Int32,System.Int32)">
+            <summary>A page of the rows view: its rows newest first, and where the next page ends (null: no more rows).</summary>
         </member>
         <member name="M:HSMServer.TablePages.TablePageService.DownloadAsync(Microsoft.AspNetCore.Http.HttpContext,HSMServer.Model.Authentication.User,System.String,System.Nullable{System.DateTime},System.Nullable{System.DateTime},System.Boolean)">
             <summary>

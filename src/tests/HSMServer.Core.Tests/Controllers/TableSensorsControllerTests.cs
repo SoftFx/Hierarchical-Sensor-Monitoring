@@ -81,7 +81,7 @@ namespace HSMServer.Core.Tests.Controllers
 
         // === Access, for each action ===
 
-        public static IEnumerable<object[]> Actions => [["chart"], ["download"]];
+        public static IEnumerable<object[]> Actions => [["chart"], ["rows"], ["download"]];
 
         [Theory]
         [MemberData(nameof(Actions))]
@@ -318,6 +318,173 @@ namespace HSMServer.Core.Tests.Controllers
             var json = await ChartJsonAsync(orders, Viewer(_product), new TableChartRequest { From = From, To = To, Buckets = 100 });
             Assert.Empty(json.GetProperty("columns").EnumerateArray());
             Assert.Equal(rows, json.GetProperty("rowCount").GetInt64());
+        }
+
+        // === The rows view ===
+
+        [Fact]
+        public async Task A_rows_page_is_newest_first_with_the_named_columns_as_the_CSV_writes_them()
+        {
+            var a = await RegisterAsync("a");
+            const long beyond = (1L << 53) + 1;
+            Put(("a", [(Hour0.AddMinutes(1).Ticks, 1.25, beyond), (Hour0.AddMinutes(2).Ticks, null, 7), (Hour0.AddMinutes(3).Ticks, double.NaN, null)]));
+
+            var json = await RowsJsonAsync(a, new TableRowsRequest { From = From, To = To, Columns = [2, 1] });
+
+            Assert.Equal(["size", "bid"], json.GetProperty("columns").EnumerateArray().Select(c => c.GetProperty("name").GetString()));
+            Assert.Equal(["int64", "double"], json.GetProperty("columns").EnumerateArray().Select(c => c.GetProperty("type").GetString()));
+            Assert.Equal(
+            [
+                ["2026-11-24T09:03:00.0000000Z", null, "NaN"],
+                ["2026-11-24T09:02:00.0000000Z", "7", null],
+                ["2026-11-24T09:01:00.0000000Z", beyond.ToString(), "1.25"],
+            ], RowsOf(json));
+            Assert.Equal(3, json.GetProperty("rowCount").GetInt32());
+            Assert.Equal(JsonValueKind.Null, json.GetProperty("before").ValueKind);
+            Assert.Equal((0, 0), (json.GetProperty("blocksFailed").GetInt32(), json.GetProperty("batchesFailed").GetInt32()));
+        }
+
+        [Fact]
+        public async Task Rows_without_columns_named_are_every_column_after_the_time_and_an_empty_range_has_no_next_page()
+        {
+            var a = await SeedAsync(2);
+
+            var all = await RowsJsonAsync(a, new TableRowsRequest { From = From, To = To });
+            var empty = await RowsJsonAsync(a, new TableRowsRequest { From = To, To = To.AddDays(7) });
+
+            Assert.Equal([1, 2], all.GetProperty("columns").EnumerateArray().Select(c => c.GetProperty("ordinal").GetInt32()));
+            Assert.Equal(["2026-11-24T09:00:01.0000000Z", "0.5", "1"], RowsOf(all)[0]);
+            Assert.Empty(RowsOf(empty));
+            Assert.Equal(JsonValueKind.Null, empty.GetProperty("before").ValueKind);
+        }
+
+        [Theory]
+        [InlineData(200)]
+        [InlineData(7)]
+        public async Task Paging_by_before_returns_every_row_once_newest_first(int limit)
+        {
+            // A row a second over 7.5 minutes: more than the first window holds, so a page reads further back.
+            var a = await SeedAsync(450);
+            var times = new List<string>();
+            DateTime? to = To;
+            var pages = 0;
+
+            while (to is { } end)
+            {
+                var json = await RowsJsonAsync(a, new TableRowsRequest { From = From, To = end, Columns = [], Limit = limit });
+                var rows = RowsOf(json);
+                Assert.True(rows.Length <= limit);
+                times.AddRange(rows.Select(r => r[0]));
+
+                to = json.GetProperty("before").ValueKind == JsonValueKind.Null ? null : json.GetProperty("before").GetDateTime().ToUniversalTime();
+                Assert.True(++pages <= 450 / limit + 2);
+            }
+
+            Assert.Equal(Enumerable.Range(0, 450).Reverse().Select(i => Iso(Hour0.AddSeconds(i).Ticks)), times);
+        }
+
+        [Fact]
+        public async Task A_page_holds_every_row_of_the_time_its_limit_falls_on()
+        {
+            var a = await RegisterAsync("a");
+            var at = Hour0.AddMinutes(5).Ticks;
+            Put(("a", [(Hour0.AddMinutes(1).Ticks, 1.0, 1), .. Enumerable.Range(0, 4).Select(i => (at, (double?)i, (long?)i)), (Hour0.AddMinutes(9).Ticks, 9.0, 9)]));
+
+            var first = await RowsJsonAsync(a, new TableRowsRequest { From = From, To = To, Columns = [2], Limit = 3 });
+            var second = await RowsJsonAsync(a, new TableRowsRequest { From = From, To = first.GetProperty("before").GetDateTime().ToUniversalTime(), Columns = [2], Limit = 3 });
+
+            // The newest row, then the four rows of one time (the one that arrived last first), though the limit is 3.
+            Assert.Equal(["9", "3", "2", "1", "0"], RowsOf(first).Select(r => r[1]));
+            Assert.Equal(Iso(at), first.GetProperty("before").GetString());
+            Assert.Equal(["1"], RowsOf(second).Select(r => r[1]));
+            Assert.Equal(JsonValueKind.Null, second.GetProperty("before").ValueKind);
+        }
+
+        [Fact]
+        public async Task A_window_with_more_rows_than_one_read_returns_is_read_again_shorter()
+        {
+            // 1000 rows 100 ms apart, a read of at most 50: the first window (a minute, 600 rows) is too long.
+            _config = new TableSensorsConfig { MinFreeDiskMb = 0, MaxReadRows = 50 };
+            var a = await RegisterAsync("a");
+            Put(("a", Enumerable.Range(0, 1000).Select(i => (Hour0.AddMilliseconds(i * 100).Ticks, (double?)i, (long?)i)).ToArray()));
+
+            var json = await RowsJsonAsync(a, new TableRowsRequest { From = From, To = To, Columns = [2], Limit = 30 });
+
+            Assert.Equal(Enumerable.Range(970, 30).Reverse().Select(i => i.ToString()), RowsOf(json).Select(r => r[1]));
+            Assert.Equal(Iso(Hour0.AddMilliseconds(97_000).Ticks), json.GetProperty("before").GetString());
+        }
+
+        [Fact]
+        public async Task A_range_of_two_thousand_years_is_read_back_to_its_start()
+        {
+            var a = await SeedAsync(3);
+
+            var json = await RowsJsonAsync(a, new TableRowsRequest { From = new DateTime(1, 1, 1, 0, 0, 0, DateTimeKind.Utc), To = DateTime.MaxValue, Columns = [] });
+
+            Assert.Equal(["2026-11-24T09:00:02.0000000Z", "2026-11-24T09:00:01.0000000Z", "2026-11-24T09:00:00.0000000Z"], RowsOf(json).Select(r => r[0]));
+            Assert.Equal(JsonValueKind.Null, json.GetProperty("before").ValueKind);
+        }
+
+        [Fact]
+        public async Task A_rows_page_is_at_most_500_rows()
+        {
+            var a = await SeedAsync(600);
+
+            var json = await RowsJsonAsync(a, new TableRowsRequest { From = From, To = To, Columns = [], Limit = 100_000 });
+
+            Assert.Equal(500, TablePageService.MaxRowsPage);
+            Assert.Equal(TablePageService.MaxRowsPage, RowsOf(json).Length);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(3)]
+        public async Task A_rows_request_naming_a_column_that_is_not_after_the_time_is_a_400(int column)
+        {
+            var a = await SeedAsync(1);
+            var id = a.Id.ToString();
+
+            var (status, text, _) = await CallFullAsync("rows", Viewer(_product), id, rowsRequest: new TableRowsRequest { Id = id, From = From, To = To, Columns = [column] });
+            var (twice, twiceText, _) = await CallFullAsync("rows", Viewer(_product), id, rowsRequest: new TableRowsRequest { Id = id, From = From, To = To, Columns = [1, 1] });
+
+            Assert.Equal((400, $"Column {column} is not a column after the time: they are 1..2."), (status, text));
+            Assert.Equal((400, "Column 1 is named twice."), (twice, twiceText));
+        }
+
+        [Fact]
+        public async Task A_rows_request_without_a_range_or_with_a_reversed_one_is_a_400_after_the_access_check()
+        {
+            var a = await SeedAsync(1);
+            var id = a.Id.ToString();
+
+            var missing = await CallFullAsync("rows", Viewer(_product), id, rowsRequest: new TableRowsRequest { Id = id, To = To });
+            var reversed = await CallFullAsync("rows", Viewer(_product), id, rowsRequest: new TableRowsRequest { Id = id, From = To, To = From });
+            var outsider = await CallFullAsync("rows", Viewer(Guid.NewGuid()), id, rowsRequest: new TableRowsRequest { Id = id, To = To });
+
+            Assert.Equal((400, TablePageService.RangeRequiredText), (missing.Status, missing.Text));
+            Assert.Equal(400, reversed.Status);
+            Assert.Equal((404, TablePageService.NotFoundText), (outsider.Status, outsider.Text));
+        }
+
+        [Fact]
+        public void The_rows_body_is_limited_like_the_charts()
+        {
+            var limit = typeof(TableSensorsController).GetMethod(nameof(TableSensorsController.Rows))!
+                .GetCustomAttributes(true).OfType<Microsoft.AspNetCore.Http.Metadata.IRequestSizeLimitMetadata>().Single();
+
+            Assert.Equal(TablePageService.MaxChartBodyBytes, limit.MaxRequestBodySize);
+        }
+
+        [Fact]
+        public async Task Failed_blocks_of_a_rows_page_are_counted_in_its_answer()
+        {
+            var a = await SeedAsync(3);
+            var blocks = new StubBlocks(_service) { OnRead = (rows, _) => rows with { BlocksFailed = 1 } };
+
+            var (status, text, _) = await CallFullAsync("rows", Viewer(_product), a.Id.ToString(), Pages(blocks));
+
+            Assert.Equal(200, status);
+            Assert.True(JsonDocument.Parse(text).RootElement.GetProperty("blocksFailed").GetInt32() >= 1, text);
         }
 
         // === Binding and the size of a request ===
@@ -671,7 +838,8 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         private async Task<(int Status, string Text, HttpContext Context)> CallFullAsync(string action, User user, string id, TablePageService pages = null,
-            CancellationToken token = default, TableChartRequest request = null, Func<TableSensorsController, Task<IActionResult>> invoke = null, bool bindingError = false)
+            CancellationToken token = default, TableChartRequest request = null, Func<TableSensorsController, Task<IActionResult>> invoke = null, bool bindingError = false,
+            TableRowsRequest rowsRequest = null)
         {
             var lifetime = new Lifetime(token);
             var context = new DefaultHttpContext { User = user };
@@ -690,9 +858,12 @@ namespace HSMServer.Core.Tests.Controllers
 
             var result = invoke is not null
                 ? await invoke(controller)
-                : action == "chart"
-                    ? await controller.Chart(request ?? new TableChartRequest { Id = id, From = From, To = To, Buckets = 100 })
-                    : await controller.Download(id, From, To);
+                : action switch
+                {
+                    "chart" => await controller.Chart(request ?? new TableChartRequest { Id = id, From = From, To = To, Buckets = 100 }),
+                    "rows" => await controller.Rows(rowsRequest ?? new TableRowsRequest { Id = id, From = From, To = To }),
+                    _ => await controller.Download(id, From, To),
+                };
 
             await result.ExecuteResultAsync(new ActionContext(context, new RouteData(), new Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor()));
             await context.Response.BodyWriter.FlushAsync();
@@ -707,6 +878,19 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.True(status == 200, text);
             return JsonDocument.Parse(text).RootElement;
         }
+
+        private async Task<JsonElement> RowsJsonAsync(BaseSensorModel sensor, TableRowsRequest request)
+        {
+            request.Id = sensor.Id.ToString();
+            var (status, text, _) = await CallFullAsync("rows", Viewer(_product), sensor.Id.ToString(), rowsRequest: request);
+            Assert.True(status == 200, text);
+            return JsonDocument.Parse(text).RootElement;
+        }
+
+        private static string[][] RowsOf(JsonElement json) =>
+            json.GetProperty("rows").EnumerateArray().Select(row => row.EnumerateArray().Select(cell => cell.GetString()).ToArray()).ToArray();
+
+        private static string Iso(long ticks) => new DateTime(ticks, DateTimeKind.Utc).ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'");
 
         private static bool Aborted(HttpContext context) => ((Lifetime)context.Features.Get<IHttpRequestLifetimeFeature>()).WasAborted;
 
