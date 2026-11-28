@@ -455,6 +455,12 @@
             dropRows(visit);
             clearTimeout(visit.timer);
 
+            // The rows shown are of the previous range or columns: no Load more of them during the debounce.
+            if (visit.rows) {
+                visit.rows = null;
+                show(visit.el('tableRowsMore'), false);
+            }
+
             visit.timer = setTimeout(() => {
                 if (visit.disposed)
                     return;

@@ -68,7 +68,7 @@ The schema id is a checksum of the columns: two sensors with the same columns ha
 - the table scrolls inside its box, both ways: the header row and the time column stay in place;
 - under it, `200 of 653 rows, newest first.` and **Load more**, which adds the next 200 older rows; once every row is shown, `All 653 rows of the range, newest first.`
 
-Rows with the same time are never split between two pages, so a page can hold a few more than 200. A change of the range, the zoom or the columns starts again from the newest rows. Errors are shown under the table, as for the chart ([Errors on the page](#errors-on-the-page)), with **Retry**.
+Rows with the same time are never split between two pages, so a page can hold a few more than 200. The one exception is a single time with more than 10,000 rows: the page shows the first 10,000 of them, says that some rows of one time are left out, and the next page goes on below that time. A change of the range, the zoom or the columns starts again from the newest rows. Errors are shown under the table, as for the chart ([Errors on the page](#errors-on-the-page)), with **Retry**.
 
 ### How the chart draws rows
 
