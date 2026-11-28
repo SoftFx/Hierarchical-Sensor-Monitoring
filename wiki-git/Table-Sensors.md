@@ -35,9 +35,9 @@ Select the sensor in the tree. The page shows, from top to bottom:
 
 See [How long rows are kept](#how-long-rows-are-kept). The page also shows **Remove sensor after inactivity**, as for every sensor, but it has no effect on a table sensor: a table sensor is never removed for inactivity.
 
-**Table schema.** One line of text, then the columns:
+**Table schema.** Collapsed to one line, `Table schema: 3 columns, id 0x1D51EF18` (the count includes the time column). Click it to open a line of text and the columns:
 
-> A table sensor: its data is rows, sent in blocks. Schema id `0x1D51EF18`. It has no values, statuses or alerts; it cannot be moved or renamed.
+> A table sensor: its data is rows, sent in blocks. It has no values, statuses or alerts; it cannot be moved or renamed.
 
 | # | Column | Type |
 |---|---|---|
@@ -47,15 +47,28 @@ See [How long rows are kept](#how-long-rows-are-kept). The page also shows **Rem
 
 The schema id is a checksum of the columns: two sensors with the same columns have the same id.
 
-**Rows.** The chart and the download:
+**Rows.** The chart or the table of rows, and the download:
 
 | Control | What it does |
 |---|---|
-| **Range:** Last hour (the default), Last 3 hours, Last day, Last week, Custom | The time range of the chart. A preset ends at the moment you choose it. **Custom** shows **From:** and **To:** (read as UTC) and a search button, "Show this range". |
-| **Columns:** one checkbox per column, with its type | Which columns are drawn. Double columns are on by default, Int64 columns off. A change keeps the zoom. With no column chosen the page says "Choose a column to draw." |
+| **Range:** Last hour (the default), Last 3 hours, Last day, Last week, Custom | The time range of the chart and of the table. A preset ends at the moment you choose it. **Custom** shows **From:** and **To:** (read as UTC) and a search button, "Show this range". |
+| **Chart** / **Table** | Which view is shown; Chart by default. See [The table of rows](#the-table-of-rows). |
+| **Columns 22/22** | A dropdown: **Select all**, **Select none**, and one checkbox per column with its type. The button counts the chosen columns. They are the columns of both views. Double columns are on by default, Int64 columns off. A change keeps the zoom. With no column chosen the chart says "Choose a column to draw." |
+| **Legend** | Shows or hides the chart's legend; hidden by default (with many columns it takes more room than the plot). Hovering over a line names its column either way. |
 | The chart | A zoom (drag on the plot) asks the server for the zoomed range and shows **Reset zoom**. **Reset zoom**, or a double click on the plot, returns to the chosen range. The time axis always covers the asked range, so a part without rows shows empty. The hover and every time on the page are UTC. |
 | **Download CSV** | Downloads the rows of the shown range (the zoom, if there is one). See [Download as CSV](#download-as-csv). |
 | **Feed of this table (rows, bytes, delivery lag)** | A link under the chart, shown once the server has made the sensor's [feed sensors](#watching-a-feed-the-feed-sensors): selects the node `.tables/<the sensor's path>` in the tree. |
+
+### The table of rows
+
+**Table** shows the rows of the shown range (the zoom, if any) with the chosen columns, **newest first**, 200 at a time:
+
+- the first column is the time (UTC, `2026-11-28 22:53:22.2639951`), then the chosen columns in the order of the schema;
+- numbers are right-aligned and written as in the CSV (an Int64 exactly, a double as the shortest text that reads back to it, `NaN`, `Infinity`); an **empty cell is empty**;
+- the table scrolls inside its box, both ways: the header row and the time column stay in place;
+- under it, `200 of 653 rows, newest first.` and **Load more**, which adds the next 200 older rows; once every row is shown, `All 653 rows of the range, newest first.`
+
+Rows with the same time are never split between two pages, so a page can hold a few more than 200. A change of the range, the zoom or the columns starts again from the newest rows. Errors are shown under the table, as for the chart ([Errors on the page](#errors-on-the-page)), with **Retry**.
 
 ### How the chart draws rows
 
