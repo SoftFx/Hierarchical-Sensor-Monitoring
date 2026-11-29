@@ -14,7 +14,7 @@
 
 `src/collector/HSMDataCollector.Tests/HSMDataCollector.Tests.csproj`
 
-Тестовый проект таргетит `.NET Framework 4.8`, а проверяемая библиотека собирается под `net472` и `net6.0`.
+Тестовый проект таргетит `.NET Framework 4.8`, а проверяемая библиотека собирается под `net472` и `net8.0`.
 
 ## Что эмулирует тестовый сервер
 
@@ -225,17 +225,17 @@ flakyStressSuiteSoak; durationSeconds=30; maxSeconds=120; elapsedSeconds=30.5594
 
 ```powershell
 dotnet build .\src\collector\HSMDataCollector\HSMDataCollector.csproj -f net472 --no-restore
-dotnet build .\src\collector\HSMDataCollector\HSMDataCollector.csproj -f net6.0 --no-restore
+dotnet build .\src\collector\HSMDataCollector\HSMDataCollector.csproj -f net8.0 --no-restore
 ```
 
 Результат:
 
 ```text
 net472: Build succeeded, 0 errors.
-net6.0: Build succeeded, 0 errors.
+net8.0: Build succeeded, 0 errors.
 ```
 
-Для `net6.0` остались существующие warnings по Windows-only API (`EventLog`, `PerformanceCounter`, `Registry`, `ServiceController`). Эти предупреждения не появились из-за стресс-тестов.
+Для `net8.0` остались существующие warnings по Windows-only API (`EventLog`, `PerformanceCounter`, `Registry`, `ServiceController`). Эти предупреждения не появились из-за стресс-тестов.
 
 ## Что считается успешным прохождением
 
