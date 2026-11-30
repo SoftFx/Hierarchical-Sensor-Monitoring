@@ -21,3 +21,15 @@
 
 **Automate**
 - [Connect an MCP Client](Connect-an-MCP-Client)
+
+**Reference**
+- [Sensor API](Reference-Sensor-API)
+- [Management API](Reference-Management-API)
+- [MCP Tools](Reference-MCP-Tools)
+- [Sensor Types and Statuses](Reference-Sensor-Types-and-Statuses)
+- [Alert Conditions](Reference-Alert-Conditions)
+- [Server Settings](Reference-Server-Settings)
+- [Limits and Defaults](Reference-Limits-and-Defaults)
+- [Ports and Endpoints](Reference-Ports-and-Endpoints)
+- [Version Compatibility](Reference-Version-Compatibility)
+- [Glossary](Reference-Glossary)

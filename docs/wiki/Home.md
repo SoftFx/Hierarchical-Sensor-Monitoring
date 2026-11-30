@@ -44,4 +44,18 @@ New here? Read [Concepts](Concepts), then follow [Tutorial: Getting Started](Tut
 | You want to | Page |
 |---|---|
 | Connect Claude Code, VS Code or another MCP client | [Connect an MCP Client](Connect-an-MCP-Client) |
-| Call the API from your own code | `https://<HSM_DOMAIN>/api/swagger` on your server |
+| Call the API from your own code | [Management API](Reference-Management-API) |
+
+**Look something up**
+
+| You want | Page |
+|---|---|
+| Every endpoint where sources send values | [Sensor API](Reference-Sensor-API) |
+| Every MCP tool and its parameters | [MCP Tools](Reference-MCP-Tools) |
+| Sensor types and statuses | [Sensor Types and Statuses](Reference-Sensor-Types-and-Statuses) |
+| What an alert can check, and message variables | [Alert Conditions](Reference-Alert-Conditions) |
+| Every server setting and its default | [Server Settings](Reference-Server-Settings) |
+| Limits and defaults | [Limits and Defaults](Reference-Limits-and-Defaults) |
+| Ports and addresses | [Ports and Endpoints](Reference-Ports-and-Endpoints) |
+| Which versions work together | [Version Compatibility](Reference-Version-Compatibility) |
+| A word you do not know | [Glossary](Reference-Glossary) |

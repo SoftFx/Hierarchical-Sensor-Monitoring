@@ -29,9 +29,9 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST https://<HSM_DOMAIN>/api/sensor
 You should see: `200`, and the sensor `backup/duration_min` in the product.
 
 Other endpoints take other types: `/api/sensors/bool`, `/int`, `/string`, `/timespan`, `/version`,
-`/file`, and `/list` for up to 1000 values in one request. Every request carries the access key in
+`/file`, and `/list` for many values in one request. Every request carries the access key in
 the `Key` header. Without a key, `GET /api/sensors/testConnection` tells you whether the server is
-reachable.
+reachable. All endpoints and fields: [Sensor API](Reference-Sensor-API).
 
 ## See also
 
