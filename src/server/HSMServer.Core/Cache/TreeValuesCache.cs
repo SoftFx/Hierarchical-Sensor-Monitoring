@@ -3691,7 +3691,11 @@ namespace HSMServer.Core.Cache
 
             await ProcessRequestAsync(productId, request, token);
 
-            return TaskResult.Ok;
+            // A value the cache refused for what it is (#1991) is an error result, like the refusal of a
+            // registration: sending it again is refused the same way, so the caller answers it as a
+            // refusal and not as stored. Everything else is as before: Ok, also when the handler or the
+            // queue failed for another reason (both are logged there).
+            return request.Refusal is null ? TaskResult.Ok : TaskResult.FromError(request.Refusal);
         }
 
 
@@ -3712,7 +3716,11 @@ namespace HSMServer.Core.Cache
             switch (item)
             {
                 case AddSensorValueRequest request when !TryAddNewSensorValue(request, out var error):
-                    _logger.Error(error);
+                    // A value refused for its type was logged where it was refused (#1991), once per
+                    // thousand: a line per value would flood, as a sender that got a sensor's type wrong
+                    // sends it wrong on every cycle. Its text is the caller's answer (request.Refusal).
+                    if (request.Refusal is null)
+                        _logger.Error(error);
                     break;
                 case AddSensorValuesRequest request:
                     AddNewSensorValues(request);
@@ -4027,9 +4035,37 @@ namespace HSMServer.Core.Cache
                 }
             }
 
+            // Checked once the sensor is found or made, so every path to it is covered: the creation
+            // looks the path up again under the tree's structure lock and can find there a sensor of
+            // another type than the value.
+            if (sensor.Type != request.BaseValue.Type)
+            {
+                error = RefuseValueOfAnotherType(sensor, request.Path, request.BaseValue.Type);
+                request.Refusal = error;
+
+                return false;
+            }
+
             AddValueToSensor(sensor, request.Path, request.BaseValue);
 
             return true;
+        }
+
+        // A value of another type than its sensor (#1991) is refused before the add: the sensor is
+        // not put into Error by a value it does not store, and nothing of the value reaches its
+        // history or its counters. The returned text is the sender's answer, the error of a single
+        // add and the entry of a batch response. The server's log gets one Warn per sensor on the
+        // first occurrence and then on every 1000th. Unlike a singleton rejection (#1441), which is
+        // steady state and stays silent, this is logged: it is a mistake of the sender, and one it
+        // makes on every cycle until the sensor's type is put right.
+        private string RefuseValueOfAnotherType(BaseSensorModel sensor, string path, SensorType valueType)
+        {
+            var sensorType = sensor.Type;
+
+            CountAndWarnRateLimited(ref sensor.WrongTypeValuesRefused,
+                () => $"A value of another type than the sensor's is refused (sensor '{path}', sensor type {sensorType}, value type {valueType})");
+
+            return $"sensor \"{path}\" is {sensorType}, a value of type {valueType} is refused";
         }
 
         // The add half of TryAddNewSensorValue, shared with values that reach a
@@ -4062,11 +4098,11 @@ namespace HSMServer.Core.Cache
                 // #1441: a value rejected here used to vanish with a clean 200 and
                 // no trace. The real rejector is the singleton gate — steady state
                 // when several app instances feed one singleton sensor (N-1
-                // rejections per second, forever); a wrong-typed value can also
-                // fail the type check inside TryValidate, while the policy status
-                // calculation effectively always accepts. Count it (Rule #8) but
-                // deliberately log NOTHING, not even Debug: the singleton shape is
-                // steady state and a per-value line would flood the log — the
+                // rejections per second, forever). A value of another type than the
+                // sensor's, which failed the type check inside TryValidate as well,
+                // is refused before the add since #1991. Count a rejection (Rule #8)
+                // but deliberately log NOTHING, not even Debug: the singleton shape
+                // is steady state and a per-value line would flood the log — the
                 // counter is the surface. The batch response stays empty: a
                 // rejected value is a sensor-level event, not a transport error,
                 // and clients treat response entries as such.

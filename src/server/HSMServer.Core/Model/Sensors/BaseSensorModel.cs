@@ -57,6 +57,10 @@ namespace HSMServer.Core.Model
         internal long OutOfOrderValuesStored;
         internal long SameTickValuesSuperseded;
         internal long RejectedValues;
+        // Values refused because their type is another than the sensor's (#1991): a sender that
+        // got a sensor's type wrong sends it wrong on every cycle, so unlike the singleton
+        // rejections these are logged too (Warn, first occurrence and then every 1000th).
+        internal long WrongTypeValuesRefused;
         // Out-of-order values NOT persisted because their tick lands on or
         // inside an existing AGGREGATED span row (#1441 round-7): with
         // AggregateValues on, one row stands for a whole run of equal values
