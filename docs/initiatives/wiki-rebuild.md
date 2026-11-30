@@ -156,7 +156,7 @@ Before you start: ...
 | Step | Scope | Notes |
 |---|---|---|
 | 1 | Wave 1: the 13 pages the README needs | `docs/wiki/`, facts checked against the code |
-| 2 | Publishing `docs/wiki/` to the GitHub wiki | A CI step or a script; decide with the team |
+| 2 | Publishing `docs/wiki/` to the GitHub wiki | `scripts/publish-wiki.ps1`, run by hand (2026-11-30); see Publishing |
 | 3 | Wave 2: reference generated from the code | A script and a CI check per generated page |
 | 4 | Wave 3: the remaining pages | |
 | 5 | Retire the old pages | Remove or redirect; decide with the team |
@@ -179,14 +179,40 @@ Not checked: Telegram end to end (needs a real bot), Slack and Mattermost webhoo
 install script and service, `systemctl` start of the probe (a container cannot provide
 `LoadCredential=`).
 
+## Publishing
+
+`scripts/publish-wiki.ps1` copies the pages of `docs/wiki/` at a git ref (default `origin/master`, so only
+merged pages) to the GitHub wiki. Without `-Apply` it only prints the plan.
+
+The wiki is also edited by hand, so the script keeps a list of the pages it published
+(`.docs-wiki-pages` in the wiki repository) and touches only those:
+
+- a page it owns is updated freely;
+- a page that exists but is not owned, and differs, is a conflict: it is replaced only when named in
+  `-Overwrite`, and owned from then on;
+- a page is deleted only with `-Prune`, and only when it is owned and no longer in `docs/wiki/`;
+- every other page of the wiki is never touched.
+
+The first publish conflicts on `Home.md` and `_Sidebar.md`, which are edited by hand today. Replacing
+them switches the wiki's entry page and menu to the new pages; the old pages stay reachable by their
+names. That is the "retire the old pages" step and is agreed with the wiki's maintainers first.
+
+```powershell
+./scripts/publish-wiki.ps1                                      # dry run of what is merged
+./scripts/publish-wiki.ps1 -Apply                               # publish new and owned pages
+./scripts/publish-wiki.ps1 -Overwrite Home.md,_Sidebar.md -Apply  # also take over the entry page and menu
+```
+
+Pushing needs write access to the repository (the wiki shares it).
+
 ## Decisions
 
-- Source in the repository, published to the GitHub wiki (2026-11-27, proposed; publishing method open).
+- Source in the repository, published to the GitHub wiki by `scripts/publish-wiki.ps1` run by hand (2026-11-30).
 - English only (2026-11-27).
 
 ## Open Questions
 
-- How `docs/wiki/` reaches the GitHub wiki: a CI job on `master`, or a manual script.
+- Whether a CI job on `master` should run the script later.
 - Old pages: delete, or keep a short page that points to the new one.
 - Generating reference from the code needs a script and a CI step: agree on it with the team.
 
