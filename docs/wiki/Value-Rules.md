@@ -21,7 +21,7 @@ its product. To send messages, a chat is connected to the product's folder: see 
 
    The plus at the end of the line adds another action.
 5. Optional: **schedule** limits the rule to working hours (see [Alert Schedules](Alert-Schedules)),
-   and the calendar icon next to the chats sets how often a firing rule repeats its message.
+   and the calendar icon next to the chats sets when and how often the message is sent.
 6. Choose **Save**.
 
 Check: the rule appears under **Alerts** on the sensor's page as a sentence, for example

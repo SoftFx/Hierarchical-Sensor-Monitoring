@@ -40,7 +40,7 @@ chat is connected to the product's folder: see [Chats](Chats).
 
 - The message goes to the destination; it repeats by the rule's repeat setting.
 - The sensor's history gets a line `#Timeout` that marks when it went silent.
-- With `status` `Error`, the sensor turns red until a value arrives.
+- With `status` `Error`, the sensor is marked as an error while the rule fires.
 
 ## With working hours
 

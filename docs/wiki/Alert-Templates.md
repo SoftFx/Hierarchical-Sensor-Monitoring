@@ -25,7 +25,7 @@ A pattern is compared with the sensor's whole path, from the product name to the
 |---|---|---|
 | `demo-shop/*/cpu` | `demo-shop/web-01/cpu`, `demo-shop/web-02/cpu` | `demo-shop/eu/web-01/cpu` |
 | `demo-shop/web-*/cpu` | `demo-shop/web-01/cpu` | `demo-shop/db-01/cpu` |
-| `*/*/cpu` | `cpu` two levels below any product | `cpu` at other depths |
+| `*/*/cpu` | a `cpu` sensor one node below any product of the folder | `cpu` at other depths |
 
 `*` stands for any characters within one level: it never crosses `/`. There is no pattern for "any
 depth": write one pattern per depth. Keep to letters, digits, `-`, `_` and `*` in patterns; a `.`
