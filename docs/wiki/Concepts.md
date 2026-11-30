@@ -20,7 +20,7 @@ shop-team                      <- folder (groups products; not part of a path)
 
 | Term | Meaning |
 |---|---|
-| Folder | A group of products. Folders carry chats, users and default settings for the products in them. A folder is not part of a path. |
+| Folder | A group of products. Folders carry chats, users and default settings for the products in them. A folder is not part of a path, and a product does not have to be in one. |
 | Product | The root of a sensor tree: usually one application, service or machine. It owns its access keys and settings. |
 | Node | A level of the tree inside a product. Nodes appear on their own from the path of a value. |
 | Sensor | One stream of values of one type, at the end of a path. |
