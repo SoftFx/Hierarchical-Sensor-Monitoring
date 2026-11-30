@@ -70,7 +70,7 @@ Before you start: ...
 |---|---|---|
 | Home | What HSM is; routes by role: administrator, developer, automation | 1 |
 | Concepts | Product, node, sensor, path, value, status, access key, API token, alert, chat, folder | 1 |
-| Tutorial: First Alert | Server → product → value → rule → message in Telegram | 1 |
+| Tutorial: Getting Started | Install (with an AI agent or by hand) → product → values → history → chat → value rule → silence rule → mute → AI agent | 1 |
 | Set Up With an AI Agent | `AGENT-SETUP.md` and what the person does | 3 |
 
 **2. Run the server** (administrator)
