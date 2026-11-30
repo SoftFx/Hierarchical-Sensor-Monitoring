@@ -147,7 +147,11 @@ The token from step 7 also connects an AI agent through MCP. Follow
 
 ## Clean up
 
-Delete `hsm-auth.header`. Revoke the token under **Personal tokens** if you no longer need it.
+The silence rule keeps reporting the sensor as silent once you stop sending. When you are done:
+
+- delete the product `tutorial` on the **Products** page, and the folder `tutorial` if you do not need
+  it;
+- delete `hsm-auth.header`, and revoke the token under **Personal tokens** if you no longer need it.
 
 ## What next
 
