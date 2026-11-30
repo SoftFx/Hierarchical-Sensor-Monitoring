@@ -89,7 +89,8 @@ def read_enum(path, name):
     for line in body.splitlines():
         line = line.strip()
         if line.startswith("///"):
-            part = re.sub(r"</?summary>|<see cref=\"[^\"]*\.?([A-Za-z]+)\"\s*/>", r"\1", line[3:]).strip()
+            part = re.sub(r"</?summary>", "", line[3:])
+            part = re.sub(r"<see cref=\"(?:[^\"]*\.)?([A-Za-z]+)\"\s*/>", r"\1", part).strip()
             if part:
                 summary.append(part)
             continue
@@ -108,8 +109,19 @@ def clean(text):
     """Removes internal references (issue numbers, ADRs) and folds whitespace."""
     if not text:
         return ""
-    text = re.sub(r"\s*\((?:[^()]*?)(?:#\d{2,5}|ADR-\d{4})(?:[^()]*?)\)", "", text)
-    text = re.sub(r"\s*(?:#\d{2,5}|ADR-\d{4})\b", "", text)
+    # Remove each reference with the separator and the word before it. Inside parentheses the rest (a
+    # range, a default) stays, and only a parenthesis that held nothing but references goes.
+    ref = r"\s*[,;]?\s*(?:(?:see|issue|epic|PR|step \d+ of|part \w+ of)\s+)?(?:#\d{2,5}|ADR-\d{4})\b(?:\s+(?:part|point|step)\s+\w+)?"
+
+    def in_parens(m):
+        inner = m.group(1)
+        if not re.search(r"#\d{2,5}|ADR-\d{4}", inner):
+            return m.group(0)
+        inner = re.sub(r"^[\s,;:—-]+", "", re.sub(ref, "", inner)).strip()
+        return f" ({inner})" if inner else ""
+
+    text = re.sub(r"\s*\(([^()]*)\)", in_parens, text)
+    text = re.sub(ref, "", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -349,7 +361,7 @@ def find_text(tools, marker):
 def page_alert_conditions(spec, tools):
     matrix_text = find_text(tools, "Condition-property availability by sensor type")
     operation_text = find_text(tools, "Operation table per property:")
-    variables_text = find_text(tools, "$product")
+    variables_text = find_text(tools, "$product — ")
     if not (matrix_text and operation_text and variables_text):
         sys.exit("The MCP tool schemas no longer carry the alert matrix, operation table or variable list: update the script.")
     matrix = [line.strip() for line in matrix_text.split("Condition-property availability by sensor type", 1)[1].splitlines()[1:]]
@@ -357,6 +369,8 @@ def page_alert_conditions(spec, tools):
     ops = operation_text.split("Operation table per property:", 1)[1]
     ops = [part.strip() for part in re.split(r";\s*", ops) if ":" in part]
     variables = re.findall(r"^\$(\w+) — (.+)$", variables_text, re.M)
+    if len(variables) < 10:
+        sys.exit(f"Only {len(variables)} message variables found in the MCP schemas: update the script.")
     out = ["# Alert conditions and message variables reference", "",
            "What an alert rule can check, by sensor type, and the variables of its message. How rules work: "
            "[How Alerts Work](How-Alerts-Work).", "",

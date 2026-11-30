@@ -349,7 +349,7 @@ Answers: `200`, `401`, `404`.
 
 ### `POST /api/v1/journal/{recordId}/rollback`
 
-Roll back a journal record's request (its undo group): compensating writes replayed in reverse order through the same write gates. The token's owner must be an ADMIN. Refuses with a per-entity diff when an entity changed after the write recorded it, unless forced. Restores configuration only — notifications sent, alerts fired and sensor history are untouched.
+Roll back a journal record's request (its undo group): compensating writes replayed in reverse order through the same write gates. The token's owner must be an ADMIN (breaking change — Manager tokens can no longer roll back). Refuses with a per-entity diff when an entity changed after the write recorded it, unless forced. Restores configuration only — notifications sent, alerts fired and sensor history are untouched.
 
 | Parameter | In | Meaning |
 |---|---|---|

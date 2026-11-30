@@ -232,7 +232,7 @@ The rows of a table sensor in [From, To): JSON, CSV or a sequence of table block
 
 ### `GET /api/sensors/testConnection`
 
-The dual-purpose pre-flight; the Key header decides which half is being probed. A KEYLESS call is the liveness probe: the Docker healthcheck, docker-compose and CI call this route without credentials and must keep getting a constant 200 — answering 406 here marked every deployed container unhealthy and kept Caddy from starting; it still carries the server marker, which is not authentication. A KEYED call is the auth check: the send-permission filter answers the key's own 406 reason when the key is unusable, so a collector can tell "server up, key bad" from "cannot reach".
+The dual-purpose pre-flight; the Key header decides which half is being probed. A KEYLESS call is the liveness probe: the Docker healthcheck, docker-compose and CI call this route without credentials and must keep getting a constant 200 — answering 406 here marked every deployed container unhealthy and kept Caddy from starting (review); it still carries the server marker, which is not authentication. A KEYED call is the auth check: the send-permission filter answers the key's own 406 reason when the key is unusable (expired, blocked, read-only/), so a collector can tell "server up, key bad" from "cannot reach".
 
 ### `POST /api/sensors/timespan`
 

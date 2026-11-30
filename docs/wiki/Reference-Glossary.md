@@ -32,8 +32,8 @@ Words HSM uses, in alphabetical order. The main ones are explained with examples
 | Mute | Stops a sensor's messages for a while; its values are still stored. |
 | Node | A level of the tree inside a product, created from the paths of values. |
 | Path | Where a sensor sits inside its product, levels separated by `/`. |
-| Product | The root of a sensor tree: usually one application, service or machine. |
 | Probe | The HSM Linux probe: a service that reports the Debian host it runs on. |
+| Product | The root of a sensor tree: usually one application, service or machine. |
 | Sealed history | Closed weeks of history rewritten into a compact form. |
 | Self-monitoring | The server reporting its own state, in the product HSM Server Monitoring. |
 | Sensor | One stream of values of one type, at the end of a path. |
