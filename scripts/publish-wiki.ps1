@@ -49,12 +49,13 @@ function Write-Text([string]$path, [string]$text) {
     [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding($false)))
 }
 
-$repoRoot = (& git rev-parse --show-toplevel).Trim()
-if ($LASTEXITCODE -ne 0) { throw "Run this script inside the HSM repository." }
-Set-Location $repoRoot
+$repoRoot = & git rev-parse --show-toplevel
+if ($LASTEXITCODE -ne 0 -or -not $repoRoot) { throw "Run this script inside the HSM repository." }
+Set-Location $repoRoot.Trim()
 
-$sha = (& git rev-parse --short "$Ref^{commit}").Trim()
-if ($LASTEXITCODE -ne 0) { throw "Unknown ref '$Ref'. For origin/master run 'git fetch origin' first." }
+$sha = & git rev-parse --verify --quiet --short "$Ref^{commit}"
+if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "Unknown ref '$Ref'. For origin/master run 'git fetch origin' first." }
+$sha = $sha.Trim()
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ("hsm-wiki-publish-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 $src = Join-Path $work "src"
