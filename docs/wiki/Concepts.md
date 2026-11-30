@@ -31,7 +31,7 @@ demo-shop                      <- product
 |---|---|
 | Value | One reading: the data, its time, a status and an optional comment. |
 | Sensor type | What a sensor holds: boolean, integer, double, string, time span, version, rate, file, or a bar (the minimum, maximum, mean and count of many values over a period). A sensor keeps its type: a value of another type sent to its path is not stored. |
-| Status | `Ok` or `Error`. A source may send it with a value; an alert may set it. The status of a sensor shows on every node above it. |
+| Status | `Ok`, `Error`, `Warning` or `OffTime`. A source may send one with a value; an alert may set `Error`. `OffTime` marks a sensor switched off by schedule. The worst status of a sensor shows on every node above it. |
 | History | All stored values of a sensor. New products keep it for 3 months by default. |
 
 ## Credentials
