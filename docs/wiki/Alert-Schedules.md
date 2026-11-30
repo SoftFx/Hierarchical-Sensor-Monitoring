@@ -62,7 +62,7 @@ you save, and names the problem.
 
 ## How a rule behaves outside working hours
 
-- A value rule ignores values that arrive outside the hours.
+- A value rule ignores values whose time falls outside the hours, also when they arrive later.
 - A silence rule stays quiet. If the sensor is still silent when the next window opens, it fires
   then.
 - The schedule's page lists the sensors whose rules use it.
