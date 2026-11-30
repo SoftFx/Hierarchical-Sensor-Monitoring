@@ -1,0 +1,202 @@
+# Initiative: Rebuild the HSM wiki for external users and AI agents
+
+> Owner: shared | Last reviewed: 2026-11-30 | Status: wave 1 written and checked, not published | Canonical: yes
+
+## Problem
+
+The public wiki grew page by page alongside the code. Explanations, instructions and reference are
+mixed on one page, and hand-copied reference facts drift from the code: while writing the new README
+(PR #1971) three errors were found that would mislead a newcomer or an AI agent — the NuGet package
+name, the menu path for changing the password, and the type format of a batch send.
+
+The readers are now external users, and the first reader of a page is often an AI agent that sets
+HSM up or works with it for a person.
+
+## Goals
+
+- A wiki organised around the reader's tasks, written from scratch and checked against the code.
+- Every page answers one question, with the answer in its first lines.
+- Every instruction says what the reader should see after each step and how to check it.
+- Reference that can be produced from the code is produced from the code.
+- Pages state the server version they apply to.
+
+## Non-Goals
+
+- Internal design documentation: that stays in `aicontext/`, `docs/decisions/` and `docs/initiatives/`.
+- A second language. The wiki is English only.
+- Rewriting the existing wiki page by page. The new wiki is written from scratch; old pages are
+  retired when the new ones replace them.
+
+## Current Behavior
+
+- The README (PR #1971) and `AGENT-SETUP.md` were rewritten for external users and AI agents.
+- The existing wiki source lives in `wiki-git/`; it is not used as a source for the new pages.
+
+## Proposed Direction
+
+### Principles
+
+1. **Four kinds of pages, never mixed:** Learn (a guided path to a result), How-to (one task per
+   page), Reference (exact facts), Concepts (how it works).
+2. **One page answers one question.** The answer comes first, then steps and details.
+3. **Every step has an expected result and a check.**
+4. **Reference is generated from the code** where possible: the management API (swagger), MCP tools,
+   alert message variables, sensor types, server settings.
+5. **Every page states the server version it applies to.**
+6. **The source lives in the repository** (`docs/wiki/`), goes through PRs and review, and is
+   published to the GitHub wiki. Page files use GitHub wiki names (`Page-Name.md`) and wiki-style
+   links (`[text](Page-Name)`), so the folder can be pushed to the wiki as is.
+7. **Written for AI agents first, people second:** meaning lives in text, never only in images;
+   commands are complete and copyable; placeholders look the same everywhere (`<HSM_DOMAIN>`);
+   steps only a person can do are marked **USER**; no hidden instructions.
+
+### Page template
+
+```text
+# <Task or question>
+For: <role> · Applies to: server <version>+ · Before you start: ...
+<The answer in one to three sentences>
+## Steps — numbered, each with its expected result
+## Check — how to confirm it works
+## If it fails — common errors and what to do
+## See also
+```
+
+### Structure
+
+**1. Start**
+
+| Page | Content | Wave |
+|---|---|---|
+| Home | What HSM is; routes by role: administrator, developer, automation | 1 |
+| Concepts | Product, node, sensor, path, value, status, access key, API token, alert, chat, folder | 1 |
+| Tutorial: First Alert | Server → product → value → rule → message in Telegram | 1 |
+| Set Up With an AI Agent | `AGENT-SETUP.md` and what the person does | 3 |
+
+**2. Run the server** (administrator)
+
+| Page | Content | Wave |
+|---|---|---|
+| Install | Docker Compose and certificate modes | 1 |
+| Upgrade and Roll Back | Updating, rolling back, what to read before an update | 3 |
+| Users, Roles and SSO | Viewer, Manager, administrator; OpenID Connect | 3 |
+| Security Checklist | Default password, tokens, keys, network | 1 |
+| Storage and Retention | History period, sealed history, disk use | 3 |
+| Backups and Restore | Backups and restore | 3 |
+| Self-Monitoring | The HSM Server Monitoring product | 3 |
+| Troubleshooting | Health check, certificates, logs, common errors | 1 |
+
+**3. Send data** (developer and integrator)
+
+| Page | Content | Wave |
+|---|---|---|
+| Choose a Source | Choice table: agent, probe, libraries, REST | 1 |
+| Windows Agent | Install, configure, update, remove | 1 |
+| Linux Probe | The same for Debian | 1 |
+| .NET Collector Quick Start | The first lines of code | 1 |
+| .NET Collector Sensors | Sensor types and default sensors | 3 |
+| .NET Collector Lifecycle and Diagnostics | Start and stop, queues, collector logs | 3 |
+| C++ Collector | vcpkg, C ABI, RAII wrapper | 3 |
+| Table Sensors | Table sensors | 3 |
+| Large Files and Dumps | Large files and dumps | 3 |
+| Sensor Paths, Moves and Aliases | Renaming and moving without losing history | 3 |
+
+**4. Alerts and notifications**
+
+| Page | Content | Wave |
+|---|---|---|
+| How Alerts Work | Evaluation, statuses, silence, confirmation, repeat | 1 |
+| Value Rules | Rules on values | 3 |
+| Silence Rules | TTL rules | 3 |
+| Alert Templates | One rule for many sensors | 3 |
+| Alert Schedules | Working hours, YAML | 3 |
+| Mute | Muting a sensor | 3 |
+| Chats | Telegram, Slack, Mattermost | 1 |
+| Alert Cookbook | Ready recipes: service silent, CPU high for 10 minutes, errors grow, disk running out | 3 |
+
+**5. Look at data**
+
+| Page | Content | Wave |
+|---|---|---|
+| Web UI Tour | Tree, sensor page, product page, journal | 3 |
+| Dashboards | Built-in dashboards | 3 |
+| Grafana | Grafana data source | 3 |
+| Export History | CSV export | 3 |
+
+**6. Automate** (scripts and AI agents)
+
+| Page | Content | Wave |
+|---|---|---|
+| API Tokens | Creating, rights, read-only, revoking | 3 |
+| Management API Guide | Principles, paging, dry run, errors; link to swagger | 3 |
+| Connect an MCP Client | Configuration for common MCP clients | 1 |
+| Agent Recipes | Investigate an incident, install agents on many machines, set alerts for a product, roll back a change | 3 |
+| Journal and Rollback | The change journal and rollback | 3 |
+
+**7. Reference** (generated or checked against the code)
+
+| Page | Content | Wave |
+|---|---|---|
+| Sensor API | Data ingestion endpoints | 2 |
+| Management API | Generated from swagger | 2 |
+| MCP Tools | Generated from the code | 2 |
+| Sensor Types and Statuses | Types and statuses | 2 |
+| Alert Conditions and Message Variables | Conditions and template variables | 2 |
+| Server Configuration | Every `appsettings` section | 2 |
+| Limits and Defaults | Batch size, history period, token quotas | 2 |
+| Ports and Endpoints | Ports and addresses | 2 |
+| Version Compatibility | Which server, collector and agent versions work together | 2 |
+| Glossary | Terms | 2 |
+
+**8. For contributors** — architecture, build, tests, releases: short pages that point to
+`aicontext/` without repeating it. Wave 3.
+
+## Work Breakdown
+
+| Step | Scope | Notes |
+|---|---|---|
+| 1 | Wave 1: the 13 pages the README needs | `docs/wiki/`, facts checked against the code |
+| 2 | Publishing `docs/wiki/` to the GitHub wiki | A CI step or a script; decide with the team |
+| 3 | Wave 2: reference generated from the code | A script and a CI check per generated page |
+| 4 | Wave 3: the remaining pages | |
+| 5 | Retire the old pages | Remove or redirect; decide with the team |
+
+## Wave 1 verification (2026-11-30)
+
+Checked on throwaway servers and containers, not on a shared stand:
+
+| Page | How it was checked |
+|---|---|
+| Install | Fresh Docker Compose install from the published `docker-compose.yml` and `.env.example` (images `latest` = server 3.46.0, `hsm-caddy:2.11.4-9`), `self-signed` mode on spare ports; folders, health, certificate issuer, `testConnection` |
+| Security Checklist, Tutorial | Web UI: password change under Configuration → Users (the old password stops working), Add product, Add folder with a product, Access keys copy, folder Chats tab; management API calls of the tutorial, the rule fires and sets `Error` |
+| .NET Collector Quick Start | `dotnet add package` installs 3.5.0; the page's code built for net8.0 and ran against the server; sensors appeared |
+| Windows Agent | One-time link (second use 404), bundle contents, `config.json`, the untrusted-certificate setting baked into a new bundle; the agent ran with `--console` and its own config (the machine runs its own HSMAgent service, so the install script was not run) |
+| Linux Probe | Debian 13 amd64 container with systemd: CA install, `install.sh`, `uninstall.sh`; the probe binary connected and registered its sensors |
+| Connect an MCP Client | Claude Code command and `.mcp.json` format checked against the Claude Code docs; VS Code against its docs (the Copilot native format); Cursor's MCP docs could not be reached, so Cursor has no section |
+| Troubleshooting, Concepts, How Alerts Work, Chats | Status codes and behaviours on a server built from master on 2026-11-27 (3.44 label) and 3.46.0 |
+
+Not checked: Telegram end to end (needs a real bot), Slack and Mattermost webhooks, the Windows
+install script and service, `systemctl` start of the probe (a container cannot provide
+`LoadCredential=`).
+
+## Decisions
+
+- Source in the repository, published to the GitHub wiki (2026-11-27, proposed; publishing method open).
+- English only (2026-11-27).
+
+## Open Questions
+
+- How `docs/wiki/` reaches the GitHub wiki: a CI job on `master`, or a manual script.
+- Old pages: delete, or keep a short page that points to the new one.
+- Generating reference from the code needs a script and a CI step: agree on it with the team.
+
+## Risks
+
+- Two wikis exist side by side until the old pages are retired; readers may land on an outdated page.
+- Hand-written pages drift from the code; waves 2 and 3 reduce that, review of each PR catches the rest.
+
+## Verification
+
+- Every fact on a page is checked against the code on `master` or on a live server.
+- Every command is run on a throwaway server where possible; what was not run is listed in the PR.
+- All links resolve after publishing.
