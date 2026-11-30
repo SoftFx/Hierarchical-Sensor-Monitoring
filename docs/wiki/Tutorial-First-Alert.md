@@ -55,10 +55,8 @@ message to you.
 
 ## 7. Add the alert
 
-The simplest way is the web UI: open the sensor `room/temperature`, choose the pencil next to its
-name, and add an alert: **Value > 30**, send a notification to your chat.
-
-The same with the management API, which is also what an AI agent would do:
+You can add it on the sensor's page in the web UI. The steps below use the management API instead:
+they are exact, and they are what an AI agent would do.
 
 1. Open the menu under your user name, choose **Personal tokens**, create a token, and save it in a
    file `hsm-auth.header` as one line: `Authorization: Bearer <API_TOKEN>`.

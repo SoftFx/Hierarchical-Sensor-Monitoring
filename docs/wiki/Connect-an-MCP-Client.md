@@ -18,12 +18,16 @@ included. A user with roles only on the products the agent needs is safer than a
 
 ## Claude Code
 
-Keep the token in an environment variable, so it never appears in a command or a file:
+Read the token into an environment variable without echoing it, so it stays out of the shell
+history:
 
 ```bash
-export HSM_API_TOKEN='<API_TOKEN>'
+read -rs HSM_API_TOKEN && export HSM_API_TOKEN
 claude mcp add --transport http hsm https://<HSM_DOMAIN>/mcp --header "Authorization: Bearer $HSM_API_TOKEN"
 ```
+
+Claude Code stores the header it is given, so the token ends up in its configuration. To keep it
+out of every file, use the project file below instead.
 
 ## A project file: Claude Code and VS Code
 

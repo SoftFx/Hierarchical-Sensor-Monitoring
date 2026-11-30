@@ -53,8 +53,8 @@ setting of the chat.
 ## Silence rules
 
 A silence rule (TTL in the API) fires when a sensor sends nothing for longer than its interval.
-It also fires again when the sensor recovers, with an Ok message. It can be set on a sensor, or on a
-product or a node so that every sensor under it inherits it.
+When the sensor sends again, the rule sends an Ok message. A silence rule is set on a sensor; a
+product or a node holds an inactivity period that a sensor's silence rule can inherit.
 
 With a schedule, a silence rule stays quiet outside working hours. If the sensor is still silent
 when the next working window opens, the rule fires then.
