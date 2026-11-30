@@ -9,26 +9,27 @@ messages to **chats**. Scripts and AI agents manage all of this with an **API to
 ## The tree
 
 ```text
-demo-shop                      <- product
-├── database                   <- node
-│   ├── connections            <- sensor
-│   └── query_time_ms          <- sensor
-└── api
-    └── error_count
+shop-team                      <- folder (groups products; not part of a path)
+└── demo-shop                  <- product
+    ├── database               <- node
+    │   ├── connections        <- sensor
+    │   └── query_time_ms      <- sensor
+    └── api
+        └── error_count
 ```
 
 | Term | Meaning |
 |---|---|
-| Product | The root of a tree: usually one application, service or machine. It owns its access keys and settings. |
+| Folder | A group of products. Folders carry chats, users and default settings for the products in them. A folder is not part of a path. |
+| Product | The root of a sensor tree: usually one application, service or machine. It owns its access keys and settings. |
 | Node | A level of the tree inside a product. Nodes appear on their own from the path of a value. |
 | Sensor | One stream of values of one type, at the end of a path. |
-| Path | Where a sensor sits inside its product, levels separated by `/`: `database/query_time_ms`. The first value sent to a new path creates the sensor and the nodes above it. |
-| Folder | A group of products. Folders carry chats, users and default settings for the products in them. A folder is not part of a path. |
 
 ## Values
 
 | Term | Meaning |
 |---|---|
+| Path | Where a value goes: the sensor's place inside its product, levels separated by `/`, such as `database/query_time_ms`. The first value sent to a new path creates the sensor and the nodes above it. |
 | Value | One reading: the data, its time, a status and an optional comment. |
 | Sensor type | What a sensor holds: boolean, integer, double, string, time span, version, rate, file, or a bar (the minimum, maximum, mean and count of many values over a period). A sensor keeps its type: a value of another type sent to its path is not stored. |
 | Status | `Ok`, `Error`, `Warning` or `OffTime`. A source may send one with a value; an alert may set `Error`. `OffTime` marks a sensor switched off by schedule. The worst status of a sensor shows on every node above it. |
