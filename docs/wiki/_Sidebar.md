@@ -27,6 +27,10 @@
 
 **Automate**
 - [Connect an MCP Client](Connect-an-MCP-Client)
+- [API Tokens](API-Tokens)
+- [Management API Guide](Management-API-Guide)
+- [Agent Recipes](Agent-Recipes)
+- [Journal and Rollback](Journal-and-Rollback)
 
 **Reference**
 - [Sensor API](Reference-Sensor-API)
