@@ -45,11 +45,3 @@ New here? Read [Concepts](Concepts), then follow [Tutorial: Getting Started](Tut
 |---|---|
 | Connect Claude Code, VS Code or another MCP client | [Connect an MCP Client](Connect-an-MCP-Client) |
 | Call the API from your own code | `https://<HSM_DOMAIN>/api/swagger` on your server |
-
-## How these pages are written
-
-- Every page answers one question, and the answer comes first.
-- Every step says what you should see, and every task ends with a check.
-- `<HSM_DOMAIN>`, `<ACCESS_KEY>` and similar words in angle brackets are placeholders: replace them
-  with your own values.
-- Steps marked **USER** must be done by a person, not by an AI agent.
