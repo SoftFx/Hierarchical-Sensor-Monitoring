@@ -5,14 +5,14 @@ machines send values to it over HTTPS; HSM keeps the history as a tree of sensor
 web UI, and sends a message to Telegram, Slack or Mattermost when a value crosses your rule or stops
 arriving. Scripts and AI agents manage it through the REST API or the built-in MCP server.
 
-New here? Read [Concepts](Concepts), then follow [Tutorial: First Alert](Tutorial-First-Alert).
+New here? Read [Concepts](Concepts), then follow [Tutorial: Getting Started](Tutorial-Getting-Started).
 
 ## Find your path
 
 | You want to | Start with |
 |---|---|
 | Understand the words HSM uses | [Concepts](Concepts) |
-| Get from nothing to a first alert | [Tutorial: First Alert](Tutorial-First-Alert) |
+| Install HSM and try its main features step by step | [Tutorial: Getting Started](Tutorial-Getting-Started) |
 | Let an AI agent set HSM up | [AGENT-SETUP.md](https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/AGENT-SETUP.md) |
 
 **Run the server** (administrator)

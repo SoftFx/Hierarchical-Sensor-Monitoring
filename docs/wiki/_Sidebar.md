@@ -2,7 +2,7 @@
 
 **Start**
 - [Concepts](Concepts)
-- [Tutorial: First Alert](Tutorial-First-Alert)
+- [Tutorial: Getting Started](Tutorial-Getting-Started)
 
 **Run the server**
 - [Install](Install)

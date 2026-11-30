@@ -70,4 +70,4 @@ let alerts use the destination **From parent**. See [How Alerts Work](How-Alerts
 ## See also
 
 - [How Alerts Work](How-Alerts-Work)
-- [Tutorial: First Alert](Tutorial-First-Alert)
+- [Tutorial: Getting Started](Tutorial-Getting-Started)

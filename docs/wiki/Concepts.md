@@ -79,5 +79,5 @@ See [How Alerts Work](How-Alerts-Work).
 
 ## See also
 
-- [Tutorial: First Alert](Tutorial-First-Alert)
+- [Tutorial: Getting Started](Tutorial-Getting-Started)
 - [Choose a Source](Choose-a-Source)

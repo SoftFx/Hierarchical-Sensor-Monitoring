@@ -100,4 +100,4 @@ More in [Troubleshooting](Troubleshooting).
 
 - [Security Checklist](Security-Checklist)
 - [Choose a Source](Choose-a-Source)
-- [Tutorial: First Alert](Tutorial-First-Alert)
+- [Tutorial: Getting Started](Tutorial-Getting-Started)

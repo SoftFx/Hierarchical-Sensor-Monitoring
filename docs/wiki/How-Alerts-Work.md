@@ -92,5 +92,5 @@ path and the value. The editor lists every variable it supports.
 ## See also
 
 - [Chats](Chats)
-- [Tutorial: First Alert](Tutorial-First-Alert)
+- [Tutorial: Getting Started](Tutorial-Getting-Started)
 - [Concepts](Concepts)
