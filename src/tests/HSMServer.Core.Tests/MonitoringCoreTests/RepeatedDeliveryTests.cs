@@ -15,9 +15,6 @@ using HSMServer.Core.TableOfChanges;
 using HSMServer.Core.Tests.Infrastructure;
 using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
 using HSMServer.Core.Tests.TreeValuesCacheTests.Fixture;
-using NLog;
-using NLog.Config;
-using NLog.Targets;
 using Xunit;
 
 namespace HSMServer.Core.Tests.MonitoringCoreTests
@@ -367,37 +364,6 @@ namespace HSMServer.Core.Tests.MonitoringCoreTests
                 values.Add(_formatter.Deserialize(bytes));
 
             return values.OrderBy(v => v.Time).ToList();
-        }
-
-        // A Warn+ rule for the TreeValuesCache logger beside whatever is configured; keeps the lines about this
-        // test's sensor.
-        private sealed class WarnCapture : IDisposable
-        {
-            private readonly string _path;
-            private readonly MemoryTarget _memory = new() { Layout = "${message}" };
-            private readonly LoggingRule _rule;
-            private readonly LoggingConfiguration _config;
-
-            public WarnCapture(string path)
-            {
-                _path = path;
-                _config = LogManager.Configuration ?? new LoggingConfiguration();
-                _rule = new LoggingRule("TreeValuesCache", NLog.LogLevel.Warn, _memory);
-                _config.LoggingRules.Add(_rule);
-
-                if (LogManager.Configuration is null)
-                    LogManager.Configuration = _config;
-                else
-                    LogManager.ReconfigExistingLoggers();
-            }
-
-            public List<string> Lines => _memory.Logs.Where(l => l.Contains($"'{_path}'")).ToList();
-
-            public void Dispose()
-            {
-                _config.LoggingRules.Remove(_rule);
-                LogManager.ReconfigExistingLoggers();
-            }
         }
     }
 }

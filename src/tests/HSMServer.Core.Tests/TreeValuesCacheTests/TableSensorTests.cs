@@ -144,7 +144,10 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             foreach (var type in new[] { SensorType.Integer, SensorType.Double, SensorType.String })
             {
                 var value = SensorValuesFactory.BuildSensorValue(type, path, DateTime.UtcNow);
-                await _valuesCache.AddSensorValueAsync(_fixture.Key, _fixture.Product, value);
+
+                // Refused to its sender as well (#1991): a table sensor has no values.
+                var result = await _valuesCache.AddSensorValueAsync(_fixture.Key, _fixture.Product, value);
+                Assert.Equal($"sensor \"{path}\" is Table, a value of type {type} is refused", result.Error);
             }
 
             Assert.Same(sensor, GetSensor(path));

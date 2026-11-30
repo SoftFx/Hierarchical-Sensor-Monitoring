@@ -255,6 +255,37 @@ namespace HSMServer.Core.Tests.SensorApi
             Assert.Equal(HttpStatusCode.NotAcceptable, overFile.Status);
         }
 
+        // #1991: a value of another type than the sensor at its path is refused to its sender. As on /list it is an
+        // entry of the ack under its path, beside a value the server stores; and it is not counted as accepted.
+        [Fact]
+        public async Task AValueOfAnotherType_IsAnEntryOfTheAck_AsOnTheListRoute_AndIsNotCountedAsAccepted()
+        {
+            await using var host = await StartHost();
+            using var socket = await OpenAsync(host);
+            var id = host.Registry.GetSessions().Single().Id.ToString("N")[..8];
+
+            const string path = "wrongType/session";
+            var seeded = await PostAsync(host, "list", $"[{{\"Type\":2,\"Value\":2.5,\"Comment\":null,\"Time\":\"{DateTime.UtcNow:O}\",\"Status\":1,\"Key\":null,\"Path\":\"{path}\"}}]", _key);
+            Assert.Equal(HttpStatusCode.OK, seeded.Status);
+
+            var batch = $"[{IntValue(path, 3)},{IntValue("wrongType/sessionNext", 4)}]";
+            var http = await PostAsync(host, "list", batch, _key);
+
+            await SendAsync(socket, $"{{\"id\":2,\"op\":\"list\",\"body\":{batch}}}");
+            var ack = await ReceiveAsync(socket);
+
+            Assert.Equal(200, (int)ack["status"]);
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse(http.Body), ack["body"]), $"HTTP answered {http.Body}, the session {ack["body"]?.ToJsonString()}");
+            Assert.Equal("sensor \"wrongType/session\" is Double, a value of type Integer is refused", (string)ack["body"][path]);
+            Assert.Single(ack["body"].AsObject());
+
+            // Only the value the server stored was accepted.
+            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, Deadline());
+
+            await TestWait.UntilAsync(() => host.Log.Matching($"Collector session {id} closed after ").Length == 1, $"the close line of {id}:{Environment.NewLine}{host.Log.Dump()}");
+            Assert.Contains("values accepted 1, requests refused 0", Assert.Single(host.Log.Matching($"Collector session {id} closed after ")).Message);
+        }
+
         // --- directive push (#1660 step 5) ---
 
         // A directive-aware agent states X-Agent-Version. Right after the hello its session gets
