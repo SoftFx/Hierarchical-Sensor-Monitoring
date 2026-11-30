@@ -37,6 +37,10 @@ New here? Read [Concepts](Concepts), then follow [Tutorial: Getting Started](Tut
 | You want to | Page |
 |---|---|
 | Understand when and how an alert fires | [How Alerts Work](How-Alerts-Work) |
+| Copy a ready rule for a common case | [Alert Cookbook](Alert-Cookbook) |
+| Alert on a value, or on a sensor that went silent | [Value Rules](Value-Rules), [Silence Rules](Silence-Rules) |
+| Put the same rule on many sensors | [Alert Templates](Alert-Templates) |
+| Keep alerts quiet at night or while you work | [Alert Schedules](Alert-Schedules), [Mute](Mute) |
 | Receive alerts in Telegram, Slack or Mattermost | [Chats](Chats) |
 
 **Automate**
