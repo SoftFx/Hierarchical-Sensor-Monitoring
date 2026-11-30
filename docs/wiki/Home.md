@@ -48,7 +48,10 @@ New here? Read [Concepts](Concepts), then follow [Tutorial: Getting Started](Tut
 | You want to | Page |
 |---|---|
 | Connect Claude Code, VS Code or another MCP client | [Connect an MCP Client](Connect-an-MCP-Client) |
-| Call the API from your own code | [Management API](Reference-Management-API) |
+| Create, rotate or revoke an API token | [API Tokens](API-Tokens) |
+| Call the API from your own code | [Management API Guide](Management-API-Guide), [Management API](Reference-Management-API) |
+| Give an AI agent ready tasks | [Agent Recipes](Agent-Recipes) |
+| See who changed what, and undo it | [Journal and Rollback](Journal-and-Rollback) |
 
 **Look something up**
 
