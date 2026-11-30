@@ -1,7 +1,5 @@
 # Windows Agent
 
-For: administrator · Applies to: server 3.46+, HSM Agent 0.6+
-
 The HSM Agent is a Windows service that reports the machine it runs on: CPU, memory, disks, network
 and its own state. You download a ready bundle for a product from the web UI, run one script as
 Administrator, and the machine appears in the product's tree. It needs no .NET.

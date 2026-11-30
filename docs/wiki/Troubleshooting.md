@@ -1,7 +1,5 @@
 # Troubleshooting
 
-For: administrator, developer · Applies to: server 3.46+
-
 Find the symptom below. Every answer starts with where to look.
 
 ## Where to look

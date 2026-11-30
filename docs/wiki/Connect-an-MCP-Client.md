@@ -1,7 +1,5 @@
 # Connect an MCP Client
 
-For: anyone using an AI agent with HSM · Applies to: server 3.46+
-
 HSM has a built-in MCP server at `https://<HSM_DOMAIN>/mcp` (Streamable HTTP). An MCP client
 connects to it with an API token in the `Authorization` header. The agent can then read the sensor
 tree and history and manage alerts, chats and keys with the rights of the token's owner.

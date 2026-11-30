@@ -1,7 +1,5 @@
 # Security Checklist
 
-For: administrator · Applies to: server 3.46+
-
 Do the first item before anyone else can reach the server. The rest keeps the access you hand out
 as small as the work needs.
 

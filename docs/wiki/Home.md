@@ -1,7 +1,5 @@
 # HSM documentation
 
-For: everyone · Applies to: server 3.46+
-
 HSM (Hierarchical Sensor Monitoring) is a monitoring server you run yourself. Your applications and
 machines send values to it over HTTPS; HSM keeps the history as a tree of sensors, shows it in a
 web UI, and sends a message to Telegram, Slack or Mattermost when a value crosses your rule or stops
@@ -55,4 +53,3 @@ New here? Read [Concepts](Concepts), then follow [Tutorial: First Alert](Tutoria
 - `<HSM_DOMAIN>`, `<ACCESS_KEY>` and similar words in angle brackets are placeholders: replace them
   with your own values.
 - Steps marked **USER** must be done by a person, not by an AI agent.
-- Each page states the server version it was checked against.

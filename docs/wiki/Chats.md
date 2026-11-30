@@ -1,7 +1,5 @@
 # Chats
 
-For: administrator, product manager · Applies to: server 3.46+
-
 A chat is where alert messages go: a Telegram chat, a Slack channel or a Mattermost channel. One HSM
 chat can carry all three at once. Chats are connected to folders, and an alert can send to a chat of
 its product's folder, or to a chat connected to no folder at all.
