@@ -1,7 +1,5 @@
 # Tutorial: First Alert
 
-For: anyone new to HSM · Applies to: server 3.46+ · Time: about 30 minutes
-
 You will install HSM, send a temperature value from the command line, and get a Telegram message
 when the temperature goes above 30.
 

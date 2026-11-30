@@ -1,7 +1,5 @@
 # Concepts
 
-For: everyone · Applies to: server 3.46+
-
 HSM stores **values** of **sensors**. Sensors live in a tree inside a **product**. A source sends
 values with an **access key**; HSM checks each value against the sensor's **alerts** and sends
 messages to **chats**. Scripts and AI agents manage all of this with an **API token**.

@@ -18,7 +18,6 @@ HSM up or works with it for a person.
 - Every page answers one question, with the answer in its first lines.
 - Every instruction says what the reader should see after each step and how to check it.
 - Reference that can be produced from the code is produced from the code.
-- Pages state the server version they apply to.
 
 ## Non-Goals
 
@@ -42,7 +41,8 @@ HSM up or works with it for a person.
 3. **Every step has an expected result and a check.**
 4. **Reference is generated from the code** where possible: the management API (swagger), MCP tools,
    alert message variables, sensor types, server settings.
-5. **Every page states the server version it applies to.**
+5. **No version or reading-time header on pages** (decided 2026-11-30): versions change with every
+   release. A fact that holds only from some version says so in the sentence where it matters.
 6. **The source lives in the repository** (`docs/wiki/`), goes through PRs and review, and is
    published to the GitHub wiki. Page files use GitHub wiki names (`Page-Name.md`) and wiki-style
    links (`[text](Page-Name)`), so the folder can be pushed to the wiki as is.
@@ -54,7 +54,7 @@ HSM up or works with it for a person.
 
 ```text
 # <Task or question>
-For: <role> · Applies to: server <version>+ · Before you start: ...
+Before you start: ...
 <The answer in one to three sentences>
 ## Steps — numbered, each with its expected result
 ## Check — how to confirm it works

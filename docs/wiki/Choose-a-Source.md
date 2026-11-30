@@ -1,7 +1,5 @@
 # Choose a Source
 
-For: developer, integrator · Applies to: server 3.46+
-
 Pick by what you want to watch: a whole machine, your own application, or a script.
 
 | You want to watch | Use | You need | Page |

@@ -1,7 +1,5 @@
 # How Alerts Work
 
-For: everyone who sets up alerts · Applies to: server 3.46+
-
 An alert is a rule on one sensor. HSM checks it on every new value. When its conditions are true, it
 can send a message to chats, show an icon on the sensor and set the sensor's status to `Error`. A
 silence rule is checked by time instead: it fires when no value arrives for longer than its interval.

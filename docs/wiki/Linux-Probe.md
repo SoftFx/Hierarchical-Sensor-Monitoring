@@ -1,7 +1,5 @@
 # Linux Probe
 
-For: administrator · Applies to: server 3.46+, Linux probe 0.13+
-
 The HSM Linux probe is a systemd service that reports the Debian host it runs on: CPU, memory,
 disks, network and its Docker containers. You download a ready bundle for a product from the web UI,
 run one script as root, and the host appears in the product's tree. One product holds one host.

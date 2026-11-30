@@ -1,7 +1,5 @@
 # .NET Collector Quick Start
 
-For: .NET developer · Applies to: server 3.46+, HSMDataCollector 3.5+
-
 HSMDataCollector is a NuGet library your application uses to send its own values to HSM, and
 optionally the CPU, memory and disk of its machine and process. It queues values and sends them in
 batches in the background; a failure to send never throws into your code.

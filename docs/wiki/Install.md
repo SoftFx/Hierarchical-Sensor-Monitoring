@@ -1,7 +1,5 @@
 # Install
 
-For: administrator · Applies to: server 3.46+
-
 HSM runs with Docker Compose: the HSM server and a Caddy proxy that handles HTTPS and the certificate.
 You download two files, set the host name and the certificate mode, and start the stack.
 
