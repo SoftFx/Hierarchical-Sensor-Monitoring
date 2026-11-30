@@ -509,7 +509,7 @@ The list your client receives from the server is authoritative; it may be newer 
 
 ### `rollback_journal_record`
 
-*Changes data.* Rolls back a journal record's request (its undo group): compensating writes replayed in reverse order through the same write gates — every write of the SAME request is undone together. Requires an ADMIN token owner. Refuses with a per-entity diff when an entity changed after the write recorded it, unless force is set. dryRun reports conflicts and the restore plan without applying anything. The rollback itself is journaled — its record is the redo handle. Restores configuration only: notifications sent, alerts fired and sensor history are untouched.
+*Changes data.* Rolls back a journal record's request (its undo group): compensating writes replayed in reverse order through the same write gates — every write of the SAME request is undone together. Requires an ADMIN token owner (Manager tokens are denied). Refuses with a per-entity diff when an entity changed after the write recorded it, unless force is set. dryRun reports conflicts and the restore plan without applying anything. The rollback itself is journaled — its record is the redo handle. Restores configuration only: notifications sent, alerts fired and sensor history are untouched.
 
 | Parameter | Type | Required | Meaning |
 |---|---|---|---|
