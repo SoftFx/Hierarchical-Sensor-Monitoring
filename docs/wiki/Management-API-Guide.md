@@ -7,11 +7,12 @@ behaves; every endpoint is listed in [Management API](Reference-Management-API).
 **Before you start:** an [API token](API-Tokens), kept in a header file for curl:
 
 ```bash
-printf 'Authorization: Bearer %s\n' "$HSM_API_TOKEN" > hsm-auth.header
+(umask 077; printf 'Authorization: Bearer %s\n' "$HSM_API_TOKEN" > hsm-auth.header)
 curl -s -H @hsm-auth.header https://<HSM_DOMAIN>/api/v1/products
 ```
 
-You should see: a JSON page of products.
+You should see: a JSON page of products. The file can be read only by you; delete it when you are
+done.
 
 ## Requests
 
