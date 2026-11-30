@@ -91,6 +91,8 @@ path and the value. The editor lists every variable it supports.
 
 ## See also
 
+- [Value Rules](Value-Rules), [Silence Rules](Silence-Rules), [Alert Templates](Alert-Templates)
+- [Alert Schedules](Alert-Schedules), [Mute](Mute), [Alert Cookbook](Alert-Cookbook)
 - [Chats](Chats)
 - [Tutorial: Getting Started](Tutorial-Getting-Started)
 - [Concepts](Concepts)

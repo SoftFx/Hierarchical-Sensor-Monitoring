@@ -17,6 +17,12 @@
 
 **Alerts**
 - [How Alerts Work](How-Alerts-Work)
+- [Value Rules](Value-Rules)
+- [Silence Rules](Silence-Rules)
+- [Alert Templates](Alert-Templates)
+- [Alert Schedules](Alert-Schedules)
+- [Mute](Mute)
+- [Alert Cookbook](Alert-Cookbook)
 - [Chats](Chats)
 
 **Automate**
