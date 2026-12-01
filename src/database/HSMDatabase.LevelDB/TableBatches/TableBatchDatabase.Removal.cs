@@ -221,7 +221,11 @@ namespace HSMDatabase.LevelDB.TableBatches
             try
             {
                 Checkpoint?.Invoke("product-renaming");
-                Directory.Move(folder, aside);
+
+                // Retried: right after the product's databases closed, another process (a file watcher or a scanner reading what
+                // was just written) holds a file or a folder of the product's for a moment, and on Windows a folder with an open
+                // handle in it is not renamed (#1998).
+                DurableFile.MoveFolder(folder, aside, _pause);
                 DurableFile.SyncDirectory(_root, strict: true);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

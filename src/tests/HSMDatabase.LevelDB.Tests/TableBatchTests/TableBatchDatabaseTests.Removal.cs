@@ -1,5 +1,9 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using HSMDatabase.AccessManager.TableBatches;
+using HSMDatabase.LevelDB.Sealed;
 using HSMDatabase.LevelDB.TableBatches;
+using Microsoft.Win32.SafeHandles;
 using Xunit;
 
 namespace HSMDatabase.LevelDB.Tests.TableBatchTests
@@ -231,6 +235,137 @@ namespace HSMDatabase.LevelDB.Tests.TableBatchTests
             Assert.Equal(0, store.OpenDatabases);
         }
 
+        // #1998: right after the databases of a removed product closed, a file watcher or a scanner of the machine holds a
+        // file or a folder of the product's folder for a moment, and on Windows a folder is not renamed while any handle in it
+        // is open, whatever it shares. The rename is retried as DurableFile.Rename is (#1883); the pause seam lets the holder
+        // let go at a known attempt, so nothing here depends on the clock. Linux renames a folder over open handles and
+        // retries nothing: the tests are skipped there.
+        [OnlyOnWindowsTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void A_removed_products_folder_that_another_process_holds_a_file_or_a_folder_of_is_renamed_once_it_lets_go(bool folderHeld)
+        {
+            // The pause seam is the store's for the retries of an open too: one in the setup is slept as it would be, not counted.
+            var removing = false;
+            SafeFileHandle holder = null;
+            var pauses = 0;
+            var store = Open(pause: pause =>
+            {
+                if (!removing)
+                {
+                    Thread.Sleep(pause);
+                    return;
+                }
+
+                pauses++;
+
+                if (pauses == 2)
+                    holder.Dispose();
+                else if (pauses > 2)
+                    Thread.Sleep(pause);
+            });
+
+            store.WriteHour(_product, Commit(Week0), TwoParts());
+
+            var folder = Path.Combine(_root, TableBatchDatabase.FolderName, _product.ToString("N"));
+            var hours = Path.Combine(folder, TableBatchDatabase.HoursName);
+
+            using (holder = HoldAsAWatcherDoes(folderHeld ? hours : Path.Combine(hours, "CURRENT")))
+            {
+                var failures = store.Statistics.WriteFailures;
+                removing = true;
+                store.RemoveProduct(_product);
+
+                Assert.False(Directory.Exists(folder));
+                Assert.Empty(Directory.GetDirectories(Path.GetDirectoryName(folder), $"{_product:N}*"));
+                Assert.Empty(store.GetProducts());
+                Assert.Equal(0, store.OpenDatabases);
+
+                // The first two attempts failed while the holder had the folder; none is counted.
+                Assert.True(pauses >= 2, $"{pauses} pauses");
+                Assert.Equal(failures, store.Statistics.WriteFailures);
+            }
+        }
+
+        [OnlyOnWindowsFact]
+        public void A_removed_products_folder_held_past_the_last_retry_stays_under_its_name_is_counted_and_the_next_call_removes_it()
+        {
+            var pauses = new List<TimeSpan>();
+            var store = Open(pause: pauses.Add);
+            store.WriteHour(_product, Commit(Week0), TwoParts());
+
+            var folder = Path.Combine(_root, TableBatchDatabase.FolderName, _product.ToString("N"));
+            var failures = store.Statistics.WriteFailures;
+
+            using (HoldAsAWatcherDoes(Path.Combine(folder, TableBatchDatabase.HoursName)))
+            {
+                // Every pause from here is the removal's: an open's retry may have taken one before.
+                var before = pauses.Count;
+                var error = Assert.Throws<TableBatchStoreException>(() => store.RemoveProduct(_product));
+
+                // The error of the last attempt, past every pause.
+                Assert.StartsWith($"The folder of the removed product {_product} could not be renamed for its delete: " +
+                                  $"Could not rename {folder} to {folder}{TableBatchDatabase.RemovedFolderSuffix}", error.Message);
+                Assert.True(error.Message.EndsWith("(error 5)") || error.Message.EndsWith("(error 32)"), error.Message);
+                Assert.Equal(DurableFile.RenameRetryPauses, pauses.Skip(before));
+            }
+
+            Assert.Equal(failures + 1, store.Statistics.WriteFailures);
+
+            // The product's folder stays as it was, under its own name: still listed (the listing looks at folders), while a
+            // read finds nothing of the product in this run. The next call, as the pass of a later hour makes it, removes it.
+            Assert.True(Directory.Exists(folder));
+            Assert.Empty(Directory.GetDirectories(Path.GetDirectoryName(folder), $"{_product:N}{TableBatchDatabase.RemovedFolderSuffix}*"));
+            Assert.Equal([_product], store.GetProducts());
+            Assert.Empty(store.GetHours(_product));
+
+            store.RemoveProduct(_product);
+
+            Assert.False(Directory.Exists(folder));
+            Assert.Empty(store.GetProducts());
+            Assert.Equal(failures + 1, store.Statistics.WriteFailures);
+        }
+
+        // A handle that shares everything, as a file watcher or a scanner opens what it reads: a folder (FILE_FLAG_BACKUP_SEMANTICS,
+        // .NET has no option for it) or a file.
+        private static SafeFileHandle HoldAsAWatcherDoes(string path, bool folder = true)
+        {
+            var handle = CreateFileW(path, 0x80000000 /* GENERIC_READ */, 7 /* read, write and delete shared */, IntPtr.Zero, 3 /* OPEN_EXISTING */,
+                folder ? 0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */ : 0x80u /* FILE_ATTRIBUTE_NORMAL */, IntPtr.Zero);
+
+            if (handle.IsInvalid)
+            {
+                var error = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                throw new Win32Exception(error, path);
+            }
+
+            return handle;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
         private string RemovedPath() => Path.Combine(_root, TableBatchDatabase.FolderName, TableBatchDatabase.RemovedName);
+
+        private sealed class OnlyOnWindowsFactAttribute : FactAttribute
+        {
+            public OnlyOnWindowsFactAttribute()
+            {
+                if (!OperatingSystem.IsWindows())
+                    Skip = "Windows only: there a handle of a file or a folder in the product's folder blocks its rename; on Linux " +
+                           "rename(2) moves a folder over open handles, so the error this retry cures cannot be made";
+            }
+        }
+
+        private sealed class OnlyOnWindowsTheoryAttribute : TheoryAttribute
+        {
+            public OnlyOnWindowsTheoryAttribute()
+            {
+                if (!OperatingSystem.IsWindows())
+                    Skip = "Windows only: there a handle of a file or a folder in the product's folder blocks its rename; on Linux " +
+                           "rename(2) moves a folder over open handles, so the error this retry cures cannot be made";
+            }
+        }
     }
 }

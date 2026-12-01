@@ -12,6 +12,7 @@ namespace HSMDatabase.LevelDB.Tests.StorageTests
     // while one holds the source. Those two are retried after DurableFile.RenameRetryPauses; any other error is not; past the
     // retries the error of the last attempt is thrown as before. The pause seam makes the holder let go at a known attempt,
     // so nothing here depends on the clock. Linux replaces an open file and retries nothing: the tests are skipped there.
+    // The same for a folder (#1998): it is not moved while any handle of a file or of a folder in it is open.
     public sealed class DurableFileRenameTests : IDisposable
     {
         private readonly string _folder = Path.Combine(Path.GetTempPath(), $"hsm-durable-rename-{Guid.NewGuid():N}");
@@ -104,6 +105,73 @@ namespace HSMDatabase.LevelDB.Tests.StorageTests
             Assert.Empty(_pauses);
             Assert.Equal("old", File.ReadAllText(_target));
             Assert.Equal("new", File.ReadAllText(_temporary));
+        }
+
+        // #1998: a folder is not moved while any handle of a file or of a folder in it is open, whatever that handle shares; it
+        // fails with the same two errors and is retried as long. (The folder of a removed product's batches, right after its
+        // databases closed, under a file watcher of the machine.)
+        [OnlyOnWindowsFact]
+        public void A_folder_a_watcher_holds_a_file_of_is_moved_once_the_watcher_lets_go()
+        {
+            var folder = Path.Combine(_folder, "product");
+            var moved = folder + ".removed-1";
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "CURRENT"), "manifest");
+
+            using var watcher = HoldAsAScannerDoes(Path.Combine(folder, "CURRENT"));
+
+            DurableFile.MoveFolder(folder, moved, pause =>
+            {
+                Pause(pause);
+
+                if (_pauses.Count == 2)
+                    watcher.Dispose();
+                else if (_pauses.Count > 2)
+                    Thread.Sleep(pause);
+            }, Attempting);
+
+            Assert.False(Directory.Exists(folder));
+            Assert.Equal("manifest", File.ReadAllText(Path.Combine(moved, "CURRENT")));
+
+            Assert.True(_attempts >= 3, $"{_attempts} attempts");
+            Assert.Equal(DurableFile.RenameRetryPauses[.._pauses.Count], _pauses);
+        }
+
+        [OnlyOnWindowsFact]
+        public void A_folder_held_past_the_last_retry_stays_and_the_error_of_the_last_attempt_is_thrown()
+        {
+            var folder = Path.Combine(_folder, "product");
+            var moved = folder + ".removed-1";
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "CURRENT"), "manifest");
+
+            using (HoldAsAScannerDoes(Path.Combine(folder, "CURRENT")))
+            {
+                var error = Assert.Throws<IOException>(() => DurableFile.MoveFolder(folder, moved, pause => Pause(pause), Attempting));
+
+                Assert.StartsWith($"Could not rename {folder} to {moved} (error ", error.Message);
+                Assert.True(error.Message.EndsWith("(error 5)") || error.Message.EndsWith("(error 32)"), error.Message);
+            }
+
+            Assert.Equal(DurableFile.RenameRetryPauses.Length + 1, _attempts);
+            Assert.Equal(DurableFile.RenameRetryPauses, _pauses);
+            Assert.True(Directory.Exists(folder));
+            Assert.False(Directory.Exists(moved));
+        }
+
+        // No retry can be made here, so nothing of the seams is asserted: they are called on Windows only.
+        [Fact]
+        public void A_folder_is_moved_whatever_the_platform()
+        {
+            var folder = Path.Combine(_folder, "product");
+            var moved = folder + ".removed-1";
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "CURRENT"), "manifest");
+
+            DurableFile.MoveFolder(folder, moved);
+
+            Assert.False(Directory.Exists(folder));
+            Assert.Equal("manifest", File.ReadAllText(Path.Combine(moved, "CURRENT")));
         }
 
         public void Dispose()

@@ -24,8 +24,9 @@ namespace HSMDatabase.LevelDB.Sealed
     /// shares read, write and delete (a virus scanner or the search indexer reading a file just written), and with error 32
     /// (sharing violation) while one holds the source. Such a hold lasts milliseconds, so those two errors are retried after
     /// the pauses of <see cref="RenameRetryPauses"/> (#1883); any other error is thrown at once, and past the retries the
-    /// error of the last attempt is thrown as without them. On Linux and macOS <c>rename(2)</c> replaces a file that is open,
-    /// and nothing is retried.
+    /// error of the last attempt is thrown as without them. A folder is not renamed while any handle of a file or of a
+    /// folder in it is open, whatever that handle shares, and fails the same way: <see cref="MoveFolder"/> retries as long
+    /// (#1998). On Linux and macOS <c>rename(2)</c> replaces a file that is open, and nothing is retried.
     /// </para>
     /// </summary>
     internal static class DurableFile
@@ -76,11 +77,27 @@ namespace HSMDatabase.LevelDB.Sealed
         /// <see cref="Rename(string, string, bool)"/> with test seams: <paramref name="pause"/> replaces the sleep between
         /// attempts, <paramref name="attempting"/> is called before every attempt on Windows with its number (0 for the first).
         /// </summary>
-        internal static void Rename(string from, string to, bool overwrite, Action<TimeSpan> pause, Action<int> attempting)
+        internal static void Rename(string from, string to, bool overwrite, Action<TimeSpan> pause, Action<int> attempting) =>
+            Move(from, to, overwrite, directory: false, pause, attempting);
+
+        /// <summary>
+        /// Moves a folder to a path that does not exist yet, retried as <see cref="Rename(string, string, bool)"/> is (#1998):
+        /// on Windows a folder is not renamed while any handle of a file or of a folder in it is open, whatever that handle
+        /// shares (a file watcher or a scanner reading what was just written), and fails with the same two errors. Nothing is
+        /// overwritten: a target that exists is an error, tried once.
+        /// </summary>
+        internal static void MoveFolder(string from, string to, Action<TimeSpan> pause = null, Action<int> attempting = null) =>
+            Move(from, to, overwrite: false, directory: true, pause, attempting);
+
+        private static void Move(string from, string to, bool overwrite, bool directory, Action<TimeSpan> pause, Action<int> attempting)
         {
             if (!OperatingSystem.IsWindows())
             {
-                File.Move(from, to, overwrite);
+                if (directory)
+                    Directory.Move(from, to);
+                else
+                    File.Move(from, to, overwrite);
+
                 return;
             }
 
