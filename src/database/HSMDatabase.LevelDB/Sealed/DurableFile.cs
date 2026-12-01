@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -24,8 +25,15 @@ namespace HSMDatabase.LevelDB.Sealed
     /// shares read, write and delete (a virus scanner or the search indexer reading a file just written), and with error 32
     /// (sharing violation) while one holds the source. Such a hold lasts milliseconds, so those two errors are retried after
     /// the pauses of <see cref="RenameRetryPauses"/> (#1883); any other error is thrown at once, and past the retries the
-    /// error of the last attempt is thrown as without them. On Linux and macOS <c>rename(2)</c> replaces a file that is open,
-    /// and nothing is retried.
+    /// error of the last attempt is thrown as without them. A folder is not renamed while any handle of a file or of a
+    /// folder in it is open, whatever that handle shares, and fails the same way: <see cref="MoveFolder"/> retries as long
+    /// (#1998). On Linux and macOS <c>rename(2)</c> replaces a file that is open, and nothing is retried.
+    /// </para>
+    /// <para>
+    /// On Windows the paths are given to <c>MoveFileExW</c> in their extended-length form (<c>\\?\</c>): a path past
+    /// MAX_PATH is renamed too, as it is by .NET's own <c>Directory.Move</c> and <c>File.Move</c> (#1998). The error of a
+    /// rename that is not retried, or that failed past the retries, is thrown as an <see cref="IOException"/> with the
+    /// Windows error inside it, with its text.
     /// </para>
     /// </summary>
     internal static class DurableFile
@@ -76,18 +84,36 @@ namespace HSMDatabase.LevelDB.Sealed
         /// <see cref="Rename(string, string, bool)"/> with test seams: <paramref name="pause"/> replaces the sleep between
         /// attempts, <paramref name="attempting"/> is called before every attempt on Windows with its number (0 for the first).
         /// </summary>
-        internal static void Rename(string from, string to, bool overwrite, Action<TimeSpan> pause, Action<int> attempting)
+        internal static void Rename(string from, string to, bool overwrite, Action<TimeSpan> pause, Action<int> attempting) =>
+            Move(from, to, overwrite, directory: false, pause, attempting);
+
+        /// <summary>
+        /// Moves a folder to a path that does not exist yet, retried as <see cref="Rename(string, string, bool)"/> is (#1998):
+        /// on Windows a folder is not renamed while any handle of a file or of a folder in it is open, whatever that handle
+        /// shares (a file watcher or a scanner reading what was just written), and fails with the same two errors. Nothing is
+        /// overwritten: a target that exists is an error, tried once.
+        /// </summary>
+        internal static void MoveFolder(string from, string to, Action<TimeSpan> pause = null, Action<int> attempting = null) =>
+            Move(from, to, overwrite: false, directory: true, pause, attempting);
+
+        private static void Move(string from, string to, bool overwrite, bool directory, Action<TimeSpan> pause, Action<int> attempting)
         {
             if (!OperatingSystem.IsWindows())
             {
-                File.Move(from, to, overwrite);
+                if (directory)
+                    Directory.Move(from, to);
+                else
+                    File.Move(from, to, overwrite);
+
                 return;
             }
 
             const uint ReplaceExisting = 0x1, WriteThrough = 0x8;
 
-            var source = Path.GetFullPath(from);
-            var target = Path.GetFullPath(to);
+            // In their extended-length form: without it MoveFileExW fails with error 3 on a path past MAX_PATH, where .NET's own
+            // Directory.Move and File.Move go through (#1998).
+            var source = Extended(Path.GetFullPath(from));
+            var target = Extended(Path.GetFullPath(to));
             var flags = WriteThrough | (overwrite ? ReplaceExisting : 0);
             var firstError = 0;
 
@@ -110,7 +136,8 @@ namespace HSMDatabase.LevelDB.Sealed
                     if (attempt > 0)
                         _logger.Warn($"The rename of {from} to {to} failed after {attempt} retries (first error {firstError}, last {error})");
 
-                    throw new IOException($"Could not rename {from} to {to} (error {error})");
+                    // The Windows error is inside, with its text, as the log shows the chain.
+                    throw new IOException($"Could not rename {from} to {to} (error {error})", new Win32Exception(error));
                 }
 
                 if (attempt == 0)
@@ -119,6 +146,13 @@ namespace HSMDatabase.LevelDB.Sealed
                 (pause ?? Thread.Sleep)(RenameRetryPauses[attempt]);
             }
         }
+
+        // The extended-length form of a full path: \\?\C:\… for a drive, \\?\UNC\server\share\… for a network share; a device
+        // path (\\?\ or \\.\) is one already.
+        private static string Extended(string fullPath) =>
+            fullPath.StartsWith(@"\\?\") || fullPath.StartsWith(@"\\.\") ? fullPath
+            : fullPath.StartsWith(@"\\") ? @"\\?\UNC\" + fullPath[2..]
+            : @"\\?\" + fullPath;
 
         /// <summary>Deletes a file and syncs its directory (Linux, macOS), so the deletion is not undone by a power loss.</summary>
         public static void Delete(string path, bool strict = false)

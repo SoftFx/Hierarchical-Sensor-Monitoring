@@ -1564,9 +1564,11 @@ namespace HSMDatabase.LevelDB.Tests.TableBatchTests
 
         // === Helpers ===
 
-        private TableBatchDatabase Open(long writeBufferSize = 8L * 1024 * 1024, Func<string, Options, DB> open = null, string root = null, Func<DateTime> clock = null)
+        // pause: the store's seam between the retries of a transient file error (an open, the rename of a removed product's folder).
+        private TableBatchDatabase Open(long writeBufferSize = 8L * 1024 * 1024, Func<string, Options, DB> open = null, string root = null, Func<DateTime> clock = null,
+            Action<TimeSpan> pause = null)
         {
-            var store = new TableBatchDatabase(root ?? _root, writeBufferSize, open);
+            var store = new TableBatchDatabase(root ?? _root, writeBufferSize, open, pause);
             if (clock is not null)
                 store.Clock = clock;
             _stores.Add(store);
