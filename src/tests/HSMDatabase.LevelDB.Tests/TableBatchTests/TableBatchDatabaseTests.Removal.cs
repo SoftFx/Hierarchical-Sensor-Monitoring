@@ -270,7 +270,7 @@ namespace HSMDatabase.LevelDB.Tests.TableBatchTests
             var folder = Path.Combine(_root, TableBatchDatabase.FolderName, _product.ToString("N"));
             var hours = Path.Combine(folder, TableBatchDatabase.HoursName);
 
-            using (holder = HoldAsAWatcherDoes(folderHeld ? hours : Path.Combine(hours, "CURRENT")))
+            using (holder = HoldAsAWatcherDoes(folderHeld ? hours : Path.Combine(hours, "CURRENT"), folder: folderHeld))
             {
                 var failures = store.Statistics.WriteFailures;
                 removing = true;
@@ -297,16 +297,18 @@ namespace HSMDatabase.LevelDB.Tests.TableBatchTests
             var folder = Path.Combine(_root, TableBatchDatabase.FolderName, _product.ToString("N"));
             var failures = store.Statistics.WriteFailures;
 
-            using (HoldAsAWatcherDoes(Path.Combine(folder, TableBatchDatabase.HoursName)))
+            using (HoldAsAWatcherDoes(Path.Combine(folder, TableBatchDatabase.HoursName), folder: true))
             {
                 // Every pause from here is the removal's: an open's retry may have taken one before.
                 var before = pauses.Count;
                 var error = Assert.Throws<TableBatchStoreException>(() => store.RemoveProduct(_product));
 
-                // The error of the last attempt, past every pause.
+                // The error of the last attempt, past every pause, and inside it the Windows error with its text.
                 Assert.StartsWith($"The folder of the removed product {_product} could not be renamed for its delete: " +
                                   $"Could not rename {folder} to {folder}{TableBatchDatabase.RemovedFolderSuffix}", error.Message);
-                Assert.True(error.Message.EndsWith("(error 5)") || error.Message.EndsWith("(error 32)"), error.Message);
+                var code = Assert.IsType<Win32Exception>(Assert.IsType<IOException>(error.InnerException).InnerException).NativeErrorCode;
+                Assert.Contains(code, new[] { 5, 32 });
+                Assert.EndsWith($"(error {code})", error.Message);
                 Assert.Equal(DurableFile.RenameRetryPauses, pauses.Skip(before));
             }
 
@@ -328,7 +330,7 @@ namespace HSMDatabase.LevelDB.Tests.TableBatchTests
 
         // A handle that shares everything, as a file watcher or a scanner opens what it reads: a folder (FILE_FLAG_BACKUP_SEMANTICS,
         // .NET has no option for it) or a file.
-        private static SafeFileHandle HoldAsAWatcherDoes(string path, bool folder = true)
+        private static SafeFileHandle HoldAsAWatcherDoes(string path, bool folder)
         {
             var handle = CreateFileW(path, 0x80000000 /* GENERIC_READ */, 7 /* read, write and delete shared */, IntPtr.Zero, 3 /* OPEN_EXISTING */,
                 folder ? 0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */ : 0x80u /* FILE_ATTRIBUTE_NORMAL */, IntPtr.Zero);
