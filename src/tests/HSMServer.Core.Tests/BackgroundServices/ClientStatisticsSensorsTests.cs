@@ -86,13 +86,90 @@ namespace HSMServer.Core.Tests.BackgroundServices
             Assert.Equal(4, ClientSensors().Count);
 
             _keys.Remove(caller.Key.Id);
-            sensors.RetireDeadClients(); // at once, on the key's deletion
+            sensors.RetireKey(caller.Product.Id, caller.Key.Id); // at once, on the key's deletion
             sensors.RetireDeadClients(); // and on every statistics tick after it
 
             Assert.Null(sensors[caller]); // a straggler request builds nothing
             Assert.Equal(4, ClientSensors().Count);
             Assert.All(node.SensorPaths, path => Assert.True(sensors.IsRetired(path)));
             Assert.False(sensors.IsRetired($"{ClientStatisticsSensors.ClientsRoot}/{ClientStatisticsSensors.TotalGroup}/{WebRequestNode.RecvBytesNode}"));
+        }
+
+
+        // The deletion retires the nodes of that key alone: the other clients' nodes are not
+        // asked of the tree, and stay as they are.
+        [Fact]
+        public void DeletedKey_RetireKey_LeavesTheOtherKeysNodesAlone()
+        {
+            var sensors = CreateSensors();
+            var product = AddProduct("Product");
+            var deleted = AddClient(product, "X");
+            var live = AddClient(product, "Y", "Collector B");
+
+            var deletedNode = sensors[deleted];
+            var liveNode = sensors[live];
+
+            _keys.Remove(deleted.Key.Id);
+            sensors.RetireKey(product.Id, deleted.Key.Id);
+
+            Assert.All(deletedNode.SensorPaths, path => Assert.True(sensors.IsRetired(path)));
+            Assert.All(liveNode.SensorPaths, path => Assert.False(sensors.IsRetired(path)));
+            Assert.Same(liveNode, sensors[live]);
+        }
+
+
+        // A retirement that comes late for a node whose path a new key has taken over (a
+        // sweep working on a snapshot taken before) finds another client's node there and
+        // leaves it alone: the new key's counting goes on.
+        [Fact]
+        public void DeletedKey_RetireKeyRepeatedAfterANewKeyTookThePathOver_ChangesNothing()
+        {
+            var sensors = CreateSensors();
+            var product = AddProduct("Product");
+            var deleted = AddClient(product, "X");
+
+            var node = sensors[deleted];
+            _keys.Remove(deleted.Key.Id);
+            sensors.RetireKey(product.Id, deleted.Key.Id);
+
+            var created = AddClient(product, "X");
+            Assert.Same(node, sensors[created]);
+
+            sensors.RetireKey(product.Id, deleted.Key.Id);
+
+            Assert.Same(node, sensors[created]);
+            Assert.All(node.SensorPaths, path => Assert.False(sensors.IsRetired(path)));
+        }
+
+
+        // The request of a key that dies while its node is built must not retire a node that
+        // another client built on the same path in the meantime: that client is live.
+        [Fact]
+        public void KeyDyingWhileItsNodeIsBuilt_ANodeBuiltOnThePathByAnotherClientIsNotRetired()
+        {
+            var sensors = CreateSensors();
+            var product = AddProduct("Product");
+            var dying = AddClient(product, "X");
+            var live = AddClient(product, "X"); // the same path, another key
+            var lookupsOfTheDyingKey = 0;
+
+            // The dying key is live at its request's first check, which is when the other
+            // client's request builds its node on the same path; dead at the second.
+            _cache.Setup(c => c.GetAccessKey(It.IsAny<Guid>())).Returns((Guid id) =>
+            {
+                if (id == dying.Key.Id && lookupsOfTheDyingKey++ == 0)
+                {
+                    Assert.NotNull(sensors[live]);
+                    return dying.Key;
+                }
+
+                return id == dying.Key.Id ? null : live.Key;
+            });
+
+            Assert.Null(sensors[dying]);
+
+            Assert.Equal(4, ClientSensors().Count);
+            Assert.All(ClientSensors(), path => Assert.False(sensors.IsRetired(path)));
         }
 
 
@@ -245,12 +322,14 @@ namespace HSMServer.Core.Tests.BackgroundServices
             sensors.RetireDeadClients();
 
             var totalPath = $"{ClientStatisticsSensors.ClientsRoot}/{ClientStatisticsSensors.TotalGroup}/{WebRequestNode.RecvBytesNode}";
+            const string otherSensor = "System/CPU";
 
             var values = new List<IntSensorValue>
             {
                 new() { Path = retiredNode.SensorPaths[0] },
                 new() { Path = liveNode.SensorPaths[0] },
                 new() { Path = totalPath },
+                new() { Path = otherSensor },
             };
 
             var commands = new List<CommandRequestBase>
@@ -259,7 +338,7 @@ namespace HSMServer.Core.Tests.BackgroundServices
                 new AddOrUpdateSensorRequest { Path = liveNode.SensorPaths[1] },
             };
 
-            Assert.Equal(new[] { liveNode.SensorPaths[0], totalPath }, sensors.WithoutRetired(values).Select(value => value.Path));
+            Assert.Equal(new[] { liveNode.SensorPaths[0], totalPath, otherSensor }, sensors.WithoutRetired(values).Select(value => value.Path));
             Assert.Equal(new[] { liveNode.SensorPaths[1] }, sensors.WithoutRetired(commands).Select(command => command.Path));
         }
 

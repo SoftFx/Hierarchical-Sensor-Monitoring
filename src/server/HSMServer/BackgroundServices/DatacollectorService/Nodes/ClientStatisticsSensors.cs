@@ -27,17 +27,20 @@ namespace HSMServer.BackgroundServices
     // and the server creates a sensor for every value it does not know: a node that was merely
     // forgotten went on re-creating its four sensors for as long as the server ran.
     //
-    // The sensors of a retired node are NOT stopped, for two reasons. The collector never
+    // The sensors of a retired node are NOT stopped, unlike a dead token's in
+    // ApiTokenUsageSensors, and the two are not to be unified. The collector never
     // un-registers a sensor and re-initializes every registered one when it restarts (the
-    // self-monitoring toggle, #1403), so a stop would not hold; dropping the output holds. And
-    // the path stays occupied by these very instances: the collector dedups sensors by path,
-    // so a node built on an occupied path is handed the sensors already there. A new key under
-    // the name of a deleted one takes the retired node over (Revive) and its counting goes on
-    // as before.
+    // self-monitoring toggle, #1403), so there a stop is re-run on every sweep; here the drop
+    // of the output is what holds, with nothing to re-run. And the path stays occupied by
+    // these very instances: the collector dedups sensors by path, so a node built on an
+    // occupied path is handed the sensors already there. A new key under the name of a
+    // deleted one takes the retired node over (Revive) and its counting goes on as before.
     internal sealed class ClientStatisticsSensors
     {
         public const string TotalGroup = "_Total";
         public const string ClientsRoot = "Clients";
+
+        private const string ClientNodePrefix = ClientsRoot + "/";
 
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
 
@@ -46,11 +49,11 @@ namespace HSMServer.BackgroundServices
         private sealed record ClientNode(Guid ProductId, Guid KeyId, string CollectorName, WebRequestNode Sensors);
 
 
+        // The nodes by path. A path is live while its node is in the first map and retired
+        // while it is in the second: which map holds the node is the only thing the drop of
+        // the output reads, so the two cannot disagree with each other.
         private readonly ConcurrentDictionary<string, ClientNode> _nodes = new();
         private readonly ConcurrentDictionary<string, ClientNode> _retired = new();
-
-        // The sensor paths of the retired nodes: what the wrapper drops.
-        private readonly ConcurrentDictionary<string, byte> _retiredSensorPaths = new();
 
         private readonly IDataCollector _collector;
         private readonly ITreeValuesCache _cache;
@@ -73,10 +76,23 @@ namespace HSMServer.BackgroundServices
         public WebRequestNode this[PublicApiRequestInfo caller] => caller is null ? null : NodeFor(caller);
 
 
-        // The sweep: retires every node whose client is gone. It runs on each statistics tick
-        // and at once when an access key is deleted (DataCollectorWrapper). Idempotent, and it
-        // never throws: a node whose client cannot be resolved is logged and asked again on the
-        // next tick.
+        // The nodes of an access key that was just deleted, retired at once: the tree has
+        // dropped the key already, so nothing is asked of it. Only those nodes are visited;
+        // the rest wait for the sweep. Nothing here can throw, and a node only moves from one
+        // map to the other, so the deletion that raised the event is not held up.
+        public void RetireKey(Guid productId, Guid keyId)
+        {
+            foreach (var (path, node) in _nodes)
+            {
+                if (node.ProductId == productId && node.KeyId == keyId)
+                    Retire(path, node, "its access key is deleted");
+            }
+        }
+
+        // The sweep: retires every node whose client is gone (a renamed key or product, a
+        // product removed with its keys). It runs on each statistics tick
+        // (DataCollectorWrapper.UpdateStatictics). Idempotent, and it never throws: a node
+        // whose client cannot be resolved is logged and asked again on the next tick.
         public void RetireDeadClients()
         {
             foreach (var (path, node) in _nodes)
@@ -98,11 +114,19 @@ namespace HSMServer.BackgroundServices
 
         // The self-monitoring collector's output without the retired nodes' share: the value
         // each of their sensors posts every minute, and the registration each of them queues
-        // when the collector restarts.
-        internal bool IsRetired(string sensorPath) => _retiredSensorPaths.ContainsKey(sensorPath);
+        // when the collector restarts. A sensor's path is "Clients/<node path>/<sensor name>".
+        internal bool IsRetired(string sensorPath)
+        {
+            if (!sensorPath.StartsWith(ClientNodePrefix, StringComparison.Ordinal))
+                return false;
+
+            var nameStart = sensorPath.LastIndexOf('/');
+
+            return nameStart > ClientNodePrefix.Length && _retired.ContainsKey(sensorPath[ClientNodePrefix.Length..nameStart]);
+        }
 
         internal IEnumerable<T> WithoutRetired<T>(IEnumerable<T> items) where T : BaseRequest =>
-            _retiredSensorPaths.IsEmpty ? items : items.Where(item => !_retiredSensorPaths.ContainsKey(item.Path));
+            _retired.IsEmpty ? items : items.Where(item => !IsRetired(item.Path));
 
 
         private WebRequestNode NodeFor(PublicApiRequestInfo caller)
@@ -123,10 +147,13 @@ namespace HSMServer.BackgroundServices
             node = _nodes.GetOrAdd(path, p => new ClientNode(caller.Product.Id, caller.Key.Id, caller.CollectorName, new WebRequestNode(_collector, p)));
 
             // The key can die between the check above and the add. The node is in the registry
-            // now, so it is retired here rather than left to the next sweep.
+            // now: if it is this client's, it is retired here rather than left to the next
+            // sweep. A node another client built on the path is not touched.
             if (!IsLive(caller))
             {
-                Retire(path, node, "its access key or product is deleted");
+                if (node.KeyId == caller.Key.Id && node.ProductId == caller.Product.Id)
+                    Retire(path, node, "its access key or product is deleted");
+
                 return null;
             }
 
@@ -139,35 +166,32 @@ namespace HSMServer.BackgroundServices
         {
             var revived = new ClientNode(caller.Product.Id, caller.Key.Id, caller.CollectorName, retired.Sensors);
 
-            // The live map first: while the node is in both, a request finds it as live, which it is.
+            // The live map first: while the node is in both, the path is still dropped, which
+            // costs a live client a moment of its counting, never a loss that stays.
             _nodes.TryAdd(path, revived);
-            Remove(_retired, path, retired);
-
-            foreach (var sensorPath in retired.Sensors.SensorPaths)
-                _retiredSensorPaths.TryRemove(sensorPath, out _);
+            _retired.TryRemove(new(path, retired));
 
             Logger.Info("Client statistics node taken over by a new access key: {0}", path);
 
             return _nodes.TryGetValue(path, out var node) ? node.Sensors : revived.Sensors;
         }
 
-        // Removes the node from the live map only if it is still the one there: a sweep works
-        // on a snapshot, and the node at the path may have been taken over since.
+        // Claimed as retired first, then taken out of the live map, and only if it is still
+        // the node there: from the claim on, the output of the path is dropped, whichever map
+        // a concurrent request finds the node in. A node that was replaced meanwhile (a new
+        // key took the path over) is not retired, and the claim is taken back.
         private void Retire(string path, ClientNode node, string reason)
         {
-            if (!Remove(_nodes, path, node))
-                return;
-
             _retired[path] = node;
 
-            foreach (var sensorPath in node.Sensors.SensorPaths)
-                _retiredSensorPaths.TryAdd(sensorPath, 0);
+            if (!_nodes.TryRemove(new(path, node)))
+            {
+                _retired.TryRemove(new(path, node));
+                return;
+            }
 
             Logger.Info("Client statistics node retired ({0}): {1}", reason, path);
         }
-
-        private static bool Remove(ConcurrentDictionary<string, ClientNode> map, string path, ClientNode node) =>
-            ((ICollection<KeyValuePair<string, ClientNode>>)map).Remove(new(path, node));
 
         private static string BuildNodePath(string product, string key, string collectorName) =>
             string.Join(CommonConstants.SensorPathSeparator, product, key, collectorName);

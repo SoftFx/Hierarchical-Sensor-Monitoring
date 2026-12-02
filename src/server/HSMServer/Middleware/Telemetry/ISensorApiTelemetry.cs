@@ -1,5 +1,4 @@
 using HSMServer.BackgroundServices;
-using HSMServer.Core.Model;
 
 namespace HSMServer.Middleware.Telemetry
 {

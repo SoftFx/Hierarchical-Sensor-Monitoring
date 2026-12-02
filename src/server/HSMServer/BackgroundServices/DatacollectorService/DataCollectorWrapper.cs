@@ -177,14 +177,15 @@ namespace HSMServer.BackgroundServices
 
         private void OnRequestProcessed(string name, int queueSize, int milliseconds) => TreeValueCacheStatistics.AddRequestProcessed(name, queueSize, milliseconds);
 
-        // A deleted key stops being counted at once (#2007): its node leaves the registry here
+        // A deleted key stops being counted at once (#2007): its nodes leave the registry here
         // instead of on the next statistics tick, so its sensors are not re-created in between
-        // should they be removed from the tree. The sweep never throws, and it only moves the
-        // node between two maps: the deletion that raised the event is not held up.
+        // should they be removed from the tree. Only the nodes of that key are visited, and
+        // they only move from one map to another: the deletion that raised the event is not
+        // held up, whatever comes of it.
         private void OnAccessKeyChanged(AccessKeyModel key, ActionType action)
         {
             if (action == ActionType.Delete)
-                WebRequestsSensors.RetireDeadClients();
+                WebRequestsSensors.RetireKey(key.ProductId, key.Id);
         }
 
         private void OnMessageSended(string chat, string message) => TelegramBotStatistics.RegisterMessageSended(chat, message);
