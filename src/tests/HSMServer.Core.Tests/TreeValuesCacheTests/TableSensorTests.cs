@@ -436,7 +436,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             using var refusedAtError = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{root}/")), LogLevel.Error);
             using var failedAtError = new WarnCapture((Func<string, bool>)(line => line.Contains("Can't create sensor")), LogLevel.Error);
 
-            // Four refusals, one of each kind, under four paths: each is one Warn.
+            // Five refusals, one of each kind, under five paths: each is one Warn.
             AssertRefusal(await RegisterTableAsync($"{root}/table", Schema(("time", TableColumnType.Time), ("ask", TableColumnType.Double))));
             AssertRefusal(await RegisterTableAsync($"{root}/none", null));
             AssertRefusal(await RegisterTableAsync($"{root}/int", Quotes));
@@ -445,6 +445,13 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
                 Update = new SensorUpdate { Id = Guid.Empty },
                 Type = SensorType.Double,
                 TypeIsExplicit = true,
+            }));
+            AssertRefusal(await _valuesCache.AddOrUpdateSensorAsync(new SensorAddOrUpdateRequest(_fixture.Product, $"{root}/withAlert")
+            {
+                Update = new SensorUpdate { Id = Guid.Empty, Policies = [DataPolicy()] },
+                Type = SensorType.Table,
+                TypeIsExplicit = true,
+                Schema = Quotes,
             }));
 
             // A registration that failed in the store is the other side (#1756): still an Error.
@@ -461,7 +468,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
                 Assert.True(fault.IsFault, fault.Error);
             }
 
-            Assert.True(warns.Lines.Count == 4, string.Join("\n", warns.Lines));
+            Assert.True(warns.Lines.Count == 5, string.Join("\n", warns.Lines));
             Assert.Empty(refusedAtError.Lines);
             Assert.NotEmpty(failedAtError.Lines);
         }
