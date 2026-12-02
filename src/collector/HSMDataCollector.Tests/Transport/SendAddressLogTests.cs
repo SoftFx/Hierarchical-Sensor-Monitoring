@@ -83,7 +83,8 @@ namespace HSMDataCollector.Tests.Transport
         }
 
         // UriBuilder keeps the userinfo of a ServerAddress, and so does every route built from it.
-        // The log has the host alone: a credential has no business in a log line (#2003).
+        // The log has the host alone: a credential has no business in a log line (the class of
+        // problem #2003 had, a credential that reaches a log through a URL).
         [Fact]
         public async Task Start_line_carries_the_host_and_not_the_userinfo()
         {
@@ -123,6 +124,46 @@ namespace HSMDataCollector.Tests.Transport
 
                 await collector.Stop();
             }
+        }
+
+        // A collector built from the options of another one shares its session and starts nothing
+        // itself: it says the line too, then that the session is another collector's.
+        [Fact]
+        public async Task Start_of_a_collector_that_shares_another_collectors_session_says_the_line_too()
+        {
+            var logger = new RecordingLogger();
+            var options = OptionsFor("hsm.example.com", CollectorTransport.Session);
+
+            using (var owner = new DataCollector(options))
+            using (var sharer = new DataCollector(options))
+            {
+                sharer.AddCustomLogger(logger);
+
+                await sharer.Start();
+
+                Assert.Equal("The collector sends to " + Address + " over the collector session.", Assert.Single(AddressLines(logger)));
+                Assert.Contains(logger.Infos, m => m.StartsWith("This collector uses the collector session of the collector that was created first", StringComparison.Ordinal));
+
+                await sharer.Stop();
+            }
+        }
+
+        // The obsolete Initialize(...) runs a collector through the same StartTransport.
+        [Fact]
+        public void Obsolete_Initialize_says_the_server_address_too()
+        {
+            var logger = new RecordingLogger();
+
+#pragma warning disable CS0618 // the obsolete entry point is what this test covers
+            using (var collector = new DataCollector(OptionsFor("hsm.example.com", CollectorTransport.Http)))
+            {
+                collector.AddCustomLogger(logger);
+
+                collector.Initialize(false);
+
+                Assert.Equal("The collector sends to " + Address + " over HTTP.", Assert.Single(AddressLines(logger)));
+            }
+#pragma warning restore CS0618
         }
 
         // With a custom sender the line still names the configured server. The sender is named as
