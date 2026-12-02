@@ -107,7 +107,9 @@ directory and LevelDB's `leveldb.approximate-memory-usage` property.
   week alike, one line per write, not rate-limited), and so are its failed reads and deletes: the key is named by
   `DbKey.Describe`. Before #2010 the key (a Guid and the ticks) was printed as UTF-8 text, a row of unreadable
   characters that made `grep` take `HSM-all-log.txt` for a binary file and said nothing about which value was lost.
-  Pinned by `FailedWriteLogTests` and `DbKeyDescribeTests`.
+  Pinned by `FailedWriteLogTests` and `DbKeyDescribeTests`. Not changed: the journal store's failed reads and deletes
+  still print their keys as text (`JournalValuesDatabaseWorker`; a journal key is not a `DbKey`), its write names the
+  record's id as before.
 - **Self-monitoring** (`Database/`, posted with the 5-minute sample):
   - `Write failures`: native writes that failed since the start; Error in the sample in which it grew.
   - `Refused writes`: writes refused after a failure since the start; Error in the sample in which it grew.
