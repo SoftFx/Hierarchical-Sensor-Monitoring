@@ -147,7 +147,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e)
             {
-                _logger.Error(e, $"Failed to write data for {key.GetString()}");
+                _logger.Error(e, $"Failed to write data for {DbKey.Describe(key)}");
             }
         }
 
@@ -170,7 +170,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e)
             {
-                _logger.Error($"Failed removing values [{from.GetString()}, {to.GetString()}] - {e.Message}");
+                _logger.Error($"Failed removing values [{DbKey.Describe(from)}, {DbKey.Describe(to)}] - {e.Message}");
             }
         }
 
@@ -256,7 +256,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e) when (e is not SealedChunkReadException)
             {
-                _logger.Error($"Failed getting value {key.GetString()} - {e.Message}");
+                _logger.Error($"Failed getting value {DbKey.Describe(key)} - {e.Message}");
 
                 return [];
             }
@@ -284,7 +284,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e) when (e is not SealedChunkReadException)
             {
-                _logger.Error($"Failed getting latest value {key.GetString()} - {e.Message}");
+                _logger.Error($"Failed getting latest value {DbKey.Describe(key)} - {e.Message}");
 
                 return null;
             }
@@ -302,7 +302,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e) when (e is not SealedChunkReadException)
             {
-                _logger.Error($"Failed getting first value {key.GetString()} - {e.Message}");
+                _logger.Error($"Failed getting first value {DbKey.Describe(key)} - {e.Message}");
 
                 return null;
             }
@@ -701,7 +701,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
                         if (header is not { } read)
                         {
                             // Unreadable, and every row it can hold is in the range: the delete removes it.
-                            _logger.Error($"Range delete [{from.GetString()}, {to.GetString()}] on sealed week {SealedName} removes an unreadable chunk {KeyOrder.Tick(key)} that lies wholly inside it");
+                            _logger.Error($"Range delete [{DbKey.Describe(from)}, {DbKey.Describe(to)}] on sealed week {SealedName} removes an unreadable chunk {KeyOrder.Tick(key)} that lies wholly inside it");
                             deletes.Add(key);
                             continue;
                         }
@@ -744,7 +744,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
                 catch (Exception e)
                 {
                     SealedHistoryDiagnostics.CountChunkRewriteFailure();
-                    _logger.Error(e, $"Range delete [{from.GetString()}, {to.GetString()}] on sealed week {SealedName} refused: a chunk on its border cannot be rewritten; nothing was deleted");
+                    _logger.Error(e, $"Range delete [{DbKey.Describe(from)}, {DbKey.Describe(to)}] on sealed week {SealedName} refused: a chunk on its border cannot be rewritten; nothing was deleted");
                     return false;
                 }
 
@@ -960,7 +960,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
                 sensors = string.Join(", ", _refusedSensors);
             }
 
-            var message = $"Range delete [{from.GetString()}, {to.GetString()}] on sealed week {SealedName} refused: the delete watermark of sensor {sensor} cannot be read, so which of its chunk rows are deleted is unknown; nothing was deleted";
+            var message = $"Range delete [{DbKey.Describe(from)}, {DbKey.Describe(to)}] on sealed week {SealedName} refused: the delete watermark of sensor {sensor} cannot be read, so which of its chunk rows are deleted is unknown; nothing was deleted";
 
             if (first)
                 _logger.Error(message + " (logged once per sensor; every refusal is counted in the chunk rewrite failures)");
