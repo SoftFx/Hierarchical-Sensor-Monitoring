@@ -7372,6 +7372,12 @@ namespace
             hsm::http::WithoutUserinfo("https://hsm.example.com:4433/api/sensors") == "https://hsm.example.com:4433/api/sensors",
             "an address without userinfo is returned as it is");
         Require(hsm::http::WithoutUserinfo("hsm.example.com") == "hsm.example.com", "an address without a scheme is returned as it is");
+
+        // A userinfo with a password loses the password on the way: the host MakeEndpoints builds is cut
+        // at its first ':', to the user. Pinned for the line, whatever becomes of that cut later.
+        const auto with_password = hsm::http::WithoutUserinfo(
+            hsm::http::MakeEndpoints("https://user:password@hsm.example.com", 4433, false).connection_address);
+        Require(with_password.find("password") == std::string::npos, "a password never reaches the line");
     }
 
 #if defined(HSM_COLLECTOR_HTTP)
