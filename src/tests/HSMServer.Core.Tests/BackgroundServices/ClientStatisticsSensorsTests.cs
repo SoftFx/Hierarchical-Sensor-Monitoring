@@ -1,0 +1,276 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using HSMDataCollector.Core;
+using HSMDataCollector.Options;
+using HSMDataCollector.PublicInterface;
+using HSMServer.BackgroundServices;
+using HSMServer.Core.Cache;
+using HSMServer.Core.Cache.UpdateEntities;
+using HSMServer.Core.Model;
+using HSMServer.Middleware;
+using HSMSensorDataObjects;
+using HSMSensorDataObjects.SensorRequests;
+using HSMSensorDataObjects.SensorValueRequests;
+using Moq;
+using Xunit;
+
+namespace HSMServer.Core.Tests.BackgroundServices
+{
+    // The lifecycle of the "Clients/..." statistics nodes against a deleted access key (#2007).
+    // A rate sensor posts a value every minute for as long as the server runs, whether or not
+    // anything was counted, so a node that is merely forgotten goes on re-creating its four
+    // sensors in the tree: a node whose client is gone is retired instead. The collector is
+    // mocked; the tree is two dictionaries behind the cache interface.
+    public class ClientStatisticsSensorsTests
+    {
+        private delegate void OutProductCallback(Guid id, out ProductModel product, out string error);
+
+
+        private readonly Mock<IDataCollector> _collector = new();
+        private readonly Mock<ITreeValuesCache> _cache = new();
+
+        private readonly Dictionary<Guid, AccessKeyModel> _keys = new();
+        private readonly List<string> _createdSensors = new();
+
+
+        public ClientStatisticsSensorsTests()
+        {
+            _collector.Setup(c => c.CreateRateSensor(It.IsAny<string>(), It.IsAny<RateSensorOptions>()))
+                .Returns((string path, RateSensorOptions _) =>
+                {
+                    _createdSensors.Add(path);
+                    return new Mock<IMonitoringRateSensor>().Object;
+                });
+
+            _cache.Setup(c => c.GetAccessKey(It.IsAny<Guid>())).Returns((Guid id) => _keys.GetValueOrDefault(id));
+        }
+
+
+        // The sensor paths of the clients, without the "_Total" aggregate, which is never retired.
+        private List<string> ClientSensors() => _createdSensors.Where(path => !path.Contains($"/{ClientStatisticsSensors.TotalGroup}/")).ToList();
+
+
+        private ClientStatisticsSensors CreateSensors() => new(_collector.Object, _cache.Object);
+
+        private ProductModel AddProduct(string name)
+        {
+            var product = new ProductModel(name);
+
+            _cache.Setup(c => c.TryGetRootProduct(product.Id, out It.Ref<ProductModel>.IsAny, out It.Ref<string>.IsAny))
+                .Callback(new OutProductCallback((Guid _, out ProductModel found, out string error) => { found = product; error = null; }))
+                .Returns(true);
+
+            return product;
+        }
+
+        private PublicApiRequestInfo AddClient(ProductModel product, string keyName, string collectorName = "No name")
+        {
+            var key = new AccessKeyModel(Guid.NewGuid(), product.Id).Update(new AccessKeyUpdate(Guid.NewGuid(), KeyState.Active) { DisplayName = keyName });
+            _keys[key.Id] = key;
+
+            return new PublicApiRequestInfo { Product = product, Key = key, CollectorName = collectorName, RemoteIP = "10.0.0.1" }.Init();
+        }
+
+
+        // The reported case: the key is deleted and its four sensors are removed from the tree.
+        // They used to be created again on the next minute tick, with new ids.
+        [Fact]
+        public void DeletedKey_ItsNodeIsRetired_AndNothingRebuildsItsSensors()
+        {
+            var sensors = CreateSensors();
+            var caller = AddClient(AddProduct("Product"), "X");
+
+            var node = sensors[caller];
+            Assert.NotNull(node);
+            Assert.Equal(4, ClientSensors().Count);
+
+            _keys.Remove(caller.Key.Id);
+            sensors.RetireDeadClients(); // at once, on the key's deletion
+            sensors.RetireDeadClients(); // and on every statistics tick after it
+
+            Assert.Null(sensors[caller]); // a straggler request builds nothing
+            Assert.Equal(4, ClientSensors().Count);
+            Assert.All(node.SensorPaths, path => Assert.True(sensors.IsRetired(path)));
+            Assert.False(sensors.IsRetired($"{ClientStatisticsSensors.ClientsRoot}/{ClientStatisticsSensors.TotalGroup}/{WebRequestNode.RecvBytesNode}"));
+        }
+
+
+        [Fact]
+        public void LiveKey_KeepsItsNode()
+        {
+            var sensors = CreateSensors();
+            var caller = AddClient(AddProduct("Product"), "X");
+
+            var node = sensors[caller];
+            sensors.RetireDeadClients();
+
+            Assert.Same(node, sensors[caller]);
+            Assert.Equal(4, ClientSensors().Count);
+            Assert.All(node.SensorPaths, path => Assert.False(sensors.IsRetired(path)));
+        }
+
+
+        // Existence, not validity: a blocked key can be unblocked and an expired one extended.
+        [Theory]
+        [InlineData(KeyState.Blocked)]
+        [InlineData(KeyState.Expired)]
+        public void KeyThatIsNotValidButExists_KeepsItsNode(KeyState state)
+        {
+            var sensors = CreateSensors();
+            var caller = AddClient(AddProduct("Product"), "X");
+
+            var node = sensors[caller];
+            caller.Key.Update(new AccessKeyUpdate(caller.Key.Id, state));
+            sensors.RetireDeadClients();
+
+            Assert.Same(node, sensors[caller]);
+            Assert.All(node.SensorPaths, path => Assert.False(sensors.IsRetired(path)));
+        }
+
+
+        // A request of a key that is already gone (resolved before the deletion, counted after
+        // it) is counted in the total only.
+        [Fact]
+        public void RequestOfADeletedKey_BuildsNoNode()
+        {
+            var sensors = CreateSensors();
+            var caller = AddClient(AddProduct("Product"), "X");
+            _keys.Remove(caller.Key.Id);
+
+            Assert.Null(sensors[caller]);
+            Assert.Empty(ClientSensors());
+        }
+
+
+        // The key dies between a request's first check and its add: the node is retired by that
+        // same request, not left to the next sweep.
+        [Fact]
+        public void KeyDyingWhileItsNodeIsBuilt_TheNodeIsRetiredAtOnce()
+        {
+            var sensors = CreateSensors();
+            var caller = AddClient(AddProduct("Product"), "X");
+
+            _cache.SetupSequence(c => c.GetAccessKey(caller.Key.Id))
+                .Returns(caller.Key)
+                .Returns((AccessKeyModel)null);
+
+            Assert.Null(sensors[caller]);
+
+            Assert.Equal(4, ClientSensors().Count);
+            Assert.All(ClientSensors(), path => Assert.True(sensors.IsRetired(path)));
+        }
+
+
+        // A key created under the name of a deleted one counts under the same path. The
+        // collector still holds the retired sensors there, so the new key takes them over:
+        // a node built on an occupied path would only be handed the same instances.
+        [Fact]
+        public void NewKeyUnderTheNameOfADeletedOne_TakesTheRetiredNodeOver()
+        {
+            var sensors = CreateSensors();
+            var product = AddProduct("Product");
+            var deleted = AddClient(product, "X");
+
+            var node = sensors[deleted];
+            _keys.Remove(deleted.Key.Id);
+            sensors.RetireDeadClients();
+
+            var created = AddClient(product, "X");
+
+            Assert.Same(node, sensors[created]);
+            Assert.Equal(4, ClientSensors().Count);
+            Assert.All(node.SensorPaths, path => Assert.False(sensors.IsRetired(path)));
+
+            sensors.RetireDeadClients();
+            Assert.Same(node, sensors[created]); // the new key is live: its node stays
+        }
+
+
+        // A renamed key counts under its new name from its next request on; the node under the
+        // old name is left with nothing to count and is retired like a deleted key's.
+        [Fact]
+        public void RenamedKey_TheNodeUnderTheOldNameIsRetired()
+        {
+            var sensors = CreateSensors();
+            var caller = AddClient(AddProduct("Product"), "X");
+
+            var oldNode = sensors[caller];
+            caller.Key.Update(new AccessKeyUpdate(caller.Key.Id, KeyState.Active) { DisplayName = "Y" });
+            var renamed = new PublicApiRequestInfo { Product = caller.Product, Key = caller.Key, CollectorName = caller.CollectorName, RemoteIP = caller.RemoteIP }.Init();
+
+            var newNode = sensors[renamed];
+
+            Assert.NotSame(oldNode, newNode);
+            Assert.Equal(8, ClientSensors().Count);
+
+            sensors.RetireDeadClients();
+
+            Assert.All(oldNode.SensorPaths, path => Assert.True(sensors.IsRetired(path)));
+            Assert.All(newNode.SensorPaths, path => Assert.False(sensors.IsRetired(path)));
+        }
+
+
+        // Removing a product removes its keys: the same retirement, through the key.
+        [Fact]
+        public void RemovedProduct_ItsClientsAreRetired()
+        {
+            var sensors = CreateSensors();
+            var caller = AddClient(AddProduct("Product"), "X");
+
+            var node = sensors[caller];
+            _cache.Setup(c => c.TryGetRootProduct(caller.Product.Id, out It.Ref<ProductModel>.IsAny, out It.Ref<string>.IsAny)).Returns(false);
+
+            sensors.RetireDeadClients();
+
+            Assert.Null(sensors[caller]);
+            Assert.All(node.SensorPaths, path => Assert.True(sensors.IsRetired(path)));
+        }
+
+
+        // What the wrapper hands to the tree: not the values of a retired node (each of them
+        // would create its sensor again) and not the registration such a sensor queues when
+        // the collector restarts.
+        [Fact]
+        public void WithoutRetired_DropsTheValuesAndRegistrationsOfARetiredNode()
+        {
+            var sensors = CreateSensors();
+            var product = AddProduct("Product");
+            var deleted = AddClient(product, "X");
+            var live = AddClient(product, "Y");
+
+            var retiredNode = sensors[deleted];
+            var liveNode = sensors[live];
+            _keys.Remove(deleted.Key.Id);
+            sensors.RetireDeadClients();
+
+            var totalPath = $"{ClientStatisticsSensors.ClientsRoot}/{ClientStatisticsSensors.TotalGroup}/{WebRequestNode.RecvBytesNode}";
+
+            var values = new List<IntSensorValue>
+            {
+                new() { Path = retiredNode.SensorPaths[0] },
+                new() { Path = liveNode.SensorPaths[0] },
+                new() { Path = totalPath },
+            };
+
+            var commands = new List<CommandRequestBase>
+            {
+                new AddOrUpdateSensorRequest { Path = retiredNode.SensorPaths[1] },
+                new AddOrUpdateSensorRequest { Path = liveNode.SensorPaths[1] },
+            };
+
+            Assert.Equal(new[] { liveNode.SensorPaths[0], totalPath }, sensors.WithoutRetired(values).Select(value => value.Path));
+            Assert.Equal(new[] { liveNode.SensorPaths[1] }, sensors.WithoutRetired(commands).Select(command => command.Path));
+        }
+
+
+        [Fact]
+        public void WithoutRetired_NothingIsRetired_ThePackageIsHandedOverAsItIs()
+        {
+            var sensors = CreateSensors();
+            var values = new List<IntSensorValue> { new() { Path = "Clients/Product/X/No name/Traffic In" } };
+
+            Assert.Same(values, sensors.WithoutRetired(values));
+        }
+    }
+}

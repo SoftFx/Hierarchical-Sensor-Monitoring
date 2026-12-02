@@ -1,19 +1,25 @@
-﻿using HSMDataCollector.Core;
+using System.Collections.Generic;
+using System.Linq;
+using HSMDataCollector.Core;
 using HSMDataCollector.Options;
 using HSMDataCollector.PublicInterface;
 using HSMSensorDataObjects.SensorRequests;
 
 namespace HSMServer.BackgroundServices;
 
-public record WebRequestNode
+// The four rate sensors that count one client of the public Sensor API under
+// "Clients/<product>/<key>/<collector name>", built by ClientStatisticsSensors.
+//
+// A sealed class, not a record: it holds sensor instances, and structural
+// equality would be meaningless here.
+internal sealed class WebRequestNode
 {
     private const double KbDivisor = 1 << 10;
 
-    private const string RequestPerSecondNode = "Clients requests count";
-    private const string RecvSensorsNode = "Sensors updates";
-    private const string SentBytesNode = "Traffic Out";
-    private const string RecvBytesNode = "Traffic In";
-    private const string ClientNode = "Clients";
+    internal const string RequestPerSecondNode = "Clients requests count";
+    internal const string RecvSensorsNode = "Sensors updates";
+    internal const string SentBytesNode = "Traffic Out";
+    internal const string RecvBytesNode = "Traffic In";
 
     private readonly IInstantValueSensor<double> _receiveSensors;
     private readonly IInstantValueSensor<double> _receiveBytes;
@@ -21,16 +27,28 @@ public record WebRequestNode
     private readonly IInstantValueSensor<double> _rps;
 
 
-    public WebRequestNode(IDataCollector collector, string id)
+    // The node's path under the self-monitoring product: "<product>/<key>/<collector name>"
+    // for a client, "_Total" for the aggregate.
+    internal string Path { get; }
+
+    // The full paths of the four sensors, relative to the self-monitoring product.
+    internal IReadOnlyList<string> SensorPaths { get; }
+
+
+    internal WebRequestNode(IDataCollector collector, string path)
     {
-        _receiveSensors = collector.CreateRateSensor(BuildSensorPath(id, RecvSensorsNode), new RateSensorOptions
+        Path = path;
+
+        SensorPaths = new[] { RecvSensorsNode, RecvBytesNode, SentBytesNode, RequestPerSecondNode }.Select(BuildSensorPath).ToList();
+
+        _receiveSensors = collector.CreateRateSensor(BuildSensorPath(RecvSensorsNode), new RateSensorOptions
         {
             Alerts = [],
             EnableForGrafana = true,
             Description = "Number of sensors that were updated from client."
         });
 
-        _receiveBytes = collector.CreateRateSensor(BuildSensorPath(id, RecvBytesNode), new RateSensorOptions
+        _receiveBytes = collector.CreateRateSensor(BuildSensorPath(RecvBytesNode), new RateSensorOptions
         {
             Alerts = [],
             SensorUnit = Unit.KBytes_sec,
@@ -38,7 +56,7 @@ public record WebRequestNode
             Description = "Number of KB that were received from client via server public API."
         });
 
-        _sentBytes = collector.CreateRateSensor(BuildSensorPath(id, SentBytesNode), new RateSensorOptions
+        _sentBytes = collector.CreateRateSensor(BuildSensorPath(SentBytesNode), new RateSensorOptions
         {
             Alerts = [],
             SensorUnit = Unit.KBytes_sec,
@@ -46,7 +64,7 @@ public record WebRequestNode
             Description = "Number of KB that were sent from server to client via server public API."
         });
 
-        _rps = collector.CreateRateSensor(BuildSensorPath(id, RequestPerSecondNode), new RateSensorOptions
+        _rps = collector.CreateRateSensor(BuildSensorPath(RequestPerSecondNode), new RateSensorOptions
         {
             Alerts = [],
             EnableForGrafana = true,
@@ -55,7 +73,7 @@ public record WebRequestNode
     }
 
 
-    private protected static string BuildSensorPath(string id, string sensorName) => $"{ClientNode}/{id}/{sensorName}";
+    private string BuildSensorPath(string sensorName) => $"{ClientStatisticsSensors.ClientsRoot}/{Path}/{sensorName}";
 
 
     // One request with its body size: an HTTP request (Content-Length) or one request

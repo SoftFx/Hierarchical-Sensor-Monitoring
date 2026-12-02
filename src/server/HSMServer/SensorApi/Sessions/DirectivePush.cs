@@ -173,7 +173,7 @@ namespace HSMServer.SensorApi.Sessions
                             break;
                         }
 
-                        _telemetry.AddResponse(_session.Caller.TelemetryPath, output.WrittenCount);
+                        _telemetry.AddResponse(_session.Caller, output.WrittenCount);
                         told.Add(directive);
                         sent++;
                     }

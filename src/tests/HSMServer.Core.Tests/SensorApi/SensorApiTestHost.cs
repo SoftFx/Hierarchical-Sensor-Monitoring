@@ -5,6 +5,7 @@ using HSMServer.Core.LargeFiles.Archives;
 using HSMServer.Core.Model.Requests;
 using HSMServer.Core.TableSensors;
 using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
+using HSMServer.Middleware;
 using HSMServer.Middleware.Telemetry;
 using HSMServer.SensorApi;
 using HSMServer.SensorApi.Sessions;
@@ -46,11 +47,11 @@ namespace HSMServer.Core.Tests.SensorApi
         public ConcurrentQueue<(string Kind, string Path, long Amount)> Records { get; } = new();
 
 
-        public void AddRequest(string telemetryPath, long? bodyBytes) => Records.Enqueue(("request", telemetryPath, bodyBytes ?? 0));
+        public void AddRequest(PublicApiRequestInfo caller, long? bodyBytes) => Records.Enqueue(("request", caller?.TelemetryPath, bodyBytes ?? 0));
 
-        public void AddResponse(string telemetryPath, long? bodyBytes) => Records.Enqueue(("response", telemetryPath, bodyBytes ?? 0));
+        public void AddResponse(PublicApiRequestInfo caller, long? bodyBytes) => Records.Enqueue(("response", caller?.TelemetryPath, bodyBytes ?? 0));
 
-        public void AddReceivedValues(string telemetryPath, int count) => Records.Enqueue(("values", telemetryPath, count));
+        public void AddReceivedValues(PublicApiRequestInfo caller, int count) => Records.Enqueue(("values", caller?.TelemetryPath, count));
 
         public long Sum(string kind, string path) => Records.Where(record => record.Kind == kind && record.Path == path).Sum(record => record.Amount);
     }

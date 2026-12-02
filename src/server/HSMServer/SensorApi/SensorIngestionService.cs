@@ -67,7 +67,7 @@ namespace HSMServer.SensorApi
         {
             var response = await _cache.AddSensorValuesAsync(info.Key.Id, info.Product.Id, values);
 
-            _telemetry.AddReceivedValues(info.TelemetryPath, values.Count);
+            _telemetry.AddReceivedValues(info, values.Count);
 
             return response;
         }
@@ -81,7 +81,7 @@ namespace HSMServer.SensorApi
             var result = await _cache.AddSensorValueAsync(info.Key.Id, info.Product.Id, value);
 
             if (result.IsOk)
-                _telemetry.AddReceivedValues(info.TelemetryPath, 1);
+                _telemetry.AddReceivedValues(info, 1);
 
             return result;
         }

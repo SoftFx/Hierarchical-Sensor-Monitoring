@@ -137,7 +137,7 @@ namespace HSMServer.BackgroundServices
 
             if (largeFileArchiveSide is not null)
                 LargeFileSensors.UseArchiveSide(largeFileArchiveSide.FailedBuilds, largeFileArchiveSide.HasDumpPassword);
-            WebRequestsSensors = new ClientStatisticsSensors(_collector);
+            WebRequestsSensors = new ClientStatisticsSensors(_collector, cache);
             _openSessions = _collector.CreateIntSensor($"Clients/{ClientStatisticsSensors.TotalGroup}/{OpenSessionsSensorName}", new InstantSensorOptions
             {
                 Alerts = [],
@@ -157,6 +157,7 @@ namespace HSMServer.BackgroundServices
             MattermostChannelStatistics = new MattermostChannelStatistics(_collector);
 
             _cache.RequestProcessed += OnRequestProcessed;
+            _cache.ChangeAccessKeyEvent += OnAccessKeyChanged;
 
 
             _notificationsCenter.TelegramBot.MessageSended += OnMessageSended;
@@ -175,6 +176,16 @@ namespace HSMServer.BackgroundServices
         }
 
         private void OnRequestProcessed(string name, int queueSize, int milliseconds) => TreeValueCacheStatistics.AddRequestProcessed(name, queueSize, milliseconds);
+
+        // A deleted key stops being counted at once (#2007): its node leaves the registry here
+        // instead of on the next statistics tick, so its sensors are not re-created in between
+        // should they be removed from the tree. The sweep never throws, and it only moves the
+        // node between two maps: the deletion that raised the event is not held up.
+        private void OnAccessKeyChanged(AccessKeyModel key, ActionType action)
+        {
+            if (action == ActionType.Delete)
+                WebRequestsSensors.RetireDeadClients();
+        }
 
         private void OnMessageSended(string chat, string message) => TelegramBotStatistics.RegisterMessageSended(chat, message);
 
@@ -198,6 +209,7 @@ namespace HSMServer.BackgroundServices
         public void Dispose()
         {
             _cache.RequestProcessed -= OnRequestProcessed;
+            _cache.ChangeAccessKeyEvent -= OnAccessKeyChanged;
             _notificationsCenter.TelegramBot.MessageSended -= OnMessageSended;
             _notificationsCenter.TelegramBot.ErrorHandled -= OnErrorHandled;
             _notificationsCenter.TelegramBot.MessageSending -= OnMesageSending;
@@ -256,6 +268,10 @@ namespace HSMServer.BackgroundServices
 
             _openSessions.AddValue(_sessions.Count);
 
+            // A client whose key is gone (or whose key or product was renamed since) is retired
+            // here; a deleted key is retired at once by OnAccessKeyChanged.
+            WebRequestsSensors.RetireDeadClients();
+
             // Token-usage retention: rate sensors never idle on their own,
             // so a dead token's subtree is evicted here. The predicate is
             // COMPOSED (#1403 review): IsTokenLive alone says
@@ -299,7 +315,9 @@ namespace HSMServer.BackgroundServices
         {
             try
             {
-                await _cache.AddSensorValuesAsync(_key, _productModel.Id, items);
+                // A retired client's sensors stay in the collector and keep posting; their
+                // values must not create the sensors on the server again (ClientStatisticsSensors).
+                await _cache.AddSensorValuesAsync(_key, _productModel.Id, WebRequestsSensors.WithoutRetired(items));
             }
             catch (Exception ex)
             {
@@ -309,7 +327,9 @@ namespace HSMServer.BackgroundServices
 
         public async ValueTask<PackageSendingInfo> SendCommandAsync(IEnumerable<CommandRequestBase> commands, CancellationToken token)
         {
-            commands = commands.ToList();
+            // The registration a retired client's sensor queues on a collector restart would
+            // put its sensor back into the tree: dropped like the sensor's values.
+            commands = WebRequestsSensors.WithoutRetired(commands).ToList();
 
             // Previous paths (#1724) work for the server's own collector too: the old sensors
             // move first — the batch as a whole, like a collector's /commands batch — so the
