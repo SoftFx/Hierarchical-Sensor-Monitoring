@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using HSMDataCollector.Core;
 using HSMDataCollector.Options;
 using HSMDataCollector.PublicInterface;
@@ -88,6 +89,8 @@ namespace HSMServer.Core.Tests.BackgroundServices
             _keys.Remove(caller.Key.Id);
             sensors.RetireKey(caller.Product.Id, caller.Key.Id); // at once, on the key's deletion
             sensors.RetireDeadClients(); // and on every statistics tick after it
+            sensors.RetireKey(caller.Product.Id, caller.Key.Id); // a late visitor of the same key: nothing changes
+            sensors.RetireDeadClients();
 
             Assert.Null(sensors[caller]); // a straggler request builds nothing
             Assert.Equal(4, ClientSensors().Count);
@@ -217,6 +220,67 @@ namespace HSMServer.Core.Tests.BackgroundServices
 
             Assert.Null(sensors[caller]);
             Assert.Empty(ClientSensors());
+        }
+
+
+        // The same retirement from several threads at once (the key's deletion, the sweeps
+        // working on snapshots taken before it, the request that built the node and found
+        // its key gone): a node once retired stays retired.
+        [Fact]
+        public void DeletedKey_RetiredFromSeveralThreadsAtOnce_StaysRetired()
+        {
+            var sensors = CreateSensors();
+            var caller = AddClient(AddProduct("Product"), "X");
+            var node = sensors[caller];
+            _keys.Remove(caller.Key.Id);
+
+            for (var round = 0; round < 200; round++)
+            {
+                Parallel.For(0, 8, i =>
+                {
+                    if (i % 2 == 0)
+                        sensors.RetireKey(caller.Product.Id, caller.Key.Id);
+                    else
+                        sensors.RetireDeadClients();
+                });
+
+                Assert.Null(sensors[caller]);
+                Assert.All(node.SensorPaths, path => Assert.True(sensors.IsRetired(path)));
+            }
+        }
+
+
+        // A key created under the deleted one's name, counted while that deletion is still
+        // being retired from several threads: its node ends up live, and nothing of it is
+        // dropped.
+        [Fact]
+        public void NewKeyUnderADeletedOnesName_CountedWhileTheDeletionIsRetired_EndsUpLive()
+        {
+            var sensors = CreateSensors();
+            var product = AddProduct("Product");
+            var deleted = AddClient(product, "X");
+            var node = sensors[deleted];
+            _keys.Remove(deleted.Key.Id);
+            var created = AddClient(product, "X");
+
+            Parallel.For(0, 8, i =>
+            {
+                for (var n = 0; n < 300; n++)
+                {
+                    if (i % 2 == 0)
+                        sensors.RetireKey(product.Id, deleted.Key.Id);
+                    else if (i % 4 == 1)
+                        sensors.RetireDeadClients();
+                    else
+                        Assert.Same(node, sensors[created]);
+                }
+            });
+
+            sensors.RetireDeadClients();
+
+            Assert.Same(node, sensors[created]);
+            Assert.Equal(4, ClientSensors().Count);
+            Assert.All(node.SensorPaths, path => Assert.False(sensors.IsRetired(path)));
         }
 
 

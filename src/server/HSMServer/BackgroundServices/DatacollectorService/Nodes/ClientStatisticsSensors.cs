@@ -55,6 +55,11 @@ namespace HSMServer.BackgroundServices
         private readonly ConcurrentDictionary<string, ClientNode> _nodes = new();
         private readonly ConcurrentDictionary<string, ClientNode> _retired = new();
 
+        // Taken by a retirement and by a takeover only: they run from the thread that deletes
+        // a key, the statistics thread and request threads at once, and change the same path.
+        // A lookup on the hot path and the drop of the output never take it.
+        private readonly object _transitions = new();
+
         private readonly IDataCollector _collector;
         private readonly ITreeValuesCache _cache;
 
@@ -166,28 +171,37 @@ namespace HSMServer.BackgroundServices
         {
             var revived = new ClientNode(caller.Product.Id, caller.Key.Id, caller.CollectorName, retired.Sensors);
 
-            // The live map first: while the node is in both, the path is still dropped, which
-            // costs a live client a moment of its counting, never a loss that stays.
-            _nodes.TryAdd(path, revived);
-            _retired.TryRemove(new(path, retired));
+            lock (_transitions)
+            {
+                // The live map first: while the node is in both, the path is still dropped, which
+                // costs a live client a moment of its counting, never a loss that stays. Whatever
+                // is claimed on the path goes: the path is live from here on.
+                _nodes.TryAdd(path, revived);
+                _retired.TryRemove(path, out _);
+
+                revived = _nodes.TryGetValue(path, out var node) ? node : revived;
+            }
 
             Logger.Info("Client statistics node taken over by a new access key: {0}", path);
 
-            return _nodes.TryGetValue(path, out var node) ? node.Sensors : revived.Sensors;
+            return revived.Sensors;
         }
 
-        // Claimed as retired first, then taken out of the live map, and only if it is still
-        // the node there: from the claim on, the output of the path is dropped, whichever map
-        // a concurrent request finds the node in. A node that was replaced meanwhile (a new
-        // key took the path over) is not retired, and the claim is taken back.
+        // Claimed as retired first, then taken out of the live map: from the claim on, the
+        // output of the path is dropped, whichever map a concurrent request finds the node in.
+        // Idempotent, and a node that is not the one live on its path anymore (a sweep works
+        // on a snapshot: a new key took the path over since) is not retired at all, so the
+        // live one is left alone. No lookup of the tree in here: the gate is held for two
+        // map operations only.
         private void Retire(string path, ClientNode node, string reason)
         {
-            _retired[path] = node;
-
-            if (!_nodes.TryRemove(new(path, node)))
+            lock (_transitions)
             {
-                _retired.TryRemove(new(path, node));
-                return;
+                if (_nodes.TryGetValue(path, out var live) && live != node)
+                    return;
+
+                _retired[path] = node;
+                _nodes.TryRemove(new(path, node));
             }
 
             Logger.Info("Client statistics node retired ({0}): {1}", reason, path);
