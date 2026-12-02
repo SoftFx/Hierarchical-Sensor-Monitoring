@@ -132,6 +132,27 @@ namespace hsm::http
         return endpoints;
     }
 
+    // An address without its userinfo, for the log (#2006). The address MakeEndpoints builds keeps a
+    // userinfo that has no password ("scheme://token@host": the host is cut at its first ':' only,
+    // and there is none), and a credential has no business in a log line. A userinfo with a password
+    // ("scheme://user:password@host") does not reach the address: the host is cut to what stands
+    // before the ':'. The userinfo ends at the last '@' of the authority, the part before the first
+    // '/' after "://".
+    inline std::string WithoutUserinfo(const std::string& address)
+    {
+        const auto scheme_end = address.find("://");
+        if (scheme_end == std::string::npos)
+            return address;
+
+        const auto authority_begin = scheme_end + 3;
+        const auto authority_end = address.find('/', authority_begin);
+        const auto at = address.rfind('@', authority_end == std::string::npos ? std::string::npos : authority_end - 1);
+        if (at == std::string::npos || at < authority_begin)
+            return address;
+
+        return address.substr(0, authority_begin) + address.substr(at + 1);
+    }
+
     // DataHandlers.GetUri: a single value goes to its kind-specific route; a batch goes to /list.
     inline std::string RouteForSensorValue(const Endpoints& endpoints, hsm_sensor_type_t type, bool is_batch)
     {
