@@ -2804,6 +2804,20 @@ namespace
                 files->SetTransportUnavailable(std::string());
         }
 
+        // The line of Start that names the configured server (#2006): the address the requests use,
+        // without its userinfo (WithoutUserinfo: a credential has no business in a log line; the
+        // access key is never part of the address, it travels in the Key header), and the transport
+        // installed. Called by Start before anything is sent. A recording build installs no transport
+        // and has no address to say.
+        void LogSendAddress()
+        {
+            if (endpoints_.connection_address.empty())
+                return;
+
+            LogMessage(HSM_LOG_LEVEL_INFO,
+                       "The collector sends to " + hsm::http::WithoutUserinfo(endpoints_.connection_address) + " over " + (use_session_ ? "the collector session" : "HTTP") + ".");
+        }
+
         // Called by Start, before anything is sent. A new transport object for every run: the
         // previous one, if any, was stopped by the Stop that preceded this Start.
         void StartSessionTransport()
@@ -3428,6 +3442,12 @@ namespace
             }
 
             NotifyLifecycle(CollectorState::Starting);
+
+#if defined(HSM_COLLECTOR_HTTP)
+            // Which server this run sends to, and over which transport (#2006): said before the
+            // session is opened and the registration is posted.
+            LogSendAddress();
+#endif
 
             // Bind metric sources (#1164): ask the installed factory for a reader per candidate path.
             // A bound sensor becomes periodic, so binding must precede ResetPeriodicBaseline (which
@@ -5550,10 +5570,11 @@ namespace
         // OUTSIDE that lock, so a callback may register another listener (no self-deadlock, no
         // mid-iteration mutation). A listener may read collector state but must not re-enter
         // Start/Stop/Dispose (those hold op_mutex_, which this thread already holds).
+        // The line carries the collector's version, as the managed collector's does (#2006).
         void NotifyLifecycle(CollectorState state)
         {
             const auto status = ToPublicStatus(state);
-            LogMessage(HSM_LOG_LEVEL_INFO, std::string("DataCollector -> ") + StateName(state));
+            LogMessage(HSM_LOG_LEVEL_INFO, std::string("DataCollector (v. ") + HSM_COLLECTOR_VERSION_STRING + ") -> " + StateName(state));
 
             std::vector<LifecycleListener> listeners;
             {

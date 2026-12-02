@@ -12,7 +12,7 @@ endif()
 
 # VERSION tracks the C ABI semver (HSM_COLLECTOR_VERSION_* in include/hsm_collector/hsm_collector.h);
 # keep the two in sync. It feeds the find_package(hsm_collector x.y) version check (#1100).
-project(HsmCollectorNative VERSION 0.16.0 LANGUAGES CXX)
+project(HsmCollectorNative VERSION 0.16.1 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # Target topology (epic #1093 / issue #1095 §1 — "core lib / C ABI lib / C++
@@ -598,6 +598,18 @@ if(HSM_COLLECTOR_HTTP)
     add_test(NAME native_http_transport_survives_server_dropping_kept_connection
         COMMAND hsm_collector_tests native_http_transport_survives_server_dropping_kept_connection
     )
+    # #2006: the address line of Start, with the HTTP transport and with the session. Needs no server
+    # and no libcurl with WebSocket.
+    add_test(NAME native_http_start_says_the_server_address
+        COMMAND hsm_collector_tests native_http_start_says_the_server_address
+    )
+    add_test(NAME native_session_start_says_the_server_address
+        COMMAND hsm_collector_tests native_session_start_says_the_server_address
+    )
+    # #2006: the line drops the userinfo of a server address.
+    add_test(NAME native_http_start_line_carries_no_userinfo
+        COMMAND hsm_collector_tests native_http_start_line_carries_no_userinfo
+    )
     # #1662: native WebSocket client on libcurl's WebSocket API (collector session step 1,
     # ADR-0017). The connection tests need a libcurl >= 8.14.0 built with ws/wss; on any other
     # they skip and say so, unless HSM_REQUIRE_WEBSOCKET=1 makes that a failure (the CI HTTP lane).
@@ -943,6 +955,8 @@ set(NATIVE_REGRESSION_TESTS
     native_logger_deduplicates_repeated_errors_within_window
     native_logger_zero_window_logs_every_error
     native_logging_emits_lifecycle_events
+    native_start_says_no_address_without_a_transport
+    native_address_without_userinfo
     native_file_logger_writes_to_dated_file
     native_retry_meeting_full_queue_is_dropped_not_evicting_queued_values
     native_retry_below_capacity_is_always_redelivered

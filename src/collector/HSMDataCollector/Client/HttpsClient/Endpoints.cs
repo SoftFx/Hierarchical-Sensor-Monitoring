@@ -45,6 +45,29 @@ namespace HSMDataCollector.Client
 
         internal Endpoints(CollectorOptions options)
         {
+            var builder = BuildUri(options);
+
+            ConnectionAddress = $"{builder.Uri}";
+        }
+
+
+        /// <summary>
+        /// <see cref="ConnectionAddress"/> as every route uses it, without the userinfo that a
+        /// <see cref="CollectorOptions.ServerAddress"/> of the form https://user:password@host
+        /// carries in it. For the log of Start (#2006): the address is written there, a password is not.
+        /// </summary>
+        internal static string ConnectionAddressForLog(CollectorOptions options)
+        {
+            var builder = BuildUri(options);
+            builder.UserName = string.Empty;
+            builder.Password = string.Empty;
+
+            return $"{builder.Uri}";
+        }
+
+
+        private static UriBuilder BuildUri(CollectorOptions options)
+        {
             var hasExplicitScheme = Uri.TryCreate(options.ServerUrl, UriKind.Absolute, out var explicitUri)
                                     && !string.IsNullOrEmpty(explicitUri.Scheme);
             var builder = new UriBuilder(options.ServerUrl)
@@ -59,7 +82,7 @@ namespace HSMDataCollector.Client
                      && !options.AllowPlaintextTransport)
                 builder.Scheme = Uri.UriSchemeHttps;
 
-            ConnectionAddress = $"{builder.Uri}";
+            return builder;
         }
     }
 }

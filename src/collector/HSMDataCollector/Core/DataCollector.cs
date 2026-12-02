@@ -202,6 +202,13 @@ namespace HSMDataCollector.Core
         // and say nothing about it.
         private bool UsesTransportOfAnotherCollector => _ownTransport == null && _dataSender is ICollectorTransport;
 
+        // The transport in the words of the Start line: a built-in sender is the session or HTTP,
+        // whether this collector or another one made it; a sender the host brought is named as what
+        // it is, for CollectorOptions.Transport says nothing about where that one sends.
+        private string TransportName() => _dataSender is ICollectorTransport ? "the collector session"
+                                      : _dataSender is HsmHttpsClient ? "HTTP"
+                                      : "the custom DataSender it was given";
+
         // Why this collector cannot send table sensors, or null when it can (ADR-0021 point 7: tables need the
         // session transport). Read once, at construction: a sensor created on a collector that cannot send tables
         // stays Unavailable for the life of the collector.
@@ -501,6 +508,8 @@ namespace HSMDataCollector.Core
         {
             try
             {
+                LogSendAddress();
+
                 if (_transportSettingIgnored)
                     _logger.Info("CollectorOptions.Transport = Session has no effect: the collector uses the custom DataSender it was given.");
 
@@ -525,6 +534,23 @@ namespace HSMDataCollector.Core
             catch (Exception ex)
             {
                 _logger.Error($"DataCollector could not start its transport: {ex}");
+            }
+        }
+
+        // The server this collector is configured for and the transport it sends over, on every
+        // Start and before anything is sent (#2006): the line that connects a collector's log to a
+        // server when its values stop arriving. Said apart from the start of the transport: an
+        // address that cannot be rendered costs this line and nothing else (the options are not
+        // checked against it when the host brings its own DataSender, which may send anywhere).
+        private void LogSendAddress()
+        {
+            try
+            {
+                _logger.Info($"The collector sends to {Endpoints.ConnectionAddressForLog(_options)} over {TransportName()}.");
+            }
+            catch (Exception ex)
+            {
+                _logger.Error($"DataCollector could not say which server it sends to: {ex}");
             }
         }
 

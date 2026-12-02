@@ -7344,6 +7344,107 @@ namespace
         Require(IsTimeMarkerComment(CommentFromPayload(versions[1]), "Stop"), "second marker should be the Stop marker");
     }
 
+    // The Info lines of Start that name the server the collector sends to (#2006), one per Start.
+    std::vector<std::string> SendAddressLines(const std::vector<std::pair<hsm_log_level_t, std::string>>& logs)
+    {
+        static const std::string prefix = "The collector sends to ";
+        std::vector<std::string> lines;
+        for (const auto& entry : logs)
+            if (entry.first == HSM_LOG_LEVEL_INFO && entry.second.compare(0, prefix.size(), prefix) == 0)
+                lines.push_back(entry.second);
+        return lines;
+    }
+
+    // #2006: the address line of Start carries no userinfo. A userinfo without a password stays in
+    // the address MakeEndpoints builds (the host is cut at its first ':' only), so the line drops it.
+    void NativeAddressWithoutUserinfo()
+    {
+        Require(
+            hsm::http::MakeEndpoints("https://token@hsm.example.com", 4433, false).connection_address == "https://token@hsm.example.com:4433/api/sensors",
+            "premise: a userinfo without a password stays in the address MakeEndpoints builds");
+        Require(
+            hsm::http::WithoutUserinfo("https://token@hsm.example.com:4433/api/sensors") == "https://hsm.example.com:4433/api/sensors",
+            "the userinfo is dropped from the address");
+        Require(
+            hsm::http::WithoutUserinfo("https://a:b@c@hsm.example.com/api/sensors") == "https://hsm.example.com/api/sensors",
+            "everything up to the last '@' of the authority is the userinfo");
+        Require(
+            hsm::http::WithoutUserinfo("https://hsm.example.com:4433/api/sensors") == "https://hsm.example.com:4433/api/sensors",
+            "an address without userinfo is returned as it is");
+        Require(hsm::http::WithoutUserinfo("hsm.example.com") == "hsm.example.com", "an address without a scheme is returned as it is");
+
+        // A userinfo with a password loses the password on the way: the host MakeEndpoints builds is cut
+        // at its first ':', to the user. Pinned for the line, whatever becomes of that cut later.
+        const auto with_password = hsm::http::WithoutUserinfo(
+            hsm::http::MakeEndpoints("https://user:password@hsm.example.com", 4433, false).connection_address);
+        Require(with_password.find("password") == std::string::npos, "a password never reaches the line");
+    }
+
+#if defined(HSM_COLLECTOR_HTTP)
+    // #2006: Start says which server the collector sends to and over which transport: one Info line
+    // per Start, written before anything is sent. No server answers here, and the lines are read
+    // back after the stops, so the address was not learned from a connection.
+    std::vector<std::string> SendAddressLinesOfStarts(hsm_result_t (*install)(hsm_collector_t*), int starts, const char* server_address = "hsm.example.com")
+    {
+        auto options = TestOptions();
+        options.server_address = server_address;
+        options.port = 4433;
+        options.package_collect_period_ms = 200;
+        options.request_timeout_ms = 1000;
+
+        std::vector<std::pair<hsm_log_level_t, std::string>> logs;
+        auto collector = CreateCollector(options);
+        hsm_collector_set_logger(
+            collector.value,
+            [](hsm_log_level_t level, const char* message, void* user_data) {
+                static_cast<std::vector<std::pair<hsm_log_level_t, std::string>>*>(user_data)->emplace_back(level, message);
+            },
+            &logs);
+        Require(install(collector.value) == HSM_RESULT_OK, "the transport must install on a stopped collector");
+
+        for (int i = 0; i < starts; ++i)
+        {
+            Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
+            Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
+        }
+
+        return SendAddressLines(logs);
+    }
+
+    void NativeHttpStartSaysTheServerAddress()
+    {
+        const auto lines = SendAddressLinesOfStarts(&hsm_collector_use_http_transport, 2);
+
+        Require(lines.size() == 2, ("two Starts say the address twice, got " + std::to_string(lines.size())).c_str());
+        for (const auto& line : lines)
+            Require(
+                line == "The collector sends to https://hsm.example.com:4433/api/sensors over HTTP.",
+                ("the HTTP transport names the address and itself, got: " + line).c_str());
+    }
+
+    void NativeSessionStartSaysTheServerAddress()
+    {
+        const auto lines = SendAddressLinesOfStarts(&hsm_collector_use_session_transport, 1);
+
+        Require(lines.size() == 1, ("one Start says the address once, got " + std::to_string(lines.size())).c_str());
+        Require(
+            lines[0] == "The collector sends to https://hsm.example.com:4433/api/sensors over the collector session.",
+            ("the session transport names the address and itself, got: " + lines[0]).c_str());
+    }
+
+    // #2006: no credential in the line. A server address of the form https://token@host keeps its
+    // userinfo in the address the requests use, and the line drops it.
+    void NativeHttpStartLineCarriesNoUserinfo()
+    {
+        const auto lines = SendAddressLinesOfStarts(&hsm_collector_use_http_transport, 1, "https://token@hsm.example.com");
+
+        Require(lines.size() == 1, ("one Start says the address once, got " + std::to_string(lines.size())).c_str());
+        Require(
+            lines[0] == "The collector sends to https://hsm.example.com:4433/api/sensors over HTTP.",
+            ("the userinfo is not in the line, got: " + lines[0]).c_str());
+    }
+#endif
+
     // A group added for the FIRST time on an already-running collector still marks that run — the
     // managed dynamic-add path starts the sensor immediately, so its Start value must not wait for
     // the next restart.
@@ -7450,10 +7551,31 @@ namespace
                     return true;
             return false;
         };
-        Require(has_info("-> Starting"), "Start should log the Starting lifecycle transition at Info");
-        Require(has_info("-> Running"), "Start should log the Running lifecycle transition at Info");
-        Require(has_info("-> Stopping"), "Stop should log the Stopping lifecycle transition at Info");
-        Require(has_info("-> Stopped"), "Stop should log the Stopped lifecycle transition at Info");
+        // The line carries the collector's version, as the managed collector's does (#2006).
+        const std::string versioned = std::string("DataCollector (v. ") + HSM_COLLECTOR_VERSION_STRING + ") -> ";
+        Require(has_info(versioned + "Starting"), "Start should log the Starting lifecycle transition at Info, with the collector's version");
+        Require(has_info(versioned + "Running"), "Start should log the Running lifecycle transition at Info, with the collector's version");
+        Require(has_info(versioned + "Stopping"), "Stop should log the Stopping lifecycle transition at Info, with the collector's version");
+        Require(has_info(versioned + "Stopped"), "Stop should log the Stopped lifecycle transition at Info, with the collector's version");
+    }
+
+    // #2006: the address line of Start comes from the installed transport. The recording sender
+    // of this build has none, so a Start here says nothing about a server.
+    void NativeStartSaysNoAddressWithoutATransport()
+    {
+        std::vector<std::pair<hsm_log_level_t, std::string>> logs;
+        auto collector = CreateCollector();
+        hsm_collector_set_logger(
+            collector.value,
+            [](hsm_log_level_t level, const char* message, void* user_data) {
+                static_cast<std::vector<std::pair<hsm_log_level_t, std::string>>*>(user_data)->emplace_back(level, message);
+            },
+            &logs);
+
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
+
+        Require(SendAddressLines(logs).empty(), "a collector without a transport has no server address to say at Start");
     }
 
     void NativeFileLoggerWritesToDatedFile()
@@ -12422,6 +12544,11 @@ namespace
             { "native_http_transport_cancelled_send_never_leaves", [](const std::string&) { NativeHttpTransportCancelledSendNeverLeaves(); } },
             { "native_http_transport_recovers_after_timeout", [](const std::string&) { NativeHttpTransportRecoversAfterTimeout(); } },
             { "native_http_transport_survives_server_dropping_kept_connection", [](const std::string&) { NativeHttpTransportSurvivesServerDroppingKeptConnection(); } },
+            // (#2006) The address line of Start; the names carry the transport so the HTTP lane's
+            // ctest filter of CI reaches them. No server and no WebSocket needed.
+            { "native_http_start_says_the_server_address", [](const std::string&) { NativeHttpStartSaysTheServerAddress(); } },
+            { "native_session_start_says_the_server_address", [](const std::string&) { NativeSessionStartSaysTheServerAddress(); } },
+            { "native_http_start_line_carries_no_userinfo", [](const std::string&) { NativeHttpStartLineCarriesNoUserinfo(); } },
             { "native_ws_reports_libcurl_support", [](const std::string&) { NativeWsReportsLibcurlSupport(); } },
             { "native_ws_fixture_accept_key_matches_rfc", [](const std::string&) { NativeWsFixtureAcceptKeyMatchesRfc(); } },
             { "native_ws_opens_with_headers_and_subprotocol", [](const std::string&) { NativeWsOpensWithHeadersAndSubprotocol(); } },
@@ -12625,6 +12752,8 @@ namespace
             { "native_logger_deduplicates_repeated_errors_within_window", [](const std::string&) { NativeLoggerDeduplicatesRepeatedErrorsWithinWindow(); } },
             { "native_logger_zero_window_logs_every_error", [](const std::string&) { NativeLoggerZeroWindowLogsEveryError(); } },
             { "native_logging_emits_lifecycle_events", [](const std::string&) { NativeLoggingEmitsLifecycleEvents(); } },
+            { "native_start_says_no_address_without_a_transport", [](const std::string&) { NativeStartSaysNoAddressWithoutATransport(); } },
+            { "native_address_without_userinfo", [](const std::string&) { NativeAddressWithoutUserinfo(); } },
             { "native_file_logger_writes_to_dated_file", [](const std::string&) { NativeFileLoggerWritesToDatedFile(); } },
             { "native_scheduler_clock_seam_drives_periodic_posts", [](const std::string&) { NativeSchedulerClockSeamDrivesPeriodicPosts(); } },
             { "native_scheduler_on_error_isolates_throwing_callback", [](const std::string&) { NativeSchedulerOnErrorIsolatesThrowingCallback(); } },
