@@ -16,6 +16,7 @@ using HSMServer.Core.TreeStateSnapshot;
 using HSMServer.Core.TreeStateSnapshot.States;
 using HSMTableBlocks;
 using Moq;
+using NLog;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -398,6 +399,90 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.False(result.IsOk);
             Assert.True(result.IsFault, result.Error);
             Assert.False(cache.TryGetSensorByPath(_fixture.Product, path, out _));
+        }
+
+        // #2009: a refusal is a mistake of the sender, which the sender is answered with. The server's log says it
+        // once per path at Warn and then on every 1000th, never at Error: an Error per attempt put a script or a
+        // client that repeats the call into the error log with no limit.
+        [Fact]
+        public async Task A_refused_registration_is_warned_of_once_per_path_and_then_every_thousandth_never_at_Error()
+        {
+            var path = $"{Unique()}/quotes";
+            Assert.True((await RegisterTableAsync(path, Quotes)).IsOk);
+            var other = Schema(("time", TableColumnType.Time), ("ask", TableColumnType.Double));
+
+            using var warns = new WarnCapture(path);
+            using var errors = new WarnCapture(path, LogLevel.Error);
+
+            for (var i = 0; i < 1000; i++)
+                AssertRefusal(await RegisterTableAsync(path, other));
+
+            Assert.Empty(errors.Lines);
+            Assert.Equal(2, warns.Lines.Count);
+            Assert.Contains("is refused", warns.Lines[0]);
+            Assert.Contains("(total 1)", warns.Lines[0]);
+            Assert.Contains("(total 1000)", warns.Lines[1]);
+        }
+
+        [Fact]
+        public async Task Every_kind_of_refused_registration_is_a_Warn_and_a_failed_one_stays_an_Error()
+        {
+            var root = Unique();
+            await CreateIntSensorAsync($"{root}/int");
+            Assert.True((await RegisterTableAsync($"{root}/table", Quotes)).IsOk);
+            Assert.True((await RegisterTableAsync($"{root}/anotherTable", Quotes)).IsOk);
+
+            using var warns = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{root}/")), LogLevel.Warn);
+            using var refusedAtError = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{root}/")), LogLevel.Error);
+            using var failedAtError = new WarnCapture((Func<string, bool>)(line => line.Contains("Can't create sensor")), LogLevel.Error);
+
+            // Four refusals, one of each kind, under four paths: each is one Warn.
+            AssertRefusal(await RegisterTableAsync($"{root}/table", Schema(("time", TableColumnType.Time), ("ask", TableColumnType.Double))));
+            AssertRefusal(await RegisterTableAsync($"{root}/none", null));
+            AssertRefusal(await RegisterTableAsync($"{root}/int", Quotes));
+            AssertRefusal(await _valuesCache.AddOrUpdateSensorAsync(new SensorAddOrUpdateRequest(_fixture.Product, $"{root}/anotherTable")
+            {
+                Update = new SensorUpdate { Id = Guid.Empty },
+                Type = SensorType.Double,
+                TypeIsExplicit = true,
+            }));
+
+            // A registration that failed in the store is the other side (#1756): still an Error.
+            var failing = new FailingDatabaseCore(_databaseCoreManager.DatabaseCore, _ => false) { ShouldFailSensorAdd = e => e.DisplayName == "failed" };
+            await using (var cache = BuildCacheOverTheSameDatabase(failing))
+            {
+                var fault = await cache.AddOrUpdateSensorAsync(new SensorAddOrUpdateRequest(_fixture.Product, $"{root}/failed")
+                {
+                    Update = new SensorUpdate { Id = Guid.Empty },
+                    Type = SensorType.Integer,
+                    TypeIsExplicit = true,
+                });
+
+                Assert.True(fault.IsFault, fault.Error);
+            }
+
+            Assert.True(warns.Lines.Count == 4, string.Join("\n", warns.Lines));
+            Assert.Empty(refusedAtError.Lines);
+            Assert.NotEmpty(failedAtError.Lines);
+        }
+        // The counters are bounded: once MaxRefusedRegistrationPaths paths are counted they start over, and a
+        // path that goes on being refused says so once more.
+        [Fact]
+        public async Task Refused_registration_counters_start_over_past_a_thousand_paths()
+        {
+            var root = Unique();
+            using var warns = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{root}/p")), LogLevel.Warn);
+            using var errors = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{root}/p")), LogLevel.Error);
+
+            // Twice the cap, so that the counters start over whatever the tests before left in them: the
+            // first path is logged, forgotten with the rest, and logged again as a first occurrence.
+            for (var i = 0; i < 2048; i++)
+                AssertRefusal(await RegisterTableAsync($"{root}/p{i}", null));
+
+            AssertRefusal(await RegisterTableAsync($"{root}/p0", null));
+
+            Assert.Empty(errors.Lines);
+            Assert.Equal(2, warns.Lines.Count(line => line.Contains($"'{root}/p0'")));
         }
 
         [Fact]

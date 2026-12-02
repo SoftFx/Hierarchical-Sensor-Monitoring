@@ -94,6 +94,13 @@ namespace HSMServer.Core.Cache
 
         private readonly CDict<bool> _fileHistoryLocks = new(); // TODO: get file history should be fixed without this crutch
 
+        // Refused registrations per path (#2009), for WarnRefusedRegistration: by path, because a refusal has
+        // not always a sensor to carry its counter (a table registration without a schema). Bounded: when
+        // MaxRefusedRegistrationPaths paths are counted, the counters start over.
+        private readonly ConcurrentDictionary<string, long> _refusedRegistrations = new();
+
+        private const int MaxRefusedRegistrationPaths = 1024;
+
         private const int LogSampleSize = 10;
 
         // #1409: sensors per detach queue request — bounds one item's hold
@@ -1309,6 +1316,8 @@ namespace HSMServer.Core.Cache
             if (!TryCheckTableRegistration(request, out error))
             {
                 request.Refusal = error;
+                WarnRefusedRegistration(request.Path, error);
+
                 return false;
             }
 
@@ -3729,7 +3738,11 @@ namespace HSMServer.Core.Cache
                     AddServerValues(request);
                     break;
                 case SensorAddOrUpdateRequest command when !TryAddOrUpdateSensor(command, out var error, out var storeFailed):
-                    _logger.Error(error);
+                    // A registration refused for what it is (#2009) was logged where it was refused, once per
+                    // thousand: its text is the sender's answer (command.Refusal), and a client that repeats
+                    // the call would write a line each time. The other failures stay Errors, a store's included.
+                    if (command.Refusal is null)
+                        _logger.Error(error);
 
                     // A registration that failed is answered Ok, as it always was, with
                     // one exception (#1756): a failed write to the store goes back to
@@ -4010,8 +4023,29 @@ namespace HSMServer.Core.Cache
         {
             var total = Interlocked.Increment(ref counter);
 
-            if (total == 1L || total % 1000L == 0L)
+            if (IsWarnDue(total))
                 _logger.Warn($"{message()} (total {total})");
+        }
+
+        // The first occurrence, then every 1000th.
+        private static bool IsWarnDue(long total) => total == 1L || total % 1000L == 0L;
+
+        // A registration refused for what it is (#2009) is a mistake of the sender, not a fault of the server: the
+        // sender is answered with the refusal, and the log gets a Warn per path, on the first occurrence and then
+        // on every 1000th, as for a value of another type. It used to be an Error line per attempt, which put a
+        // script or a client repeating the call into the error log with no limit. The counters are per path, so
+        // that two senders with two wrong registrations both get their line, and they start over when
+        // MaxRefusedRegistrationPaths paths are counted: the memory stays bounded, and a path that goes on being
+        // refused says so once more.
+        private void WarnRefusedRegistration(string path, string refusal)
+        {
+            if (_refusedRegistrations.Count >= MaxRefusedRegistrationPaths)
+                _refusedRegistrations.Clear();
+
+            var total = _refusedRegistrations.AddOrUpdate(path, 1, static (_, current) => current + 1);
+
+            if (IsWarnDue(total))
+                _logger.Warn($"{refusal} (total {total})");
         }
 
         private bool TryAddNewSensorValue(AddSensorValueRequest request, out string error)
