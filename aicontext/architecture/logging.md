@@ -1,6 +1,6 @@
 # Logging And Diagnostics
 
-> Owner: shared | Last reviewed: 2026-12-02 | Canonical: yes
+> Owner: shared | Last reviewed: 2026-12-03 | Canonical: yes
 
 ## Goals
 
@@ -17,8 +17,8 @@ logs.
   answered with is logged here, never at `Error`, and rate-limited, since a
   sender that got it wrong repeats it on every cycle: a value of another type
   than its sensor (one line per sensor, then on every 1000th, #1991) and a
-  refused registration, the table sensors' (one line per path, then on every
-  1000th, #2009).
+  refused registration, the table sensors' (one line per product and path,
+  then on every 1000th, #2009).
 - `Error`: unexpected failures, lost work, failed delivery, storage exceptions.
   An expected client refusal the caller already receives (e.g. an MCP tool's
   validation/not-found `McpException`, or the SDK argument-binder's

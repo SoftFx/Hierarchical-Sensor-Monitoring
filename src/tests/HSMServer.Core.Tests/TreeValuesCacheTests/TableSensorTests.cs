@@ -1,6 +1,7 @@
 using HSMCommon.Model;
 using HSMDatabase.AccessManager.DatabaseEntities;
 using HSMDatabase.AccessManager.DatabaseEntities.SnapshotEntity;
+using HSMDatabase.AccessManager.TableBlocks;
 using HSMServer.Core.Cache;
 using HSMServer.Core.Cache.UpdateEntities;
 using HSMServer.Core.Model;
@@ -402,8 +403,8 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
         }
 
         // #2009: a refusal is a mistake of the sender, which the sender is answered with. The server's log says it
-        // once per path at Warn and then on every 1000th, never at Error: an Error per attempt put a script or a
-        // client that repeats the call into the error log with no limit.
+        // once per product and path at Warn and then on every 1000th, never at Error: an Error per attempt put a
+        // script or a client that repeats the call into the error log with no limit.
         [Fact]
         public async Task A_refused_registration_is_warned_of_once_per_path_and_then_every_thousandth_never_at_Error()
         {
@@ -420,8 +421,55 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.Empty(errors.Lines);
             Assert.Equal(2, warns.Lines.Count);
             Assert.Contains("is refused", warns.Lines[0]);
+            Assert.Contains($"product '{TableSensorFixture.ProductName}'", warns.Lines[0]);
             Assert.Contains("(total 1)", warns.Lines[0]);
             Assert.Contains("(total 1000)", warns.Lines[1]);
+        }
+
+        // The counter is per (product, path) (#2009): a path is relative to its product, so the same wrong
+        // path in two products is two first occurrences, two Warn lines, each naming its product.
+        [Fact]
+        public async Task The_same_path_in_two_products_is_counted_and_warned_of_per_product()
+        {
+            var path = $"{Unique()}/quotes";
+            var other = Schema(("time", TableColumnType.Time), ("ask", TableColumnType.Double));
+            var second = await _valuesCache.AddProductAsync($"Second{Unique()}", Guid.Empty);
+
+            Assert.True((await RegisterTableAsync(path, Quotes)).IsOk);
+            Assert.True((await RegisterTableAsync(_valuesCache, second.Id, path, Quotes)).IsOk);
+
+            using var warns = new WarnCapture(path);
+
+            AssertRefusal(await RegisterTableAsync(path, other));
+            AssertRefusal(await RegisterTableAsync(_valuesCache, second.Id, path, other));
+
+            Assert.Equal(2, warns.Lines.Count);
+            Assert.Contains($"product '{TableSensorFixture.ProductName}'", warns.Lines[0]);
+            Assert.Contains($"product '{second.DisplayName}'", warns.Lines[1]);
+        }
+
+        // A registration that goes through spends its pair's refusal counter (#2009): fixed and then broken
+        // again, the path is a first occurrence once more, not a silent total that waits for the next 1000th.
+        [Fact]
+        public async Task A_registration_that_succeeds_spends_its_paths_refusal_counter()
+        {
+            var path = $"{Unique()}/quotes";
+            var other = Schema(("time", TableColumnType.Time), ("ask", TableColumnType.Double));
+
+            Assert.True((await RegisterTableAsync(path, Quotes)).IsOk);
+
+            using var warns = new WarnCapture(path);
+
+            AssertRefusal(await RegisterTableAsync(path, other));
+            Assert.Contains("(total 1)", Assert.Single(warns.Lines));
+
+            // Fixed: the registered schema again is a successful registration.
+            Assert.True((await RegisterTableAsync(path, Quotes)).IsOk);
+
+            // Broken again: a first occurrence once more, not a silent total 2.
+            AssertRefusal(await RegisterTableAsync(path, other));
+            Assert.Equal(2, warns.Lines.Count);
+            Assert.All(warns.Lines, line => Assert.Contains("(total 1)", line));
         }
 
         [Fact]
@@ -432,9 +480,13 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.True((await RegisterTableAsync($"{root}/table", Quotes)).IsOk);
             Assert.True((await RegisterTableAsync($"{root}/anotherTable", Quotes)).IsOk);
 
+            // The failed registration lives under a root of its own: its Error line names its path, and the
+            // counts here stay about the refused paths of this root alone.
+            var failedRoot = Unique();
+
             using var warns = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{root}/")), LogLevel.Warn);
             using var refusedAtError = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{root}/")), LogLevel.Error);
-            using var failedAtError = new WarnCapture((Func<string, bool>)(line => line.Contains("Can't create sensor")), LogLevel.Error);
+            using var failedAtError = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{failedRoot}/")), LogLevel.Error);
 
             // Five refusals, one of each kind, under five paths: each is one Warn.
             AssertRefusal(await RegisterTableAsync($"{root}/table", Schema(("time", TableColumnType.Time), ("ask", TableColumnType.Double))));
@@ -454,15 +506,19 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
                 Schema = Quotes,
             }));
 
-            // A registration that failed in the store is the other side (#1756): still an Error.
-            var failing = new FailingDatabaseCore(_databaseCoreManager.DatabaseCore, _ => false) { ShouldFailSensorAdd = e => e.DisplayName == "failed" };
-            await using (var cache = BuildCacheOverTheSameDatabase(failing))
+            // A registration that failed in the store is the other side (#1756): still an Error, and one that
+            // names the sensor it failed on — a block store that cannot open fails a table registration
+            // before anything is created.
+            await using (var cache = BuildCacheOverTheSameDatabase())
             {
-                var fault = await cache.AddOrUpdateSensorAsync(new SensorAddOrUpdateRequest(_fixture.Product, $"{root}/failed")
+                cache.OpenTableBlockStore = () => throw new TableBlockStoreException("the block store cannot be opened (test)");
+
+                var fault = await cache.AddOrUpdateSensorAsync(new SensorAddOrUpdateRequest(_fixture.Product, $"{failedRoot}/quotes")
                 {
                     Update = new SensorUpdate { Id = Guid.Empty },
-                    Type = SensorType.Integer,
+                    Type = SensorType.Table,
                     TypeIsExplicit = true,
+                    Schema = Quotes,
                 });
 
                 Assert.True(fault.IsFault, fault.Error);
@@ -470,26 +526,50 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
 
             Assert.True(warns.Lines.Count == 5, string.Join("\n", warns.Lines));
             Assert.Empty(refusedAtError.Lines);
-            Assert.NotEmpty(failedAtError.Lines);
+            Assert.Contains($"Table sensor '{failedRoot}/quotes' was not created", Assert.Single(failedAtError.Lines));
         }
-        // The counters are bounded: once MaxRefusedRegistrationPaths paths are counted they start over, and a
-        // path that goes on being refused says so once more.
+
+        // The counters are bounded (#2009), but never by forgetting a pair that keeps coming back: past the
+        // cap no new (product, path) pair is counted — its refusals join one shared counter, rate-limited the
+        // same way — and a counted pair keeps its own counter, so a crowd of rotating distinct paths cannot
+        // turn every refusal into a first occurrence again. A cache of its own, so that the pair counts and
+        // the shared counter start at zero whatever the rest of the class refused.
         [Fact]
-        public async Task Refused_registration_counters_start_over_past_a_thousand_paths()
+        public async Task Refused_registration_counters_are_bounded_without_forgetting_the_paths_that_return()
         {
             var root = Unique();
+            await using var cache = BuildCacheOverTheSameDatabase();
+
             using var warns = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{root}/p")), LogLevel.Warn);
+            using var overflow = new WarnCapture((Func<string, bool>)(line => line.Contains("counted together")), LogLevel.Warn);
             using var errors = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{root}/p")), LogLevel.Error);
 
-            // Twice the cap, so that the counters start over whatever the tests before left in them: the
-            // first path is logged, forgotten with the rest, and logged again as a first occurrence.
-            for (var i = 0; i < 2048; i++)
-                AssertRefusal(await RegisterTableAsync($"{root}/p{i}", null));
+            // The cap, in distinct pairs: each is counted and warned of once.
+            for (var i = 0; i < TreeValuesCache.MaxRefusedRegistrations; i++)
+                AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/p{i}", null));
 
-            AssertRefusal(await RegisterTableAsync($"{root}/p0", null));
+            Assert.Equal(TreeValuesCache.MaxRefusedRegistrations, warns.Lines.Count);
+            Assert.Empty(overflow.Lines);
+
+            // A thousand more distinct pairs: none is counted and no per-path line is written; the shared
+            // counter says so on its first occurrence and on its thousandth, as a counted pair would.
+            for (var i = 0; i < 1000; i++)
+                AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/x{i}", null));
+
+            Assert.Equal(TreeValuesCache.MaxRefusedRegistrations, warns.Lines.Count);
+            Assert.Equal(2, overflow.Lines.Count);
+            Assert.Contains("(total 1)", overflow.Lines[0]);
+            Assert.Contains("(total 1000)", overflow.Lines[1]);
+
+            // The steady state this bound is for: a pair that returns is no first occurrence again — the
+            // first path of the cap is a silent total 2, and a pair from past the cap a silent shared 1001.
+            AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/p0", null));
+            AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/x0", null));
+
+            Assert.Equal(TreeValuesCache.MaxRefusedRegistrations, warns.Lines.Count);
+            Assert.Equal(2, overflow.Lines.Count);
 
             Assert.Empty(errors.Lines);
-            Assert.Equal(2, warns.Lines.Count(line => line.Contains($"'{root}/p0'")));
         }
 
         [Fact]
@@ -571,7 +651,10 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
         };
 
         private Task<HSMCommon.TaskResult.TaskResult> RegisterTableAsync(string path, TableSchema schema, string description = null) =>
-            _valuesCache.AddOrUpdateSensorAsync(new SensorAddOrUpdateRequest(_fixture.Product, path)
+            RegisterTableAsync(_valuesCache, _fixture.Product, path, schema, description);
+
+        private Task<HSMCommon.TaskResult.TaskResult> RegisterTableAsync(TreeValuesCache cache, Guid productId, string path, TableSchema schema, string description = null) =>
+            cache.AddOrUpdateSensorAsync(new SensorAddOrUpdateRequest(productId, path)
             {
                 Update = new SensorUpdate { Id = Guid.Empty, Description = description },
                 Type = SensorType.Table,

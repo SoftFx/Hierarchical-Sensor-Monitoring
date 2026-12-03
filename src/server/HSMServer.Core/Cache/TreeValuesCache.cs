@@ -94,12 +94,20 @@ namespace HSMServer.Core.Cache
 
         private readonly CDict<bool> _fileHistoryLocks = new(); // TODO: get file history should be fixed without this crutch
 
-        // Refused registrations per path (#2009), for WarnRefusedRegistration: by path, because a refusal has
-        // not always a sensor to carry its counter (a table registration without a schema). Bounded: when
-        // MaxRefusedRegistrationPaths paths are counted, the counters start over.
-        private readonly ConcurrentDictionary<string, long> _refusedRegistrations = new();
+        // Refused registrations per (product, path) pair (#2009), for WarnRefusedRegistration: a path is
+        // relative to its product, so the same path in two products is two senders, and a refusal has not
+        // always a sensor to carry its counter (a table registration without a schema). Bounded: once
+        // MaxRefusedRegistrations pairs are counted no new pair is counted, and a pair that keeps coming
+        // back is never forgotten — the refusals of the pairs past the cap share one counter.
+        private readonly ConcurrentDictionary<(Guid ProductId, string Path), long> _refusedRegistrations = new();
 
-        private const int MaxRefusedRegistrationPaths = 1024;
+        // The refusals of the (product, path) pairs past the cap of _refusedRegistrations: counted together,
+        // rate-limited the same way, so neither memory nor line count grows with the number of distinct
+        // wrong registrations.
+        private long _refusedRegistrationOverflow;
+
+        // Test-visible (HSMServer.Core.Tests): the bounded-counter test fills exactly this many pairs.
+        internal const int MaxRefusedRegistrations = 1024;
 
         private const int LogSampleSize = 10;
 
@@ -1316,7 +1324,7 @@ namespace HSMServer.Core.Cache
             if (!TryCheckTableRegistration(request, out error))
             {
                 request.Refusal = error;
-                WarnRefusedRegistration(request.Path, error);
+                WarnRefusedRegistration(request.ProductId, request.Path, error);
 
                 return false;
             }
@@ -1345,7 +1353,14 @@ namespace HSMServer.Core.Cache
             }
 
             update = update with { Id = sensor.Id };
-            return TryUpdateSensor(update, checkStore: true, out error, out storeFailed);
+            var applied = TryUpdateSensor(update, checkStore: true, out error, out storeFailed);
+
+            // A registration that went through spends its pair's refusal counter (#2009): broken again
+            // after a fix, the path is a first occurrence once more, not a silent total past one.
+            if (applied)
+                _refusedRegistrations.TryRemove((request.ProductId, request.Path), out _);
+
+            return applied;
         }
 
         // Table sensors (ADR-0021, #1844). A table registration needs a schema, and on a path
@@ -4031,22 +4046,36 @@ namespace HSMServer.Core.Cache
         private static bool IsWarnDue(long total) => total == 1L || total % 1000L == 0L;
 
         // A registration refused for what it is (#2009) is a mistake of the sender, not a fault of the server: the
-        // sender is answered with the refusal, and the log gets a Warn per path, on the first occurrence and then
-        // on every 1000th, as for a value of another type. It used to be an Error line per attempt, which put a
-        // script or a client repeating the call into the error log with no limit. The counters are per path, so
-        // that two senders with two wrong registrations both get their line, and they start over when
-        // MaxRefusedRegistrationPaths paths are counted: the memory stays bounded, and a path that goes on being
-        // refused says so once more.
-        private void WarnRefusedRegistration(string path, string refusal)
+        // sender is answered with the refusal, and the log gets a Warn per product and path, on the first occurrence
+        // and then on every 1000th, as for a value of another type. It used to be an Error line per attempt, which
+        // put a script or a client repeating the call into the error log with no limit. The counters are per
+        // (product, path), so that the same wrong path in two products is counted and said apart, and bounded
+        // without forgetting anyone: past MaxRefusedRegistrations counted pairs no new pair is counted, and its
+        // refusals join one shared counter, rate-limited the same way — a full reset at the cap would make every
+        // refusal of a rotating crowd of paths a first occurrence again, the very flood this is here to stop.
+        private void WarnRefusedRegistration(Guid productId, string path, string refusal)
         {
-            if (_refusedRegistrations.Count >= MaxRefusedRegistrationPaths)
-                _refusedRegistrations.Clear();
+            var key = (productId, path);
 
-            var total = _refusedRegistrations.AddOrUpdate(path, 1, static (_, current) => current + 1);
+            if (!_refusedRegistrations.ContainsKey(key) && _refusedRegistrations.Count >= MaxRefusedRegistrations)
+            {
+                CountAndWarnRateLimited(ref _refusedRegistrationOverflow,
+                    () => $"More than {MaxRefusedRegistrations} distinct (product, path) pairs are being refused registrations: " +
+                          $"the pairs past that cap are counted together here, each refusal still answered to its sender");
+
+                return;
+            }
+
+            var total = _refusedRegistrations.AddOrUpdate(key, static _ => 1L, static (_, current) => current + 1);
 
             if (IsWarnDue(total))
-                _logger.Warn($"{refusal} (total {total})");
+                _logger.Warn($"{refusal} (product '{DescribeProduct(productId)}') (total {total})");
         }
+
+        // The product a refusal's path is relative to, for its Warn line: the name when the tree still
+        // holds the product, the id when it does not (a removal between the dispatch and the refusal).
+        private string DescribeProduct(Guid productId) =>
+            TryGetProduct(productId, out var product) ? product.DisplayName : productId.ToString();
 
         private bool TryAddNewSensorValue(AddSensorValueRequest request, out string error)
         {
