@@ -3838,9 +3838,13 @@
             <summary>
             The write initiator, resolved identically everywhere it is needed
             (policy, template and schedule writes, the rollback engine): the
-            token's OWNER as a user (the token acts as its owner, #1384); a
-            cookie principal (the web UI) carries no token claims and falls to
-            the authenticated identity name. ONE helper because the undo
+            token's OWNER as a user (the token acts as its owner, #1384); the
+            web UI's principal is the STORED user itself — UserProcessorMiddleware
+            replaces the cookie principal with the <see cref="T:HSMServer.Model.Authentication.User"/> object,
+            which carries no identity (ADR-0025), so its name is read off the
+            object, the way JournalAdministrationService.PrincipalIsAdmin reads
+            its admin flag (#2001). A cookie principal that was not replaced
+            still falls to its identity name. ONE helper because the undo
             journal's author strings must stay consistent across transports.
             </summary>
         </member>

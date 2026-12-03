@@ -286,6 +286,36 @@ namespace HSMServer.Core.Tests.Model.ManagementApi
             Assert.Equal(created.Value.Id, new Guid(entry.AfterSchedule.Id));
         }
 
+        // #2001: the web editor's save — the principal UserProcessorMiddleware
+        // leaves behind is the STORED user (no identity, ADR-0012) and the
+        // authorization rides the cookie access twin. The row's author is the
+        // signed-in user: before the fix the helper found no name on the
+        // principal and journaled "api-token" for every web write.
+        [Fact]
+        public void SaveSchedule_FromTheStoredWebUser_JournalsTheSignedInUser()
+        {
+            var webUser = new User("web-admin") { IsAdmin = true };
+            var changeSetId = Guid.NewGuid();
+            var form = ScheduleDto();
+
+            Assert.True(_schedules.TryValidateScheduleYaml(form.Schedule, out var schedule, out var errors),
+                string.Join("; ", errors));
+            schedule.Name = form.Name;
+            schedule.Timezone = form.Timezone;
+
+            var saved = _schedules.SaveSchedule(webUser, null, schedule,
+                new ChangeSetWriteOptions { ChangeSetId = changeSetId },
+                new CookieUserAccess(webUser, _valuesCache));
+
+            Assert.True(saved.Success, saved.Failure?.Message);
+
+            var stored = _journal.Get(changeSetId);
+
+            Assert.Equal(ChangeSetEntryKind.AlertSchedule, Assert.Single(stored.Entries).Kind);
+            Assert.Equal("web-admin", stored.Author);
+            Assert.Equal(InitiatorType.User, stored.AuthorType);
+        }
+
         [Fact]
         public async Task PartiallyAppliedTemplateCreate_JournalsTheAppliedHalf()
         {
