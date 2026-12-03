@@ -51,7 +51,7 @@ namespace HSMServer.Middleware.Telemetry
                 {
                     context.SetPublicApiInfo(info);
 
-                    _statistics.AddRequest(info.TelemetryPath, context.Request.ContentLength);
+                    _statistics.AddRequest(info, context.Request.ContentLength);
 
                     return true;
                 }

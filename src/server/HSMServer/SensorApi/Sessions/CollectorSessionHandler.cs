@@ -587,7 +587,7 @@ namespace HSMServer.SensorApi.Sessions
                     break;
             }
 
-            _telemetry.AddResponse(session.Caller.TelemetryPath, output.WrittenCount);
+            _telemetry.AddResponse(session.Caller, output.WrittenCount);
 
             silence.Arm();
             await session.SendAsync(output.WrittenMemory, aborted);
@@ -759,7 +759,7 @@ namespace HSMServer.SensorApi.Sessions
 
                 var id = request.Id.Value;
 
-                _telemetry.AddRequest(caller.TelemetryPath, frame.Length);
+                _telemetry.AddRequest(caller, frame.Length);
 
                 output.Clear();
 
@@ -793,7 +793,7 @@ namespace HSMServer.SensorApi.Sessions
                         break;
                 }
 
-                _telemetry.AddResponse(caller.TelemetryPath, output.WrittenCount);
+                _telemetry.AddResponse(caller, output.WrittenCount);
 
                 silence.Arm();
                 await session.SendAsync(output.WrittenMemory, aborted);
@@ -894,7 +894,7 @@ namespace HSMServer.SensorApi.Sessions
                 return false;
             }
 
-            _telemetry.AddRequest(caller.TelemetryPath, frame.Length);
+            _telemetry.AddRequest(caller, frame.Length);
 
             output.Clear();
 
@@ -903,7 +903,7 @@ namespace HSMServer.SensorApi.Sessions
             else
                 await HandleBlockAsync(session, caller, header, frame.Payload[header.BlockOffset..], output, aborted);
 
-            _telemetry.AddResponse(caller.TelemetryPath, output.WrittenCount);
+            _telemetry.AddResponse(caller, output.WrittenCount);
 
             silence.Arm();
             await session.SendAsync(output.WrittenMemory, aborted);
@@ -932,7 +932,7 @@ namespace HSMServer.SensorApi.Sessions
                 return false;
             }
 
-            _telemetry.AddRequest(caller.TelemetryPath, frame.Length);
+            _telemetry.AddRequest(caller, frame.Length);
 
             output.Clear();
 
@@ -941,7 +941,7 @@ namespace HSMServer.SensorApi.Sessions
             else
                 await session.Files.HandlePieceAsync(header, frame.Payload, output, aborted);
 
-            _telemetry.AddResponse(caller.TelemetryPath, output.WrittenCount);
+            _telemetry.AddResponse(caller, output.WrittenCount);
 
             silence.Arm();
             await session.SendAsync(output.WrittenMemory, aborted);

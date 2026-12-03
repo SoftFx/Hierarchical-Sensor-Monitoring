@@ -49,7 +49,7 @@ namespace HSMServer.Middleware.Telemetry
             // A request that was upgraded is a collector session: its traffic was counted
             // frame by frame, and its HTTP response has no body to count.
             if (context.TryGetPublicApiInfo(out var requestInfo) && !SessionProtocol.WasUpgraded(context))
-                _statistics.AddResponse(requestInfo.TelemetryPath, context.Response.ContentLength);
+                _statistics.AddResponse(requestInfo, context.Response.ContentLength);
         }
 
         // POST /api/sensors/commands and POST /api/sensors/addOrUpdate, the routes of
