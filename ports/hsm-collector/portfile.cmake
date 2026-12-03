@@ -10,8 +10,8 @@
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO SoftFx/Hierarchical-Sensor-Monitoring
-    REF collector-v0.16.0
-    SHA512 54cf95c14b21cdfe17b108b2c43b620533be3c5c7c5ed06014b11504c5dcc479338f8f314bbe976476cd9277efc68d1d36e0b9411d305c5634bed1d94ad636d5
+    REF collector-v0.16.1
+    SHA512 d1a3ce6bd09bc8fe6dcca5e27a731730a4789cd79ab4bc3c8a759855628e9f3dacc257fefd87d46632a2ffa0ff1982347104f2dda88ec59b536572bf5696324c
     HEAD_REF master
 )
 
