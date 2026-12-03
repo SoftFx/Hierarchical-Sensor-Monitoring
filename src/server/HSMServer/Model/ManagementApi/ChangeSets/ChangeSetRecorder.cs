@@ -5,6 +5,7 @@ using HSMServer.Core.ChangeSets;
 using HSMServer.Core.Journal;
 using HSMServer.Core.Model;
 using HSMServer.Core.TableOfChanges;
+using HSMServer.Model.Authentication;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
@@ -47,9 +48,13 @@ namespace HSMServer.Model.ManagementApi.ChangeSets
         /// <summary>
         /// The write initiator, resolved identically everywhere it is needed
         /// (policy, template and schedule writes, the rollback engine): the
-        /// token's OWNER as a user (the token acts as its owner, #1384); a
-        /// cookie principal (the web UI) carries no token claims and falls to
-        /// the authenticated identity name. ONE helper because the undo
+        /// token's OWNER as a user (the token acts as its owner, #1384); the
+        /// web UI's principal is the STORED user itself — UserProcessorMiddleware
+        /// replaces the cookie principal with the <see cref="User"/> object,
+        /// which carries no identity (ADR-0025), so its name is read off the
+        /// object, the way JournalAdministrationService.PrincipalIsAdmin reads
+        /// its admin flag (#2001). A cookie principal that was not replaced
+        /// still falls to its identity name. ONE helper because the undo
         /// journal's author strings must stay consistent across transports.
         /// </summary>
         public static InitiatorInfo InitiatorOf(System.Security.Claims.ClaimsPrincipal user, IUserManager users)
@@ -57,7 +62,7 @@ namespace HSMServer.Model.ManagementApi.ChangeSets
             var ownerClaim = user?.FindFirst(HsmApiTokenClaims.OwnerUserId)?.Value;
             var owner = Guid.TryParse(ownerClaim, out var ownerId) ? users[ownerId] : null;
 
-            var name = owner?.Name ?? user?.Identity?.Name;
+            var name = owner?.Name ?? (user as User)?.Name ?? user?.Identity?.Name;
 
             return InitiatorInfo.AsUser(string.IsNullOrEmpty(name) ? "api-token" : name);
         }

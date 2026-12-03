@@ -569,6 +569,35 @@ namespace HSMServer.Core.Tests.Model.ManagementApi
             Assert.Equal("web-admin", _journal.Get(Guid.Parse(rolledBack.Value.RollbackChangeSetId)).Author);
         }
 
+        // #2001: the same web rollback with the principal the web REALLY hands
+        // over — UserProcessorMiddleware replaces the cookie principal with
+        // the stored user, which carries no identity (ADR-0012). The test
+        // above passes a hand-rolled cookie principal, which is why it stayed
+        // green while production journaled every web rollback as "api-token".
+        [Fact]
+        public async Task Rollback_FromTheStoredWebUser_RestoresEntries_AndJournalsTheSignedInUser()
+        {
+            var sensor = await CreateSensorAsync("rbStoredUser");
+            var createdId = Guid.NewGuid();
+            var created = await _policies.CreateSensorPolicyAsync(sensor.Id, DataPolicy(icon: "cookie-me"), User,
+                new ChangeSetWriteOptions { ChangeSetId = createdId });
+            Assert.True(created.Success, created.Failure?.Message);
+
+            var webUser = new User("web-admin") { IsAdmin = true };
+
+            var rolledBack = await _changeSets.RollbackAsync(createdId, webUser,
+                access: new CookieUserAccess(webUser, _valuesCache));
+
+            Assert.True(rolledBack.Success, rolledBack.Failure?.Message);
+            Assert.Equal("completed", rolledBack.Value.Status);
+            Assert.Empty(sensor.Policies);
+
+            var rollback = _journal.Get(Guid.Parse(rolledBack.Value.RollbackChangeSetId));
+
+            Assert.Equal("web-admin", rollback.Author);
+            Assert.Equal(InitiatorType.User, rollback.AuthorType);
+        }
+
         [Fact]
         public async Task TwoWritesToOneList_UnderOneChangeSet_RollBackCleanlyWithoutForce()
         {
