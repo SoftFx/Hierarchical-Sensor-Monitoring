@@ -1,6 +1,6 @@
 # Feature: Write faults of the LevelDB databases
 
-> Owner: storage | Last reviewed: 2026-11-28 | Canonical: yes
+> Owner: storage | Last reviewed: 2026-12-02 | Canonical: yes
 > Scope: what every LevelDB database of the server does after a write fails (a full disk), so that no write is acknowledged that a restart would drop (#1791, ADR-0024).
 
 ---
@@ -81,6 +81,7 @@ and is not covered here (ADR-0022).
 | `LevelDbWrites.GuardedPut/GuardedDelete/GuardedWrite` | same file | The only way the store code writes to a raw `DB` |
 | `LevelDbWritesRefusedException : ServerDatabaseException` | same file | Thrown for a refused write; nothing of it was written |
 | `LevelDbWriteFaults` (`Shared`, `Failures`, `RefusedWrites`, `RefusingDatabases`) | same file | Process-wide counters for the self-monitoring |
+| `DbKey.Describe(ReadOnlySpan<byte>)` | `src/database/HSMDatabase.AccessManager/DbKey.cs` | The key of a sensor value as a log line needs it: `sensor <id> at <UTC time>`; a sensor's prefix is the sensor alone, a key of another shape is hex. The value stores name a failed or refused write, read and delete of a value with it (#2010). |
 
 ## Key Files
 
@@ -101,7 +102,14 @@ directory and LevelDB's `leveldb.approximate-memory-usage` property.
 
 - **Log**: an `Error` when a database starts refusing writes (`LevelDB database <path>: a write failed (...)`), one
   `Warn` when the first roll cannot close the log (with the reason: too little free space, or LevelDB did not close
-  it), an `Info` when the writes are taken again.
+  it), an `Info` when the writes are taken again. Every value write that fails or is refused is one more `Error` of
+  the value store, `Failed to write data for sensor <id> at <UTC time>` (`SensorValuesDatabaseWorker` and the sealed
+  week alike, one line per write, not rate-limited), and so are its failed reads and deletes: the key is named by
+  `DbKey.Describe`. Before #2010 the key (a Guid and the ticks) was printed as UTF-8 text, a row of unreadable
+  characters that made `grep` take `HSM-all-log.txt` for a binary file and said nothing about which value was lost.
+  Pinned by `FailedWriteLogTests` and `DbKeyDescribeTests`. Not changed: the journal store's failed reads and deletes
+  still print their keys as text (`JournalValuesDatabaseWorker`; a journal key is not a `DbKey`), its write names the
+  record's id as before.
 - **Self-monitoring** (`Database/`, posted with the 5-minute sample):
   - `Write failures`: native writes that failed since the start; Error in the sample in which it grew.
   - `Refused writes`: writes refused after a failure since the start; Error in the sample in which it grew.

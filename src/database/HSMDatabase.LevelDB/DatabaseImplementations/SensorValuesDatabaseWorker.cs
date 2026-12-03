@@ -38,7 +38,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e)
             {
-                _logger.Error(e, $"Failed to write data for {key.GetString()}");
+                _logger.Error(e, $"Failed to write data for {DbKey.Describe(key)}");
             }
         }
 
@@ -58,7 +58,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e)
             {
-                _logger.Error($"Failed removing values [{from.GetString()}, {to.GetString()}] - {e.Message}");
+                _logger.Error($"Failed removing values [{DbKey.Describe(from)}, {DbKey.Describe(to)}] - {e.Message}");
             }
         }
 
@@ -70,7 +70,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e)
             {
-                _logger.Error($"Failed getting value {key.GetString()} - {e.Message}");
+                _logger.Error($"Failed getting value {DbKey.Describe(key)} - {e.Message}");
 
                 return [];
             }
@@ -84,7 +84,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e)
             {
-                _logger.Error($"Failed getting latest value {key.GetString()} - {e.Message}");
+                _logger.Error($"Failed getting latest value {DbKey.Describe(key)} - {e.Message}");
 
                 return null;
             }
@@ -98,7 +98,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e)
             {
-                _logger.Error($"Failed getting first value {key.GetString()} - {e.Message}");
+                _logger.Error($"Failed getting first value {DbKey.Describe(key)} - {e.Message}");
 
                 return null;
             }
@@ -125,7 +125,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e)
             {
-                _logger.Error($"Failed getting value [{from.GetString()}, {to.GetString()}] - {e.Message}");
+                _logger.Error($"Failed getting value [{DbKey.Describe(from)}, {DbKey.Describe(to)}] - {e.Message}");
 
                 return Enumerable.Empty<byte[]>();
             }
@@ -139,7 +139,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e)
             {
-                _logger.Error($"Failed getting value [{to.GetString()}, {from.GetString()}] - {e.Message}");
+                _logger.Error($"Failed getting value [{DbKey.Describe(to)}, {DbKey.Describe(from)}] - {e.Message}");
 
                 return Enumerable.Empty<byte[]>();
             }
@@ -153,7 +153,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
             catch (Exception e)
             {
-                _logger.Error($"Failed getting value [{to.GetString()}, {from.GetString()}] - {e.Message}");
+                _logger.Error($"Failed getting value [{DbKey.Describe(to)}, {DbKey.Describe(from)}] - {e.Message}");
 
                 return Enumerable.Empty<(byte[], byte[])>();
             }
