@@ -14,6 +14,8 @@ using HSMSensorDataObjects;
 using HSMSensorDataObjects.SensorRequests;
 using HSMSensorDataObjects.SensorValueRequests;
 using Moq;
+using NLog;
+using NLog.Targets;
 using Xunit;
 
 namespace HSMServer.Core.Tests.BackgroundServices
@@ -22,7 +24,10 @@ namespace HSMServer.Core.Tests.BackgroundServices
     // A rate sensor posts a value every minute for as long as the server runs, whether or not
     // anything was counted, so a node that is merely forgotten goes on re-creating its four
     // sensors in the tree: a node whose client is gone is retired instead. The collector is
-    // mocked; the tree is two dictionaries behind the cache interface.
+    // mocked; the tree is two dictionaries behind the cache interface. In the NLog-isolated
+    // collection (run alone), because one test reads what the registry logs through the
+    // process-wide NLog configuration.
+    [Collection("NLog isolated")]
     public class ClientStatisticsSensorsTests
     {
         private delegate void OutProductCallback(Guid id, out ProductModel product, out string error);
@@ -349,6 +354,40 @@ namespace HSMServer.Core.Tests.BackgroundServices
 
             Assert.All(oldNode.SensorPaths, path => Assert.True(sensors.IsRetired(path)));
             Assert.All(newNode.SensorPaths, path => Assert.False(sensors.IsRetired(path)));
+        }
+
+
+        // The names a key no longer has must not bring its retired node back. A session (a
+        // directive push, the hello response) or a straggler request that still holds the
+        // names the key had before the rename asks with the OLD PublicApiRequestInfo: its
+        // ids resolve, but its path is the old one, and that mismatch is what the sweep
+        // retired the node by. The old path stays retired, and no takeover line is logged.
+        [Fact]
+        public void RenamedKey_AStaleCallerOfTheOldName_DoesNotReviveTheRetiredNode()
+        {
+            var sensors = CreateSensors();
+            var caller = AddClient(AddProduct("Product"), "X");
+
+            var oldNode = sensors[caller];
+            caller.Key.Update(new AccessKeyUpdate(caller.Key.Id, KeyState.Active) { DisplayName = "Y" });
+            sensors.RetireDeadClients(); // the names no longer build the old path: retired
+
+            var memory = new MemoryTarget { Layout = "${message}" };
+            var previous = LogManager.Configuration;
+            LogManager.Setup().LoadConfiguration(cfg => cfg.ForLogger().WriteTo(memory));
+
+            try
+            {
+                Assert.Null(sensors[caller]); // the stale caller, its TelemetryPath still the old one
+            }
+            finally
+            {
+                LogManager.Configuration = previous;
+            }
+
+            Assert.All(oldNode.SensorPaths, path => Assert.True(sensors.IsRetired(path)));
+            Assert.DoesNotContain(memory.Logs, line => line.Contains("Client statistics node"));
+            Assert.Equal(4, ClientSensors().Count); // nothing was built on the old path
         }
 
 

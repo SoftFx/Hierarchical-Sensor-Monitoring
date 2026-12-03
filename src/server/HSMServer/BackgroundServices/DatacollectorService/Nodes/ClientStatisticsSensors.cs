@@ -35,6 +35,9 @@ namespace HSMServer.BackgroundServices
     // these very instances: the collector dedups sensors by path, so a node built on an
     // occupied path is handed the sensors already there. A new key under the name of a
     // deleted one takes the retired node over (Revive) and its counting goes on as before.
+    // A revival asks the same of the names as the retirement did: only a client whose
+    // CURRENT names build the path takes a retired node back, so a session that still
+    // holds the names a renamed key had (a stale caller) does not undo the retirement.
     internal sealed class ClientStatisticsSensors
     {
         public const string TotalGroup = "_Total";
@@ -142,22 +145,24 @@ namespace HSMServer.BackgroundServices
                 return node.Sensors;
 
             // The path belongs to a retired node: its sensors are what any node built here
-            // would get. A live client takes them over; a dead one gets nothing.
+            // would get. A client whose current names still build the path takes them over;
+            // anyone else — a dead key, a session that still holds the names a renamed key
+            // had — gets nothing.
             if (_retired.TryGetValue(path, out var retired))
-                return IsLive(caller) ? Revive(path, retired, caller) : null;
+                return IsLive(caller, path, out _) ? Revive(path, retired, caller) : null;
 
-            if (!IsLive(caller))
+            if (!IsLive(caller, path, out _))
                 return null;
 
             node = _nodes.GetOrAdd(path, p => new ClientNode(caller.Product.Id, caller.Key.Id, caller.CollectorName, new WebRequestNode(_collector, p)));
 
-            // The key can die between the check above and the add. The node is in the registry
-            // now: if it is this client's, it is retired here rather than left to the next
-            // sweep. A node another client built on the path is not touched.
-            if (!IsLive(caller))
+            // The key can die, or be renamed, between the check above and the add. The node
+            // is in the registry now: if it is this client's, it is retired here rather than
+            // left to the next sweep. A node another client built on the path is not touched.
+            if (!IsLive(caller, path, out var reason))
             {
                 if (node.KeyId == caller.Key.Id && node.ProductId == caller.Product.Id)
-                    Retire(path, node, "its access key or product is deleted");
+                    Retire(path, node, reason);
 
                 return null;
             }
@@ -182,7 +187,12 @@ namespace HSMServer.BackgroundServices
                 revived = _nodes.TryGetValue(path, out var node) ? node : revived;
             }
 
-            Logger.Info("Client statistics node taken over by a new access key: {0}", path);
+            // Which of the two it was: a key other than the one the node was retired for is a
+            // takeover; the same key is the node's own client, back under its old name.
+            if (caller.Key.Id == retired.KeyId && caller.Product.Id == retired.ProductId)
+                Logger.Info("Client statistics node taken back by its own access key: {0}", path);
+            else
+                Logger.Info("Client statistics node taken over by a new access key: {0}", path);
 
             return revived.Sensors;
         }
@@ -210,22 +220,30 @@ namespace HSMServer.BackgroundServices
         private static string BuildNodePath(string product, string key, string collectorName) =>
             string.Join(CommonConstants.SensorPathSeparator, product, key, collectorName);
 
-        private bool IsLive(PublicApiRequestInfo caller) =>
-            TryResolve(caller.Product.Id, caller.Key.Id, out _, out _);
+        private bool IsLive(ClientNode node, out string reason) =>
+            IsLive(node.ProductId, node.KeyId, node.CollectorName, node.Sensors.Path, out reason);
+
+        // A caller is asked by the path its request names: with the CURRENT names, not the
+        // ones the caller was resolved with. The sweep retires a node whose names no longer
+        // build its path, and a revival is decided by the same condition — otherwise a
+        // session that still holds the names a renamed key had (a stale caller, whose ids
+        // resolve but whose path is the old one) would undo the retirement.
+        private bool IsLive(PublicApiRequestInfo caller, string path, out string reason) =>
+            IsLive(caller.Product.Id, caller.Key.Id, caller.CollectorName, path, out reason);
 
         // Existence, not validity: a blocked or an expired key keeps its node, it can be
-        // unblocked or extended again. The names are compared too: a renamed key or product
-        // counts under a new path from its next request on, and the node under the old name is
-        // left with nothing to count.
-        private bool IsLive(ClientNode node, out string reason)
+        // unblocked or extended again. The names are compared against the path too: a renamed
+        // key or product counts under a new path from its next request on, and the node under
+        // the old name is left with nothing to count.
+        private bool IsLive(Guid productId, Guid keyId, string collectorName, string path, out string reason)
         {
-            if (!TryResolve(node.ProductId, node.KeyId, out var key, out var product))
+            if (!TryResolve(productId, keyId, out var key, out var product))
             {
                 reason = "its access key or product is deleted";
                 return false;
             }
 
-            reason = BuildNodePath(product.DisplayName, key.DisplayName, node.CollectorName) == node.Sensors.Path
+            reason = BuildNodePath(product.DisplayName, key.DisplayName, collectorName) == path
                 ? null
                 : "its access key or product was renamed";
 
