@@ -96,18 +96,28 @@ namespace HSMServer.Core.Cache
 
         // Refused registrations per (product, path) pair (#2009), for WarnRefusedRegistration: a path is
         // relative to its product, so the same path in two products is two senders, and a refusal has not
-        // always a sensor to carry its counter (a table registration without a schema). Bounded: once
-        // MaxRefusedRegistrations pairs are counted no new pair is counted, and a pair that keeps coming
-        // back is never forgotten — the refusals of the pairs past the cap share one counter.
-        private readonly ConcurrentDictionary<(Guid ProductId, string Path), long> _refusedRegistrations = new();
+        // always a sensor to carry its counter (a table registration without a schema). Bounded: once about
+        // MaxRefusedRegistrations pairs are counted no new pair is counted — the cap is approximate, the
+        // check in WarnRefusedRegistration is not one step with the add — and a pair that keeps coming back
+        // is never forgotten while it does: the refusals of the pairs past the cap share one counter. A pair
+        // not refused for RefusedRegistrationExpiry frees its slot, so the cap counts CURRENT offenders, not
+        // the pairs of the process's whole life.
+        private readonly ConcurrentDictionary<(Guid ProductId, string Path), RefusedRegistrationState> _refusedRegistrations = new();
 
         // The refusals of the (product, path) pairs past the cap of _refusedRegistrations: counted together,
         // rate-limited the same way, so neither memory nor line count grows with the number of distinct
-        // wrong registrations.
+        // wrong registrations. Every rate-limited line carries the refusal that reached it as a sample, so
+        // the shared counter still tells an operator what the pairs past the cap are refused for.
         private long _refusedRegistrationOverflow;
 
         // Test-visible (HSMServer.Core.Tests): the bounded-counter test fills exactly this many pairs.
         internal const int MaxRefusedRegistrations = 1024;
+
+        // How long a pair that has stopped being refused keeps its slot in _refusedRegistrations: past this
+        // window the slot is free for a current offender and the pair's next refusal is a first occurrence
+        // again. In hours, so the cap measures offenders of the last day, not of the whole uptime.
+        // Internal-settable so tests can shrink it to milliseconds (they backdate the stamps instead).
+        internal TimeSpan RefusedRegistrationExpiry { get; set; } = TimeSpan.FromHours(24);
 
         private const int LogSampleSize = 10;
 
@@ -4050,26 +4060,69 @@ namespace HSMServer.Core.Cache
         // and then on every 1000th, as for a value of another type. It used to be an Error line per attempt, which
         // put a script or a client repeating the call into the error log with no limit. The counters are per
         // (product, path), so that the same wrong path in two products is counted and said apart, and bounded
-        // without forgetting anyone: past MaxRefusedRegistrations counted pairs no new pair is counted, and its
-        // refusals join one shared counter, rate-limited the same way — a full reset at the cap would make every
-        // refusal of a rotating crowd of paths a first occurrence again, the very flood this is here to stop.
+        // without forgetting anyone: past MaxRefusedRegistrations counted pairs no new pair is counted — the cap is
+        // approximate, the check below is not one step with the add, so parallel product queues can count a few
+        // pairs past it; harmless, the bound is about memory and line count, not exactness — and its refusals join
+        // one shared counter, rate-limited the same way, every line carrying the refusal that reached it as a
+        // sample. A full reset at the cap instead would make every refusal of a rotating crowd of paths a first
+        // occurrence again, the very flood this is here to stop. A pair's entry stays while its path keeps being
+        // refused (every refusal refreshes it) and expires RefusedRegistrationExpiry after the last one: the cap
+        // then measures current offenders, so a burst of unique wrong paths, or the pairs of a product since
+        // removed, cannot fill it for the rest of the process's life.
         private void WarnRefusedRegistration(Guid productId, string path, string refusal)
         {
             var key = (productId, path);
 
-            if (!_refusedRegistrations.ContainsKey(key) && _refusedRegistrations.Count >= MaxRefusedRegistrations)
+            if (!_refusedRegistrations.ContainsKey(key) && _refusedRegistrations.Count >= MaxRefusedRegistrations && !TrySweepExpiredRefusedRegistrations())
             {
                 CountAndWarnRateLimited(ref _refusedRegistrationOverflow,
                     () => $"More than {MaxRefusedRegistrations} distinct (product, path) pairs are being refused registrations: " +
-                          $"the pairs past that cap are counted together here, each refusal still answered to its sender");
+                          $"the pairs past that cap are counted together here, each refusal still answered to its sender. " +
+                          $"Sample: {refusal} (product '{DescribeProduct(productId)}')");
 
                 return;
             }
 
-            var total = _refusedRegistrations.AddOrUpdate(key, static _ => 1L, static (_, current) => current + 1);
+            var now = Environment.TickCount64;
+            var expiredBefore = (long)RefusedRegistrationExpiry.TotalMilliseconds;
 
-            if (IsWarnDue(total))
-                _logger.Warn($"{refusal} (product '{DescribeProduct(productId)}') (total {total})");
+            var state = _refusedRegistrations.AddOrUpdate(key,
+                _ => new RefusedRegistrationState(Total: 1L, LastSeenTick: now),
+                (_, current) => now - current.LastSeenTick >= expiredBefore
+                    ? new RefusedRegistrationState(Total: 1L, LastSeenTick: now)
+                    : new RefusedRegistrationState(Total: current.Total + 1L, LastSeenTick: now));
+
+            if (IsWarnDue(state.Total))
+                _logger.Warn($"{refusal} (product '{DescribeProduct(productId)}') (total {state.Total})");
+        }
+
+        // One (product, path) pair's refused registrations: the running total behind the rate-limited Warn,
+        // and the tick of the pair's last refusal, for the expiry window.
+        private readonly record struct RefusedRegistrationState(long Total, long LastSeenTick);
+
+        // Frees the slots of the pairs not refused for the expiry window, so a cap reached by yesterday's
+        // offenders does not hide today's: called only once the cap is reached, O(bound) there, never on the
+        // path below the cap. True when the dictionary is below the cap afterwards, so the caller counts
+        // the new pair instead of joining the shared overflow counter.
+        private bool TrySweepExpiredRefusedRegistrations()
+        {
+            var now = Environment.TickCount64;
+            var expiredBefore = (long)RefusedRegistrationExpiry.TotalMilliseconds;
+
+            foreach (var pair in _refusedRegistrations)
+                if (now - pair.Value.LastSeenTick >= expiredBefore)
+                    _refusedRegistrations.TryRemove(pair.Key, out _);
+
+            return _refusedRegistrations.Count < MaxRefusedRegistrations;
+        }
+
+        // Test seam for the expiry window (round 2 of #2009): shifts every pair's last-seen stamp into the
+        // PAST, so a test expires entries deterministically instead of Thread.Sleep-ing out the window.
+        // Internal; no production callers.
+        internal void BackdateRefusedRegistrations(long byMilliseconds)
+        {
+            foreach (var pair in _refusedRegistrations)
+                _refusedRegistrations[pair.Key] = pair.Value with { LastSeenTick = pair.Value.LastSeenTick - byMilliseconds };
         }
 
         // The product a refusal's path is relative to, for its Warn line: the name when the tree still

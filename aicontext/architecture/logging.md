@@ -18,7 +18,10 @@ logs.
   sender that got it wrong repeats it on every cycle: a value of another type
   than its sensor (one line per sensor, then on every 1000th, #1991) and a
   refused registration, the table sensors' (one line per product and path,
-  then on every 1000th, #2009).
+  then on every 1000th; bounded at about 1024 pairs counted at a time — a
+  pair not refused for 24 hours frees its slot, and the pairs past the cap
+  join one shared counter whose every rate-limited line carries the refusal
+  and the product that reached it as a sample, #2009).
 - `Error`: unexpected failures, lost work, failed delivery, storage exceptions.
   An expected client refusal the caller already receives (e.g. an MCP tool's
   validation/not-found `McpException`, or the SDK argument-binder's

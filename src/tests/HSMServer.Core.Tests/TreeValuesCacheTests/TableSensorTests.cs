@@ -531,9 +531,10 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
 
         // The counters are bounded (#2009), but never by forgetting a pair that keeps coming back: past the
         // cap no new (product, path) pair is counted — its refusals join one shared counter, rate-limited the
-        // same way — and a counted pair keeps its own counter, so a crowd of rotating distinct paths cannot
-        // turn every refusal into a first occurrence again. A cache of its own, so that the pair counts and
-        // the shared counter start at zero whatever the rest of the class refused.
+        // same way, every line carrying the refusal that reached it — and a counted pair keeps its own
+        // counter, so a crowd of rotating distinct paths cannot turn every refusal into a first occurrence
+        // again. A cache of its own, so that the pair counts and the shared counter start at zero whatever
+        // the rest of the class refused.
         [Fact]
         public async Task Refused_registration_counters_are_bounded_without_forgetting_the_paths_that_return()
         {
@@ -561,6 +562,12 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.Contains("(total 1)", overflow.Lines[0]);
             Assert.Contains("(total 1000)", overflow.Lines[1]);
 
+            // The shared line is a useful sample, not a generic sentence: each names the pair that reached
+            // it, its refusal, and its product, so an operator still sees what is being refused past the cap.
+            Assert.Contains($"Table sensor '{root}/x0'", overflow.Lines[0]);
+            Assert.Contains($"product '{TableSensorFixture.ProductName}'", overflow.Lines[0]);
+            Assert.Contains($"Table sensor '{root}/x999'", overflow.Lines[1]);
+
             // The steady state this bound is for: a pair that returns is no first occurrence again — the
             // first path of the cap is a silent total 2, and a pair from past the cap a silent shared 1001.
             AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/p0", null));
@@ -570,6 +577,53 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.Equal(2, overflow.Lines.Count);
 
             Assert.Empty(errors.Lines);
+        }
+
+        // A pair's slot is held while its path keeps being refused and freed RefusedRegistrationExpiry after the last
+        // one (#2009 round 2): the cap measures CURRENT offenders, so a burst of unique wrong paths, or the pairs of a
+        // product since removed, does not fill it for the rest of the process's life. A pair that returns after the
+        // window is a first occurrence again; one that recurs within it keeps its total. The window is passed by
+        // backdating the stamps, not by waiting it out.
+        [Fact]
+        public async Task An_expired_refused_pair_frees_its_slot_and_is_a_first_occurrence_again()
+        {
+            var root = Unique();
+            await using var cache = BuildCacheOverTheSameDatabase();
+
+            using var warns = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{root}/")), LogLevel.Warn);
+            using var overflow = new WarnCapture((Func<string, bool>)(line => line.Contains("counted together")), LogLevel.Warn);
+
+            // The cap, in distinct pairs: each is counted and warned of once.
+            for (var i = 0; i < TreeValuesCache.MaxRefusedRegistrations; i++)
+                AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/p{i}", null));
+
+            Assert.Equal(TreeValuesCache.MaxRefusedRegistrations, warns.Lines.Count);
+            Assert.Empty(overflow.Lines);
+
+            // The window passes: every counted pair is now older than the expiry.
+            cache.BackdateRefusedRegistrations((long)TimeSpan.FromHours(25).TotalMilliseconds);
+
+            // A pair that returns after the window is a first occurrence again, not a silent total 2: its
+            // expired entry is reset where it stands, before any sweep has run.
+            AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/p0", null));
+
+            Assert.Equal(TreeValuesCache.MaxRefusedRegistrations + 1, warns.Lines.Count);
+            Assert.Contains($"Table sensor '{root}/p0'", warns.Lines[TreeValuesCache.MaxRefusedRegistrations]);
+            Assert.Contains("(total 1)", warns.Lines[TreeValuesCache.MaxRefusedRegistrations]);
+
+            // A fresh pair is counted and warned of as well, not sent to the shared counter: the expired
+            // pairs have freed their slots.
+            AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/fresh", null));
+
+            Assert.Equal(TreeValuesCache.MaxRefusedRegistrations + 2, warns.Lines.Count);
+            Assert.Contains($"Table sensor '{root}/fresh'", warns.Lines[TreeValuesCache.MaxRefusedRegistrations + 1]);
+
+            // Within the window the totals hold: both pairs are silent 2s, and nothing overflows.
+            AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/p0", null));
+            AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/fresh", null));
+
+            Assert.Equal(TreeValuesCache.MaxRefusedRegistrations + 2, warns.Lines.Count);
+            Assert.Empty(overflow.Lines);
         }
 
         [Fact]
