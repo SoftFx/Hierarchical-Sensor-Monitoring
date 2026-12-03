@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using HSMDataCollector.Core;
 using HSMDataCollector.Options;
@@ -101,6 +102,35 @@ namespace HSMServer.Core.Tests.BackgroundServices
             Assert.Equal(4, ClientSensors().Count);
             Assert.All(node.SensorPaths, path => Assert.True(sensors.IsRetired(path)));
             Assert.False(sensors.IsRetired($"{ClientStatisticsSensors.ClientsRoot}/{ClientStatisticsSensors.TotalGroup}/{WebRequestNode.RecvBytesNode}"));
+        }
+
+
+        // The collector runs every sensor path through DefaultPrototype.BuildPath, which
+        // splits each part on '/' and drops the empty and the whitespace-only segments, so a
+        // client name like "svc/" or "a//b" sends its values under ".../svc" and ".../a/b" —
+        // never under the raw telemetry path "Product/X/svc/". The node is keyed by the
+        // form the collector sends: keyed by the raw one, the retirement would let the
+        // values through, and the four sensors would be re-created after their removal.
+        [Theory]
+        [InlineData("svc/", "svc")]
+        [InlineData("/svc", "svc")]
+        [InlineData("a//b", "a/b")]
+        [InlineData("a/ /b", "a/b")]
+        public void CollectorNameTheCollectorNormalizes_TheRetiredNodeCoversThePathsItSends(string collectorName, string sentName)
+        {
+            var sensors = CreateSensors();
+            var caller = AddClient(AddProduct("Product"), "X", collectorName);
+
+            var node = sensors[caller];
+            Assert.NotNull(node);
+            _keys.Remove(caller.Key.Id);
+            sensors.RetireDeadClients();
+
+            var sentPath = $"{ClientStatisticsSensors.ClientsRoot}/Product/X/{sentName}/{WebRequestNode.RecvBytesNode}";
+
+            Assert.Contains(sentPath, node.SensorPaths);
+            Assert.True(sensors.IsRetired(sentPath)); // what the collector puts on a value
+            Assert.Empty(sensors.WithoutRetired(new List<IntSensorValue> { new() { Path = sentPath } }));
         }
 
 
@@ -305,6 +335,58 @@ namespace HSMServer.Core.Tests.BackgroundServices
 
             Assert.Equal(4, ClientSensors().Count);
             Assert.All(ClientSensors(), path => Assert.True(sensors.IsRetired(path)));
+        }
+
+
+        // The narrow race of the miss-to-add step: a request of a new key has missed both
+        // maps and is stalled inside its liveness check, while a deleted key's request — its
+        // own check passed before the deletion lands between the two — builds a node on the
+        // same path and retires it. The stalled request then builds its own node there:
+        // without the cleanup under the gate, the path would sit in both maps at once, every
+        // later request would find the live node, no revival would ever run, and the live
+        // key's counts would be dropped until the restart.
+        [Fact]
+        public async Task NewKeyStalledBetweenTheLookupsAndItsAdd_OfAPathADeletedKeyRetires_IsNotLeftDropped()
+        {
+            var sensors = CreateSensors();
+            var product = AddProduct("Product");
+            var deleted = AddClient(product, "X");
+            var created = AddClient(product, "X"); // the same path, another key
+
+            var stalled = new ManualResetEventSlim();
+            var stalledMayGo = new ManualResetEventSlim();
+            var deletedKeyLookups = 0;
+            var createdKeyLookups = 0;
+
+            _cache.Setup(c => c.GetAccessKey(It.IsAny<Guid>())).Returns((Guid id) =>
+            {
+                // The deleted key's request: live at its first check, dead at its second
+                // (the deletion lands between the two).
+                if (id == deleted.Key.Id)
+                    return ++deletedKeyLookups == 2 ? null : deleted.Key;
+
+                // The new key's request: its first check — after it has missed both maps —
+                // waits until the deleted key's request has built and retired its node.
+                if (id == created.Key.Id && ++createdKeyLookups == 1)
+                {
+                    stalled.Set();
+                    stalledMayGo.Wait(TimeSpan.FromSeconds(10));
+                }
+
+                return _keys.GetValueOrDefault(id);
+            });
+
+            var createdNode = Task.Run(() => sensors[created]);
+            Assert.True(stalled.Wait(TimeSpan.FromSeconds(10)));
+
+            Assert.Null(sensors[deleted]); // builds a node on the path, finds its key gone, retires it
+
+            stalledMayGo.Set();
+            var node = await createdNode;
+
+            Assert.NotNull(node);
+            Assert.All(node.SensorPaths, path => Assert.False(sensors.IsRetired(path)));
+            Assert.Same(node, sensors[created]); // the later requests find the live node, and it counts
         }
 
 

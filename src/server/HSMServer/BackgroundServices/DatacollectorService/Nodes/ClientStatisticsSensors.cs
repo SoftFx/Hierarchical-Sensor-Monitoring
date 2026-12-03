@@ -58,9 +58,10 @@ namespace HSMServer.BackgroundServices
         private readonly ConcurrentDictionary<string, ClientNode> _nodes = new();
         private readonly ConcurrentDictionary<string, ClientNode> _retired = new();
 
-        // Taken by a retirement and by a takeover only: they run from the thread that deletes
-        // a key, the statistics thread and request threads at once, and change the same path.
-        // A lookup on the hot path and the drop of the output never take it.
+        // Taken by a retirement, by a takeover and by the last step of a node's build only:
+        // they run from the thread that deletes a key, the statistics thread and request
+        // threads at once, and change the same path. A lookup on the hot path and the drop
+        // of the output never take it.
         private readonly object _transitions = new();
 
         private readonly IDataCollector _collector;
@@ -139,7 +140,7 @@ namespace HSMServer.BackgroundServices
 
         private WebRequestNode NodeFor(PublicApiRequestInfo caller)
         {
-            var path = caller.TelemetryPath;
+            var path = NormalizePath(caller.TelemetryPath);
 
             if (_nodes.TryGetValue(path, out var node))
                 return node.Sensors;
@@ -165,6 +166,20 @@ namespace HSMServer.BackgroundServices
                     Retire(path, node, reason);
 
                 return null;
+            }
+
+            // A retirement can have claimed the path between this request's miss of the two
+            // maps and its add: a deleted key's stalled request built a node there — its own
+            // check passed before the deletion — and retired it once this request had
+            // already looked the path up. The claim would outlive the node it was taken
+            // for: every later request finds this node, so no revival ever runs, and a live
+            // client's counts are dropped until the restart. Whatever is claimed on the
+            // path goes, as a revival has it: this client is live, and its node is the one
+            // live on the path now.
+            lock (_transitions)
+            {
+                if (_nodes.TryGetValue(path, out var live) && live == node)
+                    _retired.TryRemove(path, out _);
             }
 
             return node.Sensors;
@@ -218,7 +233,20 @@ namespace HSMServer.BackgroundServices
         }
 
         private static string BuildNodePath(string product, string key, string collectorName) =>
-            string.Join(CommonConstants.SensorPathSeparator, product, key, collectorName);
+            NormalizePath(string.Join(CommonConstants.SensorPathSeparator, product, key, collectorName));
+
+        // The node path as the collector puts it on a value: every sensor it creates runs
+        // its path through DefaultPrototype.BuildPath, which splits each part on '/' and
+        // drops the empty and the whitespace-only segments, so a collector name like "svc/"
+        // or "a//b" sends its values under ".../svc" and ".../a/b" — never under the raw
+        // TelemetryPath the parts were joined into. The node is keyed by that same form:
+        // keyed by the raw one, a retirement would not match the sensor paths the collector
+        // sends, and the four sensors would go on being re-created (#2007). Two raw paths
+        // that normalize alike are one node, as they already are one sensor set there.
+        private static string NormalizePath(string path) =>
+            string.Join(CommonConstants.SensorPathSeparator,
+                path.Split(CommonConstants.SensorPathSeparator, StringSplitOptions.RemoveEmptyEntries)
+                    .Where(part => !string.IsNullOrWhiteSpace(part)));
 
         private bool IsLive(ClientNode node, out string reason) =>
             IsLive(node.ProductId, node.KeyId, node.CollectorName, node.Sensors.Path, out reason);
