@@ -115,9 +115,9 @@ namespace HSMServer.Core.Cache
 
         // How long a pair that has stopped being refused keeps its slot in _refusedRegistrations: past this
         // window the slot is free for a current offender and the pair's next refusal is a first occurrence
-        // again. In hours, so the cap measures offenders of the last day, not of the whole uptime.
-        // Internal-settable so tests can shrink it to milliseconds (they backdate the stamps instead).
-        internal TimeSpan RefusedRegistrationExpiry { get; set; } = TimeSpan.FromHours(24);
+        // again. In hours, so the cap measures offenders of the last day, not of the whole uptime. Tests do
+        // not shrink it: they backdate the stamps (BackdateRefusedRegistrations).
+        private static readonly TimeSpan RefusedRegistrationExpiry = TimeSpan.FromHours(24);
 
         private const int LogSampleSize = 10;
 
@@ -4084,11 +4084,10 @@ namespace HSMServer.Core.Cache
             }
 
             var now = Environment.TickCount64;
-            var expiredBefore = (long)RefusedRegistrationExpiry.TotalMilliseconds;
 
             var state = _refusedRegistrations.AddOrUpdate(key,
                 _ => new RefusedRegistrationState(Total: 1L, LastSeenTick: now),
-                (_, current) => now - current.LastSeenTick >= expiredBefore
+                (_, current) => IsExpiredRefusedRegistration(current.LastSeenTick, now)
                     ? new RefusedRegistrationState(Total: 1L, LastSeenTick: now)
                     : new RefusedRegistrationState(Total: current.Total + 1L, LastSeenTick: now));
 
@@ -4100,6 +4099,11 @@ namespace HSMServer.Core.Cache
         // and the tick of the pair's last refusal, for the expiry window.
         private readonly record struct RefusedRegistrationState(long Total, long LastSeenTick);
 
+        // A pair's entry has expired: its path has not been refused for the window, so it is no current
+        // offender — the slot is free (the sweep) and a returning refusal is a first occurrence again.
+        private static bool IsExpiredRefusedRegistration(long lastSeenTick, long now) =>
+            now - lastSeenTick >= (long)RefusedRegistrationExpiry.TotalMilliseconds;
+
         // Frees the slots of the pairs not refused for the expiry window, so a cap reached by yesterday's
         // offenders does not hide today's: called only once the cap is reached, O(bound) there, never on the
         // path below the cap. True when the dictionary is below the cap afterwards, so the caller counts
@@ -4107,10 +4111,9 @@ namespace HSMServer.Core.Cache
         private bool TrySweepExpiredRefusedRegistrations()
         {
             var now = Environment.TickCount64;
-            var expiredBefore = (long)RefusedRegistrationExpiry.TotalMilliseconds;
 
             foreach (var pair in _refusedRegistrations)
-                if (now - pair.Value.LastSeenTick >= expiredBefore)
+                if (IsExpiredRefusedRegistration(pair.Value.LastSeenTick, now))
                     _refusedRegistrations.TryRemove(pair.Key, out _);
 
             return _refusedRegistrations.Count < MaxRefusedRegistrations;

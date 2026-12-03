@@ -545,12 +545,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             using var overflow = new WarnCapture((Func<string, bool>)(line => line.Contains("counted together")), LogLevel.Warn);
             using var errors = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{root}/p")), LogLevel.Error);
 
-            // The cap, in distinct pairs: each is counted and warned of once.
-            for (var i = 0; i < TreeValuesCache.MaxRefusedRegistrations; i++)
-                AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/p{i}", null));
-
-            Assert.Equal(TreeValuesCache.MaxRefusedRegistrations, warns.Lines.Count);
-            Assert.Empty(overflow.Lines);
+            await FillTheRefusedRegistrationCapAsync(cache, root, warns, overflow);
 
             // A thousand more distinct pairs: none is counted and no per-path line is written; the shared
             // counter says so on its first occurrence and on its thousandth, as a counted pair would.
@@ -593,12 +588,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             using var warns = new WarnCapture((Func<string, bool>)(line => line.Contains($"'{root}/")), LogLevel.Warn);
             using var overflow = new WarnCapture((Func<string, bool>)(line => line.Contains("counted together")), LogLevel.Warn);
 
-            // The cap, in distinct pairs: each is counted and warned of once.
-            for (var i = 0; i < TreeValuesCache.MaxRefusedRegistrations; i++)
-                AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/p{i}", null));
-
-            Assert.Equal(TreeValuesCache.MaxRefusedRegistrations, warns.Lines.Count);
-            Assert.Empty(overflow.Lines);
+            await FillTheRefusedRegistrationCapAsync(cache, root, warns, overflow);
 
             // The window passes: every counted pair is now older than the expiry.
             cache.BackdateRefusedRegistrations((long)TimeSpan.FromHours(25).TotalMilliseconds);
@@ -685,6 +675,17 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.False(result.IsOk);
             Assert.False(result.IsFault, $"a refusal reported as a fault: {result.Error}");
             Assert.False(string.IsNullOrEmpty(result.Error));
+        }
+
+        // The shared start of the two bounded-counter tests: the cap in distinct refused pairs, each
+        // counted and warned of once, nothing overflowing yet.
+        private async Task FillTheRefusedRegistrationCapAsync(TreeValuesCache cache, string root, WarnCapture warns, WarnCapture overflow)
+        {
+            for (var i = 0; i < TreeValuesCache.MaxRefusedRegistrations; i++)
+                AssertRefusal(await RegisterTableAsync(cache, _fixture.Product, $"{root}/p{i}", null));
+
+            Assert.Equal(TreeValuesCache.MaxRefusedRegistrations, warns.Lines.Count);
+            Assert.Empty(overflow.Lines);
         }
 
         private static TableSchema Schema(params (string Name, TableColumnType Type)[] columns) =>
