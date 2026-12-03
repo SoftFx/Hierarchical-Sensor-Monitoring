@@ -7,29 +7,34 @@ using NLog.Targets;
 
 namespace HSMServer.Core.Tests.Infrastructure
 {
-    // A Warn+ rule for the TreeValuesCache logger beside whatever is configured; keeps the lines about the one
-    // sensor a test names. The rule goes into the process-wide NLog configuration, which the test classes that run
-    // in parallel change through this class only, under one lock.
+    // A rule for the TreeValuesCache logger beside whatever is configured, from a level up (Warn by default, so
+    // Error lines are kept too); keeps the lines a test names. The rule goes into the process-wide NLog
+    // configuration, which the test classes that run in parallel change through this class only, under one lock.
     internal sealed class WarnCapture : IDisposable
     {
         private const string LoggerName = "TreeValuesCache";
 
         private static readonly object ConfigurationGate = new();
 
-        private readonly string _path;
+        private readonly Func<string, bool> _keep;
         private readonly MemoryTarget _memory = new() { Layout = "${message}" };
         private readonly LoggingRule _rule;
         private readonly LoggingConfiguration _config;
 
 
-        public WarnCapture(string path)
+        // The lines that name the sensor's path in quotes.
+        public WarnCapture(string path, LogLevel minLevel = null) : this(line => line.Contains($"'{path}'"), minLevel) { }
+
+
+        // The lines `keep` accepts, from `minLevel` up.
+        public WarnCapture(Func<string, bool> keep, LogLevel minLevel)
         {
-            _path = path;
+            _keep = keep;
 
             lock (ConfigurationGate)
             {
                 _config = LogManager.Configuration ?? new LoggingConfiguration();
-                _rule = new LoggingRule(LoggerName, LogLevel.Warn, _memory);
+                _rule = new LoggingRule(LoggerName, minLevel ?? LogLevel.Warn, _memory);
                 _config.LoggingRules.Add(_rule);
 
                 if (LogManager.Configuration is null)
@@ -39,7 +44,7 @@ namespace HSMServer.Core.Tests.Infrastructure
             }
         }
 
-        public List<string> Lines => _memory.Logs.Where(l => l.Contains($"'{_path}'")).ToList();
+        public List<string> Lines => _memory.Logs.Where(line => _keep(line)).ToList();
 
         public void Dispose()
         {
