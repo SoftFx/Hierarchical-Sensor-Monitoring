@@ -90,7 +90,8 @@ of the installed agent's, and an update could not roll back.
   first).
 - **`--update` verifies the server's certificate.** For a self-signed one add `--allow-untrusted`: the
   binary is then checked by its SHA-256 alone, which came over the same connection, and the update says
-  so. `--check-update` and the sensor data are not affected.
+  so. `--check-update` and the sensor data are not affected. Every request goes over TLS; an `http://`
+  server address too, as the agent always sends it.
 
 Exit codes, so that a script can tell the outcomes apart:
 
@@ -99,8 +100,8 @@ Exit codes, so that a script can tell the outcomes apart:
 | 0 | up to date | updated, or already up to date |
 | 10 | the server offers a newer version | — |
 | 11 | the server offers an older version | older version: `--allow-downgrade` is needed |
-| 1 | error | error, nothing was changed; also a rollback that could not put the previous version back — the new one is then left in place |
-| 2 | — | the new version did not start and was rolled back |
+| 1 | error | error, nothing was changed; or the machine is not as it was, and the message says what is left: the previous version could not be put back or started again, or the new one would not stop for the rollback |
+| 2 | — | the new version did not start and was rolled back; the previous version runs again |
 
 A misspelt argument exits with 1 when `--update` was asked for, so that a script never reads a typo
 as an outcome of the update.

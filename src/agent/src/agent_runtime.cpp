@@ -51,11 +51,10 @@ namespace hsm::agent
             // `port`, not url.port: a port written into server.address does not reach the collector's
             // endpoint either, and the question here is about the port the collector is using.
             //
-            // Always TLS, whatever scheme server.address names: the agent never enables the collector's
-            // plaintext transport, so the endpoint builder (MakeEndpoints, allow_plaintext = false)
-            // sends an "http://" address over https as well. A plain-HTTP probe would get a 400 from
-            // the server's TLS listener and call a working server unreachable.
-            constexpr bool kHttps = true;
+            // Over TLS whatever scheme server.address names, as the collector sends its data (the
+            // agent never enables its plaintext transport, so MakeEndpoints, allow_plaintext = false,
+            // sends an "http://" address over https as well): HttpGet speaks TLS only. A plain-HTTP
+            // probe would get a 400 from the server's TLS listener and call a working server unreachable.
             // No WinHTTP proxy: the collector's libcurl transport ignores the machine-wide WinHTTP proxy
             // (netsh winhttp), so a probe through it could see a different network than the data does
             // (a proxy that only lets CONNECT through to 443 would make a working 44330 look dead).
@@ -69,7 +68,7 @@ namespace hsm::agent
             std::vector<char> body;
             std::wstring marker_name = Utf8ToWide(kServerMarkerHeader); // retired_port.hpp
             std::string marker;
-            const int status = HttpGet(sess, L"/api/sensors/testConnection", kHttps, L"", body, &marker_name, &marker, kProbeTimeoutMs);
+            const int status = HttpGet(sess, L"/api/sensors/testConnection", L"", body, &marker_name, &marker, kProbeTimeoutMs);
             if (status != 200)
                 return PortAnswer::Nothing;
             // Exactly the value the server sends. A "not a stranger" check, not authentication: any

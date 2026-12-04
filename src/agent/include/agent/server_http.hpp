@@ -4,9 +4,11 @@
 /// @brief One HTTPS GET to the agent's own server, over WinHTTP (#1655, #2026).
 ///
 /// Shared by the retired-port probe of the runtime (`agent_runtime.cpp`) and by the update
-/// commands (`apply_update.cpp`). TLS is enforced; `allow_untrusted` lets a self-signed server work
-/// where the caller accepts it: the sensor data mirrors the config setting, and the update
-/// commands decide for themselves (`apply_update.cpp`).
+/// commands (`apply_update.cpp`). Always TLS, whatever scheme `server.address` names: the agent
+/// never sends a request to its server in plain text (its collector sends an `http://` address over
+/// TLS as well), and there is no way to ask `HttpGet` for another transport. `allow_untrusted` lets
+/// a self-signed server work where the caller accepts it: the sensor data mirrors the config
+/// setting, and the update commands decide for themselves (`apply_update.cpp`).
 
 #include <string>
 #include <vector>
@@ -19,17 +21,17 @@
 
 namespace hsm::agent
 {
-    /// Where the configured server answers.
+    /// Where the configured server answers — over TLS, always.
     struct ServerUrl
     {
-        bool https = true;
         std::string host;
         int port = 443;
         bool ok = false;
     };
 
-    /// `address` is `server.address`: `https://host[:port][/path]`, `http://…`, or a bare host
-    /// (https). The port is `config_port` unless the address names one.
+    /// `address` is `server.address`: `https://host[:port][/path]`, `http://…` or a bare host. All
+    /// three name the same kind of server: the scheme only tells where the host starts. The port is
+    /// `config_port` unless the address names one.
     ServerUrl ParseServerUrl(const std::string& address, int config_port);
 
     std::wstring Utf8ToWide(const std::string& s);
@@ -51,11 +53,10 @@ namespace hsm::agent
         bool Valid() const { return session != nullptr && connect != nullptr; }
     };
 
-    /// Do a GET request; return the body in `body_out` and optionally read a named response
-    /// header. Returns the HTTP status code, or 0 on transport failure. A positive `timeout_ms`
-    /// replaces WinHTTP's default timeouts (resolve, connect, send, receive) for this request.
-    int HttpGet(const WinHttpSession& sess, const std::wstring& path, bool https,
-                const std::wstring& extra_headers, std::vector<char>& body_out,
-                const std::wstring* resp_header_name = nullptr, std::string* resp_header_out = nullptr,
-                int timeout_ms = 0);
+    /// Do a GET request over TLS; return the body in `body_out` and optionally read a named
+    /// response header. Returns the HTTP status code, or 0 on transport failure. A positive
+    /// `timeout_ms` replaces WinHTTP's default timeouts (resolve, connect, send, receive) for this
+    /// request.
+    int HttpGet(const WinHttpSession& sess, const std::wstring& path, const std::wstring& extra_headers, std::vector<char>& body_out,
+                const std::wstring* resp_header_name = nullptr, std::string* resp_header_out = nullptr, int timeout_ms = 0);
 } // namespace hsm::agent

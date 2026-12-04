@@ -213,6 +213,10 @@ the download then says so on the console and in the Event Log. Without the flag 
 certificate is not trusted is not reached, and the refusal names the flag. `--check-update`
 changes nothing and honours the config setting, as the sensor data does.
 
+Every request goes over TLS whatever scheme `server.address` names, the retired-port probe as
+well: `HttpGet` has no other transport (`server_http.cpp`), and an `http://` address is sent over
+TLS as the collector sends it.
+
 Both must be **the installed exe**: run from another copy, one taken from a downloaded bundle, each
 refuses with exit 1 before anything else. The version they compare is the one built into the exe
 that runs them, so only the installed exe's answer is the installed agent's, and `--update` keeps
@@ -246,18 +250,28 @@ names another server, or another key, updates from that server what the service 
      service there.
   2. Download `GET /api/agent/exe` with the `Key` header, verify the SHA-256 against the manifest's,
      stage the file as `%ProgramFiles%\HSM Agent\hsm-agent.new.exe`. A mismatch installs nothing.
+     The staged file is held open, without sharing, until the service is stopped (`StagedFile`): a
+     service started again meanwhile cannot delete it as a leftover.
   3. Stop the service through the SCM (`SERVICE_CONTROL_STOP`, the same graceful `RequestStop()` the
      agent always had) and wait for `STOPPED`, at most 60 s.
   4. Rename `hsm-agent.exe` to `hsm-agent.old.exe`, then `hsm-agent.new.exe` to `hsm-agent.exe`.
-     Renames, never deletes: the command usually runs the installed binary itself, which Windows
-     lets be renamed but not removed while it runs.
-  5. Start the service and wait 30 s for `SERVICE_RUNNING` (the health gate). If it does not get
-     there, stop it, put the old binary back and start it again. The gate passes the moment
+     Renames, never deletes: the command runs the installed binary itself, which Windows lets be
+     renamed but not removed while it runs.
+  5. Start the service and wait 30 s for `SERVICE_RUNNING` (the health gate). Only a start made by
+     the command counts (`StartOnTheBinaryInPlace`): a service already running was started by
+     something else since it was stopped — a restart helper that a directive spawned, the SCM's
+     recovery — on whichever binary was in place at that moment, and is stopped and started once
+     more, so that what reaches the gate is known to be the new binary. If the service does not get
+     to `RUNNING`, stop it, put the old binary back and start it again. The gate passes the moment
      `SERVICE_RUNNING` is seen: a version that reports it and stops right after is not caught by
-     the command; the service's own recovery actions restart it. The rollback moves the new binary
-     out of the way only once the previous one is known to be there. Without it the new one stays
-     as `hsm-agent.exe` — a version that did not pass the gate is still what the service is
-     registered with — and the outcome is exit 1, not a rollback.
+     the command; the service's own recovery actions restart it.
+
+Exit 2 promises that the machine is as it was: the previous binary in place and running when it ran
+before. It is 1 when that is not so, and the message says what is left. The previous binary was gone
+or could not be put back: the new one stays as `hsm-agent.exe` — a version that did not pass the
+gate is still what the service is registered with. The new version did not stop within 15 s for the
+rollback: its binary goes back under it for the next start, and it runs on until someone stops it.
+The previous version could not be started again: the service is stopped.
 
 The server's version equal to the installed one is "already up to date": nothing is changed. An
 older one without `--allow-downgrade` is refused: nothing is changed. A failure before the swap
@@ -269,13 +283,13 @@ command is started again.
 | 0 | up to date | updated, or already up to date |
 | 10 | the server offers a newer version | — |
 | 11 | the server offers an older version | the server offers an older version: `--allow-downgrade` is needed |
-| 1 | error | error, the agent is not touched. A rollback that could not put the previous binary back is 1 too: the new one is left in place |
-| 2 | — | the new version did not pass the health gate and was rolled back |
+| 1 | error | error, the agent is not touched — or not as it was, and the message says what is left: the previous binary could not be put back, the new version would not stop for the rollback, or the previous one would not start again |
+| 2 | — | the new version did not pass the health gate, was rolled back, and the previous version runs again (when it ran before) |
 
 Code 2 is apart from 1 so that an orchestrator sees "the new version is bad" and not "something
-failed". It is returned for every failure after the swap, a service that does not start at all
-with the new binary included. A misspelt argument is 1 as well when `--update` was asked for: it
-is not an outcome of the update. What `--update` does to the binary and the service also goes to
+failed". It is returned when the new version did not start at all or did not reach `RUNNING`, and
+the previous one is back in charge. A misspelt argument is 1 as well when `--update` was asked for:
+it is not an outcome of the update. What `--update` does to the binary and the service also goes to
 the Application Event Log.
 
 On every start `AgentRuntime::Run()` removes what an update leaves behind: `hsm-agent.old.exe`, the
@@ -480,6 +494,11 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   run from the install folder. `IsExe` is the half of that decision which `--update` also applies to
   itself (`IsInstalledExe`: the image that runs the command must be the installed exe), and
   `IsFile` is what tells the rollback whether the previous binary is still there.
+- Windows-only test of the agent's HTTP client (#2033): `agent_server_http_speaks_tls_only`. A
+  plain TCP listener on the loopback stands in for the server: what `HttpGet` sends it opens with
+  a TLS handshake record and carries no request line in clear text, from a session that verifies
+  the certificate and from one that would accept any. `ParseServerUrl` gives an `http://` address
+  the same host and port as an `https://` one.
 - **CI build lane (W8):** `.github/workflows/agent-windows-build.yml` — windows-latest, vcpkg curl,
   configures + builds `src/agent` Release with warnings-as-errors, runs the config `ctest`, and uploads
   the bundle payload (`hsm-agent.exe` + `config.json` template + `install-hsmagent-service.cmd`/`uninstall-hsmagent-service.cmd`) as an

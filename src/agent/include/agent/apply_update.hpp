@@ -18,7 +18,8 @@ namespace hsm::agent
     constexpr int kUpdateOfferedNewerExitCode = 10; ///< --check-update: the server offers a newer version
     constexpr int kUpdateOfferedOlderExitCode = 11; ///< an older version (--update needs --allow-downgrade)
     constexpr int kUpdateRolledBackExitCode = 2;    ///< --update: the new version did not pass the health gate (it did
-                                                    ///< not start, or did not reach RUNNING in 30 s) and was rolled back
+                                                    ///< not start, or did not reach RUNNING in 30 s), was rolled back,
+                                                    ///< and the previous version runs again when it ran before
 
     /// `--check-update`: fetch `GET /api/agent/version` with the server of `config_path`, print the
     /// installed and the offered version, change nothing. Exit codes: 0 up to date, 10 the server
@@ -37,7 +38,9 @@ namespace hsm::agent
     /// Exit codes: 0 updated or already up to date, 11 the server offers an older version and
     /// `--allow-downgrade` was not given, 2 the new version did not pass the health gate and was
     /// rolled back, 1 any other error, the agent untouched. A rollback that could not put the
-    /// previous binary back is 1 too: the new one is then left in place.
+    /// previous binary back is 1 too: the new one is then left in place. So is an outcome in which
+    /// the previous version does not run in the end (the new one would not stop, or the previous one
+    /// would not start): 2 promises that the machine is as it was.
     int RunUpdate(const std::wstring& config_path, bool allow_downgrade, bool allow_untrusted);
 
     /// Entry point of the `--restart-service` detached helper. Waits up to 60 s for the HSMAgent

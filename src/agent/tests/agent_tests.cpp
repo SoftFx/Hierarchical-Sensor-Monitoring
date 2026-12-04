@@ -10,6 +10,7 @@
 #ifdef _WIN32
 #include "agent/dir_acl.hpp"
 #include "agent/paths.hpp"
+#include "agent/server_http.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -21,9 +22,12 @@
 
 #include <aclapi.h>
 #include <sddl.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <vector>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +38,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -1339,6 +1344,95 @@ namespace
 
         std::filesystem::remove_all(dir, ec);
     }
+
+    // #2033: the agent's own requests to its server never travel in plain text, whatever scheme
+    // server.address names — the Key header, the manifest and the binary are on them. A plain TCP
+    // listener stands in for the server: what reaches it must open with a TLS handshake, from a
+    // session that verifies the certificate and from one that would accept any.
+    void ServerHttpSpeaksTlsOnly()
+    {
+        using hsm::agent::HttpGet;
+        using hsm::agent::ParseServerUrl;
+        using hsm::agent::WinHttpSession;
+
+        const auto http = ParseServerUrl("http://hsm.example/install", 443);
+        const auto https = ParseServerUrl("https://hsm.example/install", 443);
+        Check(http.ok && http.host == "hsm.example" && http.port == 443, "an http:// address is the same server, host and port");
+        Check(https.ok && https.host == "hsm.example" && https.port == 443, "as an https:// one");
+        Check(ParseServerUrl("hsm.example:8443", 443).port == 8443 && ParseServerUrl("hsm.example", 8443).port == 8443,
+              "the port of the address, else the one of the config");
+        Check(!ParseServerUrl("https://", 443).ok, "no host, no server");
+
+        WSADATA wsa = {};
+        struct Winsock
+        {
+            ~Winsock() { WSACleanup(); }
+        } winsock;
+        Check(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "Winsock starts");
+
+        for (const bool allow_untrusted : { false, true })
+        {
+            const std::string run = allow_untrusted ? "a session that accepts any certificate: " : "";
+
+            // A listener of its own for each session: nothing of the previous one waits in its queue.
+            const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            struct CloseSocket
+            {
+                SOCKET socket;
+                ~CloseSocket() { closesocket(socket); }
+            } close_listener{ listener };
+            sockaddr_in address = {};
+            address.sin_family = AF_INET;
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            const int bound = bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+            Check(bound == 0 && listen(listener, 4) == 0, run + "a plain listener binds 127.0.0.1");
+            int address_size = sizeof(address);
+            getsockname(listener, reinterpret_cast<sockaddr*>(&address), &address_size);
+            const int port = ntohs(address.sin_port);
+
+            std::vector<unsigned char> received;
+            std::thread server([&] {
+                // Every connection gets the same fatal alert, a retry included: no handshake is ever
+                // completed, and the client gives up at once. Once the first bytes are in, a moment
+                // without a new connection ends the wait.
+                for (;;)
+                {
+                    fd_set readable;
+                    FD_ZERO(&readable);
+                    FD_SET(listener, &readable);
+                    const bool first = received.empty();
+                    timeval wait{ first ? 5 : 0, first ? 0 : 300000 };
+                    if (select(0, &readable, nullptr, nullptr, &wait) <= 0)
+                        return;
+                    const SOCKET client = accept(listener, nullptr, nullptr);
+                    if (client == INVALID_SOCKET)
+                        return;
+                    CloseSocket close_client{ client };
+                    DWORD timeout_ms = 5000;
+                    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+                    unsigned char bytes[1024];
+                    const int count = recv(client, reinterpret_cast<char*>(bytes), sizeof(bytes), 0);
+                    if (count <= 0)
+                        continue; // a connection opened and never used
+                    if (first)
+                        received.assign(bytes, bytes + count);
+                    const unsigned char alert[] = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28 };
+                    send(client, reinterpret_cast<const char*>(alert), sizeof(alert), 0);
+                }
+            });
+
+            WinHttpSession sess("127.0.0.1", port, allow_untrusted, WINHTTP_ACCESS_TYPE_NO_PROXY);
+            std::vector<char> body;
+            const int status = HttpGet(sess, L"/tls-only-probe", L"", body, nullptr, nullptr, 5000);
+            server.join();
+
+            Check(status == 0, run + "no HTTP answer comes from a plain listener");
+            Check(received.size() >= 3 && received[0] == 0x16 && received[1] == 0x03, run + "what arrives opens with a TLS handshake record (0x16, 0x03)");
+            const std::string request_line = "GET /tls-only-probe";
+            Check(std::search(received.begin(), received.end(), request_line.begin(), request_line.end()) == received.end(),
+                  run + "and the request is not there in clear text");
+        }
+    }
 #endif // _WIN32
 
     const std::map<std::string, std::function<void()>>& Tests()
@@ -1372,6 +1466,7 @@ namespace
             { "agent_config_rewrite_replaces_planted_temp_file", ConfigRewriteReplacesPlantedTempFile },
             { "agent_dir_acl_refuses_reparse_points", DirAclRefusesReparsePoints },
             { "agent_service_binary_path_names_the_exe", ServiceBinaryPathNamesTheExe },
+            { "agent_server_http_speaks_tls_only", ServerHttpSpeaksTlsOnly },
 #endif
         };
         return tests;

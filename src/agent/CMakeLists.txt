@@ -8,7 +8,11 @@
 #                             in any CI lane (no collector / Win32 dep).
 #   hsm_agent_paths   STATIC  agent paths + the protected data-dir DACL (#1279; WIN32 only), shared
 #                             by the exe and the Windows-only ACL tests.
-#   hsm_agent_tests   EXE     name-dispatched config unit tests (+ the ACL tests on Windows).
+#   hsm_agent_server_http
+#                     STATIC  the WinHTTP client of the agent's own server, TLS only (WIN32 only),
+#                             shared by the exe and the Windows-only tests.
+#   hsm_agent_tests   EXE     name-dispatched config unit tests (+ the ACL, service-check and TLS
+#                             tests on Windows).
 #   hsm-agent         EXE     the Windows service executable (WIN32 only). Pulls the collector with
 #                             the libcurl HTTP transport (HSM_COLLECTOR_HTTP).
 cmake_minimum_required(VERSION 3.21)
@@ -65,6 +69,16 @@ if(WIN32)
     hsm_agent_set_warnings(hsm_agent_paths)
 endif()
 
+# The WinHTTP client of the agent's own server (the retired-port probe, --check-update / --update).
+# Win32-only; a library of its own so the tests drive the real HttpGet: it speaks TLS only (#2033).
+if(WIN32)
+    add_library(hsm_agent_server_http STATIC src/server_http.cpp)
+    target_include_directories(hsm_agent_server_http PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(hsm_agent_server_http PUBLIC cxx_std_17)
+    target_link_libraries(hsm_agent_server_http PUBLIC winhttp)
+    hsm_agent_set_warnings(hsm_agent_server_http)
+endif()
+
 if(HSM_AGENT_BUILD_TESTS)
     enable_testing()
     add_executable(hsm_agent_tests tests/agent_tests.cpp)
@@ -101,13 +115,14 @@ if(HSM_AGENT_BUILD_TESTS)
     # an elevated (admin) process because the DACL admits only SYSTEM + Administrators; unelevated it
     # exits 77 and CTest reports it as skipped. GitHub's windows runners are elevated, so CI runs it.
     if(WIN32)
-        target_link_libraries(hsm_agent_tests PRIVATE hsm_agent_paths)
+        target_link_libraries(hsm_agent_tests PRIVATE hsm_agent_paths hsm_agent_server_http ws2_32)
         foreach(name IN ITEMS
                 agent_dir_acl_is_protected_system_and_admins_only
                 agent_dir_acl_admin_reads_and_rewrites_config
                 agent_config_rewrite_replaces_planted_temp_file
                 agent_dir_acl_refuses_reparse_points
-                agent_service_binary_path_names_the_exe)
+                agent_service_binary_path_names_the_exe
+                agent_server_http_speaks_tls_only)
             add_test(NAME ${name} COMMAND hsm_agent_tests ${name})
             set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
@@ -141,7 +156,6 @@ if(WIN32)
         src/main.cpp
         src/agent_runtime.cpp
         src/apply_update.cpp
-        src/server_http.cpp
         src/logging/file_logger.cpp
         src/logging/agent_logger.cpp
         src/service/event_log.cpp
@@ -150,10 +164,11 @@ if(WIN32)
         "${TIMESTAMP_CPP}"
     )
     add_dependencies(hsm-agent hsm_agent_timestamp)
-    # winhttp: requests to the agent's own server, the retired-port probe (#1655) and --check-update /
-    # --update (#2026); bcrypt: SHA-256 via Windows CNG;
+    # hsm_agent_server_http: requests to the agent's own server, the retired-port probe (#1655) and
+    # --check-update / --update (#2026), over TLS only;
+    # bcrypt: SHA-256 via Windows CNG;
     # user32: the interactive-launch message box + window-station check (#1559)
-    target_link_libraries(hsm-agent PRIVATE hsm_agent_config hsm_agent_paths hsm_collector_cpp advapi32 winhttp bcrypt user32)
+    target_link_libraries(hsm-agent PRIVATE hsm_agent_config hsm_agent_paths hsm_agent_server_http hsm_collector_cpp advapi32 bcrypt user32)
     target_compile_features(hsm-agent PRIVATE cxx_std_17)
     target_compile_definitions(hsm-agent PRIVATE HSM_AGENT_VERSION="${PROJECT_VERSION}")
     hsm_agent_set_warnings(hsm-agent)

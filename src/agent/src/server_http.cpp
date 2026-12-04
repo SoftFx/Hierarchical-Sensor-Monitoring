@@ -11,6 +11,8 @@
 
 #include "agent/server_http.hpp"
 
+#include <cstring>
+
 namespace hsm::agent
 {
     ServerUrl ParseServerUrl(const std::string& address, int config_port)
@@ -18,19 +20,15 @@ namespace hsm::agent
         ServerUrl u;
         u.port = config_port;
         std::string addr = address;
-        if (addr.compare(0, 8, "https://") == 0)
+        // Either scheme is stripped the same way: the request goes over TLS whichever was written.
+        for (const char* scheme : { "https://", "http://" })
         {
-            u.https = true;
-            addr = addr.substr(8);
-        }
-        else if (addr.compare(0, 7, "http://") == 0)
-        {
-            u.https = false;
-            addr = addr.substr(7);
-        }
-        else
-        {
-            u.https = true;
+            const size_t length = std::strlen(scheme);
+            if (addr.compare(0, length, scheme) == 0)
+            {
+                addr = addr.substr(length);
+                break;
+            }
         }
         // strip trailing slash or path
         const auto slash = addr.find('/');
@@ -84,16 +82,15 @@ namespace hsm::agent
             WinHttpCloseHandle(session);
     }
 
-    int HttpGet(const WinHttpSession& sess, const std::wstring& path, bool https,
-                const std::wstring& extra_headers, std::vector<char>& body_out,
-                const std::wstring* resp_header_name, std::string* resp_header_out,
-                int timeout_ms)
+    int HttpGet(const WinHttpSession& sess, const std::wstring& path, const std::wstring& extra_headers, std::vector<char>& body_out,
+                const std::wstring* resp_header_name, std::string* resp_header_out, int timeout_ms)
     {
         if (!sess.Valid())
             return 0;
 
-        const DWORD flags = https ? WINHTTP_FLAG_SECURE : 0;
-        HINTERNET req = WinHttpOpenRequest(sess.connect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        // Always: the agent has no way to send a request in plain text.
+        HINTERNET req = WinHttpOpenRequest(sess.connect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                           WINHTTP_FLAG_SECURE);
         if (!req)
             return 0;
 
@@ -106,7 +103,7 @@ namespace hsm::agent
             WinHttpSetTimeouts(req, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
         // WINHTTP_OPTION_SECURITY_FLAGS must be set on the request handle, not the session.
-        if (https && sess.allow_untrusted)
+        if (sess.allow_untrusted)
         {
             DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
                               SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
