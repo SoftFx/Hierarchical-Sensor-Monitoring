@@ -293,8 +293,9 @@
             Serve the staged agent binary for a manual <c>hsm-agent.exe --update</c> (#2026). Requires a
             valid product access key in the <c>Key</c> request header — the agent sends the same key it
             uses for sensor data.
-            Sets <c>X-Agent-Sha256</c> on the response so the caller can verify integrity without a
-            second round-trip.
+            <c>X-Agent-Sha256</c> on the response is informational: a hash read off the response that
+            carries the binary proves nothing about it, so <c>--update</c> verifies the download against
+            the manifest's <c>sha256</c> (<see cref="M:HSMServer.Controllers.AgentController.GetVersion"/>) alone.
             </summary>
         </member>
         <member name="M:HSMServer.Controllers.AgentController.ReadStagedVersion(System.String)">

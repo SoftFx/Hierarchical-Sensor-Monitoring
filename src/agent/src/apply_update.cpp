@@ -20,14 +20,16 @@
 //   2. Download GET /api/agent/exe (Key header), verify the SHA-256 against the manifest, stage
 //      the file as hsm-agent.new.exe — held open until the service is stopped, so that a service
 //      started again meanwhile cannot delete it as a leftover.
-//   3. Stop the HSMAgent service through the SCM; wait up to 60 s for STOPPED.
+//   3. Stop the HSMAgent service through the SCM; wait up to 60 s for STOPPED. One that is still
+//      starting is asked again, until it runs and can take the stop.
 //   4. MoveFileEx: hsm-agent.exe → hsm-agent.old.exe   (rename, not delete; rollback target)
 //   5. MoveFileEx: hsm-agent.new.exe → hsm-agent.exe    (atomic rename)
 //   6. Start the service — a start of this own: one already running was started by something else
 //      in the meantime (a restart helper, the SCM's recovery) and is stopped and started once more —
 //      then the health gate: poll the status for up to 30 s. When the service does not reach
-//      RUNNING, stop it, put the old binary back and start it again. A service that was stopped
-//      before the update is stopped again once the gate is passed.
+//      RUNNING, stop it (asked for 15 s, a version still starting included), put the old binary
+//      back and start it again. A service that was stopped before the update is stopped again once
+//      the gate is passed.
 //
 // This process is the installed binary itself (no other copy runs --update), so the swap renames a
 // running image (allowed on Windows) and never deletes one. The service removes hsm-agent.old.exe
@@ -185,21 +187,53 @@ namespace hsm::agent
             return code == ERROR_SUCCESS || code == ERROR_SERVICE_ALREADY_RUNNING;
         }
 
-        // Stop the service and wait for STOPPED, at most `timeout_ms`. A stop refused because the
-        // service is already stopping or stopped goes on to the wait. ERROR_SUCCESS when it is
-        // stopped; otherwise the error of the control that was refused, or ERROR_TIMEOUT when it
-        // did not stop in time.
+        // Stop the service and wait for STOPPED, at most `timeout_ms`. A service that is still
+        // starting cannot take the stop yet, and can once it runs: it is asked again, every half
+        // second, as long as there is time. One that took a stop, or is stopping on its own, is only
+        // waited for. ERROR_SUCCESS when it is stopped, ERROR_TIMEOUT when it is not in time;
+        // otherwise the error of a status that could not be read, or of a control the service
+        // refused for good (paused, for one).
         DWORD StopService(SC_HANDLE svc, DWORD timeout_ms)
         {
-            SERVICE_STATUS status = {};
-            if (!ControlService(svc, SERVICE_CONTROL_STOP, &status))
+            const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+            bool stop_taken = false;
+            while (true)
             {
-                const DWORD code = GetLastError();
-                const DWORD state = ServiceState(svc);
-                if (state != SERVICE_STOPPED && state != SERVICE_STOP_PENDING)
-                    return code;
+                SERVICE_STATUS status = {};
+                if (!QueryServiceStatus(svc, &status))
+                    return GetLastError();
+                if (status.dwCurrentState == SERVICE_STOPPED)
+                    return ERROR_SUCCESS;
+                if (GetTickCount64() >= deadline)
+                    return ERROR_TIMEOUT;
+
+                if (stop_taken)
+                {
+                    Sleep(500);
+                    continue;
+                }
+
+                SERVICE_STATUS report = {};
+                if (ControlService(svc, SERVICE_CONTROL_STOP, &report))
+                {
+                    stop_taken = true;
+                }
+                else
+                {
+                    const DWORD code = GetLastError();
+                    // The state again: it may have changed since it was read.
+                    if (!QueryServiceStatus(svc, &status))
+                        return code;
+                    if (status.dwCurrentState == SERVICE_STOPPED)
+                        return ERROR_SUCCESS;
+                    // A stop under way, not this one's.
+                    stop_taken = status.dwCurrentState == SERVICE_STOP_PENDING;
+                    // Still starting: asked again. Refused for good by anything else.
+                    if (!stop_taken && status.dwCurrentState != SERVICE_START_PENDING)
+                        return code;
+                }
+                Sleep(500);
             }
-            return WaitForServiceState(svc, SERVICE_STOPPED, timeout_ms) ? ERROR_SUCCESS : ERROR_TIMEOUT;
         }
 
         // Why a stop did not end in STOPPED, for a message.
@@ -797,12 +831,11 @@ namespace hsm::agent
             {
                 LogErr("update: version " + offered.version + " did not reach RUNNING within 30 s");
 
-                // Stop whatever the new version is doing (it may still be in START_PENDING, where
-                // the stop is refused for now), so that its binary can go back. One that is not
-                // stopped after 15 s is left running: that is not a rollback.
-                SERVICE_STATUS status = {};
-                ControlService(service.svc, SERVICE_CONTROL_STOP, &status);
-                if (!WaitForServiceState(service.svc, SERVICE_STOPPED, 15000))
+                // Stop whatever the new version is doing, so that its binary can go back. One that
+                // takes long to start may still be in START_PENDING, where a service takes no stop:
+                // StopService asks again until it runs and stops. One that is not stopped after 15 s
+                // is left running: that is not a rollback.
+                if (StopService(service.svc, 15000) != ERROR_SUCCESS)
                 {
                     return LeftRunning(install_exe, new_exe, old_exe,
                                        "the new version is not stopped 15 s after the health gate failed and may still be running");

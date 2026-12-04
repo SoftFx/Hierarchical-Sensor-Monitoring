@@ -257,7 +257,9 @@ names another server, or another key, updates from that server what the service 
      The staged file is held open, without sharing, until the service is stopped (`StagedFile`): a
      service started again meanwhile cannot delete it as a leftover.
   3. Stop the service through the SCM (`SERVICE_CONTROL_STOP`, the same graceful `RequestStop()` the
-     agent always had) and wait for `STOPPED`, at most 60 s.
+     agent always had) and wait for `STOPPED`, at most 60 s. The stop is asked for again every half
+     second while the service cannot take it yet: one still starting (`START_PENDING`) takes it once
+     it runs.
   4. Rename `hsm-agent.exe` to `hsm-agent.old.exe`, then `hsm-agent.new.exe` to `hsm-agent.exe`.
      Renames, never deletes: the command runs the installed binary itself, which Windows lets be
      renamed but not removed while it runs.
@@ -266,7 +268,8 @@ names another server, or another key, updates from that server what the service 
      something else since it was stopped — a restart helper that a directive spawned, the SCM's
      recovery — on whichever binary was in place at that moment, and is stopped and started once
      more, so that what reaches the gate is known to be the new binary. If the service does not get
-     to `RUNNING`, stop it, put the old binary back and start it again. The gate passes the moment
+     to `RUNNING`, stop it (asked for 15 s: a version still starting at the 30 s is stopped once it
+     runs), put the old binary back and start it again. The gate passes the moment
      `SERVICE_RUNNING` is seen: a version that reports it and stops right after is not caught by
      the command; the service's own recovery actions restart it. A service that was stopped before
      the update is stopped again once the gate is passed: the update leaves the machine as its
