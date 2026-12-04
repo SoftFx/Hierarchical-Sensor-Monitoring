@@ -40,4 +40,5 @@ Use ADRs for durable decisions that future maintainers will ask about.
 | 0023 | Accepted | [A value the server already holds is a no-op when it comes again](0023-repeated-values-are-a-no-op.md) | 2026-11-27 |
 | 0024 | Accepted | [A LevelDB database refuses writes after a failed write until its write-ahead log is rolled](0024-leveldb-refuses-writes-after-a-failed-write.md) | 2026-11-28 |
 | 0025 | Accepted | [The web principal is the stored user object — resolve by shape, never off Identity.Name](0025-web-principal-is-the-stored-user-resolve-by-shape.md) | 2026-12-03 |
+| 0026 | Accepted | [Product logs: Vector on the hosts and VictoriaLogs as the store, both set up by HSM; a log belongs to a product by name](0026-product-logs-vector-and-victorialogs-set-up-by-hsm.md) | 2026-12-04 |
 | _template | Template | [ADR template](_TEMPLATE.md) | — |

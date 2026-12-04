@@ -2,7 +2,7 @@
 
 > Owner: shared | Last reviewed: 2026-12-04 | Status: Draft for owner review | Canonical: no
 
-Epic: #2034. Steps 0 to 9 of the work breakdown are issues #2035 to #2044, in that order. Integration branch: `feature/2034-product-logs`.
+Epic: #2034. Steps 0 to 9 of the work breakdown are issues #2035 to #2044, in that order. Integration branch: `feature/2034-product-logs`. Step 0 is decided in ADR-0026 (`docs/decisions/0026-product-logs-vector-and-victorialogs-set-up-by-hsm.md`); where this plan and the ADR differ, the ADR wins.
 
 ## In short
 
@@ -152,11 +152,11 @@ Two sources are always there, with no setting at all (containers and files); the
 
 - **Containers**: Vector's Docker source collects the standard output and error of all containers through the Docker socket, with the container name, image and labels on every line.
 - **Files**: one root folder by convention, for example `/var/log/hsm/<application>/<log>/` on Linux and `%ProgramData%\HSM\logs\<application>\<log>\` on Windows. One pattern over the root covers every application; the application and log names are taken from the path. A container writes there through a volume.
-- **Deletion**: a file is removed when two things are both true: all of it has been confirmed by the server, and it is as old as the retention of the storage class of that log. HSM sends that period to the agent with the source list, so host and server keep a log for the same time. Vector's own removal setting counts time from reading a file to its end and does not look at delivery, so it cannot give the first guarantee by itself; step 0 chooses how the guarantee is made (see Risks).
-- **Delivery**: a disk buffer on the host and acknowledgements from the server, so a restart of either side loses nothing that was read from files.
-- **No parsing on the host.** The only processing is joining multi-line records with one generic rule. New applications are advised to write one JSON object per line, which needs neither joining nor parsing.
+- **Deletion**: the agent removes a file, Vector never does. A file goes when all of it has been confirmed by the server, it is as old as the retention of the storage class of that log, no process holds it open for writing, and no other file shares its first line (ADR-0026, points 9 and 10). HSM sends the period to the agent with the source list, so host and server keep a log for the same time.
+- **Delivery**: files are sent with acknowledgements, a memory buffer and retries on every refusal, so Vector's read position of a file moves only after the server took its lines and the file itself is the buffer; container output goes through a disk buffer. The server counts lines as taken once they are in the intake's disk buffer (ADR-0026, point 7).
+- **No parsing on the host.** The only processing is deriving the application and log from the path and joining multi-line records with one generic rule. New applications are advised to write one JSON object per line, which needs neither joining nor parsing.
 
-**The agent's part**: install the pinned Vector version from its bundle, run it as a service, update and remove it with the agent, and publish its health as sensors (running, lines sent, errors, how far it lags). An alert on the lag is part of the delivery.
+**The agent's part**: install the pinned Vector version from its bundle, run it as a service (Windows: a service the agent registers; Linux: a systemd unit), write each configuration file only after `vector validate` accepted it, keep the access key in a secrets file, update and remove it with the agent, and publish its health as sensors (running, lines sent, errors, how far it lags). An alert on the lag is part of the delivery.
 
 All logs of a host belong to the product of that host's agent, as container sensors do today.
 
@@ -203,7 +203,7 @@ Consequences:
 ### On the server: intake, rules, stores
 
 - **Ingest gate**: Caddy asks a small endpoint of the app whether the access key may send logs; the app answers with the product's first log name and the tenant. Caddy passes the request on with these as trusted values. A plain script without Vector can post lines to the same address with its key.
-- **Intake**: a Vector instance inside the compose deployment. It stamps every line with fields the sender cannot set (`product`, `product_type`, `host`, `application`, `log`), applies the parsing rules and writes to the store chosen by the rules. Log bytes do not pass through the app process.
+- **Intake**: a Vector instance inside the compose deployment. It answers a host once the lines are in its disk buffer, never refuses a line because of its content (an unparsable line is kept as text), and stamps every line with fields the sender cannot set (`product`, `product_type`, `host`, `application`, `log`), applies the parsing rules and writes to the store chosen by the rules. Log bytes do not pass through the app process.
 - **Stores**: one VictoriaLogs instance per **storage class**, each with its own retention and disk cap, not published outside the compose network. First delivery: two classes; a rule sends an application's log to the long one, everything else goes to the short one. The class is chosen per application and log, never per line, so a file has one retention.
 - One tenant for the installation by default, so `trace_id` search works across products. A tenant number is stored on the folder (default: the shared one) because logs cannot be moved between tenants later.
 
@@ -311,10 +311,11 @@ Phases A to C change nothing in how logs are written, so they carry the least ri
 | 5 | Who may read a product's logs. | Everyone who may see the product, as with large files. |
 | 6 | Query address for readers: through the HSM gate, or VictoriaLogs directly. | Through the gate; direct access has no authorization. |
 | 7 | Where parsing rules live. | In HSM's own storage, edited on the administration page and through REST and MCP with the journal, so that an AI agent acting for an administrator can add a field. Files in the server's configuration folder only as the shipped defaults. |
-| 8 | Is the log store part of the HSM backup? | Off by default. The host keeps its files as long as the server keeps the log, so for file logs the server is not the only copy; container output has no such second copy beyond Docker's own rotation. |
+| 8 | Is the log store part of the HSM backup? | Off by default; when on, VictoriaLogs partition snapshots (consistent and fast in step 0). The host keeps its files as long as the server keeps the log, so for file logs the server is not the only copy; container output has no such second copy beyond Docker's own rotation. |
 | 9 | How we know it works. | No Vector configuration is edited by hand on any host for a month, and an AI agent investigates one real incident using HSM alone. |
 | 10 | Dumps of applications with an old collector or none: a dumps folder under the root, uploaded by the agent. | Yes; it then becomes a step of its own after step 5 (no step owns it until decided). The agent already contains the large-file function. |
 | 11 | Deletion of uploaded files in a folder assigned in HSM (outside the conventional root). A wrong mask would delete files that are not logs. | Off until switched on for that source; on by default only under the conventional root. |
+| 12 | Secret masking. A host configuration in use today masks passwords before lines leave the host; with no parsing on the host they reach the HSM server unmasked over TLS and are masked at the intake. | Mask at the intake; an exception on the host only for a product type that requires it. |
 
 ## Work Breakdown
 
@@ -325,7 +326,7 @@ Phases A to C change nothing in how logs are written, so they carry the least ri
 | 2 | Server model and rules | Product type and log names on the product, the log sources of a product and of a product type, parsing rules and class routing per type, access-key flag, folder tenant. Attaching the names found in an existing store: equal ones by itself, the rest listed for an administrator. Generation of the intake configuration with validation and fallback to the last good one. The operations in REST and MCP, for administrators only, recorded in the journal. |
 | 3 | Ingest gate | App endpoint, Caddy route, new pinned `hsm-caddy` tag, stamping, diagnostic sensors of the store and the intake. |
 | 4 | Read gate and vmui | App endpoint for web session and API token, mandatory filter, vmui per class, links from product and sensor pages. |
-| 5 | Vector on hosts through the agents | Pinned Vector and the standard configuration in the bundle of the Linux agent and the Windows agent; service lifecycle, update, removal; Vector health and lag as sensors with a default alert. Shipping starts only when the server says it takes logs, and a directive switches it on for agents already installed (the Linux agent has no directive handling today). The agent receives the sources of its product from the server, keeps one Vector configuration file per source, and reports the state of each source. Deletion of uploaded files by the mechanism chosen in step 0: the period comes from the server per source, a file goes only after the server confirmed all of it; off outside the conventional root unless switched on (open decision 11). Delivered in parts: the Linux agent first, then the Windows agent. No collector change. |
+| 5 | Vector on hosts through the agents | Pinned Vector and the standard configuration (ADR-0026, points 7 and 13 to 18) in the bundle of the Linux agent and the Windows agent; service lifecycle, update, removal; Vector health and lag as sensors with a default alert. Shipping starts only when the server says it takes logs, and a directive switches it on for agents already installed (the Linux agent has no directive handling today). The agent receives the sources of its product from the server, keeps one Vector configuration file per source, and reports the state of each source. Deletion of uploaded files by the mechanism chosen in step 0: the period comes from the server per source, a file goes only after the server confirmed all of it; off outside the conventional root unless switched on (open decision 11). Delivered in parts: the Linux agent first, then the Windows agent. No collector change. |
 | 6 | Sensors from logs | Stream sensors, log-based sensors, default alerts, link to the log in the alert text. |
 | 7 | Log catalog | `/api/v1` resource and MCP tool; a guide for AI agents (query each class, check truncation, treat log text as untrusted data). |
 | 8 | Administration page | One page in HSM for the rows of "Administration in HSM", over the operations of step 2: log names and the store names attached to no product, the source list of a product with per-host state, rules with preview, class per application or log, drop and limit rules, saved queries and log-based sensors of a product type, volumes and disk, host health, deletion by filter. |
@@ -344,8 +345,8 @@ First usable slice, against a store that already holds logs: steps 0, 1, 2, 6 an
 - Docker source: collects all containers by default; adds container name, id, image and labels; containers can be included and excluded by name, image and label; acknowledgements **not** supported.
 - An agent on each host that only forwards and a central instance that processes is a documented and recommended layout.
 - The configuration is reloaded on change (`--watch-config`) and can be split across the files of a directory (`--config-dir`).
-- Windows: an MSI installer exists.
-- Windows Event Log source: exists, marked beta, Windows only; channels and an XPath event filter; read position kept across restarts; one source per channel.
+- Windows: an MSI installer exists (step 0: it installs no service and adds nothing over the zip, which is what the agent ships).
+- Windows Event Log source: exists, marked beta, Windows only; channels and an XPath event filter; read position kept across restarts; a source lists several channels, but a channel may be in only one source (step 0).
 - System journal source: stable; by unit; read position kept; needs `journalctl` and the journal group.
 - File source: several include patterns and an exclusion list; `remove_after_secs` is set per source, so one folder can be cleaned and another left alone.
 - A configuration directory with one file per component is supported, the file name being the component id.
@@ -360,28 +361,26 @@ First usable slice, against a store that already holds logs: steps 0, 1, 2, 6 an
 - Fields can be extracted at query time; the documentation advises parsing at ingestion for fields used often. Nothing in the pages read describes parsing inside VictoriaLogs at ingestion.
 - Deletion by filter exists behind a flag; it rewrites stored data and is not meant for routine use.
 
-**Not verified, to settle in step 0**
+**Settled in step 0**
 
-- Vector: whether adding or removing a file in the configuration directory triggers a reload; whether the file source follows symbolic links; values from the environment in the configuration; the HTTP intake taking trusted values from request headers and acknowledging only after the store accepted; running as a Windows service and reading a file another process holds open; a container that exits and is removed within seconds; licence and package size.
-- Caddy turning the app's answer into the mandatory filter and removing a client-supplied one.
-- vmui with a tenant and a filter forced by the proxy, and with two instances under different path prefixes.
-- Filter size when a principal sees hundreds of products.
-- A consistent backup of a running VictoriaLogs instance.
-- Whether VictoriaLogs can change its retention without a restart; whether the intake can drop lines and limit a product's rate with what Vector already has.
+Every point that was left open here was tried in the prototype; the answers, with numbers, are in ADR-0026 and in `docs/initiatives/product-logs-prototype/`. Still not run: Vector as a Windows service and as a Linux host process (step 5), a full intake disk buffer, the web UI's tenant list with two tenants, a slow app behind the ingest gate.
 
 ## Risks
 
 - **A third-party program on customer hosts.** Version pinned and checked in the bundle, licence confirmed in step 0, updates owned by the agent release.
-- **"Never delete what was not uploaded" is not something Vector's removal setting promises.** It removes a file a set time after reading it to the end, whatever happened to delivery. Two ways to make the guarantee, to be chosen in step 0: the agent switches removal off in the generated configuration whenever delivery is not healthy (buffer not empty, errors, server unreachable) and on again when it is; or removal is left out of Vector and the agent deletes old files itself, only while Vector reports everything delivered. Whichever is chosen, step 0 must show that a file whose lines are still in the buffer is never removed. Either way the lag sensor and its default alert are part of step 5.
+- **The agent reads Vector's internal state.** The deletion rule relies on Vector's checkpoint file and its fingerprint of a file's first line, both internal. The Vector version is pinned, and the bundle tests check the agent's fingerprint against real checkpoints; every Vector update repeats them.
+- **Files that start with the same line.** Vector reads only one of them (a fixed banner, a CSV header). The agent reports it as the source's state; such a source fingerprints more lines or skips the header.
+- **An invalid configuration file stops Vector from starting.** The agent validates every file before it enters the watched folder.
+- **A host keeps a file the server never took.** Shipping broken for longer than the retention means files pile up instead of being lost; the lag sensor and its alert are what surface it.
 - **Stored lines that carry no product name, or one name used by what are two products in HSM.** They cannot be attached by name. Step 0 counts them in the existing store; such lines stay readable to administrators only until their shipper is switched to the standard configuration.
 - **Hosts keep a log as long as its storage class does** (2 months by default, up to a year for the long class). The disk a service needs for its logs grows to that; the host's free-space sensor and alert already exist.
-- **Container output has no acknowledgements.** Lines can be lost or repeated around a restart of Vector. Docker's own log file on the host remains the fallback, with Docker's rotation.
+- **Container output has no acknowledgements.** What a container prints while Vector is stopped or restarting is never read, and the last line of every container arrives twice (the intake drops the repeat). Docker's own log file on the host remains the fallback, with Docker's rotation.
 - **The server tells a privileged agent what to read.** Whoever can edit a product's sources can have any readable file of its hosts uploaded into that product, and with deletion switched on, removed. Editing is limited to HSM administrators (owner's decision), every change is in the journal, and deletion outside the conventional root is off unless switched on per source.
-- **The Windows Event Log source of Vector is marked beta.** It is tried in step 0 on the Windows versions in use before it is offered in HSM.
+- **The Windows Event Log source of Vector is marked beta.** It worked in step 0 without admin rights, without loss or duplicates across a restart and a crash; a channel may be in only one source.
 - **Names on a host are trusted.** Any process on the host can write into another application's folder under the root. Product fields are safe; the application name inside one host is not.
 - **The intake is one point.** A bad rule set must never stop intake: validation before applying, fallback to the last good configuration, raw line always kept.
 - **One generic multi-line rule will join some records wrongly.** The raw text is still stored; JSON lines avoid the problem.
-- **Isolation inside one tenant rests on the read gate.** Fail-closed gate, authorization matrix tests, Caddy configuration tests; a tenant per folder remains available.
+- **Isolation inside one tenant rests on the read gate.** Fail-closed gate, authorization matrix tests, Caddy configuration tests; a tenant per folder remains available. In step 0 no way around the forced filter was found. The filter has a size limit (about 700 names by default), raised in the bundled store; query duration and concurrency limits are set, because a reader can run very heavy queries.
 - **Shared disk and retention.** One noisy product can push everyone's old logs out when the disk cap of a class is reached. Per-product volume sensors and alerts.
 - **Log content.** Logs may contain secrets and are attacker-influenced text. HSM does not redact them; readers and AI agents treat them as data. vmui shares the origin with the HSM UI.
 - **Compatibility-sensitive changes**: persisted product and access-key fields, bundle contents of both agents, compose files of existing installs, the Caddy image and app endpoints that must match.
