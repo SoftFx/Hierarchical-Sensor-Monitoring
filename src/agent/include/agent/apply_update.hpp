@@ -32,7 +32,9 @@ namespace hsm::agent
     /// the binaries, start the service and wait for it to reach RUNNING (rolling back when it does
     /// not). It replaces `%ProgramFiles%\HSM Agent\hsm-agent.exe` and refuses (exit 1, nothing
     /// changed) when the service is registered with another binary: the service would go on
-    /// running that one. The server's certificate is verified whatever the config says (the binary
+    /// running that one, or when its start type is disabled: the gate could not start it. A service
+    /// that was stopped before the update is stopped again once the gate is passed. The server's
+    /// certificate is verified whatever the config says (the binary
     /// runs as SYSTEM, and its SHA-256 comes over the same connection); `allow_untrusted`, the
     /// `--allow-untrusted` flag, accepts a certificate that is not trusted for this one update.
     /// Exit codes: 0 updated or already up to date, 11 the server offers an older version and

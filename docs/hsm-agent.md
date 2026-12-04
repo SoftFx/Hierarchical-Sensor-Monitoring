@@ -79,7 +79,9 @@ of the installed agent's, and an update could not roll back.
   — a fleet can be inventoried with it.
 - **`--update`** downloads the version the server offers when it is newer, stops the service, replaces
   the exe, starts the service again and waits until it is running. If the new version does not come
-  up, the previous one is put back and started. `--config <path>` selects the config as in every mode;
+  up, the previous one is put back and started. The service is left as it was: running when it ran,
+  stopped again when it had been stopped (the gate has to start it for a moment). A disabled service
+  is refused. `--config <path>` selects the config as in every mode;
   the service itself keeps reading `%ProgramData%\HSM Agent\config.json`.
   It replaces `%ProgramFiles%\HSM Agent\hsm-agent.exe`, so it refuses (exit 1, nothing changed) when
   the `HSMAgent` service was installed from another folder: run the install script of a downloaded
@@ -90,7 +92,8 @@ of the installed agent's, and an update could not roll back.
   first).
 - **`--update` verifies the server's certificate.** For a self-signed one add `--allow-untrusted`: the
   binary is then checked by its SHA-256 alone, which came over the same connection, and the update says
-  so. `--check-update` and the sensor data are not affected. Every request goes over TLS; an `http://`
+  so. `--check-update` and the sensor data are not affected. The flag has no effect when the config
+  does not allow untrusted certificates; the command says so. Every request goes over TLS; an `http://`
   server address too, as the agent always sends it.
 
 Exit codes, so that a script can tell the outcomes apart:

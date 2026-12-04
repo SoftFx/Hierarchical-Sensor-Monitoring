@@ -16,6 +16,7 @@
 //   1. Make sure the HSMAgent service is registered with %ProgramFiles%\HSM Agent\hsm-agent.exe,
 //      the file the swap replaces. A service registered with another binary (installed by hand
 //      from another folder) would go on running that one: --update refuses, nothing is changed.
+//      So does one whose start type is disabled: the gate could not start it.
 //   2. Download GET /api/agent/exe (Key header), verify the SHA-256 against the manifest, stage
 //      the file as hsm-agent.new.exe — held open until the service is stopped, so that a service
 //      started again meanwhile cannot delete it as a leftover.
@@ -25,7 +26,8 @@
 //   6. Start the service — a start of this own: one already running was started by something else
 //      in the meantime (a restart helper, the SCM's recovery) and is stopped and started once more —
 //      then the health gate: poll the status for up to 30 s. When the service does not reach
-//      RUNNING, stop it, put the old binary back and start it again.
+//      RUNNING, stop it, put the old binary back and start it again. A service that was stopped
+//      before the update is stopped again once the gate is passed.
 //
 // This process is the installed binary itself (no other copy runs --update), so the swap renames a
 // running image (allowed on Windows) and never deletes one. The service removes hsm-agent.old.exe
@@ -200,6 +202,12 @@ namespace hsm::agent
             return WaitForServiceState(svc, SERVICE_STOPPED, timeout_ms) ? ERROR_SUCCESS : ERROR_TIMEOUT;
         }
 
+        // Why a stop did not end in STOPPED, for a message.
+        std::string DescribeStopError(DWORD error)
+        {
+            return error == ERROR_TIMEOUT ? "it did not stop in time" : "error " + std::to_string(error);
+        }
+
         enum class StartOutcome
         {
             Started,     // by this process, on the binary in place
@@ -228,9 +236,16 @@ namespace hsm::agent
             return error == ERROR_SUCCESS ? StartOutcome::Started : StartOutcome::NotStarted;
         }
 
-        // The binary path the service was registered with, the way the SCM holds it (quotes and
-        // arguments included). The Win32 error when it cannot be read, ERROR_SUCCESS when it can.
-        DWORD ReadServiceBinaryPath(SC_HANDLE svc, std::wstring& path)
+        // What the SCM holds for a service that --update needs to know.
+        struct ServiceRegistration
+        {
+            std::wstring binary_path; // as registered: quotes and arguments included
+            DWORD start_type = SERVICE_DEMAND_START;
+        };
+
+        // The registration of the service. The Win32 error when it cannot be read, ERROR_SUCCESS
+        // when it can.
+        DWORD ReadServiceRegistration(SC_HANDLE svc, ServiceRegistration& registration)
         {
             DWORD needed = 0;
             if (!QueryServiceConfigW(svc, nullptr, 0, &needed))
@@ -241,7 +256,8 @@ namespace hsm::agent
             if (!QueryServiceConfigW(svc, config, needed, &needed))
                 return GetLastError();
 
-            path = config->lpBinaryPathName == nullptr ? std::wstring() : config->lpBinaryPathName;
+            registration.binary_path = config->lpBinaryPathName == nullptr ? std::wstring() : config->lpBinaryPathName;
+            registration.start_type = config->dwStartType;
             return ERROR_SUCCESS;
         }
 
@@ -339,7 +355,9 @@ namespace hsm::agent
             }
 
             const std::string manifest(body.begin(), body.end());
-            if (!ExtractJsonString(manifest, "version", offered.version) || !ExtractJsonString(manifest, "sha256", offered.sha256))
+            // Both there and both said: a SHA-256 that is not in the manifest is not one.
+            if (!ExtractJsonString(manifest, "version", offered.version) || !ExtractJsonString(manifest, "sha256", offered.sha256) ||
+                offered.version.empty() || offered.sha256.empty())
             {
                 error = "the answer of GET /api/agent/version on " + where + " carries no version and SHA-256";
                 return false;
@@ -508,10 +526,8 @@ namespace hsm::agent
             }
 
             std::vector<char> exe_body;
-            std::wstring sha256_header_name = L"X-Agent-Sha256";
-            std::string header_sha256;
             const std::wstring key_header = L"Key: " + Utf8ToWide(config.access_key);
-            const int status = HttpGet(sess, L"/api/agent/exe", key_header, exe_body, &sha256_header_name, &header_sha256);
+            const int status = HttpGet(sess, L"/api/agent/exe", key_header, exe_body);
             if (status != 200)
             {
                 // 401: the access key of the config is not one this server knows.
@@ -553,10 +569,10 @@ namespace hsm::agent
             if (actual_sha256.empty())
                 return failed("cannot compute the SHA-256 of the downloaded binary");
 
-            // Prefer the manifest's sha256 (from /api/agent/version); fall back to the response header.
-            const std::string& expected = !offered.sha256.empty() ? offered.sha256 : header_sha256;
-            if (actual_sha256 != expected)
-                return failed("SHA-256 mismatch: the server announced " + expected + ", the download is " + actual_sha256);
+            // Against the manifest's SHA-256 only (GET /api/agent/version): a hash read off the
+            // response that carries the binary would prove nothing about it.
+            if (actual_sha256 != offered.sha256)
+                return failed("SHA-256 mismatch: the manifest announces " + offered.sha256 + ", the download is " + actual_sha256);
 
             Log("update: SHA-256 verified, staged as hsm-agent.new.exe");
             return true;
@@ -681,19 +697,28 @@ namespace hsm::agent
             // The swap replaces install_exe. A service registered with another binary (a manual
             // install from another folder) would go on running that one, and the health gate would
             // pass on it: the update would be reported a success that never reached the service.
-            std::wstring registered;
-            const DWORD read_error = ReadServiceBinaryPath(service.svc, registered);
+            ServiceRegistration registration;
+            const DWORD read_error = ReadServiceRegistration(service.svc, registration);
             if (read_error != ERROR_SUCCESS)
             {
-                return Refuse("cannot read the binary the HSMAgent service is registered with (error " + std::to_string(read_error) +
+                return Refuse("cannot read what the HSMAgent service is registered with (error " + std::to_string(read_error) +
                               "); nothing is changed");
             }
-            if (!ServiceBinaryIs(registered, install_exe))
+            if (!ServiceBinaryIs(registration.binary_path, install_exe))
             {
-                return Refuse(L"the HSMAgent service is registered with the binary " + registered + L", not with " + install_exe +
+                return Refuse(L"the HSMAgent service is registered with the binary " + registration.binary_path + L", not with " + install_exe +
                               L", the one --update replaces; nothing is changed. Run the install script of a downloaded bundle instead:"
                               L" it installs the agent in " + ProgramFilesAgentDir() +
                               L" and registers the service there, and --update works from then on.");
+            }
+
+            // The health gate starts the new version. A service whose start type is disabled cannot
+            // be started: the gate would fail on every machine that has it so, and a good release be
+            // reported as a bad one.
+            if (registration.start_type == SERVICE_DISABLED)
+            {
+                return Refuse("the HSMAgent service is disabled (its start type), so the new version could not be started for its health gate;"
+                              " nothing is changed. Enable it first (sc config HSMAgent start= auto), then run --update again");
             }
 
             // --- Step 2: download, verify, stage --------------------------------------------------
@@ -712,11 +737,8 @@ namespace hsm::agent
             if (stop_error != ERROR_SUCCESS)
             {
                 // Left as it is: a service that is still stopping cannot be started, and the staged
-                // binary is of no use without the swap. A stop refused for another reason says so.
-                LogErr(std::string("update: ") +
-                       (stop_error == ERROR_TIMEOUT ? std::string("the HSMAgent service did not stop within 60 s")
-                                                    : "cannot stop the HSMAgent service (error " + std::to_string(stop_error) + ")") +
-                       "; nothing is changed");
+                // binary is of no use without the swap.
+                LogErr("update: cannot stop the HSMAgent service (" + DescribeStopError(stop_error) + "); nothing is changed");
                 return Aborted(staged, new_exe);
             }
 
@@ -789,7 +811,22 @@ namespace hsm::agent
                 return RolledBack(service.svc, install_exe, new_exe, old_exe, was_running);
             }
 
-            Log("update: version " + offered.version + " is running (the previous one was " HSM_AGENT_VERSION ")");
+            if (was_running)
+            {
+                Log("update: version " + offered.version + " is running (the previous one was " HSM_AGENT_VERSION ")");
+                return 0;
+            }
+
+            // The gate had to start the service. One that was stopped before the update is stopped
+            // again: the update leaves the machine as its administrator had it.
+            Log("update: version " + offered.version + " passed its health gate (the previous one was " HSM_AGENT_VERSION ")");
+            Log("update: the HSMAgent service was stopped before the update: stopping it again");
+            const DWORD again_error = StopService(service.svc, 60000);
+            if (again_error != ERROR_SUCCESS)
+            {
+                LogErr("update: the HSMAgent service, stopped before the update, could not be stopped again (" + DescribeStopError(again_error) +
+                       "): it runs the new version; stop it (sc stop HSMAgent)");
+            }
             return 0;
         }
     } // namespace
@@ -839,6 +876,13 @@ namespace hsm::agent
         std::string error;
         if (!Prepare(config_path, allow_untrusted, config, offered, error))
             return Refuse(error);
+
+        // Said, not refused: the flag is harmless when it has nothing to do.
+        if (allow_untrusted && !config.allow_untrusted_certificate)
+        {
+            std::cerr << "hsm-agent: --update: --allow-untrusted has no effect here: the config does not say the server's certificate"
+                         " may be untrusted, so the certificate is verified" << std::endl;
+        }
 
         switch (JudgeUpdate(offered.version, HSM_AGENT_VERSION, allow_downgrade))
         {

@@ -210,7 +210,9 @@ runs as SYSTEM, and the SHA-256 it is checked against comes over the same connec
 unverified connection would prove nothing about the binary. `allowUntrustedCertificate` is taken
 for one update only with `--allow-untrusted` on the command line (`SkipsCertificateChecks`), and
 the download then says so on the console and in the Event Log. Without the flag a server whose
-certificate is not trusted is not reached, and the refusal names the flag. `--check-update`
+certificate is not trusted is not reached, and the refusal names the flag. With the flag and a
+config that does not say the certificate may be untrusted, the flag has no effect, and the command
+says so. `--check-update`
 changes nothing and honours the config setting, as the sensor data does.
 
 Every request goes over TLS whatever scheme `server.address` names, the retired-port probe as
@@ -247,7 +249,9 @@ names another server, or another key, updates from that server what the service 
      would go on running its own binary and the health gate would pass on it, so such a
      registration is refused with exit 1 before anything is downloaded. The message points at the
      install script, which installs the agent into `%ProgramFiles%\HSM Agent` and registers the
-     service there.
+     service there. So is a service whose start type is disabled: the gate could not start the new
+     version, and a good release would be reported as a bad one on every machine that has it so.
+     The message says to enable the service first.
   2. Download `GET /api/agent/exe` with the `Key` header, verify the SHA-256 against the manifest's,
      stage the file as `%ProgramFiles%\HSM Agent\hsm-agent.new.exe`. A mismatch installs nothing.
      The staged file is held open, without sharing, until the service is stopped (`StagedFile`): a
@@ -264,7 +268,9 @@ names another server, or another key, updates from that server what the service 
      more, so that what reaches the gate is known to be the new binary. If the service does not get
      to `RUNNING`, stop it, put the old binary back and start it again. The gate passes the moment
      `SERVICE_RUNNING` is seen: a version that reports it and stops right after is not caught by
-     the command; the service's own recovery actions restart it.
+     the command; the service's own recovery actions restart it. A service that was stopped before
+     the update is stopped again once the gate is passed: the update leaves the machine as its
+     administrator had it.
 
 Exit 2 promises that the machine is as it was: the previous binary in place and running when it ran
 before. It is 1 when that is not so, and the message says what is left. The previous binary was gone
