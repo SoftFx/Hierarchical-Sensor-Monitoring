@@ -89,6 +89,7 @@ HSM is the control panel over ready-made tools. Vector reads and ships, Victoria
 17. The first delivery is made without any change to the DataCollector.
 18. Only HSM administrators edit the log sources of a product.
 19. A product is tied to its logs by name. Every line carries the product's name; a product may have several log names, and by these names HSM knows which lines are its logs.
+20. Secrets do not belong in logs (owner, 2026-12-05). Masking them is a separate feature, later. The first delivery only warns: a default log-based sensor per product counts lines that look like credentials, and its alert tells the developers to stop logging them.
 
 ## Non-Goals
 
@@ -97,7 +98,7 @@ HSM is the control panel over ready-made tools. Vector reads and ships, Victoria
 - A log store, an index or a query language of our own; a query translator.
 - A unified HSM log viewer or a server-side merge of results from several stores.
 - Retention per product inside VictoriaLogs; it has one retention per instance.
-- Propagating a trace id between applications; redacting secrets in application logs.
+- Propagating a trace id between applications; masking secrets in logs (a separate feature later; this epic only warns, decision 20).
 - Changes to the format of dumps or to their path on the server (ADR-0022 stays as it is).
 
 ## Current Behavior
@@ -315,7 +316,7 @@ Phases A to C change nothing in how logs are written, so they carry the least ri
 | 9 | How we know it works. | No Vector configuration is edited by hand on any host for a month, and an AI agent investigates one real incident using HSM alone. |
 | 10 | Dumps of applications with an old collector or none: a dumps folder under the root, uploaded by the agent. | Yes; it then becomes a step of its own after step 5 (no step owns it until decided). The agent already contains the large-file function. |
 | 11 | Deletion of uploaded files in a folder assigned in HSM (outside the conventional root). A wrong mask would delete files that are not logs. | Off until switched on for that source; on by default only under the conventional root. |
-| 12 | Secret masking. A host configuration in use today masks passwords before lines leave the host; with no parsing on the host they reach the HSM server unmasked over TLS and are masked at the intake. | Mask at the intake; an exception on the host only for a product type that requires it. |
+| 12 | Secret masking. | **Decided 2026-12-05:** a separate feature later; the first delivery warns (decision 20). A host configuration in use today masks credentials on the host; with no parsing on the host they reach the HSM server over TLS and are stored as written until the masking feature exists. |
 
 ## Work Breakdown
 
@@ -327,7 +328,7 @@ Phases A to C change nothing in how logs are written, so they carry the least ri
 | 3 | Ingest gate | App endpoint, Caddy route, new pinned `hsm-caddy` tag, stamping, diagnostic sensors of the store and the intake. |
 | 4 | Read gate and vmui | App endpoint for web session and API token, mandatory filter, vmui per class, links from product and sensor pages. |
 | 5 | Vector on hosts through the agents | Pinned Vector and the standard configuration (ADR-0026, points 7 and 13 to 18) in the bundle of the Linux agent and the Windows agent; service lifecycle, update, removal; Vector health and lag as sensors with a default alert. Shipping starts only when the server says it takes logs, and a directive switches it on for agents already installed (the Linux agent has no directive handling today). The agent receives the sources of its product from the server, keeps one Vector configuration file per source, and reports the state of each source. Deletion of uploaded files by the mechanism chosen in step 0: the period comes from the server per source, a file goes only after the server confirmed all of it; off outside the conventional root unless switched on (open decision 11). Delivered in parts: the Linux agent first, then the Windows agent. No collector change. |
-| 6 | Sensors from logs | Stream sensors, log-based sensors, default alerts, link to the log in the alert text. |
+| 6 | Sensors from logs | Stream sensors, log-based sensors, default alerts, link to the log in the alert text. A default "credentials in logs" sensor per product: lines that look like credentials (password, secret, token, API key and signature fields in JSON, password fields of FIX logon messages), counted per application and log, with an alert (decision 20). |
 | 7 | Log catalog | `/api/v1` resource and MCP tool; a guide for AI agents (query each class, check truncation, treat log text as untrusted data). |
 | 8 | Administration page | One page in HSM for the rows of "Administration in HSM", over the operations of step 2: log names and the store names attached to no product, the source list of a product with per-host state, rules with preview, class per application or log, drop and limit rules, saved queries and log-based sensors of a product type, volumes and disk, host health, deletion by filter. |
 | 9 | Rollout and docs | Hosts that run a hand-made Vector today move to the standard configuration, side by side until the results match. The server's own log as one of the products. The backup setting of the stores (open decision 8); the upgrade and rollback check on a copy of a database. Wiki, feature docs, release notes. |
