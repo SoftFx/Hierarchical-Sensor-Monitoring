@@ -131,7 +131,9 @@ scheme default (`:443` survives —
 detected from the raw authority, not `Uri.IsDefaultPort`); only an absent port falls back to the
 configured `Kestrel.SensorPort`. Behind Docker/NAT the server cannot infer its external address, so this
 setting exists; when blank it falls back to the request host + the Sensor port. `AgentConfig.AllowUntrustedCertificate`
-is baked into the bundle's `server.allowUntrustedCertificate` (for self-hosted / self-signed servers).
+is baked into the bundle's `server.allowUntrustedCertificate` (for self-hosted / self-signed servers);
+the README's "Updating" says that `--update` verifies the certificate and takes the setting only with
+`--allow-untrusted` (the agent's `aicontext/features/agent/feature.md`, "Update").
 The result is written into the bundle's `config.json`, which the agent maps onto `CollectorOptions`.
 
 ## Behavior notes

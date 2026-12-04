@@ -31,11 +31,14 @@ namespace hsm::agent
     /// the binaries, start the service and wait for it to reach RUNNING (rolling back when it does
     /// not). It replaces `%ProgramFiles%\HSM Agent\hsm-agent.exe` and refuses (exit 1, nothing
     /// changed) when the service is registered with another binary: the service would go on
-    /// running that one. Exit codes: 0 updated or already up to date, 11 the server offers an older
-    /// version and `--allow-downgrade` was not given, 2 the new version did not pass the health gate
-    /// and was rolled back, 1 any other error, the agent untouched. A rollback that could not put
-    /// the previous binary back is 1 too: the new one is then left in place.
-    int RunUpdate(const std::wstring& config_path, bool allow_downgrade);
+    /// running that one. The server's certificate is verified whatever the config says (the binary
+    /// runs as SYSTEM, and its SHA-256 comes over the same connection); `allow_untrusted`, the
+    /// `--allow-untrusted` flag, accepts a certificate that is not trusted for this one update.
+    /// Exit codes: 0 updated or already up to date, 11 the server offers an older version and
+    /// `--allow-downgrade` was not given, 2 the new version did not pass the health gate and was
+    /// rolled back, 1 any other error, the agent untouched. A rollback that could not put the
+    /// previous binary back is 1 too: the new one is then left in place.
+    int RunUpdate(const std::wstring& config_path, bool allow_downgrade, bool allow_untrusted);
 
     /// Entry point of the `--restart-service` detached helper. Waits up to 60 s for the HSMAgent
     /// service to reach STOPPED, then StartService()s it again. There is NO binary swap — it just

@@ -131,6 +131,18 @@ namespace HSMServer.Core.Tests
             Assert.DoesNotContain("update-hsmagent-service.cmd", AgentInstallerBundle.BuildInstallScript());
         }
 
+        // #2033: --update verifies the server's certificate, whatever the config of the bundle
+        // carries. A server with a self-signed certificate is reached for one update only with
+        // --allow-untrusted, and the README says both.
+        [Fact]
+        public void Update_ReadmeSaysTheCertificateIsVerifiedAndNamesTheFlag()
+        {
+            var readme = AgentInstallerBundle.BuildReadme();
+
+            Assert.Contains("--allow-untrusted", readme);
+            Assert.Contains("verifies this server's certificate", readme);
+        }
+
         [Fact]
         public void Zip_KeepsExeByteIdentical()
         {

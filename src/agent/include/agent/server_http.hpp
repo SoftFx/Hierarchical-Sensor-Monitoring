@@ -4,8 +4,9 @@
 /// @brief One HTTPS GET to the agent's own server, over WinHTTP (#1655, #2026).
 ///
 /// Shared by the retired-port probe of the runtime (`agent_runtime.cpp`) and by the update
-/// commands (`apply_update.cpp`). TLS is enforced; `allow_untrusted` mirrors the sensor-data
-/// setting so a self-signed server works in eval setups.
+/// commands (`apply_update.cpp`). TLS is enforced; `allow_untrusted` lets a self-signed server work
+/// where the caller accepts it: the sensor data mirrors the config setting, and the update
+/// commands decide for themselves (`apply_update.cpp`).
 
 #include <string>
 #include <vector>

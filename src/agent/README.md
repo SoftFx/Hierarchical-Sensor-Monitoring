@@ -54,7 +54,8 @@ hsm-agent --install               register the auto-start service (Administrator
 hsm-agent --uninstall             stop + remove the service (Administrator)
 hsm-agent --check-update          print the installed version and the server's (Administrator)
 hsm-agent --update                install the version the server offers when it is newer
-                                  (--allow-downgrade: also an older one) (Administrator)
+                                  (--allow-downgrade: also an older one; --allow-untrusted: a
+                                  server certificate that is not trusted) (Administrator)
 hsm-agent --config <path>         override the config location
 (no arguments)                    service mode — used by the Windows SCM
 ```
@@ -77,7 +78,7 @@ Default location: `%ProgramData%\HSM Agent\config.json` (see
 | `server.address` | — (required) | HSM Sensor API base URL |
 | `server.port` | `443` | HSM server port |
 | `server.accessKey` | — (required) | per-product access key |
-| `server.allowUntrustedCertificate` | `false` | accept a self-signed server cert |
+| `server.allowUntrustedCertificate` | `false` | accept a self-signed server cert (not by `--update`: it needs `--allow-untrusted`) |
 | `server.transport` | `"session"` | `"session"` (the default since 0.6.0): one WebSocket to the server's collector session endpoint, nothing over the HTTP routes and no fallback to them; values, files and server directives all travel on it. Needs HSMServer 3.43.0 or later. `"http"`: a request per batch, for an older server or a proxy that does not pass WebSockets. Any other value refuses to start. |
 | `identity.computerName` | `"auto"` | `"auto"`/blank → the machine host name |
 | `identity.module` | `"HSM Agent"` | module segment for module sensors |

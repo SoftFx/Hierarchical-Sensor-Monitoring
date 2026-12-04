@@ -88,6 +88,9 @@ of the installed agent's, and an update could not roll back.
 - The same version is "already up to date". An **older** version is installed only with
   `--update --allow-downgrade` (to take back a bad release: point the server at the older agent release
   first).
+- **`--update` verifies the server's certificate.** For a self-signed one add `--allow-untrusted`: the
+  binary is then checked by its SHA-256 alone, which came over the same connection, and the update says
+  so. `--check-update` and the sensor data are not affected.
 
 Exit codes, so that a script can tell the outcomes apart:
 
@@ -115,7 +118,7 @@ are required; everything else has a default.
 | `server.address` | — (required) | HSM Sensor API base URL, e.g. `https://hsm.company.com` |
 | `server.port` | `443` | HSM server port (one port for everything since #1590; see "Retired ports" below for 44330/44333) |
 | `server.accessKey` | — (required) | per-product access key (GUID) |
-| `server.allowUntrustedCertificate` | `false` | accept a self-signed server certificate |
+| `server.allowUntrustedCertificate` | `false` | accept a self-signed server certificate (not by `--update`: see [Update](#update)) |
 | `server.transport` | `"session"` | `"session"` (the default since 0.6.0): one WebSocket to the server's collector session endpoint, nothing over the HTTP routes and no fallback to them; values, files and server directives all travel on it. Needs HSMServer 3.43.0 or later. `"http"`: a request per batch, for an older server or a proxy that does not pass WebSockets. Any other value refuses to start. |
 | `identity.computerName` | `"auto"` | `"auto"`/blank → the machine host name |
 | `identity.module` | `"HSM Agent"` | module segment for module sensors |
@@ -183,7 +186,7 @@ key belongs to (note the literal `.computer` segment). Verify via the server UI 
 - **Service state.** `sc query HSMAgent` should show `RUNNING` with `START_TYPE` Auto. On a crash the
   service auto-restarts (failure-actions) after a minute.
 - **"Cannot connect to server".** Check `server.address`/`port` reachability from the machine, and the
-  access key. If `port` is 44330 or 44333, see "Retired ports 44330 / 44333" above: the fix is `"port": 443`. For a self-signed server certificate set `server.allowUntrustedCertificate: true`.
+  access key. If `port` is 44330 or 44333, see "Retired ports 44330 / 44333" above: the fix is `"port": 443`. For a self-signed server certificate set `server.allowUntrustedCertificate: true`; `--update` then also needs `--allow-untrusted` (see "Update").
 - **Foreground debugging.** Run `hsm-agent --console` to see live log output on stderr.
 - **Not started by the SCM.** Running `hsm-agent.exe` with no arguments from a console prints guidance —
   that mode is for the service manager; use `--console` for a foreground run.

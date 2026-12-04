@@ -168,7 +168,7 @@ exposes no general parser and the epic mandates minimal deps. Platform-agnostic 
 tested on every CI lane. Only `server.address` + `server.accessKey` are required; everything else
 defaults. Maps onto `CollectorOptions` + runtime group gates:
 
-- `server.{address,port=443,accessKey,allowUntrustedCertificate}` → connection options (443 since #1590; server-generated bundles always carry the resolved port). A `port` of 44330/44333 is accepted but watched — see "Retired server port".
+- `server.{address,port=443,accessKey,allowUntrustedCertificate}` → connection options (443 since #1590; server-generated bundles always carry the resolved port). A `port` of 44330/44333 is accepted but watched — see "Retired server port". `allowUntrustedCertificate` is the sensor data's; `--update` takes it only with `--allow-untrusted` (see "Update").
 - `server.transport` (`"session"` default since agent 0.6.0, ADR-0019; `"http"` before; #1668, agent 0.5.51) → `UseHttpTransport()` or `UseSessionTransport()`. Any other value refuses to start: a typo must not select the other transport. On `session` the collector sends nothing over the HTTP routes and does not fall back to them. Server directives (#1198) ride on the response headers of data POSTs over HTTP; on the session the server pushes them (collector session step 5, with a native collector and a server that have it): the agent's `X-Agent-Version` travels with the upgrade, the directives reach the same `on_server_directive` handler (on the collector's session thread instead of its worker thread), the whole set comes when the session opens, a changed directive within 15 s, and the whole set again every 5 minutes. So a directive the agent could not apply is sent again about every 5 minutes on a session (about every 15 s over HTTP, where every answer repeats the directives). Against a server older than step 5, or with a collector library older than it, an agent on the session gets no directive: remote sensor-group switches do not arrive.
 - `identity.computerName` (`"auto"`/blank → `GetComputerNameExW` physical DNS host name) → `computer_name`;
   `identity.module` → `module`.
@@ -195,15 +195,23 @@ script run again, or by its own self-update while the server still runs a versio
 
 ```
 hsm-agent.exe --check-update
-hsm-agent.exe --update [--allow-downgrade]
+hsm-agent.exe --update [--allow-downgrade] [--allow-untrusted]
 ```
 
 Both need elevation, as `--install` does (the config with the access key is admin-only, and so is
 control of the service), refuse when the `HSMAgent` service is not installed, and take
 `--config <path>` as every mode does. Both read the server address and the access key from the
-config, fetch `GET /api/agent/version` (WinHTTP, TLS enforced; `allowUntrustedCertificate` honoured
-for eval setups) and compare its version with `HSM_AGENT_VERSION`, major, then minor, then patch
-(`JudgeUpdate`, `src/agent/src/version.cpp`, unit-tested). A text that is not `x.y.z` is an error.
+config, fetch `GET /api/agent/version` (WinHTTP) and compare its version with `HSM_AGENT_VERSION`,
+major, then minor, then patch (`JudgeUpdate`, `src/agent/src/version.cpp`, unit-tested). A text that
+is not `x.y.z` is an error.
+
+**`--update` verifies the server's certificate, whatever the config says.** The binary it installs
+runs as SYSTEM, and the SHA-256 it is checked against comes over the same connection: an
+unverified connection would prove nothing about the binary. `allowUntrustedCertificate` is taken
+for one update only with `--allow-untrusted` on the command line (`SkipsCertificateChecks`), and
+the download then says so on the console and in the Event Log. Without the flag a server whose
+certificate is not trusted is not reached, and the refusal names the flag. `--check-update`
+changes nothing and honours the config setting, as the sensor data does.
 
 Both must be **the installed exe**: run from another copy, one taken from a downloaded bundle, each
 refuses with exit 1 before anything else. The version they compare is the one built into the exe

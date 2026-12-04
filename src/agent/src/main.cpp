@@ -7,11 +7,12 @@
 //                           also creates the data dir with its admin-only DACL (#1279)
 //   --check-update         print the installed version and the one the server offers; changes
 //                           nothing (#2026)
-//   --update [--allow-downgrade]
+//   --update [--allow-downgrade] [--allow-untrusted]
 //                           install the version the server offers when it is newer (any version
-//                           with the flag): stops the service, swaps the binary, starts it again
-//                           and waits for the health gate (#2026). Both need elevation and an
-//                           installed service, as --install does
+//                           with the first flag): stops the service, swaps the binary, starts it
+//                           again and waits for the health gate (#2026). The server's certificate
+//                           is verified; the second flag accepts one that is not trusted. Both
+//                           update commands need elevation and an installed service, as --install does
 //   --restart-service       detached helper: waits for service to stop, then restarts it (no swap) —
 //                           applies a config change pushed by a server directive (#1198)
 //   --config <path>         override the config.json location (default %ProgramData%\HSM Agent)
@@ -74,7 +75,8 @@ namespace
                      "  --uninstall    remove the service (requires elevation)\n"
                      "  --check-update print the installed version and the one the server offers (changes nothing)\n"
                      "  --update       install the version the server offers when it is newer; with\n"
-                     "                 --allow-downgrade also an older one (stops and restarts the service)\n"
+                     "                 --allow-downgrade also an older one (stops and restarts the service);\n"
+                     "                 the server's certificate is verified unless --allow-untrusted is given\n"
                      "  --restart-service  bounce the service to apply a config change (spawned automatically)\n"
                      "  --config <p>   use config file <p> (default: %ProgramData%\\HSM Agent\\config.json)\n"
                      "  --version      print version and exit\n";
@@ -130,6 +132,7 @@ int wmain(int argc, wchar_t** argv)
     std::wstring mode;
     std::wstring config_path = DefaultConfigPath();
     bool allow_downgrade = false; // qualifies --update only
+    bool allow_untrusted = false; // qualifies --update only
 
     // Read before anything is reported. 2, the usage-error exit code below, is also the "rolled
     // back" outcome of --update (apply_update.hpp): a command that asks for an update must not
@@ -148,6 +151,10 @@ int wmain(int argc, wchar_t** argv)
         else if (arg == L"--allow-downgrade")
         {
             allow_downgrade = true;
+        }
+        else if (arg == L"--allow-untrusted")
+        {
+            allow_untrusted = true;
         }
         else if (arg == L"--config" && i + 1 < argc)
         {
@@ -172,9 +179,13 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
-    if (allow_downgrade && mode != L"--update")
+    // Both flags qualify --update: on their own they are a misspelt command, not an update.
+    if ((allow_downgrade || allow_untrusted) && mode != L"--update")
     {
-        std::wcerr << L"hsm-agent: --allow-downgrade qualifies --update.\n";
+        if (allow_downgrade)
+            std::wcerr << L"hsm-agent: --allow-downgrade qualifies --update.\n";
+        if (allow_untrusted)
+            std::wcerr << L"hsm-agent: --allow-untrusted qualifies --update.\n";
         PrintUsage();
         return 1; // not 2 either: see update_asked above
     }
@@ -192,7 +203,7 @@ int wmain(int argc, wchar_t** argv)
     if (mode == L"--uninstall")
         return UninstallService();
     if (mode == L"--update")
-        return RunUpdate(config_path, allow_downgrade);
+        return RunUpdate(config_path, allow_downgrade, allow_untrusted);
     if (mode == L"--check-update")
         return RunCheckUpdate(config_path);
     if (mode == L"--restart-service")
