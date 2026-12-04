@@ -20,10 +20,10 @@ verify its SHA-256, and stage the pair here before publish. Neither leg compiles
 if the publish output or the image layer is missing either file (#1266).
 
 `version.txt` is derived from the pin. It must always describe the exe next to it: `GET
-/api/agent/version` and the update directive on the hot data path (`SensorsController`) both read it,
-so a stale value silently disables the self-update channel (#1174). The release lane guarantees
-tag == compiled-in `HSM_AGENT_VERSION`, so pin == exe version. When nothing is staged, both readers
-fall back to `0.0.0`.
+/api/agent/version` reads it, and `hsm-agent.exe --update` decides on that version (#2026), so a
+stale value makes the agent install, or refuse to install, the wrong version. The release lane
+guarantees tag == compiled-in `HSM_AGENT_VERSION`, so pin == exe version. When nothing is staged,
+the manifest falls back to `0.0.0`.
 
 To ship a newer agent: bump `project(HsmAgent VERSION …)`, merge, push the matching `agent-v*` tag,
 then bump `agent-release.txt` in a one-line PR.

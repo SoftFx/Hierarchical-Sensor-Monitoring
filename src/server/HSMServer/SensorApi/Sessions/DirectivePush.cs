@@ -17,9 +17,10 @@ namespace HSMServer.SensorApi.Sessions
     // not events, and stay level-triggered as on the HTTP header path:
     //   - right after the hello, the whole set, in the order of the headers;
     //   - every CheckPeriod, the set is computed again and every directive that was not in the
-    //     set computed last is pushed, in order: a sensor group switched, a newer agent staged;
-    //   - every ReannouncePeriod, the whole set again. That is what retries a failed agent
-    //     update, which the repetition on every HTTP answer does over HTTP.
+    //     set computed last is pushed, in order: a sensor group switched;
+    //   - every ReannouncePeriod, the whole set again. That is what gives a directive the agent
+    //     could not apply (its config write failed) the retry it gets over HTTP from the
+    //     repetition on every answer.
     // One frame per directive: {"op":"directive","body":"<the text of one header line>"}.
     //
     // Only for a session whose upgrade stated X-Agent-Version (the handler decides). Both
@@ -30,7 +31,9 @@ namespace HSMServer.SensorApi.Sessions
     // goes on: what was not sent is pushed again at the next check, in order.
     internal sealed class DirectivePush : IAsyncDisposable
     {
-        public static readonly TimeSpan CheckPeriod = AgentDirectives.StagedVersionCacheAge;
+        // How soon a sensor group switched in the UI reaches the session: the set is computed
+        // again this often.
+        public static readonly TimeSpan CheckPeriod = TimeSpan.FromSeconds(15);
         public static readonly TimeSpan ReannouncePeriod = TimeSpan.FromMinutes(5);
 
         // How often at most a failing push is logged for one session.

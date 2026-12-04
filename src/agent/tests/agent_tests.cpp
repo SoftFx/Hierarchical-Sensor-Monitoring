@@ -5,10 +5,12 @@
 #include "agent/config.hpp"
 #include "agent/launch_hint.hpp"
 #include "agent/retired_port.hpp"
+#include "agent/version.hpp"
 
 #ifdef _WIN32
 #include "agent/dir_acl.hpp"
 #include "agent/paths.hpp"
+#include "agent/server_http.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -20,9 +22,12 @@
 
 #include <aclapi.h>
 #include <sddl.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <vector>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +38,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -116,8 +122,7 @@ namespace
             "identity": { "computerName": "BUILD01", "module": "Custom Module" },
             "sensors": { "computer": false, "system": true, "disk": false, "network": true, "module": false, "process": true },
             "periods": { "collectMs": 5000 },
-            "productVersion": "2.3.4.5",
-            "update": { "enabled": false, "checkPeriodHours": 48 }
+            "productVersion": "2.3.4.5"
         })");
         CheckEq(config.server_address, std::string{ "https://h:1" }, "address");
         CheckEq(config.port, 9999, "port");
@@ -134,8 +139,6 @@ namespace
         Check(config.sensors_process, "process on");
         CheckEq(config.collect_period_ms, 5000, "collect period");
         CheckEq(config.product_version, std::string{ "2.3.4.5" }, "version");
-        Check(!config.update_enabled, "update disabled");
-        CheckEq(config.update_check_period_hours, 48, "update period");
     }
 
     // Guards writer<->parser key parity: WriteAgentConfig must emit every field the parser reads
@@ -148,8 +151,7 @@ namespace
             "identity": { "computerName": "BUILD01", "module": "Custom\\Module" },
             "sensors": { "computer": false, "system": true, "disk": false, "network": true, "module": false, "process": true },
             "periods": { "collectMs": 5000 },
-            "productVersion": "2.3.4.5",
-            "update": { "enabled": false, "checkPeriodHours": 48 }
+            "productVersion": "2.3.4.5"
         })");
 
         const std::string path = (std::filesystem::temp_directory_path() / "hsm_agent_roundtrip.json").string();
@@ -172,8 +174,6 @@ namespace
         Check(reparsed.sensors_system && reparsed.sensors_network && reparsed.sensors_process, "enabled groups round-trip");
         Check(!reparsed.sensors_computer && !reparsed.sensors_disk && !reparsed.sensors_module, "disabled groups round-trip");
         CheckEq(reparsed.collect_period_ms, original.collect_period_ms, "collect period round-trips");
-        Check(reparsed.update_enabled == original.update_enabled, "update enabled round-trips");
-        CheckEq(reparsed.update_check_period_hours, original.update_check_period_hours, "update period round-trips");
 
         std::error_code rm;
         std::filesystem::remove(path, rm);
@@ -266,29 +266,72 @@ namespace
         ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "topCpu": { "enabled": "yes" } })", "non-bool enabled");
     }
 
-    void UpdateConfigParsesAndDefaults()
+    // #2026: the self-update channel is gone, and with it the `update` section. A config.json
+    // written before still carries it: the parser ignores keys it does not know, so the config
+    // loads as it is, and the next rewrite (a sensor-group directive, the retired-port move) is
+    // when the section disappears.
+    void RetiredUpdateSectionLoads()
     {
-        // Absent update section → enabled=true, 24 h default.
-        const auto def = ParseOk(R"({ "server": { "address": "h", "accessKey": "k" } })");
-        Check(def.update_enabled, "update enabled by default");
-        CheckEq(def.update_check_period_hours, 24, "default check period");
-
-        // Explicit values round-trip.
-        const auto cfg = ParseOk(R"({
+        const auto config = ParseOk(R"({
             "server": { "address": "h", "accessKey": "k" },
-            "update": { "enabled": false, "checkPeriodHours": 12 }
+            "update": { "enabled": false, "checkPeriodHours": 48 }
         })");
-        Check(!cfg.update_enabled, "disabled");
-        CheckEq(cfg.update_check_period_hours, 12, "check period");
+        CheckEq(config.server_address, std::string{ "h" }, "a config with the retired section loads");
+        CheckEq(config.access_key, std::string{ "k" }, "the fields around it are read");
+
+        // What the section used to refuse (a zero period, a section that is not an object) is not
+        // looked at any more.
+        CheckEq(ParseOk(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": 0 } })").server_address,
+                std::string{ "h" }, "a retired section with a value it used to refuse loads");
+        CheckEq(ParseOk(R"({ "server": { "address": "h", "accessKey": "k" }, "update": "on" })").server_address,
+                std::string{ "h" }, "a retired section of any shape loads");
+
+        const std::string path = (std::filesystem::temp_directory_path() / "hsm_agent_retired_update.json").string();
+        std::string error;
+        Check(hsm::agent::WriteAgentConfig(path, config, error), "the rewrite succeeds: " + error);
+
+        std::ifstream in(path, std::ios::binary);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        in.close();
+        Check(ss.str().find("\"update\"") == std::string::npos, "the rewrite leaves the retired section out");
+
+        std::error_code rm;
+        std::filesystem::remove(path, rm);
     }
 
-    void UpdateConfigRejectsBadPeriod()
+    // #2026: --update and --check-update compare the version the server offers with the running
+    // one. A newer version is installed, an equal one is "already up to date", and an older one
+    // only with --allow-downgrade (to take back a bad release).
+    void UpdateVersionJudgedWithAndWithoutDowngrade()
     {
-        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": 0 } })", "zero period");
-        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": -1 } })", "negative period");
-        // 1194 h * 3600000 overflows DWORD — must be rejected.
-        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": 9000 } })", "overflow period");
-        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": "on" })", "non-object update");
+        using hsm::agent::JudgeUpdate;
+        using hsm::agent::UpdateVerdict;
+
+        const auto judge = [](const char* offered, bool allow_downgrade) {
+            return JudgeUpdate(offered, "0.6.7", allow_downgrade);
+        };
+
+        // Without the flag: strictly newer only.
+        Check(judge("0.6.8", false) == UpdateVerdict::Install, "a newer patch is installed");
+        Check(judge("0.7.0", false) == UpdateVerdict::Install, "a newer minor is installed");
+        Check(judge("1.0.0", false) == UpdateVerdict::Install, "a newer major is installed");
+        Check(judge("0.6.70", false) == UpdateVerdict::Install, "the parts compare as numbers, not as text (70 is more than 7)");
+        Check(judge("0.6.7", false) == UpdateVerdict::UpToDate, "the same version is up to date");
+        Check(judge("0.6.6", false) == UpdateVerdict::Older, "an older patch is refused");
+        Check(judge("0.5.99", false) == UpdateVerdict::Older, "an older minor is refused");
+
+        // With the flag an older version is installed too; an equal one still changes nothing.
+        Check(judge("0.6.6", true) == UpdateVerdict::Install, "an older patch is installed with --allow-downgrade");
+        Check(judge("0.5.99", true) == UpdateVerdict::Install, "an older minor is installed with --allow-downgrade");
+        Check(judge("0.6.8", true) == UpdateVerdict::Install, "a newer version is installed with --allow-downgrade as well");
+        Check(judge("0.6.7", true) == UpdateVerdict::UpToDate, "the same version is up to date with --allow-downgrade too");
+
+        // A text that is not x.y.z is neither newer nor older: the commands refuse it.
+        Check(judge("", false) == UpdateVerdict::Unreadable, "an empty version");
+        Check(judge("0.6", false) == UpdateVerdict::Unreadable, "a version without its patch part");
+        Check(judge("latest", false) == UpdateVerdict::Unreadable, "a word");
+        Check(JudgeUpdate("0.6.8", "0.6", false) == UpdateVerdict::Unreadable, "an installed version that is not x.y.z");
     }
 
     // Guards the sensor-group directive name<->field mapping (#1198): a typo (e.g. "disk" pointing at
@@ -1169,6 +1212,227 @@ namespace
         if (ec)
             std::cerr << "  note: could not remove scratch dir " << root.string() << ": " << ec.message() << '\n';
     }
+
+    // #2026: --update replaces %ProgramFiles%\HSM Agent\hsm-agent.exe, so the HSMAgent service
+    // must be the binary registered there. A service installed from another folder would go on
+    // running its own exe while the health gate passed on it, and the update would be reported a
+    // success that never reached the service. The registered path is resolved the way Windows
+    // starts the service (quotes, arguments, a path left unquoted), and compared by file identity
+    // so that another spelling of the same file is not mistaken for another file. What --update
+    // asks of it is ServiceBinaryIs; these are its parts and its answers, checked against what
+    // CreateProcess starts for the same text.
+    void ServiceBinaryPathNamesTheExe()
+    {
+        using hsm::agent::ExeOfServiceBinaryPath;
+        using hsm::agent::SameFile;
+
+        Check(ExeOfServiceBinaryPath(L"\"C:\\Program Files\\HSM Agent\\hsm-agent.exe\"") == L"C:\\Program Files\\HSM Agent\\hsm-agent.exe",
+              "the installer quotes a path with spaces");
+        Check(ExeOfServiceBinaryPath(L"\"D:\\Agents\\hsm-agent.exe\" --service") == L"D:\\Agents\\hsm-agent.exe",
+              "the arguments after a quoted exe are not part of it");
+        Check(ExeOfServiceBinaryPath(L"\"C:\\Program Files\\HSM Agent\\hsm-agent.exe") == L"C:\\Program Files\\HSM Agent\\hsm-agent.exe",
+              "a quote that is never closed");
+
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("hsm_agent_same_file_" + std::to_string(GetCurrentProcessId()));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        const std::filesystem::path file = dir / "hsm-agent.exe";
+        const std::filesystem::path other = dir / "other.exe";
+        WriteFileBytes(file, "one");
+        WriteFileBytes(other, "two");
+
+        // Unquoted: Windows starts the first piece of the text that names a file, so the files are real.
+        Check(ExeOfServiceBinaryPath(file.wstring() + L" --service") == file.wstring(),
+              "the arguments after an unquoted exe are not part of it");
+        Check(ExeOfServiceBinaryPath((dir / "hsm-agent").wstring() + L" --service") == file.wstring(),
+              "an unquoted exe without its extension");
+        Check(ExeOfServiceBinaryPath((dir / "HSM-AGENT.EXE").wstring() + L" -Service") == (dir / "HSM-AGENT.EXE").wstring(),
+              "the file is found whatever the case, and the spelling is kept as registered");
+        const std::wstring missing = (dir / "missing").wstring() + L" --service";
+        Check(ExeOfServiceBinaryPath(missing) == missing, "a registration that names no file is handed back as it is");
+
+        // A folder of the path with ".exe" in its own name.
+        const std::filesystem::path nested = dir / "tools.exe.x";
+        std::filesystem::create_directories(nested, ec);
+        const std::filesystem::path nested_file = nested / "hsm-agent.exe";
+        WriteFileBytes(nested_file, "one");
+        Check(ExeOfServiceBinaryPath(nested_file.wstring() + L" -Service") == nested_file.wstring(),
+              "an unquoted path is not cut at a \".exe\" inside a folder name");
+
+        // Unquoted with spaces: the first piece that names a file is started, the shortest first.
+        const std::filesystem::path spaced = dir / "Program Files" / "HSM Agent";
+        std::filesystem::create_directories(spaced, ec);
+        const std::filesystem::path spaced_file = spaced / "hsm-agent.exe";
+        WriteFileBytes(spaced_file, "one");
+        Check(ExeOfServiceBinaryPath(spaced_file.wstring()) == spaced_file.wstring(),
+              "an unquoted path with spaces, with nothing shorter in the way");
+        const std::filesystem::path rogue = dir / "Program.exe";
+        WriteFileBytes(rogue, "three");
+        Check(ExeOfServiceBinaryPath(spaced_file.wstring()) == rogue.wstring(),
+              "a \"Program.exe\" next to it is what Windows starts: it is the one named");
+
+        // A folder named like a shorter piece is not a file: Windows skips it.
+        std::filesystem::remove(rogue);
+        std::filesystem::create_directory(rogue, ec);
+        Check(ExeOfServiceBinaryPath(spaced_file.wstring()) == spaced_file.wstring(), "a folder named like a shorter piece does not stop the search");
+        const std::wstring folder_only = rogue.wstring() + L" x.exe";
+        Check(ExeOfServiceBinaryPath(folder_only) == folder_only, "a folder names no file");
+        std::filesystem::remove(rogue);
+
+        Check(ExeOfServiceBinaryPath(L"\"" + (dir / "hsm-agent").wstring() + L"\" --service") == file.wstring(),
+              "a quoted name without its extension: .exe is added, as Windows adds it");
+        Check(ExeOfServiceBinaryPath(L"hsm-agent.exe --service") == L"hsm-agent.exe --service",
+              "a bare name is not looked up here, whatever the current folder holds");
+
+        const auto same = [&](const std::filesystem::path& spelling, const std::string& what) {
+            Check(SameFile(file.wstring(), spelling.wstring()), what);
+            Check(SameFile(spelling.wstring(), file.wstring()), what + " (the other way round)");
+        };
+
+        same(file, "a file is the same as itself");
+        same(dir / "." / "hsm-agent.exe", "a dot segment is not another file");
+        same(dir / L".." / dir.filename() / "hsm-agent.exe", "a path through the parent folder is the same file");
+
+        // The 8.3 name of the folder, on a volume that has them.
+        wchar_t short_path[MAX_PATH] = {};
+        if (GetShortPathNameW(dir.c_str(), short_path, MAX_PATH) > 0 && std::wstring(short_path) != dir.wstring())
+            same(std::filesystem::path(short_path) / "hsm-agent.exe", "the short name of the folder names the same file");
+        else
+            std::cout << "skipped: the temp folder's volume has no 8.3 names\n";
+
+        Check(!SameFile(file.wstring(), other.wstring()), "another file is not the same");
+        Check(!SameFile(file.wstring(), (dir / "missing.exe").wstring()), "a missing file is not the same as anything");
+        Check(!SameFile((dir / "missing.exe").wstring(), (dir / "missing.exe").wstring()), "not even as itself");
+
+        // The half of the decision that --update also applies to itself: is this exe the installed one?
+        using hsm::agent::IsExe;
+        using hsm::agent::IsFile;
+        Check(IsFile(file.wstring()), "IsFile: a file");
+        Check(!IsFile(dir.wstring()), "IsFile: a folder is not a file");
+        Check(!IsFile((dir / "missing.exe").wstring()), "IsFile: nothing there is not a file");
+        std::wstring slashed = file.wstring();
+        for (auto& c : slashed)
+            if (c == L'\\')
+                c = L'/';
+        Check(IsExe(file.wstring(), file.wstring()), "IsExe: the same path");
+        Check(IsExe((dir / "." / "hsm-agent.exe").wstring(), file.wstring()), "the same path with a dot segment");
+        Check(IsExe(slashed, file.wstring()), "the same path with forward slashes");
+        Check(!IsExe(other.wstring(), file.wstring()), "another file is not it");
+        Check(!IsExe(file.wstring().substr(2), file.wstring()), "a path without its drive is never taken for it");
+
+        // The decision of --update: is the service registered with the installed exe, `file`?
+        using hsm::agent::ServiceBinaryIs;
+        Check(ServiceBinaryIs(L"\"" + file.wstring() + L"\"", file.wstring()), "the same path in quotes");
+        Check(ServiceBinaryIs(L"\"" + file.wstring() + L"\" --service", file.wstring()), "with arguments after it");
+        Check(ServiceBinaryIs(file.wstring() + L" --service", file.wstring()), "unquoted, with arguments");
+        Check(ServiceBinaryIs(L"\"" + (dir / "hsm-agent").wstring() + L"\" --service", file.wstring()), "without the extension");
+        Check(ServiceBinaryIs(L"\"" + slashed + L"\"", file.wstring()), "with forward slashes");
+        Check(!ServiceBinaryIs(L"\"" + other.wstring() + L"\" --service", file.wstring()),
+              "another file of the same folder: it is that one the service runs");
+
+        // Not fully qualified: the service finds it through the search path of its own account. The
+        // current folder holds the installed exe here, as it does when --update is run from it.
+        wchar_t previous_directory[MAX_PATH] = {};
+        const DWORD previous_length = GetCurrentDirectoryW(MAX_PATH, previous_directory);
+        SetCurrentDirectoryW(dir.c_str());
+        Check(!ServiceBinaryIs(L"hsm-agent.exe --service", file.wstring()), "a bare name is never the installed exe");
+        Check(!ServiceBinaryIs(L"\"hsm-agent.exe\"", file.wstring()), "not in quotes either");
+        Check(!ServiceBinaryIs(file.wstring().substr(2), file.wstring()), "not a path without its drive");
+        if (previous_length != 0 && previous_length < MAX_PATH)
+            SetCurrentDirectoryW(previous_directory);
+
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // #2033: the agent's own requests to its server never travel in plain text, whatever scheme
+    // server.address names — the Key header, the manifest and the binary are on them. A plain TCP
+    // listener stands in for the server: what reaches it must open with a TLS handshake, from a
+    // session that verifies the certificate and from one that would accept any.
+    void ServerHttpSpeaksTlsOnly()
+    {
+        using hsm::agent::HttpGet;
+        using hsm::agent::ParseServerUrl;
+        using hsm::agent::WinHttpSession;
+
+        const auto http = ParseServerUrl("http://hsm.example/install", 443);
+        const auto https = ParseServerUrl("https://hsm.example/install", 443);
+        Check(http.ok && http.host == "hsm.example" && http.port == 443, "an http:// address is the same server, host and port");
+        Check(https.ok && https.host == "hsm.example" && https.port == 443, "as an https:// one");
+        Check(ParseServerUrl("hsm.example:8443", 443).port == 8443 && ParseServerUrl("hsm.example", 8443).port == 8443,
+              "the port of the address, else the one of the config");
+        Check(!ParseServerUrl("https://", 443).ok, "no host, no server");
+
+        WSADATA wsa = {};
+        struct Winsock
+        {
+            ~Winsock() { WSACleanup(); }
+        } winsock;
+        Check(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "Winsock starts");
+
+        for (const bool allow_untrusted : { false, true })
+        {
+            const std::string run = allow_untrusted ? "a session that accepts any certificate: " : "";
+
+            // A listener of its own for each session: nothing of the previous one waits in its queue.
+            const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            struct CloseSocket
+            {
+                SOCKET socket;
+                ~CloseSocket() { closesocket(socket); }
+            } close_listener{ listener };
+            sockaddr_in address = {};
+            address.sin_family = AF_INET;
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            const int bound = bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+            Check(bound == 0 && listen(listener, 4) == 0, run + "a plain listener binds 127.0.0.1");
+            int address_size = sizeof(address);
+            getsockname(listener, reinterpret_cast<sockaddr*>(&address), &address_size);
+            const int port = ntohs(address.sin_port);
+
+            std::vector<unsigned char> received;
+            std::thread server([&] {
+                // Every connection gets the same fatal alert, a retry included: no handshake is ever
+                // completed, and the client gives up at once. Once the first bytes are in, a moment
+                // without a new connection ends the wait.
+                for (;;)
+                {
+                    fd_set readable;
+                    FD_ZERO(&readable);
+                    FD_SET(listener, &readable);
+                    const bool first = received.empty();
+                    timeval wait{ first ? 5 : 0, first ? 0 : 300000 };
+                    if (select(0, &readable, nullptr, nullptr, &wait) <= 0)
+                        return;
+                    const SOCKET client = accept(listener, nullptr, nullptr);
+                    if (client == INVALID_SOCKET)
+                        return;
+                    CloseSocket close_client{ client };
+                    DWORD timeout_ms = 5000;
+                    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+                    unsigned char bytes[1024];
+                    const int count = recv(client, reinterpret_cast<char*>(bytes), sizeof(bytes), 0);
+                    if (count <= 0)
+                        continue; // a connection opened and never used
+                    if (first)
+                        received.assign(bytes, bytes + count);
+                    const unsigned char alert[] = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28 };
+                    send(client, reinterpret_cast<const char*>(alert), sizeof(alert), 0);
+                }
+            });
+
+            WinHttpSession sess("127.0.0.1", port, allow_untrusted, WINHTTP_ACCESS_TYPE_NO_PROXY);
+            std::vector<char> body;
+            const int status = HttpGet(sess, L"/tls-only-probe", L"", body, nullptr, nullptr, 5000);
+            server.join();
+
+            Check(status == 0, run + "no HTTP answer comes from a plain listener");
+            Check(received.size() >= 3 && received[0] == 0x16 && received[1] == 0x03, run + "what arrives opens with a TLS handshake record (0x16, 0x03)");
+            const std::string request_line = "GET /tls-only-probe";
+            Check(std::search(received.begin(), received.end(), request_line.begin(), request_line.end()) == received.end(),
+                  run + "and the request is not there in clear text");
+        }
+    }
 #endif // _WIN32
 
     const std::map<std::string, std::function<void()>>& Tests()
@@ -1187,8 +1451,8 @@ namespace
             { "agent_config_write_read_roundtrip", WriteReadRoundTrip },
             { "agent_topcpu_config_parses_and_defaults", TopCpuConfigParsesAndDefaults },
             { "agent_topcpu_rejects_bad_config", TopCpuRejectsBadConfig },
-            { "agent_update_config_parses_and_defaults", UpdateConfigParsesAndDefaults },
-            { "agent_update_config_rejects_bad_period", UpdateConfigRejectsBadPeriod },
+            { "agent_config_retired_update_section_loads", RetiredUpdateSectionLoads },
+            { "agent_update_version_judged_with_and_without_downgrade", UpdateVersionJudgedWithAndWithoutDowngrade },
             { "agent_sensor_group_flag_maps_names", SensorGroupFlagMapsNames },
             { "agent_launch_hint_message_guides_the_operator", LaunchHintMessageGuidesTheOperator },
             { "agent_retired_port_names_only_the_old_two", RetiredPortNamesOnlyTheOldTwo },
@@ -1201,6 +1465,8 @@ namespace
             { "agent_dir_acl_admin_reads_and_rewrites_config", DirAclAdminReadsAndRewritesConfig },
             { "agent_config_rewrite_replaces_planted_temp_file", ConfigRewriteReplacesPlantedTempFile },
             { "agent_dir_acl_refuses_reparse_points", DirAclRefusesReparsePoints },
+            { "agent_service_binary_path_names_the_exe", ServiceBinaryPathNamesTheExe },
+            { "agent_server_http_speaks_tls_only", ServerHttpSpeaksTlsOnly },
 #endif
         };
         return tests;

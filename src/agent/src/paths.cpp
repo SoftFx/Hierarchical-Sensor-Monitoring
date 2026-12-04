@@ -8,6 +8,8 @@
 #include "agent/dir_acl.hpp"
 
 #include <cstdlib>
+#include <cwctype>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 
@@ -104,5 +106,107 @@ namespace hsm::agent
     std::wstring OldExePath()
     {
         return ProgramFilesAgentDir() + L"\\hsm-agent.old.exe";
+    }
+
+    bool IsFile(const std::wstring& path)
+    {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    }
+
+    namespace
+    {
+        // A path with a drive letter or a UNC server at its start: it names a file wherever the
+        // process is, unlike a bare name or one without its drive.
+        bool IsFullyQualified(const std::wstring& path)
+        {
+            if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\')
+                return true;
+            return path.size() >= 3 && iswalpha(static_cast<wint_t>(path[0])) != 0 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/');
+        }
+
+        // ".exe" is added to a name without an extension, by Windows itself.
+        std::wstring WithExeExtension(const std::wstring& name)
+        {
+            const auto last_separator = name.find_last_of(L"\\/:");
+            const size_t name_start = last_separator == std::wstring::npos ? 0 : last_separator + 1;
+            return name.find(L'.', name_start) == std::wstring::npos ? name + L".exe" : name;
+        }
+
+        // The path absolute, with the slashes and the dot segments normalized.
+        std::wstring FullPath(const std::wstring& path)
+        {
+            const DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+            std::wstring full(needed, L'\0');
+            const DWORD written = needed == 0 ? 0 : GetFullPathNameW(path.c_str(), needed, full.data(), nullptr);
+            if (written == 0 || written >= needed)
+                return path;
+            full.resize(written);
+            return full;
+        }
+    }
+
+    std::wstring ExeOfServiceBinaryPath(const std::wstring& binary_path)
+    {
+        if (!binary_path.empty() && binary_path.front() == L'"')
+        {
+            const auto end = binary_path.find(L'"', 1);
+            return WithExeExtension(binary_path.substr(1, end == std::wstring::npos ? std::wstring::npos : end - 1));
+        }
+
+        // Unquoted: Windows starts the first piece of the text that names a file, the shortest
+        // first — the text up to each space, then the whole text — and a folder does not count.
+        // A piece that is not fully qualified is not looked up: it is not this process that finds
+        // it. A registration that names no file is handed back as it is.
+        size_t cut = binary_path.find(L' ');
+        for (;;)
+        {
+            const std::wstring candidate = WithExeExtension(binary_path.substr(0, cut));
+            if (IsFullyQualified(candidate) && IsFile(candidate))
+                return candidate;
+            if (cut == std::wstring::npos)
+                return binary_path;
+            cut = binary_path.find(L' ', cut + 1);
+        }
+    }
+
+    bool SameFile(const std::wstring& a, const std::wstring& b)
+    {
+        BY_HANDLE_FILE_INFORMATION info[2] = {};
+        const std::wstring* const paths[2] = { &a, &b };
+        for (int i = 0; i < 2; ++i)
+        {
+            // Attributes only, sharing everything: this does not disturb a running service binary.
+            HANDLE file = CreateFileW(paths[i]->c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE)
+                return false;
+
+            const BOOL read = GetFileInformationByHandle(file, &info[i]);
+            CloseHandle(file);
+            if (!read)
+                return false;
+        }
+
+        // A file index of zero identifies nothing (a file system may leave it empty): such files
+        // are not known to be the same.
+        const auto identified = [](const BY_HANDLE_FILE_INFORMATION& file) {
+            return file.nFileIndexHigh != 0 || file.nFileIndexLow != 0;
+        };
+        return identified(info[0]) && identified(info[1]) && info[0].dwVolumeSerialNumber == info[1].dwVolumeSerialNumber &&
+               info[0].nFileIndexHigh == info[1].nFileIndexHigh && info[0].nFileIndexLow == info[1].nFileIndexLow;
+    }
+
+    bool IsExe(const std::wstring& registered, const std::wstring& exe)
+    {
+        // A path that is not fully qualified is found through the search path of the account that
+        // runs it, the service's: from here it cannot be known to name the installed exe.
+        return IsFullyQualified(registered) &&
+               (_wcsicmp(FullPath(registered).c_str(), FullPath(exe).c_str()) == 0 || SameFile(registered, exe));
+    }
+
+    bool ServiceBinaryIs(const std::wstring& binary_path, const std::wstring& exe)
+    {
+        return IsExe(ExeOfServiceBinaryPath(binary_path), exe);
     }
 } // namespace hsm::agent

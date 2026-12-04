@@ -115,7 +115,7 @@ namespace HSMServer.Middleware
             }));
 
         // Covers /api/v1 (management) and the sibling unauthenticated API families
-        // (agent self-update, sensor data), plus the MCP endpoint — none of them
+        // (the agent's update, sensor data), plus the MCP endpoint — none of them
         // may answer HTML (#1392 review for the /mcp arm).
         private static bool IsApiPath(PathString path) =>
             path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase) ||

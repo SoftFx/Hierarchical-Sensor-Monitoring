@@ -34,7 +34,10 @@ namespace hsm::agent
     /// if the file cannot be opened.
     bool ReadTextFileWide(const std::wstring& path, std::string& out);
 
-    // --- Install paths (%ProgramFiles%) — used by self-update (epic #1174) -----------------------
+    /// True when `path` names an existing file. A folder is not one.
+    bool IsFile(const std::wstring& path);
+
+    // --- Install paths (%ProgramFiles%) — used by --update (#2026) -----------------------------------
 
     /// `%ProgramFiles%\HSM Agent` — the directory the install script places the exe in.
     std::wstring ProgramFilesAgentDir();
@@ -47,4 +50,29 @@ namespace hsm::agent
 
     /// `%ProgramFiles%\HSM Agent\hsm-agent.old.exe` — the previous binary kept until health gate.
     std::wstring OldExePath();
+
+    // --- The binary the HSMAgent service was registered with (#2026) --------------------------------
+
+    /// The exe Windows starts for the binary path the SCM holds for a service. Quoted: what is
+    /// between the quotes, the arguments after them dropped. Unquoted: the first piece of the text
+    /// that names a file, the shortest first — the text up to each space, then the whole text — and
+    /// a folder does not count. `.exe` is added to a name that has no extension, as Windows adds
+    /// it. Only a fully qualified piece is looked up: a bare name is found through the search path
+    /// of the process that starts the service. A registration that names no file is handed back as
+    /// it is.
+    std::wstring ExeOfServiceBinaryPath(const std::wstring& binary_path);
+
+    /// True when two paths name the same file: the volume and the file id of the opened files
+    /// agree, so another spelling of it (a short name, a link) is not taken for another file.
+    /// False when either path cannot be opened, or carries no file id.
+    bool SameFile(const std::wstring& a, const std::wstring& b);
+
+    /// True when `registered` is `exe`: the same fully qualified path, or the same file
+    /// (`SameFile`). A path that is not fully qualified is never taken for `exe`: it is found
+    /// through the search path of the account that starts it.
+    bool IsExe(const std::wstring& registered, const std::wstring& exe);
+
+    /// True when the service registered with `binary_path` is started from `exe`: the exe of the
+    /// registration (`ExeOfServiceBinaryPath`) is `exe` (`IsExe`).
+    bool ServiceBinaryIs(const std::wstring& binary_path, const std::wstring& exe);
 } // namespace hsm::agent

@@ -99,6 +99,9 @@ namespace HSMServer.Core.Tests
             Assert.Contains("restricted to SYSTEM and Administrators", readme);
             Assert.Contains("--console --config", readme);
             Assert.Contains("download a fresh archive and run " + AgentInstallerBundle.InstallScript + " as Administrator", readme);
+            // #2026: from the server it is the command; the agent no longer updates itself.
+            Assert.Contains("\"%ProgramFiles%\\HSM Agent\\hsm-agent.exe\" --update", readme);
+            Assert.Contains("--check-update", readme);
             Assert.Contains(AgentInstallerBundle.ExeName + " is identical in every download, for every product; only " + AgentInstallerBundle.ConfigName + " differs.", readme);
             Assert.Contains("Downloads page of the HSM server", readme);
             Assert.Contains(downloadsUrl, readme);
@@ -115,6 +118,29 @@ namespace HSMServer.Core.Tests
 
             Assert.Contains("main menu > Downloads", readme);
             Assert.DoesNotContain("http", readme);
+        }
+
+        // #2026: update-hsmagent-service.cmd is gone. It copied the install script's swap without
+        // the hash check, the health gate and the rollback; what remains is --update (from the
+        // server) and the install script run again (from an archive), and no text the bundle
+        // carries may point at the deleted script.
+        [Fact]
+        public void Update_NamesTheCommandAndTheInstallScript_NotTheDeletedScript()
+        {
+            Assert.DoesNotContain("update-hsmagent-service.cmd", AgentInstallerBundle.BuildReadme());
+            Assert.DoesNotContain("update-hsmagent-service.cmd", AgentInstallerBundle.BuildInstallScript());
+        }
+
+        // #2033: --update verifies the server's certificate, whatever the config of the bundle
+        // carries. A server with a self-signed certificate is reached for one update only with
+        // --allow-untrusted, and the README says both.
+        [Fact]
+        public void Update_ReadmeSaysTheCertificateIsVerifiedAndNamesTheFlag()
+        {
+            var readme = AgentInstallerBundle.BuildReadme();
+
+            Assert.Contains("--allow-untrusted", readme);
+            Assert.Contains("verifies this server's certificate", readme);
         }
 
         [Fact]
