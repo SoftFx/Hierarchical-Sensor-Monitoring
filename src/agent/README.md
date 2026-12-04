@@ -59,8 +59,9 @@ hsm-agent --config <path>         override the config location
 (no arguments)                    service mode — used by the Windows SCM
 ```
 
-The agent does not update itself: an administrator runs `--check-update` or `--update` on the machine
-(#2026; both need the installed service; exit codes in [docs/hsm-agent.md](../../docs/hsm-agent.md#update)).
+The agent does not update itself: an administrator runs `--check-update` or `--update` on the machine,
+as the installed exe (a copy is refused) (#2026; both need the installed service; exit codes in
+[docs/hsm-agent.md](../../docs/hsm-agent.md#update)).
 
 Install drops the service `HSMAgent` as **Automatic (Delayed)** with crash auto-restart, and
 registers the `HSMAgent` Event Log source. Logs go to the Windows **Application** Event Log

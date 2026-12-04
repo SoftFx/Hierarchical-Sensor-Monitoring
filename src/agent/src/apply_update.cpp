@@ -7,6 +7,11 @@
 // Both commands read the server address and the access key from the config, fetch
 // GET /api/agent/version and compare its version with HSM_AGENT_VERSION (JudgeUpdate).
 //
+// Both run as the installed exe, and refuse any other copy (one run from a downloaded bundle):
+// the version they compare is the one compiled into the exe that runs them, and the previous
+// binary that --update rolls back to stays in place because the installed exe is the image the
+// --update process runs under — the service's start-up cleanup cannot delete it.
+//
 // --check-update prints the two versions and exits. --update goes on, in this very process:
 //   1. Make sure the HSMAgent service is registered with %ProgramFiles%\HSM Agent\hsm-agent.exe,
 //      the file the swap replaces. A service registered with another binary (installed by hand
@@ -30,8 +35,9 @@
 //   --update         11  the server offers an older version: --allow-downgrade is needed
 //                    2   the new version did not pass the health gate (it did not start, or did
 //                        not reach RUNNING in 30 s) and was rolled back
-// Every other failure is 1 and leaves the agent as it was. A misspelt argument is 1 too when
-// --update was asked for: 2 then would read as an outcome of the update.
+// Every other failure is 1. The agent is as it was, except when a rollback could not put the
+// previous binary back: the new one is then left in place, and the message says so. A misspelt
+// argument is 1 too when --update was asked for: 2 then would read as an outcome of the update.
 //
 // HTTP: WinHTTP, TLS enforced; allow_untrusted_certificate mirrors the sensor-data setting so a
 // self-signed server works in eval setups. SHA-256: Windows BCrypt (CNG).
@@ -257,6 +263,24 @@ namespace hsm::agent
             return true;
         }
 
+        // Both commands must be the installed exe. Its compiled-in version is the installed one
+        // they report, and --update keeps the previous binary as its rollback target only when the
+        // installed exe is the image this process runs under: run from a copy (a downloaded bundle)
+        // it is not that image, the new version's start-up cleanup deletes hsm-agent.old.exe, and
+        // a failed health gate has nothing to roll back to. False, with the refusal printed under
+        // `command`, when this is another copy.
+        bool IsInstalledExe(const wchar_t* command)
+        {
+            const std::wstring running = CurrentExePath();
+            if (IsExe(running, InstallExePath()))
+                return true;
+
+            std::wcerr << L"hsm-agent: " << command << L": run the installed exe, " << InstallExePath() << L": this one is " << running
+                       << L". The version compared is the one built into the exe that runs the command, and the previous"
+                          L" binary is kept for a rollback only when that exe is the installed one." << std::endl;
+            return false;
+        }
+
         // What both commands need first: elevation (the data dir admits only SYSTEM and
         // Administrators, #1279, and so does the service), the installed service, the config and
         // the manifest. On failure `error` says why, and nothing has been touched.
@@ -455,19 +479,35 @@ namespace hsm::agent
 
         // The new binary back to hsm-agent.new.exe, the old one back in place and running again if
         // it was. Exit code 2, apart from 1: what failed is the new version, not the machine.
+        // Nothing is moved until the old binary is known to be there: without it the new one stays
+        // as hsm-agent.exe — a version that did not pass the gate is still what the service is
+        // registered with — and the outcome is 1, not a rollback.
         int RolledBack(SC_HANDLE svc, const std::wstring& install_exe, const std::wstring& new_exe, const std::wstring& old_exe, bool was_running)
         {
+            const std::string not_rolled_back =
+                "update: rollback: hsm-agent.old.exe is gone or could not be put back as hsm-agent.exe; the new binary is left as hsm-agent.exe;"
+                " run the install script of the previous release to go back to it";
+
+            if (!IsFile(old_exe))
+            {
+                LogErr(not_rolled_back);
+                return 1;
+            }
+
             MoveFileExW(install_exe.c_str(), new_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
-            const BOOL restored = MoveFileExW(old_exe.c_str(), install_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+            if (!MoveFileExW(old_exe.c_str(), install_exe.c_str(), MOVEFILE_REPLACE_EXISTING))
+            {
+                // The new binary was moved out of the way: it goes back, so that there is one.
+                MoveFileExW(new_exe.c_str(), install_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+                LogErr(not_rolled_back);
+                return 1;
+            }
 
             if (was_running && !StartAgent(svc))
             {
                 const DWORD code = GetLastError();
                 LogErr("update: rollback: the previous version could not be started either (error " + std::to_string(code) + "): the HSMAgent service is stopped");
             }
-
-            if (!restored)
-                LogErr("update: rollback: hsm-agent.old.exe could not be put back as hsm-agent.exe; run the install script again");
 
             LogErr("update: rolled back to " HSM_AGENT_VERSION);
             return kUpdateRolledBackExitCode;
@@ -608,6 +648,9 @@ namespace hsm::agent
 
     int RunCheckUpdate(const std::wstring& config_path)
     {
+        if (!IsInstalledExe(L"--check-update"))
+            return 1;
+
         AgentConfig config;
         Offered offered;
         std::string error;
@@ -639,6 +682,9 @@ namespace hsm::agent
 
     int RunUpdate(const std::wstring& config_path, bool allow_downgrade)
     {
+        if (!IsInstalledExe(L"--update"))
+            return 1;
+
         AgentConfig config;
         Offered offered;
         std::string error;

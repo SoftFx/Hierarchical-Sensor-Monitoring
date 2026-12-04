@@ -5,6 +5,9 @@
 ///
 /// An administrator runs them on the machine. The running agent never polls the server and never
 /// replaces its own binary; the binary comes from the agent's own server (`GET /api/agent/exe`).
+/// Both run as the installed exe and refuse any other copy (exit 1): the version they compare is
+/// the one built into the exe that runs them, and the previous binary stays in place for a
+/// rollback only when that exe is the installed one.
 
 #include <string>
 
@@ -30,7 +33,8 @@ namespace hsm::agent
     /// changed) when the service is registered with another binary: the service would go on
     /// running that one. Exit codes: 0 updated or already up to date, 11 the server offers an older
     /// version and `--allow-downgrade` was not given, 2 the new version did not pass the health gate
-    /// and was rolled back, 1 any other error, the agent untouched.
+    /// and was rolled back, 1 any other error, the agent untouched. A rollback that could not put
+    /// the previous binary back is 1 too: the new one is then left in place.
     int RunUpdate(const std::wstring& config_path, bool allow_downgrade);
 
     /// Entry point of the `--restart-service` detached helper. Waits up to 60 s for the HSMAgent

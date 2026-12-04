@@ -71,11 +71,16 @@ Remoting or an orchestrator):
 "%ProgramFiles%\HSM Agent\hsm-agent.exe" --update
 ```
 
+Run them **as the installed exe**, as above. Run from another copy (one taken from a downloaded
+archive), each exits with 1 and names the installed exe: it would compare that copy's version instead
+of the installed agent's, and an update could not roll back.
+
 - **`--check-update`** prints the installed version and the one the server offers, and changes nothing
   — a fleet can be inventoried with it.
 - **`--update`** downloads the version the server offers when it is newer, stops the service, replaces
   the exe, starts the service again and waits until it is running. If the new version does not come
-  up, the previous one is put back and started. `--config <path>` selects the config as in every mode.
+  up, the previous one is put back and started. `--config <path>` selects the config as in every mode;
+  the service itself keeps reading `%ProgramData%\HSM Agent\config.json`.
   It replaces `%ProgramFiles%\HSM Agent\hsm-agent.exe`, so it refuses (exit 1, nothing changed) when
   the `HSMAgent` service was installed from another folder: run the install script of a downloaded
   bundle instead. It installs the agent into `%ProgramFiles%\HSM Agent` and registers the service
@@ -91,7 +96,7 @@ Exit codes, so that a script can tell the outcomes apart:
 | 0 | up to date | updated, or already up to date |
 | 10 | the server offers a newer version | — |
 | 11 | the server offers an older version | older version: `--allow-downgrade` is needed |
-| 1 | error | error, nothing was changed |
+| 1 | error | error, nothing was changed; also a rollback that could not put the previous version back — the new one is then left in place |
 | 2 | — | the new version did not start and was rolled back |
 
 A misspelt argument exits with 1 when `--update` was asked for, so that a script never reads a typo

@@ -34,6 +34,9 @@ namespace hsm::agent
     /// if the file cannot be opened.
     bool ReadTextFileWide(const std::wstring& path, std::string& out);
 
+    /// True when `path` names an existing file. A folder is not one.
+    bool IsFile(const std::wstring& path);
+
     // --- Install paths (%ProgramFiles%) — used by --update (#2026) -----------------------------------
 
     /// `%ProgramFiles%\HSM Agent` — the directory the install script places the exe in.
@@ -64,9 +67,12 @@ namespace hsm::agent
     /// False when either path cannot be opened, or carries no file id.
     bool SameFile(const std::wstring& a, const std::wstring& b);
 
+    /// True when `registered` is `exe`: the same fully qualified path, or the same file
+    /// (`SameFile`). A path that is not fully qualified is never taken for `exe`: it is found
+    /// through the search path of the account that starts it.
+    bool IsExe(const std::wstring& registered, const std::wstring& exe);
+
     /// True when the service registered with `binary_path` is started from `exe`: the exe of the
-    /// registration (`ExeOfServiceBinaryPath`) is `exe`, by path or by file (`SameFile`). A
-    /// registration that is not fully qualified is never taken for `exe`: the service finds it
-    /// through the search path of its own account, which the caller does not share.
+    /// registration (`ExeOfServiceBinaryPath`) is `exe` (`IsExe`).
     bool ServiceBinaryIs(const std::wstring& binary_path, const std::wstring& exe);
 } // namespace hsm::agent

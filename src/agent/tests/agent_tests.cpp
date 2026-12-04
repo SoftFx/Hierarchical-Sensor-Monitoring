@@ -1300,16 +1300,28 @@ namespace
         Check(!SameFile(file.wstring(), (dir / "missing.exe").wstring()), "a missing file is not the same as anything");
         Check(!SameFile((dir / "missing.exe").wstring(), (dir / "missing.exe").wstring()), "not even as itself");
 
+        // The half of the decision that --update also applies to itself: is this exe the installed one?
+        using hsm::agent::IsExe;
+        using hsm::agent::IsFile;
+        Check(IsFile(file.wstring()), "IsFile: a file");
+        Check(!IsFile(dir.wstring()), "IsFile: a folder is not a file");
+        Check(!IsFile((dir / "missing.exe").wstring()), "IsFile: nothing there is not a file");
+        std::wstring slashed = file.wstring();
+        for (auto& c : slashed)
+            if (c == L'\\')
+                c = L'/';
+        Check(IsExe(file.wstring(), file.wstring()), "IsExe: the same path");
+        Check(IsExe((dir / "." / "hsm-agent.exe").wstring(), file.wstring()), "the same path with a dot segment");
+        Check(IsExe(slashed, file.wstring()), "the same path with forward slashes");
+        Check(!IsExe(other.wstring(), file.wstring()), "another file is not it");
+        Check(!IsExe(file.wstring().substr(2), file.wstring()), "a path without its drive is never taken for it");
+
         // The decision of --update: is the service registered with the installed exe, `file`?
         using hsm::agent::ServiceBinaryIs;
         Check(ServiceBinaryIs(L"\"" + file.wstring() + L"\"", file.wstring()), "the same path in quotes");
         Check(ServiceBinaryIs(L"\"" + file.wstring() + L"\" --service", file.wstring()), "with arguments after it");
         Check(ServiceBinaryIs(file.wstring() + L" --service", file.wstring()), "unquoted, with arguments");
         Check(ServiceBinaryIs(L"\"" + (dir / "hsm-agent").wstring() + L"\" --service", file.wstring()), "without the extension");
-        std::wstring slashed = file.wstring();
-        for (auto& c : slashed)
-            if (c == L'\\')
-                c = L'/';
         Check(ServiceBinaryIs(L"\"" + slashed + L"\"", file.wstring()), "with forward slashes");
         Check(!ServiceBinaryIs(L"\"" + other.wstring() + L"\" --service", file.wstring()),
               "another file of the same folder: it is that one the service runs");

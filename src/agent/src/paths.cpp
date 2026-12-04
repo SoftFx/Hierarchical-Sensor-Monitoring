@@ -108,6 +108,12 @@ namespace hsm::agent
         return ProgramFilesAgentDir() + L"\\hsm-agent.old.exe";
     }
 
+    bool IsFile(const std::wstring& path)
+    {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    }
+
     namespace
     {
         // A path with a drive letter or a UNC server at its start: it names a file wherever the
@@ -117,13 +123,6 @@ namespace hsm::agent
             if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\')
                 return true;
             return path.size() >= 3 && iswalpha(static_cast<wint_t>(path[0])) != 0 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/');
-        }
-
-        // True when `path` names an existing file. A folder is not one.
-        bool IsFile(const std::wstring& path)
-        {
-            const DWORD attributes = GetFileAttributesW(path.c_str());
-            return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
         }
 
         // ".exe" is added to a name without an extension, by Windows itself.
@@ -198,12 +197,16 @@ namespace hsm::agent
                info[0].nFileIndexHigh == info[1].nFileIndexHigh && info[0].nFileIndexLow == info[1].nFileIndexLow;
     }
 
-    bool ServiceBinaryIs(const std::wstring& binary_path, const std::wstring& exe)
+    bool IsExe(const std::wstring& registered, const std::wstring& exe)
     {
-        const std::wstring registered = ExeOfServiceBinaryPath(binary_path);
-        // A registration that is not fully qualified is found through the search path of the
-        // account the service runs under: from here it cannot be known to be the installed exe.
+        // A path that is not fully qualified is found through the search path of the account that
+        // runs it, the service's: from here it cannot be known to name the installed exe.
         return IsFullyQualified(registered) &&
                (_wcsicmp(FullPath(registered).c_str(), FullPath(exe).c_str()) == 0 || SameFile(registered, exe));
+    }
+
+    bool ServiceBinaryIs(const std::wstring& binary_path, const std::wstring& exe)
+    {
+        return IsExe(ExeOfServiceBinaryPath(binary_path), exe);
     }
 } // namespace hsm::agent

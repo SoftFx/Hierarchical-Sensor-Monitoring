@@ -205,6 +205,17 @@ config, fetch `GET /api/agent/version` (WinHTTP, TLS enforced; `allowUntrustedCe
 for eval setups) and compare its version with `HSM_AGENT_VERSION`, major, then minor, then patch
 (`JudgeUpdate`, `src/agent/src/version.cpp`, unit-tested). A text that is not `x.y.z` is an error.
 
+Both must be **the installed exe**: run from another copy, one taken from a downloaded bundle, each
+refuses with exit 1 before anything else. The version they compare is the one built into the exe
+that runs them, so only the installed exe's answer is the installed agent's, and `--update` keeps
+the previous binary as its rollback target only because the installed exe is the image its process
+runs under (see the start-up cleanup below). To move an agent from a bundle, run the bundle's
+install script.
+
+`--config <path>` selects the config the command reads: the server address and the access key it
+talks to. The service goes on reading its own `%ProgramData%\HSM Agent\config.json`. A path that
+names another server, or another key, updates from that server what the service does not talk to.
+
 - **`--check-update`** prints the installed and the offered version and changes nothing, so a fleet
   can be inventoried over SSH without restarting anything. It writes to the console only, never to
   the Event Log: an inventory run must not show up as errors in the Windows Error Logs.
@@ -233,7 +244,12 @@ for eval setups) and compare its version with `HSM_AGENT_VERSION`, major, then m
      Renames, never deletes: the command usually runs the installed binary itself, which Windows
      lets be renamed but not removed while it runs.
   5. Start the service and wait 30 s for `SERVICE_RUNNING` (the health gate). If it does not get
-     there, stop it, put the old binary back and start it again.
+     there, stop it, put the old binary back and start it again. The gate passes the moment
+     `SERVICE_RUNNING` is seen: a version that reports it and stops right after is not caught by
+     the command; the service's own recovery actions restart it. The rollback moves the new binary
+     out of the way only once the previous one is known to be there. Without it the new one stays
+     as `hsm-agent.exe` — a version that did not pass the gate is still what the service is
+     registered with — and the outcome is exit 1, not a rollback.
 
 The server's version equal to the installed one is "already up to date": nothing is changed. An
 older one without `--allow-downgrade` is refused: nothing is changed. A failure before the swap
@@ -245,7 +261,7 @@ command is started again.
 | 0 | up to date | updated, or already up to date |
 | 10 | the server offers a newer version | — |
 | 11 | the server offers an older version | the server offers an older version: `--allow-downgrade` is needed |
-| 1 | error | error, the agent is not touched |
+| 1 | error | error, the agent is not touched. A rollback that could not put the previous binary back is 1 too: the new one is left in place |
 | 2 | — | the new version did not pass the health gate and was rolled back |
 
 Code 2 is apart from 1 so that an orchestrator sees "the new version is bad" and not "something
@@ -255,9 +271,11 @@ is not an outcome of the update. What `--update` does to the binary and the serv
 the Application Event Log.
 
 On every start `AgentRuntime::Run()` removes what an update leaves behind: `hsm-agent.old.exe`, the
-previous binary and the rollback target (it survives the start that follows the swap itself, because
-the `--update` process still runs under that name), and `hsm-agent.new.exe`, staged by an update
-that never got to its swap.
+previous binary and the rollback target (it survives the start that follows the swap itself because
+the `--update` process still runs under that name — which is why the command must be the installed
+exe: a copy run from elsewhere does not hold it, and the new version would delete its own rollback
+target before the health gate), and `hsm-agent.new.exe`, staged by an update that never got to its
+swap.
 
 **The release channel is unchanged.** The agent ships as a GitHub Release: push an `agent-v<version>`
 tag matching `project(HsmAgent VERSION …)` and `agent-release.yml` builds, smokes, and publishes
@@ -451,7 +469,9 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   arguments, unquoted, without its extension and with forward slashes is accepted, and another file
   of the same folder is not; a bare name, a bare name in quotes and a path without its drive are
   not either, with the current folder holding the installed exe — as it does when `--update` is
-  run from the install folder.
+  run from the install folder. `IsExe` is the half of that decision which `--update` also applies to
+  itself (`IsInstalledExe`: the image that runs the command must be the installed exe), and
+  `IsFile` is what tells the rollback whether the previous binary is still there.
 - **CI build lane (W8):** `.github/workflows/agent-windows-build.yml` — windows-latest, vcpkg curl,
   configures + builds `src/agent` Release with warnings-as-errors, runs the config `ctest`, and uploads
   the bundle payload (`hsm-agent.exe` + `config.json` template + `install-hsmagent-service.cmd`/`uninstall-hsmagent-service.cmd`) as an
