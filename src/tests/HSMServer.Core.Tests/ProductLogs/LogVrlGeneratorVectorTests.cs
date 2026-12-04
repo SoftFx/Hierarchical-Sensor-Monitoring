@@ -1,0 +1,195 @@
+using HSMServer.Core.ProductLogs;
+using HSMServer.Core.ProductLogs.Vrl;
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace HSMServer.Core.Tests.ProductLogs
+{
+    /// <summary>Runs when HSM_VECTOR_TESTS=1 and Docker can run the Vector image; skipped otherwise.</summary>
+    public sealed class VectorFactAttribute : FactAttribute
+    {
+        public const string Image = "timberio/vector:0.63.0-debian";
+
+        public VectorFactAttribute()
+        {
+            if (Environment.GetEnvironmentVariable("HSM_VECTOR_TESTS") != "1")
+                Skip = $"Set HSM_VECTOR_TESTS=1 to run the generated host configuration in Vector ({Image}, through Docker)";
+        }
+    }
+
+
+    /// <summary>
+    /// A child process started with redirected output inherits every inheritable handle of this process (LevelDB opens its
+    /// files inheritable on Windows): the Vector tests run alone, never beside a class that has a database open.
+    /// </summary>
+    [CollectionDefinition(Name, DisableParallelization = true)]
+    public sealed class VectorAloneCollection
+    {
+        public const string Name = "Vector child process (alone)";
+    }
+
+
+    /// <summary>
+    /// The generated transforms run by Vector itself (<c>vector test</c>), as the host configuration would run them: a
+    /// field a parser produces cannot change whose line it is, the masking rules mask, what an administrator wrote stays
+    /// a literal, a rule that fails leaves the line as text with its marker, and each class leaves by its own output.
+    /// </summary>
+    [Collection(VectorAloneCollection.Name)]
+    public sealed class LogVrlGeneratorVectorTests
+    {
+        private static readonly string[] Classes = ["long", "short", "standard"];
+
+
+        [VectorFact]
+        public void TheGeneratedHostTransforms_PassVectorsOwnTests()
+        {
+            var rules = LogVrlGeneratorTests.SampleRules();
+
+            rules = rules with
+            {
+                Types =
+                [
+                    .. rules.Types,
+                    new LogProductType
+                    {
+                        Name = "rx",
+                        ParsingRules =
+                        [
+                            new LogParsingRule
+                            {
+                                Id = "rule-rx",
+                                // Refused by the validator; here it proves the restamp guard on its own.
+                                Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = @"^(?P<product>\w+) (?P<lvl>\w+)" }],
+                            },
+                        ],
+                    },
+                ],
+            };
+
+            var options = new LogVrlOptions { DefaultClass = "standard" };
+            var stages = LogVrlGenerator.All(rules, "in", options);
+            var router = LogVrlGenerator.ClassRouter(Classes, stages.OutputId, options);
+
+            var transforms = LogVrlGenerator.ToTransforms(stages);
+
+            foreach (var component in router.Components)
+                transforms[component.Id] = component.Definition.DeepClone();
+
+            var note = "{{ .host }}\" + \"x";
+
+            var config = new JsonObject
+            {
+                ["sources"] = new JsonObject { ["in"] = new JsonObject { ["type"] = "demo_logs", ["format"] = "shuffle", ["lines"] = new JsonArray("x") } },
+                ["transforms"] = transforms,
+                ["sinks"] = new JsonObject
+                {
+                    ["out"] = new JsonObject
+                    {
+                        ["type"] = "blackhole",
+                        ["inputs"] = new JsonArray([.. Classes.Select(c => (JsonNode)LogVrlGenerator.ClassOutput(router, c)), $"{router.OutputId}._unmatched"]),
+                    },
+                },
+                ["tests"] = new JsonArray(
+                    Test("a parsed JSON field cannot change whose line it is; JSON keys are masked before parsing",
+                        Line("tts", "webapp", "main", """{"product":"evil","host":"evil","log":"evil","level":"info","apiKey":"k-123"}"""),
+                        LogVrlGenerator.ClassOutput(router, "long"),
+                        ".product == \"real\"", ".host == \"h1\"", ".log == \"main\"", ".product_type == \"tts\"",
+                        ".level == \"info\"", ".apiKey == \"***\"", "!contains(string!(.message), \"k-123\")",
+                        $".note == {LogVrlGenerator.Str(note)}"),
+
+                    Test("FIX tags of all types are masked; a line of no type gets the store's default class",
+                        Line("other", "gw", "fix", "8=FIX.4.4|554=hunter2|925=new|10=1"),
+                        LogVrlGenerator.ClassOutput(router, "standard"),
+                        ".message == \"8=FIX.4.4|554=***|925=***|10=1\""),
+
+                    Test("a rule that fails keeps the line as text with its marker; a class route picks the class",
+                        Line("tts", "web", "access", "GET / 200"),
+                        LogVrlGenerator.ClassOutput(router, "short"),
+                        ".message == \"GET / 200\"", ".hsm_rule_failed == \"rule-1\"", ".product == \"real\""),
+
+                    Test("a regex group named after a stamped field cannot change it",
+                        Line("rx", "svc", "main", "evil INFO rest"),
+                        LogVrlGenerator.ClassOutput(router, "standard"),
+                        ".product == \"real\"", ".lvl == \"INFO\""),
+
+                    DropTest("a Drop step drops the line", Line("tts", "webapp", "main", """{"level":"trace"}"""),
+                        [.. Classes.Select(c => LogVrlGenerator.ClassOutput(router, c))])),
+            };
+
+            var folder = Path.Combine(Path.GetTempPath(), "hsm-vrl-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+
+            try
+            {
+                File.WriteAllText(Path.Combine(folder, "vector.json"), config.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+
+                var (exit, output) = Run("docker", $"run --rm -v \"{folder}:/w\" {VectorFactAttribute.Image} test /w/vector.json");
+
+                Assert.True(exit == 0, $"vector test exited {exit}:\n{output}\n\nconfig:\n{File.ReadAllText(Path.Combine(folder, "vector.json"))}");
+            }
+            finally
+            {
+                Directory.Delete(folder, recursive: true);
+            }
+        }
+
+
+        private static JsonObject Line(string type, string application, string log, string message) => new()
+        {
+            ["product"] = "real",
+            ["product_type"] = type,
+            ["host"] = "h1",
+            ["application"] = application,
+            ["log"] = log,
+            ["message"] = message,
+        };
+
+        private static JsonObject Test(string name, JsonObject line, string output, params string[] conditions) => new()
+        {
+            ["name"] = name,
+            ["inputs"] = new JsonArray(new JsonObject { ["insert_at"] = "hsm_logs_mask", ["type"] = "log", ["log_fields"] = line }),
+            ["outputs"] = new JsonArray(new JsonObject
+            {
+                ["extract_from"] = output,
+                ["conditions"] = new JsonArray(new JsonObject
+                {
+                    ["type"] = "vrl",
+                    ["source"] = string.Join("\n", conditions.Select(c => $"assert!({c}, {LogVrlGenerator.Str(c)})")),
+                }),
+            }),
+        };
+
+        private static JsonObject DropTest(string name, JsonObject line, string[] outputs) => new()
+        {
+            ["name"] = name,
+            ["inputs"] = new JsonArray(new JsonObject { ["insert_at"] = "hsm_logs_mask", ["type"] = "log", ["log_fields"] = line }),
+            ["no_outputs_from"] = new JsonArray([.. outputs.Select(o => (JsonNode)o)]),
+        };
+
+        private static (int Exit, string Output) Run(string file, string arguments)
+        {
+            using var process = Process.Start(new ProcessStartInfo(file, arguments)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            })!;
+
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+
+            if (!process.WaitForExit(TimeSpan.FromMinutes(3)))
+            {
+                process.Kill(entireProcessTree: true);
+                return (-1, "timed out");
+            }
+
+            return (process.ExitCode, stdout.Result + stderr.Result);
+        }
+    }
+}

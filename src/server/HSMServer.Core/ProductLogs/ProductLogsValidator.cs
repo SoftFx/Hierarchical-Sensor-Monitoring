@@ -1,0 +1,655 @@
+using HSMServer.Core.ProductLogs.Vrl;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.RegularExpressions;
+
+namespace HSMServer.Core.ProductLogs
+{
+    /// <summary>
+    /// The .NET-side checks of the log model (#2037): shapes, sizes, names, and the rule that no rule produces a field
+    /// that says whose line it is. Errors are keyed by the item-indexed path of the offending field
+    /// (<c>parsingRules[2].steps[0].pattern</c>), the management area's convention. These are static checks only: HSM
+    /// does not run Vector. A regular expression is checked by Vector on the host (its dialect is Rust's, not .NET's):
+    /// the agent validates a new host configuration before it applies it and reports the result, and a configuration
+    /// Vector refuses is not applied (the host keeps its last good one).
+    /// </summary>
+    public static partial class ProductLogsValidator
+    {
+        public const int MaxNameLength = 200;
+        public const int MaxSources = 100;
+        public const int MaxListItems = 50;
+        public const int MaxRules = 200;
+        public const int MaxSteps = 50;
+        public const int MaxMaskingRules = 100;
+        public const int MaxClassRoutes = 200;
+        public const int MaxTableEntries = 1000;
+        public const int MaxPatternLength = 2000;
+        public const int MaxTextLength = 4000;
+
+
+        /// <summary>
+        /// The fields that say whose line it is, set by the generated host configuration: no rule may produce them
+        /// (#2037). With them the fields of the line no rule may touch either: the raw message (masked only by a masking
+        /// rule), the time (set by a Timestamp step only), the marker of a failed rule, and the names VictoriaLogs gives a
+        /// meaning.
+        /// </summary>
+        public static readonly IReadOnlySet<string> StampedFields = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "product", "product_type", "host", "application", "log",
+        };
+
+        public static readonly IReadOnlySet<string> ReservedFields = new HashSet<string>(
+            StampedFields.Concat([LogVrlOptions.DefaultMessageField, LogVrlOptions.DefaultTimeField, LogVrlOptions.DefaultFailureField,
+                "_msg", "_time", "_stream", "_stream_id", "_stream_fields"]),
+            StringComparer.Ordinal);
+
+        private static readonly string[] ConvertTargets = ["upper", "lower", "integer", "float", "boolean"];
+
+
+        [GeneratedRegex("^[a-z0-9][a-z0-9_-]{0,63}$")]
+        public static partial Regex TypeNameRegex();
+
+        [GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]{0,63}$")]
+        public static partial Regex FieldNameRegex();
+
+        [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
+        public static partial Regex ApplicationNameRegex();
+
+        [GeneratedRegex(@"^[A-Za-z0-9._\-*?]{1,64}$")]
+        public static partial Regex GlobRegex();
+
+        [GeneratedRegex("^[a-z0-9][a-z0-9_-]{0,31}$")]
+        public static partial Regex ClassNameRegex();
+
+        [GeneratedRegex(@"^[A-Za-z0-9_.\-]{1,64}$")]
+        public static partial Regex JsonKeyRegex();
+
+        [GeneratedRegex(@"^[A-Za-z0-9@._:\\\-]{1,256}$")]
+        public static partial Regex UnitRegex();
+
+        [GeneratedRegex(@"^[A-Za-z0-9_.:\-]{1,128}$")]
+        public static partial Regex SourceIdRegex();
+
+        // The named groups of a pattern in both spellings Rust accepts: (?P<name>...) and (?<name>...).
+        [GeneratedRegex(@"\(\?P?<([^>]*)>")]
+        private static partial Regex NamedGroupRegex();
+
+
+        /// <summary>A log name: not empty, no surrounding spaces, no control characters, at most 200 characters.</summary>
+        public static string CheckLogName(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                return "The name must not be empty.";
+
+            if (name.Length > MaxNameLength)
+                return $"The name must be at most {MaxNameLength} characters.";
+
+            if (name.Trim() != name)
+                return "The name must not start or end with a space.";
+
+            if (HasControl(name))
+                return "The name must not contain control characters.";
+
+            return null;
+        }
+
+        public static string CheckTypeName(string name) =>
+            name is not null && TypeNameRegex().IsMatch(name)
+                ? null
+                : "The product type name must be 1 to 64 lowercase letters, digits, '-' or '_', starting with a letter or digit.";
+
+
+        /// <summary>
+        /// Checks a list of sources and gives every source without an id a new one. For a product type the convention
+        /// sources cannot be listed (they are a product's).
+        /// </summary>
+        public static IReadOnlyList<LogSource> NormalizeSources(IReadOnlyList<LogSource> sources, bool ofType, Errors errors, string prefix = "sources")
+        {
+            sources ??= [];
+
+            if (sources.Count > MaxSources)
+            {
+                errors.Add(prefix, $"At most {MaxSources} sources.");
+                return sources;
+            }
+
+            var result = new List<LogSource>(sources.Count);
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+
+            for (var i = 0; i < sources.Count; i++)
+            {
+                var key = $"{prefix}[{i}]";
+                var source = sources[i];
+
+                if (source is null)
+                {
+                    errors.Add(key, "A source must not be null.");
+                    continue;
+                }
+
+                var id = string.IsNullOrEmpty(source.Id) ? Guid.NewGuid().ToString("N") : source.Id;
+
+                if (!SourceIdRegex().IsMatch(id))
+                    errors.Add($"{key}.id", "The id must be 1 to 128 letters, digits, '_', '.', ':' or '-'.");
+                else if (!ids.Add(id))
+                    errors.Add($"{key}.id", $"The id '{id}' is used by another source of the list.");
+
+                var isConvention = LogSource.IsConventionId(id);
+
+                if (isConvention && ofType)
+                    errors.Add($"{key}.id", "The convention sources belong to a product, not to a product type.");
+
+                if (isConvention != (source.Origin == LogSourceOrigin.Convention))
+                    errors.Add($"{key}.origin", isConvention
+                        ? $"The source '{id}' is a convention source: its origin is 'convention'."
+                        : "Only the sources 'convention:root' and 'convention:containers' have the origin 'convention'.");
+
+                if (source.Origin == LogSourceOrigin.Collector)
+                    errors.Add($"{key}.origin", "Sources reported by a collector are not supported yet.");
+
+                if (id == LogSource.ConventionRootId && source.Kind != LogSourceKind.Folder ||
+                    id == LogSource.ConventionContainersId && source.Kind != LogSourceKind.Containers)
+                    errors.Add($"{key}.kind", $"The source '{id}' is of kind '{(id == LogSource.ConventionRootId ? "folder" : "containers")}'.");
+
+                CheckSource(source, isConvention, key, errors);
+
+                result.Add(source with { Id = id });
+            }
+
+            return result;
+        }
+
+        private static void CheckSource(LogSource source, bool isConvention, string key, Errors errors)
+        {
+            var named = source.Kind is LogSourceKind.Folder or LogSourceKind.WindowsEventLog or LogSourceKind.Journal;
+
+            if (named && !isConvention)
+            {
+                CheckApplicationName(source.Application, $"{key}.application", errors, required: true);
+                CheckApplicationName(source.Log, $"{key}.log", errors, required: true);
+            }
+            else
+            {
+                CheckApplicationName(source.Application, $"{key}.application", errors, required: false);
+                CheckApplicationName(source.Log, $"{key}.log", errors, required: false);
+            }
+
+            if (source.Kind != LogSourceKind.Folder)
+            {
+                if (source.Path is not null || source.Include is not null || source.Exclude is not null || source.DeleteUploaded ||
+                    source.FingerprintLines is not null || source.SkipHeaderLines is not null)
+                    errors.Add(key, "Path, masks, exclusions, deletion and fingerprint settings belong to a folder source.");
+            }
+
+            if (source.Kind != LogSourceKind.WindowsEventLog && (source.Channels is not null || source.EventFilter is not null))
+                errors.Add(key, "Channels and an event filter belong to a Windows Event Log source.");
+
+            if (source.Kind != LogSourceKind.Journal && source.Units is not null)
+                errors.Add(key, "Units belong to a journal source.");
+
+            if (source.Kind != LogSourceKind.Containers && (source.IncludeNames ?? source.ExcludeNames ?? source.IncludeImages ??
+                                                            source.ExcludeImages ?? source.IncludeLabels ?? source.ExcludeLabels) is not null)
+                errors.Add(key, "Container filters belong to a containers source.");
+
+            switch (source.Kind)
+            {
+                case LogSourceKind.Folder:
+                    if (isConvention)
+                    {
+                        if (source.Path is not null)
+                            errors.Add($"{key}.path", "The conventional root has no path to set: the agent knows it.");
+                    }
+                    else
+                    {
+                        CheckPath(source.Path, $"{key}.path", errors);
+
+                        if (source.Include is not { Count: > 0 })
+                            errors.Add($"{key}.include", "A folder source needs at least one file mask.");
+                    }
+
+                    CheckMasks(source.Include, $"{key}.include", errors);
+                    CheckMasks(source.Exclude, $"{key}.exclude", errors);
+
+                    if (source.FingerprintLines is < 1 or > 100)
+                        errors.Add($"{key}.fingerprintLines", "Between 1 and 100 lines.");
+
+                    if (source.SkipHeaderLines is < 0 or > 100)
+                        errors.Add($"{key}.skipHeaderLines", "Between 0 and 100 lines.");
+                    break;
+
+                case LogSourceKind.WindowsEventLog:
+                    if (source.Channels is not { Count: > 0 })
+                        errors.Add($"{key}.channels", "A Windows Event Log source needs at least one channel.");
+
+                    CheckTexts(source.Channels, $"{key}.channels", 256, errors);
+
+                    if (source.Channels is not null && source.Channels.Distinct(StringComparer.OrdinalIgnoreCase).Count() != source.Channels.Count)
+                        errors.Add($"{key}.channels", "A channel is listed twice.");
+
+                    if (source.EventFilter is not null && (source.EventFilter.Length > MaxTextLength || HasControl(source.EventFilter, allowLineBreaks: true)))
+                        errors.Add($"{key}.eventFilter", $"At most {MaxTextLength} characters, no control characters.");
+                    break;
+
+                case LogSourceKind.Journal:
+                    if (source.Units is not { Count: > 0 })
+                        errors.Add($"{key}.units", "A journal source needs at least one unit.");
+                    else if (source.Units.Count > MaxListItems || source.Units.Any(u => u is null || !UnitRegex().IsMatch(u)))
+                        errors.Add($"{key}.units", $"At most {MaxListItems} units, each 1 to 256 letters, digits or '@._:-\\'.");
+                    break;
+
+                case LogSourceKind.Containers:
+                    CheckTexts(source.IncludeNames, $"{key}.includeNames", 256, errors);
+                    CheckTexts(source.ExcludeNames, $"{key}.excludeNames", 256, errors);
+                    CheckTexts(source.IncludeImages, $"{key}.includeImages", 512, errors);
+                    CheckTexts(source.ExcludeImages, $"{key}.excludeImages", 512, errors);
+                    CheckTexts(source.IncludeLabels, $"{key}.includeLabels", 512, errors);
+                    CheckTexts(source.ExcludeLabels, $"{key}.excludeLabels", 512, errors);
+                    break;
+
+                default:
+                    errors.Add($"{key}.kind", "Unknown source kind.");
+                    break;
+            }
+        }
+
+
+        /// <summary>
+        /// The Windows Event Log channels of the sources in effect for a product: a channel may be in one source only
+        /// (ADR-0026 point 16). Answers each channel that is in two sources, with the ids of both.
+        /// </summary>
+        public static IReadOnlyList<string> ChannelConflicts(IEnumerable<LogSource> effective)
+        {
+            var owners = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var conflicts = new List<string>();
+
+            foreach (var source in effective.Where(s => s.Enabled && s.Kind == LogSourceKind.WindowsEventLog))
+                foreach (var channel in source.Channels ?? [])
+                {
+                    if (owners.TryGetValue(channel, out var other) && other != source.Id)
+                        conflicts.Add($"The Windows Event Log channel '{channel}' is in the sources '{other}' and '{source.Id}'; a channel may be in one source only.");
+                    else
+                        owners[channel] = source.Id;
+                }
+
+            return conflicts;
+        }
+
+
+        /// <summary>Checks the rule set of a product type. <paramref name="classes"/>: the storage classes known, or null.</summary>
+        public static void CheckRules(LogTypeRules rules, IReadOnlyCollection<string> classes, Errors errors)
+        {
+            var parsing = rules?.ParsingRules ?? [];
+
+            if (parsing.Count > MaxRules)
+                errors.Add("parsingRules", $"At most {MaxRules} rules.");
+            else
+            {
+                var ids = new HashSet<string>(StringComparer.Ordinal);
+
+                for (var i = 0; i < parsing.Count; i++)
+                    CheckParsingRule(parsing[i], $"parsingRules[{i}]", ids, errors);
+            }
+
+            CheckMaskingRules(rules?.MaskingRules, "maskingRules", errors);
+
+            var routes = rules?.ClassRoutes ?? [];
+
+            if (routes.Count > MaxClassRoutes)
+                errors.Add("classRoutes", $"At most {MaxClassRoutes} routes.");
+            else
+                for (var i = 0; i < routes.Count; i++)
+                {
+                    var key = $"classRoutes[{i}]";
+                    var route = routes[i];
+
+                    if (route is null)
+                    {
+                        errors.Add(key, "A route must not be null.");
+                        continue;
+                    }
+
+                    CheckGlob(route.Application, $"{key}.application", errors);
+                    CheckGlob(route.Log, $"{key}.log", errors);
+                    CheckClass(route.Class, $"{key}.class", classes, errors, required: true);
+                }
+
+            CheckClass(rules?.DefaultClass, "defaultClass", classes, errors, required: false);
+        }
+
+        public static void CheckMaskingRules(IReadOnlyList<LogMaskingRule> rules, string prefix, Errors errors)
+        {
+            rules ??= [];
+
+            if (rules.Count > MaxMaskingRules)
+            {
+                errors.Add(prefix, $"At most {MaxMaskingRules} masking rules.");
+                return;
+            }
+
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+
+            for (var i = 0; i < rules.Count; i++)
+            {
+                var key = $"{prefix}[{i}]";
+                var rule = rules[i];
+
+                if (rule is null)
+                {
+                    errors.Add(key, "A rule must not be null.");
+                    continue;
+                }
+
+                CheckRuleId(rule.Id, $"{key}.id", ids, errors);
+
+                switch (rule.Kind)
+                {
+                    case LogMaskingKind.FixTags:
+                        if (rule.Tags is not { Count: > 0 } || rule.Tags.Count > MaxListItems || rule.Tags.Any(t => t is < 1 or > 99999))
+                            errors.Add($"{key}.tags", $"1 to {MaxListItems} FIX tag numbers between 1 and 99999.");
+                        break;
+
+                    case LogMaskingKind.JsonKeys:
+                        if (rule.Keys is not { Count: > 0 } || rule.Keys.Count > MaxListItems || rule.Keys.Any(k => k is null || !JsonKeyRegex().IsMatch(k)))
+                            errors.Add($"{key}.keys", $"1 to {MaxListItems} keys, each 1 to 64 letters, digits, '_', '.' or '-'.");
+                        break;
+
+                    case LogMaskingKind.Regex:
+                        CheckPattern(rule.Pattern, $"{key}.pattern", errors);
+
+                        if (rule.Replacement is null || rule.Replacement.Length > 200 || HasControl(rule.Replacement))
+                            errors.Add($"{key}.replacement", "A replacement of at most 200 characters, no control characters.");
+                        break;
+
+                    default:
+                        errors.Add($"{key}.kind", "Unknown masking kind.");
+                        break;
+                }
+
+                if (rule.Kind != LogMaskingKind.FixTags && rule.Tags is not null)
+                    errors.Add($"{key}.tags", "Tags belong to a FIX masking rule.");
+
+                if (rule.Kind != LogMaskingKind.JsonKeys && rule.Keys is not null)
+                    errors.Add($"{key}.keys", "Keys belong to a JSON masking rule.");
+
+                if (rule.Kind != LogMaskingKind.Regex && (rule.Pattern is not null || rule.Replacement is not null))
+                    errors.Add($"{key}.pattern", "A pattern and a replacement belong to a regex masking rule.");
+            }
+        }
+
+        private static void CheckParsingRule(LogParsingRule rule, string key, HashSet<string> ids, Errors errors)
+        {
+            if (rule is null)
+            {
+                errors.Add(key, "A rule must not be null.");
+                return;
+            }
+
+            CheckRuleId(rule.Id, $"{key}.id", ids, errors);
+            CheckGlob(rule.Application, $"{key}.application", errors);
+            CheckGlob(rule.Log, $"{key}.log", errors);
+
+            var steps = rule.Steps ?? [];
+
+            if (steps.Count == 0 || steps.Count > MaxSteps)
+            {
+                errors.Add($"{key}.steps", $"A rule has 1 to {MaxSteps} steps.");
+                return;
+            }
+
+            for (var j = 0; j < steps.Count; j++)
+                CheckStep(steps[j], $"{key}.steps[{j}]", errors);
+        }
+
+        private static void CheckStep(LogRuleStep step, string key, Errors errors)
+        {
+            if (step is null)
+            {
+                errors.Add(key, "A step must not be null.");
+                return;
+            }
+
+            switch (step.Kind)
+            {
+                case LogRuleStepKind.Parse:
+                    CheckReadField(step.Source, $"{key}.source", errors, required: false);
+
+                    if (step.Parser == LogParser.Regex)
+                    {
+                        if (CheckPattern(step.Pattern, $"{key}.pattern", errors))
+                        {
+                            var groups = NamedGroupRegex().Matches(step.Pattern).Select(m => m.Groups[1].Value).ToList();
+
+                            if (groups.Count == 0)
+                                errors.Add($"{key}.pattern", "The pattern names no group: each named group (?P<name>...) is a field of the line.");
+
+                            foreach (var group in groups)
+                                if (CheckWrittenField(group, errors, $"{key}.pattern") is { } problem)
+                                    errors.Add($"{key}.pattern", $"The group '{group}': {problem}");
+                        }
+                    }
+                    else if (step.Parser is not (LogParser.Json or LogParser.Logfmt or LogParser.KeyValue))
+                        errors.Add($"{key}.parser", "Unknown parser.");
+                    else if (step.Pattern is not null)
+                        errors.Add($"{key}.pattern", "A pattern belongs to the regex parser.");
+                    break;
+
+                case LogRuleStepKind.Set:
+                    ReportWritten(step.Field, $"{key}.field", errors);
+
+                    var setForms = (step.Value is not null ? 1 : 0) + (step.Source is not null ? 1 : 0);
+
+                    if (step.Table is not null)
+                    {
+                        if (step.Source is null)
+                            errors.Add($"{key}.source", "A lookup needs the field it is keyed by.");
+
+                        if (step.Table.Count == 0 || step.Table.Count > MaxTableEntries ||
+                            step.Table.Any(p => p.Key is null || p.Value is null || p.Key.Length > 256 || p.Value.Length > 1000 || HasControl(p.Key) || HasControl(p.Value)))
+                            errors.Add($"{key}.table", $"1 to {MaxTableEntries} entries; keys up to 256 and values up to 1000 characters, no control characters.");
+                    }
+                    else if (setForms != 1)
+                        errors.Add($"{key}.value", "A set step takes a value or a source field (with a table for a lookup).");
+
+                    CheckReadField(step.Source, $"{key}.source", errors, required: false);
+                    CheckValue(step.Value, $"{key}.value", errors);
+                    break;
+
+                case LogRuleStepKind.Rename:
+                    CheckReadField(step.Source, $"{key}.source", errors, required: true);
+
+                    if (step.Source is not null && ReservedFields.Contains(step.Source))
+                        errors.Add($"{key}.source", $"The field '{step.Source}' cannot be renamed.");
+
+                    ReportWritten(step.Field, $"{key}.field", errors);
+                    break;
+
+                case LogRuleStepKind.Convert:
+                    ReportWritten(step.Field, $"{key}.field", errors);
+
+                    if (step.To is null || !ConvertTargets.Contains(step.To))
+                        errors.Add($"{key}.to", $"One of: {string.Join(", ", ConvertTargets)}.");
+                    break;
+
+                case LogRuleStepKind.Timestamp:
+                    CheckReadField(step.Source, $"{key}.source", errors, required: true);
+
+                    if (string.IsNullOrEmpty(step.Format) || step.Format.Length > 100 || HasControl(step.Format))
+                        errors.Add($"{key}.format", "A strptime format of at most 100 characters, for example %Y-%m-%d %H:%M:%S%.f.");
+                    break;
+
+                case LogRuleStepKind.Drop:
+                    CheckReadField(step.Field, $"{key}.field", errors, required: true);
+
+                    if (step.Values is not { Count: > 0 } || step.Values.Count > MaxListItems || step.Values.Any(v => v is null || v.Length > 256 || HasControl(v)))
+                        errors.Add($"{key}.values", $"1 to {MaxListItems} values, each up to 256 characters.");
+                    break;
+
+                default:
+                    errors.Add($"{key}.kind", "Unknown step kind.");
+                    break;
+            }
+        }
+
+        // A field a step writes: a flat name that is not reserved. Null: fine.
+        private static string CheckWrittenField(string field, Errors errors, string key)
+        {
+            if (field is null || !FieldNameRegex().IsMatch(field))
+                return "a field name is 1 to 64 letters, digits or '_', starting with a letter or '_'.";
+
+            if (StampedFields.Contains(field))
+                return $"the field '{field}' says whose line it is: the host configuration sets it and no rule may.";
+
+            if (ReservedFields.Contains(field))
+                return $"the field '{field}' is reserved and no rule may set it.";
+
+            return null;
+        }
+
+        private static void ReportWritten(string field, string key, Errors errors)
+        {
+            if (CheckWrittenField(field, errors, key) is { } problem)
+                errors.Add(key, char.ToUpperInvariant(problem[0]) + problem[1..]);
+        }
+
+        private static void CheckReadField(string field, string key, Errors errors, bool required)
+        {
+            if (field is null)
+            {
+                if (required)
+                    errors.Add(key, "A field name is required.");
+                return;
+            }
+
+            if (!FieldNameRegex().IsMatch(field))
+                errors.Add(key, "A field name is 1 to 64 letters, digits or '_', starting with a letter or '_'.");
+        }
+
+        private static void CheckValue(string value, string key, Errors errors)
+        {
+            if (value is not null && (value.Length > 1000 || HasControl(value)))
+                errors.Add(key, "A value of at most 1000 characters, no control characters.");
+        }
+
+        private static bool CheckPattern(string pattern, string key, Errors errors)
+        {
+            if (string.IsNullOrEmpty(pattern) || pattern.Length > MaxPatternLength || HasControl(pattern))
+            {
+                errors.Add(key, $"A pattern of 1 to {MaxPatternLength} characters, no control characters.");
+                return false;
+            }
+
+            return true;
+        }
+
+        private static void CheckRuleId(string id, string key, HashSet<string> ids, Errors errors)
+        {
+            if (id is null)
+                return;
+
+            if (!SourceIdRegex().IsMatch(id))
+                errors.Add(key, "The id must be 1 to 128 letters, digits, '_', '.', ':' or '-'.");
+            else if (!ids.Add(id))
+                errors.Add(key, $"The id '{id}' is used by another rule of the list.");
+        }
+
+        private static void CheckGlob(string glob, string key, Errors errors)
+        {
+            if (glob is null || !GlobRegex().IsMatch(glob))
+                errors.Add(key, "A name or a glob of 1 to 64 letters, digits, '.', '_', '-', '*' or '?'.");
+        }
+
+        private static void CheckClass(string name, string key, IReadOnlyCollection<string> classes, Errors errors, bool required)
+        {
+            if (name is null)
+            {
+                if (required)
+                    errors.Add(key, "A storage class is required.");
+                return;
+            }
+
+            if (!ClassNameRegex().IsMatch(name))
+                errors.Add(key, "A storage class name is 1 to 32 lowercase letters, digits, '_' or '-'.");
+            else if (classes is { Count: > 0 } && !classes.Contains(name))
+                errors.Add(key, $"The storage class '{name}' is not one of the store's: {string.Join(", ", classes)}.");
+        }
+
+        private static void CheckApplicationName(string name, string key, Errors errors, bool required)
+        {
+            if (name is null)
+            {
+                if (required)
+                    errors.Add(key, "Required for a source outside the conventional root: the name its lines are stored under.");
+                return;
+            }
+
+            if (!ApplicationNameRegex().IsMatch(name))
+                errors.Add(key, "1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit.");
+        }
+
+        private static void CheckPath(string path, string key, Errors errors)
+        {
+            if (string.IsNullOrEmpty(path) || path.Length > 1024 || HasControl(path))
+            {
+                errors.Add(key, "A path of 1 to 1024 characters, no control characters.");
+                return;
+            }
+
+            var absolute = path.StartsWith('/') || path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' && path[2] is '\\' or '/';
+
+            if (!absolute)
+                errors.Add(key, "An absolute path (/var/log/app or C:\\Logs\\App).");
+            else if (path.IndexOfAny(['*', '?']) >= 0)
+                errors.Add(key, "The path names a folder; file masks go to 'include'.");
+            else if (path.Split('/', '\\').Contains(".."))
+                errors.Add(key, "The path must not contain '..'.");
+        }
+
+        private static void CheckMasks(IReadOnlyList<string> masks, string key, Errors errors)
+        {
+            if (masks is null)
+                return;
+
+            if (masks.Count > MaxListItems)
+                errors.Add(key, $"At most {MaxListItems} masks.");
+            else if (masks.Any(m => string.IsNullOrEmpty(m) || m.Length > 256 || HasControl(m) || m.StartsWith('/') || m.Contains(':') ||
+                                    m.Split('/', '\\').Contains("..")))
+                errors.Add(key, "Masks relative to the folder (*.log, Archives/*.txt): no '..', no absolute path, up to 256 characters.");
+        }
+
+        private static void CheckTexts(IReadOnlyList<string> texts, string key, int maxLength, Errors errors)
+        {
+            if (texts is null)
+                return;
+
+            if (texts.Count > MaxListItems || texts.Any(t => string.IsNullOrEmpty(t) || t.Length > maxLength || HasControl(t)))
+                errors.Add(key, $"At most {MaxListItems} items, each 1 to {maxLength} characters, no control characters.");
+        }
+
+        private static bool HasControl(string text, bool allowLineBreaks = false) =>
+            text.Any(c => char.IsControl(c) && !(allowLineBreaks && c is '\n' or '\r' or '\t') || c is '\u2028' or '\u2029' ||
+                          c >= '\u202A' && c <= '\u202E' || c >= '\u2066' && c <= '\u2069');
+
+
+        /// <summary>Field-keyed error messages, the management area's validation shape.</summary>
+        public sealed class Errors
+        {
+            private readonly Dictionary<string, List<string>> _map = new(StringComparer.Ordinal);
+
+            public bool Any => _map.Count > 0;
+
+            public void Add(string key, string message)
+            {
+                if (!_map.TryGetValue(key, out var list))
+                    _map[key] = list = [];
+
+                if (!list.Contains(message))
+                    list.Add(message);
+            }
+
+            public IDictionary<string, string[]> ToDictionary() => _map.ToDictionary(p => p.Key, p => p.Value.ToArray());
+
+            public override string ToString() => string.Join("; ", _map.Select(p => $"{p.Key}: {string.Join(" ", p.Value)}"));
+        }
+    }
+}
