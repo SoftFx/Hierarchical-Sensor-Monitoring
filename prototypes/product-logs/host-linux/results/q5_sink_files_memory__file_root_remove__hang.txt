@@ -1,0 +1,46 @@
+
+=== 2026-12-04T22:28:21Z CASE sink=sink_files_memory.yaml source=file_root_remove.yaml failure=hang
+
+=== 2026-12-04T22:28:25Z phase 1: healthy; f1 gets 20 lines
+stub has 20 events (waited ~3s)
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  210     210      5  keep (younger than period)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      20    20    20       0
+
+=== 2026-12-04T22:28:31Z phase 2: failure 'hang' on; f1 +30 lines, new f2 25 lines; wait 15 s (3x the period)
+vector_buffer_size_events hsm_files 0 1796423324689
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log               False      50    20    20      30
+/var/log/hsm/app1/main/f2.log               False      25     0     0      25
+
+=== 2026-12-04T22:28:47Z phase 3: restart Vector while the failure lasts; wait 12 s
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log               False      50    20    20      30
+/var/log/hsm/app1/main/f2.log               False      25     0     0      25
+
+=== 2026-12-04T22:29:06Z phase 4: failure off; wait for delivery
+stub has 170 events (waited ~2s)
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log               False      50   110    50       0
+/var/log/hsm/app1/main/f2.log               False      25    60    20       5
+
+=== 2026-12-04T22:29:11Z phase 5: healthy again; f1 and f2 get 5 more lines each (does the checkpoint jump over anything dropped?)
+vector_buffer_size_events hsm_files 0 1796423365944
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log               False      55   115    55       0
+/var/log/hsm/app1/main/f2.log               False      30    65    25       5

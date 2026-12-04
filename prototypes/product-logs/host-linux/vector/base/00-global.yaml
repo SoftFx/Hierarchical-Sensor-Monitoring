@@ -1,0 +1,17 @@
+# Fixed part of the standard host configuration: never written by the agent.
+data_dir: /var/lib/vector
+
+api:
+  enabled: true
+  address: 0.0.0.0:8686
+
+sources:
+  vector_metrics:
+    type: internal_metrics
+    scrape_interval_secs: 2
+
+sinks:
+  vector_prom:
+    type: prometheus_exporter
+    inputs: [vector_metrics]
+    address: 0.0.0.0:9598

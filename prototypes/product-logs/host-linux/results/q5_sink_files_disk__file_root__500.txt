@@ -1,0 +1,46 @@
+
+=== 2026-12-04T22:18:37Z CASE sink=sink_files_disk.yaml source=file_root.yaml failure=500
+
+=== 2026-12-04T22:18:41Z phase 1: healthy; f1 gets 20 lines
+stub has 20 events (waited ~3s)
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  210     210      8  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      20    20    20       0
+
+=== 2026-12-04T22:18:47Z phase 2: failure '500' on; f1 +30 lines, new f2 25 lines; wait 15 s (3x the period)
+vector_buffer_size_events hsm_files 55 1796422742357
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  530     530     15  DELETE
+/var/log/hsm/app1/main/f2.log                  315     315     14  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      50    20    20      30
+/var/log/hsm/app1/main/f2.log                True      25     0     0      25
+
+=== 2026-12-04T22:19:03Z phase 3: restart Vector while the failure lasts; wait 12 s
+2026-12-04T22:19:08.783439Z  INFO source{component_kind="source" component_id=file_root component_type=file}:file_server: vector::internal_events::file::source: Resuming to watch file. file=/var/log/hsm/app1/main/f1.log file_position=530
+vector_buffer_size_events hsm_files 55 1796422758778
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  530     530     34  DELETE
+/var/log/hsm/app1/main/f2.log                  315     315     34  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      50    20    20      30
+/var/log/hsm/app1/main/f2.log                True      25     0     0      25
+
+=== 2026-12-04T22:19:21Z phase 4: failure off; wait for delivery
+stub has 75 events (waited ~3s)
+vector_buffer_size_events hsm_files 0 1796422768117
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  530     530     40  DELETE
+/var/log/hsm/app1/main/f2.log                  315     315     39  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      50    50    50       0
+/var/log/hsm/app1/main/f2.log                True      25    25    25       0

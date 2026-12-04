@@ -1,0 +1,45 @@
+
+=== 2026-12-04T22:34:10Z config file as a symlink: conf.d/file_linked.yaml -> /srv/extlogs/conf/real.yaml
+file written at 22:34:11.612 (container clock)
+2026-12-04T22:34:13.134376Z  INFO vector::topology::running: Reloading running topology with new configuration.
+2026-12-04T22:34:13.135929Z  INFO source{component_kind="source" component_id=file_linked component_type=file}: vector::sources::file: Starting file server. include=["/srv/extlogs/linked/*.log"] exclude=[]
+2026-12-04T22:34:13.135933Z  INFO vector: Vector has reloaded. path=[Dir("/etc/vector/base"), Dir("/etc/vector/conf.d")] internal_log_rate_limit=false
+2026-12-04T22:34:13.137986Z  INFO source{component_kind="source" component_id=file_linked component_type=file}:file_server: vector::internal_events::file::source: Found new file to watch. file=/srv/extlogs/linked/a.log
+by_source {'||/srv/extlogs/linked/a.log|': 1}
+
+=== 2026-12-04T22:34:19Z modify the TARGET of the config symlink (include *.txt): is the change seen?
+file written at 22:34:22.442 (container clock)
+(no lines above = no reload)
+
+=== 2026-12-04T22:34:27Z touch the link itself (re-create it): seen?
+2026-12-04T22:34:30.350622Z  INFO vector::config::watcher: Configuration file changed.
+2026-12-04T22:34:30.393339Z  INFO vector::topology::running: Reloading running topology with new configuration.
+2026-12-04T22:34:30.394097Z  INFO source{component_kind="source" component_id=file_linked component_type=file}: vector::sources::file: Starting file server. include=["/srv/extlogs/linked/*.txt"] exclude=[]
+2026-12-04T22:34:30.394126Z  INFO vector: Vector has reloaded. path=[Dir("/etc/vector/base"), Dir("/etc/vector/conf.d")] internal_log_rate_limit=false
+2026-12-04T22:34:30.394390Z  INFO source{component_kind="source" component_id=file_linked component_type=file}:file_server: file_source_common::checkpointer: Loaded checkpoint data.
+2026-12-04T22:34:30.395386Z  INFO source{component_kind="source" component_id=file_linked component_type=file}:file_server: vector::internal_events::file::source: Found new file to watch. file=/srv/extlogs/linked/b.txt
+by_source {'||/srv/extlogs/linked/a.log|': 1, '||/srv/extlogs/linked/b.txt|': 1}
+
+=== 2026-12-04T22:34:38Z log FOLDER as a symlink: /var/log/hsm/app2 -> /srv/extlogs/app2real (pattern /var/log/hsm/*/*/*.log)
+
+=== 2026-12-04T22:34:39Z log sub-folder as a symlink: /var/log/hsm/app4/main -> /srv/extlogs/app4main
+
+=== 2026-12-04T22:34:40Z log FILE as a symlink: /var/log/hsm/app3/main/link.log -> /srv/extlogs/real3.log
+  ||/srv/extlogs/linked/a.log| 1
+  ||/srv/extlogs/linked/b.txt| 1
+  app2|main|/var/log/hsm/app2/main/d.log| 3
+  app4|main|/var/log/hsm/app4/main/e.log| 3
+  app3|main|/var/log/hsm/app3/main/link.log| 3
+/var/log/hsm/:
+total 16
+drwxr-xr-x 4 root root 4096 Dec  4 22:34 .
+drwxr-xr-x 1 root root 4096 Dec  4 22:12 ..
+lrwxrwxrwx 1 root root   21 Dec  4 22:34 app2 -> /srv/extlogs/app2real
+drwxr-xr-x 3 root root 4096 Dec  4 22:34 app3
+drwxr-xr-x 2 root root 4096 Dec  4 22:34 app4
+
+/var/log/hsm/app3/main:
+total 8
+drwxr-xr-x 2 root root 4096 Dec  4 22:34 .
+drwxr-xr-x 3 root root 4096 Dec  4 22:34 ..
+lrwxrwxrwx 1 root root   22 Dec  4 22:34 link.log -> /srv/extlogs/real3.log

@@ -1,0 +1,17 @@
+# Q3: a variable that is not set and has no default.
+sources:
+  envm_demo:
+    type: demo_logs
+    format: shuffle
+    lines: ["env missing line"]
+    count: 1
+sinks:
+  envm_sink:
+    type: http
+    inputs: [envm_demo]
+    uri: "http://stub:8080/envmissing"
+    encoding: {codec: json}
+    framing: {method: newline_delimited}
+    request:
+      headers:
+        X-Missing: "${HSM_NOT_SET}"

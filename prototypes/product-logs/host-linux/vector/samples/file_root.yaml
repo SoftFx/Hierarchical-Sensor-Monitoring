@@ -1,0 +1,7 @@
+# The conventional root: every application and log under /var/log/hsm.
+sources:
+  file_root:
+    type: file
+    include: ["/var/log/hsm/*/*/*.log"]
+    read_from: beginning
+    glob_minimum_cooldown_ms: 1000

@@ -1,0 +1,24 @@
+# Files pipeline: derive application/log from the path, ship with end-to-end acknowledgements
+# and a MEMORY buffer (the file itself is the durable buffer).
+transforms:
+  files_fields:
+    type: remap
+    inputs: ["file_*"]
+    source: |
+      m, err = parse_regex(to_string(.file) ?? "", r'^/var/log/hsm/(?P<application>[^/]+)/(?P<log>[^/]+)/')
+      if err == null {
+        .application = m.application
+        .log = m.log
+      }
+sinks:
+  hsm_files:
+    type: http
+    inputs: [files_fields]
+    uri: http://stub:8080/files
+    method: post
+    encoding: {codec: json}
+    framing: {method: newline_delimited}
+    acknowledgements: {enabled: true}
+    buffer: {type: memory, max_events: 500, when_full: block}
+    batch: {max_events: 50, timeout_secs: 1}
+    request: {retry_initial_backoff_secs: 1, retry_max_duration_secs: 5, timeout_secs: 5}

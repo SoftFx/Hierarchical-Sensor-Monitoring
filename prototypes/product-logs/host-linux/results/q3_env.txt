@@ -1,0 +1,47 @@
+
+=== 2026-12-04T22:39:23Z A. default (interpolation flag false): add env_ok.yaml
+2026-12-04T22:39:28.324143Z ERROR vector::cli: Configuration error. error=Failed to validate sink "env_sink": HTTP/HTTPS template "${HSM_URL}/env" has no static authority (host): the destination host would be fully event-controlled. Add a static host to your URI template, or set `dangerously_allow_unconfined_template_resolution: true` to opt out. internal_log_rate_limit=false
+2026-12-04T22:39:28.324168Z ERROR vector::internal_events::process: Failed to load config files, reload aborted. error_code="config_load" error_type="configuration_failed" stage="processing" internal_log_rate_limit=false
+  events {}
+  headers {'/files': {}, '/env': {'x-default': 'the-default', 'x-url': 'http://stub:8080'}, '/secret': {'x-secret': 'key-version-1'}}
+
+=== 2026-12-04T22:39:35Z B. interpolation flag true: env_ok.yaml (set variable + default for unset)
+2026-12-04T22:39:39.702937Z  INFO vector: Vector has reloaded. path=[Dir("/etc/vector/base"), Dir("/etc/vector/conf.d")] internal_log_rate_limit=false
+  events {'/env': 1}
+  headers {'/files': {}, '/env': {'x-default': 'the-default', 'x-url': 'http://stub:8080'}, '/secret': {'x-secret': 'key-version-1'}}
+  event {"_path": "/env", "from_vrl": "http://stub:8080", "host": "localhost", "message": "env demo line", "service": "vector", "source_type": "demo_logs", "timestamp": "2026-12-04T22:39:39.704201739Z"}
+
+=== 2026-12-04T22:39:45Z B2. flag true: env_missing.yaml (unset variable, no default)
+2026-12-04T22:39:46.559564Z ERROR vector::cli: Configuration error. error=Missing environment variable in config. name = "HSM_NOT_SET" internal_log_rate_limit=false
+2026-12-04T22:39:46.559573Z ERROR vector::internal_events::process: Failed to load config files, reload aborted. error_code="config_load" error_type="configuration_failed" stage="processing" internal_log_rate_limit=false
+  events {'/env': 1}
+  headers {'/files': {}, '/env': {'x-default': 'the-default', 'x-url': 'http://stub:8080'}, '/secret': {'x-secret': 'key-version-1'}}
+
+=== 2026-12-04T22:39:55Z B3. does a reload re-read the environment? (the process env cannot change; Vector sees its own env only)
+  (a running process's environment is fixed; only a restart/recreate with a new env changes it)
+
+=== 2026-12-04T22:39:55Z C. secret backend 'file': value from /srv/extlogs/secrets.json
+2026-12-04T22:39:57.399044Z  INFO vector: Vector has reloaded. path=[Dir("/etc/vector/base"), Dir("/etc/vector/conf.d")] internal_log_rate_limit=false
+  events {'/secret': 1}
+  headers {'/files': {}, '/env': {'x-default': 'the-default', 'x-url': 'http://stub:8080'}, '/secret': {'x-secret': 'key-version-1'}}
+
+=== 2026-12-04T22:40:03Z C2. change the secret file only: is it re-read? (no config file changed)
+  events {'/secret': 1}
+  headers {'/files': {}, '/env': {'x-default': 'the-default', 'x-url': 'http://stub:8080'}, '/secret': {'x-secret': 'key-version-1'}}
+
+=== 2026-12-04T22:40:10Z C3. touch a config file to trigger a reload: is the new secret used?
+2026-12-04T22:40:13.961463Z  INFO vector: Vector has reloaded. path=[Dir("/etc/vector/base"), Dir("/etc/vector/conf.d")] internal_log_rate_limit=false
+  events {'/secret': 1}
+  headers {'/files': {}, '/env': {'x-default': 'the-default', 'x-url': 'http://stub:8080'}, '/secret': {'x-secret': 'key-version-1'}}
+
+=== 2026-12-04T22:40:17Z C3b. the reload in C3 sent no event (no component changed); now change the source text so a new event goes out
+  events {'/secret': 1}
+  headers {'/files': {}, '/env': {'x-default': 'the-default', 'x-url': 'http://stub:8080'}, '/secret': {'x-secret': 'key-version-2'}}
+
+=== 2026-12-04T22:40:23Z C3c. change the sink itself (any option) so it is rebuilt
+  events {'/secret': 1}
+  headers {'/files': {}, '/env': {'x-default': 'the-default', 'x-url': 'http://stub:8080'}, '/secret': {'x-secret': 'key-version-2'}}
+
+=== 2026-12-04T22:40:30Z C4. secret file missing the key
+2026-12-04T22:40:33.864621Z ERROR vector::cli: Configuration error. error=Error while retrieving secret from backend "agentfile": secret for key 'hsm_key' was not retrieved. internal_log_rate_limit=false
+2026-12-04T22:40:33.864639Z ERROR vector::internal_events::process: Failed to load config files, reload aborted. error_code="config_load" error_type="configuration_failed" stage="processing" internal_log_rate_limit=false

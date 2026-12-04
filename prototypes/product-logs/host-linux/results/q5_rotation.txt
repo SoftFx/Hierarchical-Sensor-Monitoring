@@ -1,0 +1,59 @@
+
+=== 2026-12-04T22:38:28Z CASE rotation sink=sink_files_safe.yaml source=file_root.yaml (period 5 s)
+
+=== 2026-12-04T22:38:28Z R1: server down (500); f.log gets 10 lines; rotated (renamed f.log -> f.log.1, not matching *.log); new f.log 10 lines
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f.log                   140    None      8  keep (no checkpoint)
+/var/log/hsm/app1/main/f.log.1                 140    None     16  keep (no checkpoint)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f.log                 True      20     0     0      20
+stub has 20 events (waited ~3s)
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f.log                   140     140     15  DELETE
+/var/log/hsm/app1/main/f.log.1                 140     140     24  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f.log                 True      20    20    20       0
+
+=== 2026-12-04T22:38:48Z R2: a NEW file whose first line equals the first line of an already-read file (r1-new line 0)
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f.log                    74     140      8  keep (checkpoint 140 > size 74: another file has this fingerprint)
+/var/log/hsm/app1/main/f.log.1                 140     140     33  DELETE
+/var/log/hsm/app1/main/f.log.2                 140     140     24  keep (another file on disk has the same fingerprint)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f.log                 True      25    20    20       4
+r1-new line 0
+r2-more line 0
+r2-more line 1
+r2-more line 2
+r2-more line 3
+
+total 20
+drwxr-xr-x 2 root root 4096 Dec  4 22:38 .
+drwxr-xr-x 3 root root 4096 Dec  4 22:38 ..
+-rw-r--r-- 1 root root   74 Dec  4 22:38 f.log
+-rw-r--r-- 1 root root  140 Dec  4 22:38 f.log.1
+-rw-r--r-- 1 root root  140 Dec  4 22:38 f.log.2
+
+=== 2026-12-04T22:38:59Z W: a writer holds w.log open: 3 lines, quiet 12 s (more than the period), 3 more lines
+-- during the quiet time (file open by the writer):
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/w.log                    51      51      9  keep (open by a process)
+/var/log/hsm/app1/main/w.log                 True       3     3     3       0
+   without --open-check: /var/log/hsm/app1/main/w.log                    51      51      9  DELETE
+   without --open-check: /var/log/hsm/app1/main/w.log                 True       3     3     3       0
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f.log                    74     140     31  keep (checkpoint 140 > size 74: another file has this fingerprint)
+/var/log/hsm/app1/main/f.log.1                 140     140     56  DELETE
+/var/log/hsm/app1/main/f.log.2                 140     140     47  keep (another file on disk has the same fingerprint)
+/var/log/hsm/app1/main/w.log                   102      51     10  keep (checkpoint 51 < size 102)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f.log                 True      25    20    20       4
+/var/log/hsm/app1/main/w.log                 True       6     3     3       3

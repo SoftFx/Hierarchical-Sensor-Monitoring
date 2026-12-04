@@ -1,0 +1,28 @@
+
+=== 2026-12-04T22:44:18Z files: f1 20 lines delivered; then data_dir wiped while Vector is stopped; start again
+stub has 20 events (waited ~4s)
+/var/lib/vector
+/var/lib/vector/buffer
+/var/lib/vector/buffer/v2
+/var/lib/vector/file_root
+/var/lib/vector/file_root/checkpoints.json
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  210     210     17  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      20    40    20       0
+
+=== 2026-12-04T22:44:33Z containers: server down (500); a container prints 50 lines into the disk buffer; Vector restarts (data_dir kept)
+vector_buffer_size_events hsm_containers 51 1796424278838
+vector_buffer_size_events hsm_containers 51 1796424288273
+plhl-dd-keep                 received      51  distinct      50  first 0  last 49  missing ranges []  duplicated [('plhl-dd-keep line 49', 2)]
+                               dup copy: timestamp 2026-12-04T22:44:34.984756315Z stream stdout
+                               dup copy: timestamp 2026-12-04T22:44:34.984756315Z stream stdout
+
+=== 2026-12-04T22:45:00Z containers: server down; a container prints 50 lines; data_dir wiped while Vector is stopped
+vector_buffer_size_events hsm_containers 51 1796424305605
+plhl-dd-keep                 received      51  distinct      50  first 0  last 49  missing ranges []  duplicated [('plhl-dd-keep line 49', 2)]
+                               dup copy: timestamp 2026-12-04T22:44:34.984756315Z stream stdout
+                               dup copy: timestamp 2026-12-04T22:44:34.984756315Z stream stdout
+(plhl-dd-wipe missing above = its 50 lines are lost)

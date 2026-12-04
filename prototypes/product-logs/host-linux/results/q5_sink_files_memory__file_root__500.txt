@@ -1,0 +1,48 @@
+
+=== 2026-12-04T22:17:46Z CASE sink=sink_files_memory.yaml source=file_root.yaml failure=500
+
+=== 2026-12-04T22:17:50Z phase 1: healthy; f1 gets 20 lines
+stub has 20 events (waited ~3s)
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  210     210      4  keep (younger than period)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      20    20    20       0
+
+=== 2026-12-04T22:17:55Z phase 2: failure '500' on; f1 +30 lines, new f2 25 lines; wait 15 s (3x the period)
+vector_buffer_size_events hsm_files 0 1796422689492
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  530     210     15  keep (checkpoint 210 < size 530)
+/var/log/hsm/app1/main/f2.log                  315    None     14  keep (no checkpoint)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      50    20    20      30
+/var/log/hsm/app1/main/f2.log                True      25     0     0      25
+
+=== 2026-12-04T22:18:12Z phase 3: restart Vector while the failure lasts; wait 12 s
+2026-12-04T22:18:12.031150Z ERROR sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=2}: vector::sinks::util::retries: Sustained request failures. retry_attempt=10
+2026-12-04T22:18:18.831016Z  INFO source{component_kind="source" component_id=file_root component_type=file}:file_server: vector::internal_events::file::source: Resuming to watch file. file=/var/log/hsm/app1/main/f1.log file_position=210
+2026-12-04T22:18:18.831163Z  INFO source{component_kind="source" component_id=file_root component_type=file}:file_server: vector::internal_events::file::source: Found new file to watch. file=/var/log/hsm/app1/main/f2.log
+vector_buffer_size_events hsm_files 0 1796422708829
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  530     210     34  keep (checkpoint 210 < size 530)
+/var/log/hsm/app1/main/f2.log                  315    None     34  keep (no checkpoint)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      50    20    20      30
+/var/log/hsm/app1/main/f2.log                True      25     0     0      25
+
+=== 2026-12-04T22:18:30Z phase 4: failure off; wait for delivery
+stub has 75 events (waited ~4s)
+vector_buffer_size_events hsm_files 0 1796422716829
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  530     530     41  DELETE
+/var/log/hsm/app1/main/f2.log                  315     315     40  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      50    50    50       0
+/var/log/hsm/app1/main/f2.log                True      25    25    25       0

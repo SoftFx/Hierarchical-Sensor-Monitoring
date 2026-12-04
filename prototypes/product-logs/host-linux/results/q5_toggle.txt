@@ -1,0 +1,51 @@
+
+=== 2026-12-04T22:40:45Z 1. healthy, removal on (5 s): f1 10 lines
+stub has 10 events (waited ~3s)
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log               False      10    10    10       0
+
+=== 2026-12-04T22:40:56Z 2. server fails (500); f2 20 lines; the agent switches removal off 1 s later (config reload)
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f2.log                  210    None     19  keep (no checkpoint)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log               False      10    10    10       0
+/var/log/hsm/app1/main/f2.log                True      20     0     0      20
+
+=== 2026-12-04T22:41:14Z 3. server back; delivery of f2 (duplicates caused by the reload?)
+stub has 30 events (waited ~2s)
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f2.log                  210     210     23  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log               False      10    10    10       0
+/var/log/hsm/app1/main/f2.log                True      20    20    20       0
+
+=== 2026-12-04T22:41:19Z 4. agent switches removal on again; f2 should go 5 s later
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log               False      10    10    10       0
+/var/log/hsm/app1/main/f2.log               False      20    20    20       0
+
+=== 2026-12-04T22:41:32Z 5. the race: removal on, server fails; the agent has not reacted yet (no reload); f3 10 lines
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log               False      10    10    10       0
+/var/log/hsm/app1/main/f2.log               False      20    20    20       0
+/var/log/hsm/app1/main/f3.log               False      10     0     0      10
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log               False      10    10    10       0
+/var/log/hsm/app1/main/f2.log               False      20    20    20       0
+/var/log/hsm/app1/main/f3.log               False      10     0     0      10

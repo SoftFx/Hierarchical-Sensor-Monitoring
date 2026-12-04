@@ -1,0 +1,17 @@
+# Containers pipeline: output of containers, disk buffer (docker_logs has no acknowledgements).
+# include_labels restricts the prototype to its own test containers; the standard configuration reads all.
+sources:
+  docker_all:
+    type: docker_logs
+    include_labels: ["pl-host-linux.test=1"]
+sinks:
+  hsm_containers:
+    type: http
+    inputs: [docker_all]
+    uri: http://stub:8080/containers
+    method: post
+    encoding: {codec: json}
+    framing: {method: newline_delimited}
+    buffer: {type: disk, max_size: 268435488, when_full: block}
+    batch: {max_events: 1000, timeout_secs: 1}
+    request: {retry_initial_backoff_secs: 1, retry_max_duration_secs: 5, timeout_secs: 5}

@@ -1,0 +1,55 @@
+
+=== 2026-12-04T22:19:27Z CASE sink=sink_files_memory.yaml source=file_root.yaml failure=stop
+
+=== 2026-12-04T22:19:31Z phase 1: healthy; f1 gets 20 lines
+stub has 20 events (waited ~3s)
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  210     210      4  keep (younger than period)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      20    20    20       0
+
+=== 2026-12-04T22:19:36Z phase 2: failure 'stop' on; f1 +30 lines, new f2 25 lines; wait 15 s (3x the period)
+vector_buffer_size_events hsm_files 0 1796422798011
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  530     210     18  keep (checkpoint 210 < size 530)
+/var/log/hsm/app1/main/f2.log                  315    None     18  keep (no checkpoint)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      50    20    20      30
+/var/log/hsm/app1/main/f2.log                True      25     0     0      25
+
+=== 2026-12-04T22:19:57Z phase 3: restart Vector while the failure lasts; wait 12 s
+2026-12-04T22:19:57.613679Z  WARN sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=2}:http: vector::internal_events::http_client: HTTP error. error=HTTP request failed: client error (Connect) error_type="request_failed" stage="processing"
+2026-12-04T22:19:57.613713Z  WARN sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=2}: vector::sinks::util::retries: Retrying after error. error=HTTP request failed: client error (Connect) retry_attempt=3
+2026-12-04T22:20:02.907268Z  WARN sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=2}:http: vector::internal_events::http_client: HTTP error. error=HTTP request failed: client error (Connect) error_type="request_failed" stage="processing"
+2026-12-04T22:20:02.907307Z  WARN sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=2}: vector::sinks::util::retries: Retrying after error. error=HTTP request failed: client error (Connect) retry_attempt=4
+2026-12-04T22:20:04.231912Z  INFO source{component_kind="source" component_id=file_root component_type=file}:file_server: vector::internal_events::file::source: Resuming to watch file. file=/var/log/hsm/app1/main/f1.log file_position=210
+2026-12-04T22:20:04.232085Z  INFO source{component_kind="source" component_id=file_root component_type=file}:file_server: vector::internal_events::file::source: Found new file to watch. file=/var/log/hsm/app1/main/f2.log
+2026-12-04T22:20:07.815588Z  WARN sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=1}:http: vector::internal_events::http_client: HTTP error. error=HTTP request failed: client error (Connect) error_type="request_failed" stage="processing"
+2026-12-04T22:20:07.815645Z  WARN sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=1}: vector::sinks::util::retries: Retrying after error. error=HTTP request failed: client error (Connect) retry_attempt=1
+2026-12-04T22:20:12.203786Z  WARN sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=1}:http: vector::internal_events::http_client: HTTP error. error=HTTP request failed: client error (Connect) error_type="request_failed" stage="processing"
+2026-12-04T22:20:12.203837Z  WARN sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=1}: vector::sinks::util::retries: Retrying after error. error=HTTP request failed: client error (Connect) retry_attempt=2
+vector_buffer_size_events hsm_files 0 1796422814228
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  530     210     34  keep (checkpoint 210 < size 530)
+/var/log/hsm/app1/main/f2.log                  315    None     34  keep (no checkpoint)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      50    20    20      30
+/var/log/hsm/app1/main/f2.log                True      25     0     0      25
+
+=== 2026-12-04T22:20:16Z phase 4: failure off; wait for delivery
+stub has only 55 events after 40s
+vector_buffer_size_events hsm_files 0 1796422866899
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  530     530     87  DELETE
+/var/log/hsm/app1/main/f2.log                  315     315     86  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      50    50    50       0
+/var/log/hsm/app1/main/f2.log                True      25    25    25       0

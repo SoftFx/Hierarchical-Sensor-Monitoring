@@ -1,0 +1,72 @@
+
+=== 2026-12-04T22:23:43Z CASE sink=sink_files_memory.yaml source=file_root.yaml failure=400
+
+=== 2026-12-04T22:23:47Z phase 1: healthy; f1 gets 20 lines
+stub has 20 events (waited ~3s)
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  210     210      4  keep (younger than period)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      20    20    20       0
+
+=== 2026-12-04T22:23:52Z phase 2: failure '400' on; f1 +30 lines, new f2 25 lines; wait 15 s (3x the period)
+vector_buffer_size_events hsm_files 0 1796423047359
+vector_component_errors_total{component_id="hsm_files",component_kind="sink",component_type="http",error_type="request_failed",host="vector-in-container",stage="sending"} 2
+vector_component_discarded_events_total{component_id="hsm_files",component_kind="sink",component_type="http",host="vector-in-container",intentional="false"} 55
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  530     210     15  keep (checkpoint 210 < size 530)
+/var/log/hsm/app1/main/f2.log                  315    None     14  keep (no checkpoint)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      50    20    20      30
+/var/log/hsm/app1/main/f2.log                True      25     0     0      25
+
+=== 2026-12-04T22:24:08Z phase 3: restart Vector while the failure lasts; wait 12 s
+2026-12-04T22:24:10.530373Z  INFO source{component_kind="source" component_id=file_root component_type=file}:file_server: vector::internal_events::file::source: Resuming to watch file. file=/var/log/hsm/app1/main/f1.log file_position=210
+2026-12-04T22:24:10.530638Z  INFO source{component_kind="source" component_id=file_root component_type=file}:file_server: vector::internal_events::file::source: Found new file to watch. file=/var/log/hsm/app1/main/f2.log
+2026-12-04T22:24:10.532475Z ERROR sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=1}: vector::sinks::util::retries: Not retriable; dropping the request. reason="Default retry strategy: Bad Request"
+2026-12-04T22:24:10.532489Z ERROR sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=1}: vector_common::internal_event::service: Service call failed. No retries or retries exhausted. error=None request_id=1 error_type="request_failed" stage="sending"
+2026-12-04T22:24:10.532494Z ERROR sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=1}: vector_common::internal_event::component_events_dropped: Events dropped intentional=false count=50 reason="Service call failed. No retries or retries exhausted."
+2026-12-04T22:24:11.533068Z ERROR sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=2}: vector::sinks::util::retries: Not retriable; dropping the request. reason="Default retry strategy: Bad Request"
+2026-12-04T22:24:11.533084Z ERROR sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=2}: vector_common::internal_event::service: Service call failed. No retries or retries exhausted. error=None request_id=2 error_type="request_failed" stage="sending"
+2026-12-04T22:24:11.533089Z ERROR sink{component_kind="sink" component_id=hsm_files component_type=http}:request{request_id=2}: vector_common::internal_event::component_events_dropped: Events dropped intentional=false count=5 reason="Service call failed. No retries or retries exhausted."
+vector_buffer_size_events hsm_files 0 1796423063847
+vector_component_errors_total{component_id="hsm_files",component_kind="sink",component_type="http",error_type="request_failed",host="vector-in-container",stage="sending"} 2
+vector_component_discarded_events_total{component_id="hsm_files",component_kind="sink",component_type="http",host="vector-in-container",intentional="false"} 55
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  530     210     31  keep (checkpoint 210 < size 530)
+/var/log/hsm/app1/main/f2.log                  315    None     31  keep (no checkpoint)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      50    20    20      30
+/var/log/hsm/app1/main/f2.log                True      25     0     0      25
+
+=== 2026-12-04T22:24:23Z phase 4: failure off; wait for delivery
+stub has only 20 events after 40s
+vector_buffer_size_events hsm_files 0 1796423111181
+vector_component_errors_total{component_id="hsm_files",component_kind="sink",component_type="http",error_type="request_failed",host="vector-in-container",stage="sending"} 2
+vector_component_discarded_events_total{component_id="hsm_files",component_kind="sink",component_type="http",host="vector-in-container",intentional="false"} 55
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  530     210     79  keep (checkpoint 210 < size 530)
+/var/log/hsm/app1/main/f2.log                  315    None     78  keep (no checkpoint)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      50    20    20      30
+/var/log/hsm/app1/main/f2.log                True      25     0     0      25
+
+=== 2026-12-04T22:25:12Z phase 5: healthy again; f1 and f2 get 5 more lines each (does the checkpoint jump over anything dropped?)
+vector_buffer_size_events hsm_files 0 1796423123181
+vector_component_errors_total{component_id="hsm_files",component_kind="sink",component_type="http",error_type="request_failed",host="vector-in-container",stage="sending"} 2
+vector_component_discarded_events_total{component_id="hsm_files",component_kind="sink",component_type="http",host="vector-in-container",intentional="false"} 55
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f1.log                  580     580     12  DELETE
+/var/log/hsm/app1/main/f2.log                  375     375     11  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f1.log                True      55    25    25      30
+/var/log/hsm/app1/main/f2.log                True      30     5     5      25

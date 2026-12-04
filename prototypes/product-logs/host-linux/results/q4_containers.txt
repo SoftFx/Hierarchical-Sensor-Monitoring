@@ -1,0 +1,65 @@
+
+=== 2026-12-04T22:45:36Z short-lived containers while Vector runs
+plhl-n10-rm: 10 lines, rm, container lived 0.85 s (incl. docker run overhead)
+plhl-n10-keep: 10 lines, keep, container lived 0.85 s (incl. docker run overhead)
+plhl-n1000-rm: 1000 lines, rm, container lived 0.8 s (incl. docker run overhead)
+plhl-n1000-keep: 1000 lines, keep, container lived 0.84 s (incl. docker run overhead)
+plhl-n100000-rm: 100000 lines, rm, container lived 1.08 s (incl. docker run overhead)
+plhl-n100000-keep: 100000 lines, keep, container lived 1.23 s (incl. docker run overhead)
+plhl-n10-keep                received      11  distinct      10  first 0  last 9  missing ranges []  duplicated [('plhl-n10-keep line 9', 2)]
+                               dup copy: timestamp 2026-12-04T22:45:39.493830845Z stream stdout
+                               dup copy: timestamp 2026-12-04T22:45:39.493830845Z stream stdout
+plhl-n10-rm                  received      11  distinct      10  first 0  last 9  missing ranges []  duplicated [('plhl-n10-rm line 9', 2)]
+                               dup copy: timestamp 2026-12-04T22:45:38.680420453Z stream stdout
+                               dup copy: timestamp 2026-12-04T22:45:38.680420453Z stream stdout
+plhl-n1000-keep              received    1001  distinct    1000  first 0  last 999  missing ranges []  duplicated [('plhl-n1000-keep line 999', 2)]
+                               dup copy: timestamp 2026-12-04T22:45:41.172513369Z stream stdout
+                               dup copy: timestamp 2026-12-04T22:45:41.172513369Z stream stdout
+plhl-n1000-rm                received    1001  distinct    1000  first 0  last 999  missing ranges []  duplicated [('plhl-n1000-rm line 999', 2)]
+                               dup copy: timestamp 2026-12-04T22:45:40.273066740Z stream stdout
+                               dup copy: timestamp 2026-12-04T22:45:40.273066740Z stream stdout
+plhl-n100000-keep            received  100001  distinct  100000  first 0  last 99999  missing ranges []  duplicated [('plhl-n100000-keep line 99999', 2)]
+                               dup copy: timestamp 2026-12-04T22:45:43.145142256Z stream stdout
+                               dup copy: timestamp 2026-12-04T22:45:43.145142256Z stream stdout
+plhl-n100000-rm              received  100001  distinct  100000  first 0  last 99999  missing ranges []  duplicated [('plhl-n100000-rm line 99999', 2)]
+                               dup copy: timestamp 2026-12-04T22:45:42.047721938Z stream stdout
+                               dup copy: timestamp 2026-12-04T22:45:42.047721938Z stream stdout
+
+=== 2026-12-04T22:45:59Z containers that ran and exited while Vector was STOPPED
+plhl-offline-rm: 50 lines, rm, container lived 0.9 s (incl. docker run overhead)
+plhl-offline-keep: 50 lines, keep, container lived 0.87 s (incl. docker run overhead)
+
+=== 2026-12-04T22:46:15Z a long-running container while Vector restarts (1 line / 50 ms for 8 s)
+plhl-steady                  received     140  distinct     139  first 0  last 159  missing ranges [(61, 81)]  duplicated [('plhl-steady line 159', 2)]
+                               dup copy: timestamp 2026-12-04T22:46:24.906282806Z stream stdout
+                               dup copy: timestamp 2026-12-04T22:46:24.906282806Z stream stdout
+2026-12-04T22:46:19.974528Z  INFO source{component_kind="source" component_id=docker_all component_type=docker_logs}: vector::internal_events::docker_logs: Stopped watching for container logs. container_id=617bdb6329685a1c61ac7a17df1efbb315402a5499bc05730ec2e4ad38e7a6a9
+2026-12-04T22:46:19.975663Z  INFO vector::topology::running: Shutting down... Waiting on running components. remaining_components="hsm_containers" time_remaining="59 seconds left"
+2026-12-04T22:46:21.027941Z  INFO vector::app: Components to watch. paths=[ComponentConfig { config_paths: [], component_key: ComponentKey { id: "vector_prom" }, component_type: Sink }, ComponentConfig { config_paths: [], component_key: ComponentKey { id: "hsm_containers" }, component_type: Sink }]
+2026-12-04T22:46:21.031380Z  INFO source{component_kind="source" component_id=docker_all component_type=docker_logs}: vector::sources::docker_logs: Capturing logs from now on. now=2026-12-04T22:46:21.031353141+00:00
+2026-12-04T22:46:21.031409Z  INFO source{component_kind="source" component_id=docker_all component_type=docker_logs}: vector::sources::docker_logs: Listening to docker log events.
+2026-12-04T22:46:21.899746Z  INFO source{component_kind="source" component_id=docker_all component_type=docker_logs}: vector::internal_events::docker_logs: Started watching for container logs. container_id=617bdb6329685a1c61ac7a17df1efbb315402a5499bc05730ec2e4ad38e7a6a9
+2026-12-04T22:46:24.970601Z  INFO source{component_kind="source" component_id=docker_all component_type=docker_logs}: vector::internal_events::docker_logs: Stopped watching for container logs. container_id=617bdb6329685a1c61ac7a17df1efbb315402a5499bc05730ec2e4ad38e7a6a9
+2026-12-04T22:46:24.970671Z  INFO source{component_kind="source" component_id=docker_all component_type=docker_logs}: vector::internal_events::docker_logs: Started watching for container logs. container_id=617bdb6329685a1c61ac7a17df1efbb315402a5499bc05730ec2e4ad38e7a6a9
+
+=== 2026-12-04T22:46:32Z fields of one container event
+plhl-n10-keep                received      11  distinct      10  first 0  last 9  missing ranges []  duplicated [('plhl-n10-keep line 9', 2)]
+                               dup copy: timestamp 2026-12-04T22:45:39.493830845Z stream stdout
+                               dup copy: timestamp 2026-12-04T22:45:39.493830845Z stream stdout
+{
+ "_path": "/containers",
+ "container_created_at": "2026-12-04T22:45:39.271337506Z",
+ "container_id": "616adae00be5015858a9abdadace2e18ff1fcc734392e7a848d4fd9b97709156",
+ "container_name": "plhl-n10-keep",
+ "host": "vector-in-container",
+ "image": "python:3-slim",
+ "label": {
+  "com.docker.compose.project": "demo-proj",
+  "com.docker.compose.service": "plhl-n10-keep",
+  "pl-host-linux.test": "1"
+ },
+ "message": "plhl-n10-keep line 0",
+ "source_type": "docker_logs",
+ "stream": "stdout",
+ "timestamp": "2026-12-04T22:45:39.493805080Z"
+}

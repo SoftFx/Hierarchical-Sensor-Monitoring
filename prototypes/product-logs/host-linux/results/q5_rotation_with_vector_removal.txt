@@ -1,0 +1,46 @@
+
+=== 2026-12-04T22:37:31Z CASE rotation sink=sink_files_safe.yaml source=file_root_remove.yaml (period 5 s)
+
+=== 2026-12-04T22:37:31Z R1: server down (500); f.log gets 10 lines; rotated (renamed f.log -> f.log.1, not matching *.log); new f.log 10 lines
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f.log.1                 140    None     16  keep (no checkpoint)
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f.log                False      20     0     0      20
+stub has 20 events (waited ~3s)
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f.log.1                 140     140     21  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f.log                False      20    20    20       0
+
+=== 2026-12-04T22:37:52Z R2: a NEW file whose first line equals the first line of an already-read file (r1-new line 0)
+mv: cannot stat '/var/log/hsm/app1/main/f.log': No such file or directory
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f.log.1                 140     140     30  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f.log                False      25    20    20       4
+head: cannot open '/var/log/hsm/app1/main/f.log' for reading: No such file or directory
+
+total 12
+drwxr-xr-x 2 root root 4096 Dec  4 22:38 .
+drwxr-xr-x 3 root root 4096 Dec  4 22:37 ..
+-rw-r--r-- 1 root root  140 Dec  4 22:37 f.log.1
+
+=== 2026-12-04T22:38:02Z W: a writer holds w.log open: 3 lines, quiet 12 s (more than the period), 3 more lines
+-- during the quiet time (file open by the writer):
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/w.log                False       3     3     3       0
+   without --open-check: /var/log/hsm/app1/main/w.log                False       3     3     3       0
+2026-12-04T22:38:10.936475Z  INFO source{component_kind="source" component_id=file_root component_type=file}:file_server: vector::internal_events::file::source: File deleted. file=/var/log/hsm/app1/main/w.log
+-- agent rule (period 5s)
+file                                          size    ckpt  age_s  decision
+/var/log/hsm/app1/main/f.log.1                 140     140     51  DELETE
+-- delivery (ledger vs stub record)
+file                                       exists written  recv  uniq missing
+/var/log/hsm/app1/main/f.log                False      25    20    20       4
+/var/log/hsm/app1/main/w.log                False       6     3     3       3

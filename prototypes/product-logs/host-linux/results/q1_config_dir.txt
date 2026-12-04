@@ -1,0 +1,83 @@
+ Container pl-host-linux-vector-1 Restarting 
+ Container pl-host-linux-vector-1 Started 
+
+=== 2026-12-04T22:32:29Z ADD sink + root source files
+delivered 5 events after ~3s
+2026-12-04T22:32:31.699729Z  INFO vector::topology::running: Reloading running topology with new configuration.
+2026-12-04T22:32:31.710001Z  INFO vector::topology::running: New configuration loaded successfully.
+2026-12-04T22:32:31.710005Z  INFO vector: Vector has reloaded. path=[Dir("/etc/vector/base"), Dir("/etc/vector/conf.d")] internal_log_rate_limit=false
+2026-12-04T22:32:31.710035Z  INFO source{component_kind="source" component_id=file_root component_type=file}: vector::sources::file: Starting file server. include=["/var/log/hsm/*/*/*.log"] exclude=[]
+2026-12-04T22:32:31.713583Z  INFO source{component_kind="source" component_id=file_root component_type=file}:file_server: file_source_common::checkpointer: Loaded checkpoint data.
+2026-12-04T22:32:31.714351Z  INFO source{component_kind="source" component_id=file_root component_type=file}:file_server: vector::internal_events::file::source: Found new file to watch. file=/var/log/hsm/app1/main/a.log
+
+=== 2026-12-04T22:32:34Z ADD a second source file (file_extra) for another folder
+file written at 22:32:35.567 (container clock)
+2026-12-04T22:32:36.171358Z  INFO vector::topology::running: Reloading running topology with new configuration.
+2026-12-04T22:32:36.174387Z  INFO source{component_kind="source" component_id=file_extra component_type=file}: vector::sources::file: Starting file server. include=["/srv/extlogs/*.log"] exclude=[]
+2026-12-04T22:32:36.174390Z  INFO vector::topology::running: New configuration loaded successfully.
+2026-12-04T22:32:36.174399Z  INFO vector: Vector has reloaded. path=[Dir("/etc/vector/base"), Dir("/etc/vector/conf.d")] internal_log_rate_limit=false
+2026-12-04T22:32:36.175253Z  INFO source{component_kind="source" component_id=file_extra component_type=file}:file_server: vector::internal_events::file::source: Found new file to watch. file=/srv/extlogs/x.log
+by_source {'app1|main|/var/log/hsm/app1/main/a.log|': 5, '||/srv/extlogs/x.log|': 1}
+
+=== 2026-12-04T22:32:42Z MODIFY file_extra: change include to *.txt
+file written at 22:32:46.244 (container clock)
+2026-12-04T22:32:46.843137Z  INFO vector::topology::running: Reloading running topology with new configuration.
+2026-12-04T22:32:46.843782Z  INFO source{component_kind="source" component_id=file_extra component_type=file}: vector::sources::file: Starting file server. include=["/srv/extlogs/*.txt"] exclude=[]
+2026-12-04T22:32:46.843791Z  INFO vector::topology::running: New configuration loaded successfully.
+2026-12-04T22:32:46.843795Z  INFO vector: Vector has reloaded. path=[Dir("/etc/vector/base"), Dir("/etc/vector/conf.d")] internal_log_rate_limit=false
+2026-12-04T22:32:46.844127Z  INFO source{component_kind="source" component_id=file_extra component_type=file}:file_server: file_source_common::checkpointer: Loaded checkpoint data.
+2026-12-04T22:32:46.844383Z  INFO source{component_kind="source" component_id=file_extra component_type=file}:file_server: vector::internal_events::file::source: Found new file to watch. file=/srv/extlogs/y.txt
+by_source {'app1|main|/var/log/hsm/app1/main/a.log|': 5, '||/srv/extlogs/x.log|': 1, '||/srv/extlogs/y.txt|': 1}
+
+=== 2026-12-04T22:32:51Z REMOVE file_extra: does the source stop?
+file written at 22:32:53.154 (container clock)
+2026-12-04T22:32:53.739151Z  INFO vector::topology::running: Reloading running topology with new configuration.
+2026-12-04T22:32:53.739996Z  INFO vector::topology::running: New configuration loaded successfully.
+2026-12-04T22:32:53.740000Z  INFO vector: Vector has reloaded. path=[Dir("/etc/vector/base"), Dir("/etc/vector/conf.d")] internal_log_rate_limit=false
+by_source {'app1|main|/var/log/hsm/app1/main/a.log|': 5, '||/srv/extlogs/x.log|': 1, '||/srv/extlogs/y.txt|': 1}
+vector_component_received_events_total{component_id="file_extra",component_kind="source",component_type="file",host="vector-in-container"} 2 1796423582445
+
+=== 2026-12-04T22:33:03Z INVALID file: YAML syntax error
+file written at 22:33:04.281 (container clock)
+2026-12-04T22:33:04.819448Z  INFO vector::config::watcher: Configuration file changed.
+2026-12-04T22:33:04.821459Z ERROR vector::cli: Configuration error. error=did not find expected ',' or ']' at line 5 column 1, while parsing a flow sequence at line 4 column 14 internal_log_rate_limit=false
+2026-12-04T22:33:04.821467Z ERROR vector::internal_events::process: Failed to load config files, reload aborted. error_code="config_load" error_type="configuration_failed" stage="processing" internal_log_rate_limit=false
+lines written at 22:33:11.067; the last good configuration should still deliver them:
+stub has 10 events (waited ~5s)
+delivered after invalid:{'app1|main|/var/log/hsm/app1/main/a.log|': 8, '||/srv/extlogs/x.log|': 1, '||/srv/extlogs/y.txt|': 1}
+vector_component_errors_total{error_code="config_load",error_type="configuration_failed",host="vector-in-container",stage="processing"} 1 1796423597781
+vector_reloaded_total{host="vector-in-container"} 4 1796423597781
+
+=== 2026-12-04T22:33:16Z INVALID file: valid YAML, unknown option
+2026-12-04T22:33:24.449768Z  INFO vector::config::watcher: Configuration file changed.
+2026-12-04T22:33:24.488724Z ERROR vector::cli: Configuration error. error=sources.file_bad2: unknown field `no_such_option`, expected one of `include`, `exclude`, `file_key`, `start_at_beginning`, `ignore_checkpoints`, `read_from`, `ignore_older`, `ignore_older_secs`, `max_line_bytes`, `host_key`, `data_dir`, `offset_key`, `glob_minimum_cooldown`, `glob_minimum_cooldown_ms`, `fingerprint`, `fingerprinting`, `ignore_not_found`, `message_start_indicator`, `multi_line_timeout`, `multiline`, `max_read_bytes`, `oldest_first`, `remove_after`, `remove_after_secs`, `line_delimiter`, `encoding`, `acknowledgements`, `log_namespace`, `internal_metrics`, `rotate_wait_secs` internal_log_rate_limit=false
+2026-12-04T22:33:24.488742Z ERROR vector::internal_events::process: Failed to load config files, reload aborted. error_code="config_load" error_type="configuration_failed" stage="processing" internal_log_rate_limit=false
+
+=== 2026-12-04T22:33:28Z INVALID file: valid component, broken reference (sink input that does not exist)
+2026-12-04T22:33:34.933066Z  INFO vector::config::watcher: Configuration file changed.
+2026-12-04T22:33:34.968524Z  INFO vector::config::graph: Available components:
+2026-12-04T22:33:34.968554Z ERROR vector::cli: Configuration error. error=Input "does_not_exist" for sink "bad_sink" doesn't match any components. internal_log_rate_limit=false
+2026-12-04T22:33:34.968557Z ERROR vector::internal_events::process: Failed to load config files, reload aborted. error_code="config_load" error_type="configuration_failed" stage="processing" internal_log_rate_limit=false
+vector_component_errors_total{error_code="config_load",error_type="configuration_failed",host="vector-in-container",stage="processing"} 3 1796423623781
+vector_reloaded_total{host="vector-in-container"} 7 1796423623781
+{"ok":true}
+
+=== 2026-12-04T22:33:44Z COLD START with an invalid file in conf.d (host reboot / agent restarts Vector)
+pl-host-linux-vector-1 exited Exited (78) 5 seconds ago
+2026-12-04T22:33:52.000033Z ERROR vector::cli: Configuration error. error=did not find expected ',' or ']' at line 5 column 1, while parsing a flow sequence at line 4 column 14 internal_log_rate_limit=false
+pl-host-linux-vector-1 running Up 3 seconds
+
+=== 2026-12-04T22:34:01Z the agent's guard: validate a candidate file together with the live set before moving it into conf.d
+2026-12-04T22:34:03.491368Z  INFO vector::app: Log level is enabled. level="info"
+Failed to load ["/etc/vector/base", "/srv/extlogs/staging"]
+-----------------------------------------------------------
+x did not find expected ',' or ']' at line 5 column 1, while parsing a flow sequence at line 4 column 14
+
+exit code 78
+2026-12-04T22:34:04.383669Z  INFO vector::app: Log level is enabled. level="info"
+√ Loaded ["/etc/vector/base", "/srv/extlogs/staging"]
+√ Transforms configuration
+√ Sinks configuration
+-----------------------------------------------------
+                                            Validated
+exit code 0

@@ -1,0 +1,59 @@
+# Throw-away prototype for step 0 of the product-logs epic (#2035): the Linux host side.
+# Run with: docker compose -p pl-host-linux up -d
+# The "host" here is the Docker Desktop Linux VM. Named volumes stand in for host folders,
+# because inotify does not fire on Windows bind mounts.
+name: pl-host-linux
+
+x-vector-image: &vector_image timberio/vector:0.63.0-debian
+
+services:
+  stub:
+    image: python:3-slim
+    command: ["python", "-u", "/stub/stub.py"]
+    volumes:
+      - ./stub:/stub:ro
+      - stubdata:/data
+    ports:
+      - "18180:8080"
+
+  vector:
+    image: *vector_image
+    # Base files (read-only, never change) plus the directory the agent writes, one file per source.
+    command: ["--config-dir", "/etc/vector/base", "--config-dir", "/etc/vector/conf.d", "--watch-config"]
+    environment:
+      HSM_URL: "http://stub:8080"
+      VECTOR_LOG: "${VECTOR_LOG:-info}"
+      VECTOR_INTERNAL_LOG_RATE_LIMIT: "1"   # do not suppress repeated internal log lines (evidence)
+      VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION: "${VECTOR_ENV_INTERP:-false}"
+    hostname: "${VECTOR_CONTAINER_HOSTNAME:-vector-in-container}"
+    volumes:
+      - ./vector/base:/etc/vector/base:ro
+      - conf:/etc/vector/conf.d
+      - hsmlogs:/var/log/hsm
+      - extlogs:/srv/extlogs
+      - vdata:/var/lib/vector
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "18186:8686"   # Vector API
+      - "18198:9598"   # internal metrics (Prometheus)
+    depends_on: [stub]
+
+  # Stands in for the HSM agent: shares the config, log and data volumes with Vector.
+  tools:
+    image: python:3-slim
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./scripts:/scripts:ro
+      - ./vector/samples:/samples:ro
+      - conf:/etc/vector/conf.d
+      - hsmlogs:/var/log/hsm
+      - extlogs:/srv/extlogs
+      - vdata:/var/lib/vector
+      - stubdata:/stubdata
+
+volumes:
+  conf:
+  hsmlogs:
+  extlogs:
+  vdata:
+  stubdata:

@@ -1,0 +1,24 @@
+# Q3: environment variables in a config file: a set variable and a default for an unset one.
+sources:
+  env_demo:
+    type: demo_logs
+    format: shuffle
+    lines: ["env demo line"]
+    count: 1
+transforms:
+  env_vrl:
+    type: remap
+    inputs: [env_demo]
+    source: |
+      .from_vrl = get_env_var("HSM_URL") ?? "get_env_var failed"
+sinks:
+  env_sink:
+    type: http
+    inputs: [env_vrl]
+    uri: "${HSM_URL}/env"
+    encoding: {codec: json}
+    framing: {method: newline_delimited}
+    request:
+      headers:
+        X-Url: "${HSM_URL}"
+        X-Default: "${HSM_NOT_SET:-the-default}"

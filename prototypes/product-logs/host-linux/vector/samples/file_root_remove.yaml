@@ -1,0 +1,8 @@
+# The conventional root with Vector-side removal (mechanism a): remove_after_secs set.
+sources:
+  file_root:
+    type: file
+    include: ["/var/log/hsm/*/*/*.log"]
+    read_from: beginning
+    glob_minimum_cooldown_ms: 1000
+    remove_after_secs: 5

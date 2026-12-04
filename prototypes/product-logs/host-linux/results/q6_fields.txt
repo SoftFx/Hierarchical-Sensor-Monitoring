@@ -1,0 +1,29 @@
+
+=== 2026-12-04T22:43:25Z a line under /var/log/hsm/billing/audit/ (container hostname: compose 'hostname:' = vector-in-container)
+stub has 1 events (waited ~4s)
+{
+ "_path": "/files",
+ "application": "billing",
+ "file": "/var/log/hsm/billing/audit/2026-12-04.log",
+ "host": "vector-in-container",
+ "log": "audit",
+ "message": "fields line 0",
+ "source_type": "file",
+ "timestamp": "2026-12-04T22:43:29.471623306Z"
+}
+
+=== 2026-12-04T22:43:30Z a path that does not follow the convention (/var/log/hsm/loose.log, /var/log/hsm/a/b/c/deep.log)
+  billing|audit|/var/log/hsm/billing/audit/2026-12-04.log| 1
+
+=== 2026-12-04T22:43:35Z host name: Vector in a container with no 'hostname:' (Docker default = container id)
+stub has 1 events (waited ~4s)
+ "host": "vector-in-container",
+
+=== 2026-12-04T22:43:47Z host name: VECTOR_HOSTNAME env set (real host name passed by the agent)
+stub has 1 events (waited ~3s)
+ "host": "real-host-01",
+
+=== 2026-12-04T22:43:59Z host name: uts: host (container shares the host's UTS namespace; here the host is the Docker Desktop VM)
+stub has 1 events (waited ~3s)
+ "host": "docker-desktop",
+docker-desktop
