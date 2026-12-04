@@ -50,13 +50,23 @@ namespace hsm::agent
 
     // --- The binary the HSMAgent service was registered with (#2026) --------------------------------
 
-    /// The exe in the binary path the SCM holds for a service: without the quotes the installer
-    /// puts around a path with spaces, and without the arguments after the exe. An unquoted path
-    /// ends at the first `.exe`, whatever its case.
+    /// The exe Windows starts for the binary path the SCM holds for a service. Quoted: what is
+    /// between the quotes, the arguments after them dropped. Unquoted: the first piece of the text
+    /// that names a file, the shortest first — the text up to each space, then the whole text — and
+    /// a folder does not count. `.exe` is added to a name that has no extension, as Windows adds
+    /// it. Only a fully qualified piece is looked up: a bare name is found through the search path
+    /// of the process that starts the service. A registration that names no file is handed back as
+    /// it is.
     std::wstring ExeOfServiceBinaryPath(const std::wstring& binary_path);
 
     /// True when two paths name the same file: the volume and the file id of the opened files
-    /// agree, so another spelling of it (a short name, a link, another case) is not taken for
-    /// another file. False when either path cannot be opened.
+    /// agree, so another spelling of it (a short name, a link) is not taken for another file.
+    /// False when either path cannot be opened, or carries no file id.
     bool SameFile(const std::wstring& a, const std::wstring& b);
+
+    /// True when the service registered with `binary_path` is started from `exe`: the exe of the
+    /// registration (`ExeOfServiceBinaryPath`) is `exe`, by path or by file (`SameFile`). A
+    /// registration that is not fully qualified is never taken for `exe`: the service finds it
+    /// through the search path of its own account, which the caller does not share.
+    bool ServiceBinaryIs(const std::wstring& binary_path, const std::wstring& exe);
 } // namespace hsm::agent

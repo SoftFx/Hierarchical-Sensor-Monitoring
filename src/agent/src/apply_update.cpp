@@ -91,6 +91,19 @@ namespace hsm::agent
             EventLog().ReportError(msg);
         }
 
+        // A refusal of --update that changes nothing: the console only, and exit 1.
+        int Refuse(const std::string& what)
+        {
+            std::cerr << "hsm-agent: --update: " << what << std::endl;
+            return 1;
+        }
+
+        int Refuse(const std::wstring& what) // a message with paths in it
+        {
+            std::wcerr << L"hsm-agent: --update: " << what << std::endl;
+            return 1;
+        }
+
         // ---- Service helpers -------------------------------------------------------------------------
 
         // Wait until the service status matches `target_state` or timeout_ms elapses.
@@ -142,32 +155,20 @@ namespace hsm::agent
         }
 
         // The binary path the service was registered with, the way the SCM holds it (quotes and
-        // arguments included). False when it cannot be read.
-        bool ReadServiceBinaryPath(SC_HANDLE svc, std::wstring& path)
+        // arguments included). The Win32 error when it cannot be read, ERROR_SUCCESS when it can.
+        DWORD ReadServiceBinaryPath(SC_HANDLE svc, std::wstring& path)
         {
             DWORD needed = 0;
             if (!QueryServiceConfigW(svc, nullptr, 0, &needed))
-                return false;
+                return GetLastError();
 
             std::vector<BYTE> buffer(needed);
             auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
-            if (!QueryServiceConfigW(svc, config, needed, &needed) || config->lpBinaryPathName == nullptr)
-                return false;
+            if (!QueryServiceConfigW(svc, config, needed, &needed))
+                return GetLastError();
 
-            path = config->lpBinaryPathName;
-            return true;
-        }
-
-        // The path absolute, with the slashes and the dot segments normalized.
-        std::wstring FullPath(const std::wstring& path)
-        {
-            const DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
-            std::wstring full(needed, L'\0');
-            const DWORD written = needed == 0 ? 0 : GetFullPathNameW(path.c_str(), needed, full.data(), nullptr);
-            if (written == 0 || written >= needed)
-                return path;
-            full.resize(written);
-            return full;
+            path = config->lpBinaryPathName == nullptr ? std::wstring() : config->lpBinaryPathName;
+            return ERROR_SUCCESS;
         }
 
         // ---- Config and manifest ---------------------------------------------------------------------
@@ -483,39 +484,32 @@ namespace hsm::agent
             if (service.scm == nullptr)
             {
                 const DWORD code = GetLastError();
-                std::cerr << "hsm-agent: --update: cannot open the service control manager (error " << std::to_string(code)
-                          << "); nothing is changed" << std::endl;
-                return 1;
+                return Refuse("cannot open the service control manager (error " + std::to_string(code) + "); nothing is changed");
             }
 
             service.svc = OpenServiceW(service.scm, kServiceName, SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
             if (service.svc == nullptr)
             {
                 const DWORD code = GetLastError();
-                std::cerr << "hsm-agent: --update: cannot open the HSMAgent service (error " << std::to_string(code)
-                          << "); nothing is changed" << std::endl;
-                return 1;
+                return Refuse("cannot open the HSMAgent service (error " + std::to_string(code) + "); nothing is changed");
             }
 
             // The swap replaces install_exe. A service registered with another binary (a manual
             // install from another folder) would go on running that one, and the health gate would
             // pass on it: the update would be reported a success that never reached the service.
             std::wstring registered;
-            if (!ReadServiceBinaryPath(service.svc, registered))
+            const DWORD read_error = ReadServiceBinaryPath(service.svc, registered);
+            if (read_error != ERROR_SUCCESS)
             {
-                const DWORD code = GetLastError();
-                std::cerr << "hsm-agent: --update: cannot read the binary the HSMAgent service is registered with (error "
-                          << std::to_string(code) << "); nothing is changed" << std::endl;
-                return 1;
+                return Refuse("cannot read the binary the HSMAgent service is registered with (error " + std::to_string(read_error) +
+                              "); nothing is changed");
             }
-            const std::wstring registered_exe = ExeOfServiceBinaryPath(registered);
-            if (_wcsicmp(FullPath(registered_exe).c_str(), FullPath(install_exe).c_str()) != 0 && !SameFile(registered_exe, install_exe))
+            if (!ServiceBinaryIs(registered, install_exe))
             {
-                std::wcerr << L"hsm-agent: --update: the HSMAgent service is registered with the binary " << registered
-                           << L", not with " << install_exe << L", the one --update replaces; nothing is changed." << std::endl;
-                std::wcerr << L"hsm-agent: --update: run the install script of a downloaded bundle instead: it installs the agent in"
-                           << L" " << ProgramFilesAgentDir() << L" and registers the service there, and --update works from then on." << std::endl;
-                return 1;
+                return Refuse(L"the HSMAgent service is registered with the binary " + registered + L", not with " + install_exe +
+                              L", the one --update replaces; nothing is changed. Run the install script of a downloaded bundle instead:"
+                              L" it installs the agent in " + ProgramFilesAgentDir() +
+                              L" and registers the service there, and --update works from then on.");
             }
 
             // --- Step 2: download, verify, stage --------------------------------------------------
@@ -649,10 +643,7 @@ namespace hsm::agent
         Offered offered;
         std::string error;
         if (!Prepare(config_path, config, offered, error))
-        {
-            std::cerr << "hsm-agent: --update: " << error << std::endl;
-            return 1;
-        }
+            return Refuse(error);
 
         switch (JudgeUpdate(offered.version, HSM_AGENT_VERSION, allow_downgrade))
         {
@@ -664,9 +655,8 @@ namespace hsm::agent
                       << "; --allow-downgrade is needed to install it." << std::endl;
             return kUpdateOfferedOlderExitCode;
         case UpdateVerdict::Unreadable:
-            std::cerr << "hsm-agent: --update: cannot compare the versions: the server offers '" << offered.version
-                      << "', this agent is " HSM_AGENT_VERSION " (both must be x.y.z)." << std::endl;
-            return 1;
+            return Refuse("cannot compare the versions: the server offers '" + offered.version +
+                          "', this agent is " HSM_AGENT_VERSION " (both must be x.y.z).");
         case UpdateVerdict::Install:
             break;
         }

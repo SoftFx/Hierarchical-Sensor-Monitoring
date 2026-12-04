@@ -212,13 +212,19 @@ for eval setups) and compare its version with `HSM_AGENT_VERSION`, major, then m
   service, waits for the health gate, prints the result and returns (`src/agent/src/apply_update.cpp`).
   It goes as far as the swap when the server's version is newer, or older with `--allow-downgrade` (a
   bad release taken back: the server is pointed at the older agent release first):
-  1. The service is the one the swap reaches. The binary the SCM holds for `HSMAgent`, without the
-     quotes and the arguments (`ExeOfServiceBinaryPath`), must be
+  1. The service is the one the swap reaches. The binary registered for `HSMAgent` must be
      `%ProgramFiles%\HSM Agent\hsm-agent.exe`: the same path, or the same file (`SameFile`: a short
-     name, a link). A service registered from another folder would go on running its own binary and
-     the health gate would pass on it, so such a registration is refused with exit 1 before anything
-     is downloaded. The message points at the install script, which installs the agent into
-     `%ProgramFiles%\HSM Agent` and registers the service there.
+     name, a link). The binary of a registration is found the way Windows finds it when the
+     service starts (`ExeOfServiceBinaryPath`): what is between the quotes when it is quoted;
+     otherwise the first piece of the text that names a file, the shortest first, a folder not
+     counting. `.exe` is added to a name without an extension, as Windows adds it. A registration
+     that is not fully qualified — a bare name, a path without its drive — is found through the
+     search path of the service's own account and is never taken for the installed exe
+     (`ServiceBinaryIs`, the one decision of the check). A service registered from another folder
+     would go on running its own binary and the health gate would pass on it, so such a
+     registration is refused with exit 1 before anything is downloaded. The message points at the
+     install script, which installs the agent into `%ProgramFiles%\HSM Agent` and registers the
+     service there.
   2. Download `GET /api/agent/exe` with the `Key` header, verify the SHA-256 against the manifest's,
      stage the file as `%ProgramFiles%\HSM Agent\hsm-agent.new.exe`. A mismatch installs nothing.
   3. Stop the service through the SCM (`SERVICE_CONTROL_STOP`, the same graceful `RequestStop()` the
@@ -433,11 +439,19 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
     creates no `logs\` behind it. With `logs\` planted as a junction, the data dir is still hardened
     and `logs\` is refused. Each time the target's owner + DACL (SDDL) stay unchanged.
 - Windows-only test of the update's service check (#2026, same exe):
-  `agent_service_binary_path_names_the_exe`. `ExeOfServiceBinaryPath` on what the installer writes
-  (a quoted path with spaces), on a quoted path with arguments after it, on an unquoted one with a
-  mixed-case extension, and on a quote that is never closed. `SameFile` on one file spelled with a
-  dot segment, through the parent folder and with the folder's short name, and on another file and
-  a missing one.
+  `agent_service_binary_path_names_the_exe`, its answers checked against what `CreateProcess`
+  starts for the same text. `ExeOfServiceBinaryPath` on what the installer writes (a quoted path
+  with spaces), on a quoted path with arguments after it, on a quote that is never closed, and on a
+  quoted name without its extension; on unquoted text against real files — with arguments, without
+  the extension, in a folder whose own name holds `.exe`, with spaces, with a shorter `Program.exe`
+  file next to it that Windows starts instead and with that name as a folder, which it skips; and on
+  a registration that names no file or gives a bare name. `SameFile` on one file spelled with a dot
+  segment, through the parent folder and with the folder's short name, and on another file and a
+  missing one. `ServiceBinaryIs`, the decision of `--update`: the installed exe in quotes, with
+  arguments, unquoted, without its extension and with forward slashes is accepted, and another file
+  of the same folder is not; a bare name, a bare name in quotes and a path without its drive are
+  not either, with the current folder holding the installed exe — as it does when `--update` is
+  run from the install folder.
 - **CI build lane (W8):** `.github/workflows/agent-windows-build.yml` — windows-latest, vcpkg curl,
   configures + builds `src/agent` Release with warnings-as-errors, runs the config `ctest`, and uploads
   the bundle payload (`hsm-agent.exe` + `config.json` template + `install-hsmagent-service.cmd`/`uninstall-hsmagent-service.cmd`) as an

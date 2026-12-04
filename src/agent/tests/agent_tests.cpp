@@ -1211,25 +1211,22 @@ namespace
     // #2026: --update replaces %ProgramFiles%\HSM Agent\hsm-agent.exe, so the HSMAgent service
     // must be the binary registered there. A service installed from another folder would go on
     // running its own exe while the health gate passed on it, and the update would be reported a
-    // success that never reached the service. The registered path is read the way the SCM holds
-    // it (quotes, arguments), and compared by file identity so that another spelling of the same
-    // file is not mistaken for another file.
+    // success that never reached the service. The registered path is resolved the way Windows
+    // starts the service (quotes, arguments, a path left unquoted), and compared by file identity
+    // so that another spelling of the same file is not mistaken for another file. What --update
+    // asks of it is ServiceBinaryIs; these are its parts and its answers, checked against what
+    // CreateProcess starts for the same text.
     void ServiceBinaryPathNamesTheExe()
     {
         using hsm::agent::ExeOfServiceBinaryPath;
         using hsm::agent::SameFile;
 
-        Check(ExeOfServiceBinaryPath(L"\"C:\\Program Files\\HSM Agent\\hsm-agent.exe\"") == std::wstring(L"C:\\Program Files\\HSM Agent\\hsm-agent.exe"),
+        Check(ExeOfServiceBinaryPath(L"\"C:\\Program Files\\HSM Agent\\hsm-agent.exe\"") == L"C:\\Program Files\\HSM Agent\\hsm-agent.exe",
               "the installer quotes a path with spaces");
-        Check(ExeOfServiceBinaryPath(L"\"D:\\Agents\\hsm-agent.exe\" --service") == std::wstring(L"D:\\Agents\\hsm-agent.exe"),
+        Check(ExeOfServiceBinaryPath(L"\"D:\\Agents\\hsm-agent.exe\" --service") == L"D:\\Agents\\hsm-agent.exe",
               "the arguments after a quoted exe are not part of it");
-        Check(ExeOfServiceBinaryPath(L"C:\\Agent\\hsm-agent.exe --service") == std::wstring(L"C:\\Agent\\hsm-agent.exe"),
-              "the arguments after an unquoted exe are not part of it");
-        Check(ExeOfServiceBinaryPath(L"c:\\agent\\HSM-AGENT.EXE -Service") == std::wstring(L"c:\\agent\\HSM-AGENT.EXE"),
-              "the extension is found whatever its case, and the spelling is kept as registered");
-        Check(ExeOfServiceBinaryPath(L"\"C:\\Program Files\\HSM Agent\\hsm-agent.exe") == std::wstring(L"C:\\Program Files\\HSM Agent\\hsm-agent.exe"),
+        Check(ExeOfServiceBinaryPath(L"\"C:\\Program Files\\HSM Agent\\hsm-agent.exe") == L"C:\\Program Files\\HSM Agent\\hsm-agent.exe",
               "a quote that is never closed");
-        Check(ExeOfServiceBinaryPath(L"C:\\Agent\\probe") == std::wstring(L"C:\\Agent\\probe"), "no extension: the whole path");
 
         const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("hsm_agent_same_file_" + std::to_string(GetCurrentProcessId()));
         std::error_code ec;
@@ -1239,6 +1236,49 @@ namespace
         const std::filesystem::path other = dir / "other.exe";
         WriteFileBytes(file, "one");
         WriteFileBytes(other, "two");
+
+        // Unquoted: Windows starts the first piece of the text that names a file, so the files are real.
+        Check(ExeOfServiceBinaryPath(file.wstring() + L" --service") == file.wstring(),
+              "the arguments after an unquoted exe are not part of it");
+        Check(ExeOfServiceBinaryPath((dir / "hsm-agent").wstring() + L" --service") == file.wstring(),
+              "an unquoted exe without its extension");
+        Check(ExeOfServiceBinaryPath((dir / "HSM-AGENT.EXE").wstring() + L" -Service") == (dir / "HSM-AGENT.EXE").wstring(),
+              "the file is found whatever the case, and the spelling is kept as registered");
+        const std::wstring missing = (dir / "missing").wstring() + L" --service";
+        Check(ExeOfServiceBinaryPath(missing) == missing, "a registration that names no file is handed back as it is");
+
+        // A folder of the path with ".exe" in its own name.
+        const std::filesystem::path nested = dir / "tools.exe.x";
+        std::filesystem::create_directories(nested, ec);
+        const std::filesystem::path nested_file = nested / "hsm-agent.exe";
+        WriteFileBytes(nested_file, "one");
+        Check(ExeOfServiceBinaryPath(nested_file.wstring() + L" -Service") == nested_file.wstring(),
+              "an unquoted path is not cut at a \".exe\" inside a folder name");
+
+        // Unquoted with spaces: the first piece that names a file is started, the shortest first.
+        const std::filesystem::path spaced = dir / "Program Files" / "HSM Agent";
+        std::filesystem::create_directories(spaced, ec);
+        const std::filesystem::path spaced_file = spaced / "hsm-agent.exe";
+        WriteFileBytes(spaced_file, "one");
+        Check(ExeOfServiceBinaryPath(spaced_file.wstring()) == spaced_file.wstring(),
+              "an unquoted path with spaces, with nothing shorter in the way");
+        const std::filesystem::path rogue = dir / "Program.exe";
+        WriteFileBytes(rogue, "three");
+        Check(ExeOfServiceBinaryPath(spaced_file.wstring()) == rogue.wstring(),
+              "a \"Program.exe\" next to it is what Windows starts: it is the one named");
+
+        // A folder named like a shorter piece is not a file: Windows skips it.
+        std::filesystem::remove(rogue);
+        std::filesystem::create_directory(rogue, ec);
+        Check(ExeOfServiceBinaryPath(spaced_file.wstring()) == spaced_file.wstring(), "a folder named like a shorter piece does not stop the search");
+        const std::wstring folder_only = rogue.wstring() + L" x.exe";
+        Check(ExeOfServiceBinaryPath(folder_only) == folder_only, "a folder names no file");
+        std::filesystem::remove(rogue);
+
+        Check(ExeOfServiceBinaryPath(L"\"" + (dir / "hsm-agent").wstring() + L"\" --service") == file.wstring(),
+              "a quoted name without its extension: .exe is added, as Windows adds it");
+        Check(ExeOfServiceBinaryPath(L"hsm-agent.exe --service") == L"hsm-agent.exe --service",
+              "a bare name is not looked up here, whatever the current folder holds");
 
         const auto same = [&](const std::filesystem::path& spelling, const std::string& what) {
             Check(SameFile(file.wstring(), spelling.wstring()), what);
@@ -1253,10 +1293,37 @@ namespace
         wchar_t short_path[MAX_PATH] = {};
         if (GetShortPathNameW(dir.c_str(), short_path, MAX_PATH) > 0 && std::wstring(short_path) != dir.wstring())
             same(std::filesystem::path(short_path) / "hsm-agent.exe", "the short name of the folder names the same file");
+        else
+            std::cout << "skipped: the temp folder's volume has no 8.3 names\n";
 
         Check(!SameFile(file.wstring(), other.wstring()), "another file is not the same");
         Check(!SameFile(file.wstring(), (dir / "missing.exe").wstring()), "a missing file is not the same as anything");
         Check(!SameFile((dir / "missing.exe").wstring(), (dir / "missing.exe").wstring()), "not even as itself");
+
+        // The decision of --update: is the service registered with the installed exe, `file`?
+        using hsm::agent::ServiceBinaryIs;
+        Check(ServiceBinaryIs(L"\"" + file.wstring() + L"\"", file.wstring()), "the same path in quotes");
+        Check(ServiceBinaryIs(L"\"" + file.wstring() + L"\" --service", file.wstring()), "with arguments after it");
+        Check(ServiceBinaryIs(file.wstring() + L" --service", file.wstring()), "unquoted, with arguments");
+        Check(ServiceBinaryIs(L"\"" + (dir / "hsm-agent").wstring() + L"\" --service", file.wstring()), "without the extension");
+        std::wstring slashed = file.wstring();
+        for (auto& c : slashed)
+            if (c == L'\\')
+                c = L'/';
+        Check(ServiceBinaryIs(L"\"" + slashed + L"\"", file.wstring()), "with forward slashes");
+        Check(!ServiceBinaryIs(L"\"" + other.wstring() + L"\" --service", file.wstring()),
+              "another file of the same folder: it is that one the service runs");
+
+        // Not fully qualified: the service finds it through the search path of its own account. The
+        // current folder holds the installed exe here, as it does when --update is run from it.
+        wchar_t previous_directory[MAX_PATH] = {};
+        const DWORD previous_length = GetCurrentDirectoryW(MAX_PATH, previous_directory);
+        SetCurrentDirectoryW(dir.c_str());
+        Check(!ServiceBinaryIs(L"hsm-agent.exe --service", file.wstring()), "a bare name is never the installed exe");
+        Check(!ServiceBinaryIs(L"\"hsm-agent.exe\"", file.wstring()), "not in quotes either");
+        Check(!ServiceBinaryIs(file.wstring().substr(2), file.wstring()), "not a path without its drive");
+        if (previous_length != 0 && previous_length < MAX_PATH)
+            SetCurrentDirectoryW(previous_directory);
 
         std::filesystem::remove_all(dir, ec);
     }
