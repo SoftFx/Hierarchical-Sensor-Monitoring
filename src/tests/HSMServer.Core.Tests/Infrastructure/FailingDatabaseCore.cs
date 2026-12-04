@@ -4,6 +4,7 @@ using HSMCommon.Model;
 using HSMCommon.TaskResult;
 using HSMDatabase.AccessManager;
 using HSMDatabase.AccessManager.DatabaseEntities;
+using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
 using HSMDatabase.AccessManager.DatabaseSettings;
 using HSMServer.Core.DataLayer;
 
@@ -234,6 +235,69 @@ namespace HSMServer.Core.Tests.Infrastructure
                 throw new InvalidOperationException("Simulated DB failure for a dump password removal");
 
             _inner.RemoveDumpPasswords(productId);
+        }
+
+        // Optional injection point for the writes of the product-logs model (#2037): the name of the write.
+        public Func<string, bool> ShouldFailProductLogsOp { get; set; }
+
+        private void FailProductLogs(string op)
+        {
+            if (ShouldFailProductLogsOp?.Invoke(op) == true)
+                throw new InvalidOperationException($"Simulated DB failure for {op}");
+        }
+
+        public ProductLogsRows<ProductLogsEntity> GetAllProductLogs() => _inner.GetAllProductLogs();
+
+        public void PutProductLogs(ProductLogsEntity entity)
+        {
+            FailProductLogs(nameof(PutProductLogs));
+            _inner.PutProductLogs(entity);
+        }
+
+        public void RemoveProductLogs(Guid productId)
+        {
+            FailProductLogs(nameof(RemoveProductLogs));
+            _inner.RemoveProductLogs(productId);
+        }
+
+        public ProductLogsRows<LogProductTypeEntity> GetAllLogProductTypes() => _inner.GetAllLogProductTypes();
+
+        public void PutLogProductType(LogProductTypeEntity entity)
+        {
+            FailProductLogs(nameof(PutLogProductType));
+            _inner.PutLogProductType(entity);
+        }
+
+        public void RemoveLogProductType(string name)
+        {
+            FailProductLogs(nameof(RemoveLogProductType));
+            _inner.RemoveLogProductType(name);
+        }
+
+        public LogSettingsEntity GetLogSettings()
+        {
+            FailProductLogs(nameof(GetLogSettings));
+            return _inner.GetLogSettings();
+        }
+
+        public void PutLogSettings(LogSettingsEntity entity)
+        {
+            FailProductLogs(nameof(PutLogSettings));
+            _inner.PutLogSettings(entity);
+        }
+
+        public ProductLogsRows<FolderLogTenantEntity> GetAllFolderLogTenants() => _inner.GetAllFolderLogTenants();
+
+        public void PutFolderLogTenant(FolderLogTenantEntity entity)
+        {
+            FailProductLogs(nameof(PutFolderLogTenant));
+            _inner.PutFolderLogTenant(entity);
+        }
+
+        public void RemoveFolderLogTenant(Guid folderId)
+        {
+            FailProductLogs(nameof(RemoveFolderLogTenant));
+            _inner.RemoveFolderLogTenant(folderId);
         }
 
         // Optional injection point for sensor entity update failures, used to
