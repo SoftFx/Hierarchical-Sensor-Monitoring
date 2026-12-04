@@ -523,6 +523,26 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   lane (`agent-release.yml`) runs the identical smoke step. The exe is also staged into the server
   image by `server-build.yml` (copied into `wwwroot/agent/` before publish) so the download serves a
   real bundle.
+- **Manual scenario of the update's service path (#2026, #2033):** `scripts/agent-update-smoke.ps1`,
+  by hand, from an elevated PowerShell on a machine with the build installed and a test server (one
+  that no other agent uses) offering a newer version — the stop / swap / start / health gate /
+  rollback sequence works on the real `HSMAgent` service and has no automated test. The server
+  answers `GET /api/agent/version` and `GET /api/agent/exe` from `wwwroot/agent/hsm-agent.exe` and
+  `version.txt`, read at every request, so staging is replacing two files.
+  - `-Scenario Update -NewExe <the staged file>`: exit 0, the installed binary byte-identical to the
+    staged one (SHA-256), the service as it was before — running, or stopped again after the gate.
+    `hsm-agent.old.exe` stays until the next start of the service.
+  - `-Scenario Rollback`: the server stages a program that is no service (`whoami.exe` will do) as a
+    newer version. Exit 2, the previous binary back by its SHA-256 and running when it ran before.
+  Each run first sees that a copy of the exe is refused and that `--check-update` answers 10, then
+  reports, never repairs. It was checked without elevation against a stubbed service and command: a
+  faithful outcome passes, a broken one (another binary, the service left stopped, a leftover
+  `.old.exe` / `.new.exe`, another exit code) fails. The elevated run is the manual step. Not
+  covered: the outcomes that end in exit 1 after the swap (`LeftRunning`, a previous binary that
+  cannot be put back, an interrupted swap) and the two refusals before the download (a service
+  registered from another folder, a disabled service). Open, for a run to show: after a rollback on
+  a service that was stopped before, the refused version has died, and the SCM's recovery action
+  (restart a minute after a failure) may start the service again.
 - Live E2E mirrors the already-proven collector recipe (#1166): against a Dockerized
   `hsmonitoring/hierarchical_sensor_monitoring:latest`, the host sensors land in the tree under
   `<computer>/.computer/...` for the key's product. In HTTP mode `SentCount()` stays 0 (in-memory
