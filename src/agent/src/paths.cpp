@@ -7,7 +7,9 @@
 
 #include "agent/dir_acl.hpp"
 
+#include <algorithm>
 #include <cstdlib>
+#include <cwctype>
 #include <fstream>
 #include <sstream>
 
@@ -104,5 +106,43 @@ namespace hsm::agent
     std::wstring OldExePath()
     {
         return ProgramFilesAgentDir() + L"\\hsm-agent.old.exe";
+    }
+
+    std::wstring ExeOfServiceBinaryPath(const std::wstring& binary_path)
+    {
+        if (!binary_path.empty() && binary_path.front() == L'"')
+        {
+            const auto end = binary_path.find(L'"', 1);
+            return binary_path.substr(1, end == std::wstring::npos ? std::wstring::npos : end - 1);
+        }
+
+        // Unquoted: whatever follows the exe is read as arguments. The exe ends at the extension.
+        std::wstring lowered = binary_path;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+        const auto extension = lowered.find(L".exe");
+        return binary_path.substr(0, extension == std::wstring::npos ? std::wstring::npos : extension + 4);
+    }
+
+    bool SameFile(const std::wstring& a, const std::wstring& b)
+    {
+        BY_HANDLE_FILE_INFORMATION info[2] = {};
+        const std::wstring* const paths[2] = { &a, &b };
+        for (int i = 0; i < 2; ++i)
+        {
+            // Attributes only, sharing everything: this does not disturb a running service binary.
+            HANDLE file = CreateFileW(paths[i]->c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE)
+                return false;
+
+            const BOOL read = GetFileInformationByHandle(file, &info[i]);
+            CloseHandle(file);
+            if (!read)
+                return false;
+        }
+
+        return info[0].dwVolumeSerialNumber == info[1].dwVolumeSerialNumber &&
+               info[0].nFileIndexHigh == info[1].nFileIndexHigh &&
+               info[0].nFileIndexLow == info[1].nFileIndexLow;
     }
 } // namespace hsm::agent

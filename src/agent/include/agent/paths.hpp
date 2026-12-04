@@ -47,4 +47,16 @@ namespace hsm::agent
 
     /// `%ProgramFiles%\HSM Agent\hsm-agent.old.exe` — the previous binary kept until health gate.
     std::wstring OldExePath();
+
+    // --- The binary the HSMAgent service was registered with (#2026) --------------------------------
+
+    /// The exe in the binary path the SCM holds for a service: without the quotes the installer
+    /// puts around a path with spaces, and without the arguments after the exe. An unquoted path
+    /// ends at the first `.exe`, whatever its case.
+    std::wstring ExeOfServiceBinaryPath(const std::wstring& binary_path);
+
+    /// True when two paths name the same file: the volume and the file id of the opened files
+    /// agree, so another spelling of it (a short name, a link, another case) is not taken for
+    /// another file. False when either path cannot be opened.
+    bool SameFile(const std::wstring& a, const std::wstring& b);
 } // namespace hsm::agent

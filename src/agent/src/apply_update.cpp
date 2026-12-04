@@ -8,12 +8,15 @@
 // GET /api/agent/version and compare its version with HSM_AGENT_VERSION (JudgeUpdate).
 //
 // --check-update prints the two versions and exits. --update goes on, in this very process:
-//   1. Download GET /api/agent/exe (Key header), verify the SHA-256 against the manifest, stage
+//   1. Make sure the HSMAgent service is registered with %ProgramFiles%\HSM Agent\hsm-agent.exe,
+//      the file the swap replaces. A service registered with another binary (installed by hand
+//      from another folder) would go on running that one: --update refuses, nothing is changed.
+//   2. Download GET /api/agent/exe (Key header), verify the SHA-256 against the manifest, stage
 //      the file as hsm-agent.new.exe.
-//   2. Stop the HSMAgent service through the SCM; wait up to 60 s for STOPPED.
-//   3. MoveFileEx: hsm-agent.exe → hsm-agent.old.exe   (rename, not delete; rollback target)
-//   4. MoveFileEx: hsm-agent.new.exe → hsm-agent.exe    (atomic rename)
-//   5. StartService; health gate: poll the status for up to 30 s, and if the service does not
+//   3. Stop the HSMAgent service through the SCM; wait up to 60 s for STOPPED.
+//   4. MoveFileEx: hsm-agent.exe → hsm-agent.old.exe   (rename, not delete; rollback target)
+//   5. MoveFileEx: hsm-agent.new.exe → hsm-agent.exe    (atomic rename)
+//   6. StartService; health gate: poll the status for up to 30 s, and if the service does not
 //      reach RUNNING, stop it, roll back and start the old version again.
 //
 // This process is usually the installed binary itself, so the swap renames a running image
@@ -67,7 +70,8 @@ namespace hsm::agent
         //
         // What --update does to the binary and the service is written to the Application Event Log
         // (source HSMAgent) as well as to the console: the trail of the updates made to a machine.
-        // --check-update changes nothing and writes to the console only.
+        // What changes nothing — the whole of --check-update, and --update until its download
+        // starts — is reported on the console only.
 
         EventLogSink& EventLog()
         {
@@ -135,6 +139,35 @@ namespace hsm::agent
         bool StartAgent(SC_HANDLE svc)
         {
             return StartServiceW(svc, 0, nullptr) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING;
+        }
+
+        // The binary path the service was registered with, the way the SCM holds it (quotes and
+        // arguments included). False when it cannot be read.
+        bool ReadServiceBinaryPath(SC_HANDLE svc, std::wstring& path)
+        {
+            DWORD needed = 0;
+            if (!QueryServiceConfigW(svc, nullptr, 0, &needed))
+                return false;
+
+            std::vector<BYTE> buffer(needed);
+            auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
+            if (!QueryServiceConfigW(svc, config, needed, &needed) || config->lpBinaryPathName == nullptr)
+                return false;
+
+            path = config->lpBinaryPathName;
+            return true;
+        }
+
+        // The path absolute, with the slashes and the dot segments normalized.
+        std::wstring FullPath(const std::wstring& path)
+        {
+            const DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+            std::wstring full(needed, L'\0');
+            const DWORD written = needed == 0 ? 0 : GetFullPathNameW(path.c_str(), needed, full.data(), nullptr);
+            if (written == 0 || written >= needed)
+                return path;
+            full.resize(written);
+            return full;
         }
 
         // ---- Config and manifest ---------------------------------------------------------------------
@@ -260,7 +293,7 @@ namespace hsm::agent
             return LoadConfig(config_path, config, error) && FetchOffered(config, offered, error);
         }
 
-        // ---- Download and stage (step 1) -------------------------------------------------------------
+        // ---- Download and stage (step 2) -------------------------------------------------------------
 
         std::string Sha256File(const std::wstring& path)
         {
@@ -445,28 +478,51 @@ namespace hsm::agent
             const std::wstring new_exe = NewExePath();
             const std::wstring old_exe = OldExePath();
 
-            // --- Step 1: download, verify, stage --------------------------------------------------
-            if (!Stage(config, offered, new_exe))
-                return 1;
-
             ServiceHandles service;
             service.scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
             if (service.scm == nullptr)
             {
                 const DWORD code = GetLastError();
-                LogErr("update: cannot open the service control manager (error " + std::to_string(code) + "): nothing is changed");
-                return Aborted(new_exe);
+                std::cerr << "hsm-agent: --update: cannot open the service control manager (error " << std::to_string(code)
+                          << "); nothing is changed" << std::endl;
+                return 1;
             }
 
-            service.svc = OpenServiceW(service.scm, kServiceName, SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
+            service.svc = OpenServiceW(service.scm, kServiceName, SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
             if (service.svc == nullptr)
             {
                 const DWORD code = GetLastError();
-                LogErr("update: cannot open the HSMAgent service (error " + std::to_string(code) + "): nothing is changed");
-                return Aborted(new_exe);
+                std::cerr << "hsm-agent: --update: cannot open the HSMAgent service (error " << std::to_string(code)
+                          << "); nothing is changed" << std::endl;
+                return 1;
             }
 
-            // --- Step 2: stop the service ---------------------------------------------------------
+            // The swap replaces install_exe. A service registered with another binary (a manual
+            // install from another folder) would go on running that one, and the health gate would
+            // pass on it: the update would be reported a success that never reached the service.
+            std::wstring registered;
+            if (!ReadServiceBinaryPath(service.svc, registered))
+            {
+                const DWORD code = GetLastError();
+                std::cerr << "hsm-agent: --update: cannot read the binary the HSMAgent service is registered with (error "
+                          << std::to_string(code) << "); nothing is changed" << std::endl;
+                return 1;
+            }
+            const std::wstring registered_exe = ExeOfServiceBinaryPath(registered);
+            if (_wcsicmp(FullPath(registered_exe).c_str(), FullPath(install_exe).c_str()) != 0 && !SameFile(registered_exe, install_exe))
+            {
+                std::wcerr << L"hsm-agent: --update: the HSMAgent service is registered with the binary " << registered
+                           << L", not with " << install_exe << L", the one --update replaces; nothing is changed." << std::endl;
+                std::wcerr << L"hsm-agent: --update: run the install script of a downloaded bundle instead: it installs the agent in"
+                           << L" " << ProgramFilesAgentDir() << L" and registers the service there, and --update works from then on." << std::endl;
+                return 1;
+            }
+
+            // --- Step 2: download, verify, stage --------------------------------------------------
+            if (!Stage(config, offered, new_exe))
+                return 1;
+
+            // --- Step 3: stop the service ---------------------------------------------------------
             // A service that was running must be running again if the swap fails; one that was
             // stopped stays stopped.
             const bool was_running = ServiceState(service.svc) != SERVICE_STOPPED;
@@ -500,7 +556,7 @@ namespace hsm::agent
             if (was_running)
                 Log("update: the HSMAgent service is stopped");
 
-            // --- Steps 3 and 4: the rename dance ---------------------------------------------------
+            // --- Steps 4 and 5: the rename dance ---------------------------------------------------
             // Rename, never delete: this process is usually the installed binary itself, which
             // Windows lets be renamed but not removed while it runs.
             DeleteFileW(old_exe.c_str()); // a stale .old of an earlier update
@@ -528,7 +584,7 @@ namespace hsm::agent
 
             Log("update: binary swapped");
 
-            // --- Step 5: start and the health gate --------------------------------------------------
+            // --- Step 6: start and the health gate --------------------------------------------------
             if (!StartAgent(service.svc))
             {
                 const DWORD code = GetLastError();

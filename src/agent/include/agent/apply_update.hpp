@@ -26,9 +26,11 @@ namespace hsm::agent
     /// `--update`: the same comparison, then — for a newer version, or any version with
     /// `allow_downgrade` — download the binary, verify its SHA-256, stop the HSMAgent service, swap
     /// the binaries, start the service and wait for it to reach RUNNING (rolling back when it does
-    /// not). Exit codes: 0 updated or already up to date, 11 the server offers an older version and
-    /// `--allow-downgrade` was not given, 2 the new version did not pass the health gate and was
-    /// rolled back, 1 any other error, the agent untouched.
+    /// not). It replaces `%ProgramFiles%\HSM Agent\hsm-agent.exe` and refuses (exit 1, nothing
+    /// changed) when the service is registered with another binary: the service would go on
+    /// running that one. Exit codes: 0 updated or already up to date, 11 the server offers an older
+    /// version and `--allow-downgrade` was not given, 2 the new version did not pass the health gate
+    /// and was rolled back, 1 any other error, the agent untouched.
     int RunUpdate(const std::wstring& config_path, bool allow_downgrade);
 
     /// Entry point of the `--restart-service` detached helper. Waits up to 60 s for the HSMAgent

@@ -1207,6 +1207,59 @@ namespace
         if (ec)
             std::cerr << "  note: could not remove scratch dir " << root.string() << ": " << ec.message() << '\n';
     }
+
+    // #2026: --update replaces %ProgramFiles%\HSM Agent\hsm-agent.exe, so the HSMAgent service
+    // must be the binary registered there. A service installed from another folder would go on
+    // running its own exe while the health gate passed on it, and the update would be reported a
+    // success that never reached the service. The registered path is read the way the SCM holds
+    // it (quotes, arguments), and compared by file identity so that another spelling of the same
+    // file is not mistaken for another file.
+    void ServiceBinaryPathNamesTheExe()
+    {
+        using hsm::agent::ExeOfServiceBinaryPath;
+        using hsm::agent::SameFile;
+
+        Check(ExeOfServiceBinaryPath(L"\"C:\\Program Files\\HSM Agent\\hsm-agent.exe\"") == std::wstring(L"C:\\Program Files\\HSM Agent\\hsm-agent.exe"),
+              "the installer quotes a path with spaces");
+        Check(ExeOfServiceBinaryPath(L"\"D:\\Agents\\hsm-agent.exe\" --service") == std::wstring(L"D:\\Agents\\hsm-agent.exe"),
+              "the arguments after a quoted exe are not part of it");
+        Check(ExeOfServiceBinaryPath(L"C:\\Agent\\hsm-agent.exe --service") == std::wstring(L"C:\\Agent\\hsm-agent.exe"),
+              "the arguments after an unquoted exe are not part of it");
+        Check(ExeOfServiceBinaryPath(L"c:\\agent\\HSM-AGENT.EXE -Service") == std::wstring(L"c:\\agent\\HSM-AGENT.EXE"),
+              "the extension is found whatever its case, and the spelling is kept as registered");
+        Check(ExeOfServiceBinaryPath(L"\"C:\\Program Files\\HSM Agent\\hsm-agent.exe") == std::wstring(L"C:\\Program Files\\HSM Agent\\hsm-agent.exe"),
+              "a quote that is never closed");
+        Check(ExeOfServiceBinaryPath(L"C:\\Agent\\probe") == std::wstring(L"C:\\Agent\\probe"), "no extension: the whole path");
+
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("hsm_agent_same_file_" + std::to_string(GetCurrentProcessId()));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        const std::filesystem::path file = dir / "hsm-agent.exe";
+        const std::filesystem::path other = dir / "other.exe";
+        WriteFileBytes(file, "one");
+        WriteFileBytes(other, "two");
+
+        const auto same = [&](const std::filesystem::path& spelling, const std::string& what) {
+            Check(SameFile(file.wstring(), spelling.wstring()), what);
+            Check(SameFile(spelling.wstring(), file.wstring()), what + " (the other way round)");
+        };
+
+        same(file, "a file is the same as itself");
+        same(dir / "." / "hsm-agent.exe", "a dot segment is not another file");
+        same(dir / L".." / dir.filename() / "hsm-agent.exe", "a path through the parent folder is the same file");
+
+        // The 8.3 name of the folder, on a volume that has them.
+        wchar_t short_path[MAX_PATH] = {};
+        if (GetShortPathNameW(dir.c_str(), short_path, MAX_PATH) > 0 && std::wstring(short_path) != dir.wstring())
+            same(std::filesystem::path(short_path) / "hsm-agent.exe", "the short name of the folder names the same file");
+
+        Check(!SameFile(file.wstring(), other.wstring()), "another file is not the same");
+        Check(!SameFile(file.wstring(), (dir / "missing.exe").wstring()), "a missing file is not the same as anything");
+        Check(!SameFile((dir / "missing.exe").wstring(), (dir / "missing.exe").wstring()), "not even as itself");
+
+        std::filesystem::remove_all(dir, ec);
+    }
 #endif // _WIN32
 
     const std::map<std::string, std::function<void()>>& Tests()
@@ -1239,6 +1292,7 @@ namespace
             { "agent_dir_acl_admin_reads_and_rewrites_config", DirAclAdminReadsAndRewritesConfig },
             { "agent_config_rewrite_replaces_planted_temp_file", ConfigRewriteReplacesPlantedTempFile },
             { "agent_dir_acl_refuses_reparse_points", DirAclRefusesReparsePoints },
+            { "agent_service_binary_path_names_the_exe", ServiceBinaryPathNamesTheExe },
 #endif
         };
         return tests;

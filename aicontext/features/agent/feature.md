@@ -210,16 +210,23 @@ for eval setups) and compare its version with `HSM_AGENT_VERSION`, major, then m
   the Event Log: an inventory run must not show up as errors in the Windows Error Logs.
 - **`--update`** is synchronous: the process itself stops the service, swaps the file, starts the
   service, waits for the health gate, prints the result and returns (`src/agent/src/apply_update.cpp`).
-  1. The server's version is newer, or older with `--allow-downgrade` (a bad release taken back: the
-     server is pointed at the older agent release first): download `GET /api/agent/exe` with the
-     `Key` header, verify the SHA-256 against the manifest's, stage the file as
-     `%ProgramFiles%\HSM Agent\hsm-agent.new.exe`. A mismatch installs nothing.
-  2. Stop the service through the SCM (`SERVICE_CONTROL_STOP`, the same graceful `RequestStop()` the
+  It goes as far as the swap when the server's version is newer, or older with `--allow-downgrade` (a
+  bad release taken back: the server is pointed at the older agent release first):
+  1. The service is the one the swap reaches. The binary the SCM holds for `HSMAgent`, without the
+     quotes and the arguments (`ExeOfServiceBinaryPath`), must be
+     `%ProgramFiles%\HSM Agent\hsm-agent.exe`: the same path, or the same file (`SameFile`: a short
+     name, a link). A service registered from another folder would go on running its own binary and
+     the health gate would pass on it, so such a registration is refused with exit 1 before anything
+     is downloaded. The message points at the install script, which installs the agent into
+     `%ProgramFiles%\HSM Agent` and registers the service there.
+  2. Download `GET /api/agent/exe` with the `Key` header, verify the SHA-256 against the manifest's,
+     stage the file as `%ProgramFiles%\HSM Agent\hsm-agent.new.exe`. A mismatch installs nothing.
+  3. Stop the service through the SCM (`SERVICE_CONTROL_STOP`, the same graceful `RequestStop()` the
      agent always had) and wait for `STOPPED`, at most 60 s.
-  3. Rename `hsm-agent.exe` to `hsm-agent.old.exe`, then `hsm-agent.new.exe` to `hsm-agent.exe`.
+  4. Rename `hsm-agent.exe` to `hsm-agent.old.exe`, then `hsm-agent.new.exe` to `hsm-agent.exe`.
      Renames, never deletes: the command usually runs the installed binary itself, which Windows
      lets be renamed but not removed while it runs.
-  4. Start the service and wait 30 s for `SERVICE_RUNNING` (the health gate). If it does not get
+  5. Start the service and wait 30 s for `SERVICE_RUNNING` (the health gate). If it does not get
      there, stop it, put the old binary back and start it again.
 
 The server's version equal to the installed one is "already up to date": nothing is changed. An
@@ -425,6 +432,12 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
     error. `EnsureDirectories` with the data dir planted as a junction reports that one error and
     creates no `logs\` behind it. With `logs\` planted as a junction, the data dir is still hardened
     and `logs\` is refused. Each time the target's owner + DACL (SDDL) stay unchanged.
+- Windows-only test of the update's service check (#2026, same exe):
+  `agent_service_binary_path_names_the_exe`. `ExeOfServiceBinaryPath` on what the installer writes
+  (a quoted path with spaces), on a quoted path with arguments after it, on an unquoted one with a
+  mixed-case extension, and on a quote that is never closed. `SameFile` on one file spelled with a
+  dot segment, through the parent folder and with the folder's short name, and on another file and
+  a missing one.
 - **CI build lane (W8):** `.github/workflows/agent-windows-build.yml` — windows-latest, vcpkg curl,
   configures + builds `src/agent` Release with warnings-as-errors, runs the config `ctest`, and uploads
   the bundle payload (`hsm-agent.exe` + `config.json` template + `install-hsmagent-service.cmd`/`uninstall-hsmagent-service.cmd`) as an

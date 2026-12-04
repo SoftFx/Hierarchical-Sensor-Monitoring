@@ -76,6 +76,10 @@ Remoting or an orchestrator):
 - **`--update`** downloads the version the server offers when it is newer, stops the service, replaces
   the exe, starts the service again and waits until it is running. If the new version does not come
   up, the previous one is put back and started. `--config <path>` selects the config as in every mode.
+  It replaces `%ProgramFiles%\HSM Agent\hsm-agent.exe`, so it refuses (exit 1, nothing changed) when
+  the `HSMAgent` service was installed from another folder: run the install script of a downloaded
+  bundle instead. It installs the agent into `%ProgramFiles%\HSM Agent` and registers the service
+  there, and `--update` works from then on.
 - The same version is "already up to date". An **older** version is installed only with
   `--update --allow-downgrade` (to take back a bad release: point the server at the older agent release
   first).
