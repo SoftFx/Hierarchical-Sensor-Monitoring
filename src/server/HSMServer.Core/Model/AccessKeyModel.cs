@@ -11,7 +11,15 @@ namespace HSMServer.Core.Model
         CanSendSensorData = 1,
         CanAddNodes = 2,
         CanAddSensors = 4,
-        CanReadSensorData = 8
+        CanReadSensorData = 8,
+
+        // May ship the product's logs: the agent holding the key gets the host log configuration
+        // and what it needs to write to the log store (#2037). Granted by administrators only and
+        // never part of FullPermissions: a new default key does not send logs until an
+        // administrator (or the agent's shipping switch, step 5) grants it. A server that
+        // predates the flag keeps the bit as it loads it and drops it only when an
+        // administrator re-permissions the key there.
+        CanSendLogs = 16,
     }
 
     public enum KeyState : byte
@@ -27,7 +35,11 @@ namespace HSMServer.Core.Model
         internal static InvalidAccessKey InvalidKey { get; } = new();
 
 
-        public static KeyPermissions FullPermissions { get; } = (KeyPermissions)(1 << Enum.GetValues<KeyPermissions>().Length) - 1;
+        // The four permissions a default key has always had, written out: computed from the
+        // number of members it grew with every new flag, which would hand log sending to every
+        // new default key and stop calling the existing default keys "Full".
+        public static KeyPermissions FullPermissions { get; } =
+            KeyPermissions.CanSendSensorData | KeyPermissions.CanAddNodes | KeyPermissions.CanAddSensors | KeyPermissions.CanReadSensorData;
 
 
         public Guid Id { get; }
