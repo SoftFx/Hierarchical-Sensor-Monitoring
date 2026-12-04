@@ -14,8 +14,12 @@
 # package version up to a '~' suffix), that postinst created the service user and seeded the config,
 # that the probe keeps running against an unreachable server and stops cleanly on SIGTERM, that a
 # reinstall leaves an edited config alone with no dpkg prompt, and that purge removes what the
-# package owns. The systemd unit itself (hardening, LoadCredential, StateDirectory) needs a real
-# host: see the runbook (src/probe-linux/RUNBOOK.md).
+# package owns. For the bundled Vector (#2040): that it is the version pinned in
+# src/vector/vector.pin, has the components the standard host configuration uses and accepts a
+# configuration of that shape, that its licences ship, that its unit is valid and installed
+# disabled, that remove drops its configuration and the log store's login but keeps its read
+# positions, and that purge leaves nothing of it. The units themselves (hardening, LoadCredential,
+# StateDirectory) need systemd as PID 1, so a real host: see the runbook (src/probe-linux/RUNBOOK.md).
 set -euo pipefail
 
 DEB="${1:-}"
@@ -47,7 +51,10 @@ for path in ./usr/bin/hsm-linux-probe ./lib/systemd/system/hsm-linux-probe.servi
     ./usr/bin/hsm-linux-probe-io ./lib/systemd/system/hsm-linux-probe-io.service \
     ./usr/share/hsm-linux-probe/config.example.json ./usr/lib/hsm-linux-probe/docker-access.sh \
     ./usr/lib/tmpfiles.d/hsm-linux-probe.conf ./usr/share/doc/hsm-linux-probe/copyright \
-    ./etc/hsm-linux-probe/; do
+    ./etc/hsm-linux-probe/ ./usr/lib/hsm-linux-probe/vector/vector ./lib/systemd/system/hsm-vector.service \
+    ./usr/share/doc/hsm-linux-probe/vector/LICENSE ./usr/share/doc/hsm-linux-probe/vector/NOTICE \
+    ./usr/share/doc/hsm-linux-probe/vector/LICENSE-3rdparty.csv \
+    ./usr/share/doc/hsm-linux-probe/vector/licenses/MPL-2.0; do
     grep -qF " $path" <<<"$CONTENTS" || fail "the package does not ship $path"
 done
 # The operator's config is not a conffile (0.3.1, #1484): nothing may ship under /etc but the
@@ -94,6 +101,100 @@ head -1 "$HELPER/snapshot" | grep -qE '^hsm-linux-probe-io 2 seq=1 mono_ns=[0-9]
 grep -qE '^1 [0-9]+ 0 0 [01] [0-9]+ [0-9]+ ([0-9]+|-) ([0-9]+|-) [0-9]+ ' "$HELPER/snapshot" ||
     fail "the snapshot has no readable line for pid 1: $(head -3 "$HELPER/snapshot")"
 [[ ! -e "$HELPER/snapshot.tmp" ]] || fail "the helper left its temp file"
+
+echo "==> the bundled Vector (#2040)"
+PIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/vector/vector.pin"
+VECTOR_PIN="$(grep -E '^VECTOR_VERSION=' "$PIN" | cut -d= -f2 | tr -d '\r')"
+[[ -n "$VECTOR_PIN" ]] || fail "no VECTOR_VERSION in $PIN"
+VECTOR=/usr/lib/hsm-linux-probe/vector/vector
+VECTOR_LINE="$("$VECTOR" --version)"
+echo "$VECTOR_LINE"
+[[ "$VECTOR_LINE" == "vector $VECTOR_PIN (x86_64-unknown-linux-musl "* ]] ||
+    fail "the bundled Vector says '$VECTOR_LINE', the pin says $VECTOR_PIN (musl build)"
+if ldd "$VECTOR" 2>&1 | grep -q '=>'; then
+    fail "the bundled Vector loads shared libraries: $(ldd "$VECTOR" 2>&1)"
+fi
+COMPONENTS="$("$VECTOR" list)"
+for component in file docker_logs journald internal_metrics remap route http prometheus_exporter blackhole; do
+    grep -qx -- "- $component" <<<"$COMPONENTS" || fail "the bundled Vector has no component '$component'"
+done
+# A configuration of the standard host configuration's shape (owner, 2026-12-05: HSM only configures
+# Vector, which posts straight to the log store): source -> masking -> fields -> class routing ->
+# one http sink per storage class and pipeline, NDJSON with zstd to the class's VictoriaLogs
+# JSON-lines endpoint, the store's write login from the file secret backend, tenant headers per
+# sink. Files acknowledged with a memory buffer and every refusal retried, containers on a disk
+# buffer (ADR-0026 point 7), metrics on loopback only. JSON, as the agent writes it; the agent
+# validates every file the same way before it moves it into place.
+VCONF="$(mktemp -d)"
+cat >"$VCONF/00-base.json" <<EOF
+{
+  "data_dir": "$VCONF/data",
+  "secret": { "store": { "type": "file", "path": "$VCONF/secrets.json" } },
+  "sources": {
+    "files_root": { "type": "file", "include": ["/var/log/hsm/*/*/*.log"], "read_from": "beginning",
+                    "fingerprint": { "strategy": "checksum", "lines": 1 } },
+    "containers": { "type": "docker_logs" },
+    "journal_demo": { "type": "journald", "include_units": ["ssh.service"] },
+    "vector_metrics": { "type": "internal_metrics" }
+  },
+  "transforms": {
+    "mask_files": { "type": "remap", "inputs": ["files_*"],
+                    "source": ".message = redact(string!(.message), filters: [r'password=\\\\S+'])" },
+    "mask_containers": { "type": "remap", "inputs": ["containers", "journal_*"],
+                         "source": ".message = redact(string!(.message), filters: [r'password=\\\\S+'])" },
+    "fields_files": { "type": "remap", "inputs": ["mask_files"],
+                      "source": "m, err = parse_regex(to_string(.file) ?? \"\", r'^/var/log/hsm/(?P<application>[^/]+)/(?P<log>[^/]+)/')\nif err == null {\n.application = m.application\n.log = m.log\n}\n.product = \"smoke\"\n.product_type = \"backend\"\n.host = \"smoke-host\"" },
+    "fields_containers": { "type": "remap", "inputs": ["mask_containers"],
+                           "source": ".product = \"smoke\"\n.product_type = \"backend\"\n.host = \"smoke-host\"" },
+    "route_files": { "type": "route", "inputs": ["fields_files"], "reroute_unmatched": false,
+                     "route": { "long": ".log == \"audit\"", "short": ".log != \"audit\"" } }
+  },
+  "sinks": {
+    "class_short_files": { "type": "http", "inputs": ["route_files.short"],
+                           "uri": "https://logs.invalid/short/insert/jsonline?_stream_fields=product,host,application,log&_msg_field=message&_time_field=timestamp",
+                           "method": "post", "compression": "zstd",
+                           "encoding": { "codec": "json" }, "framing": { "method": "newline_delimited" },
+                           "auth": { "strategy": "basic", "user": "SECRET[store.short_user]", "password": "SECRET[store.short_password]" },
+                           "request": { "headers": { "AccountID": "0", "ProjectID": "0" } },
+                           "batch": { "max_bytes": 4194304 },
+                           "acknowledgements": { "enabled": true },
+                           "buffer": { "type": "memory", "max_events": 500, "when_full": "block" },
+                           "retry_strategy": { "type": "all" } },
+    "class_long_files": { "type": "http", "inputs": ["route_files.long"],
+                          "uri": "https://logs.invalid/long/insert/jsonline?_stream_fields=product,host,application,log&_msg_field=message&_time_field=timestamp",
+                          "method": "post", "compression": "zstd",
+                          "encoding": { "codec": "json" }, "framing": { "method": "newline_delimited" },
+                          "auth": { "strategy": "bearer", "token": "SECRET[store.long_token]" },
+                          "request": { "headers": { "AccountID": "0", "ProjectID": "0" } },
+                          "acknowledgements": { "enabled": true },
+                          "buffer": { "type": "memory", "max_events": 500, "when_full": "block" },
+                          "retry_strategy": { "type": "all" } },
+    "class_short_containers": { "type": "http", "inputs": ["fields_containers"],
+                                "uri": "https://logs.invalid/short/insert/jsonline?_stream_fields=product,host,container_name&_msg_field=message&_time_field=timestamp",
+                                "method": "post", "compression": "zstd",
+                                "encoding": { "codec": "json" }, "framing": { "method": "newline_delimited" },
+                                "auth": { "strategy": "basic", "user": "SECRET[store.short_user]", "password": "SECRET[store.short_password]" },
+                                "request": { "headers": { "AccountID": "0", "ProjectID": "0" } },
+                                "buffer": { "type": "disk", "max_size": 268435488, "when_full": "block" } },
+    "metrics": { "type": "prometheus_exporter", "inputs": ["vector_metrics"], "address": "127.0.0.1:59598" }
+  }
+}
+EOF
+"$VECTOR" validate --no-environment --deny-warnings "$VCONF/00-base.json" ||
+    fail "the bundled Vector refuses a configuration of the standard shape"
+# And refuses a broken one, which is what the agent's check before a rename relies on.
+printf '{ "sources": { "x": { "type": "file" } } }\n' >"$VCONF/broken.json"
+if "$VECTOR" validate --no-environment "$VCONF/broken.json" >/dev/null 2>&1; then
+    fail "the bundled Vector accepted a file source without include"
+fi
+
+echo "==> the Vector unit: valid, installed disabled"
+[[ ! -e /etc/systemd/system/multi-user.target.wants/hsm-vector.service ]] ||
+    fail "the package enabled hsm-vector.service"
+apt-get install -y -qq --no-install-recommends systemd >/dev/null 2>&1 ||
+    fail "cannot install systemd for systemd-analyze"
+systemd-analyze verify /lib/systemd/system/hsm-vector.service ||
+    fail "systemd-analyze rejects hsm-vector.service"
 
 echo "==> postinst results"
 PASSWD="$(getent passwd hsm-probe)" || fail "postinst did not create the hsm-probe user"
@@ -143,6 +244,23 @@ if ls /etc/hsm-linux-probe/*.dpkg-* >/dev/null 2>&1; then
     fail "dpkg left conffile debris: $(ls /etc/hsm-linux-probe/)"
 fi
 
+echo "==> remove keeps Vector's read positions, drops its configuration and the store login"
+# What the agent and Vector create at run time (later parts of #2040).
+mkdir -p /var/lib/hsm-vector/config /var/lib/hsm-vector/data/files_root /var/lib/hsm-vector/staging
+printf '{}\n' >/var/lib/hsm-vector/config/00-base.json
+printf '{"short_user":"writer","short_password":"smoke-not-a-real-password"}\n' >/var/lib/hsm-vector/secrets.json
+printf '{"version":"1","checkpoints":[]}\n' >/var/lib/hsm-vector/data/files_root/checkpoints.json
+mkdir -p /etc/systemd/system/multi-user.target.wants
+ln -sf /lib/systemd/system/hsm-vector.service /etc/systemd/system/multi-user.target.wants/hsm-vector.service
+apt-get remove -y -qq hsm-linux-probe >/dev/null
+[[ ! -e /usr/lib/hsm-linux-probe/vector/vector ]] || fail "remove left the Vector binary"
+[[ ! -e /lib/systemd/system/hsm-vector.service ]] || fail "remove left the Vector unit"
+[[ ! -L /etc/systemd/system/multi-user.target.wants/hsm-vector.service ]] || fail "remove left the Vector enablement link"
+[[ ! -e /var/lib/hsm-vector/config ]] || fail "remove left Vector's configuration"
+[[ ! -e /var/lib/hsm-vector/staging ]] || fail "remove left Vector's staging folder"
+[[ ! -e /var/lib/hsm-vector/secrets.json ]] || fail "remove left the log store's write login in secrets.json"
+[[ -e /var/lib/hsm-vector/data/files_root/checkpoints.json ]] || fail "remove dropped Vector's read positions"
+
 echo "==> purge"
 # The top-CPU drop-in the server bundle's install.sh writes (#1479): postrm must remove it.
 mkdir -p /etc/systemd/system/hsm-linux-probe.service.d
@@ -151,6 +269,9 @@ printf '[Service]\nProtectProc=default\n' >/etc/systemd/system/hsm-linux-probe.s
 mkdir -p /run/hsm-linux-probe-io
 printf 'hsm-linux-probe-io 1 seq=1 mono_ns=1 wall_ms=1 kind=regular\n' >/run/hsm-linux-probe-io/snapshot
 apt-get purge -y -qq hsm-linux-probe >/dev/null
+[[ ! -e /var/lib/hsm-vector ]] || fail "purge left Vector's state: $(ls -A /var/lib/hsm-vector)"
+[[ ! -e /usr/lib/hsm-linux-probe ]] || fail "purge left /usr/lib/hsm-linux-probe: $(ls -AR /usr/lib/hsm-linux-probe)"
+[[ ! -e /usr/share/doc/hsm-linux-probe ]] || fail "purge left the documentation folder"
 [[ ! -e /run/hsm-linux-probe-io ]] || fail "purge left the helper's snapshot: $(ls -A /run/hsm-linux-probe-io)"
 [[ ! -e /usr/bin/hsm-linux-probe ]] || fail "purge left /usr/bin/hsm-linux-probe"
 [[ ! -e /usr/bin/hsm-linux-probe-io ]] || fail "purge left /usr/bin/hsm-linux-probe-io"

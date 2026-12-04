@@ -961,6 +961,33 @@ The probe today uses 0.2 % CPU / 21 MB RSS. procfs only: no disk access. Records
 per name in a top — at most `2 × count` × 1 440 ≈ 28 800/day at the defaults, in practice only the
 few processes above 1 MiB/s — plus at most `2 × count` per day.
 
+## Product logs: the bundled Vector (#2040)
+
+From 0.15.0 the package carries [Vector](https://vector.dev), which reads the host's log files,
+journal and container output and sends them to the product's log store (epic #2034,
+[ADR-0026](../../docs/decisions/0026-product-logs-vector-and-victorialogs-set-up-by-hsm.md)). The
+probe will configure and watch it from the server's settings; this release only ships it, so
+nothing runs yet:
+
+- **The pinned release, unmodified.** `src/vector/vector.pin` names the version and the SHA-256 of
+  its archives; `packaging/fetch-vector.sh` downloads the static `x86_64-unknown-linux-musl` build
+  from the Vector release, refuses an archive whose hash differs, and `build-deb.sh` packages its
+  binary as `/usr/lib/hsm-linux-probe/vector/vector` (about 157 MB unpacked: it is not stripped)
+  with its `LICENSE`, `NOTICE`, `LICENSE-3rdparty.csv` and `licenses/` in
+  `/usr/share/doc/hsm-linux-probe/vector/` (MPL-2.0; the copyright file names the source). No new
+  `Depends`.
+- **Its own unit**, `hsm-vector.service`, installed **disabled** and inert until the probe has written
+  `/var/lib/hsm-vector/config/00-base.json`: `vector --config-dir /var/lib/hsm-vector/config
+  --watch-config`, root with no capability but `CAP_DAC_READ_SEARCH`, its state in
+  `/var/lib/hsm-vector`. Its own name, binary and directories, so a Vector installed by other means
+  keeps running beside it. Upgrade stops and restarts it like the probe (its read positions stay);
+  remove deletes its configuration and the log store's login; purge deletes everything.
+- **The agent depends on Vector internals** — the checkpoint file and the fingerprint it keys a log
+  file by — to decide which files may be deleted. `hsm-linux-probe-logs` reproduces both, and its
+  test `tests/bundled_vector.rs` runs the packaged binary over files that cover every fingerprint
+  rule and compares. `build-deb.sh` runs it with the binary it is about to package, so a package
+  whose Vector the agent does not understand is never built; changing the pin repeats it.
+
 ## Crate layout
 
 ```
@@ -973,6 +1000,8 @@ src/probe-linux/
   hsm-linux-probe-io/  the root helper of top disk I/O (#1547): reads /proc/<pid>/{stat,io,task/*/io,exe}, writes
                        the snapshot; its library (stat parser, scan, reaper walk, snapshot format,
                        clocks) is shared with the probe
+  hsm-linux-probe-logs/ product logs (#2040): Vector's file fingerprint and checkpoint reader, tested
+                       against the bundled Vector (tests/bundled_vector.rs)
   packaging/           systemd units (probe, helper), config skeleton, maintainer scripts, build-deb.sh,
                        smoke-deb.sh (install smoke), docker-access.sh (Docker socket drop-in),
                        hsm-linux-probe.tmpfiles (log ageing)

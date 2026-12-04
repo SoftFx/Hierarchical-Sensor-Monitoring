@@ -3,19 +3,34 @@
 version = 4
 
 [[package]]
+name = "crc"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+dependencies = [
+ "crc-catalog",
+]
+
+[[package]]
+name = "crc-catalog"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
+
+[[package]]
 name = "hsm-collector"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "hsm-collector-sys",
 ]
 
 [[package]]
 name = "hsm-collector-sys"
-version = "0.14.0"
+version = "0.15.0"
 
 [[package]]
 name = "hsm-linux-probe"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "hsm-collector",
  "hsm-linux-probe-io",
@@ -26,9 +41,18 @@ dependencies = [
 
 [[package]]
 name = "hsm-linux-probe-io"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "libc",
+ "serde_json",
+]
+
+[[package]]
+name = "hsm-linux-probe-logs"
+version = "0.15.0"
+dependencies = [
+ "crc",
+ "serde",
  "serde_json",
 ]
 

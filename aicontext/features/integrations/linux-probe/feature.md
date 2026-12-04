@@ -1,6 +1,6 @@
 # Feature: Linux Probe (`hsm-linux-probe`)
 
-> Owner: integrations | Last reviewed: 2026-11-12 | Canonical: yes
+> Owner: integrations | Last reviewed: 2026-12-05 | Canonical: yes
 > Scope: The systemd-hosted Linux host probe in `src/probe-linux/` — a Rust process that hosts the native collector through its stable C ABI. Owns the host wiring (config, secrets, logging, lifecycle, packaging), the sensor set it registers, and the acquisition of its probe-only sensors; owns no wire semantics.
 
 ---
@@ -324,6 +324,35 @@ the release named in `src/server/HSMServer/probe-release.txt` (`../../server/lin
 → *Staging*). Trials are `~trialN` (local) or `~ci` (CI artifact) and sort below the release.
 Operating the package — install, upgrade, rollback, retention, the sleeping-disk acceptance check,
 measured cost — is `src/probe-linux/RUNBOOK.md`.
+
+**Product logs: the bundled Vector (#2040, probe 0.15.0)** — part L1 of step 5 of epic #2034
+(ADR-0026, `docs/decisions/0026-product-logs-vector-and-victorialogs-set-up-by-hsm.md`). The package
+ships the Vector release pinned in `src/vector/vector.pin` (version + SHA-256 of the Linux musl
+archive and the Windows zip, one pin for both agents): `packaging/fetch-vector.sh` downloads it
+and refuses another hash, `build-deb.sh` packages the binary unmodified as
+`/usr/lib/hsm-linux-probe/vector/vector` with its licence and notice files under
+`/usr/share/doc/hsm-linux-probe/vector/`, and the unit `hsm-vector.service` (installed disabled,
+`ConditionPathExists=/var/lib/hsm-vector/config/00-base.json`, root with only
+`CAP_DAC_READ_SEARCH`, state in `/var/lib/hsm-vector/{config,data,secrets.json}`). Own unit name,
+binary and directories, so a Vector installed by other means runs beside it. Upgrade: prerm stops a
+running Vector with a `/run` marker, postinst starts it again; remove deletes `config/` and
+`secrets.json` (the log store's login); purge deletes `/var/lib/hsm-vector`. Nothing configures or
+starts Vector yet: the server's log settings, the configuration writer, deletion and the sensors
+are later parts of #2040. The crate `hsm-linux-probe-logs` holds what the deletion rule will rest on:
+`fingerprint` (Vector 0.63's `first_lines_checksum`, CRC-64/ECMA-182 via the `crc` crate Vector uses,
+with `lines`, `ignored_header_bytes`, `max_line_bytes`, the two-byte gzip check; gzip files are
+`Compressed` and never deleted) and `checkpoints` (`<data_dir>/<source>/checkpoints.json`, version
+"1" only, `u64` checksums parsed exactly; any other format is an error, so nothing is deleted).
+Its test `tests/bundled_vector.rs` (`#[ignore]`, needs `HSM_VECTOR_BIN`) runs the real binary over
+files covering every fingerprint rule and requires every checkpoint to be one the agent predicts,
+at the file's size; `build-deb.sh` runs it against the binary it packages (ADR-0026 point 11).
+`smoke-deb.sh` checks the binary's version against the pin, that it is static, its components
+(`file`, `docker_logs`, `journald`, `remap`, `route`, `http`, `internal_metrics`,
+`prometheus_exporter`), that `vector validate --no-environment` accepts a configuration of the
+standard shape (masking, fields, class routing, one `http` sink per storage class straight to the
+log store with the login from the `file` secret backend, files acknowledged with a memory buffer and
+`retry_strategy: all`, containers on a disk buffer, metrics on loopback) and refuses a broken one,
+`systemd-analyze verify` of the unit, that it is not enabled, and remove/purge.
 
 Linux is the only supported target. The initiative is
 [`docs/initiatives/linux-docker-probe.md`](../../../../docs/initiatives/linux-docker-probe.md).
