@@ -1,0 +1,6 @@
+# Invalid on purpose: an unknown option. Added while Vector runs.
+sources:
+  src_bad:
+    type: file
+    include: ['@CASE@\Program Data\HSM\logs\app-bad\main\*.log']
+    no_such_option: true

@@ -1,0 +1,20 @@
+# Q3/Q5: what a non-admin user gets for the Security channel and for a channel that does not
+# exist, next to a working Application source. Paths relative to host-windows\.
+data_dir: 'work\q3sec\data'
+sources:
+  winevt_security:
+    type: windows_event_log
+    channels: [Security]
+  winevt_missing:
+    type: windows_event_log
+    channels: [No-Such-Channel/Operational]
+  winevt_app:
+    type: windows_event_log
+    channels: [Application]
+sinks:
+  out:
+    type: file
+    path: 'work\q3sec\out.jsonl'
+    encoding:
+      codec: json
+    inputs: ['winevt_*']

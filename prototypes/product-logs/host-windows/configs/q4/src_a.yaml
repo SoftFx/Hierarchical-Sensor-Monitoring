@@ -1,0 +1,6 @@
+# One file per log source, as the agent would write it. Single-quoted path with a space.
+sources:
+  src_a:
+    type: file
+    include: ['@CASE@\Program Data\HSM\logs\app-a\main\*.log']
+    glob_minimum_cooldown_ms: 200

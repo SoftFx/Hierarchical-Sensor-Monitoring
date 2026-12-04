@@ -1,0 +1,16 @@
+# Q3: Windows Event Log source, one channel (Application), filtered by XPath to the test
+# events only (provider "@PROVIDER@", event id 4242) so the rest of the channel is not shipped.
+data_dir: '@CASE@\data'
+sources:
+  winevt_application:
+    type: windows_event_log
+    channels: [Application]
+    event_query: "*[System[Provider[@Name='@PROVIDER@'] and (EventID=4242)]]"
+    read_existing_events: @READ_EXISTING@
+sinks:
+  out:
+    type: file
+    inputs: [winevt_application]
+    path: '@CASE@\out.jsonl'
+    encoding:
+      codec: json

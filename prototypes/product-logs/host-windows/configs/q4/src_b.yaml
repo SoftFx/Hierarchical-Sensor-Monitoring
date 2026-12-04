@@ -1,0 +1,6 @@
+# Added while Vector runs. Double-quoted YAML: backslashes must be doubled here.
+sources:
+  src_b:
+    type: file
+    include: ["@CASE_DQ@\\Program Data\\HSM\\logs\\app-b\\main\\*.log"]
+    glob_minimum_cooldown_ms: 200

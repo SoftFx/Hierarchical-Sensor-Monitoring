@@ -1,0 +1,29 @@
+# Q2: files held open by their writer. @CASE@ is replaced by the harness with an absolute
+# Windows path (backslashes, contains a space: "Program Data"). Single-quoted YAML keeps
+# backslashes literally.
+data_dir: '@CASE@\data'
+sources:
+  hsm_root:
+    type: file
+    # Conventional root: <root>\HSM\logs\<application>\<log>\<file>; "*.log*" also matches
+    # files a writer renamed at rollover (app.log.0).
+    include: ['@CASE@\Program Data\HSM\logs\*\*\*.log*']
+    glob_minimum_cooldown_ms: 200
+    read_from: beginning
+@REMOVE@
+transforms:
+  names:
+    type: remap
+    inputs: [hsm_root]
+    # Application and log names are taken from the Windows path.
+    source: |
+      parts = parse_regex!(string!(.file), r'\\HSM\\logs\\(?P<application>[^\\]+)\\(?P<log>[^\\]+)\\[^\\]+$')
+      .application = parts.application
+      .log = parts.log
+sinks:
+  out:
+    type: file
+    inputs: [names]
+    path: '@CASE@\out.jsonl'
+    encoding:
+      codec: json

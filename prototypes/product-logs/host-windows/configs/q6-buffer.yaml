@@ -1,0 +1,29 @@
+# Q6: what the data directory holds. A file source plus an HTTP sink with a disk buffer and
+# end-to-end acknowledgements, sending to a local stub on 127.0.0.1:18301.
+data_dir: '@CASE@\data'
+acknowledgements:
+  enabled: true
+sources:
+  hsm_root:
+    type: file
+    include: ['@CASE@\Program Data\HSM\logs\*\*\*.log']
+    glob_minimum_cooldown_ms: 200
+sinks:
+  hsm_server:
+    type: http
+    inputs: [hsm_root]
+    uri: 'http://127.0.0.1:18301/insert'
+    method: post
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    batch:
+      timeout_secs: 1
+    request:
+      retry_initial_backoff_secs: 1
+      retry_max_duration_secs: 2
+    buffer:
+      type: disk
+      max_size: 268435488
+      when_full: block

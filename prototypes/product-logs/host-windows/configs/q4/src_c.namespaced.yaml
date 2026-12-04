@@ -1,0 +1,5 @@
+# Written as <config-dir>\sources\src_c.yaml: the component id comes from the file name and
+# the file holds only the component body.
+type: file
+include: ['@CASE@\Program Data\HSM\logs\app-c\main\*.log']
+glob_minimum_cooldown_ms: 200

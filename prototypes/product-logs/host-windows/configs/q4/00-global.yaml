@@ -1,0 +1,11 @@
+# Fixed part of the standard host configuration: global options and the one sink.
+data_dir: '@CASE@\data'
+sinks:
+  out:
+    type: file
+    # Wildcard inputs: every source whose id starts with "src_" is shipped, so the agent can
+    # add or remove one file per source without touching this file.
+    inputs: ['src_*']
+    path: '@CASE@\out.jsonl'
+    encoding:
+      codec: json

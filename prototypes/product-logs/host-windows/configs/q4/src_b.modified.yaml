@@ -1,0 +1,8 @@
+# Replaces src_b.yaml while Vector runs: same source, forward slashes, plus a field that
+# marks lines read under the modified configuration.
+sources:
+  src_b:
+    type: file
+    include: ['@CASE_FS@/Program Data/HSM/logs/app-b/main/*.log']
+    glob_minimum_cooldown_ms: 200
+    offset_key: offset_after_modify
