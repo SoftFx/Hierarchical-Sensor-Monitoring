@@ -62,8 +62,8 @@ compressed).
   This is checked first, so a server built without a staged package (empty pin, or staging skipped) reports
   the missing package rather than its default certificate.
 - **Never cacheable.** The response carries a bearer credential: `Installer` and `LinuxInstaller` are
-  `[ResponseCache(NoStore = true, Location = None)]`, the `ProductController` convention. The self-update
-  endpoints stay cacheable.
+  `[ResponseCache(NoStore = true, Location = None)]`, the `ProductController` convention. The agent's
+  update endpoints (`GET /api/agent/version`, `GET /api/agent/exe`) stay cacheable.
 
 ## TLS: when `server-ca.pem` ships
 

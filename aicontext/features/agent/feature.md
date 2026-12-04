@@ -1,6 +1,6 @@
 # Feature: HSM Agent (Windows service)
 
-> Owner: agent | Last reviewed: 2026-11-11 | Canonical: yes
+> Owner: agent | Last reviewed: 2026-12-04 | Canonical: yes
 > Scope: The standalone **HSM Agent** product (`src/agent/`) — an always-on Windows service that hosts the native collector and streams this computer's metrics to an HSM server with zero client-side configuration. This feature owns the service host, config, and logging; it owns NO wire behavior (that all lives in `collector/` + `integrations/native-collector`).
 
 ---
@@ -65,7 +65,8 @@ server image + the install→data→stop run). A plugin system is **not** planne
 - `main()` dispatches on argv: `(no args)` → SCM dispatcher (`StartServiceCtrlDispatcherW` →
   `ServiceMain` → `RegisterServiceCtrlHandlerExW`, status machine
   `START_PENDING → RUNNING → STOP_PENDING → STOPPED`); `--console` → foreground run with a Ctrl-C
-  handler (debugging); `--install`/`--uninstall` → SCM management; `--config <path>` → override.
+  handler (debugging); `--install`/`--uninstall` → SCM management; `--check-update`/`--update` → the
+  manual update (see "Update"); `--config <path>` → override.
 - **Bare launch outside the SCM (#1559).** Started by hand with no mode (typically a double-click on the
   downloaded exe), `StartServiceCtrlDispatcherW` fails with `ERROR_FAILED_SERVICE_CONTROLLER_CONNECT`
   (1063). The agent prints one stderr line and exits **2** — unchanged for scripted callers. Before
@@ -129,8 +130,8 @@ subfolder an inheritable `BUILTIN\Users` read ACE, so before #1279 any local use
   on every service start (and on `--console` and `--install`). It is idempotent. The agent owns these
   ACLs: an operator-added ACE on either dir is removed at the next start. **Upgrade path:** an agent
   installed before #1279 (0.5.x, data dir and `config.json` inheriting `Users` read) is repaired on the
-  first start of the new binary, whether it arrives by self-update (`--apply-update` restarts the
-  service) or by `update-hsmagent-service.cmd`. `SetNamedSecurityInfoW` re-propagates the new
+  first start of the new binary, whether it arrives by `hsm-agent.exe --update` (which restarts the
+  service) or by the install script run again. `SetNamedSecurityInfoW` re-propagates the new
   inheritable ACEs to existing children, so `config.json` and the log files are tightened in place and
   their contents are untouched. Only inherited ACEs are replaced; the owner of existing child files is
   not reset. An explicit ACE someone put on `config.json` itself survives (out of scope).
@@ -168,7 +169,7 @@ tested on every CI lane. Only `server.address` + `server.accessKey` are required
 defaults. Maps onto `CollectorOptions` + runtime group gates:
 
 - `server.{address,port=443,accessKey,allowUntrustedCertificate}` → connection options (443 since #1590; server-generated bundles always carry the resolved port). A `port` of 44330/44333 is accepted but watched — see "Retired server port".
-- `server.transport` (`"session"` default since agent 0.6.0, ADR-0019; `"http"` before; #1668, agent 0.5.51) → `UseHttpTransport()` or `UseSessionTransport()`. Any other value refuses to start: a typo must not select the other transport. On `session` the collector sends nothing over the HTTP routes and does not fall back to them; the agent's periodic update check is a request of its own and stays on HTTPS. Server directives (#1198) ride on the response headers of data POSTs over HTTP; on the session the server pushes them (collector session step 5, with a native collector and a server that have it): the agent's `X-Agent-Version` travels with the upgrade, the directives reach the same `on_server_directive` handler (on the collector's session thread instead of its worker thread), the whole set comes when the session opens, a changed directive within 15 s, and the whole set again every 5 minutes. So a failed update is retried about every 5 minutes on a session (about once a minute over HTTP, where every answer repeats the directive and the 60 s debounce sets the pace). Against a server older than step 5, or with a collector library older than it, an agent on the session gets no directive: remote sensor-group switches and the update-available nudge do not arrive, the periodic update check still does.
+- `server.transport` (`"session"` default since agent 0.6.0, ADR-0019; `"http"` before; #1668, agent 0.5.51) → `UseHttpTransport()` or `UseSessionTransport()`. Any other value refuses to start: a typo must not select the other transport. On `session` the collector sends nothing over the HTTP routes and does not fall back to them. Server directives (#1198) ride on the response headers of data POSTs over HTTP; on the session the server pushes them (collector session step 5, with a native collector and a server that have it): the agent's `X-Agent-Version` travels with the upgrade, the directives reach the same `on_server_directive` handler (on the collector's session thread instead of its worker thread), the whole set comes when the session opens, a changed directive within 15 s, and the whole set again every 5 minutes. So a directive the agent could not apply is sent again about every 5 minutes on a session (about every 15 s over HTTP, where every answer repeats the directives). Against a server older than step 5, or with a collector library older than it, an agent on the session gets no directive: remote sensor-group switches do not arrive.
 - `identity.computerName` (`"auto"`/blank → `GetComputerNameExW` physical DNS host name) → `computer_name`;
   `identity.module` → `module`.
 - `sensors.{computer,system,disk,network,module,process}` — `computer` is the umbrella host bundle;
@@ -177,71 +178,94 @@ defaults. Maps onto `CollectorOptions` + runtime group gates:
 - `periods.collectMs` → `package_collect_period_ms`. `productVersion` → module-sensor version.
 - `topCpu.{enabled=false,periodMs=60000,minPercent=1.0,count=10}` — opt-in "top processes by CPU"
   (issue #1175). Validated only when enabled (period/count > 0, minPercent ≥ 0).
-- `update.{enabled=true,checkPeriodHours=24}` — self-update channel (epic #1174). When enabled the
-  agent periodically polls `GET <server>/api/agent/version` and self-updates when the server advertises
-  a newer version AND its global `AutoUpdateEnabled` flag is true. `enabled=false` opts this machine out
-  regardless of the server's flag. Validated: `checkPeriodHours ≥ 1`.
+- There is no `update` section any more (#2026). A `config.json` written before may still carry one:
+  the parser ignores keys it does not know, so the config loads unchanged, and the section
+  disappears at the next rewrite of the file.
 
-## Self-update (epic #1174)
+## Update (#2026)
 
-Server-driven auto-upgrade of the running Windows service. The server exposes:
-- `GET /api/agent/version` — public, returns `{ version, sha256, updateEnabled }`. Version is read from
-  `wwwroot/agent/version.txt` — gitignored, derived from the pinned agent release
-  (`agent-release.txt`) when CI stages the exe, so it always matches the staged binary (see
-  `server/agent-download/feature.md` → *Packaging*; a stale value here disables this whole channel
-  silently). SHA-256 is computed from the staged exe at request time.
+The agent never updates itself. It does not poll the server, reacts to no update directive, and
+cannot be made to replace its own binary from the server: the server serves the binary and nothing
+more, so a compromised server cannot push code to the fleet. An administrator updates a machine by
+hand, with one command, over SSH, RDP, PowerShell Remoting, PSExec or an orchestrator. (Until agent
+0.6.6 the agent polled `GET /api/agent/version` and replaced itself when the server allowed it, epic
+#1174; the `update` config section, the server's `Agent.AutoUpdateEnabled` switch and the
+`update-available` directive went with it. An agent of 0.6.6 or earlier is updated by the install
+script run again, or by its own self-update while the server still runs a version that permits it.)
 
-  The agent itself ships as a GitHub Release: push an `agent-v<version>` tag matching
-  `project(HsmAgent VERSION …)` and `agent-release.yml` builds, smokes, and publishes
-  `hsm-agent.exe` + its SHA-256 (#1298). Servers consume that release by pin — see the release
-  procedure in `src/agent/CLAUDE.md`.
-  `updateEnabled` mirrors `ServerConfig.Agent.AutoUpdateEnabled` (admin toggle, default false).
-- `GET /api/agent/exe` — Key-header auth (agent's own access key), returns the binary stream with
-  `X-Agent-Sha256` response header.
+```
+hsm-agent.exe --check-update
+hsm-agent.exe --update [--allow-downgrade]
+```
 
-`UpdateChecker` (`src/agent/src/update_checker.cpp`, Windows-only) runs on a background thread after
-`collector.Start()`. Flow per poll:
-1. Fetch version manifest (WinHTTP, TLS enforced; `allow_untrusted_certificate` honoured for eval setups).
-2. Parse version string into `(major, minor, patch)`; skip if `remote ≤ current` (downgrade protection).
-3. Skip if `updateEnabled == false` (server kill-switch).
-4. Download exe (`Key` header), verify SHA-256 against manifest value.
-5. Write to `%ProgramFiles%\HSM Agent\hsm-agent.new.exe`.
-6. Spawn `hsm-agent.exe --apply-update` as a detached process.
-7. Call `RequestStop()` → graceful service shutdown begins.
+Both need elevation, as `--install` does (the config with the access key is admin-only, and so is
+control of the service), refuse when the `HSMAgent` service is not installed, and take
+`--config <path>` as every mode does. Both read the server address and the access key from the
+config, fetch `GET /api/agent/version` (WinHTTP, TLS enforced; `allowUntrustedCertificate` honoured
+for eval setups) and compare its version with `HSM_AGENT_VERSION`, major, then minor, then patch
+(`JudgeUpdate`, `src/agent/src/version.cpp`, unit-tested). A text that is not `x.y.z` is an error.
 
-`--apply-update` (`src/agent/src/apply_update.cpp`) is the detached binary-swap helper:
-1. Wait up to 60 s for `HSMAgent` service to reach `STOPPED`.
-2. Rename dance: `hsm-agent.exe → hsm-agent.old.exe`; `hsm-agent.new.exe → hsm-agent.exe`.
-3. `StartService(HSMAgent)`.
-4. Health gate: wait 30 s for `SERVICE_RUNNING`; on failure, roll back (`hsm-agent.old.exe →
-   hsm-agent.exe`), restart old version, log error to Event Log.
+- **`--check-update`** prints the installed and the offered version and changes nothing, so a fleet
+  can be inventoried over SSH without restarting anything. It writes to the console only, never to
+  the Event Log: an inventory run must not show up as errors in the Windows Error Logs.
+- **`--update`** is synchronous: the process itself stops the service, swaps the file, starts the
+  service, waits for the health gate, prints the result and returns (`src/agent/src/apply_update.cpp`).
+  1. The server's version is newer, or older with `--allow-downgrade` (a bad release taken back: the
+     server is pointed at the older agent release first): download `GET /api/agent/exe` with the
+     `Key` header, verify the SHA-256 against the manifest's, stage the file as
+     `%ProgramFiles%\HSM Agent\hsm-agent.new.exe`. A mismatch installs nothing.
+  2. Stop the service through the SCM (`SERVICE_CONTROL_STOP`, the same graceful `RequestStop()` the
+     agent always had) and wait for `STOPPED`, at most 60 s.
+  3. Rename `hsm-agent.exe` to `hsm-agent.old.exe`, then `hsm-agent.new.exe` to `hsm-agent.exe`.
+     Renames, never deletes: the command usually runs the installed binary itself, which Windows
+     lets be renamed but not removed while it runs.
+  4. Start the service and wait 30 s for `SERVICE_RUNNING` (the health gate). If it does not get
+     there, stop it, put the old binary back and start it again.
 
-On next startup, `AgentRuntime::Run()` deletes `hsm-agent.old.exe` to confirm the new version is live.
+The server's version equal to the installed one is "already up to date": nothing is changed. An
+older one without `--allow-downgrade` is refused: nothing is changed. A failure before the swap
+leaves the agent as it was: the staged file is removed, and a service that was running before the
+command is started again.
 
-**Admin kill-switch:** `Agent.AutoUpdateEnabled: false` in `appsettings.json` (default). Flip to true
-when ready to roll out; flip back to halt. Per-machine opt-out: set `update.enabled: false` in the
-machine's `config.json`.
+| Exit code | `--check-update` | `--update` |
+|---|---|---|
+| 0 | up to date | updated, or already up to date |
+| 10 | the server offers a newer version | — |
+| 11 | the server offers an older version | the server offers an older version: `--allow-downgrade` is needed |
+| 1 | error | error, the agent is not touched |
+| 2 | — | the new version did not pass the health gate and was rolled back |
+
+Code 2 is apart from 1 so that an orchestrator sees "the new version is bad" and not "something
+failed". It is returned for every failure after the swap, a service that does not start at all
+with the new binary included. A misspelt argument is 1 as well when `--update` was asked for: it
+is not an outcome of the update. What `--update` does to the binary and the service also goes to
+the Application Event Log.
+
+On every start `AgentRuntime::Run()` removes what an update leaves behind: `hsm-agent.old.exe`, the
+previous binary and the rollback target (it survives the start that follows the swap itself, because
+the `--update` process still runs under that name), and `hsm-agent.new.exe`, staged by an update
+that never got to its swap.
+
+**The release channel is unchanged.** The agent ships as a GitHub Release: push an `agent-v<version>`
+tag matching `project(HsmAgent VERSION …)` and `agent-release.yml` builds, smokes, and publishes
+`hsm-agent.exe` + its SHA-256 (#1298). Servers pin that release in `agent-release.txt` and stage it
+into `wwwroot/agent/` (`server/agent-download/feature.md`); `GET /api/agent/version` and
+`GET /api/agent/exe` serve it. What `--update` installs is what the server's pin names.
 
 ## Server directive channel (issue #1198)
 
 The server piggybacks `X-Hsm-Directive` response headers on data-POST responses to push config to the
 agent without extra polling. The agent advertises its build via an `X-Agent-Version` request header;
 directives are emitted on **both** the typed value endpoints and the `/list` batch endpoint — the
-agent's real data path, so emitting only on the typed endpoints means it never sees them.
-- `update-available:<version>` — sent when `AutoUpdateEnabled` and a newer binary is staged
-  (`wwwroot/agent/version.txt`, read through a short-TTL cache so the hot `/list` path avoids
-  per-POST disk I/O). The agent wakes its `UpdateChecker` immediately instead of waiting for the next
-  poll. Because the server re-sends this on every POST while a newer build is staged, the checker
-  **debounces** directive-driven checks (a trigger within ~60 s of the last attempt is ignored), so a
-  persistently-failing update (download error / hash mismatch) doesn't re-download the exe every batch;
-  the first trigger after a quiet period still applies promptly. The scheduled poll is unaffected.
+agent's real data path, so emitting only on the typed endpoints means it never sees them. The server
+sends no update directive: an agent is updated by an administrator (#2026, see "Update").
 - `sensor-disable:<group>` / `sensor-enable:<group>` (groups: computer/system/disk/network/module/
   process, mapped by `SensorGroupFlag` — the single source of truth shared with its unit test) —
   re-sent on **every** response while the group stays toggled, so the agent acts **only when the flag
   actually changes**: it rewrites `config.json`, then **restarts the service to apply it** (the
   collector's sensor set is fixed at `Start`). A graceful (exit-0) stop is *not* auto-restarted by the
-  SCM, so the agent spawns a detached **`--restart-service`** helper — the no-swap twin of
-  `--apply-update` (wait for `STOPPED` → `StartService`) — *before* `RequestStop()`. Unchanged groups
+  SCM, so the agent spawns a detached **`--restart-service`** helper — the no-swap twin of `--update`
+  (wait for `STOPPED` → `StartService`) — *before* `RequestStop()`. Unchanged groups
   are ignored so it never restart-loops; if several groups change in one response only the first
   spawns the helper (which re-reads the fully-updated config), the rest just record their flag. If the
   helper can't be spawned the agent does **not** stop (so it never strands itself down) and retries on
@@ -262,7 +286,8 @@ there: the agent is the only place that can say what is wrong, and it must not f
   edit and the service to restart.
 - **While running** it checks 30 s after start and then every 5 min
   (`AgentRuntime::WaitForStopWatchingRetiredPort`, on the runtime's own thread in place of the plain
-  stop wait). The verdict is the pure `JudgeRetiredPort`, fed by one probe (`HsmServerAnswersOnPort`:
+  stop wait). The verdict is the pure `JudgeRetiredPort`, fed by one probe (`ProbeServerPort` in
+  `src/agent/src/agent_runtime.cpp`, over the WinHTTP helpers of `src/agent/src/server_http.cpp`):
   `GET /api/sensors/testConnection` returns 200 over https under the config's certificate policy, 2 s
   timeouts set on the request handle; https even for an `http://` address, because the agent's
   collector never enables plaintext and sends such an address over https too; no WinHTTP proxy, because
@@ -323,8 +348,8 @@ there: the agent is the only place that can say what is wrong, and it must not f
   recognised, so its agents are not moved and get the hourly "answers on 443, but not as an HSM
   server" Error instead (case 3). The header name lives on both sides (`SensorsController.ServerMarkerHeader`,
   `kServerMarkerHeader` in `retired_port.hpp`), each pinned to the literal by a test. Only an agent that already runs this code can move: an older agent has
-  to receive it through self-update while its old port still answers, or be repointed by hand
-  (`docs/hsm-agent.md`, "Retired ports 44330 / 44333"). Self-update delivers what
+  to be updated by hand (`docs/hsm-agent.md`, "Retired ports 44330 / 44333"): by the install script
+  run again, since it has no `--update` of its own. `--update` installs what
   `src/server/HSMServer/agent-release.txt` pins, so a server release that drops the old ports is only
   safe for old agents once that pin names an agent release carrying this code.
 
@@ -364,8 +389,11 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
 
 ## Verification
 
-- Portable unit tests (`tests/agent_tests.cpp`, name-dispatched, 21 cases — config parser + topCpu/update
-  config + the sensor-group directive name↔field map + the interactive-launch message text,
+- Portable unit tests (`tests/agent_tests.cpp`, name-dispatched, 22 cases — the config parser (a
+  config that still carries the retired `update` section included) + topCpu config + the update
+  commands' version comparison with and without `--allow-downgrade`
+  (`agent_update_version_judged_with_and_without_downgrade`) + the sensor-group directive name↔field
+  map + the interactive-launch message text,
   `agent_launch_hint_message_guides_the_operator` + the retired-port rules, `agent_retired_port_*`:
   which ports are retired, the verdict for every probe outcome including "no probe for a port that is
   not retired", that every notice names the fix (and that a `--console` run's notices promise no

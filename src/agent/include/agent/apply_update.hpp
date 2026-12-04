@@ -1,25 +1,41 @@
 #pragma once
 
 /// @file
-/// @brief `--apply-update` CLI mode for hsm-agent (epic #1174).
+/// @brief The update commands of hsm-agent: `--check-update` and `--update` (#2026).
 ///
-/// RunApplyUpdate() is called when the agent is launched as a detached helper process with the
-/// --apply-update argument. It waits for the HSMAgent service to reach STOPPED, performs the
-/// binary swap dance (hsm-agent.exe → hsm-agent.old.exe, hsm-agent.new.exe → hsm-agent.exe),
-/// starts the service, and validates the health gate. On failure it rolls back and restores the
-/// old binary.
+/// An administrator runs them on the machine. The running agent never polls the server and never
+/// replaces its own binary; the binary comes from the agent's own server (`GET /api/agent/exe`).
+
+#include <string>
 
 namespace hsm::agent
 {
-    /// Entry point for the --apply-update detached helper. Returns 0 on success, non-zero on any
-    /// failure (rename error, start failure, health gate failure after rollback).
-    int RunApplyUpdate();
+    // Exit codes of the two commands, apart from the agent's usual 1 (error), so that a script or
+    // an orchestrator can tell the outcomes apart.
+    constexpr int kUpdateOfferedNewerExitCode = 10; ///< --check-update: the server offers a newer version
+    constexpr int kUpdateOfferedOlderExitCode = 11; ///< an older version (--update needs --allow-downgrade)
+    constexpr int kUpdateRolledBackExitCode = 2;    ///< --update: the new version did not pass the health gate (it did
+                                                    ///< not start, or did not reach RUNNING in 30 s) and was rolled back
 
-    /// Entry point for the --restart-service detached helper. Waits up to 60 s for the HSMAgent
-    /// service to reach STOPPED, then StartService()s it again. Unlike --apply-update there is NO
-    /// binary swap — it just bounces the service so an on-disk config change (a sensor-group
-    /// enable/disable directive, #1198) takes effect, since the collector's sensor set is built once
-    /// at Start. Returns 0 on success, non-zero on any failure.
+    /// `--check-update`: fetch `GET /api/agent/version` with the server of `config_path`, print the
+    /// installed and the offered version, change nothing. Exit codes: 0 up to date, 10 the server
+    /// offers a newer version, 11 an older one, 1 error (not elevated, service not installed, config
+    /// or server unreachable).
+    int RunCheckUpdate(const std::wstring& config_path);
+
+    /// `--update`: the same comparison, then — for a newer version, or any version with
+    /// `allow_downgrade` — download the binary, verify its SHA-256, stop the HSMAgent service, swap
+    /// the binaries, start the service and wait for it to reach RUNNING (rolling back when it does
+    /// not). Exit codes: 0 updated or already up to date, 11 the server offers an older version and
+    /// `--allow-downgrade` was not given, 2 the new version did not pass the health gate and was
+    /// rolled back, 1 any other error, the agent untouched.
+    int RunUpdate(const std::wstring& config_path, bool allow_downgrade);
+
+    /// Entry point of the `--restart-service` detached helper. Waits up to 60 s for the HSMAgent
+    /// service to reach STOPPED, then StartService()s it again. There is NO binary swap — it just
+    /// bounces the service so an on-disk config change (a sensor-group enable/disable directive,
+    /// #1198) takes effect, since the collector's sensor set is built once at Start. Returns 0 on
+    /// success, non-zero on any failure.
     int RunRestartService();
 
     /// Spawn THIS exe as a detached `--restart-service` helper. The running service calls this right

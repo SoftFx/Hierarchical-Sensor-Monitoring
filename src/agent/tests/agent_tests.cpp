@@ -5,6 +5,7 @@
 #include "agent/config.hpp"
 #include "agent/launch_hint.hpp"
 #include "agent/retired_port.hpp"
+#include "agent/version.hpp"
 
 #ifdef _WIN32
 #include "agent/dir_acl.hpp"
@@ -116,8 +117,7 @@ namespace
             "identity": { "computerName": "BUILD01", "module": "Custom Module" },
             "sensors": { "computer": false, "system": true, "disk": false, "network": true, "module": false, "process": true },
             "periods": { "collectMs": 5000 },
-            "productVersion": "2.3.4.5",
-            "update": { "enabled": false, "checkPeriodHours": 48 }
+            "productVersion": "2.3.4.5"
         })");
         CheckEq(config.server_address, std::string{ "https://h:1" }, "address");
         CheckEq(config.port, 9999, "port");
@@ -134,8 +134,6 @@ namespace
         Check(config.sensors_process, "process on");
         CheckEq(config.collect_period_ms, 5000, "collect period");
         CheckEq(config.product_version, std::string{ "2.3.4.5" }, "version");
-        Check(!config.update_enabled, "update disabled");
-        CheckEq(config.update_check_period_hours, 48, "update period");
     }
 
     // Guards writer<->parser key parity: WriteAgentConfig must emit every field the parser reads
@@ -148,8 +146,7 @@ namespace
             "identity": { "computerName": "BUILD01", "module": "Custom\\Module" },
             "sensors": { "computer": false, "system": true, "disk": false, "network": true, "module": false, "process": true },
             "periods": { "collectMs": 5000 },
-            "productVersion": "2.3.4.5",
-            "update": { "enabled": false, "checkPeriodHours": 48 }
+            "productVersion": "2.3.4.5"
         })");
 
         const std::string path = (std::filesystem::temp_directory_path() / "hsm_agent_roundtrip.json").string();
@@ -172,8 +169,6 @@ namespace
         Check(reparsed.sensors_system && reparsed.sensors_network && reparsed.sensors_process, "enabled groups round-trip");
         Check(!reparsed.sensors_computer && !reparsed.sensors_disk && !reparsed.sensors_module, "disabled groups round-trip");
         CheckEq(reparsed.collect_period_ms, original.collect_period_ms, "collect period round-trips");
-        Check(reparsed.update_enabled == original.update_enabled, "update enabled round-trips");
-        CheckEq(reparsed.update_check_period_hours, original.update_check_period_hours, "update period round-trips");
 
         std::error_code rm;
         std::filesystem::remove(path, rm);
@@ -266,29 +261,72 @@ namespace
         ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "topCpu": { "enabled": "yes" } })", "non-bool enabled");
     }
 
-    void UpdateConfigParsesAndDefaults()
+    // #2026: the self-update channel is gone, and with it the `update` section. A config.json
+    // written before still carries it: the parser ignores keys it does not know, so the config
+    // loads as it is, and the next rewrite (a sensor-group directive, the retired-port move) is
+    // when the section disappears.
+    void RetiredUpdateSectionLoads()
     {
-        // Absent update section → enabled=true, 24 h default.
-        const auto def = ParseOk(R"({ "server": { "address": "h", "accessKey": "k" } })");
-        Check(def.update_enabled, "update enabled by default");
-        CheckEq(def.update_check_period_hours, 24, "default check period");
-
-        // Explicit values round-trip.
-        const auto cfg = ParseOk(R"({
+        const auto config = ParseOk(R"({
             "server": { "address": "h", "accessKey": "k" },
-            "update": { "enabled": false, "checkPeriodHours": 12 }
+            "update": { "enabled": false, "checkPeriodHours": 48 }
         })");
-        Check(!cfg.update_enabled, "disabled");
-        CheckEq(cfg.update_check_period_hours, 12, "check period");
+        CheckEq(config.server_address, std::string{ "h" }, "a config with the retired section loads");
+        CheckEq(config.access_key, std::string{ "k" }, "the fields around it are read");
+
+        // What the section used to refuse (a zero period, a section that is not an object) is not
+        // looked at any more.
+        CheckEq(ParseOk(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": 0 } })").server_address,
+                std::string{ "h" }, "a retired section with a value it used to refuse loads");
+        CheckEq(ParseOk(R"({ "server": { "address": "h", "accessKey": "k" }, "update": "on" })").server_address,
+                std::string{ "h" }, "a retired section of any shape loads");
+
+        const std::string path = (std::filesystem::temp_directory_path() / "hsm_agent_retired_update.json").string();
+        std::string error;
+        Check(hsm::agent::WriteAgentConfig(path, config, error), "the rewrite succeeds: " + error);
+
+        std::ifstream in(path, std::ios::binary);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        in.close();
+        Check(ss.str().find("\"update\"") == std::string::npos, "the rewrite leaves the retired section out");
+
+        std::error_code rm;
+        std::filesystem::remove(path, rm);
     }
 
-    void UpdateConfigRejectsBadPeriod()
+    // #2026: --update and --check-update compare the version the server offers with the running
+    // one. A newer version is installed, an equal one is "already up to date", and an older one
+    // only with --allow-downgrade (to take back a bad release).
+    void UpdateVersionJudgedWithAndWithoutDowngrade()
     {
-        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": 0 } })", "zero period");
-        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": -1 } })", "negative period");
-        // 1194 h * 3600000 overflows DWORD — must be rejected.
-        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": 9000 } })", "overflow period");
-        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": "on" })", "non-object update");
+        using hsm::agent::JudgeUpdate;
+        using hsm::agent::UpdateVerdict;
+
+        const auto judge = [](const char* offered, bool allow_downgrade) {
+            return JudgeUpdate(offered, "0.6.7", allow_downgrade);
+        };
+
+        // Without the flag: strictly newer only.
+        Check(judge("0.6.8", false) == UpdateVerdict::Install, "a newer patch is installed");
+        Check(judge("0.7.0", false) == UpdateVerdict::Install, "a newer minor is installed");
+        Check(judge("1.0.0", false) == UpdateVerdict::Install, "a newer major is installed");
+        Check(judge("0.6.70", false) == UpdateVerdict::Install, "the parts compare as numbers, not as text (70 is more than 7)");
+        Check(judge("0.6.7", false) == UpdateVerdict::UpToDate, "the same version is up to date");
+        Check(judge("0.6.6", false) == UpdateVerdict::Older, "an older patch is refused");
+        Check(judge("0.5.99", false) == UpdateVerdict::Older, "an older minor is refused");
+
+        // With the flag an older version is installed too; an equal one still changes nothing.
+        Check(judge("0.6.6", true) == UpdateVerdict::Install, "an older patch is installed with --allow-downgrade");
+        Check(judge("0.5.99", true) == UpdateVerdict::Install, "an older minor is installed with --allow-downgrade");
+        Check(judge("0.6.8", true) == UpdateVerdict::Install, "a newer version is installed with --allow-downgrade as well");
+        Check(judge("0.6.7", true) == UpdateVerdict::UpToDate, "the same version is up to date with --allow-downgrade too");
+
+        // A text that is not x.y.z is neither newer nor older: the commands refuse it.
+        Check(judge("", false) == UpdateVerdict::Unreadable, "an empty version");
+        Check(judge("0.6", false) == UpdateVerdict::Unreadable, "a version without its patch part");
+        Check(judge("latest", false) == UpdateVerdict::Unreadable, "a word");
+        Check(JudgeUpdate("0.6.8", "0.6", false) == UpdateVerdict::Unreadable, "an installed version that is not x.y.z");
     }
 
     // Guards the sensor-group directive name<->field mapping (#1198): a typo (e.g. "disk" pointing at
@@ -1187,8 +1225,8 @@ namespace
             { "agent_config_write_read_roundtrip", WriteReadRoundTrip },
             { "agent_topcpu_config_parses_and_defaults", TopCpuConfigParsesAndDefaults },
             { "agent_topcpu_rejects_bad_config", TopCpuRejectsBadConfig },
-            { "agent_update_config_parses_and_defaults", UpdateConfigParsesAndDefaults },
-            { "agent_update_config_rejects_bad_period", UpdateConfigRejectsBadPeriod },
+            { "agent_config_retired_update_section_loads", RetiredUpdateSectionLoads },
+            { "agent_update_version_judged_with_and_without_downgrade", UpdateVersionJudgedWithAndWithoutDowngrade },
             { "agent_sensor_group_flag_maps_names", SensorGroupFlagMapsNames },
             { "agent_launch_hint_message_guides_the_operator", LaunchHintMessageGuidesTheOperator },
             { "agent_retired_port_names_only_the_old_two", RetiredPortNamesOnlyTheOldTwo },

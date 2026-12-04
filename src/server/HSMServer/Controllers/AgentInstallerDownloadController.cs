@@ -9,8 +9,8 @@ namespace HSMServer.Controllers
     /// The one-time-link redemption endpoint of the agent-installer surface
     /// (#1788): serves the bundle bytes to whoever holds the link — no
     /// Authorization header (the /api/v1 area's bearer policy cannot admit a
-    /// tokenless request, so the redemption lives here, beside the agent
-    /// self-update endpoints that authenticate by the Key header the same
+    /// tokenless request, so the redemption lives here, beside the agent's
+    /// download endpoints that authenticate by the Key header the same
     /// way). The token in the URL IS the credential: single use, ~10 minutes.
     /// </summary>
     // The link substitutes the management bearer for exactly one download —

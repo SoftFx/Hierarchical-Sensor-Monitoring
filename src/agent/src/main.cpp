@@ -5,8 +5,13 @@
 //   --console               run AgentRuntime in the foreground (Ctrl-C to stop) for debugging
 //   --install / --uninstall register/remove the auto-start service (requires elevation); --install
 //                           also creates the data dir with its admin-only DACL (#1279)
-//   --apply-update          detached helper: waits for service to stop, swaps binaries, restarts
-//                           with health gate (epic #1174)
+//   --check-update         print the installed version and the one the server offers; changes
+//                           nothing (#2026)
+//   --update [--allow-downgrade]
+//                           install the version the server offers when it is newer (any version
+//                           with the flag): stops the service, swaps the binary, starts it again
+//                           and waits for the health gate (#2026). Both need elevation and an
+//                           installed service, as --install does
 //   --restart-service       detached helper: waits for service to stop, then restarts it (no swap) —
 //                           applies a config change pushed by a server directive (#1198)
 //   --config <path>         override the config.json location (default %ProgramData%\HSM Agent)
@@ -67,7 +72,9 @@ namespace
                      "  --console      run in the foreground for debugging (Ctrl-C to stop)\n"
                      "  --install      register the auto-start service (requires elevation)\n"
                      "  --uninstall    remove the service (requires elevation)\n"
-                     "  --apply-update apply a staged update (spawned automatically by the agent)\n"
+                     "  --check-update print the installed version and the one the server offers (changes nothing)\n"
+                     "  --update       install the version the server offers when it is newer; with\n"
+                     "                 --allow-downgrade also an older one (stops and restarts the service)\n"
                      "  --restart-service  bounce the service to apply a config change (spawned automatically)\n"
                      "  --config <p>   use config file <p> (default: %ProgramData%\\HSM Agent\\config.json)\n"
                      "  --version      print version and exit\n";
@@ -122,13 +129,25 @@ int wmain(int argc, wchar_t** argv)
 
     std::wstring mode;
     std::wstring config_path = DefaultConfigPath();
+    bool allow_downgrade = false; // qualifies --update only
+
+    // Read before anything is reported. 2, the usage-error exit code below, is also the "rolled
+    // back" outcome of --update (apply_update.hpp): a command that asks for an update must not
+    // seem to report one because of a misspelt flag.
+    bool update_asked = false;
+    for (int i = 1; i < argc; ++i)
+        update_asked = update_asked || std::wstring(argv[i]) == L"--update";
 
     for (int i = 1; i < argc; ++i)
     {
         const std::wstring arg = argv[i];
-        if (arg == L"--install" || arg == L"--uninstall" || arg == L"--console" || arg == L"--service" || arg == L"--apply-update" || arg == L"--restart-service")
+        if (arg == L"--install" || arg == L"--uninstall" || arg == L"--console" || arg == L"--service" || arg == L"--update" || arg == L"--check-update" || arg == L"--restart-service")
         {
             mode = arg;
+        }
+        else if (arg == L"--allow-downgrade")
+        {
+            allow_downgrade = true;
         }
         else if (arg == L"--config" && i + 1 < argc)
         {
@@ -149,8 +168,15 @@ int wmain(int argc, wchar_t** argv)
         {
             std::wcerr << L"hsm-agent: unknown argument: " << arg << L"\n";
             PrintUsage();
-            return 2;
+            return update_asked ? 1 : 2;
         }
+    }
+
+    if (allow_downgrade && mode != L"--update")
+    {
+        std::wcerr << L"hsm-agent: --allow-downgrade qualifies --update.\n";
+        PrintUsage();
+        return 1; // not 2 either: see update_asked above
     }
 
     if (mode == L"--install")
@@ -165,8 +191,10 @@ int wmain(int argc, wchar_t** argv)
     }
     if (mode == L"--uninstall")
         return UninstallService();
-    if (mode == L"--apply-update")
-        return RunApplyUpdate();
+    if (mode == L"--update")
+        return RunUpdate(config_path, allow_downgrade);
+    if (mode == L"--check-update")
+        return RunCheckUpdate(config_path);
     if (mode == L"--restart-service")
         return RunRestartService();
 

@@ -1,20 +1,41 @@
-// HSM Agent — --apply-update detached helper (epic #1174).
+// HSM Agent — the update commands, --check-update and --update (#2026).
 //
-// This process is spawned by the running service after it downloads and verifies a new exe.
-// It must be detached (DETACHED_PROCESS) so it survives when the service process exits.
+// An administrator runs them on the machine (over SSH, RDP, PowerShell Remoting, PSExec or an
+// orchestrator). The running agent never polls the server and never replaces its own binary: the
+// server serves the binary and nothing more, so a compromised server cannot push code to a fleet.
 //
-// Binary swap dance:
-//   1. Wait up to 60 s for service HSMAgent to reach STOPPED.
-//   2. MoveFileEx: hsm-agent.exe → hsm-agent.old.exe   (rename, not delete; rollback target)
-//   3. MoveFileEx: hsm-agent.new.exe → hsm-agent.exe    (atomic rename)
-//   4. sc start HSMAgent (or StartService).
-//   5. Health gate: poll status for up to 30 s; if STOPPED/FAILED → rollback.
+// Both commands read the server address and the access key from the config, fetch
+// GET /api/agent/version and compare its version with HSM_AGENT_VERSION (JudgeUpdate).
 //
-// Rollback:
-//   MoveFileEx: hsm-agent.exe → (delete or temp), hsm-agent.old.exe → hsm-agent.exe
-//   Attempt to restart the old version.
+// --check-update prints the two versions and exits. --update goes on, in this very process:
+//   1. Download GET /api/agent/exe (Key header), verify the SHA-256 against the manifest, stage
+//      the file as hsm-agent.new.exe.
+//   2. Stop the HSMAgent service through the SCM; wait up to 60 s for STOPPED.
+//   3. MoveFileEx: hsm-agent.exe → hsm-agent.old.exe   (rename, not delete; rollback target)
+//   4. MoveFileEx: hsm-agent.new.exe → hsm-agent.exe    (atomic rename)
+//   5. StartService; health gate: poll the status for up to 30 s, and if the service does not
+//      reach RUNNING, stop it, roll back and start the old version again.
 //
-// On success the service cleans up hsm-agent.old.exe at next startup.
+// This process is usually the installed binary itself, so the swap renames a running image
+// (allowed on Windows) and never deletes one. The service removes hsm-agent.old.exe at its next
+// start: the one right after the swap comes while this process still runs under that name.
+//
+// Exit codes, apart from the agent's usual 1 (error), so that a script or an orchestrator can tell
+// the outcomes apart:
+//   --check-update   10  the server offers a newer version
+//                    11  the server offers an older version
+//   --update         11  the server offers an older version: --allow-downgrade is needed
+//                    2   the new version did not pass the health gate (it did not start, or did
+//                        not reach RUNNING in 30 s) and was rolled back
+// Every other failure is 1 and leaves the agent as it was. A misspelt argument is 1 too when
+// --update was asked for: 2 then would read as an outcome of the update.
+//
+// HTTP: WinHTTP, TLS enforced; allow_untrusted_certificate mirrors the sensor-data setting so a
+// self-signed server works in eval setups. SHA-256: Windows BCrypt (CNG).
+
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -23,175 +44,578 @@
 #include <winsvc.h>
 
 #include "agent/apply_update.hpp"
+#include "agent/config.hpp"
+#include "agent/event_log.hpp"
 #include "agent/paths.hpp"
+#include "agent/server_http.hpp"
+#include "agent/service_install.hpp"
+#include "agent/version.hpp"
 
+#include <array>
+#include <bcrypt.h>
 #include <cstdio>
 #include <iostream>
+#include <sstream>
 #include <string>
-
-static const wchar_t* kServiceName = L"HSMAgent";
-
-// ---- helpers ---------------------------------------------------------------------------------
-
-static void Log(const std::string& msg)
-{
-    // This runs as a detached console-less process. Write to stderr (may be lost) + Event Log.
-    std::cerr << "[apply-update] " << msg << '\n';
-
-    HANDLE hev = RegisterEventSourceW(nullptr, L"HSMAgent");
-    if (hev)
-    {
-        const std::wstring wmsg(msg.begin(), msg.end());
-        const wchar_t* strs[] = { wmsg.c_str() };
-        ReportEventW(hev, EVENTLOG_INFORMATION_TYPE, 0, 0, nullptr, 1, 0, strs, nullptr);
-        DeregisterEventSource(hev);
-    }
-}
-
-static void LogErr(const std::string& msg)
-{
-    std::cerr << "[apply-update] ERROR: " << msg << '\n';
-
-    HANDLE hev = RegisterEventSourceW(nullptr, L"HSMAgent");
-    if (hev)
-    {
-        const std::wstring wmsg(msg.begin(), msg.end());
-        const wchar_t* strs[] = { wmsg.c_str() };
-        ReportEventW(hev, EVENTLOG_ERROR_TYPE, 0, 0, nullptr, 1, 0, strs, nullptr);
-        DeregisterEventSource(hev);
-    }
-}
-
-// Wait until the service status matches `target_state` or timeout_ms elapses.
-// Uses GetTickCount64() to avoid the 32-bit wrap every ~49 days.
-static bool WaitForServiceState(SC_HANDLE svc, DWORD target_state, DWORD timeout_ms)
-{
-    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    while (true)
-    {
-        SERVICE_STATUS ss = {};
-        if (!QueryServiceStatus(svc, &ss))
-            return false;
-        if (ss.dwCurrentState == target_state)
-            return true;
-        if (GetTickCount64() >= deadline)
-            return false;
-        Sleep(500);
-    }
-}
+#include <vector>
 
 namespace hsm::agent
 {
-    int RunApplyUpdate()
+    namespace
     {
-        const std::wstring install_exe = InstallExePath();
-        const std::wstring new_exe = NewExePath();
-        const std::wstring old_exe = OldExePath();
+        // ---- Event Log -------------------------------------------------------------------------------
+        //
+        // What --update does to the binary and the service is written to the Application Event Log
+        // (source HSMAgent) as well as to the console: the trail of the updates made to a machine.
+        // --check-update changes nothing and writes to the console only.
 
-        // Verify that the downloaded binary exists.
-        if (GetFileAttributesW(new_exe.c_str()) == INVALID_FILE_ATTRIBUTES)
+        EventLogSink& EventLog()
         {
-            LogErr("hsm-agent.new.exe not found — nothing to apply");
-            return 1;
+            static EventLogSink sink; // registered once, for the life of the process
+            return sink;
         }
 
-        // --- Step 1: wait for the service to stop -------------------------------------------
-        SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-        if (!scm)
+        void Log(const std::string& msg)
         {
-            LogErr("cannot open SCM");
-            return 1;
+            std::cout << "hsm-agent: " << msg << std::endl;
+            EventLog().ReportInformation(msg);
         }
 
-        SC_HANDLE svc = OpenServiceW(scm, kServiceName, SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
-        if (!svc)
+        void LogErr(const std::string& msg)
         {
-            CloseServiceHandle(scm);
-            LogErr("cannot open HSMAgent service");
-            return 1;
+            std::cerr << "hsm-agent: " << msg << std::endl;
+            EventLog().ReportError(msg);
         }
 
-        Log("waiting for HSMAgent to stop (up to 60 s)...");
-        if (!WaitForServiceState(svc, SERVICE_STOPPED, 60000))
+        // ---- Service helpers -------------------------------------------------------------------------
+
+        // Wait until the service status matches `target_state` or timeout_ms elapses.
+        // Uses GetTickCount64() to avoid the 32-bit wrap every ~49 days.
+        bool WaitForServiceState(SC_HANDLE svc, DWORD target_state, DWORD timeout_ms)
         {
-            CloseServiceHandle(svc);
-            CloseServiceHandle(scm);
-            LogErr("HSMAgent did not stop within 60 s — aborting update");
-            DeleteFileW(new_exe.c_str());
-            return 1;
-        }
-        Log("HSMAgent stopped");
-
-        // --- Step 2 + 3: rename dance -------------------------------------------------------
-        // Remove any stale .old.exe first.
-        DeleteFileW(old_exe.c_str());
-
-        if (!MoveFileExW(install_exe.c_str(), old_exe.c_str(), MOVEFILE_REPLACE_EXISTING))
-        {
-            CloseServiceHandle(svc);
-            CloseServiceHandle(scm);
-            LogErr("cannot rename hsm-agent.exe → hsm-agent.old.exe");
-            DeleteFileW(new_exe.c_str());
-            return 1;
-        }
-
-        if (!MoveFileExW(new_exe.c_str(), install_exe.c_str(), MOVEFILE_REPLACE_EXISTING))
-        {
-            // Try to restore the old binary.
-            MoveFileExW(old_exe.c_str(), install_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
-            CloseServiceHandle(svc);
-            CloseServiceHandle(scm);
-            LogErr("cannot rename hsm-agent.new.exe → hsm-agent.exe; rolled back");
-            return 1;
-        }
-
-        Log("binary swap complete");
-
-        // --- Step 4: start the service ------------------------------------------------------
-        if (!StartServiceW(svc, 0, nullptr))
-        {
-            const DWORD err = GetLastError();
-            if (err != ERROR_SERVICE_ALREADY_RUNNING)
+            const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+            while (true)
             {
-                // Rollback.
-                MoveFileExW(install_exe.c_str(), new_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
-                MoveFileExW(old_exe.c_str(), install_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
-                if (!StartServiceW(svc, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
-                    LogErr("rollback: StartService for old version also failed (" + std::to_string(GetLastError()) + ") — service is stopped");
-                CloseServiceHandle(svc);
-                CloseServiceHandle(scm);
-                LogErr("StartService failed (" + std::to_string(err) + "); rolled back");
-                return 1;
+                SERVICE_STATUS ss = {};
+                if (!QueryServiceStatus(svc, &ss))
+                    return false;
+                if (ss.dwCurrentState == target_state)
+                    return true;
+                if (GetTickCount64() >= deadline)
+                    return false;
+                Sleep(500);
             }
         }
 
-        // --- Step 5: health gate (30 s) -----------------------------------------------------
-        Log("health gate: waiting 30 s for service to reach RUNNING...");
-        if (!WaitForServiceState(svc, SERVICE_RUNNING, 30000))
+        // The SCM and the HSMAgent service, closed together on every way out.
+        struct ServiceHandles
         {
-            LogErr("new version did not reach RUNNING within 30 s — rolling back");
+            SC_HANDLE scm = nullptr;
+            SC_HANDLE svc = nullptr;
 
-            // Stop the new (presumably crashed) service.
-            SERVICE_STATUS ss = {};
-            ControlService(svc, SERVICE_CONTROL_STOP, &ss);
-            WaitForServiceState(svc, SERVICE_STOPPED, 15000);
+            ~ServiceHandles()
+            {
+                if (svc != nullptr)
+                    CloseServiceHandle(svc);
+                if (scm != nullptr)
+                    CloseServiceHandle(scm);
+            }
+        };
 
-            // Restore the old binary.
-            MoveFileExW(install_exe.c_str(), new_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
-            MoveFileExW(old_exe.c_str(), install_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
-            if (!StartServiceW(svc, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
-                LogErr("rollback: StartService for old version also failed (" + std::to_string(GetLastError()) + ") — service is stopped");
+        // The service's current state; SERVICE_STOPPED when it cannot be read (then nothing is
+        // started again after a failure).
+        DWORD ServiceState(SC_HANDLE svc)
+        {
+            SERVICE_STATUS status = {};
+            return QueryServiceStatus(svc, &status) ? status.dwCurrentState : SERVICE_STOPPED;
+        }
 
-            CloseServiceHandle(svc);
-            CloseServiceHandle(scm);
-            LogErr("rolled back to previous version");
+        // Start the service. One that is already running counts: a restart helper may have
+        // started it in between.
+        bool StartAgent(SC_HANDLE svc)
+        {
+            return StartServiceW(svc, 0, nullptr) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING;
+        }
+
+        // ---- Config and manifest ---------------------------------------------------------------------
+
+        bool LoadConfig(const std::wstring& config_path, AgentConfig& config, std::string& error)
+        {
+            std::string text;
+            if (!ReadTextFileWide(config_path, text))
+            {
+                std::wcerr << L"hsm-agent: cannot read config file: " << config_path << std::endl;
+                error = "the config file cannot be read";
+                return false;
+            }
+
+            // On a parse failure `error` says what is wrong with the file.
+            return ParseAgentConfig(text, config, error);
+        }
+
+        // What GET /api/agent/version says about the binary the server serves.
+        struct Offered
+        {
+            std::string version;
+            std::string sha256;
+        };
+
+        // Tiny JSON reader: pull a single string field from a flat JSON object. The version
+        // manifest is simple: { "version": "0.6.7", "sha256": "..." }.
+        bool ExtractJsonString(const std::string& json, const std::string& key, std::string& out)
+        {
+            // Find "key": then the next quoted string.
+            std::string needle = "\"" + key + "\"";
+            auto pos = json.find(needle);
+            if (pos == std::string::npos)
+                return false;
+            pos += needle.size();
+            while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == ':'))
+                ++pos;
+            if (pos >= json.size() || json[pos] != '"')
+                return false;
+            ++pos;
+            out.clear();
+            while (pos < json.size() && json[pos] != '"')
+                out += json[pos++];
+            return true;
+        }
+
+        // "HTTP 401", or "no answer" for the 0 HttpGet returns when the transport itself failed.
+        std::string DescribeStatus(int status)
+        {
+            return status == 0 ? std::string("no answer") : "HTTP " + std::to_string(status);
+        }
+
+        bool FetchOffered(const AgentConfig& config, Offered& offered, std::string& error)
+        {
+            const ServerUrl url = ParseServerUrl(config.server_address, config.port);
+            if (!url.ok)
+            {
+                error = "cannot parse server.address '" + config.server_address + "'";
+                return false;
+            }
+
+            const std::string where = url.host + ":" + std::to_string(url.port);
+
+            WinHttpSession sess(url.host, url.port, config.allow_untrusted_certificate);
+            if (!sess.Valid())
+            {
+                error = "cannot open a connection to " + where;
+                return false;
+            }
+
+            std::vector<char> body;
+            const int status = HttpGet(sess, L"/api/agent/version", url.https, L"", body);
+            if (status != 200)
+            {
+                error = "GET /api/agent/version on " + where + ": " + DescribeStatus(status);
+                return false;
+            }
+
+            const std::string manifest(body.begin(), body.end());
+            if (!ExtractJsonString(manifest, "version", offered.version) || !ExtractJsonString(manifest, "sha256", offered.sha256))
+            {
+                error = "the answer of GET /api/agent/version on " + where + " carries no version and SHA-256";
+                return false;
+            }
+
+            return true;
+        }
+
+        // What both commands need first: elevation (the data dir admits only SYSTEM and
+        // Administrators, #1279, and so does the service), the installed service, the config and
+        // the manifest. On failure `error` says why, and nothing has been touched.
+        bool Prepare(const std::wstring& config_path, AgentConfig& config, Offered& offered, std::string& error)
+        {
+            if (!IsElevated())
+            {
+                error = "requires elevation (run as Administrator)";
+                return false;
+            }
+
+            // An update replaces the binary of the installed service; where there is none, the
+            // install script of a downloaded bundle is the way.
+            {
+                ServiceHandles service;
+                service.scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+                if (service.scm == nullptr)
+                {
+                    const DWORD code = GetLastError();
+                    error = "cannot open the service control manager (error " + std::to_string(code) + ")";
+                    return false;
+                }
+
+                service.svc = OpenServiceW(service.scm, kServiceName, SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
+                if (service.svc == nullptr)
+                {
+                    const DWORD code = GetLastError();
+                    error = code == ERROR_SERVICE_DOES_NOT_EXIST
+                        ? std::string("the HSMAgent service is not installed; install it with install-hsmagent-service.cmd from a downloaded bundle")
+                        : "cannot open the HSMAgent service (error " + std::to_string(code) + ")";
+                    return false;
+                }
+            }
+
+            return LoadConfig(config_path, config, error) && FetchOffered(config, offered, error);
+        }
+
+        // ---- Download and stage (step 1) -------------------------------------------------------------
+
+        std::string Sha256File(const std::wstring& path)
+        {
+            BCRYPT_ALG_HANDLE alg = nullptr;
+            BCRYPT_HASH_HANDLE hash = nullptr;
+            if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0)
+                return {};
+
+            std::string result;
+            do
+            {
+                DWORD hash_len = 0, cb_data = 0;
+                if (BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_len), sizeof(DWORD), &cb_data, 0) != 0)
+                    break;
+
+                if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) != 0)
+                    break;
+
+                // Read file in chunks and feed to the hash.
+                HANDLE hfile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hfile == INVALID_HANDLE_VALUE)
+                    break;
+
+                bool file_ok = true;
+                std::array<BYTE, 65536> buf;
+                DWORD read = 0;
+                while (ReadFile(hfile, buf.data(), static_cast<DWORD>(buf.size()), &read, nullptr) && read > 0)
+                {
+                    if (BCryptHashData(hash, buf.data(), read, 0) != 0)
+                    {
+                        file_ok = false;
+                        break;
+                    }
+                }
+                CloseHandle(hfile);
+                if (!file_ok)
+                    break;
+
+                std::vector<BYTE> digest(hash_len);
+                if (BCryptFinishHash(hash, digest.data(), hash_len, 0) != 0)
+                    break;
+
+                std::ostringstream ss;
+                for (BYTE b : digest)
+                {
+                    char hex[3];
+                    std::snprintf(hex, sizeof(hex), "%02x", b);
+                    ss << hex;
+                }
+                result = ss.str();
+            } while (false);
+
+            if (hash)
+                BCryptDestroyHash(hash);
+            BCryptCloseAlgorithmProvider(alg, 0);
+            return result;
+        }
+
+        // Download the binary with the agent's own access key, check it against the SHA-256 the
+        // manifest announces, and stage it as hsm-agent.new.exe. On failure nothing is left behind.
+        bool Stage(const AgentConfig& config, const Offered& offered, const std::wstring& new_exe)
+        {
+            const ServerUrl url = ParseServerUrl(config.server_address, config.port);
+            const std::string where = url.host + ":" + std::to_string(url.port);
+
+            Log("update: downloading version " + offered.version + " from " + where);
+
+            WinHttpSession sess(url.host, url.port, config.allow_untrusted_certificate);
+            if (!sess.Valid())
+            {
+                LogErr("update: cannot open a connection to " + where);
+                return false;
+            }
+
+            std::vector<char> exe_body;
+            std::wstring sha256_header_name = L"X-Agent-Sha256";
+            std::string header_sha256;
+            const std::wstring key_header = L"Key: " + Utf8ToWide(config.access_key);
+            const int status = HttpGet(sess, L"/api/agent/exe", url.https, key_header, exe_body, &sha256_header_name, &header_sha256);
+            if (status != 200)
+            {
+                // 401: the access key of the config is not one this server knows.
+                LogErr("update: GET /api/agent/exe on " + where + ": " + DescribeStatus(status) + "; nothing is changed");
+                return false;
+            }
+            if (exe_body.empty())
+            {
+                LogErr("update: GET /api/agent/exe on " + where + " is empty; nothing is changed");
+                return false;
+            }
+
+            {
+                HANDLE hf = CreateFileW(new_exe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hf == INVALID_HANDLE_VALUE)
+                {
+                    const DWORD code = GetLastError();
+                    LogErr("update: cannot write hsm-agent.new.exe (error " + std::to_string(code) + ")");
+                    return false;
+                }
+
+                DWORD written = 0;
+                const BOOL written_ok = WriteFile(hf, exe_body.data(), static_cast<DWORD>(exe_body.size()), &written, nullptr);
+                CloseHandle(hf);
+
+                if (!written_ok || written != static_cast<DWORD>(exe_body.size()))
+                {
+                    DeleteFileW(new_exe.c_str());
+                    LogErr("update: hsm-agent.new.exe could not be written in full; nothing is changed");
+                    return false;
+                }
+            }
+
+            const std::string actual_sha256 = Sha256File(new_exe);
+            if (actual_sha256.empty())
+            {
+                DeleteFileW(new_exe.c_str());
+                LogErr("update: cannot compute the SHA-256 of the downloaded binary; nothing is changed");
+                return false;
+            }
+
+            // Prefer the manifest's sha256 (from /api/agent/version); fall back to the response header.
+            const std::string& expected = !offered.sha256.empty() ? offered.sha256 : header_sha256;
+            if (actual_sha256 != expected)
+            {
+                DeleteFileW(new_exe.c_str());
+                LogErr("update: SHA-256 mismatch: the server announced " + expected + ", the download is " + actual_sha256 + "; nothing is changed");
+                return false;
+            }
+
+            Log("update: SHA-256 verified, staged as hsm-agent.new.exe");
+            return true;
+        }
+
+        // ---- Stop, swap, start, health gate (steps 2 to 5) -------------------------------------------
+
+        // The staged file is of no use once the update is given up before the swap.
+        int Aborted(const std::wstring& new_exe)
+        {
+            DeleteFileW(new_exe.c_str());
             return 1;
         }
 
-        Log("HSMAgent running with new version — update successful");
-        CloseServiceHandle(svc);
-        CloseServiceHandle(scm);
-        return 0;
+        // A failure after the stop and before the swap. The old binary is where it was, so the old
+        // version runs again if it was running: an update that changed nothing must not leave the
+        // agent down.
+        int Interrupted(SC_HANDLE svc, bool was_running, const std::wstring& new_exe)
+        {
+            DeleteFileW(new_exe.c_str());
+
+            if (was_running && !StartAgent(svc))
+            {
+                const DWORD code = GetLastError();
+                LogErr("update: the HSMAgent service could not be started again (error " + std::to_string(code) + "): it is stopped, start it");
+            }
+
+            return 1;
+        }
+
+        // The new binary back to hsm-agent.new.exe, the old one back in place and running again if
+        // it was. Exit code 2, apart from 1: what failed is the new version, not the machine.
+        int RolledBack(SC_HANDLE svc, const std::wstring& install_exe, const std::wstring& new_exe, const std::wstring& old_exe, bool was_running)
+        {
+            MoveFileExW(install_exe.c_str(), new_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+            const BOOL restored = MoveFileExW(old_exe.c_str(), install_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+
+            if (was_running && !StartAgent(svc))
+            {
+                const DWORD code = GetLastError();
+                LogErr("update: rollback: the previous version could not be started either (error " + std::to_string(code) + "): the HSMAgent service is stopped");
+            }
+
+            if (!restored)
+                LogErr("update: rollback: hsm-agent.old.exe could not be put back as hsm-agent.exe; run the install script again");
+
+            LogErr("update: rolled back to " HSM_AGENT_VERSION);
+            return kUpdateRolledBackExitCode;
+        }
+
+        int Install(const AgentConfig& config, const Offered& offered)
+        {
+            const std::wstring install_exe = InstallExePath();
+            const std::wstring new_exe = NewExePath();
+            const std::wstring old_exe = OldExePath();
+
+            // --- Step 1: download, verify, stage --------------------------------------------------
+            if (!Stage(config, offered, new_exe))
+                return 1;
+
+            ServiceHandles service;
+            service.scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+            if (service.scm == nullptr)
+            {
+                const DWORD code = GetLastError();
+                LogErr("update: cannot open the service control manager (error " + std::to_string(code) + "): nothing is changed");
+                return Aborted(new_exe);
+            }
+
+            service.svc = OpenServiceW(service.scm, kServiceName, SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
+            if (service.svc == nullptr)
+            {
+                const DWORD code = GetLastError();
+                LogErr("update: cannot open the HSMAgent service (error " + std::to_string(code) + "): nothing is changed");
+                return Aborted(new_exe);
+            }
+
+            // --- Step 2: stop the service ---------------------------------------------------------
+            // A service that was running must be running again if the swap fails; one that was
+            // stopped stays stopped.
+            const bool was_running = ServiceState(service.svc) != SERVICE_STOPPED;
+
+            if (was_running)
+            {
+                Log("update: stopping the HSMAgent service (up to 60 s)");
+                SERVICE_STATUS status = {};
+                if (!ControlService(service.svc, SERVICE_CONTROL_STOP, &status))
+                {
+                    const DWORD code = GetLastError();
+                    // Refused, but already stopping or stopped by something else in between: go
+                    // on waiting for it.
+                    const DWORD state = ServiceState(service.svc);
+                    if (state != SERVICE_STOPPED && state != SERVICE_STOP_PENDING)
+                    {
+                        LogErr("update: cannot stop the HSMAgent service (error " + std::to_string(code) + "): nothing is changed");
+                        return Aborted(new_exe);
+                    }
+                }
+            }
+
+            if (!WaitForServiceState(service.svc, SERVICE_STOPPED, 60000))
+            {
+                // Left as it is: a service that is still stopping cannot be started, and the
+                // staged binary is of no use without the swap.
+                LogErr("update: the HSMAgent service did not stop within 60 s; nothing is changed");
+                return Aborted(new_exe);
+            }
+
+            if (was_running)
+                Log("update: the HSMAgent service is stopped");
+
+            // --- Steps 3 and 4: the rename dance ---------------------------------------------------
+            // Rename, never delete: this process is usually the installed binary itself, which
+            // Windows lets be renamed but not removed while it runs.
+            DeleteFileW(old_exe.c_str()); // a stale .old of an earlier update
+            if (!MoveFileExW(install_exe.c_str(), old_exe.c_str(), MOVEFILE_REPLACE_EXISTING))
+            {
+                const DWORD code = GetLastError();
+                LogErr("update: cannot rename hsm-agent.exe to hsm-agent.old.exe (error " + std::to_string(code) + "): nothing is changed");
+                return Interrupted(service.svc, was_running, new_exe);
+            }
+
+            if (!MoveFileExW(new_exe.c_str(), install_exe.c_str(), MOVEFILE_REPLACE_EXISTING))
+            {
+                const DWORD code = GetLastError();
+                // Try to restore the old binary.
+                const BOOL restored = MoveFileExW(old_exe.c_str(), install_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+                LogErr("update: cannot rename hsm-agent.new.exe to hsm-agent.exe (error " + std::to_string(code) + ")" +
+                       std::string(restored ? "; the previous binary is back in place"
+                                            : "; the previous binary could not be put back either: hsm-agent.exe is missing,"
+                                              " rename hsm-agent.old.exe to hsm-agent.exe or run the install script again"));
+                if (!restored)
+                    return 1; // nothing to start: both files stay where they are for the manual repair
+
+                return Interrupted(service.svc, was_running, new_exe);
+            }
+
+            Log("update: binary swapped");
+
+            // --- Step 5: start and the health gate --------------------------------------------------
+            if (!StartAgent(service.svc))
+            {
+                const DWORD code = GetLastError();
+                LogErr("update: the HSMAgent service does not start with version " + offered.version + " (error " + std::to_string(code) + ")");
+                return RolledBack(service.svc, install_exe, new_exe, old_exe, was_running);
+            }
+
+            Log("update: health gate: waiting up to 30 s for the service to reach RUNNING");
+            if (!WaitForServiceState(service.svc, SERVICE_RUNNING, 30000))
+            {
+                LogErr("update: version " + offered.version + " did not reach RUNNING within 30 s");
+
+                // Stop whatever the new version is doing (it may still be in START_PENDING), so
+                // that its binary can be moved.
+                SERVICE_STATUS status = {};
+                ControlService(service.svc, SERVICE_CONTROL_STOP, &status);
+                if (!WaitForServiceState(service.svc, SERVICE_STOPPED, 15000))
+                    LogErr("update: the new version did not stop within 15 s either: its binary is renamed under it while it still runs");
+
+                return RolledBack(service.svc, install_exe, new_exe, old_exe, was_running);
+            }
+
+            Log("update: version " + offered.version + " is running (the previous one was " HSM_AGENT_VERSION ")");
+            return 0;
+        }
+    } // namespace
+
+    int RunCheckUpdate(const std::wstring& config_path)
+    {
+        AgentConfig config;
+        Offered offered;
+        std::string error;
+        if (!Prepare(config_path, config, offered, error))
+        {
+            std::cerr << "hsm-agent: --check-update: " << error << std::endl;
+            return 1;
+        }
+
+        switch (JudgeUpdate(offered.version, HSM_AGENT_VERSION, /*allow_downgrade=*/false))
+        {
+        case UpdateVerdict::UpToDate:
+            std::cout << "hsm-agent " HSM_AGENT_VERSION " is up to date: the server offers " << offered.version << "." << std::endl;
+            return 0;
+        case UpdateVerdict::Install: // no downgrade flag: the offered version is newer
+            std::cout << "hsm-agent " HSM_AGENT_VERSION ": the server offers a newer version, " << offered.version
+                      << " (hsm-agent.exe --update installs it)." << std::endl;
+            return kUpdateOfferedNewerExitCode;
+        case UpdateVerdict::Older:
+            std::cout << "hsm-agent " HSM_AGENT_VERSION ": the server offers an older version, " << offered.version << "." << std::endl;
+            return kUpdateOfferedOlderExitCode;
+        case UpdateVerdict::Unreadable:
+            std::cerr << "hsm-agent: --check-update: cannot compare the versions: the server offers '" << offered.version
+                      << "', this agent is " HSM_AGENT_VERSION " (both must be x.y.z)." << std::endl;
+            return 1;
+        }
+        return 1;
+    }
+
+    int RunUpdate(const std::wstring& config_path, bool allow_downgrade)
+    {
+        AgentConfig config;
+        Offered offered;
+        std::string error;
+        if (!Prepare(config_path, config, offered, error))
+        {
+            std::cerr << "hsm-agent: --update: " << error << std::endl;
+            return 1;
+        }
+
+        switch (JudgeUpdate(offered.version, HSM_AGENT_VERSION, allow_downgrade))
+        {
+        case UpdateVerdict::UpToDate:
+            std::cout << "hsm-agent " HSM_AGENT_VERSION ": already up to date." << std::endl;
+            return 0;
+        case UpdateVerdict::Older:
+            std::cerr << "hsm-agent " HSM_AGENT_VERSION ": the server offers an older version, " << offered.version
+                      << "; --allow-downgrade is needed to install it." << std::endl;
+            return kUpdateOfferedOlderExitCode;
+        case UpdateVerdict::Unreadable:
+            std::cerr << "hsm-agent: --update: cannot compare the versions: the server offers '" << offered.version
+                      << "', this agent is " HSM_AGENT_VERSION " (both must be x.y.z)." << std::endl;
+            return 1;
+        case UpdateVerdict::Install:
+            break;
+        }
+
+        return Install(config, offered);
     }
 
     // ---- --restart-service: bounce the service to apply a config change (no binary swap) ----------

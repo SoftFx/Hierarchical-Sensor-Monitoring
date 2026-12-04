@@ -52,9 +52,15 @@ curl; only the `hsm-agent` executable is Windows + HTTP gated.
 hsm-agent --console               run in the foreground (Ctrl-C to stop) — debugging
 hsm-agent --install               register the auto-start service (Administrator)
 hsm-agent --uninstall             stop + remove the service (Administrator)
+hsm-agent --check-update          print the installed version and the server's (Administrator)
+hsm-agent --update                install the version the server offers when it is newer
+                                  (--allow-downgrade: also an older one) (Administrator)
 hsm-agent --config <path>         override the config location
 (no arguments)                    service mode — used by the Windows SCM
 ```
+
+The agent does not update itself: an administrator runs `--check-update` or `--update` on the machine
+(#2026; both need the installed service; exit codes in [docs/hsm-agent.md](../../docs/hsm-agent.md#update)).
 
 Install drops the service `HSMAgent` as **Automatic (Delayed)** with crash auto-restart, and
 registers the `HSMAgent` Event Log source. Logs go to the Windows **Application** Event Log
@@ -71,7 +77,7 @@ Default location: `%ProgramData%\HSM Agent\config.json` (see
 | `server.port` | `443` | HSM server port |
 | `server.accessKey` | — (required) | per-product access key |
 | `server.allowUntrustedCertificate` | `false` | accept a self-signed server cert |
-| `server.transport` | `"session"` | `"session"` (the default since 0.6.0): one WebSocket to the server's collector session endpoint, nothing over the HTTP routes and no fallback to them; values, files and server directives all travel on it. Needs HSMServer 3.43.0 or later. `"http"`: a request per batch, for an older server or a proxy that does not pass WebSockets. Any other value refuses to start. The periodic update check runs either way |
+| `server.transport` | `"session"` | `"session"` (the default since 0.6.0): one WebSocket to the server's collector session endpoint, nothing over the HTTP routes and no fallback to them; values, files and server directives all travel on it. Needs HSMServer 3.43.0 or later. `"http"`: a request per batch, for an older server or a proxy that does not pass WebSockets. Any other value refuses to start. |
 | `identity.computerName` | `"auto"` | `"auto"`/blank → the machine host name |
 | `identity.module` | `"HSM Agent"` | module segment for module sensors |
 | `sensors.computer` | `true` | umbrella host bundle (CPU/RAM/disks/network/OS) |

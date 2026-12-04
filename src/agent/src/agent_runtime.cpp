@@ -6,7 +6,7 @@
 #include "agent/apply_update.hpp"
 #include "agent/config.hpp"
 #include "agent/paths.hpp"
-#include "agent/update_checker.hpp"
+#include "agent/server_http.hpp"
 #endif
 
 #include <chrono>
@@ -24,6 +24,60 @@
 namespace hsm::agent
 {
     namespace hc = hsm::collector;
+
+#ifdef _WIN32
+    namespace
+    {
+        // Short timeouts: the probe runs on the runtime's main thread between two waits for the stop
+        // signal, so a black-holed port must not hold a service stop for long. They apply per phase
+        // (resolve, connect, send, receive) and the connect one per resolved address, so one probe of a
+        // black-holed dual-stack host can still take about twice this; a stop that arrives meanwhile
+        // waits for that one probe only (the runtime skips the second).
+        constexpr int kProbeTimeoutMs = 2000;
+
+        // True when an HSM Sensor API answers on `port` of the configured server host: a
+        // `GET /api/sensors/testConnection` there returns 200 within a few seconds, over https (as the
+        // agent's collector sends, even for an `http://` address) and under the config's certificate
+        // policy, without a proxy (the collector's transport does not use the WinHTTP one), and
+        // whether that answer carries the `X-Hsm-Server` marker that only an HSM server's
+        // testConnection sets. Used by the retired-port check (#1655). `port` always wins over a port
+        // written into `server.address`, the way the collector's endpoint builder treats it.
+        PortAnswer ProbeServerPort(const AgentConfig& config, int port)
+        {
+            const ServerUrl url = ParseServerUrl(config.server_address, port);
+            if (!url.ok)
+                return PortAnswer::Nothing;
+
+            // `port`, not url.port: a port written into server.address does not reach the collector's
+            // endpoint either, and the question here is about the port the collector is using.
+            //
+            // Always TLS, whatever scheme server.address names: the agent never enables the collector's
+            // plaintext transport, so the endpoint builder (MakeEndpoints, allow_plaintext = false)
+            // sends an "http://" address over https as well. A plain-HTTP probe would get a 400 from
+            // the server's TLS listener and call a working server unreachable.
+            constexpr bool kHttps = true;
+            // No WinHTTP proxy: the collector's libcurl transport ignores the machine-wide WinHTTP proxy
+            // (netsh winhttp), so a probe through it could see a different network than the data does
+            // (a proxy that only lets CONNECT through to 443 would make a working 44330 look dead).
+            // Not matched: libcurl does follow HTTPS_PROXY / ALL_PROXY from the service's environment,
+            // and this probe does not. On such a host the probe goes direct while the data goes through
+            // that proxy; the two-checks-in-a-row rule and the hourly notices are what is left.
+            WinHttpSession sess(url.host, port, config.allow_untrusted_certificate, WINHTTP_ACCESS_TYPE_NO_PROXY);
+            if (!sess.Valid())
+                return PortAnswer::Nothing;
+
+            std::vector<char> body;
+            std::wstring marker_name = Utf8ToWide(kServerMarkerHeader); // retired_port.hpp
+            std::string marker;
+            const int status = HttpGet(sess, L"/api/sensors/testConnection", kHttps, L"", body, &marker_name, &marker, kProbeTimeoutMs);
+            if (status != 200)
+                return PortAnswer::Nothing;
+            // Exactly the value the server sends. A "not a stranger" check, not authentication: any
+            // service on 443 of that host can send it (see kServerMarkerHeader).
+            return marker == kServerMarkerValue ? PortAnswer::HsmServer : PortAnswer::Unidentified;
+        }
+    } // namespace
+#endif
 
     AgentRuntime::AgentRuntime(AgentConfig config, LogFn log)
         : config_(std::move(config)), log_(std::move(log))
@@ -140,9 +194,9 @@ namespace hsm::agent
 
             // Same persist-then-restart sequence as a sensor-group directive: the collector's endpoint
             // is built once at Start, so the new port needs a fresh process, and config_ itself is
-            // left alone (UpdateChecker reads it on its own thread). The file is read back and only
-            // the port changes, and only while it still names the address and port that were
-            // probed (MoveConfigToStandardPort).
+            // left alone: the directive handler (on the collector's thread) reads its strings too, so
+            // it is never reassigned as a whole. The file is read back and only the port changes, and
+            // only while it still names the address and port that were probed (MoveConfigToStandardPort).
             //
             // The directive handler (collector thread) also writes config.json from a copy of
             // config_, and nothing serializes the two writers. They cannot overlap: a directive
@@ -211,41 +265,26 @@ namespace hsm::agent
         try
         {
 #ifdef _WIN32
-            // If a previous self-update succeeded, clean up the old binary now that the new
-            // service is confirmed running (this is the first Run() call after the swap).
-            const std::wstring old_exe = OldExePath();
-            if (GetFileAttributesW(old_exe.c_str()) != INVALID_FILE_ATTRIBUTES)
-                DeleteFileW(old_exe.c_str());
-#endif
-
-#ifdef _WIN32
-            // Create the UpdateChecker before the collector so the directive callback can reference
-            // it by address. The thread is not started until updater.Start() below.
-            UpdateChecker updater(
-                config_,
-                [this](int level, const std::string& msg) {
-                    Log(static_cast<hc::LogLevel>(level), msg);
-                },
-                [this] { RequestStop(); });
+            // What an update leaves behind in the install dir: the previous binary, once the new one
+            // runs (the rollback target of --update), and a staged hsm-agent.new.exe of an update that
+            // never got to its swap. Both go now that this version runs.
+            for (const std::wstring& leftover : { OldExePath(), NewExePath() })
+                if (GetFileAttributesW(leftover.c_str()) != INVALID_FILE_ATTRIBUTES)
+                    DeleteFileW(leftover.c_str());
 #endif
 
             hc::CollectorOptions opts = BuildOptions();
 
 #ifdef _WIN32
-            // X-Agent-Version: server uses it to decide whether to emit update-available directives.
+            // X-Agent-Version: how the server tells an agent that acts on directives from an ordinary
+            // collector (#1198); only the former is sent any.
             opts.extra_request_headers.push_back({"X-Agent-Version", HSM_AGENT_VERSION});
 
             // Handle server directives delivered via data-POST response headers (#1198), or pushed
             // on the collector session when server.transport is "session" (#1660 step 5).
-            opts.on_server_directive = [this, &updater](const std::string& verb, const std::string& payload)
+            opts.on_server_directive = [this](const std::string& verb, const std::string& payload)
             {
-                if (verb == "update-available")
-                {
-                    // Server knows there is a newer binary; wake the UpdateChecker immediately
-                    // instead of waiting for the next scheduled poll.
-                    updater.TriggerCheck();
-                }
-                else if (verb == "sensor-disable" || verb == "sensor-enable")
+                if (verb == "sensor-disable" || verb == "sensor-enable")
                 {
                     const bool enable = (verb == "sensor-enable");
                     const std::string& group = payload;
@@ -265,9 +304,9 @@ namespace hsm::agent
                         return;
 
                     // Persist a copy with this one flag flipped. config_ itself is only ever bool-mutated
-                    // (below, after a successful write), never whole-struct reassigned: UpdateChecker
-                    // holds config_ by reference and reads its std::string members on its own thread, so
-                    // a string-reallocating assign here would be a data race / use-after-free.
+                    // (below, after a successful write), never whole-struct reassigned: the runtime
+                    // thread reads its std::string members in the retired-port watcher, so a
+                    // string-reallocating assign here would be a data race / use-after-free.
                     AgentConfig updated = config_;
                     updated.*member = enable;
 
@@ -286,8 +325,8 @@ namespace hsm::agent
                     // sensor set is built once at Start. RequestStop() alone just stops the service:
                     // the SCM does NOT auto-restart a graceful (exit-0) stop, only a crash. So spawn the
                     // detached --restart-service helper FIRST; it outlives this process, waits for
-                    // STOPPED, then StartService()s us back up (the no-swap twin of the self-update
-                    // --apply-update path). If several groups change in ONE response, only the first
+                    // STOPPED, then StartService()s us back up (the no-swap twin of what --update
+                    // does). If several groups change in ONE response, only the first
                     // spawns the helper and calls RequestStop — the helper re-reads the now fully
                     // updated config.json, so the rest just record their flag.
                     bool already_stopping;
@@ -365,7 +404,7 @@ namespace hsm::agent
             // ".module/Version" = this agent.
             if (config_.sensors_module)
                 // The agent IS the monitored application, so report its own build version
-                // (HSM_AGENT_VERSION) as ".module/Version" — it then tracks every self-update,
+                // (HSM_AGENT_VERSION) as ".module/Version" — it then tracks every update,
                 // instead of the static config placeholder. Falls back to config only if a custom
                 // productVersion was explicitly set to a non-default value.
                 collector.AddAllModuleSensors(
@@ -434,18 +473,10 @@ namespace hsm::agent
             if (on_started)
                 on_started();
 
-#ifdef _WIN32
-            updater.Start();
-#endif
-
             if (retired_port)
                 WaitForStopWatchingRetiredPort();
             else
                 WaitForStop();
-
-#ifdef _WIN32
-            updater.Stop();
-#endif
 
             Log(hc::LogLevel::Info, "HSM Agent stopping...");
             collector.Stop(); // bounded graceful drain (capped internally)

@@ -34,7 +34,7 @@ namespace hsm::agent
     /// if the file cannot be opened.
     bool ReadTextFileWide(const std::wstring& path, std::string& out);
 
-    // --- Install paths (%ProgramFiles%) — used by self-update (epic #1174) -----------------------
+    // --- Install paths (%ProgramFiles%) — used by --update (#2026) -----------------------------------
 
     /// `%ProgramFiles%\HSM Agent` — the directory the install script places the exe in.
     std::wstring ProgramFilesAgentDir();
