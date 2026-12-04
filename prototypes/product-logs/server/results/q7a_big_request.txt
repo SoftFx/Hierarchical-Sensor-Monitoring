@@ -1,0 +1,6 @@
+lf: 1000000 lines, 99665943 bytes, tenant 91
+status=200 time=1.605883s
+stored: {"n":"1000000"}
+crlf: 1000000 lines, 100665943 bytes, tenant 92
+status=200 time=1.168455s
+stored: {"n":"1000000"}

@@ -1,0 +1,18 @@
+
+=== 1. a line of 300 KB (VictoriaLogs -insert.maxLineSizeBytes default 256 KB)
+status: 200
+stored rows: {"n":"0"}
+2026-12-04T22:19:49.953Z	warn	VictoriaLogs/app/vlinsert/insertutil/line_reader.go:108	remoteAddr="192.168.112.2:54278", requestURI="/logs/short/insert/jsonline?_stream_fields=product,host,application,log&_msg_field=_msg&
+vl_too_long_lines_skipped_total 1
+vl_rows_dropped_total{reason="too_big_timestamp"} 1
+vl_rows_dropped_total{reason="too_small_timestamp"} 1
+
+=== 2. fail-fast intake: retry_attempts 1, request timeout 5 s
+22:20:02 vl-short stopped
+plain client: status=400 time=9.601780s
+22:21:12 vl-short started
+{"lines":"0","uniq":"0"}
+host Vector:
+      1 2026-12-04T22:20:30.040231Z ERROR sink{component_kind="sink" component_id=to_hsm component_type=http}:request{request_id=4}: vector_common::internal_event::serv
+      1 2026-12-04T22:20:30.040239Z ERROR sink{component_kind="sink" component_id=to_hsm component_type=http}:request{request_id=4}: vector_common::internal_event::comp
+      1 Not retriable; dropping the request. reason="Default retry strategy: Bad Request"

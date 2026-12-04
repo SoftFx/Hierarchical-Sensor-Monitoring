@@ -1,0 +1,25 @@
+
+=== 1. fail-fast intake, store stopped: full answer
+HTTP/1.1 400 Bad Request
+Content-Length: 59
+Content-Type: application/json
+
+{"code":400,"message":"Contents failed to deliver to sink"}
+
+=== 2. malformed JSON (store up)
+HTTP/1.1 400 Bad Request
+Content-Length: 127
+Content-Type: application/json
+
+{"code":400,"message":"Failed decoding body: ParsingError(Error parsing JSON: Error(\"expected value\", line: 1, column: 10))"}
+
+=== 3. wrong Content-Encoding (claims zstd, plain body)
+HTTP/1.1 422 Unprocessable Entity
+Content-Length: 72
+Content-Type: application/json
+
+{"code":422,"message":"Failed decompressing payload with zstd decoder."}
+
+=== 4. legacy namespace: body field named like a gate header vs the header
+status 200
+{"X-Hsm-Product":"from-body","message":"m","path":"/","source_type":"http_server","timestamp":"2026-12-04T22:23:07.679576486Z"}

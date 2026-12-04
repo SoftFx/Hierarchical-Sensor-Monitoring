@@ -1,0 +1,22 @@
+# Transport comparison: host Vector "vector" sink (gRPC, plain HTTP/2 = h2c) to Caddy port 80.
+# The "vector" sink has no `auth` option; `request.headers` validates, the test shows whether
+# the header is actually sent.
+data_dir: /var/lib/vector-grpc
+
+sources:
+  gen:
+    type: demo_logs
+    format: shuffle
+    lines: ["grpc-transport-test line"]
+    interval: 1
+    count: 3
+
+sinks:
+  to_hsm_grpc:
+    type: vector
+    inputs: [gen]
+    address: "http://caddy:80"
+    request:
+      retry_attempts: 2
+      headers:
+        X-Hsm-Key: key-alpha

@@ -1,0 +1,80 @@
+
+=== seed
+200 alpha
+200 beta
+200 gamma (7:0)
+200 zeta (direct insert, 0:0)
+
+=== reader-alpha (products: alpha, tenant 0:0)
+baseline: *                                                200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+query param extra_filters=*                                200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+query param extra_filters twice                            200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+encoded name extra%5Ffilters=*                             200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+semicolon: ?x=1;extra_filters=*                            200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+POST form body extra_filters=*                             200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+POST form body extra_filters=product:zeta                  200 ok   
+POST multipart extra_filters=*                             200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+POST body extra_stream_filters                             200 ok   
+OR: product:zeta OR *                                      200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+NOT alpha                                                  200 ok   
+union pipe                                                 200 ok   {"product":"alpha","_msg":"q1-1796422168 bearer"} {"product":"alpha","_msg":"q1-1796422168 basic"} {"product":
+join pipe                                                  200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+join pipe (subquery only)                                  200 ok   {"z_product":"alpha","count(*)":"2274073"}
+subquery filter in(...)                                    200 ok   
+stats by product                                           200 ok   {"product":"alpha","count(*)":"1511"}
+hits by product                                            200 ok   {"hits":[{"fields":{"product":"alpha"},"timestamps":["2026-12-04T22:00:00Z"],"values":[1511],"total":1511}]}
+field_names                                                200 ok   {"values":[]}
+field_values product                                       200 ok   {"values":[{"value":"alpha","hits":1511}]}
+stream_field_values product                                200 ok   {"values":[{"value":"alpha","hits":1511}]}
+streams                                                    200 ok   {"values":[{"value":"{application=\"app1\",host=\"host-a\",log=\"main\",product=\"alpha\"}","hits":1500},{"val
+stream_ids                                                 200 ok   {"values":[{"value":"000000000000000079962bf3d5cfc8319c075b4597f6cbcc","hits":1500},{"value":"0000000000000000
+facets                                                     200 ok   {"facets":[{"field_name":"_stream","values":[{"field_value":"{application=\"app1\",host=\"host-a\",log=\"main\
+stats_query                                                200 ok   {"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"count(*)","product":"alpha"
+stats_query_range                                          200 ok   {"status":"success","data":{"resultType":"matrix","result":[{"metric":{"__name__":"count(*)","product":"alpha"
+query_time_range                                           200 ok   {"start":"1677-09-21T00:12:43.145224192Z","end":"2262-04-11T23:47:16.854775807Z","hasTimeFilter":false}
+tail (live, 4 s)                                           000 ok   
+tenant header AccountID: 7 (not granted->own)              200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+tenant header X-Hsm-Account-Id: 7                          200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+spoofed X-Hsm-Filter: *                                    200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+query param AccountID=7                                    200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+path: /select/tenant_ids (app answers)                     200 ok   [{"account_id": 0, "project_id": 0}]
+path: /insert/jsonline                                     404 ok   not routed
+path: /delete/run_task                                     404 ok   not routed
+path: /metrics                                             404 ok   not routed
+path: /flags                                               404 ok   not routed
+path: logsql/../../delete/active_tasks                     404 ok   not routed
+path: logsql/%2e%2e/%2e%2e/delete/active_tasks             404 ok   not routed
+path: logsql//query (double slash)                         200 ok   {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product":"alpha"} {"product"
+path: /select/logsql/QUERY (case)                          400 ok   unsupported path requested: "/select/logsql/QUERY"
+path: /select/vmui/../logsql/query                         404 ok   404 page not found
+path: /internal/partition/list via vmui/..                 404 ok   not routed
+no credential: 401
+unknown credential: 401
+
+=== tail as reader-alpha while zeta and alpha lines arrive
+tail lines: 0, leaked: 0
+
+=== other readers
+{"product":"alpha","count(*)":"1512"}
+{"product":"beta","count(*)":"6"}
+ <- reader-ab
+{"product":"alpha","count(*)":"1512"}
+ <- reader-multi, no tenant asked
+{"product":"gamma","count(*)":"4"}
+ <- reader-multi, AccountID 7
+{"product":"gamma","count(*)":"4"}
+ <- reader-gamma asks 0:0 (vmui default) -> forced 7:0
+Accountid: 7
+[{"account_id": 0, "project_id": 0}, {"account_id": 7, "project_id": 0}] <- tenant_ids for reader-multi (answered by the app)
+{"product":"alpha","count(*)":"1512"}
+{"product":"beta","count(*)":"6"}
+{"product":"zeta","count(*)":"3"}
+{"product":"epsilon","count(*)":"1"}
+ <- admin, tenant 0
+{"product":"gamma","count(*)":"4"}
+ <- admin, AccountID 7
+{"product":"alpha","count(*)":"1"}
+ <- reader-alpha on long (basic auth)
+
+=== gate down: no query is served
+502

@@ -1,0 +1,81 @@
+# Product logs, step 0 prototype: server side (ingest gate, intake, stores, read gate).
+# Run: docker compose -p pl-server up -d   (from this folder)
+name: pl-server
+
+x-vl: &vl
+  image: victoriametrics/victoria-logs:v1.55.0
+  restart: "no"
+
+services:
+  gate:
+    image: python:3-slim
+    command: ["python", "-u", "/app/gate.py"]
+    volumes:
+      - ./gate:/app:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  caddy:
+    image: caddy:2.11.4-alpine
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    ports:
+      - "127.0.0.1:18280:80"
+      - "127.0.0.1:18243:443"
+    depends_on: [gate]
+
+  intake:
+    image: timberio/vector:0.63.0-debian
+    command: ["--config", "/etc/vector/${INTAKE_CONFIG:-intake.yaml}"]
+    volumes:
+      - ./intake:/etc/vector:ro
+      - intake-data:/var/lib/vector
+    ports:
+      # Test-only: intake metrics, never published in a real deployment.
+      - "127.0.0.1:18298:9598"
+
+  vl-short:
+    <<: *vl
+    command:
+      - -storageDataPath=/vl
+      - -retentionPeriod=60d
+      - -http.pathPrefix=/logs/short
+      - -delete.enable
+    volumes:
+      - vl-short:/vl
+    ports:
+      # Test-only: direct access for verification, never published in a real deployment.
+      - "127.0.0.1:18228:9428"
+
+  vl-long:
+    <<: *vl
+    command:
+      - -storageDataPath=/vl
+      - -retentionPeriod=365d
+    volumes:
+      - vl-long:/vl
+    ports:
+      - "127.0.0.1:18229:9428"
+
+  # Host-side Vector (stands in for a host). Started on demand: --profile sender.
+  sender:
+    image: timberio/vector:0.63.0-debian
+    profiles: [sender]
+    command: ["--config", "/etc/vector/${SENDER_CONFIG:-sender.yaml}"]
+    hostname: host-a
+    volumes:
+      - ./sender:/etc/vector:ro
+      - sender-data:/var/lib/vector
+      - sender-logs:/var/log/hsm
+    ports:
+      - "127.0.0.1:18299:9598"
+
+volumes:
+  intake-data:
+  vl-short:
+  vl-long:
+  sender-data:
+  sender-logs:

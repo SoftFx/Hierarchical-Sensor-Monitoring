@@ -1,0 +1,94 @@
+{
+	persist_config off
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2 h2c
+	}
+}
+
+# Ingest gate: the app (stub "gate") decides whether the key may send logs and answers with
+# the product name, product type and tenant; Caddy copies them onto the request it passes to
+# the intake. Log bytes never pass through the app.
+(ingest_gate) {
+	forward_auth gate:8080 {
+		uri /auth/ingest
+		copy_headers X-Hsm-Product X-Hsm-Product-Type X-Hsm-Account-Id X-Hsm-Project-Id
+	}
+}
+
+# Read gate (first half): ask the app who reads, set the tenant and the mandatory filter.
+# Values the gate sets are never taken from the client.
+(read_gate) {
+	request_header -X-Hsm-Filter
+	request_header -X-Hsm-Account-Id
+	request_header -X-Hsm-Project-Id
+	forward_auth gate:8080 {
+		uri /auth/read
+		copy_headers X-Hsm-Account-Id X-Hsm-Project-Id X-Hsm-Filter
+	}
+	request_header AccountID {http.request.header.X-Hsm-Account-Id}
+	request_header ProjectID {http.request.header.X-Hsm-Project-Id}
+	uri query -extra_filters
+	uri query -extra_stream_filters
+	uri query +extra_filters {http.request.header.X-Hsm-Filter}
+	request_header -X-Hsm-Filter
+	request_header -X-Hsm-Account-Id
+	request_header -X-Hsm-Project-Id
+}
+
+(routes) {
+	# Host Vector "http" sink -> intake "http_server" source.
+	@ingest_http path /ingest/http /ingest/http/*
+	handle @ingest_http {
+		import ingest_gate
+		reverse_proxy intake:8080
+	}
+
+	# Host Vector "vector" sink (gRPC) -> intake "vector" source. The gRPC path is fixed.
+	@ingest_grpc path /vector.Vector/*
+	handle @ingest_grpc {
+		import ingest_gate
+		reverse_proxy h2c://intake:6000
+	}
+
+	# vmui asks for the tenant list; the app answers with the reader's tenants only.
+	@tenant_ids path /logs/short/select/tenant_ids /logs/long/select/tenant_ids
+	handle @tenant_ids {
+		rewrite * /tenant_ids
+		reverse_proxy gate:8080
+	}
+
+	# Only the query API and vmui are routed; nothing else of VictoriaLogs (insert, delete,
+	# internal, metrics, pprof, flags, tenant_ids) is reachable through the read gate.
+	# short: VictoriaLogs runs with -http.pathPrefix=/logs/short, the path passes unchanged.
+	@read_short path /logs/short/select/logsql/* /logs/short/select/vmui /logs/short/select/vmui/*
+	handle @read_short {
+		route {
+			import read_gate
+			reverse_proxy vl-short:9428
+		}
+	}
+
+	# long: VictoriaLogs runs without a prefix, Caddy strips /logs/long.
+	@read_long path /logs/long/select/logsql/* /logs/long/select/vmui /logs/long/select/vmui/*
+	handle @read_long {
+		route {
+			import read_gate
+			uri strip_prefix /logs/long
+			reverse_proxy vl-long:9428
+		}
+	}
+
+	handle {
+		respond "not routed" 404
+	}
+}
+
+http://:80 {
+	import routes
+}
+
+https://localhost, https://caddy {
+	tls internal
+	import routes
+}

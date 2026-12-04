@@ -1,0 +1,8 @@
+1
+22:25:24 vl-short stopped
+plain client: status=200 time=0.213779s
+22:25:44 restart the intake while the store is down (buffer must survive)
+22:26:30 vl-short started
+{"lines":"101","uniq":"101"}
+host Vector warnings/errors:
+4

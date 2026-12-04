@@ -1,0 +1,13 @@
+insert 10000 rows -> 200, SIGKILL after 0s, visible before kill: {"n":"0"}, after restart: {"n":"0"}
+insert 10000 rows -> 200, SIGKILL after 5s, visible before kill: {"n":"10000"}, after restart: {"n":"0"}
+insert 10000 rows -> 200, SIGKILL after 10s, visible before kill: {"n":"10000"}, after restart: {"n":"0"}
+insert 10000 rows -> 200, SIGKILL after 15s, visible before kill: {"n":"10000"}, after restart: {"n":"10000"}
+insert 10000 rows -> 200, SIGKILL after 20s, visible before kill: {"n":"10000"}, after restart: {"n":"10000"}
+insert 10000 rows -> 200, SIGKILL after 30s, visible before kill: {"n":"10000"}, after restart: {"n":"10000"}
+instance: pl-server-vl-flush, flush interval: 1s
+insert 10000 rows -> 200, SIGKILL after 0s, visible before kill: {"n":"0"}, after restart: {"n":"0"}
+insert 10000 rows -> 200, SIGKILL after 1s, visible before kill: {"n":"0"}, after restart: {"n":"0"}
+insert 10000 rows -> 200, SIGKILL after 2s, visible before kill: {"n":"10000"}, after restart: {"n":"0"}
+insert 10000 rows -> 200, SIGKILL after 3s, visible before kill: {"n":"10000"}, after restart: {"n":"10000"}
+insert 10000 rows -> 200, SIGKILL after 5s, visible before kill: {"n":"10000"}, after restart: {"n":"10000"}
+insert 10000 rows -> 200, SIGKILL after 10s, visible before kill: {"n":"10000"}, after restart: {"n":"10000"}

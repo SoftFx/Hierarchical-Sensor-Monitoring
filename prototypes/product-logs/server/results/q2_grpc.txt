@@ -1,0 +1,35 @@
+Output captured from manual runs on 2026-12-04 (docker run timberio/vector:0.63.0-debian --config ...):
+
+--- sender/sender-grpc.yaml (vector sink, TLS to caddy:443)
+ERROR vector::topology::builder: msg="Healthcheck failed." error=Request failed: code: 'Internal error', message: "h2 protocol error: http2 error", source: HttpError { ... hyper::Error(Http2, Error { kind: GoAway(b"", FRAME_SIZE_ERROR, Library) }) ... }
+ERROR ... Retries exhausted; dropping the request.
+ERROR ... Events dropped intentional=false count=2
+
+--- sender/sender-grpc-h2c.yaml without request.headers (h2c to http://caddy:80)
+ERROR ... Healthcheck failed. error=Request failed: code: 'The request does not have valid authentication credentials', message: "grpc-status header missing, mapped from HTTP status code 401"
+ERROR ... Non-retriable error; dropping the request.
+gate: {"result": 401, "form": null, "uri": "/vector.Vector/HealthCheck", "event": "ingest"}
+gate: {"result": 401, "form": null, "uri": "/vector.Vector/PushEvents", "event": "ingest"}
+
+--- sender/sender-grpc-h2c.yaml with request.headers X-Hsm-Key
+WARN vector::config::loading: Configuration warnings. warnings=["DEPRECATED: Configuration field `/sinks/to_hsm_grpc/request/headers` is ignored. Remove it; a future release will reject ignored fields."]
+gate: {"result": 401, "form": null, "uri": "/vector.Vector/PushEvents", "event": "ingest"}
+
+--- vector sink with auth: (validate)
+x sinks.s: unknown field `auth`, expected one of `version`, `address`, `routing`, `compression`, `batch`, `request`, `tls`, `keepalive`, `acknowledgements`
+
+--- ingest auth request as the stub sees it (gate /control/seen), POST with a body through Caddy
+/auth/ingest
+{'Host': 'localhost:18243', 'User-Agent': 'curl/8.18.0', 'Accept': '*/*', 'Content-Type': 'application/x-ndjson', 'Via': '1.1 Caddy', 'X-Forwarded-For': '192.168.112.1', 'X-Forwarded-Host': 'localhost:18243', 'X-Forwarded-Method': 'POST', 'X-Forwarded-Proto': 'https', 'X-Forwarded-Uri': '/ingest/http', 'X-Hsm-Product': 'spoof', 'Accept-Encoding': 'gzip'}
+(no Content-Length: the body does not reach the app; the client's X-Hsm-Product reaches the app and must be ignored there)
+
+--- Vector 0.63 environment variables (sender.yaml with uri: "${HSM_INGEST_URI:-https://caddy/ingest/http}")
+ERROR vector::cli: Configuration error. error=Failed to validate sink "to_hsm": HTTP/HTTPS template "${HSM_INGEST_URI:-https://caddy/ingest/http}" has no static authority (host) ...
+x Coercion failed at 'sinks.to_hsm.compression': No matching oneOf variant      (compression: "${HSM_COMPRESSION:-zstd}")
+vector --help: --dangerously-allow-env-var-interpolation  Allow interpolation of environment variables in configuration files.
+
+--- vmui in the built-in browser (cookie hsm_session=reader-multi / reader-gamma)
+GET  /logs/long/select/vmui/ 200, assets 200, GET /logs/long/select/tenant_ids 404 (before the app route), GET /logs/long/select/buildinfo 404
+POST /logs/long/select/logsql/query 200, hits 200, stream_field_names 200; page showed "q1-1796422168 audit"
+/logs/short/select/vmui/#/?...&accountID=7 as reader-multi: selector "7:0", lines "q5 gamma SECRETGAMMA"
+reader-gamma opened without accountID: URL became ...&accountID=7, selector "7:0", gamma lines shown

@@ -1,0 +1,43 @@
+
+=== A. plain client, intake acks only after the store: time of one POST with the store up
+status=200 time=1.344323s
+
+=== B. store stopped for 70 s, host Vector writes 100 lines
+22:14:48 vl-short stopped
+22:14:48 plain client meanwhile (curl -m 40):
+status=000 time=40.012717s
+22:15:59 vl-short started
+{"lines":"301","uniq":"101"}
+host Vector log during the outage:
+2026-12-04T22:15:29.797771Z  WARN sink{component_kind="sink" component_id=to_hsm component_type=http}:request{request_id=1}: vector::sinks::util::retries: Request timed out. If this happens often while the events are actually reaching their destination, try decreasing `batch.max_bytes` and/or using `compression` if applicable. Alternatively `request.timeout_secs` can be increased. retry_attempt=1
+2026-12-04T22:16:03.684091Z  WARN sink{component_kind="sink" component_id=to_hsm component_type=http}:request{request_id=1}: vector::sinks::util::retries: Request timed out. If this happens often while the events are actually reaching their destination, try decreasing `batch.max_bytes` and/or using `compression` if applicable. Alternatively `request.timeout_secs` can be increased. retry_attempt=2
+intake log during the outage:
+2026-12-04T22:14:56.474209Z WARN error=HTTP request failed: client error (Connect) error_type="request_failed" stage="processing"
+2026-12-04T22:14:56.474249Z WARN error=HTTP request failed: client error (Connect) retry_attempt=1
+2026-12-04T22:15:00.190077Z  WARN sink{component_kind="sink" component_id=vl_short component_type=http}:request{request_id=14}:http: vector::internal_events::http_client: Internal log [HTTP error.] is being suppressed to avoid flooding.
+2026-12-04T22:15:00.190112Z  WARN sink{component_kind="sink" component_id=vl_short component_type=http}:request{request_id=14}: vector::sinks::util::retries: Internal log [Retrying after error.] is being suppressed to avoid flooding.
+2026-12-04T22:15:10.377521Z  WARN sink{component_kind="sink" component_id=vl_short component_type=http}:request{request_id=15}:http: vector::internal_events::http_client: Internal log [HTTP error.] has been suppressed 4 times.
+
+=== C. store hung (docker pause) for 15 s, host timeout 30 s
+22:16:45 paused
+22:17:01 unpaused
+{"lines":"100","uniq":"100"}
+
+=== C. store hung (docker pause) for 45 s, host timeout 30 s
+22:17:42 paused
+22:18:28 unpaused
+{"lines":"300","uniq":"100"}
+
+=== D. lines the store skips but still answers 2xx (false acknowledgement?)
+old timestamp (2020, outside retention): 200
+future timestamp (+30 days): 200
+curl: option --data-binary: error encountered when reading a file
+curl: try 'curl --help' or 'curl --manual' for more information
+line of 300 KB: 
+stored:
+vl_rows_dropped_total{reason="debug"} 0
+vl_rows_dropped_total{reason="too_many_fields"} 0
+vl_rows_dropped_total{reason="too_big_timestamp"} 1
+vl_rows_dropped_total{reason="too_small_timestamp"} 1
+2026-12-04T22:19:10.008Z	warn	VictoriaLogs/lib/logstorage/storage.go:1184	skipping log entry with too small timestamp=2020-01-01T00:00:00Z; it must be bigger than 2026-10-05T00:00:00Z according to the configured -retentionPeriod=60d. See https://docs.victoriam
+2026-12-04T22:19:11.260Z	warn	VictoriaLogs/lib/logstorage/storage.go:1194	skipping log entry with too big timestamp=2027-01-03T22:19:09Z; it must be smaller than 2026-12-06T00:00:00Z according to the configured -futureRetention=2d; see https://docs.victoriamet

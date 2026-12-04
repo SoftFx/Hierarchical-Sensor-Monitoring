@@ -1,0 +1,72 @@
+
+=== fresh vl-short
+
+=== load 1000000 rows (spread over the last 3 days) directly into vl-short tenant 0:0, one request
+186666157 bytes
+insert status=200 time=1.908913s
+{"product":"alpha","rows":"333334"}
+{"product":"beta","rows":"333333"}
+{"product":"zeta","rows":"333333"}
+partitions: Only POST method is allowed; got GET.
+88K	/vl
+20261201
+20261202
+20261203
+20261204
+
+=== a. retention: what the instance runs with; can it change without a restart?
+-retentionPeriod="60d"
+SIGHUP to VictoriaLogs:
+2026-12-04T22:40:32.371Z	info	VictoriaLogs/app/vlstorage/main.go:351	flushing storage to make pending data available for reading
+-retentionPeriod="60d"
+detach the partition 20261202 (drops one day from queries without a restart):
+ status=200
+{"rows":"667353"}
+20261201
+20261202
+20261203
+20261204
+attach it back:
+ status=200
+{"rows":"1000000"}
+
+=== b. backup: snapshot of every partition, copy it out, restore into a fresh volume
+snapshot/create (0.84 s) -> ["/vl/partitions/20261201/snapshots/20261204224039-18EE2E21F2C813AE","/vl/partitions/20261202/snapshots/20261204224039-18EE2E21F2C813AF","/vl/partitions/20261203/snapshots/20261204224039-18EE2E21F2C813B0","/vl/partitions/20261204/snapshots/20261204224039-18EE2E21F2C813B1"]
+rows written after the snapshot (must not appear in the restore):
+200
+20261201
+20261202
+20261203
+20261204
+17M	/restore
+datadb
+indexdb
+restored instance partitions: Only POST method is allowed; got GET.
+{"product":"alpha","rows":"333334"}
+{"product":"beta","rows":"333333"}
+{"product":"zeta","rows":"333333"}
+'after snapshot' rows in restore: {"n":"0"}
+snapshot cleanup:
+
+left: Only POST method is allowed; got GET.
+
+=== c. restart time with 1000000 rows
+stop took 1.29 s
+start to healthy: 0.87 s
+{"rows":"1000001"}
+ first full count after start: 0.13 s
+2026-12-04T22:40:45.044Z	info	VictoriaLogs/app/vlstorage/main.go:155	successfully opened storage in 0.014 seconds; smallParts: 5; bigParts: 0; smallPartBlocks: 
+2026-12-04T22:40:45.044Z	info	VictoriaLogs/app/victoria-logs/main.go:60	started VictoriaLogs in 0.014 seconds; see https://docs.victoriametrics.com/victorialogs
+
+=== d. delete by filter (-delete.enable): product:zeta
+17444	/vl
+run_task -> {"task_id":"1796424046904798542"}
+query right after start of the task: {"rows":"333333"}
+task finished after 1.08 s
+{"product":"alpha","rows":"333335"}
+{"product":"beta","rows":"333333"}
+11776	/vl
+2026-12-04T22:40:24.709Z	info	VictoriaMetrics@v1.156.0/lib/logger/flag.go:20	  -delete.enable="true"
+2026-12-04T22:40:43.082Z	info	VictoriaLogs/lib/logstorage/partition.go:249	deleting snapshot "20261204224039-18EE2E21F2C813AE" for partition "20261201"
+2026-12-04T22:40:43.092Z	info	VictoriaLogs/lib/logstorage/partition.go:261	deleted snapshot "20261204224039-18EE2E21F2C813AE" for partition "20261201" at "/vl/partitions/20261201/snapshots/20261204224
+2026-12-04T22:40:43.131Z	info	VictoriaLogs/lib/logstorage/partition.go:249	deleting snapshot "20261204224039-18EE2E21F2C813AF" for partition "20261202"

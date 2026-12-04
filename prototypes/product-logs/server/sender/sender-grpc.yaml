@@ -1,0 +1,23 @@
+# Transport comparison: host Vector "vector" sink (gRPC over HTTP/2) to the HSM address.
+# The "vector" sink has no auth and no custom-header option, so no access key can be sent.
+data_dir: /var/lib/vector-grpc
+
+sources:
+  gen:
+    type: demo_logs
+    format: shuffle
+    lines: ["grpc-transport-test line"]
+    interval: 1
+    count: 3
+
+sinks:
+  to_hsm_grpc:
+    type: vector
+    inputs: [gen]
+    address: "caddy:443"
+    tls:
+      enabled: true
+      verify_certificate: false
+      verify_hostname: false
+    request:
+      retry_attempts: 2

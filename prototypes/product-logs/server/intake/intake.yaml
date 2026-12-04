@@ -1,0 +1,145 @@
+# Intake Vector of the product-logs prototype (server side).
+# Receives lines from host Vectors through the ingest gate (Caddy + app), stamps the fields
+# that say whose line it is, and writes to the VictoriaLogs instance of the storage class.
+data_dir: /var/lib/vector
+
+api:
+  enabled: true
+  address: 0.0.0.0:8686
+
+sources:
+  # Host Vector "http" sink, NDJSON or a JSON array, gzip/zstd per Content-Encoding.
+  gate_http:
+    type: http_server
+    address: 0.0.0.0:8080
+    path: /ingest/http
+    strict_path: false
+    decoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    # Values set by the ingest gate. Vector namespace: headers land in event metadata,
+    # never in the event body, so a body field cannot collide with them.
+    log_namespace: true
+    headers:
+      - X-Hsm-Product
+      - X-Hsm-Product-Type
+      - X-Hsm-Account-Id
+      - X-Hsm-Project-Id
+
+  # Host Vector "vector" sink (gRPC) for the transport comparison. gRPC carries no
+  # per-request header into the event, so the gate's values cannot reach the event here.
+  gate_grpc:
+    type: vector
+    address: 0.0.0.0:6000
+
+  intake_metrics:
+    type: internal_metrics
+
+transforms:
+  stamp:
+    type: remap
+    inputs: [gate_http]
+    drop_on_error: true
+    drop_on_abort: true
+    reroute_dropped: true
+    source: |
+      hdr = object(%http_server.headers) ?? {}
+      product = string(get(hdr, ["X-Hsm-Product"]) ?? null) ?? ""
+      if product == "" { abort }
+      ev = object(.) ?? {"message": to_string(.) ?? ""}
+      # The raw line: "message" (Vector file/docker sources) or "_msg" (a plain script).
+      msg = ev.message || ev._msg || ""
+      ts = ev.timestamp || ev._time || now()
+      # host/application/log come from the host side (trusted only within one host).
+      file = string(ev.file) ?? ""
+      parts = parse_regex(file, r'^/var/log/hsm/(?P<app>[^/]+)/(?P<log>[^/]+)/') ?? {}
+      application = parts.app || ev.application || ev.container_name || "unknown"
+      logname = parts.log || ev.log || "unknown"
+      # Everything the sender sent stays; the fields only the intake may set are overwritten.
+      . = ev
+      del(.message)
+      del(.timestamp)
+      ._msg = msg
+      ._time = ts
+      .product = product
+      .product_type = string(get(hdr, ["X-Hsm-Product-Type"]) ?? null) ?? "unknown"
+      .host = ev.host || "unknown"
+      .application = application
+      .log = logname
+      .hsm_account_id = string(get(hdr, ["X-Hsm-Account-Id"]) ?? null) ?? "0"
+      .hsm_project_id = string(get(hdr, ["X-Hsm-Project-Id"]) ?? null) ?? "0"
+
+  # Storage class chosen per application and log, never per line.
+  route_class:
+    type: route
+    inputs: [stamp]
+    route:
+      long: '.application == "audit"'
+    reroute_unmatched: true
+
+sinks:
+  vl_short:
+    type: http
+    inputs: [route_class._unmatched]
+    uri: http://vl-short:9428/logs/short/insert/jsonline?_stream_fields=product,host,application,log&_msg_field=_msg&_time_field=_time
+    method: post
+    encoding:
+      codec: json
+      except_fields: [hsm_account_id, hsm_project_id]
+    framing:
+      method: newline_delimited
+    compression: none
+    request:
+      headers:
+        AccountID: "{{ hsm_account_id }}"
+        ProjectID: "{{ hsm_project_id }}"
+      timeout_secs: 20
+    batch:
+      max_events: 1000
+      timeout_secs: 1
+    # Vector 0.63 refuses a templated header without a literal prefix ("template
+    # confinement"). The tenant fields are set by the stamp from the gate's headers only
+    # (a sender's value is overwritten), so unconfined resolution is acceptable here.
+    dangerously_allow_unconfined_template_resolution: true
+    acknowledgements:
+      enabled: true
+
+  vl_long:
+    type: http
+    inputs: [route_class.long]
+    uri: http://vl-long:9428/insert/jsonline?_stream_fields=product,host,application,log&_msg_field=_msg&_time_field=_time
+    method: post
+    encoding:
+      codec: json
+      except_fields: [hsm_account_id, hsm_project_id]
+    framing:
+      method: newline_delimited
+    request:
+      headers:
+        AccountID: "{{ hsm_account_id }}"
+        ProjectID: "{{ hsm_project_id }}"
+      timeout_secs: 20
+    batch:
+      max_events: 1000
+      timeout_secs: 1
+    dangerously_allow_unconfined_template_resolution: true
+    acknowledgements:
+      enabled: true
+
+  # Lines the stamp refused (no gate values) are counted, never stored.
+  refused:
+    type: blackhole
+    inputs: [stamp.dropped]
+    print_interval_secs: 0
+
+  grpc_debug:
+    type: console
+    inputs: [gate_grpc]
+    encoding:
+      codec: json
+
+  metrics_out:
+    type: prometheus_exporter
+    inputs: [intake_metrics]
+    address: 0.0.0.0:9598

@@ -1,0 +1,12 @@
+file: 1000000 lines, 187665953 bytes
+unparsable lines: 0
+status=200 time=1.618120s
+stored: {"n":"1000000"}
+vl_http_errors_total{path="/insert/journald/upload"} 0
+vl_http_errors_total{path="/insert/jsonline"} 0
+vl_http_errors_total{path="/insert/multitenant/native"} 0
+vl_http_errors_total{path="/insert/native"} 0
+vl_http_errors_total{path="/insert/opentelemetry/v1/logs",format="protobuf"} 0
+vl_http_errors_total{path="/insert/splunk"} 0
+vl_http_errors_total{path="/internal/insert"} 0
+vl_http_errors_total{path="/internal/partition/snapshot/delete"} 0

@@ -1,0 +1,52 @@
+
+=== credential forms (expect 200 each)
+bearer:  200
+basic:   200
+header:  200
+
+=== refusals
+no key:        401
+wrong key:     401
+key w/o logs:  403
+
+=== spoofing: client sends the gate headers and its own product fields
+spoof (key-beta, headers say alpha/tenant 7): 200
+spoof, header absent in auth answer (key-notype sends X-Hsm-Product-Type: evil): 200
+lower-case spoof header (key-beta): 200
+double header (key-beta, two X-Hsm-Product): 200
+gamma key (tenant 7:0): 200
+audit application -> long class: 200
+
+=== stored in vl-short tenant 0:0 (product, product_type, host, application, log)
+{"_msg":"q1-1796422168 basic","product":"alpha","product_type":"gateway","host":"unknown","application":"unknown","log":"unknown"}
+{"_msg":"q1-1796422168 bearer","product":"alpha","product_type":"gateway","host":"unknown","application":"unknown","log":"unknown"}
+{"_msg":"q1-1796422168 double","product":"beta","product_type":"backend","host":"unknown","application":"unknown","log":"unknown"}
+{"_msg":"q1-1796422168 header","product":"alpha","product_type":"gateway","host":"unknown","application":"unknown","log":"unknown"}
+{"_msg":"q1-1796422168 lower","product":"beta","product_type":"backend","host":"unknown","application":"unknown","log":"unknown"}
+{"_msg":"q1-1796422168 notype","product":"epsilon","product_type":"unknown","host":"unknown","application":"unknown","log":"unknown"}
+{"_msg":"q1-1796422168 spoof","product":"beta","product_type":"backend","host":"unknown","application":"unknown","log":"unknown","X-Hsm-Product":"alpha"}
+
+=== stored in vl-short tenant 7:0
+{"_msg":"q1-1796422168 gamma","product":"gamma","product_type":"backend"}
+
+=== stored in vl-long tenant 0:0
+{"_msg":"q1-1796422168 audit","product":"alpha","application":"audit","log":"main"}
+
+=== gate log (credential form seen by the stub)
+{"result": 200, "form": "bearer", "product": "alpha", "method": "POST", "event": "ingest", "ts": 1796422170.223}
+{"result": 200, "form": "basic", "product": "alpha", "method": "POST", "event": "ingest", "ts": 1796422171.497}
+{"result": 200, "form": "x-hsm-key", "product": "alpha", "method": "POST", "event": "ingest", "ts": 1796422172.743}
+{"result": 401, "form": null, "uri": "/ingest/http", "event": "ingest", "ts": 1796422173.991}
+{"result": 401, "form": "bearer", "uri": "/ingest/http", "event": "ingest", "ts": 1796422174.228}
+{"result": 403, "form": "bearer", "product": "delta", "event": "ingest", "ts": 1796422174.465}
+{"result": 200, "form": "bearer", "product": "beta", "method": "POST", "event": "ingest", "ts": 1796422174.718}
+{"result": 200, "form": "bearer", "product": "epsilon", "method": "POST", "event": "ingest", "ts": 1796422175.965}
+{"result": 200, "form": "bearer", "product": "beta", "method": "POST", "event": "ingest", "ts": 1796422177.217}
+{"result": 200, "form": "bearer", "product": "beta", "method": "POST", "event": "ingest", "ts": 1796422178.477}
+{"result": 200, "form": "bearer", "product": "gamma", "method": "POST", "event": "ingest", "ts": 1796422179.739}
+{"result": 200, "form": "bearer", "product": "alpha", "method": "POST", "event": "ingest", "ts": 1796422180.988}
+
+=== gate down: everything refused
+valid key, gate stopped: 502
+valid key, gate back:    200
+{"_msg":"q1-1796422168 gateback"}

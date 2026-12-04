@@ -1,0 +1,16 @@
+
+=== compression=zstd
+{"product":"alpha","product_type":"gateway","host":"host-a","application":"app1","log":"main","lines":"200"}
+sender errors: 0
+
+=== compression=gzip
+sender errors: 0
+
+=== compression=none
+{"product":"alpha","product_type":"gateway","host":"host-a","application":"app1","log":"main","lines":"200"}
+sender errors: 0
+
+=== Caddy access to the intake: protocol and encoding (h2 over TLS)
+{"comp":"none","lines":"200","uniq":"200"}
+{"comp":"zstd","lines":"200","uniq":"200"}
+{"comp":"gzip","lines":"200","uniq":"200"}

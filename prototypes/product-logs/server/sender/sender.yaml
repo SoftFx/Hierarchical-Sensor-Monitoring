@@ -1,0 +1,56 @@
+# Host-side Vector of the prototype: reads the conventional root and posts to the HSM address
+# through the ingest gate with the product's access key. Disk buffer + end-to-end acks.
+data_dir: /var/lib/vector
+
+api:
+  enabled: true
+  address: 0.0.0.0:8686
+
+sources:
+  hsm_root:
+    type: file
+    include:
+      - /var/log/hsm/*/*/*.log
+    read_from: beginning
+    fingerprint:
+      strategy: device_and_inode
+
+  sender_metrics:
+    type: internal_metrics
+    scrape_interval_secs: 2
+
+sinks:
+  to_hsm:
+    type: http
+    inputs: [hsm_root]
+    uri: https://caddy/ingest/http
+    method: post
+    auth:
+      strategy: bearer
+      token: key-alpha   # test key of the stub gate (Vector 0.63 interpolates env vars only with a flag)
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    compression: zstd
+    tls:
+      verify_certificate: false
+      verify_hostname: false
+    request:
+      timeout_secs: 30
+      retry_initial_backoff_secs: 1
+      retry_max_duration_secs: 5
+    batch:
+      max_events: 500
+      timeout_secs: 1
+    buffer:
+      type: disk
+      max_size: 268435488
+      when_full: block
+    acknowledgements:
+      enabled: true
+
+  metrics_out:
+    type: prometheus_exporter
+    inputs: [sender_metrics]
+    address: 0.0.0.0:9598

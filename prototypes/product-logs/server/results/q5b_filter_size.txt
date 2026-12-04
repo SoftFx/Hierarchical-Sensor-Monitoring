@@ -1,0 +1,6 @@
+
+=== reader-many (5001 names)
+the `extra_filters` arg length cannot exceed -search.maxQueryLen=16384 bytes; the current length is 100019 bytes
+ status=400 time=0.226416s
+vmui page: status=200
+2026-12-04T22:44:57.230Z	warn	VictoriaLogs/app/vlselect/logsql/logsql.go:1198	remoteAddr: "192.168.112.6:50584, X-Forwarded-For: 192.168.112.1"; requestURI: /logs/short/select/logsql/query?extra_filte
