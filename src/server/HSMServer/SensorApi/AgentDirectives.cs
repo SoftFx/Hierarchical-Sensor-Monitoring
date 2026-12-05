@@ -24,6 +24,10 @@ namespace HSMServer.SensorApi
         public const string Header = "X-Hsm-Directive";
         public const string AgentVersionHeader = "X-Agent-Version";
 
+        // The system the agent runs on (#2040, part W2): "linux" or "windows"; missing means linux.
+        // It picks the host log configuration whose version the log directive names.
+        public const string AgentPlatformHeader = HostPlatforms.Header;
+
         // How long a read of the staged agent version (wwwroot/agent/version.txt) is used. The
         // file changes only when an operator stages a new binary, and the HTTP routes ask on every
         // data request, the server's hottest path.
@@ -58,8 +62,10 @@ namespace HSMServer.SensorApi
         // a client that stated no version. Given the caller's `key`, the last one names its host
         // log configuration (#2038): "log-configuration:<version>", or "log-configuration:none"
         // when it has nothing to ship; none at all while the store is off or the configuration is
-        // refused, so that the agent keeps what it has.
-        public List<string> For(string agentVersion, ProductModel product, AccessKeyModel key = null)
+        // refused, so that the agent keeps what it has. The version is the one of the configuration
+        // for `agentPlatform` (the X-Agent-Platform header: missing or empty means linux); an agent
+        // that states a platform the server does not know gets no log directive.
+        public List<string> For(string agentVersion, ProductModel product, AccessKeyModel key = null, string agentPlatform = null)
         {
             var directives = new List<string>(2 + _knownSensorGroups.Length);
 
@@ -84,7 +90,7 @@ namespace HSMServer.SensorApi
             foreach (var group in _knownSensorGroups)
                 directives.Add($"{(product.DisabledSensorGroups.Contains(group) ? "sensor-disable" : "sensor-enable")}:{group}");
 
-            if (key is not null && _logs?.DirectiveFor(key) is { } logConfiguration)
+            if (key is not null && HostPlatforms.TryParse(agentPlatform, out var platform) && _logs?.DirectiveFor(key, platform) is { } logConfiguration)
                 directives.Add($"{HostLogConfigurationService.Directive}:{logConfiguration}");
 
             return directives;

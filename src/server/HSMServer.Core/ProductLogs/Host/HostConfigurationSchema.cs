@@ -17,6 +17,11 @@ namespace HSMServer.Core.ProductLogs.Host
     /// may read, the journal units and container name prefixes it allows, the minimum retention) cannot be checked here;
     /// the retention is checked against the policy's default minimum, one day, and a container filter against what any
     /// policy refuses (not a container name, or only hex digits, which would also match container ids).
+    ///
+    /// A Windows agent (#2040, part W2) takes the same structure with other sources (<see cref="HostPlatform"/>): a
+    /// <c>file</c> source names its <c>root</c> (<c>convention</c>, the agent's <c>%ProgramData%\HSM\logs</c>, or a
+    /// drive-letter folder, <see cref="WindowsPaths"/>) and masks relative to it, and <c>windows_event_log</c> takes
+    /// channels and a plain XPath <c>eventQuery</c>; there is no <c>journald</c> or <c>docker_logs</c>.
     /// </summary>
     public static partial class HostConfigurationSchema
     {
@@ -59,6 +64,15 @@ namespace HSMServer.Core.ProductLogs.Host
 
         public const string SecretBackend = "store";
 
+        // Vector 0.63's windows_event_log (config.rs): at most 63 channels a source (WaitForMultipleObjects), a channel of
+        // at most 256 characters, an XPath query of at most 4096.
+        public const int MaxEventLogChannels = 63;
+        public const int MaxChannelLength = 256;
+        public const int MaxEventQueryLength = 4096;
+
+        // The patterns Vector's windows_event_log refuses in an event query (config.rs, validate).
+        private static readonly string[] UnsafeQueryPatterns = ["javascript:", "vbscript:", "file://", "ftp:", "<script", "</script"];
+
         private static readonly string[] DeniedHeaders =
             ["host", "authorization", "proxy-authorization", "connection", "content-length", "content-type", "content-encoding", "transfer-encoding"];
 
@@ -83,6 +97,11 @@ namespace HSMServer.Core.ProductLogs.Host
 
         [GeneratedRegex("^[A-Za-z0-9_.-]{1,128}$")]
         private static partial Regex SecretKeyRegex();
+
+        // A Windows Event Log channel name (Application, Microsoft-Windows-PowerShell/Operational, Windows PowerShell): no
+        // wildcard (Vector refuses them), no quote or angle bracket.
+        [GeneratedRegex("^[A-Za-z0-9](?:[A-Za-z0-9 ._/-]{0,254}[A-Za-z0-9._/-])?$")]
+        private static partial Regex ChannelRegex();
 
         // A container name or name prefix, as Docker allows it (policy::valid_container_prefix).
         [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
@@ -112,7 +131,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
 
         /// <summary>The whole configuration: file names, secrets, then every file's spec. Null when the helper takes it.</summary>
-        public static string Check(HostConfiguration configuration)
+        public static string Check(HostConfiguration configuration, HostPlatform platform = HostPlatform.Linux)
         {
             var names = new HashSet<string>(StringComparer.Ordinal);
 
@@ -130,7 +149,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (string.IsNullOrEmpty(file.Version))
                     return $"file '{file.Name}' has no version";
 
-                if (CheckSpec(file.Spec) is { } problem)
+                if (CheckSpec(file.Spec, platform) is { } problem)
                     return $"{file.Name}: {problem}";
             }
 
@@ -150,8 +169,8 @@ namespace HSMServer.Core.ProductLogs.Host
             return null;
         }
 
-        /// <summary>One file's spec (<c>schema::FileSpec::check</c> without the host's policy). Null when it passes.</summary>
-        public static string CheckSpec(JsonObject spec)
+        /// <summary>One file's spec (<c>schema::FileSpec::check</c> without the host's policy) for an agent of the platform. Null when it passes.</summary>
+        public static string CheckSpec(JsonObject spec, HostPlatform platform = HostPlatform.Linux)
         {
             if (spec is null)
                 return "not a JSON object";
@@ -188,7 +207,7 @@ namespace HSMServer.Core.ProductLogs.Host
             }
 
             foreach (var (id, node) in sources)
-                if (CheckSource($"source '{id}'", node as JsonObject) is { } bad)
+                if ((platform == HostPlatform.Windows ? CheckWindowsSource($"source '{id}'", node as JsonObject) : CheckSource($"source '{id}'", node as JsonObject)) is { } bad)
                     return bad;
 
             foreach (var (id, node) in transforms)
@@ -291,6 +310,133 @@ namespace HSMServer.Core.ProductLogs.Host
                 default:
                     return $"{what}: unknown source type";
             }
+        }
+
+        // A Windows agent's sources: files under a root it resolves, and Event Log channels.
+        private static string CheckWindowsSource(string what, JsonObject source)
+        {
+            if (source is null)
+                return $"{what}: not an object";
+
+            switch (Text(source, "type"))
+            {
+                case "file":
+                    if (Unknown(source, "type", "root", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs") is { } unknown)
+                        return $"{what}: unknown field '{unknown}'";
+
+                    var root = Text(source, "root");
+
+                    if (root != HostConfigurationComposer.ConventionRootReference)
+                    {
+                        if (Plain($"{what}: root", root, WindowsPaths.MaxPathLength) is { } badRoot)
+                            return badRoot;
+
+                        if (WindowsPaths.CheckFolder(root) is { } badFolder)
+                            return $"{what}: root '{root}': {badFolder}";
+                    }
+
+                    var include = Strings(source, "include");
+                    var exclude = Strings(source, "exclude") ?? [];
+
+                    if (include is not { Count: >= 1 and <= 64 } || exclude.Count > 64)
+                        return $"{what}: 1 to 64 include and 0 to 64 exclude patterns";
+
+                    foreach (var pattern in include.Concat(exclude))
+                    {
+                        if (Plain($"{what}: pattern", pattern, 256) is { } bad)
+                            return bad;
+
+                        if (WindowsPaths.CheckMask(pattern) is { } badMask)
+                            return $"{what}: pattern '{pattern}': {badMask}";
+                    }
+
+                    if (Number(source, "maxLineBytes") is not (>= 1 and <= 1L << 30))
+                        return $"{what}: maxLineBytes 1 to 1 GiB";
+
+                    if (Number(source, "retentionSecs") is not { } retention || retention < DefaultMinRetentionSecs)
+                        return $"{what}: retentionSecs below the policy's default minRetentionSecs {DefaultMinRetentionSecs}";
+
+                    if (NotBoolean(source, "deleteOutsideRoot"))
+                        return $"{what}: deleteOutsideRoot is not a boolean";
+
+                    return null;
+
+                case "windows_event_log":
+                    if (Unknown(source, "type", "channels", "eventQuery") is { } unknownEvents)
+                        return $"{what}: unknown field '{unknownEvents}'";
+
+                    var channels = Strings(source, "channels");
+
+                    if (channels is not { Count: >= 1 and <= MaxEventLogChannels })
+                        return $"{what}: 1 to {MaxEventLogChannels} channels";
+
+                    foreach (var channel in channels)
+                        if (CheckChannel(channel) is { } badChannel)
+                            return $"{what}: {badChannel}";
+
+                    if (channels.Distinct(StringComparer.OrdinalIgnoreCase).Count() != channels.Count)
+                        return $"{what}: a channel is listed twice";
+
+                    if (source["eventQuery"] is not null && CheckEventQuery(Text(source, "eventQuery") ?? string.Empty) is { } badQuery)
+                        return $"{what}: {badQuery}";
+
+                    return null;
+
+                default:
+                    return $"{what}: unknown source type for a Windows agent";
+            }
+        }
+
+        /// <summary>A Windows Event Log channel as a Windows agent takes it: a channel name, not a pattern. Null when it passes.</summary>
+        public static string CheckChannel(string channel)
+        {
+            if (channel is null || channel.Length > MaxChannelLength || !ChannelRegex().IsMatch(channel))
+                return $"channel '{channel}' is not a channel name (1 to {MaxChannelLength} letters, digits, spaces, '.', '_', '-' or '/'; no wildcard)";
+
+            if (channel.Contains("SECRET[", StringComparison.Ordinal))
+                return $"channel '{channel}': SECRET[ is allowed in auth only";
+
+            return null;
+        }
+
+        /// <summary>
+        /// The event filter of a Windows Event Log source: plain XPath over the source's own channels. An XML query
+        /// (<c>&lt;QueryList&gt;</c>) is refused: it names its own channels, so it would read channels the source does not
+        /// list (and the agent's policy does not see). As Vector checks it too: at most 4096 characters, balanced brackets
+        /// and parentheses, none of the patterns it refuses. Null when it passes.
+        /// </summary>
+        public static string CheckEventQuery(string query)
+        {
+            if (string.IsNullOrWhiteSpace(query) || query.Length > MaxEventQueryLength)
+                return $"the event query is empty or longer than {MaxEventQueryLength} characters";
+
+            if (query.TrimStart().StartsWith('<'))
+                return "the event query is plain XPath (*[System[Level<=3]]); an XML query names channels of its own";
+
+            if (query.Any(char.IsControl))
+                return "the event query has control characters";
+
+            if (query.Contains("SECRET[", StringComparison.Ordinal))
+                return "the event query: SECRET[ is allowed in auth only";
+
+            var (brackets, parentheses) = (0, 0);
+
+            foreach (var c in query)
+            {
+                brackets += c == '[' ? 1 : c == ']' ? -1 : 0;
+                parentheses += c == '(' ? 1 : c == ')' ? -1 : 0;
+
+                if (brackets < 0 || parentheses < 0)
+                    break;
+            }
+
+            if (brackets != 0 || parentheses != 0)
+                return "the event query has unbalanced brackets or parentheses";
+
+            if (UnsafeQueryPatterns.FirstOrDefault(p => query.Contains(p, StringComparison.OrdinalIgnoreCase)) is { } unsafePattern)
+                return $"the event query has '{unsafePattern}', which Vector refuses";
+
+            return null;
         }
 
         private static string CheckTransform(string what, JsonObject transform)
@@ -495,6 +641,17 @@ namespace HSMServer.Core.ProductLogs.Host
 
             return null;
         }
+
+        /// <summary>
+        /// What <see cref="Plain"/> refuses in a folder or a mask besides its length and <c>SECRET[</c> (which the validator
+        /// reports itself): a character outside printable ASCII, or <c>{{</c>. Null when there is none. The validator refuses
+        /// the same when a source is saved, so a saved folder is never skipped for its text.
+        /// </summary>
+        public static string CheckPlainName(string text) =>
+            text is null ? null :
+            text.Any(c => c < 0x20 || c >= 0x7f) ? "non-ASCII folder and file names are not supported yet (printable ASCII only)" :
+            text.Contains("{{", StringComparison.Ordinal) ? "no '{{' (the configuration reads it as a template)" :
+            null;
 
         // A one-line text: printable ASCII, no SECRET[, no template.
         private static string Plain(string what, string text, int limit)
