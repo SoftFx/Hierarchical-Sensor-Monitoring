@@ -3,11 +3,12 @@
 //! the file; with all of them holding the file goes. The real Vector writes the positions in
 //! `bundled_vector.rs` (`a_delivered_file_is_deleted_and_nothing_else`).
 //!
-//! Every test needs root: the writer check reads every process's `/proc/<pid>/fd`, and a process
-//! whose descriptors are refused fails the scan, so as another user every file would be kept and a
-//! test that expects a file kept would pass for the wrong reason. They are `#[ignore]`d for a plain
-//! `cargo test` and run as root by the probe-linux CI job's root step and by `build-deb.sh`
-//! (`--include-ignored` in its root container).
+//! The tests on the real `/proc` need root: the writer check reads every process's
+//! `/proc/<pid>/fd`, and a process whose descriptors are refused fails the scan, so as another user
+//! every file would be kept and a test that expects a file kept would pass for the wrong reason.
+//! They are `#[ignore]`d for a plain `cargo test` and run as root by the probe-linux CI job's root
+//! step and by `build-deb.sh` (`--include-ignored` in its root container). The putting-back tests at
+//! the end scan a `/proc` of their own process only ([`Host::any_user`]) and run as any user.
 
 #![cfg(all(target_os = "linux", feature = "helper"))]
 
@@ -21,13 +22,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use hsm_linux_probe_logs::deletion::{
-    restore_from_journal, AfterRename, Deleter, JournalEntry, Kept, PassReport, SourcePolicy,
-    JOURNAL_FILE,
+    AfterRename, Deleter, JournalEntry, Kept, PassReport, SourcePolicy, JOURNAL_FILE,
 };
 use hsm_linux_probe_logs::files::Survey;
 use hsm_linux_probe_logs::fingerprint::{fingerprint_file, Fingerprint, FingerprintSettings};
 use hsm_linux_probe_logs::policy::Policy;
-use hsm_linux_probe_logs::topology::Topology;
+use hsm_linux_probe_logs::topology::{FileSource, Topology};
 use serde_json::{json, Value};
 
 const LIMIT: u64 = 1024;
@@ -46,6 +46,8 @@ struct Host {
     deletion_roots: Vec<PathBuf>,
     /// (source, checksum, position) Vector "wrote".
     positions: Vec<(String, u64, u64)>,
+    /// Where the writer scan looks: `/proc`, or [`Host::any_user`]'s own.
+    proc_root: PathBuf,
 }
 
 impl Host {
@@ -98,7 +100,21 @@ impl Host {
                 delete_outside_root: false,
             }],
             positions: Vec::new(),
+            proc_root: PathBuf::from("/proc"),
         }
+    }
+
+    /// A host whose writer scan sees this test's own process only (a folder with one link,
+    /// `<pid>` to `/proc/<pid>`), so the test runs as any user. Only for tests whose files no
+    /// other process holds.
+    fn any_user() -> Host {
+        let mut host = Host::new();
+        let proc_root = host.dir.join("proc");
+        fs::create_dir_all(&proc_root).unwrap();
+        let pid = std::process::id();
+        symlink(format!("/proc/{pid}"), proc_root.join(pid.to_string())).unwrap();
+        host.proc_root = proc_root;
+        host
     }
 
     /// A log file, last changed `age` ago.
@@ -160,9 +176,7 @@ impl Host {
     /// `between` runs after the survey and before the deletion pass.
     fn run_full(&mut self, between: &mut dyn FnMut(), hook: Option<AfterRename<'_>>) -> PassReport {
         self.write_checkpoints();
-        let text = self.config.to_string();
-        let topology = Topology::from_files([("app.json", text.as_str())]).unwrap();
-        let sources = topology.file_sources();
+        let sources = self.sources();
         let survey = Survey::take(&sources, std::slice::from_ref(&self.dir));
         between();
         self.deleter()
@@ -176,11 +190,45 @@ impl Host {
             deletion_roots: self.deletion_roots.clone(),
             ..Policy::default()
         };
-        Deleter::new(policy, &self.root, "/proc", self.journal())
+        Deleter::new(policy, &self.root, &self.proc_root, self.journal())
     }
 
     fn journal(&self) -> PathBuf {
         self.dir.join(JOURNAL_FILE)
+    }
+
+    fn sources(&self) -> Vec<FileSource> {
+        let text = self.config.to_string();
+        Topology::from_files([("app.json", text.as_str())])
+            .unwrap()
+            .file_sources()
+    }
+
+    /// The entries of the journal; none when there is no journal.
+    fn journal_entries(&self) -> Vec<Value> {
+        match fs::read(self.journal()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// A file left under `hidden` in `folder` by a delete that did not finish, and its journal
+    /// entry, as a helper killed between the rename and the unlink leaves them.
+    fn left_hidden(&self, folder: &Path, hidden: &str, original: &str, content: &[u8]) -> Value {
+        let path = self.file(&folder.join(hidden), content, 2 * DAY);
+        let metadata = fs::metadata(path).unwrap();
+        json!({
+            "folder": folder,
+            "hidden": hidden,
+            "original": original,
+            "dev": metadata.dev(),
+            "ino": metadata.ino()
+        })
+    }
+
+    fn write_journal(&self, entries: &[Value]) {
+        fs::write(self.journal(), serde_json::to_vec(entries).unwrap()).unwrap();
     }
 
     fn run(&mut self) -> PassReport {
@@ -669,7 +717,8 @@ fn a_rewrite_in_place_with_the_modification_time_put_back_keeps_the_file() {
 }
 
 /// Another file put in place of the hidden one, of the same size and change time, is not the
-/// file that was checked: nothing is unlinked.
+/// file that was checked: nothing is unlinked, and that other file is left where it was put (as
+/// at a restart: a hidden name that is no longer the hidden file is not touched).
 #[test]
 #[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn the_re_check_compares_the_inode() {
@@ -694,7 +743,19 @@ fn the_re_check_compares_the_inode() {
         Some(Kept::ChangedDuringDelete),
         "{report:#?}"
     );
-    assert_eq!(fs::read(&file).unwrap(), b"another\n");
+    assert_eq!(
+        fs::read(host.app(".replaced.log.hsm-deleting")).unwrap(),
+        b"another\n"
+    );
+    assert!(!file.exists());
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("not the file")),
+        "{report:#?}"
+    );
+    assert!(host.journal_entries().is_empty());
 }
 
 /// A writer that opens the old path after the rename creates a new file: the old one goes, the
@@ -716,41 +777,241 @@ fn a_writer_reopening_the_path_after_the_rename_gets_a_new_file() {
     assert_eq!(fs::read(&file).unwrap(), b"new content\n");
 }
 
-/// Both at once: the old file is held and its name is taken by a new file. It cannot go back,
-/// so it stays under its hidden name and the report says where.
+/// Both at once: the old file is held and its name is taken by a new file. It cannot go back under
+/// its name, so it goes back under a free name its source reads, whole, and the journal is empty.
+/// (No such name: `a_file_no_name_of_its_source_can_take_stays_hidden_journaled_and_reported`.)
 #[test]
 #[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
-fn a_file_that_cannot_go_back_stays_hidden_and_is_reported() {
+fn a_held_file_whose_name_was_taken_goes_back_under_another_name() {
     let mut host = Host::new();
-    let file = host.file(&host.app("both.log"), b"old content\n", 2 * DAY);
+    let file = host.file(
+        &host.app("both.log"),
+        b"old content
+",
+        2 * DAY,
+    );
     host.delivered(&file);
     let mut holder = None;
     let mut hook = |original: &Path, hidden: &Path| {
         File::create(original)
             .unwrap()
-            .write_all(b"new content\n")
+            .write_all(
+                b"new content
+",
+            )
             .unwrap();
         holder = Some(Holder::new(hidden, ">>"));
     };
     let report = host.run_with(Some(&mut hook));
     drop(holder);
-    match kept(&report, &file) {
-        Some(Kept::Error { message }) => assert!(message.contains("kept as"), "{message}"),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(fs::read(&file).unwrap(), b"new content\n");
     assert_eq!(
-        fs::read(host.app(".both.log.hsm-deleting")).unwrap(),
-        b"old content\n"
+        kept(&report, &file),
+        Some(Kept::ChangedDuringDelete),
+        "{report:#?}"
     );
-    // The journal still names it; once its name is free, the next start puts it back.
-    assert!(host.journal().exists());
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        b"new content
+"
+    );
+    assert_eq!(
+        fs::read(host.app("both.restored-1.log")).unwrap(),
+        b"old content
+"
+    );
+    assert!(!host.app(".both.log.hsm-deleting").exists());
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("both.restored-1.log")),
+        "{report:#?}"
+    );
+    assert!(host.journal_entries().is_empty());
+}
+
+// What a delete that did not finish leaves (a file under a hidden name, named in the journal) is
+// put back by the next pass with a good policy, and never forgotten while it is not. These tests
+// scan only their own process ([`Host::any_user`]): no other process holds their files.
+
+/// The errors a pass reported for `source`.
+fn errors_of(report: &PassReport, source: &str) -> Vec<String> {
+    report
+        .kept
+        .iter()
+        .filter(|(id, _, _)| id == source)
+        .filter_map(|(_, _, kept)| match kept {
+            Kept::Error { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A logger that still holds the file appends to it after the rename, then creates its name anew
+/// (it reopens on error): the hidden file changed, and its name is taken.
+fn append_then_recreate(original: &Path, hidden: &Path) {
+    OpenOptions::new()
+        .append(true)
+        .open(hidden)
+        .unwrap()
+        .write_all(b"not shipped yet\n")
+        .unwrap();
+    File::create(original)
+        .unwrap()
+        .write_all(b"new content\n")
+        .unwrap();
+}
+
+/// A delete was interrupted while the policy did not parse, so nothing put the file back at start.
+/// The deleter loads the journal anyway, and the first pass with a good policy puts the file back
+/// before it deletes anything; a later delete never writes over the entry.
+#[test]
+fn a_journal_left_by_an_interrupted_delete_outlives_the_next_delete() {
+    let mut host = Host::any_user();
+    let app = host.root.join("app");
+    let left = host.left_hidden(&app, ".left.log.hsm-deleting", "left.log", b"left behind\n");
+    host.write_journal(&[left]);
+    let file = host.file(&host.app("old.log"), b"first\nsecond\n", 2 * DAY);
+    host.delivered(&file);
+    let first = host.run();
+    assert_eq!(
+        fs::read(host.app("left.log")).unwrap_or_default(),
+        b"left behind\n",
+        "{first:#?}"
+    );
+    assert!(!host.app(".left.log.hsm-deleting").exists());
+    assert!(host.journal_entries().is_empty(), "{first:#?}");
+    // The pass that put a file back deletes nothing: its survey did not see that file.
+    assert!(!deleted(&first, &file) && file.exists(), "{first:#?}");
+    let second = host.run();
+    assert!(deleted(&second, &file), "{second:#?}");
+    assert_eq!(fs::read(host.app("left.log")).unwrap(), b"left behind\n");
+}
+
+/// The file cannot go back under its name; it goes back under a free name its source reads, every
+/// byte of it, so Vector ships what it had not read.
+#[test]
+fn a_file_whose_name_was_taken_goes_back_under_a_name_its_source_reads() {
+    let mut host = Host::any_user();
+    let file = host.file(&host.app("app.log"), b"old content\n", 2 * DAY);
+    host.delivered(&file);
+    let mut hook = append_then_recreate;
+    let report = host.run_with(Some(&mut hook));
+    assert!(!deleted(&report, &file), "{report:#?}");
+    assert_eq!(fs::read(&file).unwrap(), b"new content\n");
+    let back = host.app("app.restored-1.log");
+    assert_eq!(
+        fs::read(&back).unwrap_or_default(),
+        b"old content\nnot shipped yet\n",
+        "{report:#?}"
+    );
+    assert!(!host.app(".app.log.hsm-deleting").exists());
+    assert!(host.journal_entries().is_empty());
+    // Its source finds it there.
+    let survey = Survey::take(&host.sources(), std::slice::from_ref(&host.dir));
+    assert!(
+        survey
+            .files
+            .iter()
+            .any(|found| found.path == back && found.source == "app"),
+        "{:?}",
+        survey.files
+    );
+}
+
+/// The same at the next start: the journal names a hidden file whose name was taken meanwhile.
+#[test]
+fn an_interrupted_delete_whose_name_was_taken_goes_back_under_another_name() {
+    let mut host = Host::any_user();
+    let app = host.root.join("app");
+    let left = host.left_hidden(&app, ".c.log.hsm-deleting", "c.log", b"hidden bytes\n");
+    host.write_journal(&[left]);
+    host.file(&host.app("c.log"), b"new\n", Duration::ZERO);
+    let report = host.run();
+    assert_eq!(
+        fs::read(host.app("c.restored-1.log")).unwrap_or_default(),
+        b"hidden bytes\n",
+        "{report:#?}"
+    );
+    assert_eq!(fs::read(host.app("c.log")).unwrap(), b"new\n");
+    assert!(!host.app(".c.log.hsm-deleting").exists());
+    assert!(host.journal_entries().is_empty(), "{report:#?}");
+}
+
+/// A journaled file whose folder cannot be opened yet (its root's view not bound, the folder
+/// moved) or is outside the deletion roots stays in the journal, is reported against its source
+/// every pass, and goes back once it can.
+#[test]
+fn a_journal_entry_that_cannot_be_handled_yet_is_kept_and_tried_again() {
+    let mut host = Host::any_user();
+    let app = host.root.join("app");
+    let away = host.root.join("app-away");
+    let left = host.left_hidden(&app, ".x.log.hsm-deleting", "x.log", b"x\n");
+    host.write_journal(&[left]);
+    fs::rename(&app, &away).unwrap();
+    for _ in 0..2 {
+        let report = host.run();
+        assert_eq!(host.journal_entries().len(), 1, "{report:#?}");
+        assert!(!errors_of(&report, "app").is_empty(), "{report:#?}");
+    }
+    fs::rename(&away, &app).unwrap();
+    // Outside the deletion roots of this pass's policy: kept too.
+    host.deletion_roots = vec![host.outside.clone()];
+    let report = host.run();
+    assert_eq!(host.journal_entries().len(), 1, "{report:#?}");
+    assert!(app.join(".x.log.hsm-deleting").exists());
+    host.deletion_roots = vec![host.dir.clone()];
+    let report = host.run();
+    assert_eq!(
+        fs::read(app.join("x.log")).unwrap_or_default(),
+        b"x\n",
+        "{report:#?}"
+    );
+    assert!(host.journal_entries().is_empty());
+}
+
+/// No free name its source reads (the source names the one file): the file stays under its hidden
+/// name and in the journal, its source shows the error every pass, and once its name is free the
+/// next pass puts it back.
+#[test]
+fn a_file_no_name_of_its_source_can_take_stays_hidden_journaled_and_reported() {
+    let mut host = Host::any_user();
+    host.config["sources"]["app"]["include"] =
+        json!([format!("{}/app/only.log", host.root.display())]);
+    let file = host.file(&host.app("only.log"), b"old content\n", 2 * DAY);
+    host.delivered(&file);
+    let hidden = host.app(".only.log.hsm-deleting");
+    let mut hook = append_then_recreate;
+    let report = host.run_with(Some(&mut hook));
+    assert!(!errors_of(&report, "app").is_empty(), "{report:#?}");
+    assert_eq!(
+        fs::read(&hidden).unwrap(),
+        b"old content\nnot shipped yet\n"
+    );
+    assert_eq!(host.journal_entries().len(), 1);
+    let report = host.run();
+    assert!(!errors_of(&report, "app").is_empty(), "{report:#?}");
+    assert_eq!(host.journal_entries().len(), 1);
     fs::remove_file(&file).unwrap();
-    let policy = Policy {
-        deletion_roots: host.deletion_roots.clone(),
-        ..Policy::default()
-    };
-    let messages = restore_from_journal(&host.journal(), &policy);
-    assert_eq!(fs::read(&file).unwrap(), b"old content\n", "{messages:?}");
-    assert!(!host.journal().exists());
+    let report = host.run();
+    assert_eq!(
+        fs::read(&file).unwrap_or_default(),
+        b"old content\nnot shipped yet\n",
+        "{report:#?}"
+    );
+    assert!(!hidden.exists());
+    assert!(host.journal_entries().is_empty());
+}
+
+/// A journal that cannot be read is never written over: nothing is deleted until it is fixed.
+#[test]
+fn a_journal_that_does_not_parse_stops_deletion_and_is_kept() {
+    let mut host = Host::any_user();
+    fs::write(host.journal(), b"[{not json").unwrap();
+    let file = host.file(&host.app("old.log"), b"first\nsecond\n", 2 * DAY);
+    host.delivered(&file);
+    let report = host.run();
+    assert!(!deleted(&report, &file) && file.exists(), "{report:#?}");
+    assert!(!report.doubts.is_empty(), "{report:#?}");
+    assert_eq!(fs::read(host.journal()).unwrap(), b"[{not json");
 }

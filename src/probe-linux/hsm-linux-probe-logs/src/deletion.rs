@@ -20,8 +20,14 @@
 //! opening the old path afterwards creates a new file), the writers are scanned again and the
 //! device, inode, size and change time compared, and only then is it unlinked — or renamed back.
 //! Each hidden name is written to a journal in the state folder before the rename and taken out
-//! after the unlink or the rename back, so a helper killed in between puts the file back at its
-//! next start ([`restore_from_journal`]).
+//! after the unlink or the rename back. The deleter loads the journal when it is made, and every
+//! pass first puts back what the journal still names (a helper killed in between, a rename back
+//! that failed), before it deletes anything; an entry leaves the journal only once its file is
+//! back, gone, or no longer the file that was hidden. A file whose name was taken meanwhile goes
+//! back under a free name its sources read (`<stem>.restored-<n><ext>`), so Vector ships what it
+//! had not read; without such a name it stays hidden and journaled, reported against its source
+//! every pass. A journal that cannot be read is never written over: nothing is deleted until it
+//! can be.
 //!
 //! Fail closed everywhere: a source without a policy, a doubt of the survey (a folder or a
 //! checkpoint file that could not be read), a symbolic or hard link, a file outside the deletion
@@ -108,7 +114,15 @@ pub struct PassReport {
     pub kept: Vec<(String, PathBuf, Kept)>,
     /// Why nothing was deleted at all, when that is the case for a reason of the whole pass.
     pub doubts: Vec<String>,
+    /// Files the journal still names that could not be put back: each is a problem of the
+    /// status until it is (the file's source also shows it as an error).
+    pub hidden: Vec<String>,
+    /// What the pass put back from the journal, or under another name, for the log.
+    pub notes: Vec<String>,
 }
+
+/// How many free names [`readable_names`] offers for a file whose name is taken.
+const PUT_BACK_NAMES: u32 = 99;
 
 /// A test seam: called after the candidates were renamed to their hidden names and before the
 /// second writer scan (original path, hidden path).
@@ -122,16 +136,54 @@ pub struct JournalEntry {
     pub original: String,
     pub dev: u64,
     pub ino: u64,
+    /// The source the file was deleted for (absent in journals written before it was kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
-/// The journal file, rewritten (atomically, flushed) on every change.
+/// The journal file, rewritten (atomically, flushed) on every change. Loaded when the deleter is
+/// made, so a change never writes over entries of an earlier run.
 #[derive(Debug)]
 struct Journal {
     path: PathBuf,
     entries: Vec<JournalEntry>,
+    /// Why the file could not be loaded: while set, nothing is hidden (it would be written over).
+    unreadable: Option<String>,
 }
 
 impl Journal {
+    fn load(path: PathBuf) -> Self {
+        let mut journal = Journal {
+            path,
+            entries: Vec::new(),
+            unreadable: Some(String::new()),
+        };
+        journal.reload_if_unreadable();
+        journal
+    }
+
+    /// Load the file again if it could not be loaded before; the entries in memory are the
+    /// journal once it was. Returns why it still cannot be.
+    fn reload_if_unreadable(&mut self) -> Option<&str> {
+        if self.unreadable.is_some() {
+            self.unreadable = match fs::read(&self.path) {
+                Ok(bytes) => match serde_json::from_slice(&bytes) {
+                    Ok(entries) => {
+                        self.entries = entries;
+                        None
+                    }
+                    Err(error) => Some(format!("{} does not parse: {error}", self.path.display())),
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.entries.clear();
+                    None
+                }
+                Err(error) => Some(format!("cannot read {}: {error}", self.path.display())),
+            };
+        }
+        self.unreadable.as_deref()
+    }
+
     fn save(&self) -> io::Result<()> {
         if self.entries.is_empty() {
             return match fs::remove_file(&self.path) {
@@ -144,6 +196,9 @@ impl Journal {
     }
 
     fn add(&mut self, entry: JournalEntry) -> io::Result<()> {
+        if let Some(why) = &self.unreadable {
+            return Err(io::Error::other(why.clone()));
+        }
         self.entries.push(entry);
         let saved = self.save();
         if saved.is_err() {
@@ -174,9 +229,26 @@ pub struct Deleter {
     /// Set while a writer scan runs (and stays set while one is stuck).
     scan_running: Arc<AtomicBool>,
     journal: Journal,
+    /// Why each file the journal names could not be put back the last time it was tried, by
+    /// (folder, hidden name).
+    why_hidden: HashMap<(PathBuf, String), String>,
+    /// What this pass put back, for [`PassReport::notes`].
+    notes: Vec<String>,
     /// Line scans already done: (file, size, modification time, ctime, limit) -> has a too long
     /// line.
     scans: HashMap<ScanKey, bool>,
+}
+
+/// What putting a hidden file back came to.
+enum Back {
+    /// Under this name in its folder.
+    To(String),
+    /// Its hidden name is gone (unlinked before the journal was rewritten, or by someone else).
+    Missing,
+    /// Its hidden name is another file now; that one is left alone.
+    NotTheFile,
+    /// It stays hidden, for this reason.
+    Failed(String),
 }
 
 type ScanKey = (FileId, u64, SystemTime, (i64, i64), u64);
@@ -189,6 +261,19 @@ struct Candidate<'s> {
     /// The ctime the rename itself left (a rename moves ctime on Linux): the re-check before the
     /// unlink must find it unchanged.
     renamed_changed: (i64, i64),
+}
+
+impl Candidate<'_> {
+    fn entry(&self) -> JournalEntry {
+        JournalEntry {
+            folder: self.folder.path.clone(),
+            hidden: self.hidden.clone(),
+            original: self.name.clone(),
+            dev: self.file.id.0,
+            ino: self.file.id.1,
+            source: Some(self.file.source.clone()),
+        }
+    }
 }
 
 fn file_id(stat: &libc::stat) -> FileId {
@@ -210,7 +295,8 @@ fn is_regular(stat: &libc::stat) -> bool {
 }
 
 impl Deleter {
-    /// `journal` is the journal file (`/var/lib/hsm-vector/deleting.json`).
+    /// `journal` is the journal file (`/var/lib/hsm-vector/deleting.json`), loaded now: what it
+    /// names is put back by the first [`Deleter::run`], whatever the policy is meanwhile.
     pub fn new(
         policy: Policy,
         conventional_root: impl Into<PathBuf>,
@@ -223,12 +309,21 @@ impl Deleter {
             proc_root: proc_root.into(),
             scan_timeout: Duration::from_secs(60),
             scan_running: Arc::new(AtomicBool::new(false)),
-            journal: Journal {
-                path: journal.into(),
-                entries: Vec::new(),
-            },
+            journal: Journal::load(journal.into()),
+            why_hidden: HashMap::new(),
+            notes: Vec::new(),
             scans: HashMap::new(),
         }
+    }
+
+    /// Why the journal cannot be loaded (nothing is deleted meanwhile), if it cannot.
+    pub fn journal_problem(&self) -> Option<&str> {
+        self.journal.unreadable.as_deref()
+    }
+
+    /// How many files the journal names: hidden by a delete that did not finish.
+    pub fn hidden_files(&self) -> usize {
+        self.journal.entries.len()
     }
 
     /// May a file at `path` be deleted, for a source that does or does not allow deleting
@@ -238,7 +333,8 @@ impl Deleter {
             .may_delete(path, delete_outside_root, &self.conventional_root)
     }
 
-    /// Apply the rule to every surveyed file and delete those that pass.
+    /// Put back what the journal names, then, when nothing was put back (the survey did not see
+    /// it), apply the rule to every surveyed file and delete those that pass.
     pub fn run(
         &mut self,
         sources: &[FileSource],
@@ -248,6 +344,152 @@ impl Deleter {
         after_rename: Option<AfterRename<'_>>,
     ) -> PassReport {
         let mut report = PassReport::default();
+        if let Some(problem) = self.journal.reload_if_unreadable() {
+            let message = format!(
+                "{problem}; nothing is deleted until it can be read (it is never written over)"
+            );
+            report.doubts.push(message.clone());
+            for file in &survey.files {
+                report.kept.push((
+                    file.source.clone(),
+                    file.path.clone(),
+                    Kept::Error {
+                        message: message.clone(),
+                    },
+                ));
+            }
+            return report;
+        }
+        let restored = self.recover(sources);
+        if restored == 0 {
+            self.delete(&mut report, sources, policies, survey, now, after_rename);
+        } else {
+            report.doubts.push(format!(
+                "put back {restored} file(s) a delete had hidden; the next pass decides on them"
+            ));
+        }
+        self.report_hidden(&mut report, sources);
+        report.notes.append(&mut self.notes);
+        report
+    }
+
+    /// Try to put back every file the journal names, under its folder's deletion root of the
+    /// current policy. Returns how many went back.
+    fn recover(&mut self, sources: &[FileSource]) -> usize {
+        let mut restored = 0;
+        for entry in self.journal.entries.clone() {
+            let back = match self.policy.deletion_root_of(&entry.folder) {
+                None => Back::Failed("its folder is outside the policy's deletion roots".into()),
+                Some(root) => match Folder::open_beneath(root, &entry.folder) {
+                    Ok(folder) => put_back(&folder, &entry, sources),
+                    Err(error) => Back::Failed(error),
+                },
+            };
+            if matches!(back, Back::To(_)) {
+                restored += 1;
+            }
+            // A failure stays in the journal and in `why_hidden`, for the report.
+            let _ = self.settle(&entry, back, true);
+        }
+        restored
+    }
+
+    /// Record what putting `entry` back came to: the entry leaves the journal unless it failed.
+    /// `Err` says why the file is still hidden, or that the journal could not be rewritten.
+    fn settle(
+        &mut self,
+        entry: &JournalEntry,
+        back: Back,
+        interrupted: bool,
+    ) -> Result<(), String> {
+        let key = (entry.folder.clone(), entry.hidden.clone());
+        let hidden = entry.folder.join(&entry.hidden);
+        let note = match back {
+            Back::Failed(why) => {
+                self.why_hidden.insert(key, why.clone());
+                return Err(why);
+            }
+            Back::To(name) if name == entry.original => interrupted.then(|| {
+                format!(
+                    "put back {} from a delete that did not finish",
+                    entry.folder.join(&name).display()
+                )
+            }),
+            Back::To(name) => Some(format!(
+                "put back {} as {name}: a new file has its name",
+                entry.folder.join(&entry.original).display()
+            )),
+            Back::Missing => Some(format!(
+                "{} is gone; it leaves the journal",
+                hidden.display()
+            )),
+            Back::NotTheFile => Some(format!(
+                "{} is not the file the delete hid; left alone, it leaves the journal",
+                hidden.display()
+            )),
+        };
+        self.why_hidden.remove(&key);
+        self.notes.extend(note);
+        self.journal
+            .remove(&entry.folder, &entry.hidden)
+            .map_err(|error| format!("cannot update {}: {error}", self.journal.path.display()))
+    }
+
+    /// Every file the journal still names is a problem of the pass and an error of its source
+    /// (the one it was deleted for, or those that read its name), until it goes back.
+    fn report_hidden(&mut self, report: &mut PassReport, sources: &[FileSource]) {
+        let entries = &self.journal.entries;
+        self.why_hidden.retain(|(folder, hidden), _| {
+            entries
+                .iter()
+                .any(|entry| &entry.folder == folder && &entry.hidden == hidden)
+        });
+        for entry in entries {
+            let original = entry.folder.join(&entry.original);
+            let why = self
+                .why_hidden
+                .get(&(entry.folder.clone(), entry.hidden.clone()))
+                .map_or("not tried yet", String::as_str);
+            let message = format!(
+                "{} is kept as {} by a delete that could not put it back ({why}); tried again every pass",
+                original.display(),
+                entry.folder.join(&entry.hidden).display()
+            );
+            report.hidden.push(message.clone());
+            let ids: Vec<String> = match &entry.source {
+                Some(id) => vec![id.clone()],
+                None => reading_sources(&original, sources)
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            };
+            for id in ids {
+                let already = report.kept.iter().any(|(kept_id, path, kept)| {
+                    kept_id == &id && path == &original && matches!(kept, Kept::Error { .. })
+                });
+                if !already {
+                    report.kept.push((
+                        id,
+                        original.clone(),
+                        Kept::Error {
+                            message: message.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Apply the rule to every surveyed file and delete those that pass.
+    fn delete(
+        &mut self,
+        report: &mut PassReport,
+        sources: &[FileSource],
+        policies: &[SourcePolicy],
+        survey: &Survey,
+        now: SystemTime,
+        after_rename: Option<AfterRename<'_>>,
+    ) {
         if !survey.doubts.is_empty() {
             report.doubts.clone_from(&survey.doubts);
             for file in &survey.files {
@@ -257,7 +499,7 @@ impl Deleter {
                     Kept::SurveyIncomplete,
                 ));
             }
-            return report;
+            return;
         }
         let by_id: HashMap<&str, &FileSource> = sources
             .iter()
@@ -287,7 +529,7 @@ impl Deleter {
             }
         }
         if checked.is_empty() {
-            return report;
+            return;
         }
 
         // Condition 4, then the safe delete.
@@ -296,8 +538,8 @@ impl Deleter {
                 Ok(scan) => scan,
                 Err(error) => {
                     report.doubts.push(format!("writer scan: {error}"));
-                    keep_all(&mut report, &checked, Kept::Error { message: error });
-                    return report;
+                    keep_all(report, &checked, Kept::Error { message: error });
+                    return;
                 }
             };
         let mut renamed: Vec<Candidate<'_>> = Vec::new();
@@ -308,7 +550,7 @@ impl Deleter {
                     .push((file.source.clone(), file.path.clone(), Kept::OpenForWriting));
                 continue;
             }
-            match self.hide_checked(file, &patterns) {
+            match self.hide_checked(file, &patterns, sources) {
                 Ok(candidate) => renamed.push(candidate),
                 Err(kept) => report
                     .kept
@@ -316,7 +558,7 @@ impl Deleter {
             }
         }
         if renamed.is_empty() {
-            return report;
+            return;
         }
         if let Some(hook) = after_rename {
             for candidate in &renamed {
@@ -346,7 +588,7 @@ impl Deleter {
                         }
                     }
                     Err(error) => {
-                        let back = self.restore(&candidate);
+                        let back = self.restore(&candidate, sources);
                         report.kept.push((
                             file.source.clone(),
                             file.path.clone(),
@@ -360,7 +602,7 @@ impl Deleter {
                     }
                 },
                 Ok(false) | Err(_) => {
-                    let back = self.restore(&candidate);
+                    let back = self.restore(&candidate, sources);
                     let kept = match (&unchanged, back.is_empty()) {
                         (Ok(false), true) => Kept::ChangedDuringDelete,
                         (Ok(false), false) => Kept::Error {
@@ -377,7 +619,6 @@ impl Deleter {
                 }
             }
         }
-        report
     }
 
     /// Open the file's folder safely, check the file is still the surveyed one and rename it to a
@@ -386,6 +627,7 @@ impl Deleter {
         &mut self,
         file: &'s SurveyedFile,
         patterns: &[Pattern],
+        sources: &[FileSource],
     ) -> Result<Candidate<'s>, Kept> {
         let error = |message: String| Kept::Error { message };
         let root = self
@@ -416,7 +658,7 @@ impl Deleter {
         {
             return Err(Kept::ChangedDuringDelete);
         }
-        let hidden = match self.hide(&folder, name, file.id, patterns) {
+        let hidden = match self.hide(&folder, name, file.id, &file.source, patterns) {
             Ok(Some(hidden)) => hidden,
             Ok(None) => return Err(Kept::NoSafeHiddenName),
             Err(e) => return Err(error(format!("cannot rename {}: {e}", file.path.display()))),
@@ -434,14 +676,14 @@ impl Deleter {
                 Ok(candidate)
             }
             Ok(_) => {
-                let back = self.restore(&candidate);
+                let back = self.restore(&candidate, sources);
                 Err(error(format!(
                     "{} is not the file that was checked{back}",
                     candidate.hidden
                 )))
             }
             Err(e) => {
-                let back = self.restore(&candidate);
+                let back = self.restore(&candidate, sources);
                 Err(error(format!(
                     "cannot stat {}: {e}{back}",
                     candidate.hidden
@@ -450,14 +692,15 @@ impl Deleter {
         }
     }
 
-    /// Rename `name` to a hidden name in `folder` that no pattern matches and that does not
-    /// exist; the name goes into the journal first. `Ok(None)` when every name tried matches a
-    /// pattern.
+    /// Rename `name` (the file `id`, deleted for `source`) to a hidden name in `folder` that no
+    /// pattern matches and that does not exist; the name goes into the journal first. `Ok(None)`
+    /// when every name tried matches a pattern.
     fn hide(
         &mut self,
         folder: &Folder,
         name: &str,
         id: FileId,
+        source: &str,
         patterns: &[Pattern],
     ) -> io::Result<Option<String>> {
         for attempt in 0..8u32 {
@@ -479,6 +722,7 @@ impl Deleter {
                 original: name.to_string(),
                 dev: id.0,
                 ino: id.1,
+                source: Some(source.to_string()),
             })?;
             match folder.rename_noreplace(OsStr::new(name), OsStr::new(&hidden)) {
                 Ok(()) => return Ok(Some(hidden)),
@@ -494,21 +738,21 @@ impl Deleter {
         Ok(None)
     }
 
-    /// Put a hidden file back under its name. Returns "" on success, or what went wrong, for the
-    /// report (the file then stays under its hidden name, kept, not lost).
-    fn restore(&mut self, candidate: &Candidate<'_>) -> String {
-        match candidate
-            .folder
-            .rename_noreplace(OsStr::new(&candidate.hidden), OsStr::new(&candidate.name))
-        {
-            Ok(()) => match self.forget(candidate) {
-                Ok(()) => String::new(),
-                Err(message) => format!("; {message}"),
-            },
-            Err(error) => format!(
-                "; could not rename it back ({error}), it is kept as {}",
+    /// Put a hidden file back, under its name or, when a new file has taken it, under a free name
+    /// its sources read ([`put_back`]). Returns "" when it is back, or what went wrong, for the
+    /// report: the file then stays under its hidden name and in the journal, and every later pass
+    /// tries again.
+    fn restore(&mut self, candidate: &Candidate<'_>, sources: &[FileSource]) -> String {
+        let entry = candidate.entry();
+        let back = put_back(&candidate.folder, &entry, sources);
+        let failed = matches!(back, Back::Failed(_));
+        match self.settle(&entry, back, false) {
+            Ok(()) => String::new(),
+            Err(why) if failed => format!(
+                "; it is kept as {} ({why}) and tried again every pass",
                 candidate.folder.path.join(&candidate.hidden).display()
             ),
+            Err(message) => format!("; {message}"),
         }
     }
 
@@ -661,73 +905,102 @@ fn same_file(candidate: &Candidate<'_>) -> Result<bool, String> {
         && ctime(&stat) == candidate.renamed_changed)
 }
 
-/// Put back the files a helper that was killed in the middle of a delete left under a hidden
-/// name (between the rename and the unlink or the rename back), from the journal at `path`. Run
-/// at start, before any pass. Each folder is opened beneath its deletion root without following a
-/// link; a hidden name that is no longer the journaled file is left alone. Returns what it did and
-/// what it could not, for the log; the journal is emptied.
-pub fn restore_from_journal(path: &Path, policy: &Policy) -> Vec<String> {
-    let mut messages = Vec::new();
-    let entries: Vec<JournalEntry> = match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(entries) => entries,
-            Err(error) => {
-                messages.push(format!("{} does not parse: {error}", path.display()));
-                Vec::new()
-            }
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return messages,
+/// Put the file `entry` hid back in `folder` (opened beneath its deletion root): under its own name
+/// if that is free, else under the first free name of [`readable_names`]. Nothing is replaced, and
+/// a hidden name that is no longer the hidden file is left alone.
+fn put_back(folder: &Folder, entry: &JournalEntry, sources: &[FileSource]) -> Back {
+    let hidden = OsStr::new(&entry.hidden);
+    match folder.stat(hidden) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Back::Missing,
+        Err(error) => return Back::Failed(format!("cannot stat it: {error}")),
+        Ok(stat) if !is_regular(&stat) || file_id(&stat) != (entry.dev, entry.ino) => {
+            return Back::NotTheFile
+        }
+        Ok(_) => {}
+    }
+    match folder.rename_noreplace(hidden, OsStr::new(&entry.original)) {
+        Ok(()) => return Back::To(entry.original.clone()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => {
-            messages.push(format!("cannot read {}: {error}", path.display()));
-            return messages;
+            return Back::Failed(format!(
+                "cannot rename it back to {}: {error}",
+                entry.original
+            ))
         }
+    }
+    let names = readable_names(&folder.path, &entry.original, sources);
+    for name in &names {
+        match folder.rename_noreplace(hidden, OsStr::new(name)) {
+            Ok(()) => return Back::To(name.clone()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Back::Failed(format!("cannot rename it to {name}: {error}")),
+        }
+    }
+    Back::Failed(if names.is_empty() {
+        format!(
+            "a new file has its name {}, and no other name in its folder is read by the same sources",
+            entry.original
+        )
+    } else {
+        format!(
+            "a new file has its name {}, and so have the {} other names its sources read there",
+            entry.original,
+            names.len()
+        )
+    })
+}
+
+/// The names in `folder` a file can go back under when a new file has taken its name `original`:
+/// `<stem>.restored-<n><ext>`, then `<original>.restored-<n>`, for n from 1, each only when
+/// exactly the sources that read `original` read it (none when no source does). A word of its
+/// own, not a bare number, so a rotation that numbers its files never renames over it.
+fn readable_names(folder: &Path, original: &str, sources: &[FileSource]) -> Vec<String> {
+    let readers = reading_sources(&folder.join(original), sources);
+    if readers.is_empty() {
+        return Vec::new();
+    }
+    let (stem, extension) = match original.rfind('.') {
+        Some(dot) if dot > 0 => original.split_at(dot),
+        _ => (original, ""),
     };
-    for entry in &entries {
-        let hidden_path = entry.folder.join(&entry.hidden);
-        let Some(root) = policy.deletion_root_of(&entry.folder) else {
-            messages.push(format!(
-                "{} is left from an interrupted delete outside the deletion roots",
-                hidden_path.display()
-            ));
-            continue;
-        };
-        let folder = match Folder::open_beneath(root, &entry.folder) {
-            Ok(folder) => folder,
-            Err(error) => {
-                messages.push(format!(
-                    "{} is left from an interrupted delete: {error}",
-                    hidden_path.display()
-                ));
-                continue;
+    let mut names: Vec<String> = Vec::new();
+    for n in 1..=PUT_BACK_NAMES {
+        for name in [
+            format!("{stem}.restored-{n}{extension}"),
+            format!("{original}.restored-{n}"),
+        ] {
+            if !names.contains(&name) && reading_sources(&folder.join(&name), sources) == readers {
+                names.push(name);
             }
-        };
-        match folder.stat(OsStr::new(&entry.hidden)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => messages.push(format!("cannot stat {}: {error}", hidden_path.display())),
-            Ok(stat) if !is_regular(&stat) || file_id(&stat) != (entry.dev, entry.ino) => messages
-                .push(format!(
-                    "{} is not the file the interrupted delete hid; left alone",
-                    hidden_path.display()
-                )),
-            Ok(_) => match folder
-                .rename_noreplace(OsStr::new(&entry.hidden), OsStr::new(&entry.original))
-            {
-                Ok(()) => messages.push(format!(
-                    "restored {} from an interrupted delete",
-                    entry.folder.join(&entry.original).display()
-                )),
-                Err(error) => messages.push(format!(
-                    "{} is left from an interrupted delete and cannot go back to {} ({error})",
-                    hidden_path.display(),
-                    entry.original
-                )),
-            },
         }
     }
-    if let Err(error) = fs::remove_file(path) {
-        messages.push(format!("cannot remove {}: {error}", path.display()));
-    }
-    messages
+    names
+}
+
+/// The sources that find `path` the way the survey does (`crate::files`): an `include` pattern
+/// matches it, one path component per `*`, as a glob walk does, and no `exclude` pattern does.
+fn reading_sources<'s>(path: &Path, sources: &'s [FileSource]) -> Vec<&'s str> {
+    let text = path.to_string_lossy();
+    let walk = MatchOptions {
+        require_literal_separator: true,
+        ..MatchOptions::default()
+    };
+    sources
+        .iter()
+        .filter(|source| {
+            source
+                .include
+                .iter()
+                .filter_map(|pattern| Pattern::new(pattern).ok())
+                .any(|pattern| pattern.matches_path_with(path, walk))
+                && !source
+                    .exclude
+                    .iter()
+                    .filter_map(|pattern| Pattern::new(pattern).ok())
+                    .any(|pattern| pattern.matches(&text))
+        })
+        .map(|source| source.id.as_str())
+        .collect()
 }
 
 #[cfg(test)]
@@ -762,7 +1035,7 @@ mod tests {
         let folder = Folder::open_beneath(&dir, &dir).unwrap();
         let star_log = vec![Pattern::new(&format!("{}/*.log", dir.display())).unwrap()];
         let hidden = deleter
-            .hide(&folder, "app.log", id, &star_log)
+            .hide(&folder, "app.log", id, "app", &star_log)
             .unwrap()
             .expect("a hidden name");
         assert_eq!(hidden, ".app.log.hsm-deleting");
@@ -773,6 +1046,7 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.join(JOURNAL_FILE)).unwrap()).unwrap();
         assert_eq!(journal.len(), 1);
         assert_eq!((journal[0].dev, journal[0].ino), id);
+        assert_eq!(journal[0].source.as_deref(), Some("app"));
         folder
             .rename_noreplace(OsStr::new(&hidden), OsStr::new("app.log"))
             .unwrap();
@@ -781,14 +1055,16 @@ mod tests {
         // A pattern that matches every name: no hidden name is safe, nothing is renamed.
         let everything = vec![Pattern::new(&format!("{}/*", dir.display())).unwrap()];
         assert_eq!(
-            deleter.hide(&folder, "app.log", id, &everything).unwrap(),
+            deleter
+                .hide(&folder, "app.log", id, "app", &everything)
+                .unwrap(),
             None
         );
         assert!(file.exists());
         // An existing hidden name is never replaced.
         fs::write(dir.join(".app.log.hsm-deleting"), b"other\n").unwrap();
         let hidden = deleter
-            .hide(&folder, "app.log", id, &star_log)
+            .hide(&folder, "app.log", id, "app", &star_log)
             .unwrap()
             .expect("a hidden name");
         assert_eq!(hidden, ".app.log.hsm-deleting-1");
@@ -799,15 +1075,20 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The journal of the files in it, as it is on disk.
+    fn on_disk(journal: &Path) -> Vec<JournalEntry> {
+        match fs::read(journal) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
     #[test]
     fn the_journal_puts_back_what_an_interrupted_delete_hid_and_nothing_else() {
         let dir = scratch("journal");
         let app = dir.join("app");
         fs::create_dir_all(&app).unwrap();
-        let policy = Policy {
-            deletion_roots: vec![dir.clone()],
-            ..Policy::default()
-        };
         let entry = |hidden: &str, original: &str, path: &Path| {
             let metadata = fs::symlink_metadata(path).unwrap();
             JournalEntry {
@@ -816,6 +1097,7 @@ mod tests {
                 original: original.into(),
                 dev: metadata.dev(),
                 ino: metadata.ino(),
+                source: None,
             }
         };
         // Hidden and journaled: goes back.
@@ -825,7 +1107,8 @@ mod tests {
             "a.log",
             &app.join(".a.log.hsm-deleting"),
         );
-        // Journaled, but another file has the hidden name now: left alone.
+        // Journaled, but another file has the hidden name now: left alone, and it leaves the
+        // journal.
         fs::write(app.join(".b.log.hsm-deleting"), b"b\n").unwrap();
         let mut b = entry(
             ".b.log.hsm-deleting",
@@ -835,21 +1118,12 @@ mod tests {
         b.ino += 1_000_000;
         // A name a source matches but no journal mentions: not touched.
         fs::write(app.join(".c.log.hsm-deleting"), b"c\n").unwrap();
-        // Journaled in a folder outside the deletion roots: not touched.
+        // Journaled in a folder outside the deletion roots: not touched, and it stays journaled.
         let outside = JournalEntry {
             folder: PathBuf::from("/etc"),
             ..a.clone()
         };
-        let journal = dir.join(JOURNAL_FILE);
-        fs::write(&journal, serde_json::to_vec(&vec![a, b, outside]).unwrap()).unwrap();
-        let messages = restore_from_journal(&journal, &policy);
-        assert!(app.join("a.log").exists(), "{messages:?}");
-        assert!(app.join(".b.log.hsm-deleting").exists());
-        assert!(!app.join("b.log").exists());
-        assert!(app.join(".c.log.hsm-deleting").exists());
-        assert!(!journal.exists());
-        assert_eq!(messages.len(), 3, "{messages:?}");
-        // A folder swapped for a link since: left alone.
+        // Journaled in a folder swapped for a link since: not touched, stays journaled.
         let elsewhere = dir.join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
         fs::write(elsewhere.join(".d.log.hsm-deleting"), b"d\n").unwrap();
@@ -862,9 +1136,82 @@ mod tests {
             )
         };
         std::os::unix::fs::symlink(&elsewhere, dir.join("linked")).unwrap();
-        fs::write(&journal, serde_json::to_vec(&vec![d]).unwrap()).unwrap();
-        let messages = restore_from_journal(&journal, &policy);
-        assert!(!elsewhere.join("d.log").exists(), "{messages:?}");
+        let journal = dir.join(JOURNAL_FILE);
+        fs::write(
+            &journal,
+            serde_json::to_vec(&vec![a, b, outside.clone(), d.clone()]).unwrap(),
+        )
+        .unwrap();
+        let mut recovering = deleter(&dir);
+        assert_eq!(recovering.hidden_files(), 4);
+        assert_eq!(recovering.recover(&[]), 1);
+        assert!(app.join("a.log").exists(), "{:?}", recovering.notes);
+        assert!(app.join(".b.log.hsm-deleting").exists());
+        assert!(!app.join("b.log").exists());
+        assert!(app.join(".c.log.hsm-deleting").exists());
+        assert!(!elsewhere.join("d.log").exists());
+        assert_eq!(recovering.notes.len(), 2, "{:?}", recovering.notes);
+        // What could not be handled is still journaled, on disk too, and reported.
+        assert_eq!(on_disk(&journal), vec![outside, d]);
+        let mut report = PassReport::default();
+        recovering.report_hidden(&mut report, &[]);
+        assert_eq!(report.hidden.len(), 2, "{report:?}");
+        assert!(report.hidden[0].contains("outside the policy's deletion roots"));
+        // A journal that does not parse is not loaded, never written over, and stops hiding.
+        fs::write(&journal, b"[").unwrap();
+        let mut broken = deleter(&dir);
+        assert!(broken.journal_problem().is_some());
+        let folder = Folder::open_beneath(&dir, &app).unwrap();
+        assert!(broken.hide(&folder, "a.log", (0, 0), "app", &[]).is_err());
+        assert!(app.join("a.log").exists());
+        assert_eq!(fs::read(&journal).unwrap(), b"[");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_taken_name_is_replaced_by_one_the_same_sources_read() {
+        let source = |id: &str, include: &[&str], exclude: &[&str]| FileSource {
+            id: id.into(),
+            include: include.iter().map(|pattern| pattern.to_string()).collect(),
+            exclude: exclude.iter().map(|pattern| pattern.to_string()).collect(),
+            fingerprint: Default::default(),
+            data_dir: None,
+            deletion_blockers: Vec::new(),
+        };
+        let folder = Path::new("/var/log/app");
+        let star_log = [source("app", &["/var/log/app/*.log"], &[])];
+        assert_eq!(
+            readable_names(folder, "app.log", &star_log)[..2],
+            ["app.restored-1.log", "app.restored-2.log"]
+        );
+        // `app.log*`: the extension form is not read, the suffix form is.
+        let prefix = [source("app", &["/var/log/app/app.log*"], &[])];
+        assert_eq!(
+            readable_names(folder, "app.log", &prefix)[0],
+            "app.log.restored-1"
+        );
+        // One file named, or a name its source excludes: no name.
+        let named = [source("app", &["/var/log/app/app.log"], &[])];
+        assert!(readable_names(folder, "app.log", &named).is_empty());
+        let excluded = [source(
+            "app",
+            &["/var/log/app/*"],
+            &["/var/log/app/*.restored-*"],
+        )];
+        assert!(readable_names(folder, "app.log", &excluded).is_empty());
+        // Never a name another source reads too, nor one in another folder level.
+        let two = [
+            source("app", &["/var/log/app/*.log"], &[]),
+            source("restored", &["/var/log/app/*.restored-*"], &[]),
+        ];
+        assert!(readable_names(folder, "app.log", &two).is_empty());
+        let deep = [source(
+            "app",
+            &["/var/log/*/app.log", "/var/log/*.log"],
+            &[],
+        )];
+        assert!(readable_names(folder, "app.log", &deep).is_empty());
+        // A name no source reads goes back only under its own name.
+        assert!(readable_names(folder, "other.txt", &star_log).is_empty());
     }
 }

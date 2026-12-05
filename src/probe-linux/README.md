@@ -1103,8 +1103,13 @@ defence is its input.
   are unchanged, and unlinks it or renames it back. ctime is what catches a rewrite in place to the
   same length with the modification time put back (`touch -d`); it is never used for the age. A
   change in the same tick of the kernel's timestamp clock as the rename cannot be seen by ctime
-  (a few ms with coarse timestamps). A hidden file left by a stop or a crash is renamed back at
-  start from the journal (only when its device and inode match). Outside `/var/log/hsm` nothing is
+  (a few ms with coarse timestamps). A hidden file left by a stop or a crash, or one that could not
+  be renamed back, is put back from the journal by the first pass with a good policy, before
+  anything is deleted (only when its device and inode match). If a new file has taken its name
+  meanwhile, it goes back as `<stem>.restored-<n><ext>` (or `<name>.restored-<n>`), a name its
+  source reads, so Vector ships what it had not read; if the source reads no such name, it stays
+  hidden, the source shows `error` and the status names the file, and every pass tries again. A
+  journal that cannot be read stops deletion until it can be. Outside `/var/log/hsm` nothing is
   deleted unless the source says so and the policy allows the folder.
   Symlinks, hard-linked files, gzip files, a source whose settings the agent does not recognise,
   and any doubt in the survey (an unreadable folder, a `/proc` scan error, an unreadable checkpoint)

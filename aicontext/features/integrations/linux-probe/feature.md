@@ -533,9 +533,25 @@ Modules:
   `/proc/self/fd` path must equal the folder, and every later step is `fstatat`/`renameat2`/
   `unlinkat` on that descriptor (`folder`), so a folder swapped for a link meanwhile sends nothing
   elsewhere. The hidden name is written to the journal `/var/lib/hsm-vector/deleting.json`
-  (`{folder, hidden, original, dev, ino}`) before the rename and cleared after the unlink or the
-  rename back; at start `restore_from_journal` renames back every entry whose dev/inode still
-  match (folders opened the same way) and leaves anything else alone. Then
+  (`{folder, hidden, original, dev, ino, source}`; `source` is absent in journals written before it
+  was kept) before the rename and cleared after the unlink or the rename back. *Putting back*
+  (PR #2055 review, 2026-12-05): the deleter loads the journal when it is made, so a delete never
+  writes over entries of an earlier run, and every pass with a good policy (with or without
+  sources) first puts back what the journal names, before it deletes anything; a pass that put a
+  file back deletes nothing (its survey did not see that file). A file goes back under its own name
+  when that is free (`renameat2(RENAME_NOREPLACE)`, folder opened beneath its deletion root as
+  above, dev/inode must still match); when a new file has taken the name (a writer that held the
+  file appended to it after the rename and then created the name anew), under the first free
+  `<stem>.restored-<n><ext>` or `<name>.restored-<n>` (n ≤ 99) that exactly the sources reading the
+  original name read (include as a glob walk matches it, no exclude), so Vector ships the bytes it
+  had not read and the usual rule applies to it later; a word of its own, so a rotation that numbers
+  its files never renames over it. An entry leaves the journal only when its file is back, gone, or
+  its hidden name is another file now (left alone); otherwise (name taken and no readable name, the
+  folder not openable — a root's view not bound, a link — or outside the policy's deletion roots)
+  it stays journaled, the status carries a problem naming it, and its source (or the sources reading
+  its name) shows `error` with the reason, every pass until it goes back. The helper logs what it
+  put back. A journal that does not parse or cannot be read is never written over: nothing is
+  hidden or deleted (each surveyed file kept with the reason) until it can be read. Then
   `renameat2(RENAME_NOREPLACE)` to `.<name>.hsm-deleting[-n]` (a name no source
   pattern matches), re-scan writers, compare dev/inode/size/mtime and ctime (the survey's ctime before the rename,
   the rename's own ctime after it; ctime catches a same-length rewrite with mtime restored and is
@@ -627,8 +643,13 @@ Modules:
   The release helper refuses to run if built with the test-only feature `insecure-test-sinks`
   (plain HTTP to 127.0.0.1 for the tests' receiver). Tests: `tests/deletion.rs` (each condition
   alone, a writer opening during the check, a line appended during it, a reopen after the rename,
-  policy narrowing, a folder that is a link, a folder swapped during the delete, the journal; root
-  only, see below), `tests/
+  policy narrowing, a folder that is a link, a folder swapped during the delete, a held file whose
+  name was taken; root only, see below; and, for any user since they scan only their own process,
+  putting back: a journal left under a policy that did not parse outliving the next delete, a name
+  taken during the delete and before a restart, an entry whose folder cannot be opened or is
+  outside the roots kept and retried, no readable name kept and reported every pass, a journal that
+  does not parse), `src/deletion.rs` (hidden names, the journal on disk, the names a file goes back
+  under), `tests/
   apply.rs` (fakes; a spec outside the schema never reaches the validator, group ownership, a
   narrowed policy, a source refused by the policy or by Vector leaving the shared pipeline running,
   a pipeline with no source left refused and removed), `src/prune.rs`, `tests/contract.rs` (the
@@ -651,9 +672,10 @@ Modules:
   `src/service.rs` (stale unit), `src/metrics.rs` (another uid's peer never read), `src/writers.rs`
   (this process's descriptors through a `/proc` of its own; as root the whole `/proc`).
   *Root-only tests* (CI runs `cargo test` as a user other than root): what needs root is
-  `#[ignore]`d with the reason — every test of `tests/deletion.rs` (the writer check reads every
-  process's `/proc/<pid>/fd` and a refused one fails the scan, so as another user a "file kept"
-  test would pass for the wrong reason), the view's mount test and the whole-`/proc` writer scan —
+  `#[ignore]`d with the reason — the tests of `tests/deletion.rs` that scan the real `/proc` (the
+  writer check reads every process's `/proc/<pid>/fd` and a refused one fails the scan, so as
+  another user a "file kept" test would pass for the wrong reason; its putting-back tests scan a
+  `/proc` of their own process only and run as any user), the view's mount test and the whole-`/proc` writer scan —
   and the probe-linux job's step "Test what needs root" runs them through `sudo` with
   `HSM_ROOT_TESTS=1` (a test that cannot mount then fails rather than skips); `build-deb.sh` runs
   them too (`--include-ignored`, root in its container, where the mount test says it skipped).

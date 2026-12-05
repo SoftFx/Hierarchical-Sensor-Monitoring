@@ -99,6 +99,8 @@ pub struct Helper<V, S, M> {
     applied: Option<(HostConfiguration, Policy, ApplyReport, Instant)>,
     /// The last deletion pass and when it ran.
     deletion: Option<(PassReport, Instant)>,
+    /// What deletion passes put back, for the log ([`Helper::take_notes`]).
+    notes: Vec<String>,
 }
 
 impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
@@ -113,7 +115,13 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             deleted_total: 0,
             applied: None,
             deletion: None,
+            notes: Vec::new(),
         }
+    }
+
+    /// What the deletion passes since the last call put back, for the log.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 
     /// One pass. `after_rename` is the deletion rule's test seam.
@@ -211,16 +219,19 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         let survey = Survey::take(&sources, &read_roots);
         status.lag = self.lag.update(&survey.undelivered(), mono);
 
-        // 3. Deletion, when due.
+        // 3. Deletion, when due: the first pass with a good policy, with or without sources,
+        // puts back what the journal names (a delete that did not finish) before anything is
+        // deleted.
         let due = self.deletion.as_ref().is_none_or(|(_, at)| {
             mono.saturating_duration_since(*at) >= self.settings.deletion_period
         });
-        if let (true, false, Some(policy)) = (due, sources.is_empty(), policy) {
+        if let (true, Some(policy)) = (due, policy) {
             self.deleter.policy = policy;
             let report = self
                 .deleter
                 .run(&sources, &policies, &survey, now, after_rename);
             self.deleted_total += report.deleted.len() as u64;
+            self.notes.extend(report.notes.iter().cloned());
             self.deletion = Some((report, mono));
         }
         if let Some((report, _)) = &self.deletion {
@@ -230,6 +241,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                     .iter()
                     .map(|doubt| format!("deletion skipped: {doubt}")),
             );
+            status.problems.extend(report.hidden.iter().cloned());
         }
         status.deleted_total = self.deleted_total;
 

@@ -48,9 +48,7 @@ mod linux {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use hsm_linux_probe_logs::apply::{Applier, Layout, Timeouts, VectorValidate};
-    use hsm_linux_probe_logs::deletion::{
-        restore_from_journal, Deleter, CONVENTIONAL_ROOT, JOURNAL_FILE,
-    };
+    use hsm_linux_probe_logs::deletion::{Deleter, CONVENTIONAL_ROOT, JOURNAL_FILE};
     use hsm_linux_probe_logs::helper::{Helper, Settings};
     use hsm_linux_probe_logs::metrics::SocketMetrics;
     use hsm_linux_probe_logs::policy::{self, Policy, ViewKind};
@@ -314,14 +312,19 @@ mod linux {
             retry_period: Duration::from_secs(300),
         };
         let journal = args.state_dir.join(JOURNAL_FILE);
-        // The policy at start, for the journal; every pass reads it again.
-        let start_policy = Policy::read_from(&args.policy);
-        let deleter = Deleter::new(
-            start_policy.clone().unwrap_or_default(),
-            CONVENTIONAL_ROOT,
-            "/proc",
-            &journal,
-        );
+        // The journal is loaded now; every pass sets the policy it read before deleting, and the
+        // first pass with a good one puts back what the journal names.
+        let deleter = Deleter::new(Policy::default(), CONVENTIONAL_ROOT, "/proc", &journal);
+        match (deleter.journal_problem(), deleter.hidden_files()) {
+            (Some(problem), _) => {
+                eprintln!("hsm-linux-probe-logs: {problem}; nothing is deleted until it can be read")
+            }
+            (None, 0) => {}
+            (None, hidden) => eprintln!(
+                "hsm-linux-probe-logs: {} names {hidden} file(s) a delete hid; the first pass with a good policy puts them back",
+                journal.display()
+            ),
+        }
         let mut helper = Helper::new(applier, deleter, settings);
         eprintln!(
             "hsm-linux-probe-logs {}: {} -> {} (policy {}, Vector state {}, metrics {})",
@@ -332,17 +335,6 @@ mod linux {
             args.state_dir.display(),
             metrics_socket.display(),
         );
-        match &start_policy {
-            Ok(policy) => {
-                for message in restore_from_journal(&journal, policy) {
-                    eprintln!("hsm-linux-probe-logs: {message}");
-                }
-            }
-            Err(error) => eprintln!(
-                "hsm-linux-probe-logs: {error}; {} is left for a start with a good policy",
-                journal.display()
-            ),
-        }
         let mut last_problems: Vec<String> = Vec::new();
         loop {
             let wall_ms = SystemTime::now()
@@ -351,6 +343,9 @@ mod linux {
                 .unwrap_or(0);
             let mut status = Status::new(monotonic_ns(), wall_ms);
             helper.pass(SystemTime::now(), Instant::now(), &mut status, None);
+            for note in helper.take_notes() {
+                eprintln!("hsm-linux-probe-logs: {note}");
+            }
             if status.problems != last_problems {
                 for problem in &status.problems {
                     eprintln!("hsm-linux-probe-logs: {problem}");
