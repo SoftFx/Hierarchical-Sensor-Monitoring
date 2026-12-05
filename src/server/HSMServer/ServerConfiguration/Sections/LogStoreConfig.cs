@@ -67,6 +67,10 @@ namespace HSMServer.ServerConfiguration
         [GeneratedRegex("^[A-Za-z_][A-Za-z0-9_.-]{0,127}$")]
         internal static partial Regex FieldNameRegex();
 
+        // A size as the store's -retention.maxDiskSpaceUsageBytes takes it: bytes, or a number with a decimal or binary unit.
+        [GeneratedRegex("^[0-9]{1,15}(\\.[0-9]{1,6})?(KB|MB|GB|TB|PB|KiB|MiB|GiB|TiB|PiB)?$")]
+        private static partial Regex SizeRegex();
+
 
         // The bundled store's write login of a class and tenant (ADR-0026, point 24): HSM's Caddy forces the tenant
         // encoded here, so a host given this login writes into this tenant only.
@@ -132,6 +136,14 @@ namespace HSMServer.ServerConfiguration
         // The environment variable compose passes with the retention of a bundled class (the store's -retentionPeriod).
         public static string RetentionVariable(string className) =>
             $"HSM_LOGS_{className.ToUpperInvariant().Replace('-', '_')}_RETENTION";
+
+        // The environment variable compose passes with the disk cap of a bundled class (the store's
+        // -retention.maxDiskSpaceUsageBytes): read for display only (#2043).
+        public static string MaxDiskVariable(string className) =>
+            $"HSM_LOGS_{className.ToUpperInvariant().Replace('-', '_')}_MAX_DISK";
+
+        // The disk cap docker-compose.yml gives a bundled class whose variable is not set (both classes alike).
+        private const string BundledDefaultMaxDisk = "50GiB";
 
         // The bundled classes, with the retention docker-compose.yml gives one whose variable is not set. Only these
         // have a store (logs-<class>), a write route in Caddy's entrypoint and a retention variable.
@@ -210,6 +222,21 @@ namespace HSMServer.ServerConfiguration
                 return retention;
 
             warnings.Add($"{key} = '{text}' is not a retention (60d, 1y, 4w): unknown, so agents keep their uploaded files.");
+            return null;
+        }
+
+        // For display only: a value that is not a size is shown as unknown, with a warning; logs stay on.
+        private static string ToMaxDisk(string text, string key, List<string> warnings)
+        {
+            text = text?.Trim();
+
+            if (string.IsNullOrEmpty(text))
+                return null;
+
+            if (SizeRegex().IsMatch(text))
+                return text;
+
+            warnings.Add($"{key} is not a size (50GiB, 500MB, a number of bytes): the disk cap of the class is shown as unknown.");
             return null;
         }
 
@@ -359,6 +386,14 @@ namespace HSMServer.ServerConfiguration
                 return ToRetention(text, variable, warnings);
             }, StringComparer.Ordinal);
 
+            var maxDisks = classes.ToDictionary(name => name, name =>
+            {
+                var variable = MaxDiskVariable(name);
+                var text = environment(variable);
+
+                return ToMaxDisk(string.IsNullOrWhiteSpace(text) ? BundledDefaultMaxDisk : text, variable, warnings);
+            }, StringComparer.Ordinal);
+
             var targets = (from name in classes
                            from tenant in tenants
                            select new LogStoreTarget
@@ -376,6 +411,7 @@ namespace HSMServer.ServerConfiguration
                                ReadUri = new Uri($"http://logs-{name}:9428/logs/{name}"),
                                IsBundled = true,
                                Retention = retentions[name],
+                               MaxDisk = maxDisks[name],
                            }).ToList();
 
             Options = new LogStoreOptions

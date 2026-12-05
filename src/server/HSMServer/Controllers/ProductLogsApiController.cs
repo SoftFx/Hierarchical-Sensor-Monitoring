@@ -94,7 +94,9 @@ namespace HSMServer.Controllers
 
         /// <summary>
         /// Replaces the product's own log sources and the ids of its type's sources it does not read. A Windows Event Log
-        /// channel may be in one source of the product only. Administrators only.
+        /// channel may be in one source of the product only. Pass expectedRevision (the revision of the product's log
+        /// model, from GET) to refuse a change made over a newer one, and expectedTypeRevision (productTypeRevision, from
+        /// GET) to refuse disabled ids chosen against an older version of the product's type (409). Administrators only.
         /// </summary>
         [HttpPut("products/{productId:guid}/logs/sources")]
         [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]
@@ -185,6 +187,19 @@ namespace HSMServer.Controllers
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult GetStoreLogNames() => _service.GetStoreNames(User).ToActionResult();
 
+        /// <summary>
+        /// The store of product logs as this server is set up for it: the mode (off, existing, bundled), how readers outside
+        /// HSM reach it (readPath: store, gate, none, off), the default class, and each storage class with its retention in
+        /// days, its disk cap, its tenants with their stream fields, its name field and whether lines can be deleted by
+        /// filter. No address, login or secret. Administrators only.
+        /// </summary>
+        [HttpGet("logs/store")]
+        [ProducesResponseType(typeof(LogStoreDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public IActionResult GetLogStore() => _service.GetStore(User).ToActionResult();
+
         /// <summary>The masking rules of all product types: they run on every host first. Administrators only.</summary>
         [HttpGet("logs/maskingRules")]
         [ProducesResponseType(typeof(LogMaskingRulesDto), StatusCodes.Status200OK)]
@@ -193,7 +208,10 @@ namespace HSMServer.Controllers
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult GetLogMaskingRules() => _service.GetMaskingRules(User).ToActionResult();
 
-        /// <summary>Replaces the masking rules of all product types. Administrators only.</summary>
+        /// <summary>
+        /// Replaces the masking rules of all product types. Pass expectedRevision to refuse a change made over newer rules
+        /// (409). Administrators only.
+        /// </summary>
         [HttpPut("logs/maskingRules")]
         [ProducesResponseType(typeof(LogMaskingRulesDto), StatusCodes.Status200OK)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
@@ -272,7 +290,10 @@ namespace HSMServer.Controllers
             return result.Success ? NoContent() : PolicyWriteResult.ToActionResult(result.Failure);
         }
 
-        /// <summary>Replaces the log sources every product of the type reads. Administrators only.</summary>
+        /// <summary>
+        /// Replaces the log sources every product of the type reads. Pass expectedRevision (of the type) to refuse a change
+        /// made over a newer one (409). Administrators only.
+        /// </summary>
         [HttpPut("logProductTypes/{name}/sources")]
         [ProducesResponseType(typeof(LogProductTypeDto), StatusCodes.Status200OK)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]

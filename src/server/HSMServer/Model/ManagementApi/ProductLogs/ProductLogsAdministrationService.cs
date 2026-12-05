@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using HSMServer.Authentication;
 using HSMServer.Core.LogSensors;
+using HSMServer.Core.LogStore;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Core.ProductLogs.Vrl;
@@ -21,7 +22,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     /// types with their rules, the masking rules of all types, folder tenants, the names found in the store, and the
     /// transforms a product's rules make for its hosts. Administrators only, reads included: the server-settings rule
     /// (a read-only token of an administrator may read). Transport-agnostic: the REST controller and the MCP tools both
-    /// call it and get the area's envelopes back. Every change is journaled by <see cref="ProductLogsService"/>.
+    /// call it and get the area's envelopes back; the admin page (#2043) passes its cookie seam
+    /// (<see cref="IProductLogsAccess"/>, <see cref="CookieAdminAccess"/>). Every change is journaled by
+    /// <see cref="ProductLogsService"/>.
     /// </summary>
     public sealed class ProductLogsAdministrationService
     {
@@ -37,12 +40,17 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         private readonly HostLogConfigurationService _hosts;
         private readonly LogSensorDryRun _dryRun;
         private readonly LogSensorScheduler _scheduler;
+        private readonly LogStoreOptions _storeOptions;
+        private readonly ILogQueryAddresses _queryAddresses;
 
 
         public ProductLogsAdministrationService(ProductLogsService model, ProductLogsStoreNames storeNames, ILogStoreSettings store,
             ILogStoreNameSource storeSource, IFolderManager folders, IApiTokenAuthorizationService authorization, IUserManager users,
-            HostLogConfigurationService hosts = null, LogSensorDryRun dryRun = null, LogSensorScheduler scheduler = null)
+            HostLogConfigurationService hosts = null, LogSensorDryRun dryRun = null, LogSensorScheduler scheduler = null,
+            LogStoreOptions storeOptions = null, ILogQueryAddresses queryAddresses = null)
         {
+            _storeOptions = storeOptions ?? LogStoreOptions.Off;
+            _queryAddresses = queryAddresses ?? new StoreQueryAddresses(_storeOptions);
             _scheduler = scheduler;
             _hosts = hosts;
             _dryRun = dryRun;
@@ -58,14 +66,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // === A product ===
 
-        public ManagementReadResult<ProductLogsDto> GetProduct(Guid productId, ClaimsPrincipal caller) =>
-            Read(caller, () => ToRead(_model.GetProduct(productId), ProductLogsDtoMapper.ToDto));
+        public ManagementReadResult<ProductLogsDto> GetProduct(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ToRead(_model.GetProduct(productId), ProductLogsDtoMapper.ToDto));
 
-        public PolicyWriteResult<ProductLogsDto> SetProductType(Guid productId, SetProductLogTypeRequestDto request, ClaimsPrincipal caller) =>
-            Write(caller, initiator => ToWrite(_model.SetProductType(productId, request?.ProductType, initiator), ProductLogsDtoMapper.ToDto));
+        public PolicyWriteResult<ProductLogsDto> SetProductType(Guid productId, SetProductLogTypeRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator => ToWrite(_model.SetProductType(productId, request?.ProductType, initiator), ProductLogsDtoMapper.ToDto));
 
-        public PolicyWriteResult<ProductLogsDto> AddLogName(Guid productId, AddLogNameRequestDto request, ClaimsPrincipal caller) =>
-            Write(caller, initiator =>
+        public PolicyWriteResult<ProductLogsDto> AddLogName(Guid productId, AddLogNameRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
             {
                 if (!ProductLogsDtoMapper.TryParseTenant(request?.Tenant, out var tenant))
                     return Invalid<ProductLogsDto>("tenant", ProductLogsDtoMapper.TenantMessage);
@@ -73,8 +81,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 return ToWrite(_model.AddLogName(productId, request?.Name, tenant, initiator), ProductLogsDtoMapper.ToDto);
             });
 
-        public PolicyWriteResult<ProductLogsDto> RemoveLogName(Guid productId, string name, string tenantText, ClaimsPrincipal caller) =>
-            Write(caller, initiator =>
+        public PolicyWriteResult<ProductLogsDto> RemoveLogName(Guid productId, string name, string tenantText, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
             {
                 if (string.IsNullOrEmpty(name))
                     return Invalid<ProductLogsDto>("name", "The name to remove is required.");
@@ -85,8 +93,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 return ToWrite(_model.RemoveLogName(productId, name, tenant, initiator), ProductLogsDtoMapper.ToDto);
             });
 
-        public PolicyWriteResult<ProductLogsDto> SetProductSources(Guid productId, SetProductLogSourcesRequestDto request, ClaimsPrincipal caller) =>
-            Write(caller, initiator =>
+        public PolicyWriteResult<ProductLogsDto> SetProductSources(Guid productId, SetProductLogSourcesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
             {
                 var errors = new ProductLogsDtoMapper.Errors();
                 var sources = ProductLogsDtoMapper.ToModel(request?.Sources, "sources", errors);
@@ -94,12 +102,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 if (errors.Any)
                     return PolicyWriteResult<ProductLogsDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
 
-                return ToWrite(_model.SetProductSources(productId, sources, request?.DisabledTypeSourceIds ?? [], initiator), ProductLogsDtoMapper.ToDto);
+                return ToWrite(_model.SetProductSources(productId, sources, request?.DisabledTypeSourceIds ?? [], initiator, request?.ExpectedRevision,
+                    request?.ExpectedTypeRevision),
+                    ProductLogsDtoMapper.ToDto);
             });
 
         /// <summary>The transforms the product's rules make for its hosts, as step 3 puts them into a host configuration.</summary>
-        public ManagementReadResult<ProductLogHostRulesDto> GetHostRules(Guid productId, ClaimsPrincipal caller) =>
-            Read(caller, () => ToRead(_model.GetRuleSet(productId), rules =>
+        public ManagementReadResult<ProductLogHostRulesDto> GetHostRules(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ToRead(_model.GetRuleSet(productId), rules =>
             {
                 var stage = LogVrlGenerator.All(rules, "source", new LogVrlOptions { DefaultClass = _store.DefaultClass });
 
@@ -112,8 +122,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             }));
 
         /// <summary>The host configuration of the product's agents (#2038), the keys that fetched it and what the hosts report.</summary>
-        public ManagementReadResult<ProductLogHostsDto> GetHosts(Guid productId, ClaimsPrincipal caller) =>
-            Read(caller, () =>
+        public ManagementReadResult<ProductLogHostsDto> GetHosts(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () =>
             {
                 if (_hosts is null)
                     return ManagementReadResult<ProductLogHostsDto>.Fail(ManagementReadOutcome.Unavailable, message: "The host configuration is not served by this server.");
@@ -127,16 +137,16 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // === Names of all products ===
 
-        public ManagementReadResult<IReadOnlyList<LogNameListItemDto>> GetLogNames(bool orphanedOnly, ClaimsPrincipal caller) =>
-            Read<IReadOnlyList<LogNameListItemDto>>(caller, () =>
+        public ManagementReadResult<IReadOnlyList<LogNameListItemDto>> GetLogNames(bool orphanedOnly, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read<IReadOnlyList<LogNameListItemDto>>(caller, access, () =>
                 ManagementReadResult<IReadOnlyList<LogNameListItemDto>>.Ok([.. _model.GetLogNames(orphanedOnly).Select(ProductLogsDtoMapper.ToDto)]));
 
-        public PolicyWriteResult<ReleasedLogNamesDto> ReleaseOrphanedNames(Guid deletedProductId, ClaimsPrincipal caller) =>
-            Write(caller, initiator => ToWrite(_model.ReleaseOrphanedNames(deletedProductId, initiator),
+        public PolicyWriteResult<ReleasedLogNamesDto> ReleaseOrphanedNames(Guid deletedProductId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator => ToWrite(_model.ReleaseOrphanedNames(deletedProductId, initiator),
                 released => new ReleasedLogNamesDto { ProductId = deletedProductId, Released = released }));
 
-        public ManagementReadResult<StoreLogNamesDto> GetStoreNames(ClaimsPrincipal caller) =>
-            Read(caller, () =>
+        public ManagementReadResult<StoreLogNamesDto> GetStoreNames(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () =>
             {
                 var last = _storeNames.Last;
 
@@ -155,26 +165,34 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             });
 
 
+        /// <summary>
+        /// The store as the server is set up for it (#2043): mode, read path, default class, and each class's retention, disk
+        /// cap, tenants, name and stream fields. Never an address, a login or a secret.
+        /// </summary>
+        public ManagementReadResult<LogStoreDto> GetStore(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ManagementReadResult<LogStoreDto>.Ok(LogStoreDtoMapper.ToDto(_storeOptions, _queryAddresses.ReadPath)));
+
+
         // === Product types ===
 
-        public ManagementReadResult<IReadOnlyList<LogProductTypeDto>> GetProductTypes(ClaimsPrincipal caller) =>
-            Read<IReadOnlyList<LogProductTypeDto>>(caller, () =>
+        public ManagementReadResult<IReadOnlyList<LogProductTypeDto>> GetProductTypes(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read<IReadOnlyList<LogProductTypeDto>>(caller, access, () =>
                 ManagementReadResult<IReadOnlyList<LogProductTypeDto>>.Ok([.. _model.GetProductTypes().Select(TypeDto)]));
 
-        public ManagementReadResult<LogProductTypeDto> GetProductType(string name, ClaimsPrincipal caller) =>
-            Read(caller, () => ToRead(_model.GetProductType(name), TypeDto));
+        public ManagementReadResult<LogProductTypeDto> GetProductType(string name, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ToRead(_model.GetProductType(name), TypeDto));
 
-        public PolicyWriteResult<LogProductTypeDto> CreateProductType(CreateLogProductTypeRequestDto request, ClaimsPrincipal caller) =>
-            Write(caller, initiator => ToWrite(_model.CreateType(request?.Name, request?.Description, initiator), TypeDto));
+        public PolicyWriteResult<LogProductTypeDto> CreateProductType(CreateLogProductTypeRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator => ToWrite(_model.CreateType(request?.Name, request?.Description, initiator), TypeDto));
 
-        public PolicyWriteResult<LogProductTypeDto> UpdateProductType(string name, UpdateLogProductTypeRequestDto request, ClaimsPrincipal caller) =>
-            Write(caller, initiator => ToWrite(_model.UpdateTypeDescription(name, request?.Description, initiator), TypeDto));
+        public PolicyWriteResult<LogProductTypeDto> UpdateProductType(string name, UpdateLogProductTypeRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator => ToWrite(_model.UpdateTypeDescription(name, request?.Description, initiator), TypeDto));
 
-        public PolicyWriteResult<LogProductTypeDto> DeleteProductType(string name, ClaimsPrincipal caller) =>
-            Write(caller, initiator => ToWrite(_model.DeleteType(name, initiator), type => ProductLogsDtoMapper.ToDto(type, [])));
+        public PolicyWriteResult<LogProductTypeDto> DeleteProductType(string name, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator => ToWrite(_model.DeleteType(name, initiator), type => ProductLogsDtoMapper.ToDto(type, [])));
 
-        public PolicyWriteResult<LogProductTypeDto> SetProductTypeSources(string name, SetLogProductTypeSourcesRequestDto request, ClaimsPrincipal caller) =>
-            Write(caller, initiator =>
+        public PolicyWriteResult<LogProductTypeDto> SetProductTypeSources(string name, SetLogProductTypeSourcesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
             {
                 var errors = new ProductLogsDtoMapper.Errors();
                 var sources = ProductLogsDtoMapper.ToModel(request?.Sources, "sources", errors);
@@ -182,11 +200,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 if (errors.Any)
                     return PolicyWriteResult<LogProductTypeDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
 
-                return ToWrite(_model.SetTypeSources(name, sources, initiator), TypeDto);
+                return ToWrite(_model.SetTypeSources(name, sources, initiator, request?.ExpectedRevision), TypeDto);
             });
 
-        public PolicyWriteResult<LogProductTypeDto> SetProductTypeRules(string name, SetLogProductTypeRulesRequestDto request, ClaimsPrincipal caller) =>
-            Write(caller, initiator =>
+        public PolicyWriteResult<LogProductTypeDto> SetProductTypeRules(string name, SetLogProductTypeRulesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
             {
                 request ??= new();
 
@@ -203,8 +221,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // === Log-based sensors of a product type (#2041) ===
 
         /// <summary>The sensors from logs of a product: its type's definitions, its streams and the jobs that read its logs.</summary>
-        public ManagementReadResult<ProductLogSensorsDto> GetProductSensors(Guid productId, ClaimsPrincipal caller) =>
-            Read(caller, () =>
+        public ManagementReadResult<ProductLogSensorsDto> GetProductSensors(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () =>
             {
                 var product = _model.GetProduct(productId);
 
@@ -233,8 +251,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 });
             });
 
-        public ManagementReadResult<LogTypeSensorsDto> GetProductTypeSensors(string name, ClaimsPrincipal caller) =>
-            Read(caller, () => ToRead(_model.GetTypeSensors(name), LogSensorsDtoMapper.ToDto));
+        public ManagementReadResult<LogTypeSensorsDto> GetProductTypeSensors(string name, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ToRead(_model.GetTypeSensors(name), LogSensorsDtoMapper.ToDto));
 
         /// <summary>
         /// Replaces the log-based sensors of a type: the shapes are checked, then the store runs each query once (a query
@@ -242,9 +260,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         /// model saves them under the expected revision.
         /// </summary>
         public async Task<PolicyWriteResult<LogTypeSensorsDto>> SetProductTypeSensorsAsync(string name, SetLogProductTypeSensorsRequestDto request,
-            ClaimsPrincipal caller, CancellationToken token)
+            ClaimsPrincipal caller, CancellationToken token, IProductLogsAccess access = null)
         {
-            if (_authorization.AuthorizeServerSettingsWrite(caller) != ApiTokenAuthorization.Allowed)
+            if (!AccessOf(caller, access).CanWrite)
                 return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
 
             var errors = new ProductLogsDtoMapper.Errors();
@@ -290,11 +308,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // === The masking rules of all types ===
 
-        public ManagementReadResult<LogMaskingRulesDto> GetMaskingRules(ClaimsPrincipal caller) =>
-            Read(caller, () => ManagementReadResult<LogMaskingRulesDto>.Ok(MaskingDto()));
+        public ManagementReadResult<LogMaskingRulesDto> GetMaskingRules(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ManagementReadResult<LogMaskingRulesDto>.Ok(MaskingDto()));
 
-        public PolicyWriteResult<LogMaskingRulesDto> SetMaskingRules(SetLogMaskingRulesRequestDto request, ClaimsPrincipal caller) =>
-            Write(caller, initiator =>
+        public PolicyWriteResult<LogMaskingRulesDto> SetMaskingRules(SetLogMaskingRulesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
             {
                 var errors = new ProductLogsDtoMapper.Errors();
                 var rules = ProductLogsDtoMapper.ToMaskingRules(request?.Rules, "rules", errors);
@@ -302,7 +320,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 if (errors.Any)
                     return PolicyWriteResult<LogMaskingRulesDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
 
-                var result = _model.SetGlobalMasking(rules, initiator);
+                var result = _model.SetGlobalMasking(rules, initiator, request?.ExpectedRevision);
 
                 return result.Success
                     ? PolicyWriteResult<LogMaskingRulesDto>.Ok(MaskingDto())
@@ -324,13 +342,13 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // === Folder tenants ===
 
-        public ManagementReadResult<FolderLogTenantDto> GetFolderTenant(Guid folderId, ClaimsPrincipal caller) =>
-            Read(caller, () => _folders.TryGetValue(folderId, out _)
+        public ManagementReadResult<FolderLogTenantDto> GetFolderTenant(Guid folderId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => _folders.TryGetValue(folderId, out _)
                 ? ManagementReadResult<FolderLogTenantDto>.Ok(FolderTenantDto(folderId, _model.GetFolderTenant(folderId)))
                 : ManagementReadResult<FolderLogTenantDto>.Fail(ManagementReadOutcome.NotFound));
 
-        public PolicyWriteResult<FolderLogTenantDto> SetFolderTenant(Guid folderId, SetFolderLogTenantRequestDto request, ClaimsPrincipal caller) =>
-            Write(caller, initiator =>
+        public PolicyWriteResult<FolderLogTenantDto> SetFolderTenant(Guid folderId, SetFolderLogTenantRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
             {
                 if (!_folders.TryGetValue(folderId, out _))
                     return PolicyWriteResult<FolderLogTenantDto>.Fail(PolicyWriteOutcome.NotFound);
@@ -344,14 +362,19 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // === Admission and the envelopes ===
 
-        private ManagementReadResult<T> Read<T>(ClaimsPrincipal caller, Func<ManagementReadResult<T>> read) =>
-            _authorization.AuthorizeServerSettingsRead(caller) == ApiTokenAuthorization.Allowed
+        // The token rule unless the caller supplies its own (the admin page's cookie twin, #2043).
+        private IProductLogsAccess AccessOf(ClaimsPrincipal caller, IProductLogsAccess access) =>
+            access ?? new TokenProductLogsAccess(_authorization, caller);
+
+        private ManagementReadResult<T> Read<T>(ClaimsPrincipal caller, IProductLogsAccess access, Func<ManagementReadResult<T>> read) =>
+            AccessOf(caller, access).CanRead
                 ? read()
                 : ManagementReadResult<T>.Fail(ManagementReadOutcome.Forbidden, message: NotAdminMessage);
 
-        // Admission first, before the body is looked at (the area's rule).
-        private PolicyWriteResult<T> Write<T>(ClaimsPrincipal caller, Func<HSMServer.Core.TableOfChanges.InitiatorInfo,PolicyWriteResult<T>> write) =>
-            _authorization.AuthorizeServerSettingsWrite(caller) == ApiTokenAuthorization.Allowed
+        // Admission first, before the body is looked at (the area's rule). The initiator names the token's owner or the
+        // web user (ChangeSetRecorder.InitiatorOf reads both).
+        private PolicyWriteResult<T> Write<T>(ClaimsPrincipal caller, IProductLogsAccess access, Func<HSMServer.Core.TableOfChanges.InitiatorInfo,PolicyWriteResult<T>> write) =>
+            AccessOf(caller, access).CanWrite
                 ? write(ChangeSetRecorder.InitiatorOf(caller, _users))
                 : PolicyWriteResult<T>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
 

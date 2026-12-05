@@ -172,6 +172,88 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
 
+        // === The cookie seam of the admin page (#2043) ===
+
+        [Fact]
+        public void EveryPublicMethodOfTheService_TakesTheAccessSeam()
+        {
+            var methods = typeof(ProductLogsAdministrationService).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+
+            Assert.NotEmpty(methods);
+            Assert.All(methods, m => Assert.Contains(m.GetParameters(), p => p.ParameterType == typeof(IProductLogsAccess) && p.HasDefaultValue));
+            Assert.Equal(methods.Select(m => m.Name).Order(StringComparer.Ordinal),
+                ServiceOperations(Guid.Empty, "t", null).Select(o => o.Action).Order(StringComparer.Ordinal));
+        }
+
+        [Fact]
+        public async Task ACookieAdministrator_ReadsAndWritesEverything_WithoutTheTokenEvaluator_AndTheJournalNamesThem()
+        {
+            var (product, type) = await WorldAsync();
+            Admit(read: false, write: false);
+            var user = new User("cookie-admin") { Id = Guid.NewGuid(), IsAdmin = true };
+
+            foreach (var operation in ServiceOperations(product.Id, type, new CookieAdminAccess(user), user))
+            {
+                var status = StatusOf(operation.Call());
+
+                Assert.True(status != 403, $"{operation.Action}: {status}");
+            }
+
+            _authorization.Verify(a => a.AuthorizeServerSettingsRead(It.IsAny<ClaimsPrincipal>()), Times.Never);
+            _authorization.Verify(a => a.AuthorizeServerSettingsWrite(It.IsAny<ClaimsPrincipal>()), Times.Never);
+
+            Assert.NotEmpty(_records);
+            Assert.All(_records, r => Assert.Equal(InitiatorInfo.AsUser("cookie-admin").ToString(), r.Initiator));
+        }
+
+        [Fact]
+        public async Task ACookieUserWhoIsNotAnAdministrator_IsRefusedEverything_AndNothingChanges()
+        {
+            var (product, type) = await WorldAsync();
+            var before = Snapshot(product.Id, type);
+            var user = new User("cookie-viewer") { Id = Guid.NewGuid(), IsAdmin = false };
+
+            foreach (var operation in ServiceOperations(product.Id, type, new CookieAdminAccess(user), user))
+            {
+                var result = operation.Call();
+
+                Assert.True(StatusOf(result) == 403, $"{operation.Action}: {StatusOf(result)}");
+                Assert.Equal(ManagementApiErrors.ForbiddenCode, ErrorOf(result).Error);
+            }
+
+            Assert.Empty(_records);
+            Assert.Equal(before, Snapshot(product.Id, type));
+        }
+
+        [Fact]
+        public async Task TheCookieSeam_ReadsTheUsersRoleWhenAsked_NotWhenBuilt()
+        {
+            var (product, _) = await WorldAsync();
+            var user = new User("cookie-admin") { Id = Guid.NewGuid(), IsAdmin = true };
+            var access = new CookieAdminAccess(user);
+
+            Assert.Equal(200, StatusOf(Service().GetProduct(product.Id, user, access).ToActionResult()));
+
+            user.IsAdmin = false;
+
+            Assert.Equal(403, StatusOf(Service().GetProduct(product.Id, user, access).ToActionResult()));
+            Assert.Equal(403, StatusOf(Service().SetProductSources(product.Id, new SetProductLogSourcesRequestDto(), user, access).ToActionResult()));
+        }
+
+        [Fact]
+        public async Task WithoutTheSeam_ACookieAdministrator_IsRefused_AsTheBearerOnlyRoutesRefuseHim()
+        {
+            var (product, _) = await WorldAsync();
+            Admit(read: false, write: false);
+            var user = new User("cookie-admin") { Id = Guid.NewGuid(), IsAdmin = true };
+
+            Assert.Equal(403, StatusOf(Service().GetProduct(product.Id, user).ToActionResult()));
+            Assert.Equal(403, StatusOf(Service().SetProductSources(product.Id, new SetProductLogSourcesRequestDto(), user).ToActionResult()));
+            _authorization.Verify(a => a.AuthorizeServerSettingsRead(user), Times.Once);
+            _authorization.Verify(a => a.AuthorizeServerSettingsWrite(user), Times.Once);
+        }
+
+
         // === The wire ===
 
         [Fact]
@@ -327,6 +409,180 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(["sources[1].kind"], ErrorOf(result).Details.Keys);
         }
 
+        // === The revision a whole-list write was made against (#2043) ===
+
+        [Fact]
+        public async Task TheProductsSources_AreRefusedOverANewerRevision_AsTheTypesRulesAre()
+        {
+            var (product, type) = await WorldAsync();
+            var revision = Assert.IsType<ProductLogsDto>(BodyOf(Controller().GetProductLogs(product.Id))).Revision;
+            var folder = new LogSourceDto { Kind = "folder", Path = "C:/logs/a", Include = ["*.log"], Application = "a", Log = "main" };
+
+            var set = Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto { Sources = [folder], ExpectedRevision = revision });
+            Assert.Equal(200, StatusOf(set));
+            Assert.Equal(revision + 1, Assert.IsType<ProductLogsDto>(BodyOf(set)).Revision);
+
+            var stale = Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto { Sources = [], ExpectedRevision = revision });
+            Assert.Equal(409, StatusOf(stale));
+            Assert.Equal(StaleRulesError(type), (ErrorOf(stale).Error, ErrorOf(stale).Message.Contains("changed meanwhile")));
+            Assert.Single(_model.GetProduct(product.Id).Value.Model.Sources);
+            Assert.Equal(revision + 1, _model.GetProduct(product.Id).Value.Model.Revision);
+
+            // Absent: no check, as before.
+            Assert.Equal(200, StatusOf(Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto { Sources = [] })));
+            Assert.Empty(_model.GetProduct(product.Id).Value.Model.Sources);
+        }
+
+        // The disabled ids name sources of the product's type: a change of the type's sources since the page read the product
+        // would make them switch off a source the administrator never saw, so they carry the type's revision too.
+        [Fact]
+        public async Task TheProductsDisabledTypeSources_AreRefusedAfterTheTypeChanged()
+        {
+            var (product, type) = await WorldAsync();
+            LogSourceDto TypeSource(string id) => new() { Id = id, Kind = "folder", Path = $"C:/logs/{id}", Include = ["*.log"], Application = id, Log = "main" };
+
+            Assert.Equal(200, StatusOf(Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [TypeSource("srv-a")] })));
+            Assert.Equal(200, StatusOf(Controller().SetProductLogType(product.Id, new SetProductLogTypeRequestDto { ProductType = type })));
+
+            var loaded = Assert.IsType<ProductLogsDto>(BodyOf(Controller().GetProductLogs(product.Id)));
+            Assert.Equal(_model.GetProductType(type).Value.Revision, loaded.ProductTypeRevision);
+
+            // Another administrator changes the type's sources meanwhile.
+            Assert.Equal(200, StatusOf(Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [TypeSource("srv-b")] })));
+
+            var stale = Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto
+            {
+                Sources = [],
+                DisabledTypeSourceIds = ["srv-a"],
+                ExpectedRevision = loaded.Revision,
+                ExpectedTypeRevision = loaded.ProductTypeRevision,
+            });
+            Assert.Equal(409, StatusOf(stale));
+            Assert.Equal(StaleRulesError(type), (ErrorOf(stale).Error, ErrorOf(stale).Message.Contains("changed meanwhile")));
+            Assert.Empty(_model.GetProduct(product.Id).Value.Model.DisabledTypeSourceIds);
+            Assert.Equal(loaded.Revision, _model.GetProduct(product.Id).Value.Model.Revision);
+
+            // Read again: both revisions match.
+            var reloaded = Assert.IsType<ProductLogsDto>(BodyOf(Controller().GetProductLogs(product.Id)));
+            Assert.Equal(200, StatusOf(Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto
+            {
+                Sources = [],
+                DisabledTypeSourceIds = ["srv-b"],
+                ExpectedRevision = reloaded.Revision,
+                ExpectedTypeRevision = reloaded.ProductTypeRevision,
+            })));
+            Assert.Equal(["srv-b"], _model.GetProduct(product.Id).Value.Model.DisabledTypeSourceIds);
+
+            // Absent: no check, as before.
+            Assert.Equal(200, StatusOf(Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto { Sources = [], ExpectedTypeRevision = null })));
+        }
+
+        [Fact]
+        public async Task AnExpectedTypeRevision_ForAProductWithoutAType_Is409()
+        {
+            var (product, _) = await WorldAsync();
+            var loaded = Assert.IsType<ProductLogsDto>(BodyOf(Controller().GetProductLogs(product.Id)));
+            Assert.Null(loaded.ProductTypeRevision);
+
+            var refused = Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto { Sources = [], ExpectedTypeRevision = 1 });
+            Assert.Equal(409, StatusOf(refused));
+            Assert.Equal(loaded.Revision, _model.GetProduct(product.Id).Value.Model.Revision);
+
+            Assert.Equal(200, StatusOf(Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto
+            {
+                Sources = [],
+                ExpectedRevision = loaded.Revision,
+                ExpectedTypeRevision = loaded.ProductTypeRevision,
+            })));
+        }
+
+        [Fact]
+        public async Task TheProductSourcesMcpTool_TakesTheExpectedTypeRevision()
+        {
+            var (product, type) = await WorldAsync();
+            var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
+            tools.SetProductLogType(product.Id, type);
+
+            var typeRevision = tools.GetProductLogs(product.Id).ProductTypeRevision;
+            tools.UpdateLogProductType(type, "changed meanwhile");
+
+            Assert.Throws<McpException>(() => tools.SetProductLogSources([], product.Id, expectedTypeRevision: typeRevision));
+            Assert.NotNull(tools.SetProductLogSources([], product.Id, expectedTypeRevision: tools.GetProductLogs(product.Id).ProductTypeRevision));
+        }
+
+        [Fact]
+        public async Task TheTypesSources_AreRefusedOverANewerRevision()
+        {
+            var (_, type) = await WorldAsync();
+            var revision = _model.GetProductType(type).Value.Revision;
+            var folder = new LogSourceDto { Kind = "folder", Path = "C:/logs/a", Include = ["*.log"], Application = "a", Log = "main" };
+
+            var set = Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [folder], ExpectedRevision = revision });
+            Assert.Equal(200, StatusOf(set));
+            Assert.Equal(revision + 1, Assert.IsType<LogProductTypeDto>(BodyOf(set)).Revision);
+
+            var stale = Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [], ExpectedRevision = revision });
+            Assert.Equal(409, StatusOf(stale));
+            Assert.Equal(StaleRulesError(type), (ErrorOf(stale).Error, ErrorOf(stale).Message.Contains("changed meanwhile")));
+            Assert.Single(_model.GetProductType(type).Value.Sources);
+
+            Assert.Equal(200, StatusOf(Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [] })));
+            Assert.Empty(_model.GetProductType(type).Value.Sources);
+        }
+
+        [Fact]
+        public async Task TheMaskingRulesOfAllTypes_AreRefusedOverANewerRevision()
+        {
+            var (_, type) = await WorldAsync();
+            var revision = Assert.IsType<LogMaskingRulesDto>(BodyOf(Controller().GetLogMaskingRules())).Revision;
+            var rule = new LogMaskingRuleDto { Kind = "jsonKeys", Keys = [$"k{Guid.NewGuid():N}"] };
+
+            var set = Controller().SetLogMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [rule], ExpectedRevision = revision });
+            Assert.Equal(200, StatusOf(set));
+            Assert.Equal(revision + 1, Assert.IsType<LogMaskingRulesDto>(BodyOf(set)).Revision);
+
+            var stale = Controller().SetLogMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [], ExpectedRevision = revision });
+            Assert.Equal(409, StatusOf(stale));
+            Assert.Equal(StaleRulesError(type), (ErrorOf(stale).Error, ErrorOf(stale).Message.Contains("changed meanwhile")));
+            Assert.Single(_model.GetGlobalMasking().Rules);
+
+            Assert.Equal(200, StatusOf(Controller().SetLogMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [] })));
+            Assert.Empty(_model.GetGlobalMasking().Rules);
+        }
+
+        [Fact]
+        public async Task TheWholeListMcpTools_TakeTheExpectedRevision()
+        {
+            var (product, type) = await WorldAsync();
+            var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
+            var folder = new LogSourceDto { Kind = "folder", Path = "C:/logs/a", Include = ["*.log"], Application = "a", Log = "main" };
+
+            var productRevision = tools.GetProductLogs(product.Id).Revision;
+            Assert.Equal(productRevision + 1, tools.SetProductLogSources([folder], product.Id, expectedRevision: productRevision).Revision);
+            Assert.Throws<McpException>(() => tools.SetProductLogSources([], product.Id, expectedRevision: productRevision));
+
+            var typeRevision = tools.GetLogProductType(type).Revision;
+            Assert.Equal(typeRevision + 1, tools.SetLogProductTypeSources(type, [folder], expectedRevision: typeRevision).Revision);
+            Assert.Throws<McpException>(() => tools.SetLogProductTypeSources(type, [], expectedRevision: typeRevision));
+
+            var maskingRevision = tools.GetLogMaskingRules().Revision;
+            var rule = new LogMaskingRuleDto { Kind = "jsonKeys", Keys = [$"k{Guid.NewGuid():N}"] };
+            Assert.Equal(maskingRevision + 1, tools.SetLogMaskingRules([rule], expectedRevision: maskingRevision).Revision);
+            Assert.Throws<McpException>(() => tools.SetLogMaskingRules([], expectedRevision: maskingRevision));
+
+            Assert.Empty(tools.SetLogMaskingRules([]).Rules);
+        }
+
+        // The 409 of the type's rules written over a newer revision, the envelope the other whole-list writes answer too.
+        private (string Error, bool Meanwhile) StaleRulesError(string type)
+        {
+            var revision = _model.GetProductType(type).Value.Revision;
+            var stale = Controller().SetLogProductTypeRules(type, new SetLogProductTypeRulesRequestDto { ExpectedRevision = revision + 1 });
+
+            Assert.Equal(409, StatusOf(stale));
+            return (ErrorOf(stale).Error, ErrorOf(stale).Message.Contains("changed meanwhile"));
+        }
+
         [Fact]
         public async Task AFolderTenant_IsSetGivenAndCleared_AndAnUnknownFolderIs404()
         {
@@ -362,6 +618,89 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.False(names.IsConfigured);
             Assert.Null(names.ListedAt);
             Assert.Empty(names.Names);
+        }
+
+
+        // === The store as the server is set up for it (#2043) ===
+
+        [Fact]
+        public void TheStore_WhileNoneIsConfigured_IsOff()
+        {
+            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller().GetLogStore()));
+
+            Assert.Equal(("off", "off", (string)null), (store.Mode, store.ReadPath, store.DefaultClass));
+            Assert.Empty(store.Classes);
+        }
+
+        [Fact]
+        public void TheBundledStore_IsShownByClass_ReadThroughTheGate_WithoutAnAddressLoginOrSecret()
+        {
+            var options = BundledStoreOptions();
+
+            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller(storeOptions: options, addresses: new LogGateQueryAddresses(options)).GetLogStore()));
+
+            Assert.Equal(("bundled", "gate", "short"), (store.Mode, store.ReadPath, store.DefaultClass));
+            Assert.Equal(["short", "long"], store.Classes.Select(c => c.Name));
+
+            var shortClass = store.Classes[0];
+            Assert.Equal((60d, "50GiB", "product", false), (shortClass.RetentionDays, shortClass.MaxDisk, shortClass.NameField, shortClass.DeletionAvailable));
+            Assert.Equal(LogStoreOptions.BundledStreamFields, shortClass.StreamFields);
+            Assert.Equal(["0:0", "7:3"], shortClass.Tenants.Select(t => t.Tenant));
+            Assert.All(shortClass.Tenants, t => Assert.Equal(LogStoreOptions.BundledStreamFields, t.StreamFields));
+            Assert.Equal((365d, "20GiB"), (store.Classes[1].RetentionDays, store.Classes[1].MaxDisk));
+
+            AssertNoAddressLoginOrSecret(store, options);
+        }
+
+        [Fact]
+        public void AnExistingStore_ShowsEachTenantsStreamFields_AndAnUnknownRetentionAndDiskCap_WithoutAnAddressLoginOrSecret()
+        {
+            var options = ExistingOptions();
+
+            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller(storeOptions: options, addresses: new StoreQueryAddresses(options)).GetLogStore()));
+
+            Assert.Equal(("existing", "store", "short"), (store.Mode, store.ReadPath, store.DefaultClass));
+
+            var shortClass = Assert.Single(store.Classes);
+            Assert.Equal(("service", (double?)null, (string)null), (shortClass.NameField, shortClass.RetentionDays, shortClass.MaxDisk));
+            Assert.Equal(["service", "host"], shortClass.StreamFields);
+            Assert.Equal([("0:0", "service,host"), ("7:2", "app")], shortClass.Tenants.Select(t => (t.Tenant, string.Join(",", t.StreamFields))));
+            Assert.False(shortClass.DeletionAvailable);
+
+            AssertNoAddressLoginOrSecret(store, options);
+        }
+
+        [Fact]
+        public void TheStoreMcpTool_RendersTheSameService()
+        {
+            var options = BundledStoreOptions();
+            var tools = new ProductLogsMcpTools(Service(storeOptions: options, addresses: new LogGateQueryAddresses(options)), HttpOf(_caller));
+
+            Assert.Equal(System.Text.Json.JsonSerializer.Serialize(BodyOf(Controller(storeOptions: options, addresses: new LogGateQueryAddresses(options)).GetLogStore())),
+                System.Text.Json.JsonSerializer.Serialize(tools.GetLogStore()));
+
+            Admit(read: false, write: false);
+            Assert.Throws<McpException>(() => tools.GetLogStore());
+        }
+
+        private static void AssertNoAddressLoginOrSecret(LogStoreDto store, LogStoreOptions options)
+        {
+            var json = System.Text.Json.JsonSerializer.Serialize(store);
+
+            Assert.DoesNotContain("://", json);
+            Assert.DoesNotContain("@", json);
+
+            foreach (var target in options.Targets)
+            {
+                Assert.DoesNotContain(target.WriteUri.Host, json);
+                Assert.DoesNotContain(target.ReadUri.Host, json);
+
+                foreach (var login in new[] { target.Write, target.Read }.Where(l => l is not null))
+                {
+                    Assert.DoesNotContain(login.User, json);
+                    Assert.DoesNotContain(login.PasswordSecret, json);
+                }
+            }
         }
 
 
@@ -771,6 +1110,17 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Same(settings, provider.GetRequiredService<ILogStoreNameSource>());
             Assert.True(provider.GetRequiredService<ILogStoreNameSource>().IsConfigured);
             Assert.Equal(["short", "long"], settings.StorageClasses);
+
+            // The administration surface is given the store's options and the read gate's read path (#2043).
+            services.Replace(ServiceDescriptor.Singleton(_folders.Object));
+            services.Replace(ServiceDescriptor.Singleton(_users.Object));
+            services.Replace(ServiceDescriptor.Singleton(_authorization.Object));
+            using var surface = services.BuildServiceProvider();
+            using var scope = surface.CreateScope();
+
+            var store = Assert.IsType<LogStoreDto>(scope.ServiceProvider.GetRequiredService<ProductLogsAdministrationService>().GetStore(_caller).Value);
+            Assert.Equal(("bundled", "gate", "short"), (store.Mode, store.ReadPath, store.DefaultClass));
+            Assert.Equal(("50GiB", 60d), (store.Classes[0].MaxDisk, store.Classes[0].RetentionDays));
         }
 
         // A tenant the store cannot list is logged by the model and the others are listed; a listing that fails as a
@@ -802,6 +1152,7 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.GetProductLogSensors), false, c => c.GetProductLogSensors(product)),
             new(nameof(ProductLogsApiController.GetLogNames), false, c => c.GetLogNames()),
             new(nameof(ProductLogsApiController.GetStoreLogNames), false, c => c.GetStoreLogNames()),
+            new(nameof(ProductLogsApiController.GetLogStore), false, c => c.GetLogStore()),
             new(nameof(ProductLogsApiController.GetLogMaskingRules), false, c => c.GetLogMaskingRules()),
             new(nameof(ProductLogsApiController.GetLogProductTypes), false, c => c.GetLogProductTypes()),
             new(nameof(ProductLogsApiController.GetLogProductType), false, c => c.GetLogProductType(type)),
@@ -825,6 +1176,46 @@ namespace HSMServer.Core.Tests.Controllers
                 Sensors = [CountSensor("Errors")],
             }, default).GetAwaiter().GetResult()),
         ];
+
+        private sealed record ServiceOperation(string Action, bool IsWrite, Func<IActionResult> Call);
+
+        // Every method of the service, called the way the admin page calls it: the web user as the caller, the seam given.
+        private IEnumerable<ServiceOperation> ServiceOperations(Guid product, string type, IProductLogsAccess access, ClaimsPrincipal caller = null)
+        {
+            var service = Service();
+
+            return
+            [
+                new(nameof(ProductLogsAdministrationService.GetProduct), false, () => service.GetProduct(product, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetHostRules), false, () => service.GetHostRules(product, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetHosts), false, () => service.GetHosts(product, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetProductSensors), false, () => service.GetProductSensors(product, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetLogNames), false, () => service.GetLogNames(false, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetStoreNames), false, () => service.GetStoreNames(caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetStore), false, () => service.GetStore(caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetMaskingRules), false, () => service.GetMaskingRules(caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetProductTypes), false, () => service.GetProductTypes(caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetProductType), false, () => service.GetProductType(type, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetFolderTenant), false, () => service.GetFolderTenant(_folderId, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetProductTypeSensors), false, () => service.GetProductTypeSensors(type, caller, access).ToActionResult()),
+
+                new(nameof(ProductLogsAdministrationService.SetProductType), true, () => service.SetProductType(product, new SetProductLogTypeRequestDto { ProductType = type }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.AddLogName), true, () => service.AddLogName(product, new AddLogNameRequestDto { Name = $"legacy_{Guid.NewGuid():N}" }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.RemoveLogName), true, () => service.RemoveLogName(product, "legacy", null, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetProductSources), true, () => service.SetProductSources(product, new SetProductLogSourcesRequestDto(), caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.ReleaseOrphanedNames), true, () => service.ReleaseOrphanedNames(Guid.NewGuid(), caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetMaskingRules), true, () => service.SetMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [] }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.CreateProductType), true, () => service.CreateProductType(new CreateLogProductTypeRequestDto { Name = UniqueType() }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.UpdateProductType), true, () => service.UpdateProductType(type, new UpdateLogProductTypeRequestDto { Description = "changed" }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetProductTypeSources), true, () => service.SetProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [] }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetProductTypeRules), true, () => service.SetProductTypeRules(type, new SetLogProductTypeRulesRequestDto(), caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetProductTypeSensorsAsync), true, () => service.SetProductTypeSensorsAsync(type,
+                    new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, caller, default, access).GetAwaiter().GetResult().ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetFolderTenant), true, () => service.SetFolderTenant(_folderId, new SetFolderLogTenantRequestDto { Tenant = "3:7" }, caller, access).ToActionResult()),
+                // Last: the type is in use by the product above.
+                new(nameof(ProductLogsAdministrationService.DeleteProductType), true, () => service.DeleteProductType(type, caller, access).ToActionResult()),
+            ];
+        }
 
         private async Task<(ProductModel Product, string Type)> WorldAsync()
         {
@@ -856,17 +1247,22 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         private ProductLogsAdministrationService Service(ProductLogsService model = null, HostLogConfigurationService hosts = null,
-            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null)
+            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null,
+            LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null)
         {
             var store = new UnconfiguredLogStore();
 
             return new ProductLogsAdministrationService(model ?? _model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object,
-                hosts ?? _hosts, dryRun, scheduler);
+                hosts ?? _hosts, dryRun, scheduler, storeOptions, addresses);
         }
 
         private ProductLogsApiController Controller(ProductLogsService model = null, HostLogConfigurationService hosts = null,
-            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null) =>
-            new(Service(model, hosts, dryRun, scheduler)) { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } } };
+            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null,
+            LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null) =>
+            new(Service(model, hosts, dryRun, scheduler, storeOptions, addresses))
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } },
+            };
 
         private static LogSensorDefinitionDto CountSensor(string name, string filter = "level:error") => new()
         {
@@ -925,6 +1321,60 @@ namespace HSMServer.Core.Tests.Controllers
             };
 
             return new() { Mode = HSMServer.Core.LogStore.LogStoreMode.Bundled, Targets = [At("short"), At("long")] };
+        }
+
+        // Two classes in two tenants, with the write logins, retention and disk caps the settings give them.
+        private static HSMServer.Core.LogStore.LogStoreOptions BundledStoreOptions()
+        {
+            HSMServer.Core.LogStore.LogStoreTarget At(string name, uint account, uint project, int days, string maxDisk) => new()
+            {
+                ClassName = name,
+                WriteUri = new Uri($"https://hsm.example.com/logs/{name}"),
+                Write = HSMServer.ServerConfiguration.LogStoreConfig.BundledWriteLogin(name, account, project),
+                AccountId = account,
+                ProjectId = project,
+                StreamFields = HSMServer.Core.LogStore.LogStoreOptions.BundledStreamFields,
+                NameField = HSMServer.Core.LogStore.LogStoreOptions.BundledNameField,
+                ReadUri = new Uri($"http://logs-{name}:9428/logs/{name}"),
+                IsBundled = true,
+                Retention = TimeSpan.FromDays(days),
+                MaxDisk = maxDisk,
+            };
+
+            return new()
+            {
+                Mode = HSMServer.Core.LogStore.LogStoreMode.Bundled,
+                Targets = [At("short", 0, 0, 60, "50GiB"), At("short", 7, 3, 60, "50GiB"), At("long", 0, 0, 365, "20GiB"), At("long", 7, 3, 365, "20GiB")],
+            };
+        }
+
+        private static LogStoreOptions ExistingOptions()
+        {
+            LogStoreTarget At(uint account, uint project, string[] streamFields, LogStoreLogin write) => new()
+            {
+                ClassName = "short",
+                WriteUri = new Uri("https://write.logs.example.com/vl"),
+                Write = write,
+                AccountId = account,
+                ProjectId = project,
+                StreamFields = streamFields,
+                NameField = "service",
+                ReadUri = new Uri("https://read.logs.example.com"),
+                Read = new LogStoreLogin("hsm-reader", "short-read"),
+                QueryUri = new Uri("https://query.logs.example.com"),
+                UiUri = new Uri("https://ui.logs.example.com"),
+                IsBundled = false,
+            };
+
+            return new()
+            {
+                Mode = LogStoreMode.Existing,
+                Targets =
+                [
+                    At(0, 0, ["service", "host"], new LogStoreLogin("hsm-writer", "short-write")),
+                    At(7, 2, ["app"], new LogStoreLogin("writer-7", "short-write-7-2")),
+                ],
+            };
         }
 
         private sealed class NoSecrets : HSMServer.Core.LogStore.ILogStoreSecrets

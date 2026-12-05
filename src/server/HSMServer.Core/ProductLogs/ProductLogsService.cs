@@ -61,6 +61,13 @@ namespace HSMServer.Core.ProductLogs
         /// its type): what the view shows in their place is not what is stored, and none of them is overwritten.
         /// </summary>
         public IReadOnlyList<string> UnreadableRows { get; init; } = [];
+
+        /// <summary>
+        /// The revision of the product's type when the view was made; null without a type, or when the type's row cannot be
+        /// read. A sources write passes it back as expectedTypeRevision (#2043): the ids of the type's sources it switches
+        /// off are those of this revision.
+        /// </summary>
+        public long? ProductTypeRevision { get; init; }
     }
 
 
@@ -285,9 +292,14 @@ namespace HSMServer.Core.ProductLogs
             }
         }
 
-        /// <summary>Replaces the product's own sources and the sources of its type it switches off.</summary>
+        /// <summary>
+        /// Replaces the product's own sources and the sources of its type it switches off. Pass expectedRevision (of the
+        /// product's log model, which counts every change of its type, names and sources) to refuse a change made over a
+        /// newer one, and expectedTypeRevision (of its type, <see cref="ProductLogsView.ProductTypeRevision"/>) to refuse
+        /// disabled ids chosen against an older type; a product without a type refuses any expectedTypeRevision.
+        /// </summary>
         public ProductLogsResult<ProductLogsView> SetProductSources(Guid productId, IReadOnlyList<LogSource> sources,
-            IReadOnlyList<string> disabledTypeSourceIds, InitiatorInfo initiator)
+            IReadOnlyList<string> disabledTypeSourceIds, InitiatorInfo initiator, long? expectedRevision = null, long? expectedTypeRevision = null)
         {
             lock (_lock)
             {
@@ -305,6 +317,26 @@ namespace HSMServer.Core.ProductLogs
                     return ProductLogsResult<ProductLogsView>.Invalid(errors.ToDictionary());
 
                 var current = ModelOf(product);
+
+                if (_unreadableRows.Contains(ProductRowKey(product.Id)))
+                    return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(ProductRowKey(product.Id)));
+
+                if (expectedRevision is { } expected && expected != current.Revision)
+                    return ProductLogsResult<ProductLogsView>.Conflict(
+                        $"The log model of product '{product.DisplayName}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+
+                // The disabled ids name sources of the product's type: a change of the type since the read would make them
+                // switch off a source the caller never saw. A product without a type has no type revision to expect.
+                if (expectedTypeRevision is { } expectedType)
+                {
+                    long? typeRevision = current.ProductType is { } typeName && _types.TryGetValue(typeName, out var productType) ? productType.Revision : null;
+
+                    if (typeRevision != expectedType)
+                        return ProductLogsResult<ProductLogsView>.Conflict(typeRevision is null
+                            ? $"The product type of product '{product.DisplayName}' changed meanwhile (it has none, the request expected revision {expectedType} of one): read it again."
+                            : $"The product type '{current.ProductType}' of product '{product.DisplayName}' changed meanwhile (revision {typeRevision}, the request expected {expectedType}): read it again.");
+                }
+
                 var next = current with { Sources = normalized, DisabledTypeSourceIds = disabled };
 
                 if (ProductLogsValidator.ChannelConflicts(EffectiveSources(next).Select(s => s.Source)) is { Count: > 0 } conflicts)
@@ -562,7 +594,9 @@ namespace HSMServer.Core.ProductLogs
             }
         }
 
-        public ProductLogsResult<LogProductType> SetTypeSources(string name, IReadOnlyList<LogSource> sources, InitiatorInfo initiator)
+        /// <summary>Replaces the sources of a type. Pass expectedRevision (of the type) to refuse a change made over a newer one.</summary>
+        public ProductLogsResult<LogProductType> SetTypeSources(string name, IReadOnlyList<LogSource> sources, InitiatorInfo initiator,
+            long? expectedRevision = null)
         {
             lock (_lock)
             {
@@ -571,6 +605,10 @@ namespace HSMServer.Core.ProductLogs
 
                 if (name is null || !_types.TryGetValue(name, out var current))
                     return ProductLogsResult<LogProductType>.NotFound();
+
+                if (expectedRevision is { } expected && expected != current.Revision)
+                    return ProductLogsResult<LogProductType>.Conflict(
+                        $"The product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
 
                 var errors = new ProductLogsValidator.Errors();
                 var normalized = ProductLogsValidator.NormalizeSources(sources, ofType: true, errors);
@@ -667,7 +705,12 @@ namespace HSMServer.Core.ProductLogs
                 return (_globalMasking, _globalMaskingRevision);
         }
 
-        public ProductLogsResult<IReadOnlyList<LogMaskingRule>> SetGlobalMasking(IReadOnlyList<LogMaskingRule> rules, InitiatorInfo initiator)
+        /// <summary>
+        /// Replaces the masking rules of all types. Pass expectedRevision (of these rules) to refuse a change made over a
+        /// newer one.
+        /// </summary>
+        public ProductLogsResult<IReadOnlyList<LogMaskingRule>> SetGlobalMasking(IReadOnlyList<LogMaskingRule> rules, InitiatorInfo initiator,
+            long? expectedRevision = null)
         {
             var errors = new ProductLogsValidator.Errors();
             rules = WithIds(rules ?? [], "mask");
@@ -680,6 +723,10 @@ namespace HSMServer.Core.ProductLogs
             {
                 if (_unreadableRows.Contains(LogSettingsRowKey))
                     return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Conflict(UnreadableMessage(LogSettingsRowKey));
+
+                if (expectedRevision is { } expected && expected != _globalMaskingRevision)
+                    return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Conflict(
+                        $"The masking rules of all types changed meanwhile (revision {_globalMaskingRevision}, the request expected {expected}): read them again.");
 
                 // The masking rules of all types run on every host: with no type, and with each type.
                 ProductLogsValidator.CheckHostRules(new LogRuleSet(rules, []), "maskingRules", errors);
@@ -1382,6 +1429,7 @@ namespace HSMServer.Core.ProductLogs
             return new ProductLogsView(product.Id, product.DisplayName, TenantOf(product), model, EffectiveSources(model))
             {
                 UnreadableRows = [.. rows.Where(_unreadableRows.Contains)],
+                ProductTypeRevision = model.ProductType is { } typeName && _types.TryGetValue(typeName, out var productType) ? productType.Revision : null,
             };
         }
 
