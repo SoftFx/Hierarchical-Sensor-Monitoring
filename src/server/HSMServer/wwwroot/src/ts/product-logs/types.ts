@@ -9,13 +9,14 @@
 // selection generation: every answer captured under an older one is dropped. Everything shown is text.
 
 import * as api from './api';
-import { ClassRoute, HostRules, LogSource, LogStore, MaskingRule, MaskingRules, PageData, ParsingRule, ProductQueryLinks, ProductType, SavedQuery,
-    SensorDefinition, TypeQueries, TypeSensors } from './api';
+import { ClassRoute, HostRules, LogSource, LogStore, MaskingRule, MaskingRules, PageData, ParsingRule, ProductQueryLinks, ProductType, RulesPreview,
+    SavedQuery, SensorDefinition, TypeQueries, TypeSensors } from './api';
 import { byId, clear, el, setEnabled, setText, show, whileSaving } from './dom';
 import { clearErrors, reportFailure, Scope, showBanner, showSummary, unreadableText } from './errors';
 import { hasLocalErrors, linesOf } from './fields';
 import { ListOptions } from './lists';
 import { newMaskingRule, renderMaskingList } from './masking';
+import { MaxPreviewLines, pastedLines, renderPreview } from './preview';
 import { ProductsTab } from './products';
 import { ClassChoices, classField, newRule, renderDrops, renderParsingRules, renderRoutes, structuredCovers } from './rules';
 import { newQuery, newSensor, queriesForWrite, renderQueries, renderQueryLinks, renderSensors, sensorsForWrite } from './sensors';
@@ -163,6 +164,8 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         clearErrors(byId('plType'), typeSummary);
         clear(byId('plQueryLinks'));
         show(byId('plHostRules'), false);
+        clear(byId('plPreviewResults'));
+        setText(byId('plPreviewSummary'), '');
         renderPicker();
         render();
         onChange();
@@ -581,6 +584,75 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         setText(out, api.failed(result) ? result.message : `Revision ${result.data.revision}\n${JSON.stringify(result.data.transforms, null, 2)}`);
         show(out, true);
     });
+
+    // === The preview of the draft (step 8.5) ===
+
+    const previewFromStore = (): boolean => byId<HTMLInputElement>('plPreviewStore').checked;
+
+    for (const id of ['plPreviewPasted', 'plPreviewStore'])
+        byId(id).addEventListener('change', () => show(byId('plPreviewPastedBox'), !previewFromStore()));
+
+    // The draft as it is on the page, saved or not, against pasted lines or the store's recent ones. The rules editor is
+    // locked while the request is out, like a save: the answer is for the draft that was sent.
+    async function previewRules(): Promise<void> {
+        const type = state.type;
+
+        if (!type)
+            return;
+
+        let parsingRules = rules.items.parsingRules;
+
+        if (state.raw) {
+            const parsed = parseRaw();
+
+            if (!parsed)
+                return showSummary(typeSummary, 'The parsing rules are not valid JSON: nothing was sent.', []);
+
+            parsingRules = parsed;
+        }
+
+        if (hasLocalErrors(rulesScope))
+            return showSummary(typeSummary, 'Correct the marked fields first: they are not in the draft.', []);
+
+        const fromStore = previewFromStore();
+        const application = byId<HTMLInputElement>('plPreviewApplication').value.trim();
+        const log = byId<HTMLInputElement>('plPreviewLog').value.trim();
+        const lines = fromStore ? [] : pastedLines(byId<HTMLTextAreaElement>('plPreviewLines').value, application, log);
+
+        if (!fromStore && lines.length === 0)
+            return showSummary(typeSummary, 'Paste at least one line to preview.', []);
+
+        if (lines.length > MaxPreviewLines)
+            return showSummary(typeSummary, `At most ${MaxPreviewLines} lines are previewed at a time.`, []);
+
+        const token = selection;
+        const result = await whileSaving(rulesScope, () => api.post<RulesPreview>('PreviewProductTypeRules', { name: type.name }, {
+            rules: {
+                parsingRules,
+                maskingRules: rules.items.maskingRules,
+                classRoutes: rules.items.classRoutes,
+                defaultClass: rules.items.defaultClass,
+            },
+            lines: fromStore ? null : lines,
+            fromStore,
+        }));
+
+        if (token !== selection)
+            return;
+
+        const out = byId('plPreviewResults');
+
+        if (api.failed(result)) {
+            clear(out);
+            setText(byId('plPreviewSummary'), '');
+            return reportFailure(rulesScope, result, typeSummary);
+        }
+
+        clearErrors(rulesScope, typeSummary);
+        renderPreview(byId('plPreviewSummary'), out, result.data);
+    }
+
+    byId('plPreviewRun').addEventListener('click', () => void previewRules());
 
     function renderProductPickers(): void {
         for (const id of ['plHostRulesProduct', 'plQueryLinksProduct']) {
