@@ -465,7 +465,8 @@ namespace HSMServer.Core.ProductLogs
                 if (name is null || !_types.TryGetValue(name, out var current))
                     return ProductLogsResult<LogProductType>.NotFound();
 
-                var users = _products.Values.Where(p => p.ProductType == name).ToList();
+                // A deleted product's model keeps its type but cannot be given another: it does not hold the type.
+                var users = _products.Values.Where(p => p.ProductType == name && p.OrphanedAt is null).ToList();
 
                 if (users.Count > 0)
                     return ProductLogsResult<LogProductType>.Conflict(
@@ -979,6 +980,7 @@ namespace HSMServer.Core.ProductLogs
                                 {
                                     _products.Remove(product.Id);
                                     TryRemove(product.Id);
+                                    _cache.ReleaseLogName(product.DisplayName, product.Id);
                                 }
                             }
                             break;
@@ -991,8 +993,8 @@ namespace HSMServer.Core.ProductLogs
             }
         }
 
-        // A rename keeps the old name (in the tenant its lines are in), a move to a folder of another tenant keeps the old
-        // tenant: both as names of the product, so a read finds its old lines with its new ones.
+        // For a product with logs in use, a rename keeps the old name (in the tenant its lines are in), a move to a folder of
+        // another tenant keeps the old tenant: both as names of the product, so a read finds its old lines with its new ones.
         private void FollowRename(ProductModel product, string oldName, Guid? oldFolder, InitiatorInfo initiator)
         {
             var current = ModelOf(product);
@@ -1007,7 +1009,9 @@ namespace HSMServer.Core.ProductLogs
                 // another tenant stays, since the lines written under it are there.
                 names.RemoveAll(n => n.Name == product.DisplayName && (n.Tenant is null || n.Tenant == newTenant));
 
-                if (!names.Any(n => n.Name == oldName && n.Tenant == oldTenant))
+                // Only a product with logs in use has lines under the old name; any other product leaves it free, so it can
+                // be created again once the product is gone.
+                if (current.HasLogs && !names.Any(n => n.Name == oldName && n.Tenant == oldTenant))
                 {
                     if (_cache.TryClaimLogName(oldName, product.Id, out var holder))
                     {
@@ -1016,6 +1020,11 @@ namespace HSMServer.Core.ProductLogs
                     }
                     else
                         _logger.Error($"The former name '{oldName}' of product {product.Id} is held by product {holder}: it is not kept as a log name");
+                }
+                else if (!current.HasLogs && !names.Any(n => n.Name == oldName))
+                {
+                    // The claim of its own name a product keeps from when it had logs in use goes with that name.
+                    _cache.ReleaseLogName(oldName, product.Id);
                 }
             }
             else if (current.HasLogs && oldTenant != newTenant && !names.Any(n => n.Name == oldName && n.Tenant == oldTenant))

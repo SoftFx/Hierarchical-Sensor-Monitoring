@@ -546,11 +546,9 @@ namespace HSMServer.Core.Cache
                     {
                         _productsByName.TryRemove(new KeyValuePair<string, ProductModel>(nameToRelease, product));
 
-                        // A rename keeps the old name as a log name of the product (#2037): its stored lines carry it.
-                        // Claimed in the same step that frees it as a product name, so no other product can take it in
-                        // between; the product-logs model records it when it sees the rename.
-                        if (renamed)
-                            _logNameClaims.TryAdd(oldName, product.Id);
+                        // A product with logs in use already holds its own name as a log name (#2037): that claim stays
+                        // through the rename, so no other product can take the old name in between, and the product-logs
+                        // model records it as a former name. Any other product's old name is free from here on.
                     }
                 }
             }
