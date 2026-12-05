@@ -122,12 +122,48 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        [VectorFact]
+        public void ASecretReference_NeverReachesTheHost_AndTextNearOneStaysLiteral()
+        {
+            // Vector replaces SECRET[backend.key] in the configuration text with the host's secret, string literals
+            // included: the validator refuses the reference, and the generator refuses to write one.
+            var reference = "SECRET[agentfile.hsm_key]";
+            var withReference = TypeWith([new LogMaskingRule { Id = "m", Kind = LogMaskingKind.Regex, Pattern = @"pw=\S+", Replacement = "pw=" + reference }],
+                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "note", Value = reference });
+
+            var errors = new ProductLogsValidator.Errors();
+            ProductLogsValidator.CheckRules(new LogTypeRules { ParsingRules = withReference.Types[0].ParsingRules, MaskingRules = withReference.Types[0].MaskingRules }, null, errors);
+
+            Assert.Equal(["maskingRules[0].replacement", "parsingRules[0].steps[0].value"], errors.ToDictionary().Keys.Order(StringComparer.Ordinal));
+            Assert.Throws<ArgumentException>(() => LogVrlGenerator.All(withReference, "in", Options));
+
+            // Text that is not a reference reaches the line as written, with the host's secrets configured.
+            var near = "secret[agentfile.hsm_key] SECRET [agentfile.hsm_key]";
+            var router = Router();
+
+            RunInVector(TypeWith([new LogMaskingRule { Id = "m", Kind = LogMaskingKind.Regex, Pattern = @"pw=\S+", Replacement = "pw=secret[agentfile.hsm_key]" }],
+                    new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "note", Value = near }),
+                new JsonObject { ["hsm_key"] = "leaked-key" },
+                Test("text near a secret reference stays literal",
+                    Line("tts", "web", "main", "login pw=hunter2"),
+                    LogVrlGenerator.ClassOutput(router, "standard"),
+                    $".note == {LogVrlGenerator.Str(near)}", ".message == \"login pw=secret[agentfile.hsm_key]\"",
+                    "!contains(encode_json(.), \"leaked-key\")"));
+        }
+
+
         private static readonly LogVrlOptions Options = new() { DefaultClass = "standard" };
+
+        private static LogRuleSet TypeWith(LogMaskingRule[] masking, params LogRuleStep[] steps) =>
+            new([], [new LogProductType { Name = "tts", MaskingRules = masking, ParsingRules = [new LogParsingRule { Id = "r1", Steps = steps }] }]);
 
         // The router as RunInVector builds it: its ids do not depend on the rules.
         private static VrlStage Router() => LogVrlGenerator.ClassRouter(Classes, "x", Options);
 
-        private static void RunInVector(LogRuleSet rules, params JsonObject[] tests)
+        private static void RunInVector(LogRuleSet rules, params JsonObject[] tests) => RunInVector(rules, null, tests);
+
+        // secrets: the host's secrets, as Vector's file backend "agentfile" reads them.
+        private static void RunInVector(LogRuleSet rules, JsonObject secrets, params JsonObject[] tests)
         {
             var stages = LogVrlGenerator.All(rules, "in", Options);
             var router = LogVrlGenerator.ClassRouter(Classes, stages.OutputId, Options);
@@ -154,6 +190,12 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             var folder = Path.Combine(Path.GetTempPath(), "hsm-vrl-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
+
+            if (secrets is not null)
+            {
+                File.WriteAllText(Path.Combine(folder, "secrets.json"), secrets.ToJsonString());
+                config["secret"] = new JsonObject { ["agentfile"] = new JsonObject { ["type"] = "file", ["path"] = "/w/secrets.json" } };
+            }
 
             try
             {

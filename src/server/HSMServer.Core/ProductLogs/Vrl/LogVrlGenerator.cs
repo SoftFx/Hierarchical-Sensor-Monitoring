@@ -497,6 +497,8 @@ namespace HSMServer.Core.ProductLogs.Vrl
         /// </summary>
         internal static string Str(string text)
         {
+            RefuseSecretReference(text, nameof(text));
+
             var literal = new StringBuilder("\"");
 
             foreach (var c in text)
@@ -524,6 +526,8 @@ namespace HSMServer.Core.ProductLogs.Vrl
             if (pattern.Any(char.IsControl))
                 throw new ArgumentException("Control characters are refused before generation.", nameof(pattern));
 
+            RefuseSecretReference(pattern, nameof(pattern));
+
             var literal = new StringBuilder("r'");
 
             for (var i = 0; i < pattern.Length; i++)
@@ -547,6 +551,13 @@ namespace HSMServer.Core.ProductLogs.Vrl
             return literal.Append('\'').ToString();
         }
 
+
+        // The second guard after the validator: Vector would replace the reference with a secret of the host.
+        private static void RefuseSecretReference(string text, string parameter)
+        {
+            if (ProductLogsValidator.HasSecretReference(text))
+                throw new ArgumentException($"'{ProductLogsValidator.SecretReferenceMarker}' is refused before generation: Vector reads it as a reference to a secret of the host.", parameter);
+        }
 
         internal static string ToJson(VrlStage stage) =>
             ToTransforms(stage).ToJsonString(new JsonSerializerOptions { WriteIndented = true });

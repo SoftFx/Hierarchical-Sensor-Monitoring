@@ -45,6 +45,14 @@ namespace HSMServer.Core.ProductLogs
                 "_msg", "_time", "_stream", "_stream_id", "_stream_fields"]),
             StringComparer.Ordinal);
 
+        /// <summary>
+        /// Vector replaces <c>SECRET[backend.key]</c> anywhere in its configuration text with a secret of the host, string
+        /// and regex literals included, and stops on a key it does not have: no text an administrator writes may hold it.
+        /// </summary>
+        public const string SecretReferenceMarker = "SECRET[";
+
+        public const string SecretReferenceProblem = "Must not contain 'SECRET[': the host's Vector reads it as a reference to one of its secrets.";
+
         private static readonly string[] ConvertTargets = ["upper", "lower", "integer", "float", "boolean"];
 
 
@@ -92,8 +100,14 @@ namespace HSMServer.Core.ProductLogs
             if (HasControl(name))
                 return "The name must not contain control characters.";
 
+            if (HasSecretReference(name))
+                return SecretReferenceProblem;
+
             return null;
         }
+
+        /// <summary>Whether the text holds a reference to a secret of the host, as Vector reads one (<see cref="SecretReferenceMarker"/>).</summary>
+        public static bool HasSecretReference(string text) => text is not null && text.Contains(SecretReferenceMarker, StringComparison.Ordinal);
 
         public static string CheckTypeName(string name) =>
             name is not null && TypeNameRegex().IsMatch(name)
@@ -230,6 +244,8 @@ namespace HSMServer.Core.ProductLogs
 
                     if (source.EventFilter is not null && (source.EventFilter.Length > MaxTextLength || HasControl(source.EventFilter, allowLineBreaks: true)))
                         errors.Add($"{key}.eventFilter", $"At most {MaxTextLength} characters, no control characters.");
+
+                    CheckNoSecretReference([source.EventFilter], $"{key}.eventFilter", errors);
                     break;
 
                 case LogSourceKind.Journal:
@@ -360,6 +376,8 @@ namespace HSMServer.Core.ProductLogs
 
                         if (rule.Replacement is null || rule.Replacement.Length > 200 || HasControl(rule.Replacement))
                             errors.Add($"{key}.replacement", "A replacement of at most 200 characters, no control characters.");
+
+                        CheckNoSecretReference([rule.Replacement], $"{key}.replacement", errors);
                         break;
 
                     default:
@@ -448,6 +466,8 @@ namespace HSMServer.Core.ProductLogs
                         if (step.Table.Count == 0 || step.Table.Count > MaxTableEntries ||
                             step.Table.Any(p => p.Key is null || p.Value is null || p.Key.Length > 256 || p.Value.Length > 1000 || HasControl(p.Key) || HasControl(p.Value)))
                             errors.Add($"{key}.table", $"1 to {MaxTableEntries} entries; keys up to 256 and values up to 1000 characters, no control characters.");
+
+                        CheckNoSecretReference(step.Table.Keys.Concat(step.Table.Values), $"{key}.table", errors);
                     }
                     else if (setForms != 1)
                         errors.Add($"{key}.value", "A set step takes a value or a source field (with a table for a lookup).");
@@ -477,6 +497,8 @@ namespace HSMServer.Core.ProductLogs
 
                     if (string.IsNullOrEmpty(step.Format) || step.Format.Length > 100 || HasControl(step.Format))
                         errors.Add($"{key}.format", "A strptime format of at most 100 characters, for example %Y-%m-%d %H:%M:%S%.f.");
+
+                    CheckNoSecretReference([step.Format], $"{key}.format", errors);
                     break;
 
                 case LogRuleStepKind.Drop:
@@ -484,6 +506,8 @@ namespace HSMServer.Core.ProductLogs
 
                     if (step.Values is not { Count: > 0 } || step.Values.Count > MaxListItems || step.Values.Any(v => v is null || v.Length > 256 || HasControl(v)))
                         errors.Add($"{key}.values", $"1 to {MaxListItems} values, each up to 256 characters.");
+
+                    CheckNoSecretReference(step.Values, $"{key}.values", errors);
                     break;
 
                 default:
@@ -530,6 +554,8 @@ namespace HSMServer.Core.ProductLogs
         {
             if (value is not null && (value.Length > 1000 || HasControl(value)))
                 errors.Add(key, "A value of at most 1000 characters, no control characters.");
+
+            CheckNoSecretReference([value], key, errors);
         }
 
         private static bool CheckPattern(string pattern, string key, Errors errors)
@@ -537,6 +563,12 @@ namespace HSMServer.Core.ProductLogs
             if (string.IsNullOrEmpty(pattern) || pattern.Length > MaxPatternLength || HasControl(pattern))
             {
                 errors.Add(key, $"A pattern of 1 to {MaxPatternLength} characters, no control characters.");
+                return false;
+            }
+
+            if (HasSecretReference(pattern))
+            {
+                errors.Add(key, SecretReferenceProblem);
                 return false;
             }
 
@@ -596,6 +628,8 @@ namespace HSMServer.Core.ProductLogs
                 return;
             }
 
+            CheckNoSecretReference([path], key, errors);
+
             var absolute = path.StartsWith('/') || path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' && path[2] is '\\' or '/';
 
             if (!absolute)
@@ -616,6 +650,8 @@ namespace HSMServer.Core.ProductLogs
             else if (masks.Any(m => string.IsNullOrEmpty(m) || m.Length > 256 || HasControl(m) || m.StartsWith('/') || m.Contains(':') ||
                                     m.Split('/', '\\').Contains("..")))
                 errors.Add(key, "Masks relative to the folder (*.log, Archives/*.txt): no '..', no absolute path, up to 256 characters.");
+
+            CheckNoSecretReference(masks, key, errors);
         }
 
         private static void CheckTexts(IReadOnlyList<string> texts, string key, int maxLength, Errors errors)
@@ -625,6 +661,14 @@ namespace HSMServer.Core.ProductLogs
 
             if (texts.Count > MaxListItems || texts.Any(t => string.IsNullOrEmpty(t) || t.Length > maxLength || HasControl(t)))
                 errors.Add(key, $"At most {MaxListItems} items, each 1 to {maxLength} characters, no control characters.");
+
+            CheckNoSecretReference(texts, key, errors);
+        }
+
+        private static void CheckNoSecretReference(IEnumerable<string> texts, string key, Errors errors)
+        {
+            if (texts is not null && texts.Any(HasSecretReference))
+                errors.Add(key, SecretReferenceProblem);
         }
 
         private static bool HasControl(string text, bool allowLineBreaks = false) =>
