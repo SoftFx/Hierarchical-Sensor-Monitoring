@@ -18,6 +18,9 @@ namespace HSMServer.Core.Tests.LogStore
         private const string Domain = "hsm.example.com";
 
 
+        // The environment compose gives the app with HSM_LOGS_MODE=bundled in .env.
+        private static string BundledMode(string name) => name == "HSM_LOGS_MODE" ? "bundled" : null;
+
         private static LogStoreConfig Bind(string json)
         {
             var root = new ConfigurationBuilder()
@@ -181,7 +184,7 @@ namespace HSMServer.Core.Tests.LogStore
         {
             var config = Bind("""{ "LogStore": { "Mode": "Bundled", "Bundled": { "Tenants": "0:0, 7:3" } } }""");
 
-            Assert.Empty(config.Resolve(Domain));
+            Assert.Empty(config.Resolve(Domain, BundledMode));
 
             var options = config.Options;
             Assert.Equal(LogStoreMode.Bundled, options.Mode);
@@ -221,6 +224,7 @@ namespace HSMServer.Core.Tests.LogStore
             {
                 ["HSM_LOGS_SHORT_RETENTION"] = "2w",
                 ["HSM_LOGS_LONG_RETENTION"] = "1y",
+                ["HSM_LOGS_MODE"] = "bundled",
             };
             var config = Bind("""{ "LogStore": { "Mode": "Bundled" } }""");
 
@@ -236,7 +240,7 @@ namespace HSMServer.Core.Tests.LogStore
         {
             var config = Bind("""{ "LogStore": { "Mode": "Bundled", "Bundled": { "Classes": "short,long,audit" } } }""");
 
-            Assert.Empty(config.Resolve(Domain));
+            Assert.Empty(config.Resolve(Domain, BundledMode));
 
             Assert.Equal(TimeSpan.FromDays(60), config.Options.RetentionOf("short"));
             Assert.Equal(TimeSpan.FromDays(365), config.Options.RetentionOf("long"));
@@ -249,7 +253,7 @@ namespace HSMServer.Core.Tests.LogStore
         {
             var config = Bind("""{ "LogStore": { "Mode": "Bundled", "Bundled": { "Classes": "short", "PublicUrl": "https://logs.example.org:8443/hsm/" } } }""");
 
-            Assert.Empty(config.Resolve(null));
+            Assert.Empty(config.Resolve(null, BundledMode));
 
             Assert.Equal(new Uri("https://logs.example.org:8443/hsm/logs/short"), config.Options.Find("short", 0, 0).WriteUri);
         }
@@ -269,7 +273,7 @@ namespace HSMServer.Core.Tests.LogStore
         {
             var config = Bind($$"""{ "LogStore": { "Mode": "Bundled", "Bundled": {{bundled}} } }""");
 
-            var errors = config.Resolve(Domain);
+            var errors = config.Resolve(Domain, BundledMode);
 
             Assert.Contains(errors, e => e.Contains(expected, StringComparison.Ordinal));
             Assert.False(config.Options.IsOn);
@@ -280,10 +284,38 @@ namespace HSMServer.Core.Tests.LogStore
         {
             var config = Bind("""{ "LogStore": { "Mode": "Bundled" } }""");
 
-            var error = Assert.Single(config.Resolve(" "));
+            var error = Assert.Single(config.Resolve(" ", BundledMode));
 
             Assert.Contains(LogStoreConfig.DomainVariable, error);
             Assert.False(config.Options.IsOn);
+        }
+
+        // The bundled store is switched in .env (HSM_LOGS_MODE=bundled), which Caddy reads too: the settings alone do not
+        // switch HSM to it, so HSM and Caddy cannot disagree about whether the write routes exist.
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("off")]
+        [InlineData("Bundled ")]
+        public void Bundled_WithoutTheComposeMode_SwitchesLogsOff(string mode)
+        {
+            var config = Bind("""{ "LogStore": { "Mode": "Bundled" } }""");
+
+            var error = Assert.Single(config.Resolve(Domain, name => name == LogStoreConfig.ModeVariable ? mode : null));
+
+            Assert.Contains("HSM_LOGS_MODE=bundled", error);
+            Assert.False(config.Options.IsOn);
+        }
+
+        [Fact]
+        public void ComposeModeBundled_WithTheSectionOff_IsWarned()
+        {
+            var config = Bind("""{ "LogStore": { "Mode": "Off" } }""");
+
+            Assert.Empty(config.Resolve(Domain, BundledMode));
+
+            Assert.False(config.Options.IsOn);
+            Assert.Contains("HSM_LOGS_MODE", Assert.Single(config.Warnings));
         }
 
         [Fact]

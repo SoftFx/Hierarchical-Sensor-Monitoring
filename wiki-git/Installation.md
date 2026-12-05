@@ -294,8 +294,10 @@ services:
       Oidc__ClientSecret: '${HSM_OIDC_CLIENT_SECRET:-}'
       # The address of the web UI in alert messages: $link of a File sensor (#1886) is https://<HSM_DOMAIN>/Home/<id>.
       HSM_DOMAIN: '${HSM_DOMAIN:-}'
-      # Product logs, bundled store (#2036): the retention of each class, the same values its store runs with. HSM
-      # tells agents to keep an uploaded log file at least that long.
+      # Product logs, bundled store (#2036): the switch (LogStore.Mode = Bundled in Config/appsettings.json takes
+      # effect only with HSM_LOGS_MODE=bundled), and the retention of each class, the same values its store runs
+      # with. HSM tells agents to keep an uploaded log file at least that long.
+      HSM_LOGS_MODE: '${HSM_LOGS_MODE:-}'
       HSM_LOGS_SHORT_RETENTION: '${HSM_LOGS_SHORT_RETENTION:-60d}'
       HSM_LOGS_LONG_RETENTION: '${HSM_LOGS_LONG_RETENTION:-365d}'
     volumes:
@@ -326,6 +328,9 @@ services:
       # Optional (#1585): stub-zone alias for the DNS-01 TXT record; empty = write it at
       # _acme-challenge.<HSM_DOMAIN> as before.
       HSM_DNS_CHALLENGE_OVERRIDE_DOMAIN: '${HSM_DNS_CHALLENGE_OVERRIDE_DOMAIN:-}'
+      # Product logs (#2036): the write routes of the bundled store open only with bundled; the
+      # logins in Config/LogStoreSecrets alone open nothing.
+      HSM_LOGS_MODE: '${HSM_LOGS_MODE:-}'
     ports:
       - '80:80'
       - '443:443'
@@ -336,11 +341,12 @@ services:
       # checked download with an instruction naming it (#1885).
       - '${HSM_LARGE_FILES:-./LargeFiles}/archives:/srv/hsm-archives:ro'
       # Product logs, bundled store (#2036): the write logins HSM keeps, read-only. Caddy opens the
-      # write route of a class only when this folder holds logins for it; without a store it is empty.
+      # write route of a class only with HSM_LOGS_MODE=bundled and logins for it in this folder.
       - ./Config/LogStoreSecrets:/run/hsm-log-secrets:ro
 
   # Product logs, bundled store (ADR-0026, #2036): one VictoriaLogs per storage class, started only
-  # with COMPOSE_PROFILES=product-logs in .env and LogStore.Mode = Bundled in Config/appsettings.json.
+  # with COMPOSE_PROFILES=product-logs in .env; HSM_LOGS_MODE=bundled in .env and LogStore.Mode =
+  # Bundled in Config/appsettings.json switch HSM and Caddy to it.
   # Not published: hosts write through Caddy (/logs/<class>/insert/jsonline, a write login per
   # class and tenant), HSM reads inside this network. Retention and disk cap are read at start:
   # change them in .env and run `docker compose up -d`, which recreates the instance.
@@ -391,8 +397,8 @@ What must stay as it is, if you ever adapt it:
 | ./CaddyData:/data | Keeps ACME accounts and certificates across restarts and updates. |
 | ./CaddyCertificates:/certs:ro | Supplies custom PEM files without allowing the container to modify them. |
 | Pinned hsmonitoring/hsm-caddy:2.11.4-10 | Provides Caddy 2.11.4 with Cloudflare v0.2.4 and dynv6 DNS modules; forwards every site to the app's single 443 listener (#1590); passes the client Host header to HSM so login redirects stay client-reachable; supports the stub-zone DNS-01 override (#1585); serves large file archives on HSM's answer from a read-only view of the archives folder (#1885); opens the product-logs write route of a storage class only when HSM has created write logins for it (#2036); users do not build locally. |
-| ./Config/LogStoreSecrets:/run/hsm-log-secrets:ro | Product logs, bundled store only: the write logins HSM generates, one per storage class and tenant. Empty without a store, so Caddy has no log route. |
-| logs-short, logs-long (profile product-logs) | Optional bundled log store (#2036): one VictoriaLogs per storage class, started only with `COMPOSE_PROFILES=product-logs` in `.env`. Not published: hosts write through Caddy at `/logs/<class>/insert/jsonline` with a write login; HSM reads inside the compose network. Retention, disk cap and query limits come from `.env` (see `.env.example`). |
+| ./Config/LogStoreSecrets:/run/hsm-log-secrets:ro | Product logs, bundled store only: the write logins HSM generates, one per storage class and tenant. Caddy opens a write route only with `HSM_LOGS_MODE=bundled` in `.env`; files left there after the store is turned off open nothing. |
+| logs-short, logs-long (profile product-logs) | Optional bundled log store (#2036): one VictoriaLogs per storage class, started only with `COMPOSE_PROFILES=product-logs` in `.env`, and used with `HSM_LOGS_MODE=bundled` there plus `LogStore.Mode = Bundled` in `Config/appsettings.json`. Not published: hosts write through Caddy at `/logs/<class>/insert/jsonline` with a write login; HSM reads inside the compose network. Retention, disk cap and query limits come from `.env` (see `.env.example`). |
 | Published ports 80, 443 | 443 is the one address for everything (web UI, ingestion, downloads); 80 serves the ACME HTTP-01 challenge and the redirect to HTTPS. Downloaded agent bundles point at 443. |
 
 ### Internal DNS name

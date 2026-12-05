@@ -80,8 +80,9 @@ export HSM_TLS_SNIPPET
 # HSM writes into Config/LogStoreSecrets (mounted at $HSM_LOG_SECRETS): logs-<class>-<account>-<project>
 # holds the password of the login tenant-<account>-<project>, which may write into that class and
 # tenant only. For each class the entrypoint writes the basic_auth accounts and the login-to-tenant
-# map that the hsm-logs-write snippet imports, and selects that snippet; a class without logins
-# gets hsm-logs-off, so a deployment without a store has no log route at all. Rerun by a restart
+# map that the hsm-logs-write snippet imports, and selects that snippet; a class without logins,
+# and every class unless HSM_LOGS_MODE=bundled, gets hsm-logs-off, so a deployment without the
+# bundled store has no log route at all. Rerun by a restart
 # or by the entrypoint-wrapped reload, which is how a login added later is picked up.
 HSM_LOG_SECRETS="${HSM_LOG_SECRETS:-/run/hsm-log-secrets}"
 HSM_CADDY_RUN="${HSM_CADDY_RUN:-/run/hsm-caddy}"
@@ -130,10 +131,22 @@ logs_class() {
     fi
 }
 
-logs_class short
-HSM_LOGS_SNIPPET_SHORT="$logs_snippet"
-logs_class long
-HSM_LOGS_SNIPPET_LONG="$logs_snippet"
+# The files alone open nothing: the routes exist only while HSM_LOGS_MODE=bundled (.env, read by the
+# app as well). Files left behind after the bundled store was turned off must not keep a write route
+# open, nor answer 502 under /logs/ once the store is gone. Any other value is reported and keeps the
+# routes off: Caddy still starts, because it fronts the whole server.
+HSM_LOGS_SNIPPET_SHORT=hsm-logs-off
+HSM_LOGS_SNIPPET_LONG=hsm-logs-off
+case "${HSM_LOGS_MODE:-}" in
+    bundled)
+        logs_class short
+        HSM_LOGS_SNIPPET_SHORT="$logs_snippet"
+        logs_class long
+        HSM_LOGS_SNIPPET_LONG="$logs_snippet"
+        ;;
+    ''|off) ;;
+    *) printf "hsm-caddy: HSM_LOGS_MODE must be empty, off or bundled (was '%s'); product log routes stay off\n" "$HSM_LOGS_MODE" >&2 ;;
+esac
 export HSM_LOGS_SNIPPET_SHORT HSM_LOGS_SNIPPET_LONG
 
 # Compatibility with customised Caddyfiles copied from a pre-2.11.4-4 image: the docs of

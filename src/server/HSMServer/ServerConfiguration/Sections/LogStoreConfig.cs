@@ -115,6 +115,12 @@ namespace HSMServer.ServerConfiguration
             return null;
         }
 
+        // The switch of the bundled store in .env, which compose passes to the app and to Caddy: Caddy opens the write
+        // routes only with this value, and the app uses the Bundled section only with it, so the two never disagree.
+        public const string ModeVariable = "HSM_LOGS_MODE";
+
+        public const string BundledModeValue = "bundled";
+
         // The environment variable compose passes with the retention of a bundled class (the store's -retentionPeriod).
         public static string RetentionVariable(string className) =>
             $"HSM_LOGS_{className.ToUpperInvariant().Replace('-', '_')}_RETENTION";
@@ -135,19 +141,29 @@ namespace HSMServer.ServerConfiguration
             var errors = new List<string>();
             var warnings = new List<string>();
 
+            environment ??= _ => null;
+            var composeBundled = environment(ModeVariable) == BundledModeValue;
+
             Options = LogStoreOptions.Off;
 
             if (_bindError is not null)
                 errors.Add(_bindError);
             else if (Mode == LogStoreMode.Existing)
                 ResolveExisting(errors, warnings);
+            else if (Mode == LogStoreMode.Bundled && !composeBundled)
+                errors.Add($"{SectionName}.{nameof(Mode)} is Bundled, but .env does not say {ModeVariable}={BundledModeValue} " +
+                           $"(it switches the bundled store on in HSM's Caddy too; was '{environment(ModeVariable)}').");
             else if (Mode == LogStoreMode.Bundled)
-                ResolveBundled(hsmDomain, environment ?? (_ => null), errors, warnings);
+                ResolveBundled(hsmDomain, environment, errors, warnings);
             else if (Mode != LogStoreMode.Off)
                 errors.Add($"{SectionName}.{nameof(Mode)} = {(int)Mode} is not one of Off, Existing, Bundled.");
 
             if (errors.Count > 0)
                 Options = LogStoreOptions.Off;
+
+            if (composeBundled && Mode != LogStoreMode.Bundled && _bindError is null)
+                warnings.Add($".env says {ModeVariable}={BundledModeValue}, but {SectionName}.{nameof(Mode)} is {Mode}: HSM does not use the " +
+                             "bundled store, while HSM's Caddy keeps the write routes of any logins left in Config/LogStoreSecrets open.");
 
             Errors = errors;
             Warnings = errors.Count > 0 ? [] : warnings;

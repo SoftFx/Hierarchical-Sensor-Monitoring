@@ -244,7 +244,35 @@ printf 'pw-too-big-not-for-network-use\n' >"$log_secrets/logs-short-4294967296-0
 printf 'pw-other-class-not-for-network-use\n' >"$log_secrets/logs-other-1-1"
 printf '  \n' >"$log_secrets/logs-short-5-0"
 chmod -R a+rX "$log_secrets"
-docker run --rm -e HSM_DOMAIN=hsm.example.com -e HSM_CERTIFICATE=self-signed \
+
+# The secret files alone open nothing: the route exists only while HSM_LOGS_MODE=bundled (set in
+# .env next to COMPOSE_PROFILES=product-logs). Files left behind after the bundled store was
+# turned off (mode unset, off, or a typo) must not keep a write route or shadow /logs/.
+for logs_mode in unset '' off Bundled external; do
+    if [ "$logs_mode" = unset ]; then
+        set -- -e HSM_DOMAIN=hsm.example.com
+    else
+        set -- -e HSM_DOMAIN=hsm.example.com -e "HSM_LOGS_MODE=$logs_mode"
+    fi
+    docker run --rm "$@" -e HSM_CERTIFICATE=self-signed \
+        -v "$log_secrets:/run/hsm-log-secrets:ro" \
+        "$image" caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile \
+        >"$tmp/logs-mode.json" 2>"$tmp/logs-mode.err" \
+        || logs_fail "HSM_LOGS_MODE '$logs_mode' with secret files did not adapt: $(cat "$tmp/logs-mode.err")"
+    for needle in '"dial":"logs-short:9428"' '"dial":"logs-long:9428"' '"/logs/' '"http_basic"' '"handler":"map"'; do
+        if grep -F "$needle" "$tmp/logs-mode.json" >/dev/null; then
+            logs_fail "HSM_LOGS_MODE '$logs_mode' with secret files present still contains $needle"
+        fi
+    done
+    if grep -F 'write login(s)' "$tmp/logs-mode.err" >/dev/null; then
+        logs_fail "HSM_LOGS_MODE '$logs_mode' still loaded write logins"
+    fi
+done
+# A value other than empty, off or bundled is reported, and Caddy still starts (fail closed).
+grep -F "HSM_LOGS_MODE must be empty, off or bundled (was 'external')" "$tmp/logs-mode.err" >/dev/null \
+    || logs_fail "an unknown HSM_LOGS_MODE was not reported: $(cat "$tmp/logs-mode.err")"
+
+docker run --rm -e HSM_DOMAIN=hsm.example.com -e HSM_CERTIFICATE=self-signed -e HSM_LOGS_MODE=bundled \
     -v "$log_secrets:/run/hsm-log-secrets:ro" \
     "$image" caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile \
     >"$tmp/logs-short.json" 2>"$tmp/logs-short.err"

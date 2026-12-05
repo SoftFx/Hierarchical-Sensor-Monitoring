@@ -34,13 +34,13 @@ namespace HSMServer.LogStore
 
             var options = store.Options;
 
+            foreach (var warning in store.Warnings)
+                logger.Warn($"Product logs: {warning}");
+
             if (!options.IsOn)
                 return;
 
             logger.Info($"Product logs: the store is {options}.");
-
-            foreach (var warning in store.Warnings)
-                logger.Warn($"Product logs: {warning}");
 
             if (options.Mode != LogStoreMode.Bundled)
                 return;

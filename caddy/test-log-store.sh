@@ -41,6 +41,7 @@ cat >"$tmp/.env" <<EOF
 HSM_DOMAIN=hsm.example.com
 HSM_CERTIFICATE=self-signed
 COMPOSE_PROFILES=product-logs
+HSM_LOGS_MODE=bundled
 EOF
 cat >"$tmp/docker-compose.override.yml" <<EOF
 services:
@@ -233,5 +234,23 @@ metrics="$(client curl -s --max-time 10 http://logs-short:9428/logs/short/metric
 printf '%s\n' "$metrics" | grep -F 'vl_rows_dropped_total{' >/dev/null || fail 'no vl_rows_dropped_total on /metrics'
 printf '%s\n' "$metrics" | grep -F 'vl_too_long_lines_skipped_total' >/dev/null \
     || fail 'no vl_too_long_lines_skipped_total on /metrics'
+
+# Turned off: HSM_LOGS_MODE removed from .env, the store still running and the login files still
+# there. The recreated Caddy has no write route: the path goes to the app, nothing reaches the store.
+grep -v '^HSM_LOGS_MODE=' "$tmp/.env" >"$tmp/.env.off"
+mv "$tmp/.env.off" "$tmp/.env"
+dc up -d caddy >/dev/null 2>&1 || fail 'caddy was not recreated without HSM_LOGS_MODE'
+off_body=''
+attempt=1
+while [ "$attempt" -le 60 ]; do
+    off_body="$(client curl -sk --max-time 5 -u "tenant-0-0:$pass00" -H 'Content-Type: application/stream+json' \
+        --data-binary "$(line "moff$run_id")" "$insert" 2>/dev/null || true)"
+    [ "$off_body" = 'app page /logs/short/insert/jsonline' ] && break
+    sleep 1
+    attempt=$((attempt + 1))
+done
+[ "$off_body" = 'app page /logs/short/insert/jsonline' ] || fail "with the mode off the write route answered '$off_body'"
+sleep 2
+expect_none 0 0 "moff$run_id"
 
 echo 'hsm-caddy log store compose tests passed'
