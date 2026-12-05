@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using HSMServer.Core.LogSensors;
 using HSMServer.Core.LogStore;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.LogsQl;
@@ -12,12 +13,16 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
     /// The log catalog of one product (#2042), a pure function of the log model's view of it, its product type, the store
     /// setting, the query addresses and the observed stream inventory. It reads only what is safe for every viewer of the
     /// product (decision D7): names, tenants, store addresses for reading, classes and field names. It never reads a
-    /// write address, a login, a secret, a source path, a mask, a pattern or the text of a rule.
+    /// write address, a login, a secret, a source path, a mask, a pattern or the text of a rule. The saved queries of the
+    /// type (#2043) are given as the administrator wrote them: they are for every reader of the type's products.
     /// </summary>
     public static class LogCatalogBuilder
     {
         public const string Api = "victorialogs";
         public const string Language = "logsql";
+
+        // The time range a link of a saved query opens with.
+        public static readonly TimeSpan LinkRange = TimeSpan.FromHours(1);
 
         // The fields VictoriaLogs gives every line.
         public static readonly IReadOnlyList<string> StoreFields = ["_time", "_msg", "_stream", "_stream_id"];
@@ -33,10 +38,12 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
 
         /// <summary>
         /// One product's catalog. <paramref name="typeUnreadable"/>: the product has a type whose stored row cannot be
-        /// read; the answer is then partial (its rules are missing) and says so in <c>unreadableRows</c>.
+        /// read; the answer is then partial (its rules are missing) and says so in <c>unreadableRows</c>. The same for
+        /// <paramref name="queriesUnreadable"/>, the row of the type's saved queries (<paramref name="queries"/>, null when it
+        /// has none).
         /// </summary>
         public static ProductLogCatalogDto Build(ProductLogsView view, LogProductType type, bool typeUnreadable, LogStoreOptions store,
-            ILogQueryAddresses addresses, LogStreamInventory.Snapshot observed)
+            ILogQueryAddresses addresses, LogStreamInventory.Snapshot observed, LogTypeQueries queries = null, bool queriesUnreadable = false)
         {
             ArgumentNullException.ThrowIfNull(view);
             ArgumentNullException.ThrowIfNull(store);
@@ -54,6 +61,13 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
             if (typeUnreadable && model.ProductType is { } typeName && !unreadable.Contains(ProductLogsService.TypeRowKey(typeName)))
                 unreadable.Add(ProductLogsService.TypeRowKey(typeName));
 
+            if (queriesUnreadable && model.ProductType is { } queriesType && !unreadable.Contains(ProductLogsService.TypeQueriesRowKey(queriesType)))
+                unreadable.Add(ProductLogsService.TypeQueriesRowKey(queriesType));
+
+            var savedQueries = model.ProductType is null || queriesUnreadable
+                ? []
+                : SavedQueriesOf(queries, names, store, addresses);
+
             var (logs, skipped) = LogsOf(view, type, defaultClass, names, observed);
 
             return new ProductLogCatalogDto
@@ -70,6 +84,7 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
                 Logs = logs,
                 ObservedSkipped = skipped,
                 Fields = FieldsOf(type, stores),
+                SavedQueries = savedQueries,
                 RulesRevision = type?.Revision,
                 UnreadableRows = unreadable,
             };
@@ -147,6 +162,54 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
                         ObservedUnavailable = streams?.Unavailable,
                     });
                 }
+            }
+
+            return result;
+        }
+
+        // The type's saved queries, each with one link per store of the product in the order of the stores: vmui of the
+        // bundled store through the read gate, over the last hour; null for any other store (read at its own address,
+        // under its own access). A query that is a plain filter is put after the store's filter of the product's names; one
+        // with pipes cannot be (the filter would bind to its first part only) and opens as written, the gate still limiting
+        // it to the reader's names.
+        private static List<LogCatalogSavedQueryDto> SavedQueriesOf(LogTypeQueries queries, IReadOnlyList<(string Name, LogTenant Tenant)> names,
+            LogStoreOptions store, ILogQueryAddresses addresses)
+        {
+            var result = new List<LogCatalogSavedQueryDto>();
+
+            foreach (var query in queries?.Queries ?? [])
+            {
+                var links = new List<LogCatalogQueryLinkDto>();
+
+                if (store.IsOn)
+                    foreach (var tenant in names.Select(n => n.Tenant).Distinct())
+                    {
+                        var inTenant = names.Where(n => n.Tenant == tenant).Select(n => n.Name).ToList();
+
+                        foreach (var target in store.TargetsOf(tenant.AccountId, tenant.ProjectId))
+                        {
+                            string url = null;
+
+                            if (target.IsBundled && addresses.Of(target) is { Via: "gate", Ui: { Length: > 0 } ui })
+                            {
+                                var filter = LogsQlFilter.NameFilter(target.NameField, target.StreamFields, inTenant);
+                                var text = LogSensorValidator.CheckFilter(query.Query) is null ? $"{filter} ({query.Query})" : query.Query;
+
+                                url = HSMServer.LogStore.LogsUiLinks.BuildAt(ui, text, tenant, null, LinkRange);
+                            }
+
+                            links.Add(new LogCatalogQueryLinkDto { Class = target.ClassName, Tenant = tenant.ToString(), Url = url });
+                        }
+                    }
+
+                result.Add(new LogCatalogSavedQueryDto
+                {
+                    Name = query.Name,
+                    Description = query.Description,
+                    Language = query.Language,
+                    Query = query.Query,
+                    Links = links,
+                });
             }
 
             return result;

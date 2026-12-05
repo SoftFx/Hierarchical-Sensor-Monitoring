@@ -170,11 +170,18 @@ namespace HSMServer.Core.Tests.ProductLogs
             ]);
         }
 
+        internal static LogTypeQueries StandardQueries() => new("gateway",
+        [
+            new LogSavedQuery { Id = "query-1", Name = "Errors", Description = "Errors of any log", Language = "logsql", Query = "level:error" },
+            new LogSavedQuery { Id = "fills", Name = "Fills by venue", Language = "logsql", Query = "msg:\"order filled\" | stats by (venue) count() fills" },
+        ], 2);
+
         internal static ProductLogCatalogDto Standard(LogStoreOptions store = null, ILogQueryAddresses addresses = null)
         {
             store ??= StandardStore();
 
-            return LogCatalogBuilder.Build(StandardView(), StandardType(), false, store, addresses ?? new StoreQueryAddresses(store), StandardObserved());
+            return LogCatalogBuilder.Build(StandardView(), StandardType(), false, store, addresses ?? new StoreQueryAddresses(store), StandardObserved(),
+                StandardQueries());
         }
 
         internal static string Json(object value) => JsonSerializer.Serialize(value, new JsonSerializerOptions(JsonSerializerDefaults.Web));
@@ -424,6 +431,63 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === Saved queries (#2043) ===
+
+        [Fact]
+        public void TheTypesSavedQueries_AreGivenWithoutTheirIds_WithALinkPerStore_AndNoneToAStoreNotBundled()
+        {
+            var catalog = Standard();
+
+            Assert.Equal(["Errors", "Fills by venue"], catalog.SavedQueries.Select(q => q.Name));
+            Assert.Equal(("Errors of any log", "logsql", "level:error"),
+                (catalog.SavedQueries[0].Description, catalog.SavedQueries[0].Language, catalog.SavedQueries[0].Query));
+            Assert.Null(catalog.SavedQueries[1].Description);
+            Assert.All(catalog.SavedQueries, q => Assert.Equal(catalog.Stores.Select(s => $"{s.Class} {s.Tenant}"), q.Links.Select(l => $"{l.Class} {l.Tenant}")));
+
+            // An existing store is read under its own access, at its own address: HSM builds no link to it.
+            Assert.All(catalog.SavedQueries.SelectMany(q => q.Links), l => Assert.Null(l.Url));
+            Assert.DoesNotContain("query-1", Json(catalog));
+        }
+
+        [Fact]
+        public void ThroughTheReadGate_ASavedQuery_OpensInVmuiOfEachClass_ScopedToTheProductWhenItIsAFilter()
+        {
+            var store = BundledStore();
+            var catalog = LogCatalogBuilder.Build(StandardView(), StandardType(), false, store, new LogGateQueryAddresses(store), null, StandardQueries());
+            var filter = catalog.Stores[0].Filter;
+            var tenant = new LogTenant(0, 0);
+
+            Assert.Equal("{product in (\"billing\",\"billing-old\")}", filter);
+            Assert.All(catalog.SavedQueries, q => Assert.Equal(["short 0:0", "long 0:0"], q.Links.Select(l => $"{l.Class} {l.Tenant}")));
+
+            // A filter is put after the product's own; a query with pipes cannot be, and opens as written (the read gate
+            // still limits it to the reader's names). The last hour, in the product's tenant.
+            Assert.Equal(HSMServer.LogStore.LogsUiLinks.BuildAt("https://hsm.example.com/logs/short/select/vmui/", $"{filter} (level:error)", tenant, null,
+                TimeSpan.FromHours(1)), catalog.SavedQueries[0].Links[0].Url);
+            Assert.Equal(HSMServer.LogStore.LogsUiLinks.BuildAt("https://hsm.example.com/logs/long/select/vmui/", StandardQueries().Queries[1].Query, tenant,
+                null, TimeSpan.FromHours(1)), catalog.SavedQueries[1].Links[1].Url);
+            Assert.Equal("https://hsm.example.com/logs/short/select/vmui/#/?query=" + Uri.EscapeDataString($"{filter} (level:error)") +
+                         "&g0.range_input=1h&g0.relative_time=last_1_hour&accountID=0&projectID=0", catalog.SavedQueries[0].Links[0].Url);
+
+            // The bundled store without the read gate cannot be read from outside: no link.
+            var closed = LogCatalogBuilder.Build(StandardView(), StandardType(), false, store, new StoreQueryAddresses(store), null, StandardQueries());
+
+            Assert.All(closed.SavedQueries.SelectMany(q => q.Links), l => Assert.Null(l.Url));
+        }
+
+        [Fact]
+        public void AnUnreadableRowOfSavedQueries_IsNamed_AndGivesNone()
+        {
+            var store = StandardStore();
+
+            var catalog = LogCatalogBuilder.Build(StandardView(), StandardType(), false, store, new StoreQueryAddresses(store), null, null, queriesUnreadable: true);
+
+            Assert.Equal([ProductLogsService.TypeQueriesRowKey("gateway")], catalog.UnreadableRows);
+            Assert.Empty(catalog.SavedQueries);
+            Assert.Equal(4, catalog.RulesRevision);
+        }
+
+
         // === Partial answers and what is never shown ===
 
         [Fact]
@@ -479,6 +543,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(["short", "long"], catalog.Stores.Select(s => s.Class));
             Assert.Empty(catalog.Logs);
             Assert.Null(catalog.ProductType);
+            Assert.Empty(catalog.SavedQueries);
         }
 
         [Fact]
@@ -487,7 +552,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var store = StandardStore();
             var page = LogCatalogBuilder.Page([], 1, 50, 0, 0, store, new StoreQueryAddresses(store), StandardObserved());
 
-            Assert.Equal(["each-store", "native-api", "narrow", "truncation", "untrusted", "secrets", "retention-duplicates", "auth", "parsed-fields"],
+            Assert.Equal(["each-store", "native-api", "narrow", "truncation", "untrusted", "secrets", "retention-duplicates", "auth", "parsed-fields", "saved-queries"],
                 page.Guide.Select(g => g.Id));
             Assert.All(page.Guide, g => Assert.False(string.IsNullOrWhiteSpace(g.Text)));
             Assert.Equal(LogCatalogGuide.Version, page.GuideVersion);

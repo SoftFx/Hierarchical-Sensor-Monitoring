@@ -95,6 +95,9 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
 
         public LogCatalogFieldsDto Fields { get; init; }
 
+        [Description("The saved queries of the product type: LogsQL queries written for every product of the type. Run one on each store with that store's filter.")]
+        public List<LogCatalogSavedQueryDto> SavedQueries { get; init; } = [];
+
         [Description("The revision of the product type's rules; null without a type.")]
         public long? RulesRevision { get; init; }
 
@@ -109,6 +112,35 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
 
         [Description("The tenant (AccountID:ProjectID) the lines under this name are in.")]
         public string Tenant { get; init; }
+    }
+
+
+    [Description("A saved query of the product type, and where it opens in the store's web UI.")]
+    public sealed record LogCatalogSavedQueryDto
+    {
+        public string Name { get; init; }
+
+        public string Description { get; init; }
+
+        [Description("The query language: logsql.")]
+        public string Language { get; init; }
+
+        [Description("The query as the administrator saved it: not limited to this product. Put the store's filter before it.")]
+        public string Query { get; init; }
+
+        [Description("One per store of the product, in the order of stores: the query in the store's web UI, over the last hour.")]
+        public List<LogCatalogQueryLinkDto> Links { get; init; } = [];
+    }
+
+
+    public sealed record LogCatalogQueryLinkDto
+    {
+        public string Class { get; init; }
+
+        public string Tenant { get; init; }
+
+        [Description("The store's web UI (vmui) with the query, behind HSM's read gate; null when the store is not HSM's bundled one.")]
+        public string Url { get; init; }
     }
 
 

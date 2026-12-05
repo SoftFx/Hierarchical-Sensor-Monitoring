@@ -2,7 +2,7 @@
   "readPath": "store",
   "storeConfigured": true,
   "observedAt": "2026-12-05T11:00:00Z",
-  "guideVersion": "14e52546c967",
+  "guideVersion": "05b4f84041a0",
   "guide": [
     {
       "id": "each-store",
@@ -39,6 +39,10 @@
     {
       "id": "parsed-fields",
       "text": "`fields` names what you can filter on: `store` fields every line has, `stamped` fields HSM's host configuration sets, `markers` on lines that were cut, re-timed or failed a rule, `parsed` fields a rule of the product type adds for the applications and logs its globs match, and `dynamic` where a parser adds whatever fields the line holds (list them with `/select/logsql/field_names`). `logs` lists the applications and logs declared in HSM and observed in the store in the last 7 days."
+    },
+    {
+      "id": "saved-queries",
+      "text": "`savedQueries` are LogsQL queries an administrator saved for the product type: written for every product of the type, not for this one. Run one on each store with that store's `filter` in front and a time range, like any other query. Where `links[].url` is set it opens the query in the store's web UI behind HSM's read gate, over the last hour, limited to this product when the query is a plain filter."
     }
   ],
   "items": [
@@ -258,6 +262,54 @@
           }
         ]
       },
+      "savedQueries": [
+        {
+          "name": "Errors",
+          "description": "Errors of any log",
+          "language": "logsql",
+          "query": "level:error",
+          "links": [
+            {
+              "class": "short",
+              "tenant": "0:0",
+              "url": null
+            },
+            {
+              "class": "long",
+              "tenant": "0:0",
+              "url": null
+            },
+            {
+              "class": "short",
+              "tenant": "7:0",
+              "url": null
+            }
+          ]
+        },
+        {
+          "name": "Fills by venue",
+          "description": null,
+          "language": "logsql",
+          "query": "msg:\"order filled\" | stats by (venue) count() fills",
+          "links": [
+            {
+              "class": "short",
+              "tenant": "0:0",
+              "url": null
+            },
+            {
+              "class": "long",
+              "tenant": "0:0",
+              "url": null
+            },
+            {
+              "class": "short",
+              "tenant": "7:0",
+              "url": null
+            }
+          ]
+        }
+      ],
       "rulesRevision": 4,
       "unreadableRows": []
     }

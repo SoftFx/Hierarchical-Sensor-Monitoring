@@ -33,6 +33,8 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
              "`query.auth` says how to authenticate: `storeLogin` is a read login of that store (ask its operator; HSM never hands one out), `hsmToken` an HSM API token at HSM's read gate, `none` nothing (the store cannot be read from outside, `query.unavailable` says why). Send your HSM token to HSM only, never to a store."),
             ("parsed-fields",
              "`fields` names what you can filter on: `store` fields every line has, `stamped` fields HSM's host configuration sets, `markers` on lines that were cut, re-timed or failed a rule, `parsed` fields a rule of the product type adds for the applications and logs its globs match, and `dynamic` where a parser adds whatever fields the line holds (list them with `/select/logsql/field_names`). `logs` lists the applications and logs declared in HSM and observed in the store in the last 7 days."),
+            ("saved-queries",
+             "`savedQueries` are LogsQL queries an administrator saved for the product type: written for every product of the type, not for this one. Run one on each store with that store's `filter` in front and a time range, like any other query. Where `links[].url` is set it opens the query in the store's web UI behind HSM's read gate, over the last hour, limited to this product when the query is a plain filter."),
         ];
 
         public static string Version { get; } = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
