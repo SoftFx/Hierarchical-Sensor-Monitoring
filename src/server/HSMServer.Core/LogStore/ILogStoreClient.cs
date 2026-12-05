@@ -33,8 +33,8 @@ namespace HSMServer.Core.LogStore
         // (no URL length limit, so long name lists fit), answered as NDJSON, one object per row. At most maxRows rows are
         // kept; one more makes the answer Truncated. The scope's filters go as extra_filters and extra_stream_filters,
         // which the store applies to every part of the query; its Start and End go as start and end, which bound the query
-        // whatever its text says. The query has its own time range too; the server sends only statistics queries and never
-        // reads lines.
+        // whatever its text says. The query has its own time range too. The server sends statistics queries, except the
+        // administrators' rules preview (ADR-0026 point 4, D1), which reads at most 50 recent lines and keeps none.
         Task<LogStoreResult<LogStoreRows>> QueryAsync(LogStoreTarget target, string query, LogStoreScope scope, int maxRows, TimeSpan timeout,
                                                       CancellationToken token);
     }
