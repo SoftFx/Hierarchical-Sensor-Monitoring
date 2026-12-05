@@ -245,7 +245,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
         [Fact]
-        public void TheBundledStore_CannotBeQueriedFromOutside_UntilTheReadGateExists()
+        public void TheBundledStore_CannotBeQueriedFromOutside_ExceptThroughTheReadGate()
         {
             var store = BundledStore();
             var addresses = new StoreQueryAddresses(store);
@@ -259,7 +259,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                 Assert.Null(s.Query.Url);
                 Assert.Null(s.Query.Ui);
                 Assert.Equal("none", s.Query.Auth);
-                Assert.Equal("read through HSM's read gate, not installed yet", s.Query.Unavailable);
+                Assert.Equal("read only through HSM's read gate", s.Query.Unavailable);
                 Assert.Equal("0", s.Query.Headers.AccountId);
             });
             Assert.Equal("none", addresses.ReadPath);
@@ -525,19 +525,45 @@ namespace HSMServer.Core.Tests.ProductLogs
         /// properties of the store's.
         /// </summary>
         [Fact]
-        public void AGateAddressProvider_KeepsTheContract()
+        public void TheReadGate_KeepsTheContract()
         {
+            var bundled = BundledStore();
             var store = Paths(JsonNode.Parse(Golden(new StoreQueryAddresses(StandardStore()))));
-            var gate = Paths(JsonNode.Parse(Golden(new GateAddresses())));
+            var gate = Paths(JsonNode.Parse(Golden(new LogGateQueryAddresses(bundled), bundled)));
 
             Assert.Equal(store, gate);
-            Assert.Contains("\"via\": \"gate\"", Golden(new GateAddresses()));
+            Assert.Contains("\"via\": \"gate\"", Golden(new LogGateQueryAddresses(bundled), bundled));
+        }
+
+        /// <summary>
+        /// The bundled store is read through HSM's read gate (#2039): the class's route on HSM's own address, vmui beside
+        /// it, with an HSM token. Any other store keeps its own address.
+        /// </summary>
+        [Fact]
+        public void TheReadGate_GivesHsmsOwnAddress_ForTheBundledStore_AndLeavesAnyOtherStoreAlone()
+        {
+            var store = BundledStore();
+            var addresses = new LogGateQueryAddresses(store);
+
+            var catalog = LogCatalogBuilder.Build(StandardView(), StandardType(), false, store, addresses, null);
+
+            Assert.Equal("gate", addresses.ReadPath);
+            Assert.Collection(catalog.Stores,
+                s => Assert.Equal(("gate", "https://hsm.example.com/logs/short", "https://hsm.example.com/logs/short/select/vmui/", "hsmToken", null),
+                                  (s.Query.Via, s.Query.Url, s.Query.Ui, s.Query.Auth, s.Query.Unavailable)),
+                s => Assert.Equal(("gate", "https://hsm.example.com/logs/long", "https://hsm.example.com/logs/long/select/vmui/", "hsmToken", null),
+                                  (s.Query.Via, s.Query.Url, s.Query.Ui, s.Query.Auth, s.Query.Unavailable)));
+            Assert.All(catalog.Stores, s => Assert.Equal(("0", "0"), (s.Query.Headers.AccountId, s.Query.Headers.ProjectId)));
+
+            var existing = StandardStore();
+
+            Assert.Equal(Json(new StoreQueryAddresses(existing).Of(existing.Targets[0])), Json(new LogGateQueryAddresses(existing).Of(existing.Targets[0])));
         }
 
 
-        private static string Golden(ILogQueryAddresses addresses)
+        private static string Golden(ILogQueryAddresses addresses, LogStoreOptions store = null)
         {
-            var store = StandardStore();
+            store ??= StandardStore();
             var catalog = Standard(store, addresses);
             var page = LogCatalogBuilder.Page([catalog], 1, 50, 1, 1, store, addresses, StandardObserved());
 
@@ -566,19 +592,6 @@ namespace HSMServer.Core.Tests.ProductLogs
             }
 
             return paths;
-        }
-
-        private sealed class GateAddresses : ILogQueryAddresses
-        {
-            public string ReadPath => "gate";
-
-            public LogQueryAddress Of(LogStoreTarget target) => new()
-            {
-                Via = "gate",
-                Url = $"https://hsm.example.com/api/v1/logs/query/{target.ClassName}",
-                Ui = null,
-                Auth = "hsmToken",
-            };
         }
     }
 }

@@ -28,8 +28,8 @@ namespace HSMServer.Core.LogStore
 
 
     /// <summary>
-    /// The query addresses readers are given (#2042). The default, <see cref="StoreQueryAddresses"/>, gives the store's
-    /// own address; step 4 registers the read gate's implementation instead, and the catalog's shape does not change.
+    /// The query addresses readers are given (#2042). <see cref="StoreQueryAddresses"/> gives the store's own address; for
+    /// the bundled store <see cref="LogGateQueryAddresses"/> gives HSM's read gate (#2039). The catalog's shape is the same.
     /// </summary>
     public interface ILogQueryAddresses
     {
@@ -42,13 +42,13 @@ namespace HSMServer.Core.LogStore
 
     /// <summary>
     /// The store's own addresses: an existing store's query address (its QueryUrl, else its ReadUrl, never its write
-    /// address; neither set: unavailable), under the
-    /// store's own access; the bundled store cannot be read from outside until HSM's read gate exists (step 4). An
-    /// address with a user part is never given: it may hold a password.
+    /// address; neither set: unavailable), under the store's own access. The bundled store is read from outside only
+    /// through HSM's read gate (<see cref="LogGateQueryAddresses"/>), so here it has no address. An address with a user
+    /// part is never given: it may hold a password.
     /// </summary>
     public sealed class StoreQueryAddresses : ILogQueryAddresses
     {
-        public const string BundledUnavailable = "read through HSM's read gate, not installed yet";
+        public const string BundledUnavailable = "read only through HSM's read gate";
 
         public const string NoReadAddressUnavailable = "no read address is set for this class (QueryUrl or ReadUrl); ask the store's operator";
 
@@ -101,5 +101,49 @@ namespace HSMServer.Core.LogStore
 
         // Scheme, host, port and path prefix, without a trailing slash: the query API's paths are appended to it.
         private static string Clean(Uri uri) => uri?.GetLeftPart(UriPartial.Path).TrimEnd('/');
+    }
+
+
+    /// <summary>
+    /// The read gate's addresses (#2039, ADR-0026 points 21 and 23): the bundled store is read at HSM's own address,
+    /// <c>https://&lt;HSM&gt;/logs/&lt;class&gt;</c>, with an HSM API token (or the web session, for vmui); Caddy asks HSM
+    /// who reads and forces the tenant and the filter of the reader's log names. A store that is not bundled keeps its own
+    /// access (decision 13) and its own addresses.
+    /// </summary>
+    public sealed class LogGateQueryAddresses : ILogQueryAddresses
+    {
+        // The web UI under a class's address; the query API's paths are appended to the address itself.
+        public const string UiPath = "/select/vmui/";
+
+        private readonly StoreQueryAddresses _store;
+
+
+        public LogGateQueryAddresses(LogStoreOptions options)
+        {
+            _store = new StoreQueryAddresses(options ?? throw new ArgumentNullException(nameof(options)));
+        }
+
+
+        public string ReadPath => "gate";
+
+
+        public LogQueryAddress Of(LogStoreTarget target)
+        {
+            ArgumentNullException.ThrowIfNull(target);
+
+            if (!target.IsBundled)
+                return _store.Of(target);
+
+            // The bundled store's write address is HSM's own address and the class's route; the read route is beside it.
+            var url = target.WriteUri.GetLeftPart(UriPartial.Path).TrimEnd('/');
+
+            return new LogQueryAddress
+            {
+                Via = "gate",
+                Url = url,
+                Ui = url + UiPath,
+                Auth = "hsmToken",
+            };
+        }
     }
 }

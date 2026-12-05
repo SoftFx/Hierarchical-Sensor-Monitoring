@@ -17,7 +17,7 @@ Every answer carries the guide (`LogCatalogGuide`): the rules for reading produc
 - **An unknown and an invisible product answer the same 404**; an unknown id (or a non-root node) is answered before the evaluator, so only the invisible one records a security event (`AuthorizationNotFound`).
 - **Never a write address, a login, a secret, a source path or rule text.** The published address of an existing store is its `QueryUrl`, else its `ReadUrl`, never its `WriteUrl` (HSM's own reads fall back to it; the catalog does not): a class with neither set answers `query.url` null and `query.unavailable` "no read address is set for this class". An address with a user part is never shown either (`query.url` null, `query.unavailable` says why). The list checks sight before it builds a product's view. Parsed fields are named, never their patterns.
 - **One store per storage class and tenant** holding one of the product's names, with only that tenant's names in its filter. A tenant the store does not write in has no store.
-- **The read gate replaces the addresses, not the shape** (decision D1): `ILogQueryAddresses` gives each class and tenant its `{via, url, ui, auth, unavailable}`; step 4 registers the gate's implementation. Pinned by `AGateAddressProvider_KeepsTheContract`.
+- **The read gate replaces the addresses, not the shape** (decision D1): `ILogQueryAddresses` gives each class and tenant its `{via, url, ui, auth, unavailable}`; with the bundled store it is the read gate's (`LogGateQueryAddresses`, #2039): a bundled class at `https://<HSM_DOMAIN>/logs/<class>`, vmui beside it, `auth: hsmToken`. Pinned by `TheReadGate_KeepsTheContract`.
 - **A partial answer, never a refusal**: a product whose type row cannot be read still has its names, stores and declared logs; `unreadableRows` names the rows.
 - **Nothing is silent**: a store's `observedAt`, `observedTruncated` and `observedUnavailable` say how far `logs[].observed` can be trusted; `observedSkipped` counts the observed applications and logs not shown because their names are not plain names.
 
@@ -37,7 +37,7 @@ The answer (`LogCatalogDto`; the MCP result renames `items`/`totalCount`/`pageSi
 
 | Field | Meaning |
 |---|---|
-| `readPath` | `store` (readers go straight to the store), `gate` (HSM's read gate, step 4), `none` (the bundled store before step 4), `off` (no store) |
+| `readPath` | `store` (readers go straight to the store), `gate` (the bundled store, through HSM's read gate, #2039), `none` (no way to read from outside), `off` (no store) |
 | `storeConfigured`, `observedAt` | Whether a store is configured; when its streams were last read |
 | `guideVersion`, `guide[{id, text}]` | The guide; ids `each-store`, `native-api`, `narrow`, `truncation`, `untrusted`, `secrets`, `retention-duplicates`, `auth`, `parsed-fields` |
 | `items[]` | Per product: `productId`, `productName`, `productType`, `logsInUse`, `tenant` (of its folder), `names[{name, tenant}]` (its own name in its tenant first), `stores[]`, `classRoutes[{application, log, class}]`, `defaultClass`, `logs[{application, log, class, tenant, declared, observed, lines}]`, `observedSkipped`, `fields`, `rulesRevision`, `unreadableRows` |
@@ -58,7 +58,7 @@ The golden answer is `tests/contracts/product-logs/log-catalog.json` (regenerate
 | `src/server/HSMServer/Model/ManagementApi/LogCatalog/LogCatalogGuide.cs` | The guide and its version |
 | `src/server/HSMServer/Model/ManagementApi/LogCatalog/LogCatalogDtos.cs` | The wire shapes |
 | `src/server/HSMServer/Controllers/LogCatalogApiController.cs`, `src/server/HSMServer/Mcp/LogCatalogMcpTools.cs` | The two transports |
-| `src/server/HSMServer.Core/LogStore/LogQueryAddresses.cs` | `ILogQueryAddresses`, `StoreQueryAddresses` (the store's own addresses) |
+| `src/server/HSMServer.Core/LogStore/LogQueryAddresses.cs` | `ILogQueryAddresses`, `StoreQueryAddresses` (the store's own addresses), `LogGateQueryAddresses` (the read gate's, registered for the bundled store) |
 | `src/server/HSMServer.Core/LogStore/LogStreamInventory.cs`, `src/server/HSMServer/LogStore/LogStreamInventoryService.cs` | The observed streams and their hourly read |
 | `src/server/HSMServer.Core/ProductLogs/LogsQl/LogsQlFilter.cs` | The name filter and LogsQL quoting |
 | `src/server/HSMServer.Core/ProductLogs/LogClassRoutes.cs` | The class of an application and log, shared with the host configuration |
@@ -80,7 +80,7 @@ No page (the administration page is step 8). Failures of the inventory's read ar
 ## Dependencies
 
 - Depends on: the log model (`features/server/product-logs/feature.md`), the store connection (`features/server/log-store/feature.md`), the management API's token evaluator.
-- Used by: AI agents and people reading product logs; step 4 (the read gate supplies its addresses).
+- Used by: AI agents and people reading product logs. The read gate (`aicontext/features/server/log-read-gate/feature.md`) supplies the bundled store's addresses.
 
 ## Tests
 
@@ -88,7 +88,6 @@ See `tests.md`.
 
 ## Known Issues / Limitations
 
-- The bundled store cannot be queried from outside until the read gate exists (step 4): its stores answer `via: none`.
 - Saved queries of product types are not in the catalog: they come with step 8.
 - The observed logs are at most an hour old and cover the last 7 days; a store with more than 10 000 streams in a tenant is cut off (`observedTruncated`).
 - A tenant whose stream fields lack the name field, `application` or `log` cannot be inventoried (`observedUnavailable`).

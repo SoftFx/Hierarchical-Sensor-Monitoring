@@ -13,7 +13,7 @@ HSM Server is distributed as a Docker image. This page covers all deployment met
 
 ## Method 1 — Docker Compose (recommended)
 
-The supported compose file runs HSM behind the ready-made hsmonitoring/hsm-caddy:2.11.4-10 image. You do not build Caddy or its DNS modules locally. Caddy terminates TLS and forwards requests to HSM, which remains reachable only inside the compose network.
+The supported compose file runs HSM behind the ready-made hsmonitoring/hsm-caddy:2.11.4-11 image. You do not build Caddy or its DNS modules locally. Caddy terminates TLS and forwards requests to HSM, which remains reachable only inside the compose network.
 
 Pull requests build and test without publishing. The trusted-master CI workflow publishes only after its checks pass. Versioned image tags are immutable: a Caddy source, configuration, or module update requires a new workflow version and matching compose image tag. The workflow refuses to overwrite an existing version; latest moves only when a new version publishes. After merge, wait for the successful master workflow before deploying a newly introduced tag.
 
@@ -311,7 +311,7 @@ services:
       - '${HSM_LARGE_FILES:-./LargeFiles}:/app/LargeFiles'
 
   caddy:
-    image: 'hsmonitoring/hsm-caddy:2.11.4-10'
+    image: 'hsmonitoring/hsm-caddy:2.11.4-11'
     container_name: hsm-caddy
     restart: unless-stopped
     depends_on:
@@ -396,7 +396,7 @@ What must stay as it is, if you ever adapt it:
 | persist_config off and no Caddy access log | Expanded configuration is not persisted, and request headers that may contain HSM access keys are not recorded. |
 | ./CaddyData:/data | Keeps ACME accounts and certificates across restarts and updates. |
 | ./CaddyCertificates:/certs:ro | Supplies custom PEM files without allowing the container to modify them. |
-| Pinned hsmonitoring/hsm-caddy:2.11.4-10 | Provides Caddy 2.11.4 with Cloudflare v0.2.4 and dynv6 DNS modules; forwards every site to the app's single 443 listener (#1590); passes the client Host header to HSM so login redirects stay client-reachable; supports the stub-zone DNS-01 override (#1585); serves large file archives on HSM's answer from a read-only view of the archives folder (#1885); opens the product-logs write route of a storage class only when HSM has created write logins for it (#2036); users do not build locally. |
+| Pinned hsmonitoring/hsm-caddy:2.11.4-11 | Provides Caddy 2.11.4 with Cloudflare v0.2.4 and dynv6 DNS modules; forwards every site to the app's single 443 listener (#1590); passes the client Host header to HSM so login redirects stay client-reachable; supports the stub-zone DNS-01 override (#1585); serves large file archives on HSM's answer from a read-only view of the archives folder (#1885); opens the product-logs write route of a storage class only when HSM has created write logins for it (#2036), and beside it the read route and vmui for the readers HSM's read gate lets in (#2039); users do not build locally. |
 | ./Config/LogStoreSecrets:/run/hsm-log-secrets:ro | Product logs, bundled store only: the write logins HSM generates, one per storage class and tenant. Caddy opens a write route only with `HSM_LOGS_MODE=bundled` in `.env`; files left there after the store is turned off open nothing. |
 | logs-short, logs-long (profile product-logs) | Optional bundled log store (#2036): one VictoriaLogs per storage class, started only with `COMPOSE_PROFILES=product-logs` in `.env`, and used with `HSM_LOGS_MODE=bundled` there plus `LogStore.Mode = Bundled` in `Config/appsettings.json`. Not published: hosts write through Caddy at `/logs/<class>/insert/jsonline` with a write login; HSM reads inside the compose network. Retention, disk cap and query limits come from `.env` (see `.env.example`). |
 | Published ports 80, 443 | 443 is the one address for everything (web UI, ingestion, downloads); 80 serves the ACME HTTP-01 challenge and the redirect to HTTPS. Downloaded agent bundles point at 443. |

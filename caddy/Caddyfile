@@ -90,6 +90,28 @@
 	}
 }
 
+# Product logs, bundled store, read route (ADR-0026 points 21 to 23, #2039): the response
+# headers of everything the read route answers, the store's and the gate's alike. The store
+# answers CORS for any origin; vmui runs on HSM's own origin and needs none.
+(hsm-logs-read-headers) {
+	header {
+		defer
+		Cache-Control "private, no-store"
+		X-Content-Type-Options nosniff
+		Content-Security-Policy "frame-ancestors 'self'"
+		-Access-Control-*
+	}
+}
+# The read gate is the app itself (GET /logs-gate, answered only to this proxy): it gets the
+# reader's cookie or token, never the body, and answers 200 with the tenant and the filter in
+# X-Hsm-Logs-* headers, or the 302, 401, 403 or 404 the client then gets.
+(hsm-logs-gate) {
+	transport http {
+		tls_insecure_skip_verify
+	}
+	header_up Host {hostport}
+}
+
 # Product logs, bundled store (ADR-0026 points 6 and 24, #2036): the write route of a storage
 # class. Hosts post their lines straight to the class's VictoriaLogs (service logs-<class>, run
 # with -http.pathPrefix=/logs/<class>); no log byte reaches the app. The entrypoint selects
@@ -99,6 +121,12 @@
 }
 (hsm-logs-write) {
 	handle /logs/{args[0]}/* {
+		# A path that is not canonical is refused (#2039): the path matchers below see it
+		# cleaned, the store would get it as sent.
+		@hsm_logs_raw_path vars_regexp {http.request.uri} ^[^?]*(//|/[.]|%)
+		handle @hsm_logs_raw_path {
+			respond 404
+		}
 		# Only POST to the JSON-lines insert endpoint; everything else of the store under the
 		# prefix (select, delete, internal, metrics) is not reachable here.
 		@hsm_logs_insert {
@@ -141,6 +169,76 @@
 				reverse_proxy logs-{args[0]}:9428
 			}
 		}
+		# The read route (#2039): only the query endpoints and vmui, for a reader the read gate
+		# lets in, with the gate's tenant and filter whatever the client sends. The filter goes
+		# into extra_filters, which the store ANDs to every query, with any extra_filters of the
+		# client's body (those can only narrow); extra_stream_filters of the URL is removed.
+		# vmui lists the tenants it may switch between; the store would list them all. The gate
+		# answers with the reader's own.
+		@hsm_logs_tenants {
+			method GET HEAD
+			path /logs/{args[0]}/select/tenant_ids
+		}
+		handle @hsm_logs_tenants {
+			route {
+				import hsm-logs-read-headers
+				request_header -X-Hsm-Logs-*
+				forward_auth https://app:443 {
+					uri /logs-gate?class={args[0]}&tenants=1
+					copy_headers X-Hsm-Logs-Tenants
+					import hsm-logs-gate
+				}
+				@hsm_logs_no_tenants not header_regexp X-Hsm-Logs-Tenants ^\[.*\]$
+				respond @hsm_logs_no_tenants 403
+				header Content-Type application/json
+				respond "{http.request.header.X-Hsm-Logs-Tenants}" 200
+			}
+		}
+		@hsm_logs_read {
+			method GET HEAD POST
+			path /logs/{args[0]}/select/vmui /logs/{args[0]}/select/vmui/*
+			path /logs/{args[0]}/select/logsql/query /logs/{args[0]}/select/logsql/query_time_range
+			path /logs/{args[0]}/select/logsql/tail /logs/{args[0]}/select/logsql/hits
+			path /logs/{args[0]}/select/logsql/facets /logs/{args[0]}/select/logsql/stats_query
+			path /logs/{args[0]}/select/logsql/stats_query_range /logs/{args[0]}/select/logsql/field_names
+			path /logs/{args[0]}/select/logsql/field_values /logs/{args[0]}/select/logsql/stream_field_names
+			path /logs/{args[0]}/select/logsql/stream_field_values /logs/{args[0]}/select/logsql/stream_ids
+			path /logs/{args[0]}/select/logsql/streams
+		}
+		handle @hsm_logs_read {
+			route {
+				import hsm-logs-read-headers
+				request_header -X-Hsm-Logs-*
+				forward_auth https://app:443 {
+					uri /logs-gate?class={args[0]}
+					copy_headers X-Hsm-Logs-Account X-Hsm-Logs-Project X-Hsm-Logs-Filter
+					import hsm-logs-gate
+				}
+				# Fail closed: a 2xx from the gate without a tenant or a filter lets nobody in (an
+				# empty extra_filters would be no filter at all).
+				@hsm_logs_denied not {
+					header_regexp hsm_logs_account X-Hsm-Logs-Account ^[0-9]{1,10}$
+					header_regexp hsm_logs_project X-Hsm-Logs-Project ^[0-9]{1,10}$
+					header_regexp hsm_logs_filter X-Hsm-Logs-Filter .
+				}
+				respond @hsm_logs_denied 403
+				# The tenant is the gate's: the store reads it only from these headers.
+				request_header AccountID {http.request.header.X-Hsm-Logs-Account}
+				request_header ProjectID {http.request.header.X-Hsm-Logs-Project}
+				uri query {
+					extra_filters {http.request.header.X-Hsm-Logs-Filter}
+					-extra_stream_filters
+				}
+				# The reader's credentials are HSM's business; the store sees none of them.
+				request_header -Cookie
+				request_header -Authorization
+				request_header -X-Hsm-Logs-*
+				# Live tailing streams: no buffering, no time limit of Caddy's.
+				reverse_proxy logs-{args[0]}:9428 {
+					flush_interval -1
+				}
+			}
+		}
 		handle {
 			respond 404
 		}
@@ -153,6 +251,10 @@
 	import {$HSM_TLS_SNIPPET}
 	import {$HSM_LOGS_SNIPPET_SHORT} short
 	import {$HSM_LOGS_SNIPPET_LONG} long
+	# The read gate of the bundled log store answers Caddy only (#2039).
+	handle /logs-gate* {
+		respond 404
+	}
 	handle {
 		reverse_proxy https://app:443 {
 			import hsm_upstream
@@ -165,6 +267,10 @@
 https://:443 {
 	import {$HSM_LOGS_SNIPPET_SHORT} short
 	import {$HSM_LOGS_SNIPPET_LONG} long
+	# The read gate of the bundled log store answers Caddy only (#2039).
+	handle /logs-gate* {
+		respond 404
+	}
 	handle {
 		reverse_proxy https://app:443 {
 			import hsm_upstream

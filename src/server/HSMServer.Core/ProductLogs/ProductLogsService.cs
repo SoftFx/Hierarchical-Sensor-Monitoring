@@ -78,7 +78,14 @@ namespace HSMServer.Core.ProductLogs
     /// (<see cref="ITreeValuesCache.TryClaimLogName"/>). A product with logs in use also has its own name claimed, so a
     /// deleted product's names stay reserved (orphaned) until an administrator releases them.
     /// </summary>
-    public sealed class ProductLogsService : IDisposable
+    /// <summary>The log names the products a reader sees give it, per tenant (the read gate, #2039).</summary>
+    public interface ILogReadableNames
+    {
+        IReadOnlyDictionary<LogTenant, IReadOnlyList<string>> GetReadableNames(IEnumerable<Guid> productIds);
+    }
+
+
+    public sealed class ProductLogsService : IDisposable, ILogReadableNames
     {
         public const string JournalEnviroment = "Product logs";
 
@@ -336,6 +343,51 @@ namespace HSMServer.Core.ProductLogs
                 }
 
                 return [.. names.OrderBy(n => n.Name, StringComparer.Ordinal).ThenBy(n => n.ProductId)];
+            }
+        }
+
+        /// <summary>
+        /// The log names a reader of these root products reads, per tenant (the read gate, #2039): each product's own name
+        /// in its tenant and its other names in theirs, each once, ordered ordinally. A product whose stored row cannot be
+        /// read gives its own name only. Unknown ids, products that are not roots, and the names deleted products left
+        /// (orphaned) give nothing: those lines are for administrators.
+        /// </summary>
+        public IReadOnlyDictionary<LogTenant, IReadOnlyList<string>> GetReadableNames(IEnumerable<Guid> productIds)
+        {
+            ArgumentNullException.ThrowIfNull(productIds);
+
+            lock (_lock)
+            {
+                var names = new Dictionary<LogTenant, SortedSet<string>>();
+
+                void Add(LogTenant tenant, string name)
+                {
+                    if (string.IsNullOrEmpty(name))
+                        return;
+
+                    if (!names.TryGetValue(tenant, out var set))
+                        names[tenant] = set = new SortedSet<string>(StringComparer.Ordinal);
+
+                    set.Add(name);
+                }
+
+                foreach (var id in productIds.Distinct())
+                {
+                    if (!TryGetRoot(id, out var product))
+                        continue;
+
+                    var tenant = TenantOf(product);
+
+                    Add(tenant, product.DisplayName);
+
+                    if (_unreadableRows.Contains(ProductRowKey(id)) || !_products.TryGetValue(id, out var model) || model.OrphanedAt is not null)
+                        continue;
+
+                    foreach (var entry in model.Names)
+                        Add(entry.Tenant ?? tenant, entry.Name);
+                }
+
+                return names.ToDictionary(p => p.Key, p => (IReadOnlyList<string>)[.. p.Value]);
             }
         }
 
