@@ -53,6 +53,40 @@ case "$1" in
         if [ -z "$2" ] || dpkg --compare-versions "$2" lt "0.3.0~"; then
             /usr/lib/hsm-linux-probe/docker-access.sh install || true
         fi
+        # Product logs (#2040). Vector runs as its own user, never root.
+        if ! getent group hsm-vector >/dev/null; then
+            groupadd --system hsm-vector
+        fi
+        if ! getent passwd hsm-vector >/dev/null; then
+            useradd --system --gid hsm-vector --no-create-home --home-dir /nonexistent \
+                --shell /usr/sbin/nologin --comment "HSM log shipper (Vector)" hsm-vector
+        fi
+        # Vector's state folder: the helper's (configuration, logins, deletion journal), which
+        # Vector's group reads; Vector writes only its data/ subfolder (its unit's StateDirectory=).
+        # Owner and mode are set on every configure: 0.15.0 left it root 0700.
+        install -d -m 0750 -o root -g hsm-vector /var/lib/hsm-vector
+        chown root:hsm-vector /var/lib/hsm-vector
+        chmod 0750 /var/lib/hsm-vector
+        # The host's limits on product logs: seeded once (the defaults: no log store host, read
+        # under /var/log, delete under /var/log/hsm), the operator's afterwards. Root's, 0644.
+        if [ ! -e /etc/hsm-linux-probe/logs-policy.json ]; then
+            install -d -m 0755 /etc/hsm-linux-probe
+            install -m 0644 /usr/share/hsm-linux-probe/logs-policy.example.json \
+                /etc/hsm-linux-probe/logs-policy.json
+        fi
+        # The helper may write only under the policy's deletion folders: a drop-in made from it.
+        # A policy that does not parse leaves the old drop-in (the helper then applies nothing).
+        /usr/bin/hsm-linux-probe-logs --write-unit-drop-in \
+            /etc/systemd/system/hsm-linux-probe-logs.service.d/policy.conf ||
+            echo "hsm-linux-probe: /etc/hsm-linux-probe/logs-policy.json is not valid; the product logs helper will apply nothing" >&2
+        # Container logs: the Docker socket for Vector only where the operator left the agent's
+        # Docker access in place (the probe's drop-in is there). Same rule as the probe's: on a
+        # fresh install or the upgrade that introduces it, so a removal sticks.
+        if [ -z "$2" ] || dpkg --compare-versions "$2" lt "0.16.0~"; then
+            if [ -e /etc/systemd/system/hsm-linux-probe.service.d/docker.conf ]; then
+                /usr/lib/hsm-linux-probe/docker-access.sh install hsm-vector || true
+            fi
+        fi
         # A fresh install deliberately does NOT enable or start the unit: install.sh places
         # config + key first, then runs `systemctl enable --now`.
         if [ -d /run/systemd/system ]; then

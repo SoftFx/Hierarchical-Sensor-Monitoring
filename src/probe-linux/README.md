@@ -979,8 +979,11 @@ nothing runs on its own yet:
   `Depends`.
 - **Its own unit**, `hsm-vector.service`, installed **disabled** and inert until the probe has written
   `/var/lib/hsm-vector/config/00-base.json`: `vector --config-dir /var/lib/hsm-vector/config
-  --watch-config --threads 2`, root with no capability but
-  `CAP_DAC_READ_SEARCH`, its state in
+  --watch-config --threads 2`, from 0.16.0 as its own system user `hsm-vector` (not root) with one
+  ambient capability, `CAP_DAC_READ_SEARCH` (read every log file and the journal; nothing else in
+  the bounding set), so a Vector made to misbehave cannot drive systemd over D-Bus or write outside
+  `/var/lib/hsm-vector/data`; the Docker socket only through a `docker.conf` drop-in, written where
+  the operator left the probe its Docker access (`docker-access.sh install hsm-vector`). Its state in
   `/var/lib/hsm-vector`. Its own name, binary and directories, so a Vector installed by other means
   keeps running beside it. Upgrade stops and restarts it like the probe (its read positions stay);
   remove deletes its configuration and the log store's login; purge deletes everything.
@@ -998,22 +1001,50 @@ capability and `MemoryMax=64M`, while `vector validate` alone takes 100–230 Mi
 is root's, units are managed through systemd, and deletion reads other users' `/proc/<pid>/fd` and
 deletes other users' files. The top disk I/O helper is a single-purpose reader with no network and
 no child program, so it does not take this on. Capabilities: `CAP_DAC_READ_SEARCH`,
-`CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_SYS_PTRACE`; network only to 127.0.0.1 (Vector's metrics);
-`ProtectSystem=full`, `ProtectHome=read-only` (a delivered file under `/home` is kept, not deleted);
-`MemoryMax=512M`.
+`CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_SYS_PTRACE` (the `ptrace` and `process_vm_*` calls themselves
+are filtered out), `CAP_CHOWN`, `CAP_SETUID`, `CAP_SETGID`, `CAP_KILL`; network only to 127.0.0.1
+(Vector's metrics); `ProtectSystem=strict` with writes only to `/var/lib/hsm-vector`, its runtime
+folder and the policy's deletion folders; `SystemCallFilter=@system-service`; `MemoryMax=512M`.
 
-- **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — an internal format,
-  not the server's message: the version, one Vector configuration file per log source (name,
-  version, content), per source the retention and `max_line_bytes` (and whether files outside
-  `/var/log/hsm` may be deleted), and the log store's write logins. Read only when it is a regular
-  file owned by root or `hsm-probe` with no group or other access. The probe does not write it yet.
-- **Every 30 s** it applies a changed configuration (ADR-0026 points 15–16): each file is staged and
-  checked with `vector validate --no-environment --resolve-secrets` on the base file plus the
-  staging copy, with a cleared environment; a refused file keeps the last good one and is reported
-  with its version. The write logins go to `/var/lib/hsm-vector/secrets.json` (0600, temp file +
-  rename + folder fsync) and are referenced as `SECRET[store.<key>]`; no message quotes a login.
+- **Policy**: `/etc/hsm-linux-probe/logs-policy.json` (root, 0644; seeded once by the package, the
+  operator's afterwards) bounds what any configuration may do, and the server's configuration can
+  only narrow it:
+
+  ```json
+  { "sinkHosts": [], "readRoots": ["/var/log"], "deletionRoots": ["/var/log/hsm"], "minRetentionSecs": 86400 }
+  ```
+
+  `sinkHosts` are the only hosts a sink may post to (none by default: nothing is shipped until the
+  log store is named); `readRoots` the folders a `file` source may read under; `deletionRoots` the
+  folders delivered files may be deleted under (outside `/var/log/hsm` only when the source also
+  says `deleteOutsideRoot`); `minRetentionSecs` the shortest retention of any source. A policy that
+  is not a root-owned regular file writable by root only, or does not parse, stops the helper
+  from applying or deleting anything. The deletion folders are also the only folders the helper's
+  unit may write: after editing them run `sudo hsm-linux-probe-logs --write-unit-drop-in
+  /etc/systemd/system/hsm-linux-probe-logs.service.d/policy.conf && sudo systemctl daemon-reload &&
+  sudo systemctl restart hsm-linux-probe-logs`.
+- **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
+  a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in
+  [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md)), and the log
+  store's write logins. Never Vector configuration: the helper generates Vector's JSON itself from
+  a fixed set of components (sources `file`, `journald`, `docker_logs`; transforms `remap`, `route`,
+  `filter`; sinks `http` to an `https` host of the policy, logins only as `SECRET[store.<key>]`),
+  refuses VRL that calls a network, environment, secret or file function, and refuses anything else
+  before `vector validate` sees it. Read only when it is a regular file owned by root or `hsm-probe`
+  with no group or other access (opened without following a link or blocking). The probe does not
+  write it yet.
+- **Every 30 s** it applies a changed configuration (ADR-0026 points 15–16): each file is generated,
+  staged and checked with `vector validate --no-environment --resolve-secrets` on the base file plus
+  the staging copy, with a cleared environment, as `hsm-vector`, killed after 60 s; a refused file
+  keeps the last good one and is reported with its version and Vector's error lines only, with
+  anything Vector quoted (VRL, file contents) cut out. A file in effect that the policy no longer
+  allows stops Vector and is removed. The write logins go to `/var/lib/hsm-vector/secrets.json`
+  (`root:hsm-vector` 0640, temp file + rename + folder fsync) and are referenced as
+  `SECRET[store.<key>]`; no message quotes a login.
   `00-base.json` holds the data directory, the `file` secret backend, Vector's API off and a
-  `prometheus_exporter` on `127.0.0.1:59598` (not Vector's default 9598). Then it starts Vector
+  `prometheus_exporter` on `127.0.0.1:59598` (not Vector's default 9598; Vector has no unix-socket
+  exporter, so the helper reads it only after checking that the listener's socket belongs to
+  Vector's main process). Then it starts Vector
   (first files), stops it (no files), or confirms the reload from `vector_reloaded_total` and the
   `config_load`/`reload` component errors; rotated logins alone are reloaded with SIGHUP. A reload
   not confirmed in 30 s (a sink in retry never finishes reloading, direct.md Q1) is followed by a
@@ -1028,15 +1059,20 @@ no child program, so it does not take this on. Capabilities: `CAP_DAC_READ_SEARC
   `O_WRONLY`/`O_RDWR`), the source's sink is the acknowledged files sink (http, acknowledgements on,
   memory buffer that blocks, `retry_strategy: all`; the source reads from the beginning, keeps its
   checkpoints, no `remove_after_secs`, `\n` lines), and no line reaches the source's
-  `max_line_bytes`. Just before the rename it checks that device, inode, size, modification time
-  and ctime are still those of the survey; it then renames the file to a hidden name in the same
-  folder that no source pattern matches (`renameat2(RENAME_NOREPLACE)`), reads the ctime the rename
+  `max_line_bytes`, and it is under a deletion folder of the policy. It opens the file's folder
+  beneath that deletion folder with `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` and works on that
+  folder descriptor only, so a folder swapped for a link meanwhile changes nothing. Just before the
+  rename it checks that device, inode, size, modification time and ctime are still those of the
+  survey; it writes the hidden name to a journal (`/var/lib/hsm-vector/deleting.json`), then
+  renames the file to a hidden name in the same folder that no source pattern matches
+  (`renameat2(RENAME_NOREPLACE)`), reads the ctime the rename
   left, checks again for writers and that device, inode, size, modification time and that ctime
   are unchanged, and unlinks it or renames it back. ctime is what catches a rewrite in place to the
   same length with the modification time put back (`touch -d`); it is never used for the age. A
   change in the same tick of the kernel's timestamp clock as the rename cannot be seen by ctime
-  (a few ms with coarse timestamps). A hidden file left by a stop
-  is renamed back at start. Outside `/var/log/hsm` nothing is deleted unless the source says so.
+  (a few ms with coarse timestamps). A hidden file left by a stop or a crash is renamed back at
+  start from the journal (only when its device and inode match). Outside `/var/log/hsm` nothing is
+  deleted unless the source says so and the policy allows the folder.
   Symlinks, hard-linked files, gzip files, a source whose settings the agent does not recognise,
   and any doubt in the survey (an unreadable folder, a `/proc` scan error, an unreadable checkpoint)
   keep every file concerned.

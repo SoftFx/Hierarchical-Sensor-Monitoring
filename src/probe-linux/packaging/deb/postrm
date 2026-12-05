@@ -20,9 +20,16 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     # reinstall does not send every file still on the host again.
     rm -f /etc/systemd/system/multi-user.target.wants/hsm-vector.service
     rm -f /etc/systemd/system/multi-user.target.wants/hsm-linux-probe-logs.service
+    # Their drop-ins: Vector's Docker socket access, the helper's writable deletion folders.
+    rm -f /etc/systemd/system/hsm-vector.service.d/docker.conf
+    rmdir /etc/systemd/system/hsm-vector.service.d 2>/dev/null || true
+    rm -f /etc/systemd/system/hsm-linux-probe-logs.service.d/policy.conf
+    rmdir /etc/systemd/system/hsm-linux-probe-logs.service.d 2>/dev/null || true
     rm -rf /var/lib/hsm-vector/config /var/lib/hsm-vector/staging /run/hsm-linux-probe-logs
     # applied.json records the configuration just removed.
     rm -f /var/lib/hsm-vector/secrets.json /var/lib/hsm-vector/applied.json
+    # deleting.json (files hidden for a delete the helper did not finish) stays: a reinstall
+    # puts them back under their names.
     # The host configuration the probe handed to the helper carries the write logins too.
     rm -rf /var/lib/hsm-linux-probe/product-logs
 fi
@@ -37,6 +44,8 @@ if [ "$1" = "purge" ]; then
     # leftovers of the conffile era; the access key placed by install.sh is the operator's.
     rm -f /etc/hsm-linux-probe/config.json /etc/hsm-linux-probe/config.json.dpkg-dist \
         /etc/hsm-linux-probe/config.json.dpkg-old /etc/hsm-linux-probe/config.json.dpkg-new
+    # The product logs policy postinst seeded.
+    rm -f /etc/hsm-linux-probe/logs-policy.json
     rmdir /etc/hsm-linux-probe 2>/dev/null || true
 fi
 exit 0

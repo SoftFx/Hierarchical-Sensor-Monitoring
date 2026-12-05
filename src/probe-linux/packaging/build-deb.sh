@@ -25,15 +25,19 @@
 #                                                    /etc/hsm-linux-probe/config.json from it only
 #                                                    when that file is absent, so no upgrade ever
 #                                                    stops at a conffile prompt or touches it)
+#   /usr/share/hsm-linux-probe/logs-policy.example.json (product logs: postinst seeds
+#                                                    /etc/hsm-linux-probe/logs-policy.json from it
+#                                                    when absent; the operator's afterwards)
 #   /usr/lib/hsm-linux-probe/docker-access.sh
-#   /usr/lib/tmpfiles.d/hsm-linux-probe.conf        (ages daily log files out after 30 days)
+#   /usr/lib/tmpfiles.d/hsm-linux-probe.conf       (ages daily log files out after 30 days)
 #   /usr/share/doc/hsm-linux-probe/copyright
 #   /usr/lib/hsm-linux-probe/vector/vector          (product logs, #2040: the Vector release pinned in
 #                                                    src/vector/vector.pin, unmodified - fetched and
 #                                                    checked by fetch-vector.sh)
 #   /usr/share/doc/hsm-linux-probe/vector/          (its LICENSE, NOTICE, LICENSE-3rdparty.csv, licenses/)
 #   /lib/systemd/system/hsm-vector.service          (installed disabled; the logs helper starts it)
-# postinst creates the hsm-probe system user/group and reloads systemd; a fresh install does NOT
+# postinst creates the hsm-probe and hsm-vector system users/groups, /var/lib/hsm-vector
+# (root:hsm-vector 0750), the logs policy and the logs helper's policy.conf drop-in, and reloads systemd; a fresh install does NOT
 # enable or start the unit, an upgrade restarts it if it was running (prerm leaves a /run marker);
 # prerm disables it on remove; postrm purges state/logs.
 #
@@ -101,8 +105,10 @@ VECTOR_DIR="$(bash "$PACKAGING_DIR/fetch-vector.sh" "${VECTOR_WORK_DIR:-/tmp/hsm
 VECTOR="$VECTOR_DIR/bin/vector"
 
 # ADR-0026 point 13: the agent's fingerprint and checkpoint reader against this very binary.
+# insecure-test-sinks lets the tests' sinks post plain HTTP to their receiver on 127.0.0.1; only
+# the test build has it (a helper built with it refuses to run), the packaged binary above does not.
 echo "==> the agent against the bundled Vector (hsm-linux-probe-logs, --include-ignored)"
-HSM_VECTOR_BIN="$VECTOR" cargo test --locked -p hsm-linux-probe-logs -- --include-ignored
+HSM_VECTOR_BIN="$VECTOR" cargo test --locked -p hsm-linux-probe-logs --features insecure-test-sinks -- --include-ignored
 
 # The Depends line below is fixed, so prove the binary needs nothing outside it: every shared
 # library it loads must come from libcurl4t64, libc6, libstdc++6 or libgcc-s1.
@@ -154,6 +160,7 @@ install -m 0644 "$VECTOR_DIR/LICENSE" "$VECTOR_DIR/NOTICE" "$VECTOR_DIR/LICENSE-
     "$ROOT/usr/share/doc/hsm-linux-probe/vector/"
 install -m 0644 "$VECTOR_DIR"/licenses/* "$ROOT/usr/share/doc/hsm-linux-probe/vector/licenses/"
 install -m 0644 "$PACKAGING_DIR/config.example.json" "$ROOT/usr/share/hsm-linux-probe/config.example.json"
+install -m 0644 "$PACKAGING_DIR/logs-policy.example.json" "$ROOT/usr/share/hsm-linux-probe/logs-policy.example.json"
 install -m 0644 "$PACKAGING_DIR/deb/copyright" "$ROOT/usr/share/doc/hsm-linux-probe/copyright"
 install -m 0755 "$PACKAGING_DIR/docker-access.sh" "$ROOT/usr/lib/hsm-linux-probe/docker-access.sh"
 install -m 0644 "$PACKAGING_DIR/hsm-linux-probe.tmpfiles" "$ROOT/usr/lib/tmpfiles.d/hsm-linux-probe.conf"
