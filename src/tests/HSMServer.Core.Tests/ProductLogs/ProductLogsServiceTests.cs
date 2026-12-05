@@ -159,13 +159,25 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
-        // === A rename keeps the old name ===
+        // === A rename of a product with logs in use keeps the old name ===
+
+        // Logs in use: a product type set on the product.
+        private async Task<ProductModel> AddProductWithLogsAsync(ProductLogsService service, Guid? folder = null)
+        {
+            var product = await AddProductAsync(folder);
+            var type = Unique("type").ToLowerInvariant();
+
+            CreateType(service, type);
+            Assert.True(service.SetProductType(product.Id, type, Admin).Success);
+
+            return product;
+        }
 
         [Fact]
         public async Task Rename_KeepsTheOldName_AsALogNameOfTheProduct()
         {
             var service = CreateService();
-            var a = await AddProductAsync();
+            var a = await AddProductWithLogsAsync(service);
             var oldName = a.DisplayName;
             var newName = Unique("renamed");
 
@@ -194,7 +206,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         public async Task Rename_BackToTheOwnFormerName_IsAllowed()
         {
             var service = CreateService();
-            var a = await AddProductAsync();
+            var a = await AddProductWithLogsAsync(service);
             var first = a.DisplayName;
             var second = Unique("renamed");
 
@@ -216,7 +228,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var oldName = Unique("before-downgrade");
 
             // The row as the previous run left it; the product has been renamed since (on a server without the model).
-            _databaseCoreManager.DatabaseCore.PutProductLogs(new ProductLogsEntity { ProductId = a.Id, LastSeenOwnName = oldName, ProductType = null });
+            _databaseCoreManager.DatabaseCore.PutProductLogs(new ProductLogsEntity { ProductId = a.Id, LastSeenOwnName = oldName, ProductType = "gateway" });
 
             var service = CreateService();
 
@@ -224,6 +236,84 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(oldName, entry.Name);
             Assert.Equal(LogNameOrigin.FormerName, entry.Origin);
             Assert.Equal(a.Id, _valuesCache.GetNameHolder(oldName));
+        }
+
+        [Fact]
+        public async Task Load_ARenameMadeWhileTheModelDidNotRun_OfAProductWithoutLogs_KeepsNothing()
+        {
+            var a = await AddProductAsync();
+            var oldName = Unique("before-downgrade");
+
+            _databaseCoreManager.DatabaseCore.PutProductLogs(new ProductLogsEntity { ProductId = a.Id, LastSeenOwnName = oldName, ProductType = null });
+
+            var service = CreateService();
+
+            Assert.Empty(service.GetProduct(a.Id).Value.Model.Names);
+            Assert.Null(_valuesCache.GetNameHolder(oldName));
+        }
+
+        [Fact]
+        public async Task RenameThenDelete_OfAProductWithoutLogs_FreesBothNames_AndLocksNoTenant()
+        {
+            var service = CreateService();
+            var folder = Guid.NewGuid();
+            var a = await AddProductAsync(folder);
+            var oldName = a.DisplayName;
+            var newName = Unique("renamed");
+
+            Assert.True((await RenameAsync(a, newName)).IsOk);
+
+            Assert.Empty(service.GetProduct(a.Id).Value.Model.Names);
+            Assert.Null(_valuesCache.GetNameHolder(oldName));
+            Assert.True(service.SetFolderTenant(folder, new LogTenant(3, 4), Admin).Success);
+
+            await RemoveAsync(a);
+
+            Assert.Null(_valuesCache.GetNameHolder(oldName));
+            Assert.Null(_valuesCache.GetNameHolder(newName));
+            Assert.Empty(service.GetLogNames(orphanedOnly: true));
+            Assert.NotNull(await _valuesCache.AddProductAsync(oldName, Guid.Empty));
+            Assert.NotNull(await _valuesCache.AddProductAsync(newName, Guid.Empty));
+        }
+
+        [Fact]
+        public async Task RenameThenDelete_OfAProductWhoseLogsWereTakenOff_FreesBothNames()
+        {
+            var service = CreateService();
+            var a = await AddProductWithLogsAsync(service);
+            var oldName = a.DisplayName;
+            var newName = Unique("renamed");
+
+            Assert.True(service.SetProductType(a.Id, null, Admin).Success);
+            Assert.True((await RenameAsync(a, newName)).IsOk);
+
+            Assert.Empty(service.GetProduct(a.Id).Value.Model.Names);
+            Assert.Null(_valuesCache.GetNameHolder(oldName));
+
+            await RemoveAsync(a);
+
+            Assert.Null(_valuesCache.GetNameHolder(newName));
+            Assert.NotNull(await _valuesCache.AddProductAsync(oldName, Guid.Empty));
+            Assert.NotNull(await _valuesCache.AddProductAsync(newName, Guid.Empty));
+        }
+
+        [Fact]
+        public async Task RenameThenDelete_OfAProductWithLogs_KeepsBothNamesReserved()
+        {
+            var service = CreateService();
+            var a = await AddProductWithLogsAsync(service);
+            var oldName = a.DisplayName;
+            var newName = Unique("renamed");
+
+            Assert.True((await RenameAsync(a, newName)).IsOk);
+            await RemoveAsync(a);
+
+            var orphaned = service.GetLogNames(orphanedOnly: true);
+            Assert.Contains(orphaned, n => n.Name == oldName && n.Orphaned);
+            Assert.Contains(orphaned, n => n.Name == newName && n.Orphaned);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => _valuesCache.AddProductAsync(oldName, Guid.Empty));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => _valuesCache.AddProductAsync(newName, Guid.Empty));
         }
 
 
@@ -746,6 +836,21 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(ProductLogsOutcome.Conflict, service.DeleteType("gateway", Admin).Outcome);
             Assert.True(service.SetProductType(a.Id, null, Admin).Success);
             Assert.True(service.DeleteType("gateway", Admin).Success);
+        }
+
+        [Fact]
+        public async Task DeleteType_OfDeletedProductsOnly_IsAllowed_AndTheirNamesStayReserved()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var name = a.DisplayName;
+            CreateType(service, "gateway");
+            Assert.True(service.SetProductType(a.Id, "gateway", Admin).Success);
+
+            await RemoveAsync(a);
+
+            Assert.True(service.DeleteType("gateway", Admin).Success);
+            Assert.Contains(service.GetLogNames(orphanedOnly: true), n => n.Name == name && n.Orphaned);
         }
 
         [Fact]
