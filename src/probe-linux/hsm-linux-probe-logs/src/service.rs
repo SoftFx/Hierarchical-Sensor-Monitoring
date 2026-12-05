@@ -6,6 +6,7 @@
 //! the server takes the last source away. Its data directory is never touched.
 
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -97,11 +98,13 @@ pub trait VectorService {
     fn reload(&mut self) -> Result<(), String>;
 }
 
-/// The real one.
+/// The real one, on Linux.
+#[cfg(target_os = "linux")]
 pub struct Systemd {
     pub unit: String,
 }
 
+#[cfg(target_os = "linux")]
 impl Default for Systemd {
     fn default() -> Self {
         Self {
@@ -110,6 +113,7 @@ impl Default for Systemd {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Systemd {
     fn systemctl(&self, args: &[&str]) -> Result<std::process::Output, String> {
         Command::new("systemctl")
@@ -138,6 +142,7 @@ impl Systemd {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl VectorService for Systemd {
     fn unit_state(&mut self, unit: &str) -> Result<Option<UnitState>, String> {
         let output = Command::new("systemctl")

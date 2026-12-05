@@ -49,7 +49,7 @@ pub mod prune;
 #[cfg(feature = "helper")]
 pub mod schema;
 
-#[cfg(all(target_os = "linux", feature = "helper"))]
+#[cfg(feature = "helper")]
 pub mod apply;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod deletion;
@@ -63,7 +63,6 @@ pub mod helper;
 pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod secrets;
-#[cfg(target_os = "linux")]
 pub mod service;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod view;

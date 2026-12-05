@@ -26,88 +26,93 @@
 //!
 //! Vector runs while the applied set has at least one file; a configuration with none stops and
 //! disables it. The data directory (read positions, container buffer) is never touched.
+//!
+//! The algorithm is the same on every host (#2040, part W2): [`Applier`] reaches the host only
+//! through traits — [`Validator`] (`vector validate`), [`VectorService`] (start, stop, reload),
+//! [`MetricsSource`] (the reload check) and [`StateFs`] (where the state is, how it is written and
+//! who owns it). The Linux implementations are `unix` ([`Layout`], [`VectorValidate`]) and
+//! `crate::service::Systemd`; the Windows ones are step 3's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::host_config::{HostConfiguration, Secrets, BASE_FILE};
 use crate::metrics::{MetricsSource, VectorMetrics};
+use crate::platform::PathFlavor;
 use crate::policy::Policy;
 use crate::prune;
 use crate::schema;
-use crate::secrets;
 use crate::service::VectorService;
 use crate::topology::Topology;
 
-/// Where everything is.
-#[derive(Clone, Debug)]
-pub struct Layout {
-    /// `/var/lib/hsm-vector` (`data/` is the Vector unit's `StateDirectory=`).
-    pub state_dir: PathBuf,
-    /// The Vector binary, for `vector validate`.
-    pub vector_bin: PathBuf,
-    /// Vector's own user (uid, gid), when it is not the helper's: the folders and files the
-    /// helper writes are then root's with Vector's group reading them, and the data directory is
-    /// Vector's. `None` in the tests, where Vector runs as the test.
-    pub vector_user: Option<(u32, u32)>,
-}
+#[cfg(target_os = "linux")]
+mod unix;
+#[cfg(target_os = "linux")]
+pub use unix::{base_file, Layout, VectorValidate};
 
-impl Layout {
-    pub fn config_dir(&self) -> PathBuf {
-        self.state_dir.join("config")
+/// The state of the host the helper runs on, when nothing else is named.
+#[cfg(target_os = "linux")]
+pub type HostState = Layout;
+/// No state implementation on this host yet (#2040, part W2 step 3 adds Windows').
+#[cfg(not(target_os = "linux"))]
+pub type HostState = ();
+
+/// Where the helper keeps Vector's configuration and state, and how it writes there: the host's
+/// part of applying. Below [`StateFs::state_dir`]: `config/` (Vector's watched folder),
+/// `staging/` (where every change is validated first), `shared/` (what Vector reads besides its
+/// configuration: the logins, the metrics endpoint), `data/` (Vector's own) and `applied.json`.
+/// Every write is atomic: a reader sees the old file or the new one, never a part.
+pub trait StateFs {
+    fn state_dir(&self) -> &Path;
+    fn config_dir(&self) -> PathBuf {
+        self.state_dir().join("config")
     }
-    pub fn staging_dir(&self) -> PathBuf {
-        self.state_dir.join("staging")
+    fn staging_dir(&self) -> PathBuf {
+        self.state_dir().join("staging")
     }
-    pub fn data_dir(&self) -> PathBuf {
-        self.state_dir.join("data")
-    }
-    /// What Vector's unit sees of the helper's state besides its configuration: the logins and
-    /// the metrics socket. The rest of the state folder (staging, `applied.json`, the deletion
-    /// journal) is not in its view.
-    pub fn shared_dir(&self) -> PathBuf {
-        self.state_dir.join("shared")
-    }
-    pub fn secrets_file(&self) -> PathBuf {
-        self.shared_dir().join("secrets.json")
-    }
-    /// What was applied, with the version of each file.
-    pub fn applied_file(&self) -> PathBuf {
-        self.state_dir.join("applied.json")
-    }
-    /// The helper listens here; Vector sends its metrics to it (`crate::metrics`).
-    pub fn metrics_socket(&self) -> PathBuf {
-        self.shared_dir().join("metrics.sock")
-    }
-    /// The state folder and the folder shared with Vector, root's with Vector's group reading
-    /// them: before the helper listens on the metrics socket.
-    pub fn prepare_shared(&self) -> Result<(), String> {
-        own_dir(&self.state_dir, self.group())?;
-        own_dir(&self.shared_dir(), self.group())
-    }
+    /// The set being validated, beside the staging base file and logins.
     fn staging_set(&self) -> PathBuf {
         self.staging_dir().join("set")
     }
-    fn group(&self) -> Option<u32> {
-        self.vector_user.map(|(_, gid)| gid)
+    fn data_dir(&self) -> PathBuf {
+        self.state_dir().join("data")
     }
+    fn shared_dir(&self) -> PathBuf {
+        self.state_dir().join("shared")
+    }
+    fn secrets_file(&self) -> PathBuf {
+        self.shared_dir().join("secrets.json")
+    }
+    fn applied_file(&self) -> PathBuf {
+        self.state_dir().join("applied.json")
+    }
+    /// The base file, its secret backend reading `secrets_file` (the live logins or the staged
+    /// ones), its internal metrics going where the host's [`MetricsSource`] reads them.
+    fn base_file(&self, secrets_file: &Path) -> String;
+    /// A folder only the helper writes, which Vector may read.
+    fn own_dir(&self, path: &Path) -> Result<(), String>;
+    /// Vector's data directory: created when missing, never changed once there.
+    fn prepare_data_dir(&self, path: &Path) -> Result<(), String>;
+    /// A file Vector reads (its configuration) and may not change.
+    fn write_shared(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()>;
+    /// The logins, for Vector's `file` secret backend.
+    fn write_secrets(&self, path: &Path, secrets: &Secrets) -> std::io::Result<()>;
+    /// A file only the helper reads.
+    fn write_private(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()>;
 }
 
-/// The base file. `secrets_file` differs between the live copy and the staging copy, so the
-/// staging check resolves the logins being applied.
-pub fn base_file(layout: &Layout, secrets_file: &Path) -> String {
+/// The base file of every host: the data directory, the API off, the `file` secret backend over
+/// `secrets_file`, and Vector's internal metrics (the series the helper reads) into
+/// `metrics_sink`, the host's way to the helper (its input is `hsm_metric_series`).
+pub fn base_file_with(data_dir: &Path, secrets_file: &Path, metrics_sink: Value) -> String {
     let base = json!({
-        "data_dir": layout.data_dir(),
+        "data_dir": data_dir,
         "api": {"enabled": false},
         "secret": {
             "store": {"type": "file", "path": secrets_file}
@@ -129,18 +134,7 @@ pub fn base_file(layout: &Layout, secrets_file: &Path) -> String {
             }
         },
         "sinks": {
-            // To the helper's socket: no TCP port another user could take first. Dropped, not
-            // queued, while the helper does not listen.
-            "hsm_metrics": {
-                "type": "socket",
-                "inputs": ["hsm_metric_series"],
-                "mode": "unix",
-                "path": layout.metrics_socket(),
-                "encoding": {"codec": "json"},
-                "framing": {"method": "newline_delimited"},
-                "healthcheck": {"enabled": false},
-                "buffer": {"type": "memory", "max_events": 1000, "when_full": "drop_newest"}
-            }
+            "hsm_metrics": metrics_sink
         }
     });
     let mut text = serde_json::to_string_pretty(&base).unwrap_or_default();
@@ -152,95 +146,6 @@ pub fn base_file(layout: &Layout, secrets_file: &Path) -> String {
 pub trait Validator {
     /// `Err(reason)` when Vector refuses the set.
     fn validate(&mut self, files: &[PathBuf]) -> Result<(), String>;
-}
-
-/// The bundled Vector's `validate`, with an empty environment (nothing in the helper's
-/// environment, `VECTOR_*`, changes what it checks), as the given user (`hsm-vector-validate`,
-/// a uid of its own so the running Vector cannot reach it through `/proc/<pid>/root`), and
-/// killed with its process group when it does not finish within `timeout`.
-pub struct VectorValidate {
-    pub binary: PathBuf,
-    /// (uid, gid) to run it as.
-    pub run_as: Option<(u32, u32)>,
-    pub timeout: Duration,
-}
-
-impl VectorValidate {
-    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-}
-
-/// Read a pipe to its end on a thread, keeping the first `limit` bytes (the rest is read and
-/// dropped, so the child never blocks on a full pipe).
-fn drain<R: Read + Send + 'static>(pipe: Option<R>, limit: u64) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut kept = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = (&mut pipe).take(limit).read_to_end(&mut kept);
-            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-        }
-        kept
-    })
-}
-
-impl Validator for VectorValidate {
-    fn validate(&mut self, files: &[PathBuf]) -> Result<(), String> {
-        let mut command = Command::new(&self.binary);
-        command
-            .args(["validate", "--no-environment", "--resolve-secrets"])
-            .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Its own process group, so a kill takes anything it started too.
-            .process_group(0);
-        if let Some((uid, gid)) = self.run_as {
-            // std drops the supplementary groups (setgroups(0)) before it changes the ids.
-            command.uid(uid).gid(gid);
-        }
-        for file in files {
-            command.arg("--config-json").arg(file);
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("cannot run {}: {error}", self.binary.display()))?;
-        let stdout = drain(child.stdout.take(), 1 << 20);
-        let stderr = drain(child.stderr.take(), 1 << 20);
-        let deadline = Instant::now() + self.timeout;
-        let kill = |child: &mut std::process::Child| {
-            if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-                // SAFETY: kill(2) on the process group of our own child.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        };
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() >= deadline => {
-                    kill(&mut child);
-                    break None;
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(20)),
-                Err(error) => {
-                    kill(&mut child);
-                    return Err(format!("cannot wait for vector validate: {error}"));
-                }
-            }
-        };
-        let mut text = String::from_utf8_lossy(&stdout.join().unwrap_or_default()).into_owned();
-        text.push('\n');
-        text.push_str(&String::from_utf8_lossy(&stderr.join().unwrap_or_default()));
-        match status {
-            None => Err(format!(
-                "vector validate did not finish within {} s and was killed",
-                self.timeout.as_secs()
-            )),
-            Some(status) if status.success() => Ok(()),
-            Some(status) => Err(summary(&text, status.code())),
-        }
-    }
 }
 
 /// What `vector validate` said, without anything it quoted: only its error lines (`x ...` and
@@ -416,44 +321,16 @@ impl Default for Timeouts {
 }
 
 /// Applies host configurations.
-pub struct Applier<V, S, M> {
-    pub layout: Layout,
+pub struct Applier<V, S, M, L = HostState> {
+    pub layout: L,
     pub validator: V,
     pub service: S,
     pub metrics: M,
     pub timeouts: Timeouts,
 }
 
-fn io_error(what: &str, path: &Path, error: std::io::Error) -> String {
+pub(crate) fn io_error(what: &str, path: &Path, error: std::io::Error) -> String {
     format!("cannot {what} {}: {error}", path.display())
-}
-
-/// A folder only its owner (root) writes: 0700, or 0750 with Vector's group reading it.
-fn own_dir(path: &Path, group: Option<u32>) -> Result<(), String> {
-    fs::create_dir_all(path).map_err(|error| io_error("create", path, error))?;
-    if let Some(group) = group {
-        std::os::unix::fs::chown(path, None, Some(group))
-            .map_err(|error| io_error("chown", path, error))?;
-    }
-    let mode = if group.is_some() { 0o750 } else { 0o700 };
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|error| io_error("chmod", path, error))
-}
-
-/// Vector's data directory: Vector's own (its unit's `StateDirectory=` makes it so); created here
-/// only when missing, and never changed once there.
-fn data_dir(path: &Path, user: Option<(u32, u32)>) -> Result<(), String> {
-    let Some((uid, gid)) = user else {
-        return own_dir(path, None);
-    };
-    if fs::symlink_metadata(path).is_ok() {
-        return Ok(());
-    }
-    fs::create_dir(path).map_err(|error| io_error("create", path, error))?;
-    std::os::unix::fs::chown(path, Some(uid), Some(gid))
-        .map_err(|error| io_error("chown", path, error))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|error| io_error("chmod", path, error))
 }
 
 /// The `*.json` files of a folder but the base file: name -> text.
@@ -505,7 +382,7 @@ fn redact(message: &str, secrets: &Secrets) -> String {
     redacted
 }
 
-impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
+impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Applier<V, S, M, L> {
     /// The file sources and sinks in effect now, from the files in the watched folder.
     pub fn topology_in_effect(&self) -> Result<Topology, String> {
         let config = self.layout.config_dir();
@@ -537,7 +414,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
     fn stage(&self, name: &str, text: Option<&str>) -> Result<(), String> {
         let path = self.layout.staging_set().join(name);
         match text {
-            Some(text) => secrets::write_for(&path, text.as_bytes(), self.layout.group())
+            Some(text) => self
+                .layout
+                .write_shared(&path, text.as_bytes())
                 .map_err(|error| io_error("write", &path, error)),
             None => match fs::remove_file(&path) {
                 Ok(()) => Ok(()),
@@ -579,24 +458,23 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
         report: &mut ApplyReport,
     ) -> Result<(), String> {
         let layout = self.layout.clone();
-        let group = layout.group();
         for dir in [
-            layout.state_dir.clone(),
+            layout.state_dir().to_path_buf(),
             layout.shared_dir(),
             layout.config_dir(),
             layout.staging_dir(),
             layout.staging_set(),
         ] {
-            own_dir(&dir, group)?;
+            layout.own_dir(&dir)?;
         }
-        data_dir(&layout.data_dir(), layout.vector_user)?;
+        layout.prepare_data_dir(&layout.data_dir())?;
         let applied = AppliedState::read(&layout.applied_file());
         let mut current = read_set(&layout.config_dir())?;
         let current_secrets = fs::read(layout.secrets_file())
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .map(Secrets);
-        let live_base = base_file(&layout, &layout.secrets_file());
+        let live_base = layout.base_file(&layout.secrets_file());
         let base_changed = fs::read_to_string(layout.config_dir().join(BASE_FILE))
             .ok()
             .as_deref()
@@ -634,14 +512,15 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
 
         // Staging: the base pointing at the staged logins, the logins, the set in effect.
         let staged_secrets = layout.staging_dir().join("secrets.json");
-        secrets::write(&staged_secrets, &desired.secrets, group)
+        layout
+            .write_secrets(&staged_secrets, &desired.secrets)
             .map_err(|error| io_error("write", &staged_secrets, error))?;
-        secrets::write_for(
-            &layout.staging_dir().join(BASE_FILE),
-            base_file(&layout, &staged_secrets).as_bytes(),
-            group,
-        )
-        .map_err(|error| io_error("write", &layout.staging_dir().join(BASE_FILE), error))?;
+        layout
+            .write_shared(
+                &layout.staging_dir().join(BASE_FILE),
+                layout.base_file(&staged_secrets).as_bytes(),
+            )
+            .map_err(|error| io_error("write", &layout.staging_dir().join(BASE_FILE), error))?;
         for name in read_set(&layout.staging_set())?.into_keys() {
             self.stage(&name, None)?;
         }
@@ -888,12 +767,14 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
         let before = self.metrics.scrape().ok();
         let was_active = self.service.is_active()?;
         if secrets_written {
-            secrets::write(&layout.secrets_file(), &desired.secrets, group)
+            layout
+                .write_secrets(&layout.secrets_file(), &desired.secrets)
                 .map_err(|error| io_error("write", &layout.secrets_file(), error))?;
         }
         if base_changed {
             let path = layout.config_dir().join(BASE_FILE);
-            secrets::write_for(&path, live_base.as_bytes(), group)
+            layout
+                .write_shared(&path, live_base.as_bytes())
                 .map_err(|error| io_error("write", &path, error))?;
         }
         self.write_set(&current, &candidate)?;
@@ -909,90 +790,92 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
             state.files.insert(name.clone(), version);
         }
         let save_state = |state: &AppliedState| {
-            secrets::write_private(
-                &layout.applied_file(),
-                serde_json::to_string_pretty(state)
-                    .unwrap_or_default()
-                    .as_bytes(),
-            )
-            .map_err(|error| io_error("write", &layout.applied_file(), error))
+            layout
+                .write_private(
+                    &layout.applied_file(),
+                    serde_json::to_string_pretty(state)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                )
+                .map_err(|error| io_error("write", &layout.applied_file(), error))
         };
         save_state(&state)?;
 
         // Vector.
         let should_run = !candidate.is_empty();
-        report.vector = if !should_run {
-            if was_active {
-                self.service.disable_and_stop()?;
-                VectorOutcome::Stopped
-            } else if stopped_for_policy {
-                VectorOutcome::Stopped
-            } else {
-                VectorOutcome::Unchanged
-            }
-        } else if !was_active {
-            self.metrics.forget();
-            self.service.enable_and_start()?;
-            match self.wait_up() {
-                Ok(()) => VectorOutcome::Started,
-                Err(reason) => VectorOutcome::Failed { reason },
-            }
-        } else if files_changed || base_changed || secrets_written {
-            if !files_changed && !base_changed {
-                // Only the logins: the folder watch does not see them.
-                self.service.reload()?;
-            }
-            // (why it failed, whether Vector is down and needs a restart after the rollback)
-            let failure = match self.confirm_reload(before) {
-                Reload::Confirmed => None,
-                // Vector keeps running what it had: put the files back to match it.
-                Reload::Refused(reason) => Some((reason, false)),
-                Reload::Unconfirmed(reason) => {
-                    self.metrics.forget();
-                    self.service.restart()?;
-                    match self.wait_up() {
-                        Ok(()) => {
-                            report.vector = VectorOutcome::Restarted;
-                            None
-                        }
-                        Err(down) => Some((format!("{reason}; restarted: {down}"), true)),
-                    }
+        report.vector =
+            if !should_run {
+                if was_active {
+                    self.service.disable_and_stop()?;
+                    VectorOutcome::Stopped
+                } else if stopped_for_policy {
+                    VectorOutcome::Stopped
+                } else {
+                    VectorOutcome::Unchanged
                 }
-            };
-            match failure {
-                None if report.vector == VectorOutcome::Restarted => VectorOutcome::Restarted,
-                None => VectorOutcome::Reloaded,
-                Some((reason, down)) => {
-                    // Back to the last good files and logins.
-                    self.write_set(&candidate, &current)?;
-                    if secrets_written {
-                        if let Some(old) = &current_secrets {
-                            secrets::write(&layout.secrets_file(), old, group).map_err(
-                                |error| io_error("write", &layout.secrets_file(), error),
-                            )?;
-                        }
-                        report.secrets = Some(Err(reason.clone()));
-                    }
-                    state.files = current
-                        .keys()
-                        .map(|name| (name.clone(), version_of(name).unwrap_or_default()))
-                        .collect();
-                    state.version.clone_from(&applied.version);
-                    save_state(&state)?;
-                    if down {
+            } else if !was_active {
+                self.metrics.forget();
+                self.service.enable_and_start()?;
+                match self.wait_up() {
+                    Ok(()) => VectorOutcome::Started,
+                    Err(reason) => VectorOutcome::Failed { reason },
+                }
+            } else if files_changed || base_changed || secrets_written {
+                if !files_changed && !base_changed {
+                    // Only the logins: the folder watch does not see them.
+                    self.service.reload()?;
+                }
+                // (why it failed, whether Vector is down and needs a restart after the rollback)
+                let failure = match self.confirm_reload(before) {
+                    Reload::Confirmed => None,
+                    // Vector keeps running what it had: put the files back to match it.
+                    Reload::Refused(reason) => Some((reason, false)),
+                    Reload::Unconfirmed(reason) => {
                         self.metrics.forget();
                         self.service.restart()?;
-                        let _ = self.wait_up();
-                    } else if secrets_written {
-                        self.service.reload()?;
+                        match self.wait_up() {
+                            Ok(()) => {
+                                report.vector = VectorOutcome::Restarted;
+                                None
+                            }
+                            Err(down) => Some((format!("{reason}; restarted: {down}"), true)),
+                        }
                     }
-                    mark_rolled_back(report, &current, &candidate, &reason);
-                    VectorOutcome::RolledBack { reason }
+                };
+                match failure {
+                    None if report.vector == VectorOutcome::Restarted => VectorOutcome::Restarted,
+                    None => VectorOutcome::Reloaded,
+                    Some((reason, down)) => {
+                        // Back to the last good files and logins.
+                        self.write_set(&candidate, &current)?;
+                        if secrets_written {
+                            if let Some(old) = &current_secrets {
+                                layout.write_secrets(&layout.secrets_file(), old).map_err(
+                                    |error| io_error("write", &layout.secrets_file(), error),
+                                )?;
+                            }
+                            report.secrets = Some(Err(reason.clone()));
+                        }
+                        state.files = current
+                            .keys()
+                            .map(|name| (name.clone(), version_of(name).unwrap_or_default()))
+                            .collect();
+                        state.version.clone_from(&applied.version);
+                        save_state(&state)?;
+                        if down {
+                            self.metrics.forget();
+                            self.service.restart()?;
+                            let _ = self.wait_up();
+                        } else if secrets_written {
+                            self.service.reload()?;
+                        }
+                        mark_rolled_back(report, &current, &candidate, &reason);
+                        VectorOutcome::RolledBack { reason }
+                    }
                 }
-            }
-        } else {
-            VectorOutcome::Unchanged
-        };
+            } else {
+                VectorOutcome::Unchanged
+            };
         Ok(())
     }
 
@@ -1007,7 +890,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
         for (name, text) in to {
             if from.get(name) != Some(text) {
                 let path = config.join(name);
-                secrets::write_for(&path, text.as_bytes(), self.layout.group())
+                self.layout
+                    .write_shared(&path, text.as_bytes())
                     .map_err(|error| io_error("write", &path, error))?;
             }
         }
@@ -1116,12 +1000,21 @@ fn sources_of(desired: &HostConfiguration) -> BTreeMap<String, String> {
     out
 }
 
-/// What the deletion rule needs of every `file` source of the configuration's specs that parse.
+/// What the deletion rule needs of every `file` source of the configuration's specs that parse
+/// (a Linux host's).
 pub fn policies_of(desired: &HostConfiguration) -> Vec<crate::host_config::SourcePolicy> {
+    policies_for(desired, PathFlavor::Posix)
+}
+
+/// [`policies_of`] for a host of `flavor`, which reads the specs its own way.
+pub fn policies_for(
+    desired: &HostConfiguration,
+    flavor: PathFlavor,
+) -> Vec<crate::host_config::SourcePolicy> {
     desired
         .files
         .iter()
-        .filter_map(|file| schema::FileSpec::parse(&file.spec).ok())
+        .filter_map(|file| schema::FileSpec::parse_for(&file.spec, flavor).ok())
         .flat_map(|spec| spec.policies())
         .collect()
 }
