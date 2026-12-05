@@ -10,7 +10,8 @@ namespace HSMServer.Core.ProductLogs.Host
     /// sends (<see cref="HostConfigurationSchema"/>). Only what names one file in one way is taken: a drive-letter path,
     /// never UNC or a device path (<c>\\server\share</c>, <c>\\?\</c>, <c>\\.\</c>), no alternate data stream (a <c>:</c>
     /// other than the drive's), no part that Windows rewrites (trailing dots or spaces), no 8.3 short name (<c>PROGRA~1</c>,
-    /// another spelling of a long name the agent's policy would compare by prefix), no reserved device name.
+    /// another spelling of a long name the agent's policy would compare by prefix), no reserved device name; and, as all
+    /// the host configuration's text, printable ASCII only and no <c>{{</c> (non-ASCII folder names are not supported yet).
     /// </summary>
     public static partial class WindowsPaths
     {
@@ -100,6 +101,10 @@ namespace HSMServer.Core.ProductLogs.Host
 
             if (part.Contains(':'))
                 return $"the part '{part}' names an alternate data stream (':' only after the drive letter)";
+
+            // The host configuration carries printable ASCII only and no template (HostConfigurationSchema.Plain).
+            if (HostConfigurationSchema.CheckPlainName(part) is { } notPlain)
+                return $"the part '{part}': {notPlain}";
 
             if (!mask && part.IndexOfAny(Wildcards) >= 0)
                 return "no wildcard in a folder";

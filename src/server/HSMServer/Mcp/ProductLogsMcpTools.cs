@@ -75,7 +75,7 @@ namespace HSMServer.Mcp
             McpToolErrors.Unwrap(_service.GetHostRules(productId, User));
 
         [McpServerTool(Name = "get_product_log_hosts", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("Gets the host configuration of the product's agents (state, version, files, what became of each source; no write logins), the keys that fetched it since the server started, and the version each host reports as applied or refused." + Admin)]
+        [Description("Gets the host configurations of the product's agents, one per platform (linux, windows) in platforms[], each with its state, version, files and what became of each source (no write logins); the keys that fetched one since the server started, with the platform they fetched; and, per host and platform, the version it reports as applied or refused." + Admin)]
         public ProductLogHostsDto GetProductLogHosts([Description("Root product id.")] Guid productId) =>
             McpToolErrors.Unwrap(_service.GetHosts(productId, User));
 

@@ -1,4 +1,5 @@
 using HSMServer.Core.ProductLogs;
+using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Core.ProductLogs.Vrl;
 using System;
 using System.Collections.Generic;
@@ -198,7 +199,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.False(errors.Any, $"{path}: {errors}");
         }
 
-        // The masks of a Windows folder, and of the conventional root (read by Windows agents too).
+        // The masks of a Windows folder (the conventional root's are not: Linux agents read it too).
         [Theory]
         [InlineData(@"app.log:secret")]              // an alternate data stream
         [InlineData(@"*.")]                          // a trailing dot
@@ -213,7 +214,6 @@ namespace HSMServer.Core.Tests.ProductLogs
             foreach (var source in new[]
                      {
                          new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = @"C:\Logs", Include = [mask] },
-                         new LogSource { Id = LogSource.ConventionRootId, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention, Include = [mask] },
                          new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = @"C:\Logs", Include = ["*.log"], Exclude = [mask] },
                      })
             {
@@ -238,6 +238,183 @@ namespace HSMServer.Core.Tests.ProductLogs
                 ofType: false, errors);
 
             Assert.False(errors.Any, errors.ToString());
+        }
+
+        // The host configuration carries printable ASCII only, and no '{{' (a template): a folder or mask with either would
+        // be saved and then skipped on every host, so it is refused when saved.
+        [Theory]
+        [InlineData(@"D:\Données\App", true)]
+        [InlineData(@"C:\Логи\Service", true)]
+        [InlineData("/var/log/données", true)]
+        [InlineData("/var/log/{{app}}", false)]
+        [InlineData("/var/log/a{{b", false)]
+        public void ANonAsciiOrTemplatedFolder_IsRefused(string path, bool nonAscii)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = path, Include = ["*.log"] }],
+                ofType: false, errors);
+
+            Assert.True(errors.ToDictionary().TryGetValue("sources[0].path", out var messages), $"{path}: {errors}");
+
+            if (nonAscii)
+                Assert.Contains("not supported yet", messages.Single());
+        }
+
+        [Theory]
+        [InlineData(@"C:\Logs", "include", "données.log")]
+        [InlineData(@"C:\Logs", "exclude", "{{x}}.log")]
+        [InlineData("/var/log/app", "include", "données.log")]
+        [InlineData("/var/log/app", "exclude", "a{{b}}.log")]
+        [InlineData(null, "include", "app/main/données.log")]
+        [InlineData(null, "exclude", "{{x}}.log")]
+        public void ANonAsciiOrTemplatedMask_IsRefused(string path, string field, string mask)
+        {
+            var source = path is null
+                ? new LogSource { Id = LogSource.ConventionRootId, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention }
+                : new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = path, Include = ["*.log"] };
+
+            source = field == "include" ? source with { Include = [mask] } : source with { Exclude = [mask] };
+
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([source], ofType: false, errors);
+
+            Assert.True(errors.ToDictionary().ContainsKey($"sources[0].{field}"), $"{mask} under {path ?? "the conventional root"}: {errors}");
+        }
+
+        // The Linux pattern is the folder and the mask joined by '/': an empty part inside the folder is refused by the helper.
+        [Fact]
+        public void ALinuxFolderWithAnEmptyPart_IsRefused()
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var//log", Include = ["*.log"] }],
+                ofType: false, errors);
+
+            Assert.True(errors.ToDictionary().ContainsKey("sources[0].path"), errors.ToString());
+        }
+
+        // A Windows agent takes the application and the log of a conventional-root file from the two parts before its name,
+        // so the conventional root's include names <application>/<log>/<file>: three parts, no '**'.
+        [Theory]
+        [InlineData("*.log", false)]
+        [InlineData("*/*.log", false)]
+        [InlineData("app/**/*.log", false)]
+        [InlineData("**/*.log", false)]
+        [InlineData("a/b/c/*.log", false)]
+        [InlineData("*/*/**", false)]
+        [InlineData("*/*/*", true)]
+        [InlineData("app/main/*.log", true)]
+        [InlineData(@"app\main\*.log", true)]
+        public void AConventionalRootInclude_NamesTheApplicationTheLogAndTheFile(string mask, bool accepted)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Id = LogSource.ConventionRootId, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention, Include = [mask] }],
+                ofType: false, errors);
+
+            Assert.Equal(accepted, !errors.ToDictionary().ContainsKey("sources[0].include"));
+        }
+
+        // Only that shape and the configuration's own text rules: the conventional root is read by Linux agents too, where a
+        // name Windows refuses (a device name, a short name, a trailing dot) is a plain name. An exclude names no shape.
+        [Theory]
+        [InlineData("include", "app/main/con.log")]
+        [InlineData("include", "app/main/log~1.txt")]
+        [InlineData("include", "app/main/x.")]
+        [InlineData("include", "app/main/a<b.log")]
+        [InlineData("exclude", "*.gz")]
+        [InlineData("exclude", "app/**/*.tmp")]
+        [InlineData("exclude", "aux")]
+        public void AConventionalRootMask_IsNotCheckedAsAWindowsOne(string field, string mask)
+        {
+            var source = new LogSource { Id = LogSource.ConventionRootId, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention };
+            source = field == "include" ? source with { Include = [mask] } : source with { Exclude = [mask] };
+
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([source], ofType: false, errors);
+
+            Assert.False(errors.Any, $"{mask}: {errors}");
+        }
+
+        // What the validator takes, the composer takes (review of PR #2059): every folder and mask of the corpus that is saved
+        // is composed for the agents that read it, never skipped there for its text. The one documented exception: a
+        // conventional-root mask Windows does not take as one file in one way is skipped on Windows only (feature.md,
+        // Known issues), since the conventional root is shared with Linux agents.
+        private static readonly string[] CorpusFolders =
+        [
+            "/var/log/app", "/var/log/app/", "/", "/var/log/a b", "/var/log/app~1", "/var/log/a\\b", "/var/log/a[b]", "/var//log",
+            "/var/log/données", "/var/log/{{x}}", "/var/log/a{b", "/var/log/SECRET[a.b]",
+            @"C:\Logs\App", @"C:\Logs\App\", @"C:\", "d:/logs/app", @"C:\Program Files\App", @"C:\Logs\a{b", @"C:\Logs\{{x}}",
+            @"D:\Données\App", @"C:\Логи\Service", @"C:\Logs\SECRET[a.b]", @"C:\Logs\CON", @"\\server\share",
+        ];
+
+        private static readonly string[] CorpusMasks =
+        [
+            "*.log", "archive/*.txt", @"archive\*.txt", "**/*.log", "*/*/*", "app/main/*.log", @"app\main\*.log", "app/**/*.log",
+            "a{b,c}.log", "[ab].log", "a b.log", "con.log", "log~1.txt", "app.", "app/main/con.log", "app/main/x.",
+            "données.log", "*.lög", "{{x}}.log", "app/main/{{x}}", "SECRET[a.b].log", "a<b.log", "a:b.log", ".*.log", "",
+        ];
+
+        [Fact]
+        public void EveryFolderAndMaskTheValidatorAccepts_IsComposedForTheAgentsThatReadIt()
+        {
+            var accepted = 0;
+            var failures = new List<string>();
+
+            foreach (var path in CorpusFolders.Append(null))
+                foreach (var mask in CorpusMasks)
+                    foreach (var asExclude in new[] { false, true })
+                    {
+                        var convention = path is null;
+                        var source = convention
+                            ? new LogSource { Id = LogSource.ConventionRootId, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention }
+                            : new LogSource { Id = "folder", Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = path, Include = ["*.log"] };
+
+                        source = asExclude ? source with { Exclude = [mask] } : source with { Include = [mask] };
+
+                        var errors = new ProductLogsValidator.Errors();
+                        var normalized = ProductLogsValidator.NormalizeSources([source], ofType: false, errors);
+
+                        if (errors.Any)
+                            continue;
+
+                        accepted++;
+
+                        var input = HostConfigurationComposerTests.Input(own: convention ? [] : normalized);
+
+                        if (convention)
+                            input = input with
+                            {
+                                Sources = [.. input.Sources.Select(s => s.Source.Id == LogSource.ConventionRootId ? s with { Source = normalized[0] } : s)],
+                            };
+
+                        var windowsFolder = !convention && WindowsPaths.LooksLikeWindows(path);
+
+                        foreach (var platform in HostPlatforms.All)
+                        {
+                            if (!convention && windowsFolder != (platform == HostPlatform.Windows))
+                                continue;
+
+                            // The documented exception: Windows rules on a conventional-root mask are not enforced on save.
+                            if (convention && platform == HostPlatform.Windows && WindowsPaths.CheckMask(mask) is not null)
+                                continue;
+
+                            var composition = HostConfigurationComposer.Compose(input, HostConfigurationComposerTests.Store(), HostConfigurationComposerTests.Secrets(),
+                                HostConfigurationComposerTests.VersionKey, platform);
+                            var entry = composition.Sources.Single(s => s.SourceId == normalized[0].Id);
+
+                            if (entry.Skipped is not null)
+                                failures.Add($"{(asExclude ? "exclude" : "include")} '{mask}' under {path ?? "the conventional root"} on {platform}: {entry.Skipped}");
+                        }
+                    }
+
+            Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+
+            // The corpus is not refused wholesale: most of it is saved, so the property says something.
+            Assert.True(accepted > 200, $"{accepted} accepted");
         }
 
         // An event filter is plain XPath over the source's own channels: an XML QueryList names channels of its own.
@@ -270,6 +447,18 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             Assert.True(filter.Length > 4096);
             Assert.True(errors.ToDictionary().ContainsKey("sources[0].eventFilter"), errors.ToString());
+        }
+
+        // CheckEventQuery refuses SECRET[ too: the administrator reads the problem once.
+        [Fact]
+        public void ASecretReferenceInAnEventFilter_IsReportedOnce()
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Application = "w", Log = "e", Channels = ["Application"], EventFilter = "*[EventData[Data='SECRET[a.b]']]" }],
+                ofType: false, errors);
+
+            Assert.Equal([ProductLogsValidator.SecretReferenceProblem], errors.ToDictionary()["sources[0].eventFilter"]);
         }
 
         [Theory]

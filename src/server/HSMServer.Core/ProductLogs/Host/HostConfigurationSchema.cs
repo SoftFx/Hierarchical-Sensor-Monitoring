@@ -642,6 +642,17 @@ namespace HSMServer.Core.ProductLogs.Host
             return null;
         }
 
+        /// <summary>
+        /// What <see cref="Plain"/> refuses in a folder or a mask besides its length and <c>SECRET[</c> (which the validator
+        /// reports itself): a character outside printable ASCII, or <c>{{</c>. Null when there is none. The validator refuses
+        /// the same when a source is saved, so a saved folder is never skipped for its text.
+        /// </summary>
+        public static string CheckPlainName(string text) =>
+            text is null ? null :
+            text.Any(c => c < 0x20 || c >= 0x7f) ? "non-ASCII folder and file names are not supported yet (printable ASCII only)" :
+            text.Contains("{{", StringComparison.Ordinal) ? "no '{{' (the configuration reads it as a template)" :
+            null;
+
         // A one-line text: printable ASCII, no SECRET[, no template.
         private static string Plain(string what, string text, int limit)
         {

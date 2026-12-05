@@ -75,6 +75,13 @@ namespace HSMServer.Core.ProductLogs.Host
         private const string ConventionInclude = "*/*/*";
         private const string WindowsConventionInclude = @"*\*\*";
 
+        /// <summary>
+        /// Whether an include mask of the conventional root names <c>&lt;application&gt;/&lt;log&gt;/&lt;file&gt;</c>: three
+        /// parts, none of them <c>**</c>. A Windows agent's stamp takes the application and the log from the two parts before
+        /// the file name, so the Windows composition skips the root otherwise; the validator refuses it when it is saved.
+        /// </summary>
+        public static bool IsConventionalRootInclude(string mask) => mask.Split('\\', '/') is { Length: 3 } parts && !parts.Contains("**");
+
         // What a cut event keeps besides its message (point 9).
         private static readonly string[] KeptFields =
             ["timestamp", "file", "product", "product_type", "host", "application", "log",
@@ -338,7 +345,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
                     // The stamp takes the application and the log from the two parts before the file name, so a mask of the
                     // conventional root names exactly <application>\<log>\<file>.
-                    if (convention && include.Any(m => m.Split('\\', '/') is var parts && (parts.Length != 3 || parts.Contains("**"))))
+                    if (convention && !include.All(IsConventionalRootInclude))
                         return (null, "A mask of the conventional root on Windows names <application>\\<log>\\<file> (three parts, no '**'): " +
                                       "the Windows agent takes the application and the log from the last parts of the path.");
 
