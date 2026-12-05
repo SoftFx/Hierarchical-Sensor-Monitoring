@@ -63,6 +63,7 @@ All under `api/v1`, `ProductLogsApiController`, administrators only on every act
 | `PUT products/{id}/logs/sources` | `set_product_log_sources` | `{sources, disabledTypeSourceIds}`; kinds `folder`, `windowsEventLog`, `journal`, `containers` |
 | `GET products/{id}/logs/hostRules` | `get_product_log_host_rules` | `{productId, revision, transforms}`: the Vector transforms of the masking, parsing and class-routing stages |
 | `GET products/{id}/logs/hosts` | `get_product_log_hosts` | `{productId, state, version, reason, files[{name, version}], sources[{sourceId, kind, fromProductType, componentId, file, skipped}], deliveries[{keyName, version, at, from}], hosts[{host, version, applied, current, problem, status, at, sources[{componentId, sourceId, state, detail, at}]}]}`; `state` is `composed`, `storeOff`, `nothingToSend` or `refused` (with `reason`). No write login is shown; deliveries are kept in memory since the server started |
+| `GET products/{id}/logs/sensors` | `get_product_log_sensors` | The sensors from logs of the product (#2041): its type's log-based sensors with their revision, its streams, the jobs that read its logs with their cursors and last errors; see `aicontext/features/server/log-sensors/feature.md` |
 | `GET logs/names?orphaned=` | `list_log_names` | Every log name with its product; `orphaned` for deleted products |
 | `DELETE logs/names/orphaned/{productId}` | `release_orphaned_log_names` | `{productId, released}` |
 | `GET logs/storeNames` | `list_store_log_names` | The last hourly listing: `{isConfigured, listedAt, names[{tenant, name, lines, productId}]}` |
@@ -72,6 +73,7 @@ All under `api/v1`, `ProductLogsApiController`, administrators only on every act
 | `GET` / `PATCH` / `DELETE logProductTypes/{name}` | `get_log_product_type` / `update_log_product_type` / `delete_log_product_type` | PATCH changes the description; DELETE 204, 409 while a product has the type |
 | `PUT logProductTypes/{name}/sources` | `set_log_product_type_sources` | Sources every product of the type reads |
 | `PUT logProductTypes/{name}/rules` | `set_log_product_type_rules` | `{parsingRules, maskingRules, classRoutes, defaultClass, expectedRevision?}` replaced as a whole |
+| `GET` / `PUT logProductTypes/{name}/sensors` | `get_log_product_type_sensors` / `set_log_product_type_sensors` | The type's log-based sensors (#2041), replaced as a whole with `expectedRevision?`; checked, then run once by the store (422 when it refuses one); the type's revision and host configuration unchanged |
 | `GET` / `PUT folders/{id}/logTenant` | `get_folder_log_tenant` / `set_folder_log_tenant` | `{folderId, tenant, isDefault}`; 409 once the folder's products have logs in use |
 | access keys `permissions: ["canSendLogs"]` | `create_access_key` / `update_access_key` | Administrators only; see Invariants |
 
@@ -141,7 +143,7 @@ No page yet (step 8). Changes are in the Journal under the kind `productLogs`; t
 ## Dependencies
 
 - Depends on: the cache (`TreeValuesCache`: root products, the name namespace, rename/move/delete events), the configuration database, the journal, the management API's authorization.
-- Used by: step 3 (host configuration composition and delivery), step 4 (read gate: the log names of a reader's products), step 6 (sensors from logs), step 7 (log catalog: `aicontext/features/server/log-catalog/feature.md`, which reads the names, sources, types and class routes through `GetProduct` and `GetProductType`), step 8 (administration page).
+- Used by: step 3 (host configuration composition and delivery), step 4 (read gate: the log names of a reader's products), step 6 (sensors from logs: `aicontext/features/server/log-sensors/feature.md`, which reads the products with logs, their names and tenants, the type sensors and the masking rules through `GetLogSensorInputs`; the type sensors are kept in their own row, `LogTypeSensors_<type>`, removed with the type), step 7 (log catalog: `aicontext/features/server/log-catalog/feature.md`, which reads the names, sources, types and class routes through `GetProduct` and `GetProductType`), step 8 (administration page).
 
 ## Tests
 

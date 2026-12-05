@@ -53,6 +53,9 @@ namespace HSMServer.Core.Tests.LogStore
                                                                                  CancellationToken token) => throw new NotSupportedException();
 
             public Task<LogStoreResult<LogStoreDropCounters>> GetDropCountersAsync(LogStoreTarget target, CancellationToken token) => throw new NotSupportedException();
+
+            public Task<LogStoreResult<LogStoreRows>> QueryAsync(LogStoreTarget target, string query, LogStoreScope scope, int maxRows, TimeSpan timeout,
+                                                                 CancellationToken token) => throw new NotSupportedException();
         }
 
         private static LogStoreResult<LogStoreStreams> Streams(params LogStoreStream[] streams) =>
@@ -143,6 +146,36 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Equal(1, logs.Single(l => l.Class == "long").Lines);
             Assert.Equal(Now, inventory.Last.TargetOf("long", new LogTenant(0, 0)).ObservedAt);
             Assert.Equal(Now.AddHours(1), inventory.Last.ObservedAt);
+        }
+
+        [Fact]
+        public async Task AFirstReadThatFails_ListsTheTargetAsUnavailable_WithTheStatusOnly()
+        {
+            var inventory = new LogStreamInventory();
+            var options = Options(Target("short", 0), Target("long", 0));
+            var client = new FakeClient
+            {
+                Answer = t => t.ClassName == "long"
+                    ? LogStoreResult<LogStoreStreams>.Fail(LogStoreCallStatus.Refused, "https://reader:secret@long.example.com answered 400")
+                    : Streams(Stream("billing", "h", "gw", "fix", 1)),
+            };
+
+            await inventory.RefreshAsync(options, client, default, Now);
+
+            var refused = inventory.Last.TargetOf("long", new LogTenant(0, 0));
+            Assert.NotNull(refused);
+            Assert.Null(refused.ObservedAt);
+            Assert.Equal("the streams could not be read (Refused)", refused.Unavailable);
+            Assert.Empty(refused.Logs);
+            Assert.Null(inventory.Last.TargetOf("short", new LogTenant(0, 0)).Unavailable);
+
+            // Nothing answers at all on the first read: both are listed, still never read.
+            client.Answer = _ => LogStoreResult<LogStoreStreams>.Fail(LogStoreCallStatus.Unreachable, "away");
+            var fresh = new LogStreamInventory();
+            await fresh.RefreshAsync(options, client, default, Now);
+
+            Assert.All(new[] { "short", "long" }, c => Assert.Equal("the streams could not be read (Unreachable)", fresh.Last.TargetOf(c, new LogTenant(0, 0)).Unavailable));
+            Assert.Null(fresh.Last.ObservedAt);
         }
 
         [Fact]

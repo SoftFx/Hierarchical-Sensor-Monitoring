@@ -441,6 +441,10 @@ namespace HSMServer.Core.Tests.Swagger
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.DeleteLogProductType))] = [401, 403, 404, 409, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeSources))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeRules))] = [400, 401, 403, 404, 409, 422, 500],
+            // The sensors from logs (#2041).
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogSensors))] = [401, 403, 404, 500, 503],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogProductTypeSensors))] = [401, 403, 404, 500, 503],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeSensors))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetFolderLogTenant))] = [401, 403, 404, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetFolderLogTenant))] = [400, 401, 403, 404, 409, 422, 500],
 

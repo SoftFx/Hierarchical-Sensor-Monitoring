@@ -134,8 +134,12 @@ namespace HSMServer.Core.Tests.LogStore
         [Theory]
         [InlineData(HttpStatusCode.Unauthorized, LogStoreCallStatus.Unauthorized)]
         [InlineData(HttpStatusCode.Forbidden, LogStoreCallStatus.Unauthorized)]
-        [InlineData(HttpStatusCode.BadRequest, LogStoreCallStatus.BadStatus)]
+        [InlineData(HttpStatusCode.BadRequest, LogStoreCallStatus.Refused)]
+        [InlineData(HttpStatusCode.NotFound, LogStoreCallStatus.Refused)]
+        [InlineData(HttpStatusCode.TooManyRequests, LogStoreCallStatus.Busy)]
+        [InlineData(HttpStatusCode.ServiceUnavailable, LogStoreCallStatus.Busy)]
         [InlineData(HttpStatusCode.BadGateway, LogStoreCallStatus.BadStatus)]
+        [InlineData(HttpStatusCode.InternalServerError, LogStoreCallStatus.BadStatus)]
         public async Task ErrorStatus_IsAnswered_WithoutThePassword(HttpStatusCode status, LogStoreCallStatus expected)
         {
             var (client, _) = Client(_ => Json($"refused {Password}", status));
@@ -247,7 +251,7 @@ namespace HSMServer.Core.Tests.LogStore
 
             var result = await client.GetHealthAsync(Target(bundled: true), CancellationToken.None);
 
-            Assert.Equal(LogStoreCallStatus.BadStatus, result.Status);
+            Assert.Equal(LogStoreCallStatus.Busy, result.Status);
             Assert.Single(handler.Requests);
         }
 
@@ -467,6 +471,190 @@ namespace HSMServer.Core.Tests.LogStore
         public void TryParseStream_RefusesWhatIsNoStream(string text)
         {
             Assert.False(VictoriaLogsClient.TryParseStream(text, out _));
+        }
+    
+
+        // === Queries (#2041) ===
+
+        private static string Form(HttpRequestMessage request, string name)
+        {
+            var body = request.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+
+            return body.Split('&').Select(p => p.Split('=', 2))
+                       .Where(p => p[0] == name).Select(p => Uri.UnescapeDataString(p[1].Replace('+', ' '))).SingleOrDefault();
+        }
+
+        [Fact]
+        public async Task Query_IsAFormPost_WithTheScopeAndTheTenant_AnsweredAsRows()
+        {
+            string query = null, extra = null, extraStream = null;
+            var (client, handler) = Client(request =>
+            {
+                query = Form(request, "query");
+                extra = Form(request, "extra_filters");
+                extraStream = Form(request, "extra_stream_filters");
+
+                return Json("{\"product\":\"billing\",\"lines\":\"12\"}\n{\"product\":\"web\",\"lines\":\"3\",\"n\":4}\n\n");
+            });
+
+            var result = await client.QueryAsync(Target(read: Reader), "* | stats by (product) count() lines",
+                new LogStoreScope("product:in(\"billing\")", "{product in (\"billing\")}"), 100, TimeSpan.FromSeconds(30), CancellationToken.None);
+
+            Assert.True(result.IsOk);
+            Assert.False(result.Value.Truncated);
+            Assert.Equal(2, result.Value.Rows.Count);
+            Assert.Equal("billing", result.Value.Rows[0]["product"]);
+            Assert.Equal("12", result.Value.Rows[0]["lines"]);
+            Assert.Equal("4", result.Value.Rows[1]["n"]);
+
+            var request = Assert.Single(handler.Requests);
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("/vl/select/logsql/query", request.RequestUri.AbsolutePath);
+            Assert.Equal("", request.RequestUri.Query);
+            Assert.Equal("application/x-www-form-urlencoded", request.Content.Headers.ContentType.MediaType);
+            Assert.Equal("* | stats by (product) count() lines", query);
+            Assert.Equal("product:in(\"billing\")", extra);
+            Assert.Equal("{product in (\"billing\")}", extraStream);
+            Assert.Equal("7", Assert.Single(request.Headers.GetValues("AccountID")));
+            Assert.Equal("3", Assert.Single(request.Headers.GetValues("ProjectID")));
+            Assert.Equal($"reader:{Password}", Encoding.UTF8.GetString(Convert.FromBase64String(request.Headers.Authorization.Parameter)));
+        }
+
+        // The window as the query's start and end too (#2041): the store bounds the query by them whatever its text says.
+        [Fact]
+        public async Task Query_WithAWindow_SendsItsStartAndEnd()
+        {
+            string start = null, end = null;
+            var (client, _) = Client(request =>
+            {
+                start = Form(request, "start");
+                end = Form(request, "end");
+                return Json("");
+            });
+
+            var scope = new LogStoreScope(null, "{product in (\"billing\")}")
+            {
+                Start = new DateTime(2026, 12, 5, 10, 0, 0, DateTimeKind.Utc),
+                End = new DateTime(2026, 12, 5, 10, 5, 0, DateTimeKind.Utc),
+            };
+
+            Assert.True((await client.QueryAsync(Target(), "*", scope, 10, TimeSpan.FromSeconds(5), CancellationToken.None)).IsOk);
+            Assert.Equal("2026-12-05T10:00:00Z", start);
+            Assert.Equal("2026-12-05T10:05:00Z", end);
+        }
+
+        [Fact]
+        public async Task Query_WithoutAScope_SendsNoExtraFilters()
+        {
+            string body = null;
+            var (client, _) = Client(request =>
+            {
+                body = request.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                return Json("");
+            });
+
+            var result = await client.QueryAsync(Target(), "*", LogStoreScope.None, 10, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+            Assert.True(result.IsOk);
+            Assert.Empty(result.Value.Rows);
+            Assert.Equal("query=%2A", body);
+        }
+
+        [Fact]
+        public async Task Query_MoreRowsThanAskedFor_KeepsTheFirst_AndIsTruncated()
+        {
+            var (client, _) = Client(_ => Json(string.Join("\n", Enumerable.Range(1, 5).Select(i => $"{{\"i\":\"{i}\"}}"))));
+
+            var result = await client.QueryAsync(Target(), "*", LogStoreScope.None, 3, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+            Assert.True(result.Value.Truncated);
+            Assert.Equal(["1", "2", "3"], result.Value.Rows.Select(r => r["i"]));
+        }
+
+        [Fact]
+        public async Task Query_ExactlyTheRowsAskedFor_IsNotTruncated()
+        {
+            var (client, _) = Client(_ => Json("{\"i\":\"1\"}\n{\"i\":\"2\"}"));
+
+            var result = await client.QueryAsync(Target(), "*", LogStoreScope.None, 2, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+            Assert.False(result.Value.Truncated);
+            Assert.Equal(2, result.Value.Rows.Count);
+        }
+
+        [Theory]
+        [InlineData("not json")]
+        [InlineData("[1,2]")]
+        [InlineData("{\"a\":\"1\"}\n{broken")]
+        public async Task Query_ThatIsNotNdjson_IsInvalidResponse(string body)
+        {
+            var (client, _) = Client(_ => Json(body));
+
+            var result = await client.QueryAsync(Target(), "*", LogStoreScope.None, 10, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+            Assert.Equal(LogStoreCallStatus.InvalidResponse, result.Status);
+        }
+
+        [Theory]
+        [InlineData(HttpStatusCode.BadRequest, LogStoreCallStatus.Refused)]
+        [InlineData(HttpStatusCode.TooManyRequests, LogStoreCallStatus.Busy)]
+        [InlineData(HttpStatusCode.ServiceUnavailable, LogStoreCallStatus.Busy)]
+        [InlineData(HttpStatusCode.Unauthorized, LogStoreCallStatus.Unauthorized)]
+        [InlineData(HttpStatusCode.InternalServerError, LogStoreCallStatus.BadStatus)]
+        public async Task Query_ErrorStatus_IsAStatus_TheStoresReasonKept_NeverThePassword(HttpStatusCode status, LogStoreCallStatus expected)
+        {
+            var (client, _) = Client(_ => Json("cannot parse `query` arg: unexpected end of query", status));
+
+            var result = await client.QueryAsync(Target(read: Reader), "bad (((", LogStoreScope.None, 10, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+            Assert.Equal(expected, result.Status);
+            Assert.Contains("class short tenant 7:3", result.Message);
+            Assert.DoesNotContain(Password, result.Message);
+
+            if (expected == LogStoreCallStatus.Refused)
+                Assert.Contains("cannot parse", result.Message);
+        }
+
+        [Fact]
+        public async Task Query_Timeout_IsItsOwn_TheCallersCancellationIsThrown()
+        {
+            var handler = new FakeHandler(async (_, token) =>
+            {
+                await Task.Delay(Timeout.Infinite, token);
+                return null;
+            });
+            var client = new VictoriaLogsClient(new HttpClient(handler), new FakeSecrets(new() { ["short-read"] = Password }));
+
+            var timedOut = await client.QueryAsync(Target(read: Reader), "*", LogStoreScope.None, 10, TimeSpan.FromMilliseconds(100), CancellationToken.None);
+
+            Assert.Equal(LogStoreCallStatus.Timeout, timedOut.Status);
+            Assert.DoesNotContain(Password, timedOut.Message);
+
+            using var cancelled = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                client.QueryAsync(Target(), "*", LogStoreScope.None, 10, TimeSpan.FromSeconds(30), cancelled.Token));
+        }
+
+        [Fact]
+        public async Task Query_MissingSecret_SendsNothing()
+        {
+            var (client, handler) = Client(_ => Json(""), secrets: []);
+
+            var result = await client.QueryAsync(Target(read: Reader), "*", LogStoreScope.None, 10, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+            Assert.Equal(LogStoreCallStatus.MissingSecret, result.Status);
+            Assert.Empty(handler.Requests);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(VictoriaLogsClient.MaxLimit + 1)]
+        public async Task Query_RowsOutOfRange_Throws(int rows)
+        {
+            var (client, _) = Client(_ => Json(""));
+
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+                client.QueryAsync(Target(), "*", LogStoreScope.None, rows, TimeSpan.FromSeconds(5), CancellationToken.None));
         }
     }
 }

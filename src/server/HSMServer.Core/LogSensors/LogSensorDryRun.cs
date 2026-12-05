@@ -1,0 +1,146 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using HSMServer.Core.LogStore;
+using NLog;
+
+namespace HSMServer.Core.LogSensors
+{
+    /// <summary>
+    /// What the store's check of the log-based sensors found: the queries it refused (keyed <c>sensors[i].filter</c>), and the
+    /// names of the sensors it could not check (the store away, busy or slow, or past the check's deadline), saved unchecked.
+    /// </summary>
+    public sealed record LogSensorDryRunResult(IDictionary<string, string[]> Refused, IReadOnlyList<string> Unchecked);
+
+
+    /// <summary>
+    /// The store's own check of the log-based sensors of a type before they are saved (#2041): each definition's query is
+    /// sent once over the last minute, scoped to a name no product has, so the store parses it and reads next to nothing.
+    /// At most <see cref="Parallel"/> queries run at a time, each within <see cref="Timeout"/>, all within one
+    /// <see cref="Deadline"/>, so a slow store holds the save for that long at most. A query the store refuses (400: a filter
+    /// it cannot parse, a field it cannot take a statistic of) makes the save a 422 under <c>sensors[i].filter</c>. Any other
+    /// failure, or no answer by the deadline, does not block the save: the sensor is saved unchecked, the answer names it, and
+    /// its runs report the store's answer then.
+    /// </summary>
+    public sealed class LogSensorDryRun
+    {
+        // A log name no product has in practice: the scope reads no line.
+        internal const string NoProductName = "hsm-sensor-dry-run-2041-7f3c0e2a";
+
+        public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+
+        public static readonly TimeSpan DefaultDeadline = TimeSpan.FromSeconds(15);
+
+        public const int Parallel = 4;
+
+        private static readonly Logger _logger = LogManager.GetCurrentClassLogger();
+
+        private readonly LogStoreOptions _options;
+        private readonly ILogStoreClient _client;
+        private readonly Func<DateTime> _clock;
+
+
+        public LogSensorDryRun(LogStoreOptions options, ILogStoreClient client, Func<DateTime> clock = null, TimeSpan? deadline = null)
+        {
+            _options = options ?? LogStoreOptions.Off;
+            _client = client;
+            _clock = clock ?? (() => DateTime.UtcNow);
+            Deadline = deadline ?? DefaultDeadline;
+        }
+
+
+        public TimeSpan Deadline { get; }
+
+
+        /// <summary>The refused queries and the sensors not checked; both empty when every query was accepted.</summary>
+        public async Task<LogSensorDryRunResult> CheckAsync(IReadOnlyList<LogSensorDefinition> definitions, CancellationToken token)
+        {
+            if (!_options.IsOn || _client is null || _options.Targets.Count == 0 || definitions is null)
+                return new LogSensorDryRunResult(new Dictionary<string, string[]>(), []);
+
+            var target = _options.Targets[0];
+            var scope = LogSensorQueries.Scopes(target, [NoProductName], int.MaxValue)[0];
+            var to = _clock();
+            to = new DateTime(to.Ticks - to.Ticks % TimeSpan.TicksPerMinute, DateTimeKind.Utc);
+            var from = to.AddMinutes(-1);
+
+            // The indexes whose query the store answered: null when it accepted it, its message when it refused it. One write
+            // per index, so a check that ends after the deadline is either all in the snapshot below or not in it at all.
+            var answered = new ConcurrentDictionary<int, string>();
+
+            // Neither is disposed while a check may still run past the deadline (a client that does not stop when asked).
+            var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(Deadline);
+            var slots = new SemaphoreSlim(Parallel);
+
+            async Task CheckOneAsync(int i, LogSensorDefinition definition)
+            {
+                try
+                {
+                    await slots.WaitAsync(deadline.Token);
+
+                    try
+                    {
+                        var answer = await _client.QueryAsync(target, LogSensorQueries.Definition(target.NameField, definition, from, to),
+                                                              scope with { Start = from, End = to }, 1, Timeout, deadline.Token);
+
+                        if (answer.Status == LogStoreCallStatus.Refused)
+                            answered[i] = answer.Message ?? string.Empty;
+                        else if (answer.IsOk)
+                            answered[i] = null;
+                        else
+                            _logger.Warn($"Sensors from logs: the log-based sensor '{definition.Name}' could not be checked ({answer.Status}: {answer.Message}); it is saved unchecked");
+                    }
+                    finally
+                    {
+                        slots.Release();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // Never thrown out of a check: one past the deadline is not awaited.
+                    if (ex is not OperationCanceledException)
+                        _logger.Warn(ex, $"Sensors from logs: the check of the log-based sensor '{definition.Name}' failed; it is saved unchecked");
+                }
+            }
+
+            var checks = new List<Task>();
+
+            for (var i = 0; i < definitions.Count; i++)
+                if (definitions[i] is { } definition)
+                    checks.Add(CheckOneAsync(i, definition));
+
+            // The deadline holds even for a client that does not stop when asked to.
+            var all = Task.WhenAll(checks);
+            await Task.WhenAny(all, Task.Delay(Deadline, token));
+            token.ThrowIfCancellationRequested();
+            deadline.Cancel();
+
+            if (all.IsCompleted)
+                deadline.Dispose();
+
+            var snapshot = answered.ToArray().ToDictionary(a => a.Key, a => a.Value);
+            var refused = new Dictionary<string, string[]>(StringComparer.Ordinal);
+            var notChecked = new List<string>();
+
+            for (var i = 0; i < definitions.Count; i++)
+            {
+                if (definitions[i] is not { } definition)
+                    continue;
+
+                if (!snapshot.TryGetValue(i, out var message))
+                    notChecked.Add(definition.Name);
+                else if (message is not null)
+                    refused[$"sensors[{i}].filter"] = [$"The log store refused the query of this sensor: {message}"];
+            }
+
+            if (!all.IsCompleted)
+                _logger.Warn($"Sensors from logs: the store did not answer the check of {notChecked.Count} log-based sensors within {Deadline.TotalSeconds:0} s; they are saved unchecked");
+
+            return new LogSensorDryRunResult(refused, notChecked);
+        }
+    }
+}

@@ -1,3 +1,4 @@
+using HSMServer.Core.LogSensors;
 using HSMServer.Core.LogStore;
 using Microsoft.Extensions.Configuration;
 using System;
@@ -30,10 +31,17 @@ namespace HSMServer.ServerConfiguration
 
         public BundledLogStoreConfig Bundled { get; set; } = new();
 
+        // The schedule and limits of the sensors from logs (#2041); every key is optional.
+        public LogSensorsConfig Sensors { get; set; } = new();
+
 
         // The result of Resolve: the options the server uses (Off when there are errors).
         [JsonIgnore]
         public LogStoreOptions Options { get; private set; } = LogStoreOptions.Off;
+
+        // The result of Resolve for the sensors from logs: the defaults when the Sensors section has problems (warned).
+        [JsonIgnore]
+        public LogSensorOptions SensorOptions { get; private set; } = LogSensorOptions.Default;
 
         // The section as the file held it when it could not be bound (a value of the wrong type): written back as it
         // was, so the resave does not replace the operator's section with the defaults.
@@ -162,6 +170,8 @@ namespace HSMServer.ServerConfiguration
             if (errors.Count > 0)
                 Options = LogStoreOptions.Off;
 
+            SensorOptions = ResolveSensors(warnings);
+
             if (composeBundled && Mode != LogStoreMode.Bundled && _bindError is null)
                 warnings.Add($".env says {ModeVariable}={BundledModeValue}, but {SectionName}.{nameof(Mode)} is {Mode}: HSM does not use the " +
                              "bundled store, while HSM's Caddy keeps the write routes of any logins left in Config/LogStoreSecrets open.");
@@ -172,6 +182,24 @@ namespace HSMServer.ServerConfiguration
             return errors;
         }
 
+
+        // A mistake in the tuning of the sensors from logs does not switch logs off: the sensors run with the defaults.
+        private LogSensorOptions ResolveSensors(List<string> warnings)
+        {
+            if (_bindError is not null || Sensors is null)
+                return LogSensorOptions.Default;
+
+            var options = Sensors.ToOptions();
+            var problems = options.Problems();
+
+            if (problems.Length == 0)
+                return options;
+
+            warnings.Add($"{SectionName}.{nameof(Sensors)} has problems, the sensors from logs run with the defaults: " +
+                         string.Join(" ", problems.Select(p => $"{nameof(Sensors)}.{p}")));
+
+            return LogSensorOptions.Default;
+        }
 
         private static TimeSpan? ToRetention(string text, string key, List<string> warnings)
         {
@@ -500,6 +528,49 @@ namespace HSMServer.ServerConfiguration
 
         // The name of the file in Config/LogStoreSecrets that holds the password.
         public string PasswordSecret { get; set; } = string.Empty;
+    }
+
+
+    // LogStore:Sensors (#2041): the schedule and limits of the sensors from logs, in whole minutes, seconds and hours.
+    public sealed class LogSensorsConfig
+    {
+        public int StreamPeriodMinutes { get; set; } = 5;
+
+        public int CredentialsPeriodMinutes { get; set; } = 15;
+
+        public int CredentialsWindowMinutes { get; set; } = 60;
+
+        public int SettleMinutes { get; set; } = 2;
+
+        public int MaxConcurrentQueries { get; set; } = 2;
+
+        public int MaxConcurrentQueriesPerClass { get; set; } = 1;
+
+        public int QueryTimeoutSeconds { get; set; } = 30;
+
+        public int TickBudgetSeconds { get; set; } = 50;
+
+        public int CatchUpHorizonHours { get; set; } = 24;
+
+        public int MaxWindowsPerJobPerTick { get; set; } = 4;
+
+        public int MaxStreamsPerProduct { get; set; } = 500;
+
+
+        public LogSensorOptions ToOptions() => LogSensorOptions.Default with
+        {
+            StreamPeriod = TimeSpan.FromMinutes(StreamPeriodMinutes),
+            CredentialsPeriod = TimeSpan.FromMinutes(CredentialsPeriodMinutes),
+            CredentialsWindow = TimeSpan.FromMinutes(CredentialsWindowMinutes),
+            Settle = TimeSpan.FromMinutes(SettleMinutes),
+            MaxConcurrentQueries = MaxConcurrentQueries,
+            MaxConcurrentQueriesPerClass = MaxConcurrentQueriesPerClass,
+            QueryTimeout = TimeSpan.FromSeconds(QueryTimeoutSeconds),
+            TickBudget = TimeSpan.FromSeconds(TickBudgetSeconds),
+            CatchUpHorizon = TimeSpan.FromHours(CatchUpHorizonHours),
+            MaxWindowsPerJobPerTick = MaxWindowsPerJobPerTick,
+            MaxStreamsPerProduct = MaxStreamsPerProduct,
+        };
     }
 
 

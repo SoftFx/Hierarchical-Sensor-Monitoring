@@ -1,4 +1,4 @@
-﻿using HSMDatabase.AccessManager;
+using HSMDatabase.AccessManager;
 using HSMCommon.Collections;
 using HSMCommon.Constants;
 using HSMCommon.Extensions;
@@ -4977,6 +4977,12 @@ namespace HSMServer.Core.Cache
                     ? sensor.Policies.AddLargeFileAlert()
                     : null;
 
+                // A sensor the server posts itself (#2041) gets its default alert the same way: at creation only, journaled
+                // below once the sensor is stored.
+                var serverAlert = server?.Defaults?.AlertTemplate is { Length: > 0 } serverTemplate
+                    ? sensor.Policies.AddServerDefaultAlert(serverTemplate)
+                    : null;
+
                 // Persist first so a DB failure can't leave an orphan in the in-memory
                 // caches. Any later failure (ChangeSensorEvent, ApplyTemplateToSensor,
                 // UpdateProduct, journal) must roll the row back too — tracked by
@@ -5008,6 +5014,9 @@ namespace HSMServer.Core.Cache
 
                 if (largeFileAlert is not null)
                     sensor.Policies.JournalAddedPolicy(largeFileAlert, server is null ? InitiatorInfo.System : InitiatorInfo.AsSystemInfo(server.Initiator));
+
+                if (serverAlert is not null)
+                    sensor.Policies.JournalAddedPolicy(serverAlert, InitiatorInfo.AsSystemInfo(server.Initiator));
 
                 return true;
             }
