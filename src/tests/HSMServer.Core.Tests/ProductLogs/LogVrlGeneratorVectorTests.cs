@@ -260,6 +260,39 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
         [VectorFact]
+        public void ARuleReadsOnlyTheMessage_TheStampedFields_AndWhatItProduced_NeverAnotherFieldOfTheSource()
+        {
+            // After a dynamic parse any name may be read (the parser may produce it), but only from what the rule
+            // produced: a field of the source that the parsed message lacks (journald _CMDLINE) stays unread.
+            var rules = TypeWith([],
+                new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json },
+                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "cmd", Source = "_CMDLINE" },
+                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "lvl", Source = "level" },
+                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "kind", Value = "a" },
+                new LogRuleStep { Kind = LogRuleStepKind.Convert, Field = "kind", To = "upper" },
+                new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "kind", Field = "category" },
+                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "copy", Source = "category" },
+                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "gone", Source = "kind" },
+                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "where", Source = "host" },
+                new LogRuleStep { Kind = LogRuleStepKind.Drop, Field = "event_data", Values = ["x-event"] });
+
+            var errors = new ProductLogsValidator.Errors();
+            ProductLogsValidator.CheckRules(new LogTypeRules { ParsingRules = rules.Types[0].ParsingRules }, null, errors);
+            Assert.False(errors.Any, errors.ToString());
+
+            var router = Router();
+            var line = Line("tts", "app", "main", """{"level":"info"}""");
+            line["_CMDLINE"] = "/usr/bin/app --password=s-cmd";
+            line["event_data"] = "x-event";
+
+            RunInVector(rules,
+                Test("a field of the source is not read through a rule",
+                    line, LogVrlGenerator.ClassOutput(router, "standard"),
+                    "!exists(.cmd)", ".lvl == \"info\"", ".category == \"A\"", ".copy == \"A\"", "!exists(.kind)", "!exists(.gone)",
+                    ".where == \"h1\"", "!exists(.hsm_rule_failed)"));
+        }
+
+        [VectorFact]
         public void ASecretReference_NeverReachesTheHost_AndTextNearOneStaysLiteral()
         {
             // Vector replaces SECRET[backend.key] in the configuration text with the host's secret, string literals
@@ -278,7 +311,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var near = "secret[agentfile.hsm_key] SECRET [agentfile.hsm_key]";
             var router = Router();
 
-            RunInVector(TypeWith([new LogMaskingRule { Id = "m", Kind = LogMaskingKind.Regex, Pattern = @"pw=\S+", Replacement = "pw=secret[agentfile.hsm_key]" }],
+            RunInVectorWithSecrets(TypeWith([new LogMaskingRule { Id = "m", Kind = LogMaskingKind.Regex, Pattern = @"pw=\S+", Replacement = "pw=secret[agentfile.hsm_key]" }],
                     new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "note", Value = near }),
                 new JsonObject { ["hsm_key"] = "leaked-key" },
                 Test("text near a secret reference stays literal",
@@ -297,11 +330,14 @@ namespace HSMServer.Core.Tests.ProductLogs
         // The router as RunInVector builds it: its ids do not depend on the rules.
         private static VrlStage Router() => LogVrlGenerator.ClassRouter(Classes, "x", Options);
 
-        private static void RunInVector(LogRuleSet rules, params JsonObject[] tests) => RunInVector(rules, null, tests);
+        private static void RunInVector(LogRuleSet rules, params JsonObject[] tests) => RunInVectorWithSecrets(rules, null, tests);
 
         // secrets: the host's secrets, as Vector's file backend "agentfile" reads them.
-        private static void RunInVector(LogRuleSet rules, JsonObject secrets, params JsonObject[] tests)
+        private static void RunInVectorWithSecrets(LogRuleSet rules, JsonObject secrets, params JsonObject[] tests)
         {
+            // vector test passes a configuration with no tests: an empty list would prove nothing.
+            Assert.NotEmpty(tests);
+
             var stages = LogVrlGenerator.All(rules, "in", Options);
             var router = LogVrlGenerator.ClassRouter(Classes, stages.OutputId, Options);
 

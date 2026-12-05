@@ -157,6 +157,62 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === What a rule may read ===
+
+        public static TheoryData<string, LogTypeRules> RulesReadingAFieldNoStepProduced => new()
+        {
+            { "parsingRules[0].steps[0].source", Rules(new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "cmd", Source = "_CMDLINE" }) },
+            { "parsingRules[0].steps[0].source", Rules(new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "x", Source = "label", Table = new Dictionary<string, string> { ["a"] = "b" } }) },
+            { "parsingRules[0].steps[0].source", Rules(new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json, Source = "event_data" }) },
+            { "parsingRules[0].steps[0].source", Rules(new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "label", Field = "x" }) },
+            { "parsingRules[0].steps[0].source", Rules(new LogRuleStep { Kind = LogRuleStepKind.Timestamp, Source = "time", Format = "%s" }) },
+            { "parsingRules[0].steps[0].field", Rules(new LogRuleStep { Kind = LogRuleStepKind.Drop, Field = "level", Values = ["x"] }) },
+            { "parsingRules[0].steps[0].field", Rules(new LogRuleStep { Kind = LogRuleStepKind.Convert, Field = "n", To = "integer" }) },
+            {
+                "parsingRules[0].steps[1].source", Rules(
+                    new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = "(?P<lvl>[a-z]+)" },
+                    new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "x", Source = "other" })
+            },
+        };
+
+        [Theory]
+        [MemberData(nameof(RulesReadingAFieldNoStepProduced))]
+        public void ARuleReadingAFieldOfTheSource_ThatNoStepOfItProduced_IsRefused(string key, LogTypeRules rules)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.CheckRules(rules, null, errors);
+
+            Assert.True(errors.ToDictionary().ContainsKey(key), $"expected an error at {key}, got: {errors}");
+        }
+
+        public static TheoryData<LogTypeRules> RulesReadingWhatTheyMayRead => new()
+        {
+            Rules(new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "copy", Source = "message" }),
+            Rules(new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "where", Source = "host" }),
+            Rules(new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = "(?P<lvl>[a-z]+)" },
+                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "level", Source = "lvl" }),
+            Rules(new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json },
+                new LogRuleStep { Kind = LogRuleStepKind.Drop, Field = "level", Values = ["trace"] },
+                new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Logfmt, Source = "details" }),
+            Rules(new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "kind", Value = "a" },
+                new LogRuleStep { Kind = LogRuleStepKind.Convert, Field = "kind", To = "upper" },
+                new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "kind", Field = "category" },
+                new LogRuleStep { Kind = LogRuleStepKind.Drop, Field = "category", Values = ["B"] }),
+        };
+
+        [Theory]
+        [MemberData(nameof(RulesReadingWhatTheyMayRead))]
+        public void ARuleReadingTheMessage_AStampedField_OrWhatItProduced_IsAccepted(LogTypeRules rules)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.CheckRules(rules, null, errors);
+
+            Assert.False(errors.Any, errors.ToString());
+        }
+
+
         internal static LogTypeRules Rules(params LogRuleStep[] steps) =>
             new() { ParsingRules = [new LogParsingRule { Id = "r1", Steps = steps }] };
     }

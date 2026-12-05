@@ -422,8 +422,58 @@ namespace HSMServer.Core.ProductLogs
                 return;
             }
 
+            // A rule reads the message, the stamped fields and what its earlier steps produced; never another field of
+            // the source (a journald command line, event data, container labels), which the masking does not see.
+            var produced = new HashSet<string>(StringComparer.Ordinal);
+            var producesAny = false;
+
             for (var j = 0; j < steps.Count; j++)
-                CheckStep(steps[j], $"{key}.steps[{j}]", errors);
+            {
+                var step = steps[j];
+                var stepKey = $"{key}.steps[{j}]";
+
+                CheckStep(step, stepKey, errors);
+
+                if (step is null)
+                    continue;
+
+                foreach (var (field, member) in ReadsOf(step))
+                    if (FieldNameRegex().IsMatch(field) && !producesAny && !produced.Contains(field) && !MayReadFromTheLine(field))
+                        errors.Add($"{stepKey}.{member}", $"A rule reads the message, the fields that say whose line it is ({string.Join(", ", StampedFields.Order(StringComparer.Ordinal))}) " +
+                                                          $"and the fields its earlier steps produced; '{field}' is none of them (other fields of the source are not read).");
+
+                switch (step.Kind)
+                {
+                    case LogRuleStepKind.Parse when step.Parser == LogParser.Regex:
+                        if (step.Pattern is not null)
+                            produced.UnionWith(NamedGroupRegex().Matches(step.Pattern).Select(m => m.Groups[1].Value));
+                        break;
+
+                    case LogRuleStepKind.Parse:
+                        producesAny = true;
+                        break;
+
+                    case LogRuleStepKind.Set or LogRuleStepKind.Rename or LogRuleStepKind.Convert when step.Field is not null:
+                        produced.Add(step.Field);
+                        break;
+                }
+            }
+        }
+
+        private static bool MayReadFromTheLine(string field) => field == LogVrlOptions.DefaultMessageField || StampedFields.Contains(field);
+
+        /// <summary>The fields a step reads, with the member that names each (a parse step without a source reads the message).</summary>
+        internal static IEnumerable<(string Field, string Member)> ReadsOf(LogRuleStep step)
+        {
+            var (field, member) = step?.Kind switch
+            {
+                LogRuleStepKind.Parse or LogRuleStepKind.Set or LogRuleStepKind.Rename or LogRuleStepKind.Timestamp => (step.Source, "source"),
+                LogRuleStepKind.Convert or LogRuleStepKind.Drop => (step.Field, "field"),
+                _ => (null, null),
+            };
+
+            if (field is not null)
+                yield return (field, member);
         }
 
         private static void CheckStep(LogRuleStep step, string key, Errors errors)

@@ -171,8 +171,16 @@ namespace HSMServer.Core.ProductLogs.Vrl
                 {
                     vrl.AppendLine($"{indent}if {GlobMatch(AppExpression, rule.Application)} && {GlobMatch(LogExpression, rule.Log)} {{");
 
+                    // A rule reads the message, the stamped fields and what its own steps produced (kept in hsm_r),
+                    // never another field of the source: a dynamic parser may produce any name, so a name it did not
+                    // produce reads as null instead of the source's field.
+                    var scope = new RuleScope(rule.Steps.SelectMany(ProductLogsValidator.ReadsOf).Any(r => !IsLineField(r.Field, options)), options);
+
+                    if (scope.Tracks)
+                        vrl.AppendLine($"{indent}  hsm_r = {{}}");
+
                     foreach (var step in rule.Steps)
-                        AppendStep(vrl, step, rule.Id ?? "", keys, indent + "  ", options);
+                        AppendStep(vrl, step, rule.Id ?? "", keys, scope, indent + "  ", options);
 
                     vrl.AppendLine($"{indent}}}");
                 }
@@ -384,14 +392,15 @@ namespace HSMServer.Core.ProductLogs.Vrl
             return (plain, escaped, residual);
         }
 
-        private static void AppendStep(StringBuilder vrl, LogRuleStep step, string ruleId, IReadOnlyList<string> maskedKeys, string indent, LogVrlOptions options)
+        private static void AppendStep(StringBuilder vrl, LogRuleStep step, string ruleId, IReadOnlyList<string> maskedKeys, RuleScope scope,
+            string indent, LogVrlOptions options)
         {
             var fail = $"{Path(options.FailureField)} = {Str(ruleId)}";
 
             switch (step.Kind)
             {
                 case LogRuleStepKind.Parse:
-                    var source = $"string({Path(step.Source ?? options.MessageField)}) ?? \"\"";
+                    var source = $"string({scope.Read(step.Source ?? options.MessageField)}) ?? \"\"";
 
                     if (step.Parser == LogParser.Regex)
                     {
@@ -399,7 +408,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
                         vrl.AppendLine($"{indent}if hsm_err == null {{");
 
                         foreach (var group in RegexGroups(step.Pattern))
-                            vrl.AppendLine($"{indent}  if hsm_p.{group} != null {{ {Path(group)} = hsm_p.{group} }}");
+                            vrl.AppendLine($"{indent}  if hsm_p.{group} != null {{ {scope.Assign(group, $"hsm_p.{group}")} }}");
 
                         vrl.AppendLine($"{indent}}} else {{ {fail} }}");
                     }
@@ -433,11 +442,21 @@ namespace HSMServer.Core.ProductLogs.Vrl
                             AppendJsonKeyMasking(vrl, "hsm_mt", maskedKeys, indent + "  ");
                             vrl.AppendLine($"{indent}  hsm_m, hsm_me = parse_json(hsm_mt)");
                             vrl.AppendLine($"{indent}  if hsm_me == null && is_object(hsm_m) && !match(hsm_mt, {Regex(JsonKeyPatterns(maskedKeys).Residual)}) {{");
-                            vrl.AppendLine($"{indent}    . = merge(., object(hsm_m) ?? {{}})");
+                            vrl.AppendLine($"{indent}    hsm_x = object(hsm_m) ?? {{}}");
+                            vrl.AppendLine($"{indent}    . = merge(., hsm_x)");
+
+                            if (scope.Tracks)
+                                vrl.AppendLine($"{indent}    hsm_r = merge(hsm_r, hsm_x)");
+
                             vrl.AppendLine($"{indent}  }} else {{ {fail} }}");
                         }
                         else
+                        {
                             vrl.AppendLine($"{indent}  . = merge(., hsm_o)");
+
+                            if (scope.Tracks)
+                                vrl.AppendLine($"{indent}  hsm_r = merge(hsm_r, hsm_o)");
+                        }
 
                         vrl.AppendLine($"{indent}}} else {{ {fail} }}");
                     }
@@ -449,56 +468,85 @@ namespace HSMServer.Core.ProductLogs.Vrl
                         var table = string.Join(", ", step.Table.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => $"{Str(p.Key)}: {Str(p.Value)}"));
 
                         vrl.AppendLine($"{indent}hsm_t = {{{table}}}");
-                        vrl.AppendLine($"{indent}hsm_v = get(hsm_t, [string({Path(step.Source)}) ?? \"\"]) ?? null");
+                        vrl.AppendLine($"{indent}hsm_v = get(hsm_t, [string({scope.Read(step.Source)}) ?? \"\"]) ?? null");
                         vrl.AppendLine(step.Value is null
-                            ? $"{indent}if hsm_v != null {{ {Path(step.Field)} = hsm_v }}"
-                            : $"{indent}if hsm_v != null {{ {Path(step.Field)} = hsm_v }} else {{ {Path(step.Field)} = {Str(step.Value)} }}");
+                            ? $"{indent}if hsm_v != null {{ {scope.Assign(step.Field, "hsm_v")} }}"
+                            : $"{indent}if hsm_v != null {{ {scope.Assign(step.Field, "hsm_v")} }} else {{ {scope.Assign(step.Field, Str(step.Value))} }}");
                     }
                     else if (step.Value is not null)
-                        vrl.AppendLine($"{indent}{Path(step.Field)} = {Str(step.Value)}");
+                        vrl.AppendLine($"{indent}{scope.Assign(step.Field, Str(step.Value))}");
                     else
-                        vrl.AppendLine($"{indent}if exists({Path(step.Source)}) {{ {Path(step.Field)} = {Path(step.Source)} }}");
+                        vrl.AppendLine($"{indent}if {scope.Exists(step.Source)} {{ {scope.Assign(step.Field, scope.Read(step.Source))} }}");
                     break;
 
                 case LogRuleStepKind.Rename:
-                    vrl.AppendLine($"{indent}if exists({Path(step.Source)}) {{ {Path(step.Field)} = del({Path(step.Source)}) }}");
+                    vrl.AppendLine($"{indent}if {scope.Exists(step.Source)} {{");
+                    vrl.AppendLine($"{indent}  {scope.Assign(step.Field, scope.Read(step.Source))}");
+                    vrl.AppendLine($"{indent}  del({Path(step.Source)})");
+
+                    if (scope.Tracks)
+                        vrl.AppendLine($"{indent}  hsm_r = filter(hsm_r) -> |hsm_k, _hsm_v| {{ hsm_k != {Str(step.Source)} }}");
+
+                    vrl.AppendLine($"{indent}}}");
                     break;
 
                 case LogRuleStepKind.Convert:
-                    var field = Path(step.Field);
+                    var field = scope.Read(step.Field);
 
                     switch (step.To)
                     {
                         case "upper":
                         case "lower":
-                            vrl.AppendLine($"{indent}if is_string({field}) {{ {field} = {(step.To == "upper" ? "upcase" : "downcase")}(string!({field})) }}");
+                            vrl.AppendLine($"{indent}if is_string({field}) {{ {scope.Assign(step.Field, $"{(step.To == "upper" ? "upcase" : "downcase")}(string!({field}))")} }}");
                             break;
 
                         default:
                             var function = step.To switch { "integer" => "to_int", "float" => "to_float", _ => "to_bool" };
 
-                            vrl.AppendLine($"{indent}if exists({field}) {{");
+                            vrl.AppendLine($"{indent}if {scope.Exists(step.Field)} {{");
                             vrl.AppendLine($"{indent}  hsm_c, hsm_err = {function}({field})");
-                            vrl.AppendLine($"{indent}  if hsm_err == null {{ {field} = hsm_c }} else {{ {fail} }}");
+                            vrl.AppendLine($"{indent}  if hsm_err == null {{ {scope.Assign(step.Field, "hsm_c")} }} else {{ {fail} }}");
                             vrl.AppendLine($"{indent}}}");
                             break;
                     }
                     break;
 
                 case LogRuleStepKind.Timestamp:
-                    vrl.AppendLine($"{indent}if exists({Path(step.Source)}) {{");
-                    vrl.AppendLine($"{indent}  hsm_ts, hsm_err = parse_timestamp(string({Path(step.Source)}) ?? \"\", {Str(step.Format)})");
+                    vrl.AppendLine($"{indent}if {scope.Exists(step.Source)} {{");
+                    vrl.AppendLine($"{indent}  hsm_ts, hsm_err = parse_timestamp(string({scope.Read(step.Source)}) ?? \"\", {Str(step.Format)})");
                     vrl.AppendLine($"{indent}  if hsm_err == null {{ {Path(options.TimeField)} = hsm_ts }} else {{ {fail} }}");
                     vrl.AppendLine($"{indent}}}");
                     break;
 
                 case LogRuleStepKind.Drop:
-                    vrl.AppendLine($"{indent}if includes([{string.Join(", ", step.Values.Select(Str))}], {Path(step.Field)}) {{ abort }}");
+                    vrl.AppendLine($"{indent}if includes([{string.Join(", ", step.Values.Select(Str))}], {scope.Read(step.Field)}) {{ abort }}");
                     break;
 
                 default:
                     throw new ArgumentOutOfRangeException(nameof(step), $"Unknown step kind {step.Kind}");
             }
+        }
+
+        private static bool IsLineField(string field, LogVrlOptions options) =>
+            field == options.MessageField || ProductLogsValidator.StampedFields.Contains(field);
+
+        /// <summary>
+        /// How the steps of one rule read and write fields. A rule reads the message and the stamped fields from the line;
+        /// any other field it reads comes from what its own steps produced, kept in the local <c>hsm_r</c> beside the line
+        /// (only when the rule reads such a field), so a field of the source is never read through a rule.
+        /// </summary>
+        private sealed class RuleScope(bool tracks, LogVrlOptions options)
+        {
+            public bool Tracks => tracks;
+
+            public string Read(string field) => !tracks || IsLineField(field, options) ? Path(field) : Local(field);
+
+            public string Exists(string field) => !tracks || IsLineField(field, options) ? $"exists({Path(field)})" : $"{Local(field)} != null";
+
+            public string Assign(string field, string value) =>
+                tracks ? $"{Path(field)} = {value}; {Local(field)} = {Path(field)}" : $"{Path(field)} = {value}";
+
+            private static string Local(string field) => "hsm_r" + Path(field);
         }
 
         private static void AppendStampSnapshot(StringBuilder vrl)
