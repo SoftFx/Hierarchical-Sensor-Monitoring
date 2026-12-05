@@ -80,6 +80,12 @@ namespace HSMServer.ServiceExtensions
                     .AddSingleton(HostLogConfiguration)
                     .AddSingleton<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames>()
                     .AddScoped<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService>()
+                    // The log catalog (#2042): every viewer of a product reads it. Without AddLogStore it sees no store.
+                    .AddScoped(provider => new HSMServer.Model.ManagementApi.LogCatalog.LogCatalogReadService(
+                        provider.GetRequiredService<ITreeValuesCache>(), provider.GetRequiredService<IApiTokenAuthorizationService>(),
+                        provider.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>(),
+                        provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetService<HSMServer.Core.LogStore.ILogQueryAddresses>(),
+                        provider.GetService<HSMServer.Core.LogStore.LogStreamInventory>()))
                     .AddHostedService<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNamesService>();
 
         // The version key is kept in the secret folder while the store is on, so a restart does not change every version.
