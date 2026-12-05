@@ -27,6 +27,8 @@ Step 8.3 added the page itself: one page with six tabs (Products, Names, Product
 - **Effective sources**: what the hosts read (own, the type's, the conventional ones).
 - **Hosts** (`logs/hosts`): one row per platform (linux, windows) with its configuration's state (and the reason when it is not composed), version, files and the sources it skipped with why; then each host with its platform, its version (current for its platform or not), whether it applied it, its problem and the state of each of its sources. A 503 (no host configuration served) shows as a banner in the card.
 
+- **One product at a time.** Picking a product clears the panel until the new one is read, and advances a selection generation. Every async step (the product, its type, its folder tenant, its hosts, and the answer of each write) captures the generation before it awaits and drops its answer when it changed, so a slow answer for the product picked before never lands on the one picked after, and a save always goes to the product on the page. Two answers for the same product apply in revision order. The product list and the Names tab drop a load that a newer one overtook.
+
 ### The Names tab
 
 - Every log name, with its tenant, product (a link that opens the product on the Products tab) and origin, filtered by name or product.

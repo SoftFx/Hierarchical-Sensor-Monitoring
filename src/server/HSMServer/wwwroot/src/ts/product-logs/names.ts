@@ -18,10 +18,17 @@ export function initNames(products: ProductsTab, openProduct: (productId: string
     let names: NameListItem[] = [];
     let store: StoreNames | null = null;
 
+    // Loads overlap (the tab opened, an attach, a release): only the latest one is rendered.
+    let loading = 0;
+
 
     async function load(): Promise<void> {
+        const token = ++loading;
         const [all, store_] = await Promise.all([api.get<NameListItem[]>('Names'), api.get<StoreNames>('StoreNames')]);
         const problems: string[] = [];
+
+        if (token !== loading)
+            return;
 
         if (!api.failed(all))
             names = all.data;

@@ -91,6 +91,13 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
     const listeners: (() => void)[] = [];
     let checkCounter = 0;
 
+    // The selection generation: every pick of a product advances it, and every async step of the page captures it before
+    // it awaits and drops its answer when it changed meanwhile. Without it a slow answer for the product picked before
+    // (its type, its hosts, a write's answer) would land on the page of the one picked after, and a save would go to the
+    // wrong product. The list of products has its own, so an older listing never replaces a newer one.
+    let selection = 0;
+    let listing = 0;
+
     const select = byId<HTMLSelectElement>('plProductSelect');
     const filter = byId<HTMLInputElement>('plProductFilter');
     const typeCard = byId('plTypeCard');
@@ -130,7 +137,11 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
     }
 
     async function refreshList(): Promise<void> {
+        const token = ++listing;
         const result = await api.get<ProductListItem[]>('Products');
+
+        if (token !== listing)
+            return;
 
         if (api.failed(result))
             return failGlobal(result);
@@ -159,10 +170,16 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
 
     // === A product ===
 
+    // Until the new product is read, nothing of the one before stays on the page to be saved.
     async function selectProduct(productId: string): Promise<void> {
+        selection++;
         state.selected = productId;
-        state.dirty = false;
+        state.product = null;
+        state.productType = null;
+        state.draft = [];
+        setDirty(false);
         renderPicker();
+        render();
         onSelect(productId);
         await loadProduct(false);
     }
@@ -170,13 +187,14 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
     // keepDraft: the sources draft survives (a write of the names, which do not touch the sources).
     async function loadProduct(keepDraft: boolean): Promise<void> {
         const id = state.selected;
+        const token = selection;
 
         if (!id)
             return;
 
         const result = await api.get<ProductLogs>('Product', { productId: id });
 
-        if (id !== state.selected)
+        if (token !== selection)
             return;
 
         if (api.failed(result)) {
@@ -185,25 +203,41 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
             return failGlobal(result);
         }
 
-        await setProduct(result.data, keepDraft);
+        if (!await setProduct(result.data, token, keepDraft))
+            return;
+
         void loadTenant();
         void loadHosts();
     }
 
     // keepDraft: a dirty sources draft survives. ownWrite: the product is the answer of this page's own write of the
     // names, so the draft's base revision follows it when that write was the only change since (one revision on).
-    async function setProduct(product: ProductLogs, keepDraft: boolean, ownWrite = false): Promise<void> {
-        state.product = product;
-        state.productType = null;
+    // token: the selection the product was read under. Nothing is changed before the last await, so an answer that
+    // comes back after another product was picked changes nothing. False when it was dropped.
+    async function setProduct(product: ProductLogs, token: number, keepDraft: boolean, ownWrite = false): Promise<boolean> {
+        let productType: ProductType | null = null;
 
         if (product.productType) {
             const type = await api.get<ProductType>('ProductType', { name: product.productType });
 
+            if (token !== selection)
+                return false;
+
             if (!api.failed(type))
-                state.productType = type.data;
+                productType = type.data;
             else
                 failGlobal(type);
         }
+
+        if (token !== selection || product.productId !== state.selected)
+            return false;
+
+        // Two answers for the same product (a write's and a read's) can come back in either order: the older one is dropped.
+        if (state.product?.productId === product.productId && product.revision < state.product.revision)
+            return false;
+
+        state.product = product;
+        state.productType = productType;
 
         if (!keepDraft || !state.dirty) {
             state.draft = (product.sources ?? []).map(source => ({ ...source }));
@@ -220,6 +254,7 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         }
 
         render();
+        return true;
     }
 
     function render(): void {
@@ -274,16 +309,22 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
             return;
 
         const value = byId<HTMLSelectElement>('plProductType').value;
+        const token = selection;
         const result = await api.post<ProductLogs>('SetProductType', { productId: state.product.productId }, { productType: value || null });
+
+        void refreshList();
+
+        if (token !== selection)
+            return;
 
         if (api.failed(result))
             return reportFailure(typeCard, result, summary);
 
         clearErrors(typeCard, summary);
         state.dirty = false;
-        await setProduct(result.data, false);
-        void loadHosts();
-        void refreshList();
+
+        if (await setProduct(result.data, token, false))
+            void loadHosts();
     });
 
 
@@ -307,7 +348,11 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         input.disabled = false;
         saveButton.disabled = false;
 
+        const token = selection;
         const result = await api.get<FolderTenant>('FolderTenant', { folderId });
+
+        if (token !== selection)
+            return;
 
         if (api.failed(result)) {
             setText(note, result.message);
@@ -328,7 +373,11 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
             return;
 
         const tenant = byId<HTMLInputElement>('plFolderTenant').value.trim();
+        const token = selection;
         const result = await api.post<FolderTenant>('SetFolderTenant', { folderId }, { tenant: tenant || null });
+
+        if (token !== selection)
+            return;
 
         if (api.failed(result))
             return reportFailure(typeCard, result, summary);
@@ -371,14 +420,19 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         if (!state.product || !window.confirm(`Remove the log name '${name}' from the product?`))
             return;
 
+        const token = selection;
         const result = await api.post<ProductLogs>('RemoveLogName', { productId: state.product.productId }, { name, tenant });
+
+        void refreshList();
+
+        if (token !== selection)
+            return;
 
         if (api.failed(result))
             return reportFailure(namesCard, result, summary);
 
         clearErrors(namesCard, summary);
-        await setProduct(result.data, true, true);
-        void refreshList();
+        await setProduct(result.data, token, true, true);
     }
 
     byId('plAddName').addEventListener('click', async () => {
@@ -387,8 +441,14 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
 
         const nameInput = byId<HTMLInputElement>('plNewName');
         const tenantInput = byId<HTMLInputElement>('plNewNameTenant');
+        const token = selection;
         const result = await api.post<ProductLogs>('AddLogName', { productId: state.product.productId },
             { name: nameInput.value.trim(), tenant: tenantInput.value.trim() || null });
+
+        void refreshList();
+
+        if (token !== selection)
+            return;
 
         if (api.failed(result))
             return reportFailure(namesCard, result, summary);
@@ -396,8 +456,7 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         clearErrors(namesCard, summary);
         nameInput.value = '';
         tenantInput.value = '';
-        await setProduct(result.data, true, true);
-        void refreshList();
+        await setProduct(result.data, token, true, true);
     });
 
 
@@ -583,12 +642,18 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
             return copy;
         });
 
+        const token = selection;
         const result = await api.post<ProductLogs>('SetProductSources', { productId: state.product.productId }, {
             sources,
             disabledTypeSourceIds: [...state.disabled],
             expectedRevision: state.baseRevision,
             expectedTypeRevision: state.baseTypeRevision,
         });
+
+        if (token !== selection) {
+            void refreshList();
+            return;
+        }
 
         if (api.failed(result)) {
             if (result.status === 409) {
@@ -603,9 +668,10 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
 
         clearErrors(sourcesCard, summary);
         state.dirty = false;
-        await setProduct(result.data, false);
-        void loadHosts();
         void refreshList();
+
+        if (await setProduct(result.data, token, false))
+            void loadHosts();
     });
 
     byId('plSourcesReload').addEventListener('click', async () => {
@@ -655,6 +721,7 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
 
     async function loadHosts(): Promise<void> {
         const id = state.selected;
+        const token = selection;
         const body = byId('plHosts');
         const banner = byId('plHostsBanner');
 
@@ -663,7 +730,7 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
 
         const result = await api.get<ProductHosts>('Hosts', { productId: id });
 
-        if (id !== state.selected)
+        if (token !== selection)
             return;
 
         const platforms = byId('plHostPlatforms');

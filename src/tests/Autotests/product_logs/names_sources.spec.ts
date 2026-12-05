@@ -10,6 +10,7 @@ test.describe.configure({ mode: 'serial' });
 
 test.describe('Product logs page: names and sources', () => {
   const productName = uniqueName('PlProduct');
+  const otherName = uniqueName('PlOther');
   const markupName = `<img src=x onerror=alert(1)>${Date.now().toString(36)}`;
   let productId = '';
 
@@ -34,6 +35,7 @@ test.describe('Product logs page: names and sources', () => {
     try {
       await login(page, testConfig.admin_user, testConfig.admin_user_password, testConfig.apiUrl);
       await cleanup.product(page, productName);
+      await cleanup.product(page, otherName);
     } finally {
       await page.close();
     }
@@ -154,5 +156,60 @@ test.describe('Product logs page: names and sources', () => {
     const root = page.locator('#plEffective tr').filter({ hasText: 'convention:root' });
     await expect(root).toHaveCount(1);
     await expect(root.locator('td').last()).toHaveText('no');
+  });
+
+  test('A slow answer for the product picked before does not land on the one picked after', async ({ adminPage: page }) => {
+    await page.getByRole('link', { name: 'Products' }).click();
+    await page.getByRole('link', { name: 'Add product' }).click();
+    await page.getByRole('textbox', { name: 'New product name' }).fill(otherName);
+    await page.getByRole('button', { name: 'Add' }).click();
+    await expect(page.getByRole('link', { name: otherName, exact: true })).toBeVisible();
+    const otherId = await productIdOf(page, otherName);
+
+    // The first product is answered with a type and a source of its own (changed in flight), so the page asks for the
+    // type next; that request is held until the second product is on the page.
+    await page.route(url => url.pathname === '/ProductLogs/Product' && url.searchParams.get('productId') === productId, async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.productType = 'held-type';
+      json.sources = [{ id: 'from-first', kind: 'folder', application: 'first', log: 'main', path: '/var/log/first', include: ['*.log'], enabled: true }];
+      await route.fulfill({ response, json });
+    });
+
+    let release: () => void = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let asked: () => void = () => {};
+    const typeAsked = new Promise<void>(resolve => { asked = resolve; });
+
+    await page.route(url => url.pathname === '/ProductLogs/ProductType', async route => {
+      asked();
+      await held;
+      await route.continue();
+    });
+
+    await page.goto(`/ProductLogs?tab=products&product=${encodeURIComponent(productId)}`);
+    await typeAsked;
+
+    await page.locator('#plProductSelect').selectOption(otherId);
+    await expect(page.locator('#plProductName')).toHaveText(otherName);
+
+    const typeAnswered = page.waitForResponse(r => new URL(r.url()).pathname === '/ProductLogs/ProductType');
+    release();
+    await typeAnswered;
+    // The held answer is processed within a tick of its arrival; give it ample time to (wrongly) land.
+    await page.waitForTimeout(500);
+
+    await expect(page.locator('#plProductSelect')).toHaveValue(otherId);
+    await expect(page.locator('#plProductName')).toHaveText(otherName);
+    await expect(page.locator('#plSources')).not.toContainText('from-first');
+    await expect(page.locator('#plBanner')).toBeHidden();
+
+    // A save goes to the product on the page, with its own (empty) list.
+    const save = page.waitForRequest(r => new URL(r.url()).pathname === '/ProductLogs/SetProductSources');
+    await page.locator('#plSourcesSave').click();
+    const request = await save;
+
+    expect(new URL(request.url()).searchParams.get('productId')).toBe(otherId);
+    expect(request.postDataJSON().sources).toEqual([]);
   });
 });
