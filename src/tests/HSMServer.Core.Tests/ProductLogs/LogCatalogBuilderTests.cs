@@ -354,6 +354,28 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        [Fact]
+        public void EachStore_SaysWhenItsStreamsWereRead_AndWhetherThatReadWasCutOffOrImpossible()
+        {
+            var t0 = new LogTenant(0, 0);
+            var observed = new LogStreamInventory.Snapshot(ObservedAt,
+            [
+                new ObservedTarget("short", t0, ObservedAt, null, true, [new ObservedLog("short", t0, "billing", "gateway", "fix", 1)]),
+                new ObservedTarget("long", t0, null, "the stream fields of the tenant lack log", false, []),
+            ]);
+            var store = StandardStore();
+
+            var catalog = LogCatalogBuilder.Build(StandardView(), StandardType(), false, store, new StoreQueryAddresses(store), observed);
+
+            Assert.Equal((ObservedAt, true, null), (catalog.Stores[0].ObservedAt, catalog.Stores[0].ObservedTruncated, catalog.Stores[0].ObservedUnavailable));
+            Assert.Equal((null, false), (catalog.Stores[1].ObservedAt, catalog.Stores[1].ObservedTruncated));
+            Assert.Contains("lack log", catalog.Stores[1].ObservedUnavailable);
+
+            // A store the inventory never read.
+            Assert.Equal((null, false, null), (catalog.Stores[2].ObservedAt, catalog.Stores[2].ObservedTruncated, catalog.Stores[2].ObservedUnavailable));
+        }
+
+
         // === Fields ===
 
         [Fact]

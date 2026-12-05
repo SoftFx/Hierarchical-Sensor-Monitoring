@@ -132,6 +132,15 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
 
         [Description("The LogsQL filter of the product's names in this tenant: put it first in every query.")]
         public string Filter { get; init; }
+
+        [Description("When HSM last read this store's streams (UTC), the source of `logs[].observed`; null before the first read.")]
+        public DateTime? ObservedAt { get; init; }
+
+        [Description("Whether that read was cut off at its limit: a log not marked observed may still have lines here.")]
+        public bool ObservedTruncated { get; init; }
+
+        [Description("Why the streams of this store cannot be read; null when they can. Its logs are then never marked observed.")]
+        public string ObservedUnavailable { get; init; }
     }
 
 

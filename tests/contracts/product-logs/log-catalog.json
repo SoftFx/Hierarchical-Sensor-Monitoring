@@ -87,7 +87,10 @@
             "application",
             "log"
           ],
-          "filter": "{product in (\"billing\",\"billing-old\")}"
+          "filter": "{product in (\"billing\",\"billing-old\")}",
+          "observedAt": "2026-12-05T11:00:00Z",
+          "observedTruncated": false,
+          "observedUnavailable": null
         },
         {
           "class": "long",
@@ -113,7 +116,10 @@
             "application",
             "log"
           ],
-          "filter": "{product in (\"billing\",\"billing-old\")}"
+          "filter": "{product in (\"billing\",\"billing-old\")}",
+          "observedAt": "2026-12-05T11:00:00Z",
+          "observedTruncated": false,
+          "observedUnavailable": null
         },
         {
           "class": "short",
@@ -139,7 +145,10 @@
             "application",
             "log"
           ],
-          "filter": "{product in (\"billing\")}"
+          "filter": "{product in (\"billing\")}",
+          "observedAt": "2026-12-05T11:00:00Z",
+          "observedTruncated": false,
+          "observedUnavailable": null
         }
       ],
       "classRoutes": [

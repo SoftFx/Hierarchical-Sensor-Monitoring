@@ -47,7 +47,7 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
             var model = view.Model;
             var names = NamesOf(view);
             var defaultClass = type?.DefaultClass ?? store.DefaultClass;
-            var stores = store.IsOn ? StoresOf(names, store, addresses) : [];
+            var stores = store.IsOn ? StoresOf(names, store, addresses, observed) : [];
 
             var unreadable = view.UnreadableRows.ToList();
 
@@ -110,7 +110,7 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
         // One store per (class, tenant) of every tenant holding one of the names, with only that tenant's names in its
         // filter. Tenants in the order of the names (the product's own first), classes in the order of the settings.
         private static List<LogCatalogStoreDto> StoresOf(IReadOnlyList<(string Name, LogTenant Tenant)> names, LogStoreOptions store,
-            ILogQueryAddresses addresses)
+            ILogQueryAddresses addresses, LogStreamInventory.Snapshot observed)
         {
             var result = new List<LogCatalogStoreDto>();
 
@@ -121,6 +121,7 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
                 foreach (var target in store.TargetsOf(tenant.AccountId, tenant.ProjectId))
                 {
                     var address = addresses.Of(target);
+                    var streams = observed?.TargetOf(target.ClassName, tenant);
 
                     result.Add(new LogCatalogStoreDto
                     {
@@ -141,6 +142,9 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
                         NameField = target.NameField,
                         StreamFields = [.. target.StreamFields],
                         Filter = LogsQlFilter.NameFilter(target.NameField, target.StreamFields, inTenant),
+                        ObservedAt = streams?.ObservedAt,
+                        ObservedTruncated = streams?.Truncated ?? false,
+                        ObservedUnavailable = streams?.Unavailable,
                     });
                 }
             }
