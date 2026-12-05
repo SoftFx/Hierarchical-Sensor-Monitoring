@@ -107,9 +107,9 @@ const MAX_CHECKPOINT_BYTES: u64 = 64 << 20;
 /// file is opened without following a link or blocking, and must be a regular file of a sane size.
 pub fn read_source_checkpoints(source_dir: &Path) -> Result<Vec<Checkpoint>, CheckpointError> {
     let path = source_dir.join(CHECKPOINT_FILE_NAME);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let read = crate::policy::read_regular(&path, MAX_CHECKPOINT_BYTES).map(|(_, text)| text);
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let read = fs::read_to_string(&path);
     match read {
         Ok(json) => parse_checkpoints(json.as_bytes(), &path),

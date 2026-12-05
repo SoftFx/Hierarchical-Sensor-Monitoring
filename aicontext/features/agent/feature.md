@@ -509,6 +509,55 @@ be rotated or deleted and Vector can still rename `checkpoints.new.json` over `c
 stops at the first `lines` newline(s) or the gzip magic, never more than `ignored_header_bytes +
 max_line_bytes`. The reader is not called by the agent yet.
 
+## Product logs: the Windows layer (#2040, part W2 step 3)
+
+What applies the host configuration, deletes delivered files and reports both on Windows is the
+shared Rust crate `src/probe-linux/hsm-linux-probe-logs` (the Linux helper's algorithm: `apply`,
+`files::Survey`, `rule`, `report`) with its Windows layer `src/win/`, linked into the agent as the
+static library `hsm-agent-logs-ffi` (C ABI `include/hsm_agent_logs.h`: `hsm_logs_open`,
+`hsm_logs_pass`, `hsm_logs_readings`, `hsm_logs_sensor_table`, `hsm_logs_free`, `hsm_logs_close`;
+every entry point catches a panic and returns an error). **Not wired into `hsm-agent.exe` yet** (step 4).
+
+- **Opens** (`win/handles.rs`): a file below a read or deletion root is opened name by name with
+  `NtCreateFile` relative to the previous folder's handle and `FILE_OPEN_REPARSE_POINT`; any reparse
+  point on the way counts as a link and is never followed. Paths that name a file in more than one way
+  are refused as text: alternate data streams, 8.3 names, a trailing dot or space, UNC, `\\?\`, `\\.\`,
+  `..`, device names, drive-relative. Names compare without case, as NTFS does.
+- **Survey** (`win/files.rs`): Vector's glob finds the names; identity is `FILE_ID_INFO` (volume + 128-bit
+  id); size, times, link count and the fingerprint come from one handle. A name reached through a link
+  under a read root turns deletion off for its whole source (Vector follows it, the agent does not).
+- **Delete** (`win/deletion.rs`): one handle with `DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES |
+  SYNCHRONIZE` sharing read and delete only, so any writer makes the open a sharing violation (kept);
+  through it the same id, one link, the surveyed size and mtime, age over retention (never under the
+  policy minimum), the same fingerprint, no line of at least `max_line_bytes`, not read-only, and a
+  final path (`GetFinalPathNameByHandleW`) under the deletion root's own final path; then
+  `FileDispositionInfoEx` with `DELETE | POSIX_SEMANTICS`, so the name goes while Vector still holds
+  its handle. No POSIX delete (before Windows 10 1709, not NTFS): the file is kept and the source says
+  "deletion unsupported". Nothing is renamed, so there is no journal.
+- **Writes** (`win/writes.rs`): a temp file in the target folder, `FlushFileBuffers`, then a POSIX
+  rename through its handle (`FileRenameInfoEx`, replace + POSIX semantics, so a reader holding the old
+  file open sharing delete does not stop it), falling back to `MoveFileExW(REPLACE_EXISTING |
+  WRITE_THROUGH)`. Never moved from staging: a moved file keeps its old ACL.
+- **Validate** (`win/validate.rs`): `vector.exe validate --no-environment --resolve-secrets` with a
+  restricted token (`DISABLE_MAX_PRIVILEGE`, low integrity), in a job object (kill on close, 512 MiB,
+  no breakaway), with an empty environment and a 60 s timeout.
+- **Service** (`win/service.rs`): `HsmVector` through the agent's SCM code (callbacks in
+  `hsm_logs_host_t`); a service an administrator disabled is never started, stopped into manual or
+  restarted. Reload: Vector has no `SIGHUP` on Windows, so the base file is rewritten (same bytes) for
+  `--watch-config`; the `Applier` confirms it from `vector_reloaded_total` or restarts.
+- **Policy file** (`win/policy_file.rs`, `%ProgramData%\HSM\logs-policy.json`): read only when it is a
+  regular file with one name, not a reparse point, owned by SYSTEM or Administrators, and no other SID
+  has write, append, delete, `WRITE_DAC` or `WRITE_OWNER` in its DACL; otherwise nothing is applied or
+  deleted. Missing: the defaults (ship nothing).
+- **Metrics** (`win/metrics.rs`): Vector's `file` sink writes `metrics\metrics-%Y%m%d%H.json` (UTC
+  hours); a reading is fresh for 10 s, files older than 2 h are deleted.
+- **Sensors**: the Linux table with Windows wording (`sensors::WINDOWS`); the golden
+  `tests/contracts/product-logs/sensors.json` is rendered by Rust, and the agent's C++ checks its own
+  table against it (step 4).
+- **Tests**: `cargo test -p hsm-linux-probe-logs -p hsm-agent-logs-ffi` on Windows (CI:
+  `product-logs-windows.yml`); with `HSM_VECTOR_BIN=<vector.exe>` and `--include-ignored`,
+  `tests/windows_vector.rs` runs the real Vector for Windows.
+
 ## Logging
 
 `AgentRuntime` installs a fan-out `SetLogger`: the **rolling file** sink takes every line

@@ -112,20 +112,22 @@ struct Sample {
     value: f64,
 }
 
-/// The series of the current connection, by name and tags.
+/// The series of the current connection, by name and tags. (Windows reads the same lines from
+/// files, `crate::win::metrics`, as one connection per Vector process.)
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     /// The connection whose lines count; lines of any other are ignored.
-    current: u64,
+    pub(crate) current: u64,
     /// The last connection accepted.
-    accepted: u64,
-    series: HashMap<String, (String, BTreeMap<String, String>, f64)>,
-    last: Option<Instant>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) accepted: u64,
+    pub(crate) series: HashMap<String, (String, BTreeMap<String, String>, f64)>,
+    pub(crate) last: Option<Instant>,
 }
 
 impl State {
     /// Take one line of connection `connection`. Not a metric event: ignored.
-    fn take(&mut self, connection: u64, line: &[u8], now: Instant) {
+    pub(crate) fn take(&mut self, connection: u64, line: &[u8], now: Instant) {
         if connection != self.current {
             return;
         }
@@ -144,7 +146,7 @@ impl State {
         self.last = Some(now);
     }
 
-    fn reading(&self, fresh: Duration, now: Instant) -> Result<VectorMetrics, String> {
+    pub(crate) fn reading(&self, fresh: Duration, now: Instant) -> Result<VectorMetrics, String> {
         match self.last {
             Some(last) if now.duration_since(last) <= fresh => {}
             Some(last) => {

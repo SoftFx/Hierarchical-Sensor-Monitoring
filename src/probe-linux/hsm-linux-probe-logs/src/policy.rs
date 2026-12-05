@@ -643,6 +643,37 @@ pub fn read_regular(path: &Path, limit: u64) -> std::io::Result<(std::fs::Metada
     Ok((metadata, text))
 }
 
+/// [`read_regular`] on Windows: the file is opened without following a reparse point, and one
+/// that is a reparse point (a symbolic link, a junction, anything else) or a directory is refused.
+#[cfg(windows)]
+pub fn read_regular(path: &Path, limit: u64) -> std::io::Result<(std::fs::Metadata, String)> {
+    use std::io::Read;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` and `FILE_ATTRIBUTE_REPARSE_POINT`.
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const REPARSE_POINT: u32 = 0x400;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    if metadata.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("larger than {limit} bytes"),
+        ));
+    }
+    let mut text = String::new();
+    file.take(limit).read_to_string(&mut text)?;
+    Ok((metadata, text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

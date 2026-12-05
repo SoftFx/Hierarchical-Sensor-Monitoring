@@ -1,0 +1,111 @@
+/*
+ * hsm_agent_logs.h - product logs on Windows (#2040, part W2): the C ABI of the static library
+ * hsm_agent_logs_ffi.lib (src/probe-linux/hsm-agent-logs-ffi), which the HSM agent links.
+ *
+ * The agent's worker thread opens one handle and calls hsm_logs_pass after it wrote the host
+ * configuration it fetched into its handover file, and every 30 s besides; hsm_logs_readings turns
+ * the status a pass returned into the values of the product logs sensors (the table is the golden
+ * tests/contracts/product-logs/sensors.json). A handle is used from one thread at a time.
+ *
+ * Every function returns an error instead of throwing or aborting: a panic inside the library is
+ * caught at the boundary. Every string it returns is UTF-8, NUL-terminated, and freed with
+ * hsm_logs_free.
+ *
+ * The layouts below are checked against the Rust side when the library builds
+ * (hsm-agent-logs-ffi/build.rs): a change here must change both.
+ */
+#ifndef HSM_AGENT_LOGS_H
+#define HSM_AGENT_LOGS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The start type of HsmVector, as the agent's service code names it. */
+enum {
+    HSM_LOGS_START_AUTOMATIC = 0,
+    HSM_LOGS_START_MANUAL = 1,
+    HSM_LOGS_START_DISABLED = 2
+};
+
+/* What query_state reports of HsmVector. */
+typedef struct hsm_logs_service_state_t {
+    int32_t exists;     /* non-zero when the service is registered */
+    int32_t running;    /* non-zero when it is anything but stopped (pending states included) */
+    int32_t start_type; /* HSM_LOGS_START_* */
+} hsm_logs_service_state_t;
+
+/* The size of the error buffer each callback may write a NUL-terminated reason into. */
+#define HSM_LOGS_ERROR_SIZE 512
+
+/*
+ * The agent's service control code, which owns the SCM. Every callback returns 0 on success; on a
+ * failure anything else, and it may write why into error (at most error_size bytes, NUL included).
+ * They are called only from inside hsm_logs_pass, on its thread, and must not throw.
+ */
+typedef int32_t (*hsm_logs_query_fn)(void* context, hsm_logs_service_state_t* state, char* error,
+                                     size_t error_size);
+typedef int32_t (*hsm_logs_action_fn)(void* context, char* error, size_t error_size);
+typedef int32_t (*hsm_logs_set_start_fn)(void* context, int32_t start_type, char* error,
+                                         size_t error_size);
+
+typedef struct hsm_logs_host_t {
+    void* context;                        /* passed back to every callback */
+    hsm_logs_query_fn query_state;        /* the state of HsmVector */
+    hsm_logs_action_fn start;             /* start it and return once it runs (or failed) */
+    hsm_logs_action_fn stop;              /* stop it and return once it stopped (or failed) */
+    hsm_logs_set_start_fn set_start_type; /* HSM_LOGS_START_AUTOMATIC or _MANUAL, never _DISABLED */
+    hsm_logs_action_fn restart;           /* stop, wait, start */
+} hsm_logs_host_t;
+
+typedef struct hsm_logs_t hsm_logs_t;
+
+/*
+ * Opens the product logs of this host. layout_json (camelCase):
+ *   {"programData": "C:\\ProgramData", "stateDir": "C:\\ProgramData\\HSM\\vector",
+ *    "vectorBin": "<agent dir>\\vector\\bin\\vector.exe"}
+ * and optionally "policyFile", "deletionPeriodSecs", "retryPeriodSecs", "validateTimeoutSecs".
+ * host is copied; its context must outlive the handle. NULL on a failure, with *error set (when
+ * error is not NULL) to a string to free with hsm_logs_free.
+ */
+hsm_logs_t* hsm_logs_open(const char* layout_json, const hsm_logs_host_t* host, char** error);
+
+/*
+ * One pass: the policy, the handover file at handover_path (UTF-8; a missing file means nothing
+ * was handed over yet), the configuration, the survey, deletion when due, Vector's state. Returns
+ * the status JSON (the Linux helper's status format) or NULL with *error set.
+ * wall_ms: the agent's wall clock, Unix milliseconds.
+ */
+char* hsm_logs_pass(hsm_logs_t* logs, const char* handover_path, int64_t wall_ms, char** error);
+
+/*
+ * The sensor values one status means, as a JSON array of
+ *   {"path": "...", "type": "bool"|"int"|"string", "value": ..., "status": "ok"|"error",
+ *    "comment": "..." (optional)}
+ * previous_status_json: the status of the pass before (NULL for the first one); the counters are
+ * the difference between the two. delivery_json (NULL when the agent fetched nothing yet):
+ *   {"wanted": "<version>"|"none", "handedOver": {"version": "...", "atMonoNs": N},
+ *    "problem": "why the wanted configuration is not handed over"}
+ * all optional; atMonoNs is GetTickCount64() * 1000000 when the file was in place.
+ * NULL with *error set on a failure. Needs no handle.
+ */
+char* hsm_logs_readings(const char* status_json, const char* previous_status_json,
+                        const char* delivery_json, char** error);
+
+/* The sensor table (the golden tests/contracts/product-logs/sensors.json), JSON. */
+char* hsm_logs_sensor_table(char** error);
+
+/* Frees a string this library returned. NULL is ignored. */
+void hsm_logs_free(char* text);
+
+/* Closes a handle. NULL is ignored. */
+void hsm_logs_close(hsm_logs_t* logs);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HSM_AGENT_LOGS_H */
