@@ -56,6 +56,14 @@ namespace HSMServer.Core.LogStore
 
         public LogStoreLogin Read { get; init; }
 
+        // The address readers outside HSM query (people, AI agents through the log catalog, #2042): an existing store's
+        // QueryUrl, else its read address. Null for the bundled store, which is read from outside only through HSM's
+        // read gate (step 4).
+        public Uri QueryUri { get; init; }
+
+        // The store's web UI (vmui) for links; null when not set.
+        public Uri UiUri { get; init; }
+
         // The bundled instances answer /health; an existing store's proxy may not route it.
         public required bool IsBundled { get; init; }
 

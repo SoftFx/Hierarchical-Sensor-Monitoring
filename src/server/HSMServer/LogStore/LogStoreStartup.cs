@@ -120,6 +120,11 @@ namespace HSMServer.LogStore
             services.AddSingleton(options);
             services.AddSingleton<ILogStoreSecrets>(_ => new LogStoreSecretFolder(SecretsFolder));
 
+            // The log catalog (#2042): the addresses readers are given (step 4 replaces them with the read gate's) and the
+            // streams found in the store.
+            services.AddSingleton<ILogQueryAddresses>(_ => new StoreQueryAddresses(options));
+            services.AddSingleton<LogStreamInventory>();
+
             // Each call has its own timeout (VictoriaLogsClient); the client's own is off.
             services.AddHttpClient<ILogStoreClient, VictoriaLogsClient>(client => client.Timeout = Timeout.InfiniteTimeSpan)
                     .ConfigurePrimaryHttpMessageHandler(() => CreatePrimaryHandler(options));
@@ -128,6 +133,7 @@ namespace HSMServer.LogStore
             {
                 services.AddHostedService<LogStoreStartupCheck>();
                 services.AddHostedService<LogStoreSensorsService>();
+                services.AddHostedService<LogStreamInventoryService>();
             }
 
             return services;
