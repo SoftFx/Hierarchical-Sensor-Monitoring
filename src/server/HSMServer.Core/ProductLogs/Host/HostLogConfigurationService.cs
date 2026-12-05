@@ -95,6 +95,10 @@ namespace HSMServer.Core.ProductLogs.Host
         private readonly ConcurrentDictionary<Guid, object> _composing = new();
         private readonly ConcurrentDictionary<Guid, HostConfigurationDelivery> _deliveries = new();
 
+        // The reason of each product's refusal as last logged: a refusal is logged when it starts and when its reason
+        // changes, not on every recomposition. Written under the product's _composing lock.
+        private readonly ConcurrentDictionary<Guid, string> _refusals = new();
+
         // Bumped by every invalidation, under _invalidation: a composition that started before one is not cached.
         private readonly object _invalidation = new();
         private long _generation;
@@ -165,6 +169,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 var now = _time.GetTimestamp();
                 var generation = Interlocked.Read(ref _generation);
                 HostComposition composition;
+                var failed = false;
 
                 try
                 {
@@ -174,7 +179,10 @@ namespace HSMServer.Core.ProductLogs.Host
                 {
                     _logger.Error(ex, $"Product logs: the host configuration of the product {productId} could not be composed.");
                     composition = HostComposition.Refuse(CompositionFailed);
+                    failed = true;
                 }
+
+                NoteRefusal(productId, composition, failed);
 
                 // A rule, source or product change that came while composing may not be in it: it is not cached.
                 lock (_invalidation)
@@ -183,6 +191,27 @@ namespace HSMServer.Core.ProductLogs.Host
 
                 return composition;
             }
+        }
+
+        // A refusal leaves the product's agents with what they have (no directive), so it is logged at Warn: when it starts
+        // and when its reason changes. The reasons name rows, classes and password files, never a value. A composition
+        // that threw is logged at Error where it is caught.
+        private void NoteRefusal(Guid productId, HostComposition composition, bool loggedAlready)
+        {
+            if (composition.Outcome != HostCompositionOutcome.Refused)
+            {
+                _refusals.TryRemove(productId, out _);
+                return;
+            }
+
+            if (_refusals.TryGetValue(productId, out var last) && last == composition.Reason)
+                return;
+
+            _refusals[productId] = composition.Reason;
+
+            if (!loggedAlready)
+                _logger.Warn($"Product logs: the host configuration of the product '{_cache.GetProduct(productId)?.DisplayName}' ({productId}) is refused, " +
+                             $"its agents keep the one they have: {composition.Reason}");
         }
 
         private HostComposition Fresh(Guid productId) =>
@@ -353,6 +382,7 @@ namespace HSMServer.Core.ProductLogs.Host
             if (action == ActionType.Delete)
             {
                 _composing.TryRemove(product.Id, out _);
+                _refusals.TryRemove(product.Id, out _);
 
                 foreach (var delivery in _deliveries.Values.Where(d => d.ProductId == product.Id))
                     _deliveries.TryRemove(delivery.KeyId, out _);

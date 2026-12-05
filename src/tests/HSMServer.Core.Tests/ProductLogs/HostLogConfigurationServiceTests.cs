@@ -400,6 +400,48 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(HostConfigurationAnswerStatus.Unavailable, hosts.Serve(key.Id.ToString(), null).Status);
         }
 
+        // A refusal is logged when it starts and when its reason changes, not on every refill of the cache, and the line
+        // names the product and the reason, never a password.
+        [Fact]
+        public async Task ARefusal_IsLoggedOnce_AndAgainWhenItsReasonChanges()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var id = a.Id.ToString();
+
+            using var warns = new WarnCapture(line => line.Contains(id), NLog.LogLevel.Warn, typeof(HostLogConfigurationService).FullName);
+
+            Assert.Equal(HostCompositionOutcome.Composed, hosts.Get(a.Id).Outcome);
+            Assert.Empty(warns.Lines);
+
+            _secrets.Values.Remove("long-write-0");
+
+            for (var i = 0; i < 3; i++)
+            {
+                _time.Advance(HostLogConfigurationService.MaxAge);
+                Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id).Outcome);
+            }
+
+            var first = Assert.Single(warns.Lines);
+            Assert.Contains(a.DisplayName, first);
+            Assert.Contains("long-write-0", first);
+
+            // The product's folder has no tenant of its own: its logins are tenant 0's ("other-tenant-...").
+            _secrets.Values["long-write-0"] = "other-tenant-long";
+            _secrets.Values.Remove("short-write-0");
+
+            for (var i = 0; i < 3; i++)
+            {
+                _time.Advance(HostLogConfigurationService.MaxAge);
+                Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id).Outcome);
+            }
+
+            Assert.Equal(2, warns.Lines.Count);
+            Assert.Contains("short-write-0", warns.Lines[1]);
+
+            Assert.All(warns.Lines, line => Assert.DoesNotContain("other-tenant", line));
+        }
+
         [Fact]
         public async Task AnUnreadableTypeRow_RefusesTheConfiguration()
         {
