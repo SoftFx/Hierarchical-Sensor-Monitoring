@@ -225,6 +225,11 @@ namespace HSMDataCollector.Core
             var fileStopped = false;
             var commandStopped = false;
 
+            var beforeLoopsStop = BeforeQueueLoopsStopForTests;
+
+            if (beforeLoopsStop != null)
+                await TryStopPhase(beforeLoopsStop, failures).ConfigureAwait(false);
+
             await Task.WhenAll(
                 TryStopPhase(async () => dataStopped = await _dataQueue.StopAsync(mode).ConfigureAwait(false), failures),
                 TryStopPhase(async () => priorityStopped = await _priorityQueue.StopAsync(mode).ConfigureAwait(false), failures),
@@ -292,6 +297,12 @@ namespace HSMDataCollector.Core
                 await TryStopPhase(() => tablesDrain, failures).ConfigureAwait(false);
             }
         }
+
+        /// <summary>
+        /// For tests (#2013): awaited by a stop with a drain right before the loops of the value queues are stopped, so a
+        /// test can hold the stop at the moment those loops still run.
+        /// </summary>
+        internal Func<Task> BeforeQueueLoopsStopForTests { get; set; }
 
         private async Task StopWithoutFlushAsync(ShutdownMode mode, List<Exception> failures)
         {
