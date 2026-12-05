@@ -46,9 +46,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     # The same build + smoke as probe-linux.yml's `deb` job (green in 1-1.5 min, slowest 1 min 14 s;
-    # this lane has not run yet) plus the release lookup and the artifact upload: 15 min ends a
-    # stalled mirror instead of GitHub's 6 h default.
-    timeout-minutes: 15
+    # this lane has not run yet) plus the release lookup and the artifact upload, and since #2040 the
+    # Vector download, its test and a ~160 MB binary to compress: 25 min ends a stalled mirror
+    # instead of GitHub's 6 h default.
+    timeout-minutes: 25
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -9,6 +9,7 @@ using System.Threading;
 using NLog;
 using HSMCommon.Constants;
 using HSMCommon.Model;
+using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
 using HSMCommon.TaskResult;
 using HSMDatabase.AccessManager;
 using HSMDatabase.AccessManager.DatabaseEntities;
@@ -747,6 +748,44 @@ namespace HSMDatabase.DatabaseWorkCore
         public void PutDumpPasswords(ProductDumpPasswordsEntity entity) => _environmentDatabase.PutDumpPasswords(entity);
 
         public void RemoveDumpPasswords(Guid productId) => _environmentDatabase.RemoveDumpPasswords(productId);
+
+        public ProductLogsRows<ProductLogsEntity> GetAllProductLogs() => _environmentDatabase.ReadAllProductLogs();
+
+        public void PutProductLogs(ProductLogsEntity entity) => _environmentDatabase.PutProductLogs(entity);
+
+        public void RemoveProductLogs(Guid productId) => _environmentDatabase.RemoveProductLogs(productId);
+
+        public ProductLogsRows<LogProductTypeEntity> GetAllLogProductTypes() => _environmentDatabase.ReadAllLogProductTypes();
+
+        public void PutLogProductType(LogProductTypeEntity entity) => _environmentDatabase.PutLogProductType(entity);
+
+        public void RemoveLogProductType(string name) => _environmentDatabase.RemoveLogProductType(name);
+
+        public LogSettingsEntity GetLogSettings() => _environmentDatabase.ReadLogSettings();
+
+        public void PutLogSettings(LogSettingsEntity entity) => _environmentDatabase.PutLogSettings(entity);
+
+        public ProductLogsRows<FolderLogTenantEntity> GetAllFolderLogTenants() => _environmentDatabase.ReadAllFolderLogTenants();
+
+        public void PutFolderLogTenant(FolderLogTenantEntity entity) => _environmentDatabase.PutFolderLogTenant(entity);
+
+        public void RemoveFolderLogTenant(Guid folderId) => _environmentDatabase.RemoveFolderLogTenant(folderId);
+
+        public ProductLogsRows<LogTypeSensorsEntity> GetAllLogTypeSensors() => _environmentDatabase.ReadAllLogTypeSensors();
+
+        public void PutLogTypeSensors(LogTypeSensorsEntity entity) => _environmentDatabase.PutLogTypeSensors(entity);
+
+        public void RemoveLogTypeSensors(string typeName) => _environmentDatabase.RemoveLogTypeSensors(typeName);
+
+        public ProductLogsRows<LogTypeQueriesEntity> GetAllLogTypeQueries() => _environmentDatabase.ReadAllLogTypeQueries();
+
+        public void PutLogTypeQueries(LogTypeQueriesEntity entity) => _environmentDatabase.PutLogTypeQueries(entity);
+
+        public void RemoveLogTypeQueries(string typeName) => _environmentDatabase.RemoveLogTypeQueries(typeName);
+
+        public LogSensorStateEntity GetLogSensorState() => _environmentDatabase.ReadLogSensorState();
+
+        public void PutLogSensorState(LogSensorStateEntity entity) => _environmentDatabase.PutLogSensorState(entity);
 
         #endregion
 

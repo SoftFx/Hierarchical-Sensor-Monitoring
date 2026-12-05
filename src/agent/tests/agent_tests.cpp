@@ -3,6 +3,7 @@
 // every CI lane can run them; the data-dir DACL tests (#1279) are compiled on Windows only.
 
 #include "agent/config.hpp"
+#include "agent/exit_codes.hpp"
 #include "agent/launch_hint.hpp"
 #include "agent/retired_port.hpp"
 
@@ -328,6 +329,19 @@ namespace
         Check(contains(L"Logs: %ProgramData%\\HSM Agent\\logs"), "log location");
         Check(contains(L"README.txt"), "points at the bundle README");
         Check(std::wstring(hsm::agent::kLaunchHintTitle) == L"HSM Agent", "message box title");
+    }
+
+    // #2040: a failed Vector step has its own exit code, so the install scripts still start HSMAgent
+    // (metrics do not stop for the log shipper) and only a failure of the agent's own step aborts them.
+    void InstallExitCodeKeepsVectorFailuresApart()
+    {
+        using hsm::agent::AgentAndVectorExitCode;
+        using hsm::agent::kExitVectorStepFailed;
+        Check(kExitVectorStepFailed == 3, "the documented code the scripts test for");
+        Check(AgentAndVectorExitCode(0, true) == 0, "both steps succeeded");
+        Check(AgentAndVectorExitCode(0, false) == kExitVectorStepFailed, "agent installed, Vector failed");
+        Check(AgentAndVectorExitCode(1, true) == 1, "the agent's own failure");
+        Check(AgentAndVectorExitCode(1, false) == 1, "the agent's own failure wins");
     }
 
     // --- Retired server ports (#1655) ---------------------------------------------------------------
@@ -886,6 +900,8 @@ namespace
             }
             free(old);
             _wputenv_s(L"ProgramData", root_.c_str());
+            // The agent takes ProgramData from the known folder, not the variable (#2040).
+            hsm::agent::OverrideProgramDataDirForTests(root_.wstring());
 
             // What %ProgramData% hands every subfolder: an inheritable BUILTIN\Users read + execute ACE.
             std::vector<BYTE> users = WellKnownSid(WinBuiltinUsersSid);
@@ -900,6 +916,7 @@ namespace
         ~LegacyDataDir()
         {
             _wputenv_s(L"ProgramData", had_old_ ? old_program_data_.c_str() : L"");
+            hsm::agent::OverrideProgramDataDirForTests(L"");
             Remove();
         }
 
@@ -1137,6 +1154,7 @@ namespace
         const std::wstring old_value = had_old ? old : L"";
         free(old);
         _wputenv_s(L"ProgramData", program_data.c_str());
+        hsm::agent::OverrideProgramDataDirForTests(program_data.wstring());
 
         std::vector<std::string> acl_errors;
         hsm::agent::EnsureDirectories(&acl_errors);
@@ -1157,6 +1175,7 @@ namespace
         CheckEq(SecuritySddl(target), target_before, "logs junction target unchanged");
 
         _wputenv_s(L"ProgramData", had_old ? old_value.c_str() : L"");
+        hsm::agent::OverrideProgramDataDirForTests(L"");
 
         // Cleanup: re-grant the (owning) runner access to the hardened data dir, drop the junctions
         // without touching their target, then delete the scratch tree.
@@ -1196,6 +1215,7 @@ namespace
             { "agent_retired_port_notices_name_the_fix", RetiredPortNoticesNameTheFix },
             { "agent_retired_port_watcher_confirms_and_throttles", RetiredPortWatcherConfirmsAndThrottles },
             { "agent_retired_port_move_keeps_the_file_as_it_is_now", RetiredPortMoveKeepsTheFileAsItIsNow },
+            { "agent_install_exit_code_keeps_vector_failures_apart", InstallExitCodeKeepsVectorFailuresApart },
 #ifdef _WIN32
             { "agent_dir_acl_is_protected_system_and_admins_only", DirAclIsProtectedSystemAndAdminsOnly },
             { "agent_dir_acl_admin_reads_and_rewrites_config", DirAclAdminReadsAndRewritesConfig },

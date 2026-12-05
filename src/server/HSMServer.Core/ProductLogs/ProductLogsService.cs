@@ -1,0 +1,1706 @@
+using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
+using HSMServer.Core.Cache;
+using HSMServer.Core.DataLayer;
+using HSMServer.Core.Journal;
+using HSMServer.Core.LogSensors;
+using HSMServer.Core.Model;
+using HSMServer.Core.ProductLogs.Vrl;
+using HSMServer.Core.TableOfChanges;
+using NLog;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace HSMServer.Core.ProductLogs
+{
+    public enum ProductLogsOutcome
+    {
+        Ok,
+        NotFound,
+
+        // Field-keyed messages in Errors.
+        Invalid,
+
+        // The change contradicts the state (a name another product holds, a type in use, a tenant fixed by logs in
+        // use) or did not reach the database; Message says which.
+        Conflict,
+    }
+
+
+    public sealed record ProductLogsResult<T>(T Value, ProductLogsOutcome Outcome, IDictionary<string, string[]> Errors, string Message)
+    {
+        public bool Success => Outcome == ProductLogsOutcome.Ok;
+
+        public static ProductLogsResult<T> Ok(T value) => new(value, ProductLogsOutcome.Ok, null, null);
+
+        public static ProductLogsResult<T> NotFound() => new(default, ProductLogsOutcome.NotFound, null, null);
+
+        public static ProductLogsResult<T> Invalid(IDictionary<string, string[]> errors) => new(default, ProductLogsOutcome.Invalid, errors, null);
+
+        public static ProductLogsResult<T> Invalid(string key, string message) => Invalid(new Dictionary<string, string[]> { [key] = [message] });
+
+        public static ProductLogsResult<T> Conflict(string message) => new(default, ProductLogsOutcome.Conflict, null, message);
+    }
+
+
+    /// <summary>A source in effect for a product: its own, its type's, or a convention source it did not list.</summary>
+    public sealed record EffectiveLogSource(LogSource Source, bool FromProductType, bool Implicit);
+
+
+    /// <summary>The log model of a product as it is in effect.</summary>
+    public sealed record ProductLogsView(Guid ProductId, string ProductName, LogTenant Tenant, ProductLogs Model,
+        IReadOnlyList<EffectiveLogSource> EffectiveSources)
+    {
+        /// <summary>
+        /// The stored rows the view comes from that could not be read or parsed (the product's own, its folder's tenant,
+        /// its type): what the view shows in their place is not what is stored, and none of them is overwritten.
+        /// </summary>
+        public IReadOnlyList<string> UnreadableRows { get; init; } = [];
+
+        /// <summary>
+        /// The revision of the product's type when the view was made; null without a type, or when the type's row cannot be
+        /// read. A sources write passes it back as expectedTypeRevision (#2043): the ids of the type's sources it switches
+        /// off are those of this revision.
+        /// </summary>
+        public long? ProductTypeRevision { get; init; }
+    }
+
+
+    /// <summary>A log name of any product: the first name (its own), an extra one, or one left by a deleted product.</summary>
+    public sealed record LogNameView(string Name, LogTenant? Tenant, Guid ProductId, string ProductName, bool IsOwnName, LogNameOrigin? Origin, bool Orphaned);
+
+
+    /// <summary>
+    /// A root product as the admin page lists it (#2043): its folder, its product type and whether its logs are in use (a
+    /// type, a name beyond its own, or a source). Unreadable: its stored row cannot be read, so the rest is not what is stored.
+    /// </summary>
+    public sealed record ProductLogsSummary(Guid ProductId, string ProductName, Guid? FolderId, string ProductType, bool HasLogs, bool Unreadable);
+
+
+    /// <summary>
+    /// The log model of products (#2037, ADR-0026): the product type and log names of each root product, the log sources of
+    /// products and product types, the parsing, masking and class rules of each type, the masking rules of all types and
+    /// the tenant of each folder. Kept in memory, stored in rows of its own (see <see cref="ProductLogsEntity"/>), changed
+    /// through this class only. Every change runs under one lock, writes the database first and publishes only after the
+    /// write landed. Every change leaves `productLogs` journal records. Authorization is the caller's (administrators only).
+    ///
+    /// A log name belongs to one product: the names share one namespace with root product names, held by the cache
+    /// (<see cref="ITreeValuesCache.TryClaimLogName"/>). A product with logs in use also has its own name claimed, so a
+    /// deleted product's names stay reserved (orphaned) until an administrator releases them.
+    /// </summary>
+    /// <summary>The log names the products a reader sees give it, per tenant (the read gate, #2039).</summary>
+    public interface ILogReadableNames
+    {
+        IReadOnlyDictionary<LogTenant, IReadOnlyList<string>> GetReadableNames(IEnumerable<Guid> productIds);
+    }
+
+
+    public sealed class ProductLogsService : IDisposable, ILogReadableNames
+    {
+        public const string JournalEnviroment = "Product logs";
+
+        // The keys of the stored rows, as the database reports a row it cannot read. A row that failed to read or parse is
+        // in _unreadableRows: no write path replaces or removes it, and every view built from it says so.
+        public const string LogSettingsRowKey = "LogSettings_";
+
+        public static string ProductRowKey(Guid productId) => "ProductLogs_" + productId;
+
+        public static string TypeRowKey(string name) => "LogProductType_" + name;
+
+        public static string FolderTenantRowKey(Guid folderId) => "FolderLogTenant_" + folderId;
+
+        public static string TypeSensorsRowKey(string name) => "LogTypeSensors_" + name;
+
+        public static string TypeQueriesRowKey(string name) => "LogTypeQueries_" + name;
+
+        private static string UnreadableMessage(string key) =>
+            $"The stored row {key} cannot be read: it is kept as it is, and not replaced or removed until an administrator has repaired or removed it in the database.";
+
+        // The journal entity of the settings that belong to no product, type or folder.
+        public static readonly Guid GlobalSettingsEntityId = new("8a1d4f3e-2037-4c0b-9a6e-6c0d1f5e2037");
+
+        private static readonly Logger _logger = LogManager.GetCurrentClassLogger();
+
+        private readonly object _lock = new();
+
+        private readonly IDatabaseCore _database;
+        private readonly ITreeValuesCache _cache;
+        private readonly IJournalService _journal;
+        private readonly ILogStoreSettings _store;
+        private readonly Func<DateTime> _clock;
+
+        private readonly Dictionary<Guid, ProductLogs> _products = [];
+        private readonly Dictionary<string, LogProductType> _types = new(StringComparer.Ordinal);
+        private readonly Dictionary<Guid, LogTenant> _folderTenants = [];
+
+        // The log-based sensors of each type that has any (#2041), from their own rows.
+        private readonly Dictionary<string, LogTypeSensors> _typeSensors = new(StringComparer.Ordinal);
+
+        // The saved queries of each type that has any (#2043), from their own rows.
+        private readonly Dictionary<string, LogTypeQueries> _typeQueries = new(StringComparer.Ordinal);
+
+        // The name and the folder of every root product as this service last saw them: a rename and a folder move are
+        // told apart from other updates by them.
+        private readonly Dictionary<Guid, (string Name, Guid? Folder)> _lastSeen = [];
+
+        private readonly HashSet<string> _unreadableRows = new(StringComparer.Ordinal);
+
+        private IReadOnlyList<LogMaskingRule> _globalMasking = [];
+        private long _globalMaskingRevision;
+        private long _journalTicks;
+
+
+        /// <summary>Raised after a change of what the transforms are generated from (types, rules, masking of all types).</summary>
+        public event Action RulesChanged;
+
+        /// <summary>Raised after a change of what an agent of the product reads (step 3 sends it a new host configuration).</summary>
+        public event Action<Guid> SourcesChanged;
+
+
+        public ProductLogsService(IDatabaseCore database, ITreeValuesCache cache, IJournalService journal, ILogStoreSettings store,
+            Func<DateTime> clock = null)
+        {
+            _database = database ?? throw new ArgumentNullException(nameof(database));
+            _cache = cache ?? throw new ArgumentNullException(nameof(cache));
+            _journal = journal ?? throw new ArgumentNullException(nameof(journal));
+            _store = store ?? new UnconfiguredLogStore();
+            _clock = clock ?? (() => DateTime.UtcNow);
+
+            Load();
+
+            _cache.ChangeProductEvent += ChangeProductHandler;
+        }
+
+        public void Dispose() => _cache.ChangeProductEvent -= ChangeProductHandler;
+
+
+        /// <summary>The keys of stored rows that could not be read: kept as they are, never overwritten.</summary>
+        public IReadOnlyCollection<string> UnreadableRows
+        {
+            get
+            {
+                lock (_lock)
+                    return [.. _unreadableRows];
+            }
+        }
+
+        /// <summary>Whether the stored row of this key could not be read or parsed.</summary>
+        public bool IsRowUnreadable(string key)
+        {
+            lock (_lock)
+                return _unreadableRows.Contains(key);
+        }
+
+
+        // === Products ===
+
+        public ProductLogsResult<ProductLogsView> GetProduct(Guid productId)
+        {
+            lock (_lock)
+                return TryGetRoot(productId, out var product) ? ProductLogsResult<ProductLogsView>.Ok(ViewOf(product)) : ProductLogsResult<ProductLogsView>.NotFound();
+        }
+
+        /// <summary>Every root product with its type and whether its logs are in use, ordered by name (the admin page's picker, #2043).</summary>
+        public IReadOnlyList<ProductLogsSummary> GetProducts()
+        {
+            lock (_lock)
+                return [.. _cache.GetProducts()
+                    .Where(p => p.IsRoot)
+                    .Select(p =>
+                    {
+                        _products.TryGetValue(p.Id, out var model);
+
+                        return new ProductLogsSummary(p.Id, p.DisplayName, p.FolderId, model?.ProductType, model?.HasLogs ?? false,
+                            IsRowUnreadable(ProductRowKey(p.Id)));
+                    })
+                    .OrderBy(p => p.ProductName, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(p => p.ProductId)];
+        }
+
+        public ProductLogsResult<ProductLogsView> SetProductType(Guid productId, string typeName, InitiatorInfo initiator)
+        {
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<ProductLogsView>.NotFound();
+
+                typeName = string.IsNullOrEmpty(typeName) ? null : typeName;
+
+                if (typeName is not null && _unreadableRows.Contains(TypeRowKey(typeName)))
+                    return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(TypeRowKey(typeName)));
+
+                if (typeName is not null && !_types.ContainsKey(typeName))
+                    return ProductLogsResult<ProductLogsView>.Invalid("productType", $"There is no product type '{typeName}'.");
+
+                var current = ModelOf(product);
+
+                if (current.ProductType == typeName)
+                    return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+
+                var next = current with { ProductType = typeName };
+
+                if (ProductLogsValidator.ChannelConflicts(EffectiveSources(next).Select(s => s.Source)) is { Count: > 0 } conflicts)
+                    return ProductLogsResult<ProductLogsView>.Invalid(new Dictionary<string, string[]> { ["productType"] = [.. conflicts] });
+
+                if (Save(product, next, initiator, [new("Product type", current.ProductType ?? "", typeName ?? "")]) is { } failure)
+                    return ProductLogsResult<ProductLogsView>.Conflict(failure);
+
+                SourcesChanged?.Invoke(productId);
+                return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+            }
+        }
+
+        /// <summary>Attaches a log name to a product; a name another product holds (as its name or a log name) is refused.</summary>
+        public ProductLogsResult<ProductLogsView> AddLogName(Guid productId, string name, LogTenant? tenant, InitiatorInfo initiator,
+            LogNameOrigin origin = LogNameOrigin.Administrator)
+        {
+            if (ProductLogsValidator.CheckLogName(name) is { } problem)
+                return ProductLogsResult<ProductLogsView>.Invalid("name", problem);
+
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<ProductLogsView>.NotFound();
+
+                var current = ModelOf(product);
+
+                // The own name in another tenant, or found in the store (which marks the product's logs in use), is an entry.
+                if (name == product.DisplayName && origin != LogNameOrigin.Store && (tenant is null || tenant == TenantOf(product)))
+                    return ProductLogsResult<ProductLogsView>.Invalid("name", $"'{name}' is the product's own name: it is its first log name already.");
+
+                if (current.Names.Any(n => n.Name == name && n.Tenant == tenant))
+                    return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+
+                if (!_cache.TryClaimLogName(name, productId, out var holder))
+                    return ProductLogsResult<ProductLogsView>.Conflict(HolderMessage(name, holder));
+
+                var next = current with { Names = [.. current.Names, new LogNameEntry(name, tenant, origin, _clock(), initiator?.Info ?? initiator?.Type.ToString())] };
+
+                if (Save(product, next, initiator, [new("Log name", "", Describe(name, tenant))]) is { } failure)
+                {
+                    if (!current.Names.Any(n => n.Name == name) && name != product.DisplayName)
+                        _cache.ReleaseLogName(name, productId);
+
+                    return ProductLogsResult<ProductLogsView>.Conflict(failure);
+                }
+
+                return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+            }
+        }
+
+        /// <summary>Removes an extra log name (every tenant of it when <paramref name="tenant"/> is null); the own name stays.</summary>
+        public ProductLogsResult<ProductLogsView> RemoveLogName(Guid productId, string name, LogTenant? tenant, InitiatorInfo initiator)
+        {
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<ProductLogsView>.NotFound();
+
+                var current = ModelOf(product);
+                var removed = current.Names.Where(n => n.Name == name && (tenant is null || n.Tenant == tenant)).ToList();
+
+                if (removed.Count == 0)
+                    return name == product.DisplayName
+                        ? ProductLogsResult<ProductLogsView>.Invalid("name", "The product's own name is its first log name and cannot be removed.")
+                        : ProductLogsResult<ProductLogsView>.NotFound();
+
+                var next = current with { Names = [.. current.Names.Except(removed)] };
+
+                if (Save(product, next, initiator, [.. removed.Select(n => new JournalAppender.Change("Log name", Describe(n.Name, n.Tenant), ""))]) is { } failure)
+                    return ProductLogsResult<ProductLogsView>.Conflict(failure);
+
+                if (name != product.DisplayName && !next.Names.Any(n => n.Name == name))
+                    _cache.ReleaseLogName(name, productId);
+
+                return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+            }
+        }
+
+        /// <summary>
+        /// Replaces the product's own sources and the sources of its type it switches off. Pass expectedRevision (of the
+        /// product's log model, which counts every change of its type, names and sources) to refuse a change made over a
+        /// newer one, and expectedTypeRevision (of its type, <see cref="ProductLogsView.ProductTypeRevision"/>) to refuse
+        /// disabled ids chosen against an older type; a product without a type refuses any expectedTypeRevision.
+        /// </summary>
+        public ProductLogsResult<ProductLogsView> SetProductSources(Guid productId, IReadOnlyList<LogSource> sources,
+            IReadOnlyList<string> disabledTypeSourceIds, InitiatorInfo initiator, long? expectedRevision = null, long? expectedTypeRevision = null)
+        {
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<ProductLogsView>.NotFound();
+
+                var errors = new ProductLogsValidator.Errors();
+                var normalized = ProductLogsValidator.NormalizeSources(sources, ofType: false, errors);
+                var disabled = (disabledTypeSourceIds ?? []).Distinct(StringComparer.Ordinal).ToList();
+
+                if (disabled.Count > ProductLogsValidator.MaxSources || disabled.Any(id => string.IsNullOrEmpty(id) || id.Length > 128))
+                    errors.Add("disabledTypeSourceIds", "At most 100 ids of sources of the product's type.");
+
+                if (errors.Any)
+                    return ProductLogsResult<ProductLogsView>.Invalid(errors.ToDictionary());
+
+                var current = ModelOf(product);
+
+                if (_unreadableRows.Contains(ProductRowKey(product.Id)))
+                    return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(ProductRowKey(product.Id)));
+
+                if (expectedRevision is { } expected && expected != current.Revision)
+                    return ProductLogsResult<ProductLogsView>.Conflict(
+                        $"The log model of product '{product.DisplayName}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+
+                // The disabled ids name sources of the product's type: a change of the type since the read would make them
+                // switch off a source the caller never saw. A product without a type has no type revision to expect.
+                if (expectedTypeRevision is { } expectedType)
+                {
+                    long? typeRevision = current.ProductType is { } typeName && _types.TryGetValue(typeName, out var productType) ? productType.Revision : null;
+
+                    if (typeRevision != expectedType)
+                        return ProductLogsResult<ProductLogsView>.Conflict(typeRevision is null
+                            ? $"The product type of product '{product.DisplayName}' changed meanwhile (it has none, the request expected revision {expectedType} of one): read it again."
+                            : $"The product type '{current.ProductType}' of product '{product.DisplayName}' changed meanwhile (revision {typeRevision}, the request expected {expectedType}): read it again.");
+                }
+
+                var next = current with { Sources = normalized, DisabledTypeSourceIds = disabled };
+
+                if (ProductLogsValidator.ChannelConflicts(EffectiveSources(next).Select(s => s.Source)) is { Count: > 0 } conflicts)
+                    return ProductLogsResult<ProductLogsView>.Invalid(new Dictionary<string, string[]> { ["sources"] = [.. conflicts] });
+
+                if (Save(product, next, initiator, SourceChanges(current.Sources, normalized, current.DisabledTypeSourceIds, disabled)) is { } failure)
+                    return ProductLogsResult<ProductLogsView>.Conflict(failure);
+
+                SourcesChanged?.Invoke(productId);
+                return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+            }
+        }
+
+
+        // === Names of all products ===
+
+        /// <summary>Every log name: each product's own name, its extra names, and the names left by deleted products.</summary>
+        public IReadOnlyList<LogNameView> GetLogNames(bool orphanedOnly = false)
+        {
+            lock (_lock)
+            {
+                var names = new List<LogNameView>();
+
+                if (!orphanedOnly)
+                    foreach (var product in _cache.GetProducts().Where(p => p.IsRoot))
+                        names.Add(new LogNameView(product.DisplayName, null, product.Id, product.DisplayName, true, null, false));
+
+                foreach (var model in _products.Values)
+                {
+                    var orphaned = model.OrphanedAt is not null;
+
+                    if (orphanedOnly && !orphaned)
+                        continue;
+
+                    var productName = orphaned ? model.LastSeenOwnName : _cache.GetProduct(model.ProductId)?.DisplayName;
+
+                    if (orphaned)
+                        names.Add(new LogNameView(model.LastSeenOwnName, null, model.ProductId, productName, true, null, true));
+
+                    foreach (var entry in model.Names)
+                        names.Add(new LogNameView(entry.Name, entry.Tenant, model.ProductId, productName, false, entry.Origin, orphaned));
+                }
+
+                return [.. names.OrderBy(n => n.Name, StringComparer.Ordinal).ThenBy(n => n.ProductId)];
+            }
+        }
+
+        /// <summary>
+        /// The log names a reader of these root products reads, per tenant (the read gate, #2039): each product's own name
+        /// in its tenant and its other names in theirs, each once, ordered ordinally. A product whose stored row cannot be
+        /// read gives its own name only. Unknown ids, products that are not roots, and the names deleted products left
+        /// (orphaned) give nothing: those lines are for administrators.
+        /// </summary>
+        public IReadOnlyDictionary<LogTenant, IReadOnlyList<string>> GetReadableNames(IEnumerable<Guid> productIds)
+        {
+            ArgumentNullException.ThrowIfNull(productIds);
+
+            lock (_lock)
+            {
+                var names = new Dictionary<LogTenant, SortedSet<string>>();
+
+                void Add(LogTenant tenant, string name)
+                {
+                    if (string.IsNullOrEmpty(name))
+                        return;
+
+                    if (!names.TryGetValue(tenant, out var set))
+                        names[tenant] = set = new SortedSet<string>(StringComparer.Ordinal);
+
+                    set.Add(name);
+                }
+
+                foreach (var id in productIds.Distinct())
+                {
+                    if (!TryGetRoot(id, out var product))
+                        continue;
+
+                    var tenant = TenantOf(product);
+
+                    Add(tenant, product.DisplayName);
+
+                    if (_unreadableRows.Contains(ProductRowKey(id)) || !_products.TryGetValue(id, out var model) || model.OrphanedAt is not null)
+                        continue;
+
+                    foreach (var entry in model.Names)
+                        Add(entry.Tenant ?? tenant, entry.Name);
+                }
+
+                return names.ToDictionary(p => p.Key, p => (IReadOnlyList<string>)[.. p.Value]);
+            }
+        }
+
+        /// <summary>Releases every name a deleted product left: a new product may then take them.</summary>
+        public ProductLogsResult<IReadOnlyList<string>> ReleaseOrphanedNames(Guid deletedProductId, InitiatorInfo initiator)
+        {
+            lock (_lock)
+            {
+                if (_unreadableRows.Contains(ProductRowKey(deletedProductId)))
+                    return ProductLogsResult<IReadOnlyList<string>>.Conflict(UnreadableMessage(ProductRowKey(deletedProductId)));
+
+                if (!_products.TryGetValue(deletedProductId, out var model) || model.OrphanedAt is null)
+                    return ProductLogsResult<IReadOnlyList<string>>.NotFound();
+
+                try
+                {
+                    _database.RemoveProductLogs(deletedProductId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, $"The log model of the deleted product {deletedProductId} could not be removed");
+                    return ProductLogsResult<IReadOnlyList<string>>.Conflict("The names could not be released: the database refused the change.");
+                }
+
+                _products.Remove(deletedProductId);
+
+                var released = NamesOf(model).ToList();
+
+                foreach (var name in released)
+                    _cache.ReleaseLogName(name, deletedProductId);
+
+                Journal(deletedProductId, null, model.LastSeenOwnName, initiator,
+                    [.. released.Select(n => new JournalAppender.Change("Orphaned log name released", n, ""))]);
+
+                return ProductLogsResult<IReadOnlyList<string>>.Ok(released);
+            }
+        }
+
+
+        // === Product types ===
+
+        public IReadOnlyList<LogProductType> GetProductTypes()
+        {
+            lock (_lock)
+                return [.. _types.Values.OrderBy(t => t.Name, StringComparer.Ordinal)];
+        }
+
+        /// <summary>A type whose stored row cannot be read is a conflict naming the row, never "not found".</summary>
+        public ProductLogsResult<LogProductType> GetProductType(string name)
+        {
+            lock (_lock)
+            {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
+                return name is not null && _types.TryGetValue(name, out var type) ? ProductLogsResult<LogProductType>.Ok(type) : ProductLogsResult<LogProductType>.NotFound();
+            }
+        }
+
+        // Under the lock: the conflict of a type whose stored row cannot be read, null otherwise.
+        private ProductLogsResult<LogProductType> UnreadableType(string name) =>
+            name is not null && _unreadableRows.Contains(TypeRowKey(name)) ? ProductLogsResult<LogProductType>.Conflict(UnreadableMessage(TypeRowKey(name))) : null;
+
+        public IReadOnlyList<Guid> ProductsOfType(string name)
+        {
+            lock (_lock)
+                return [.. _products.Values.Where(p => p.OrphanedAt is null && p.ProductType == name).Select(p => p.ProductId)];
+        }
+
+        public ProductLogsResult<LogProductType> CreateType(string name, string description, InitiatorInfo initiator)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            if (ProductLogsValidator.CheckTypeName(name) is { } problem)
+                errors.Add("name", problem);
+
+            CheckDescription(description, errors);
+
+            if (errors.Any)
+                return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
+
+            lock (_lock)
+            {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
+                if (_types.ContainsKey(name))
+                    return ProductLogsResult<LogProductType>.Conflict($"The product type '{name}' exists already.");
+
+                var type = new LogProductType { Name = name, Description = description, Revision = 1 };
+
+                return SaveType(null, type, initiator, [new("Product type", "", name)]);
+            }
+        }
+
+        public ProductLogsResult<LogProductType> UpdateTypeDescription(string name, string description, InitiatorInfo initiator)
+        {
+            var errors = new ProductLogsValidator.Errors();
+            CheckDescription(description, errors);
+
+            if (errors.Any)
+                return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
+
+            lock (_lock)
+            {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
+                if (name is null || !_types.TryGetValue(name, out var current))
+                    return ProductLogsResult<LogProductType>.NotFound();
+
+                if (current.Description == description)
+                    return ProductLogsResult<LogProductType>.Ok(current);
+
+                return SaveType(current, current with { Description = description, Revision = current.Revision + 1 }, initiator,
+                    [new("Description", current.Description ?? "", description ?? "")]);
+            }
+        }
+
+        public ProductLogsResult<LogProductType> DeleteType(string name, InitiatorInfo initiator)
+        {
+            lock (_lock)
+            {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
+                if (name is null || !_types.TryGetValue(name, out var current))
+                    return ProductLogsResult<LogProductType>.NotFound();
+
+                // A deleted product's model keeps its type but cannot be given another: it does not hold the type.
+                var users = _products.Values.Where(p => p.ProductType == name && p.OrphanedAt is null).ToList();
+
+                if (users.Count > 0)
+                    return ProductLogsResult<LogProductType>.Conflict(
+                        $"The product type '{name}' is the type of {users.Count} product(s) ({string.Join(", ", users.Take(10).Select(p => NameOf(p)))}): set another type on them first.");
+
+                try
+                {
+                    _database.RemoveLogProductType(name);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, $"The product type {name} could not be removed");
+                    return ProductLogsResult<LogProductType>.Conflict("The product type could not be removed: the database refused the change.");
+                }
+
+                _types.Remove(name);
+                Journal(TypeEntityId(name), null, $"product type {name}", initiator, [new("Product type", name, "")]);
+                RulesChanged?.Invoke();
+
+                // Its log-based sensors go with it: a type created again under the name starts without them. A row that
+                // cannot be read is left as it is.
+                if (_typeSensors.Remove(name, out var sensors) && sensors.Definitions.Count > 0)
+                {
+                    try
+                    {
+                        _database.RemoveLogTypeSensors(name);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Error(ex, $"The log-based sensors of the deleted product type {name} could not be removed: they come back with a type of that name");
+                    }
+                }
+
+                // So do its saved queries (#2043); a row that cannot be read is left as it is.
+                if (_typeQueries.Remove(name))
+                {
+                    try
+                    {
+                        _database.RemoveLogTypeQueries(name);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Error(ex, $"The saved queries of the deleted product type {name} could not be removed: they come back with a type of that name");
+                    }
+                }
+
+                return ProductLogsResult<LogProductType>.Ok(current);
+            }
+        }
+
+        /// <summary>Replaces the sources of a type. Pass expectedRevision (of the type) to refuse a change made over a newer one.</summary>
+        public ProductLogsResult<LogProductType> SetTypeSources(string name, IReadOnlyList<LogSource> sources, InitiatorInfo initiator,
+            long? expectedRevision = null)
+        {
+            lock (_lock)
+            {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
+                if (name is null || !_types.TryGetValue(name, out var current))
+                    return ProductLogsResult<LogProductType>.NotFound();
+
+                if (expectedRevision is { } expected && expected != current.Revision)
+                    return ProductLogsResult<LogProductType>.Conflict(
+                        $"The product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+
+                var errors = new ProductLogsValidator.Errors();
+                var normalized = ProductLogsValidator.NormalizeSources(sources, ofType: true, errors);
+
+                if (errors.Any)
+                    return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
+
+                var next = current with { Sources = normalized, Revision = current.Revision + 1 };
+
+                if (ProductLogsValidator.ChannelConflicts(normalized) is { Count: > 0 } own)
+                    return ProductLogsResult<LogProductType>.Invalid(new Dictionary<string, string[]> { ["sources"] = [.. own] });
+
+                // A channel the type takes must not be one a product of the type reads already.
+                var conflicts = new List<string>();
+
+                foreach (var product in _products.Values.Where(p => p.OrphanedAt is null && p.ProductType == name))
+                    foreach (var conflict in ProductLogsValidator.ChannelConflicts(EffectiveSources(product, next).Select(s => s.Source)))
+                        conflicts.Add($"Product '{NameOf(product)}': {conflict}");
+
+                if (conflicts.Count > 0)
+                    return ProductLogsResult<LogProductType>.Invalid(new Dictionary<string, string[]> { ["sources"] = [.. conflicts.Take(20)] });
+
+                var result = SaveType(current, next, initiator, SourceChanges(current.Sources, normalized, [], []), rulesChanged: false);
+
+                if (result.Success)
+                    foreach (var productId in ProductsOfTypeUnlocked(name))
+                        SourcesChanged?.Invoke(productId);
+
+                return result;
+            }
+        }
+
+        /// <summary>
+        /// Replaces the rule set of a type. Checked here first (shapes, reserved fields, storage classes); a set that fails
+        /// changes nothing. What passes is generated into transforms; a regular expression the generator's target refuses is
+        /// reported there and the target keeps its last good configuration.
+        /// </summary>
+        public ProductLogsResult<LogProductType> SetTypeRules(string name, LogTypeRules rules, long? expectedRevision, InitiatorInfo initiator)
+        {
+            var errors = new ProductLogsValidator.Errors();
+            rules = WithRuleIds(rules ?? new LogTypeRules());
+            ProductLogsValidator.CheckRules(rules, _store.StorageClasses, errors);
+
+            if (errors.Any)
+                return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
+
+            lock (_lock)
+            {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
+                if (name is null || !_types.TryGetValue(name, out var current))
+                    return ProductLogsResult<LogProductType>.NotFound();
+
+                if (expectedRevision is { } expected && expected != current.Revision)
+                    return ProductLogsResult<LogProductType>.Conflict(
+                        $"The product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+
+                var next = current with
+                {
+                    ParsingRules = rules.ParsingRules,
+                    MaskingRules = rules.MaskingRules,
+                    ClassRoutes = rules.ClassRoutes,
+                    DefaultClass = rules.DefaultClass,
+                    Revision = current.Revision + 1,
+                };
+
+                ProductLogsValidator.CheckHostRules(new LogRuleSet(_globalMasking, [next]), "rules", errors);
+
+                if (errors.Any)
+                    return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
+
+                var changes = new List<JournalAppender.Change>();
+                AddRuleChange(changes, "Parsing rules", current.ParsingRules, next.ParsingRules);
+                AddRuleChange(changes, "Masking rules", current.MaskingRules, next.MaskingRules);
+                AddRuleChange(changes, "Class routes", current.ClassRoutes, next.ClassRoutes);
+
+                if (current.DefaultClass != next.DefaultClass)
+                    changes.Add(new("Default storage class", current.DefaultClass ?? "", next.DefaultClass ?? ""));
+
+                if (changes.Count == 0)
+                    return ProductLogsResult<LogProductType>.Ok(current);
+
+                return SaveType(current, next, initiator, changes);
+            }
+        }
+
+
+        // === Masking rules of all types ===
+
+        public (IReadOnlyList<LogMaskingRule> Rules, long Revision) GetGlobalMasking()
+        {
+            lock (_lock)
+                return (_globalMasking, _globalMaskingRevision);
+        }
+
+        /// <summary>
+        /// Replaces the masking rules of all types. Pass expectedRevision (of these rules) to refuse a change made over a
+        /// newer one.
+        /// </summary>
+        public ProductLogsResult<IReadOnlyList<LogMaskingRule>> SetGlobalMasking(IReadOnlyList<LogMaskingRule> rules, InitiatorInfo initiator,
+            long? expectedRevision = null)
+        {
+            var errors = new ProductLogsValidator.Errors();
+            rules = WithIds(rules ?? [], "mask");
+            ProductLogsValidator.CheckMaskingRules(rules, "maskingRules", errors);
+
+            if (errors.Any)
+                return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Invalid(errors.ToDictionary());
+
+            lock (_lock)
+            {
+                if (_unreadableRows.Contains(LogSettingsRowKey))
+                    return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Conflict(UnreadableMessage(LogSettingsRowKey));
+
+                if (expectedRevision is { } expected && expected != _globalMaskingRevision)
+                    return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Conflict(
+                        $"The masking rules of all types changed meanwhile (revision {_globalMaskingRevision}, the request expected {expected}): read them again.");
+
+                // The masking rules of all types run on every host: with no type, and with each type.
+                ProductLogsValidator.CheckHostRules(new LogRuleSet(rules, []), "maskingRules", errors);
+
+                foreach (var type in _types.Values.OrderBy(t => t.Name, StringComparer.Ordinal))
+                    ProductLogsValidator.CheckHostRules(new LogRuleSet(rules, [type]), "maskingRules", errors);
+
+                if (errors.Any)
+                    return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Invalid(errors.ToDictionary());
+
+                var changes = new List<JournalAppender.Change>();
+                AddRuleChange(changes, "Masking rules of all types", _globalMasking, rules);
+
+                if (changes.Count == 0)
+                    return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Ok(_globalMasking);
+
+                try
+                {
+                    _database.PutLogSettings(new LogSettingsEntity
+                    {
+                        MaskingRules = [.. rules.Select(ProductLogsEntityMapper.ToEntity)],
+                        Revision = _globalMaskingRevision + 1,
+                    });
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, "The masking rules of all types could not be saved");
+                    return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Conflict("The masking rules could not be saved: the database refused the change.");
+                }
+
+                _globalMasking = rules;
+                _globalMaskingRevision++;
+
+                Journal(GlobalSettingsEntityId, null, "product logs", initiator, changes);
+                RulesChanged?.Invoke();
+
+                return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Ok(rules);
+            }
+        }
+
+
+        // === Folder tenants ===
+
+        /// <summary>The folder's own tenant; null: none, or its stored row cannot be read (<see cref="IsRowUnreadable"/>).</summary>
+        public LogTenant? GetFolderTenant(Guid folderId)
+        {
+            lock (_lock)
+                return _folderTenants.TryGetValue(folderId, out var tenant) ? tenant : null;
+        }
+
+        /// <summary>
+        /// Sets the tenant of a folder's products (null: the shared default). Refused once any product of the folder has
+        /// logs in use: its lines are in the old tenant and cannot be moved.
+        /// </summary>
+        public ProductLogsResult<LogTenant?> SetFolderTenant(Guid folderId, LogTenant? tenant, InitiatorInfo initiator)
+        {
+            lock (_lock)
+            {
+                if (_unreadableRows.Contains(FolderTenantRowKey(folderId)))
+                    return ProductLogsResult<LogTenant?>.Conflict(UnreadableMessage(FolderTenantRowKey(folderId)));
+
+                var current = _folderTenants.TryGetValue(folderId, out var stored) ? stored : (LogTenant?)null;
+
+                if (current == tenant)
+                    return ProductLogsResult<LogTenant?>.Ok(tenant);
+
+                var users = _cache.GetProducts()
+                    .Where(p => p.IsRoot && p.FolderId == folderId && _products.TryGetValue(p.Id, out var model) && model.HasLogs)
+                    .Select(p => p.DisplayName).ToList();
+
+                if (users.Count > 0)
+                    return ProductLogsResult<LogTenant?>.Conflict(
+                        $"The tenant of the folder cannot change: its products {string.Join(", ", users.Take(10))} have logs in use, and stored lines cannot move to another tenant.");
+
+                try
+                {
+                    if (tenant is { } value)
+                        _database.PutFolderLogTenant(new FolderLogTenantEntity { FolderId = folderId, Tenant = value.ToString() });
+                    else
+                        _database.RemoveFolderLogTenant(folderId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, $"The log tenant of folder {folderId} could not be saved");
+                    return ProductLogsResult<LogTenant?>.Conflict("The tenant could not be saved: the database refused the change.");
+                }
+
+                if (tenant is { } set)
+                    _folderTenants[folderId] = set;
+                else
+                    _folderTenants.Remove(folderId);
+
+                Journal(folderId, null, "folder", initiator,
+                    [new("Log tenant", current?.ToString() ?? $"default ({_store.DefaultTenant})", tenant?.ToString() ?? $"default ({_store.DefaultTenant})")]);
+
+                return ProductLogsResult<LogTenant?>.Ok(tenant);
+            }
+        }
+
+
+        // === Names found in a store ===
+
+        /// <summary>
+        /// Lists the values of the name field in each tenant of the store and attaches every value equal to a product's
+        /// name, or to a log name of a product without that tenant yet, to that product (journaled as the system). The rest
+        /// are answered with no product, for an administrator to attach or leave.
+        /// </summary>
+        public async Task<IReadOnlyList<StoreNameState>> AttachStoreNamesAsync(ILogStoreNameSource source, TimeSpan window, CancellationToken token)
+        {
+            var states = new List<StoreNameState>();
+
+            if (source is null || !source.IsConfigured)
+                return states;
+
+            foreach (var tenant in source.Tenants)
+            {
+                IReadOnlyList<StoreNameValue> values;
+
+                try
+                {
+                    values = await source.GetNameValuesAsync(tenant, window, token);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.Warn(ex, $"The log names of tenant {tenant} could not be listed");
+                    continue;
+                }
+
+                foreach (var value in values)
+                {
+                    if (ProductLogsValidator.CheckLogName(value.Name) is not null)
+                    {
+                        states.Add(new StoreNameState(tenant, value.Name, value.Lines, null, false));
+                        continue;
+                    }
+
+                    var holder = _cache.GetNameHolder(value.Name);
+                    var attached = false;
+
+                    if (holder is { } productId)
+                    {
+                        lock (_lock)
+                        {
+                            if (TryGetRoot(productId, out var product) && !Knows(product, value.Name, tenant))
+                            {
+                                var result = AddLogName(productId, value.Name, tenant, InitiatorInfo.AsSystemInfo("log store"), LogNameOrigin.Store);
+                                attached = result.Success;
+                            }
+                        }
+                    }
+
+                    states.Add(new StoreNameState(tenant, value.Name, value.Lines, holder, attached));
+                }
+            }
+
+            return states;
+        }
+
+
+        // === Log-based sensors of product types (#2041) ===
+
+        /// <summary>
+        /// The log-based sensors of a type (revision 0 and none while it has none). NotFound for an unknown type; a conflict
+        /// naming the row while the type's row or its sensors' row cannot be read.
+        /// </summary>
+        public ProductLogsResult<LogTypeSensors> GetTypeSensors(string name)
+        {
+            lock (_lock)
+            {
+                if (UnreadableTypeSensors<LogTypeSensors>(name) is { } unreadable)
+                    return unreadable;
+
+                if (name is null || !_types.ContainsKey(name))
+                    return ProductLogsResult<LogTypeSensors>.NotFound();
+
+                return ProductLogsResult<LogTypeSensors>.Ok(_typeSensors.GetValueOrDefault(name) ?? LogTypeSensors.Empty(name));
+            }
+        }
+
+        /// <summary>
+        /// Replaces the log-based sensors of a type as a whole (owner decision 3): checked here (shapes, filter, names, at
+        /// most 20), ids given where missing, written to the type's own sensors row and journaled. The type's row and its
+        /// revision are not touched, so no host configuration changes. Pass expectedRevision (of the sensors) to refuse a
+        /// change made over a newer one. The store's own check of the filters (the dry run) is the caller's, before this.
+        /// </summary>
+        public ProductLogsResult<LogTypeSensors> SetTypeSensors(string name, IReadOnlyList<LogSensorDefinition> definitions, long? expectedRevision,
+            InitiatorInfo initiator)
+        {
+            var errors = new ProductLogsValidator.Errors();
+            var normalized = LogSensorValidator.Normalize(definitions ?? [], errors);
+
+            if (errors.Any)
+                return ProductLogsResult<LogTypeSensors>.Invalid(errors.ToDictionary());
+
+            lock (_lock)
+            {
+                if (UnreadableTypeSensors<LogTypeSensors>(name) is { } unreadable)
+                    return unreadable;
+
+                if (name is null || !_types.ContainsKey(name))
+                    return ProductLogsResult<LogTypeSensors>.NotFound();
+
+                var current = _typeSensors.GetValueOrDefault(name) ?? LogTypeSensors.Empty(name);
+
+                if (expectedRevision is { } expected && expected != current.Revision)
+                    return ProductLogsResult<LogTypeSensors>.Conflict(
+                        $"The log-based sensors of the product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read them again.");
+
+                LogSensorValidator.CheckValueKinds(current.Definitions, normalized, errors);
+
+                if (errors.Any)
+                    return ProductLogsResult<LogTypeSensors>.Invalid(errors.ToDictionary());
+
+                var changes = new List<JournalAppender.Change>();
+                AddRuleChange(changes, "Log-based sensors", current.Definitions, normalized);
+
+                if (changes.Count == 0)
+                    return ProductLogsResult<LogTypeSensors>.Ok(current);
+
+                var next = new LogTypeSensors(name, normalized, current.Revision + 1);
+
+                try
+                {
+                    _database.PutLogTypeSensors(LogSensorEntityMapper.ToEntity(next));
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, $"The log-based sensors of the product type {name} could not be saved");
+                    return ProductLogsResult<LogTypeSensors>.Conflict("The log-based sensors could not be saved: the database refused the change.");
+                }
+
+                _typeSensors[name] = next;
+                Journal(TypeEntityId(name), null, $"product type {name}", initiator, changes);
+
+                return ProductLogsResult<LogTypeSensors>.Ok(next);
+            }
+        }
+
+        // === Saved queries of product types (#2043) ===
+
+        /// <summary>
+        /// The saved queries of a type (revision 0 and none while it has none). NotFound for an unknown type; a conflict
+        /// naming the row while the type's row or its queries' row cannot be read.
+        /// </summary>
+        public ProductLogsResult<LogTypeQueries> GetTypeQueries(string name)
+        {
+            lock (_lock)
+            {
+                if (UnreadableTypeQueries<LogTypeQueries>(name) is { } unreadable)
+                    return unreadable;
+
+                if (name is null || !_types.ContainsKey(name))
+                    return ProductLogsResult<LogTypeQueries>.NotFound();
+
+                return ProductLogsResult<LogTypeQueries>.Ok(_typeQueries.GetValueOrDefault(name) ?? LogTypeQueries.Empty(name));
+            }
+        }
+
+        /// <summary>
+        /// Replaces the saved queries of a type as a whole: checked here (at most 50, names, ids, 4 KB, no SECRET[), ids
+        /// given where missing, written to the type's own queries row and journaled. The type's row and its revision are not
+        /// touched, so no host configuration changes. Pass expectedRevision (of the queries) to refuse a change made over a
+        /// newer one. The store's own check of the queries (the dry run) is the caller's, before this.
+        /// </summary>
+        public ProductLogsResult<LogTypeQueries> SetTypeQueries(string name, IReadOnlyList<LogSavedQuery> queries, long? expectedRevision,
+            InitiatorInfo initiator)
+        {
+            var errors = new ProductLogsValidator.Errors();
+            var normalized = LogSavedQueryValidator.Normalize(queries ?? [], errors);
+
+            if (errors.Any)
+                return ProductLogsResult<LogTypeQueries>.Invalid(errors.ToDictionary());
+
+            lock (_lock)
+            {
+                if (UnreadableTypeQueries<LogTypeQueries>(name) is { } unreadable)
+                    return unreadable;
+
+                if (name is null || !_types.ContainsKey(name))
+                    return ProductLogsResult<LogTypeQueries>.NotFound();
+
+                var current = _typeQueries.GetValueOrDefault(name) ?? LogTypeQueries.Empty(name);
+
+                if (expectedRevision is { } expected && expected != current.Revision)
+                    return ProductLogsResult<LogTypeQueries>.Conflict(
+                        $"The saved queries of the product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read them again.");
+
+                var changes = new List<JournalAppender.Change>();
+                AddRuleChange(changes, "Saved queries", current.Queries, normalized);
+
+                if (changes.Count == 0)
+                    return ProductLogsResult<LogTypeQueries>.Ok(current);
+
+                var next = new LogTypeQueries(name, normalized, current.Revision + 1);
+
+                try
+                {
+                    _database.PutLogTypeQueries(LogSavedQueryEntityMapper.ToEntity(next));
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, $"The saved queries of the product type {name} could not be saved");
+                    return ProductLogsResult<LogTypeQueries>.Conflict("The saved queries could not be saved: the database refused the change.");
+                }
+
+                _typeQueries[name] = next;
+                Journal(TypeEntityId(name), null, $"product type {name}", initiator, changes);
+
+                return ProductLogsResult<LogTypeQueries>.Ok(next);
+            }
+        }
+
+        // Under the lock: the conflict of a type whose row or queries' row cannot be read, null otherwise.
+        private ProductLogsResult<T> UnreadableTypeQueries<T>(string name)
+        {
+            if (name is null)
+                return null;
+
+            foreach (var key in new[] { TypeRowKey(name), TypeQueriesRowKey(name) })
+                if (_unreadableRows.Contains(key))
+                    return ProductLogsResult<T>.Conflict(UnreadableMessage(key));
+
+            return null;
+        }
+
+        // Under the lock: the conflict of a type whose row or sensors' row cannot be read, null otherwise.
+        private ProductLogsResult<T> UnreadableTypeSensors<T>(string name)
+        {
+            if (name is null)
+                return null;
+
+            foreach (var key in new[] { TypeRowKey(name), TypeSensorsRowKey(name) })
+                if (_unreadableRows.Contains(key))
+                    return ProductLogsResult<T>.Conflict(UnreadableMessage(key));
+
+            return null;
+        }
+
+        /// <summary>
+        /// What the sensors from logs run on at a tick (#2041), read under one lock: every root product whose logs are in use
+        /// with its log names (each with its tenant), the log-based sensors of every type, the masking rules of all types
+        /// and of every type (the credentials check reads their keys, tags and replacements), and the types whose sensors'
+        /// row cannot be read (none of their sensors runs).
+        /// </summary>
+        public LogSensorInputs GetLogSensorInputs()
+        {
+            lock (_lock)
+            {
+                var products = new List<LogSensorProduct>();
+
+                foreach (var product in _cache.GetProducts().Where(p => p.IsRoot))
+                {
+                    if (!_products.TryGetValue(product.Id, out var model) || !model.HasLogs || model.OrphanedAt is not null)
+                        continue;
+
+                    var tenant = TenantOf(product);
+                    var names = new List<(string Name, LogTenant Tenant)> { (product.DisplayName, tenant) };
+
+                    foreach (var entry in model.Names)
+                    {
+                        var name = (entry.Name, entry.Tenant ?? tenant);
+
+                        if (!names.Contains(name))
+                            names.Add(name);
+                    }
+
+                    products.Add(new LogSensorProduct(product.Id, product.DisplayName, model.ProductType, names));
+                }
+
+                var masking = _globalMasking.Concat(_types.Values.OrderBy(t => t.Name, StringComparer.Ordinal).SelectMany(t => t.MaskingRules)).ToList();
+                var unreadable = _types.Keys.Where(t => _unreadableRows.Contains(TypeSensorsRowKey(t))).Order(StringComparer.Ordinal).ToList();
+
+                return new LogSensorInputs(products, new Dictionary<string, LogTypeSensors>(_typeSensors, StringComparer.Ordinal), masking, unreadable);
+            }
+        }
+
+
+        // === What the generation and the agents read ===
+
+        public LogRuleSet GetRuleSet()
+        {
+            lock (_lock)
+                return new LogRuleSet(_globalMasking, [.. _types.Values.OrderBy(t => t.Name, StringComparer.Ordinal)]);
+        }
+
+        /// <summary>
+        /// The rules a host of the product runs: the masking rules of all types and the product's own type, if any. A
+        /// conflict while a stored row they come from cannot be read: a host configuration without its masking rules
+        /// would let the credentials they mask leave the host, so none is generated until an administrator has looked.
+        /// </summary>
+        public ProductLogsResult<LogRuleSet> GetRuleSet(Guid productId)
+        {
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<LogRuleSet>.NotFound();
+
+                if (_unreadableRows.Contains(LogSettingsRowKey))
+                    return ProductLogsResult<LogRuleSet>.Conflict(UnreadableMessage(LogSettingsRowKey));
+
+                if (_unreadableRows.Contains(ProductRowKey(productId)))
+                    return ProductLogsResult<LogRuleSet>.Conflict(UnreadableMessage(ProductRowKey(productId)));
+
+                LogProductType type = null;
+
+                if (ModelOf(product).ProductType is { } name && !_types.TryGetValue(name, out type))
+                    return ProductLogsResult<LogRuleSet>.Conflict($"The stored product type '{name}' of the product cannot be read ({TypeRowKey(name)}).");
+
+                return ProductLogsResult<LogRuleSet>.Ok(new LogRuleSet(_globalMasking, type is null ? [] : [type]));
+            }
+        }
+
+        /// <summary>
+        /// What the host configuration of the product's agents is composed from (step 3): its name, type, folder tenant,
+        /// sources in effect and rules. A conflict while a stored row it needs cannot be read (the masking rules of all
+        /// types, the product's own row, its type, its folder's tenant): a configuration without the masking rules would let
+        /// the credentials they mask leave the host, and one in the default tenant would write the product's lines where
+        /// they can never be moved from. NotFound for an unknown product; Ok with a null value when the product's logs are
+        /// not in use (nothing is composed for it).
+        /// </summary>
+        public ProductLogsResult<Host.HostLogInput> GetHostInput(Guid productId)
+        {
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<Host.HostLogInput>.NotFound();
+
+                foreach (var key in new[] { LogSettingsRowKey, ProductRowKey(productId) }
+                             .Concat(product.FolderId is { } folder ? [FolderTenantRowKey(folder)] : []))
+                    if (_unreadableRows.Contains(key))
+                        return ProductLogsResult<Host.HostLogInput>.Conflict(UnreadableMessage(key));
+
+                var model = ModelOf(product);
+
+                LogProductType type = null;
+
+                if (model.ProductType is { } name && !_types.TryGetValue(name, out type))
+                    return ProductLogsResult<Host.HostLogInput>.Conflict($"The stored product type '{name}' of the product cannot be read ({TypeRowKey(name)}).");
+
+                if (!model.HasLogs)
+                    return ProductLogsResult<Host.HostLogInput>.Ok(null);
+
+                return ProductLogsResult<Host.HostLogInput>.Ok(new Host.HostLogInput(product.Id, product.DisplayName, model.ProductType, TenantOf(product),
+                    EffectiveSources(model), new LogRuleSet(_globalMasking, type is null ? [] : [type])));
+            }
+        }
+
+        // === Internals ===
+
+        private void Load()
+        {
+            var products = _database.GetAllProductLogs();
+            var types = _database.GetAllLogProductTypes();
+            var tenants = _database.GetAllFolderLogTenants();
+            var typeSensors = _database.GetAllLogTypeSensors();
+            var typeQueries = _database.GetAllLogTypeQueries();
+
+            foreach (var key in products.UnreadableKeys.Concat(types.UnreadableKeys).Concat(tenants.UnreadableKeys).Concat(typeSensors.UnreadableKeys)
+                                        .Concat(typeQueries.UnreadableKeys))
+                _unreadableRows.Add(key);
+
+            foreach (var row in typeSensors.Rows)
+                if (TryParseRow(TypeSensorsRowKey(row.TypeName), () => LogSensorEntityMapper.FromEntity(row), out var sensors))
+                    _typeSensors[row.TypeName] = sensors;
+
+            foreach (var row in typeQueries.Rows)
+                if (TryParseRow(TypeQueriesRowKey(row.TypeName), () => LogSavedQueryEntityMapper.FromEntity(row), out var queries))
+                    _typeQueries[row.TypeName] = queries;
+
+            // A row that reads but does not parse is unreadable like one that does not read: kept, never written over.
+            foreach (var row in types.Rows)
+                if (TryParseRow(TypeRowKey(row.Name), () => ProductLogsEntityMapper.FromEntity(row), out var type))
+                    _types[row.Name] = type;
+
+            foreach (var row in tenants.Rows)
+                if (LogTenant.TryParse(row.Tenant, out var tenant))
+                    _folderTenants[row.FolderId] = tenant;
+                else
+                    _unreadableRows.Add(FolderTenantRowKey(row.FolderId));
+
+            try
+            {
+                if (_database.GetLogSettings() is { } settings)
+                {
+                    _globalMasking = [.. (settings.MaskingRules ?? []).Where(r => r is not null).Select(ProductLogsEntityMapper.FromEntity)];
+                    _globalMaskingRevision = settings.Revision;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "The masking rules of all types cannot be read: none apply until they are saved again");
+                _unreadableRows.Add(LogSettingsRowKey);
+            }
+
+            foreach (var product in _cache.GetProducts().Where(p => p.IsRoot))
+                _lastSeen[product.Id] = (product.DisplayName, product.FolderId);
+
+            foreach (var row in products.Rows)
+            {
+                if (!TryParseRow(ProductRowKey(row.ProductId), () => ProductLogsEntityMapper.FromEntity(row), out var model))
+                    continue;
+
+                var product = _cache.GetProduct(model.ProductId);
+
+                _products[model.ProductId] = model;
+
+                if (product is null || !product.IsRoot)
+                {
+                    // Deleted while this model did not run (a downgraded server, say): its names stay reserved.
+                    if (model.OrphanedAt is null && model.HasLogs)
+                        TrySave(model with { OrphanedAt = _clock() }, "a product deleted while the log model was not running");
+
+                    ClaimAll(_products[model.ProductId]);
+                    continue;
+                }
+
+                ClaimAll(model, product);
+
+                // Renamed while this model did not run: the old name is kept, as a rename here would.
+                if (model.LastSeenOwnName is { } lastName && lastName != product.DisplayName)
+                    FollowRename(product, lastName, product.FolderId, InitiatorInfo.AsSystemInfo("log model load"));
+            }
+
+            _logger.Info($"Product logs loaded: {_products.Count} products, {_types.Count} product types, {_folderTenants.Count} folder tenants");
+
+            foreach (var key in _unreadableRows)
+                _logger.Error($"The stored row {key} of the log model cannot be read: it is kept as it is and not overwritten");
+        }
+
+        private bool TryParseRow<T>(string key, Func<T> parse, out T value)
+        {
+            try
+            {
+                value = parse();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, $"The stored row {key} of the log model cannot be parsed");
+                _unreadableRows.Add(key);
+                value = default;
+                return false;
+            }
+        }
+
+        private void ClaimAll(ProductLogs model, ProductModel product = null)
+        {
+            foreach (var name in NamesOf(model, product))
+                if (!_cache.TryClaimLogName(name, model.ProductId, out var holder))
+                    _logger.Error($"The log name '{name}' of product {model.ProductId} is held by product {holder}: the name stays with that product " +
+                                  "until an administrator resolves it");
+        }
+
+        private static IEnumerable<string> NamesOf(ProductLogs model, ProductModel product = null)
+        {
+            var own = product?.DisplayName ?? model.LastSeenOwnName;
+
+            if (own is not null && (model.HasLogs || model.OrphanedAt is not null))
+                yield return own;
+
+            foreach (var name in model.Names.Select(n => n.Name).Distinct(StringComparer.Ordinal))
+                if (name != own)
+                    yield return name;
+        }
+
+        private void ChangeProductHandler(ProductModel product, ActionType action)
+        {
+            if (product is null || !product.IsRoot && action != ActionType.Delete)
+                return;
+
+            try
+            {
+                lock (_lock)
+                {
+                    switch (action)
+                    {
+                        case ActionType.Add:
+                            _lastSeen[product.Id] = (product.DisplayName, product.FolderId);
+                            break;
+
+                        case ActionType.Update:
+                            if (_lastSeen.TryGetValue(product.Id, out var seen) && (seen.Name != product.DisplayName || seen.Folder != product.FolderId))
+                                FollowRename(product, seen.Name, seen.Folder, InitiatorInfo.System);
+
+                            _lastSeen[product.Id] = (product.DisplayName, product.FolderId);
+                            break;
+
+                        case ActionType.Delete:
+                            _lastSeen.Remove(product.Id);
+
+                            if (_products.TryGetValue(product.Id, out var model) && model.OrphanedAt is null)
+                            {
+                                if (model.HasLogs)
+                                {
+                                    var orphaned = model with { OrphanedAt = _clock(), LastSeenOwnName = product.DisplayName };
+
+                                    if (TrySave(orphaned, "a deleted product"))
+                                        Journal(product.Id, product.Id, product.DisplayName, InitiatorInfo.System,
+                                            [.. NamesOf(orphaned).Select(n => new JournalAppender.Change("Orphaned log name", "", n))]);
+                                }
+                                else
+                                {
+                                    _products.Remove(product.Id);
+                                    TryRemove(product.Id);
+                                    _cache.ReleaseLogName(product.DisplayName, product.Id);
+                                }
+                            }
+                            break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, $"The log model could not follow the {action} of product {product.Id}");
+            }
+        }
+
+        // For a product with logs in use, a rename keeps the old name (in the tenant its lines are in), a move to a folder of
+        // another tenant keeps the old tenant: both as names of the product, so a read finds its old lines with its new ones.
+        private void FollowRename(ProductModel product, string oldName, Guid? oldFolder, InitiatorInfo initiator)
+        {
+            var current = ModelOf(product);
+            var oldTenant = TenantOfFolder(oldFolder);
+            var newTenant = TenantOf(product);
+            var names = current.Names.ToList();
+            var changes = new List<JournalAppender.Change>();
+
+            if (oldName != product.DisplayName)
+            {
+                // The new name is the own name again: an entry of it in the product's tenant says nothing more. One kept for
+                // another tenant stays, since the lines written under it are there.
+                names.RemoveAll(n => n.Name == product.DisplayName && (n.Tenant is null || n.Tenant == newTenant));
+
+                // Only a product with logs in use has lines under the old name; any other product leaves it free, so it can
+                // be created again once the product is gone.
+                if (current.HasLogs && !names.Any(n => n.Name == oldName && n.Tenant == oldTenant))
+                {
+                    if (_cache.TryClaimLogName(oldName, product.Id, out var holder))
+                    {
+                        names.Add(new LogNameEntry(oldName, oldTenant, LogNameOrigin.FormerName, _clock(), initiator.Info ?? initiator.Type.ToString()));
+                        changes.Add(new("Log name", "", $"{Describe(oldName, oldTenant)} (former name)"));
+                    }
+                    else
+                        _logger.Error($"The former name '{oldName}' of product {product.Id} is held by product {holder}: it is not kept as a log name");
+                }
+                else if (!current.HasLogs && !names.Any(n => n.Name == oldName))
+                {
+                    // The claim of its own name a product keeps from when it had logs in use goes with that name.
+                    _cache.ReleaseLogName(oldName, product.Id);
+                }
+            }
+            else if (current.HasLogs && oldTenant != newTenant && !names.Any(n => n.Name == oldName && n.Tenant == oldTenant))
+            {
+                names.Add(new LogNameEntry(oldName, oldTenant, LogNameOrigin.FormerTenant, _clock(), initiator.Info ?? initiator.Type.ToString()));
+                changes.Add(new("Log name", "", $"{Describe(oldName, oldTenant)} (former tenant)"));
+            }
+
+            var next = current with { Names = names, LastSeenOwnName = product.DisplayName };
+
+            if (changes.Count == 0 && (!_products.ContainsKey(product.Id) || current.LastSeenOwnName == product.DisplayName))
+                return;
+
+            if (Save(product, next, initiator, changes) is { } failure)
+                _logger.Error($"The log model could not record the change of product {product.Id}: {failure}");
+            else if (next.HasLogs)
+                _cache.TryClaimLogName(product.DisplayName, product.Id, out _);
+        }
+
+        // Writes a product's model and publishes it; journals the changes. Null when saved, otherwise the reason.
+        private string Save(ProductModel product, ProductLogs next, InitiatorInfo initiator, IReadOnlyList<JournalAppender.Change> changes)
+        {
+            if (_unreadableRows.Contains(ProductRowKey(product.Id)))
+                return UnreadableMessage(ProductRowKey(product.Id));
+
+            var hadLogs = _products.TryGetValue(product.Id, out var before) && before.HasLogs;
+
+            next = next with { LastSeenOwnName = product.DisplayName, Revision = (before?.Revision ?? 0) + 1 };
+
+            if (!TrySave(next, "a change"))
+                return "The change could not be saved: the database refused it.";
+
+            if (next.HasLogs && !hadLogs)
+                _cache.TryClaimLogName(product.DisplayName, product.Id, out _);
+
+            Journal(product.Id, product.Id, product.DisplayName, initiator, changes);
+
+            return null;
+        }
+
+        private bool TrySave(ProductLogs model, string what)
+        {
+            try
+            {
+                _database.PutProductLogs(ProductLogsEntityMapper.ToEntity(model));
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, $"The log model of product {model.ProductId} could not be saved after {what}");
+                return false;
+            }
+
+            _products[model.ProductId] = model;
+            return true;
+        }
+
+        private void TryRemove(Guid productId)
+        {
+            try
+            {
+                _database.RemoveProductLogs(productId);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, $"The log model of product {productId} could not be removed");
+            }
+        }
+
+        private ProductLogsResult<LogProductType> SaveType(LogProductType current, LogProductType next, InitiatorInfo initiator,
+            IReadOnlyList<JournalAppender.Change> changes, bool rulesChanged = true)
+        {
+            if (UnreadableType(next.Name) is { } unreadable)
+                return unreadable;
+
+            try
+            {
+                _database.PutLogProductType(ProductLogsEntityMapper.ToEntity(next));
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, $"The product type {next.Name} could not be saved");
+                return ProductLogsResult<LogProductType>.Conflict("The product type could not be saved: the database refused the change.");
+            }
+
+            _types[next.Name] = next;
+            Journal(TypeEntityId(next.Name), null, $"product type {next.Name}", initiator, changes);
+
+            if (rulesChanged || current is null)
+                RulesChanged?.Invoke();
+
+            return ProductLogsResult<LogProductType>.Ok(next);
+        }
+
+        private void Journal(Guid entityId, Guid? productId, string path, InitiatorInfo initiator, IReadOnlyList<JournalAppender.Change> changes)
+        {
+            if (changes is null || changes.Count == 0)
+                return;
+
+            try
+            {
+                // Successive ticks for the records of one write, so no two share a storage key.
+                var now = _clock().Ticks;
+                var stamp = _journalTicks = Math.Max(now, _journalTicks + 1);
+                _journalTicks += changes.Count - 1;
+
+                for (var i = 0; i < changes.Count; i++)
+                    _journal.AddRecord(new JournalRecordModel(entityId, initiator ?? InitiatorInfo.System, stamp + i)
+                    {
+                        Enviroment = JournalEnviroment,
+                        Kind = JournalKinds.ProductLogs,
+                        Path = path,
+                        PropertyName = changes[i].Property,
+                        OldValue = changes[i].OldValue,
+                        NewValue = changes[i].NewValue,
+                        ProductId = productId?.ToString(),
+                    });
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn(ex, $"Cannot journal the product-logs change of '{entityId}': the change itself is saved.");
+            }
+        }
+
+        private bool TryGetRoot(Guid productId, out ProductModel product)
+        {
+            product = _cache.GetProduct(productId);
+            return product is { IsRoot: true };
+        }
+
+        private ProductLogs ModelOf(ProductModel product) =>
+            _products.TryGetValue(product.Id, out var model) ? model : new ProductLogs { ProductId = product.Id, LastSeenOwnName = product.DisplayName };
+
+        private ProductLogsView ViewOf(ProductModel product)
+        {
+            var model = ModelOf(product);
+
+            string[] rows =
+            [
+                ProductRowKey(product.Id),
+                .. product.FolderId is { } folder ? [FolderTenantRowKey(folder)] : Array.Empty<string>(),
+                .. model.ProductType is { } type ? [TypeRowKey(type)] : Array.Empty<string>(),
+            ];
+
+            return new ProductLogsView(product.Id, product.DisplayName, TenantOf(product), model, EffectiveSources(model))
+            {
+                UnreadableRows = [.. rows.Where(_unreadableRows.Contains)],
+                ProductTypeRevision = model.ProductType is { } typeName && _types.TryGetValue(typeName, out var productType) ? productType.Revision : null,
+            };
+        }
+
+        private IReadOnlyList<EffectiveLogSource> EffectiveSources(ProductLogs model, LogProductType typeOverride = null)
+        {
+            var result = new List<EffectiveLogSource>();
+            var own = model.Sources;
+
+            if (!own.Any(s => s.Id == LogSource.ConventionRootId))
+                result.Add(new EffectiveLogSource(new LogSource { Id = LogSource.ConventionRootId, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention }, false, true));
+
+            if (!own.Any(s => s.Id == LogSource.ConventionContainersId))
+                result.Add(new EffectiveLogSource(new LogSource { Id = LogSource.ConventionContainersId, Kind = LogSourceKind.Containers, Origin = LogSourceOrigin.Convention }, false, true));
+
+            result.AddRange(own.Select(s => new EffectiveLogSource(s, false, false)));
+
+            var type = typeOverride ?? (model.ProductType is not null && _types.TryGetValue(model.ProductType, out var t) ? t : null);
+
+            if (type is not null && type.Name == model.ProductType)
+                result.AddRange(type.Sources.Where(s => !model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => new EffectiveLogSource(s, true, false)));
+
+            return result;
+        }
+
+        private LogTenant TenantOf(ProductModel product) => TenantOfFolder(product.FolderId);
+
+        private LogTenant TenantOfFolder(Guid? folderId) =>
+            folderId is { } id && _folderTenants.TryGetValue(id, out var tenant) ? tenant : _store.DefaultTenant;
+
+        private bool Knows(ProductModel product, string name, LogTenant tenant)
+        {
+            var model = ModelOf(product);
+
+            if (model.Names.Any(n => n.Name == name && (n.Tenant ?? TenantOf(product)) == tenant))
+                return true;
+
+            // The own name in the product's tenant needs no entry, unless nothing marks the product's logs in use yet.
+            return name == product.DisplayName && tenant == TenantOf(product) && model.HasLogs;
+        }
+
+        private IReadOnlyList<Guid> ProductsOfTypeUnlocked(string name) =>
+            [.. _products.Values.Where(p => p.OrphanedAt is null && p.ProductType == name).Select(p => p.ProductId)];
+
+        private string NameOf(ProductLogs model) => _cache.GetProduct(model.ProductId)?.DisplayName ?? model.LastSeenOwnName ?? model.ProductId.ToString();
+
+        private string HolderMessage(string name, Guid holder)
+        {
+            var other = _cache.GetProduct(holder)?.DisplayName ?? (_products.TryGetValue(holder, out var model) ? $"{model.LastSeenOwnName} (deleted)" : holder.ToString());
+
+            return $"The name '{name}' belongs to the product '{other}': a log name belongs to one product.";
+        }
+
+        private static string Describe(string name, LogTenant? tenant) => tenant is { } t ? $"{name} (tenant {t})" : name;
+
+        private static Guid TypeEntityId(string name)
+        {
+            var hash = MD5.HashData(Encoding.UTF8.GetBytes("hsm-log-product-type:" + name));
+            hash[6] = (byte)(hash[6] & 0x0F | 0x30);
+            hash[8] = (byte)(hash[8] & 0x3F | 0x80);
+            return new Guid(hash);
+        }
+
+        public static Guid JournalEntityIdOfType(string name) => TypeEntityId(name);
+
+        private static void CheckDescription(string description, ProductLogsValidator.Errors errors)
+        {
+            if (description is not null && (description.Length > 1000 || description.Any(c => char.IsControl(c) && c is not '\n' and not '\r' and not '\t')))
+                errors.Add("description", "At most 1000 characters, no control characters.");
+        }
+
+        private static LogTypeRules WithRuleIds(LogTypeRules rules) => rules with
+        {
+            ParsingRules = WithIds(rules.ParsingRules ?? [], "rule", r => r.Id, (r, id) => r is null ? null : r with { Id = id }),
+            MaskingRules = WithIds(rules.MaskingRules ?? [], "mask"),
+            ClassRoutes = rules.ClassRoutes ?? [],
+        };
+
+        private static IReadOnlyList<LogMaskingRule> WithIds(IReadOnlyList<LogMaskingRule> rules, string prefix) =>
+            WithIds(rules, prefix, r => r.Id, (r, id) => r is null ? null : r with { Id = id });
+
+        private static IReadOnlyList<T> WithIds<T>(IReadOnlyList<T> items, string prefix, Func<T, string> idOf, Func<T, string, T> withId) where T : class
+        {
+            var used = new HashSet<string>(items.Where(i => i is not null && idOf(i) is not null).Select(idOf), StringComparer.Ordinal);
+            var next = 1;
+            var result = new List<T>(items.Count);
+
+            foreach (var item in items)
+            {
+                if (item is null || idOf(item) is not null)
+                {
+                    result.Add(item);
+                    continue;
+                }
+
+                string id;
+                while (!used.Add(id = $"{prefix}-{next++}")) { }
+
+                result.Add(withId(item, id));
+            }
+
+            return result;
+        }
+
+        private static void AddRuleChange<T>(List<JournalAppender.Change> changes, string property, IReadOnlyList<T> before, IReadOnlyList<T> after)
+        {
+            var old = JsonSerializer.Serialize(before ?? []);
+            var @new = JsonSerializer.Serialize(after ?? []);
+
+            if (old != @new)
+                changes.Add(new(property, old, @new));
+        }
+
+        private static List<JournalAppender.Change> SourceChanges(IReadOnlyList<LogSource> before, IReadOnlyList<LogSource> after,
+            IReadOnlyList<string> disabledBefore, IReadOnlyList<string> disabledAfter)
+        {
+            var changes = new List<JournalAppender.Change>();
+            var old = before.ToDictionary(s => s.Id, StringComparer.Ordinal);
+            var @new = after.ToDictionary(s => s.Id, StringComparer.Ordinal);
+
+            foreach (var source in after)
+            {
+                var text = JsonSerializer.Serialize(source);
+
+                if (!old.TryGetValue(source.Id, out var previous))
+                    changes.Add(new($"Log source {source.Id}", "", text));
+                else if (JsonSerializer.Serialize(previous) != text)
+                    changes.Add(new($"Log source {source.Id}", JsonSerializer.Serialize(previous), text));
+            }
+
+            foreach (var source in before.Where(s => !@new.ContainsKey(s.Id)))
+                changes.Add(new($"Log source {source.Id}", JsonSerializer.Serialize(source), ""));
+
+            if (!disabledBefore.SequenceEqual(disabledAfter))
+                changes.Add(new("Type sources switched off", string.Join(", ", disabledBefore), string.Join(", ", disabledAfter)));
+
+            return changes;
+        }
+    }
+}

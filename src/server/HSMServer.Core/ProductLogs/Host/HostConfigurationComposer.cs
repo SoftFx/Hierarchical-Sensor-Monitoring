@@ -1,0 +1,775 @@
+using HSMServer.Core.LogStore;
+using HSMServer.Core.ProductLogs.Vrl;
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+
+namespace HSMServer.Core.ProductLogs.Host
+{
+    /// <summary>Everything one product's host configuration is composed from, read under the log model's lock.</summary>
+    public sealed record HostLogInput(Guid ProductId, string ProductName, string ProductType, LogTenant Tenant,
+        IReadOnlyList<EffectiveLogSource> Sources, LogRuleSet Rules);
+
+
+    /// <summary>
+    /// Composes the host configuration of a product's agents of one platform (#2038, step 3 of epic #2034, ADR-0026; the
+    /// platform split is #2040 part W2): the structure the agent renders Vector's files from (<see cref="HostConfiguration"/>).
+    /// A pure function of its input, the platform, the store setting and the write logins: the same input gives the same
+    /// configuration and version.
+    ///
+    /// The platforms differ in their sources only (<see cref="HostPlatform"/>): a Linux agent reads folders under absolute
+    /// paths, the system journal and containers; a Windows agent reads folders under a root it resolves (<c>convention</c>
+    /// or a drive-letter path) with masks relative to it, and Windows Event Log channels. The secrets, the sinks and
+    /// <c>pipeline.json</c> are built the same way for both; a source of the other platform is skipped with its reason.
+    ///
+    /// One file per log source (<c>source-&lt;key&gt;.json</c>: the source and the remap that stamps the fields that say whose
+    /// line it is) and one shared <c>pipeline.json</c> with two chains that never meet, one for the file and journal sources
+    /// (<c>logs_</c>) and one for the containers (<c>logs_ctr_</c>): each has the masking, parsing and class stages of the
+    /// rules (<see cref="LogVrlGenerator"/>), the guard (ADR-0026 point 9), the class router and one http sink per storage
+    /// class, with a memory buffer for the files and a disk buffer for the containers (point 7). Every sink posts to the class's write
+    /// address in the tenant of the product's folder, with that class and tenant's write login (secret references only;
+    /// the values travel in <see cref="HostConfiguration.Secrets"/>). The HSM access key is not an input.
+    /// </summary>
+    public static partial class HostConfigurationComposer
+    {
+        public const string ConventionalRoot = "/var/log/hsm";
+
+        // A Windows agent's conventional root (%ProgramData%\HSM\logs) as the configuration names it: the agent knows
+        // where it is, so the server never writes a Windows root literal for it.
+        public const string ConventionRootReference = "convention";
+        public const string PipelineFile = "pipeline.json";
+        // The file sources' chain and the containers' (see Pipeline).
+        public const string IdPrefix = "logs_";
+        public const string GuardId = IdPrefix + "guard";
+        public const string RouterId = IdPrefix + "class";
+        public const string ContainersIdPrefix = "logs_ctr_";
+        public const string ContainersGuardId = ContainersIdPrefix + "guard";
+        public const string ContainersRouterId = ContainersIdPrefix + "class";
+
+        // The file source keeps long lines for the guard, which cuts them (point 7).
+        public const long MaxLineBytes = 4L << 20;
+
+        // The guard (point 9): an event above this size is cut, its message to MessageChars characters; an event with more
+        // flattened fields than MaxFields keeps the fields that say whose line it is and its message; a time older than
+        // half the class's retention or more than FutureSeconds ahead becomes the time the line was processed.
+        public const int MaxEventBytes = 245_760;
+        public const int MessageChars = 32_768;
+        public const int MaxFields = 900;
+        public const long FutureSeconds = 86_400;
+
+        // A cut that is still over MaxEventBytes (truncate counts characters, the size bytes; the kept fields are whole)
+        // cuts each kept text field to KeptFieldChars characters; one still over keeps only KeptFields and CutMessageChars
+        // characters of the message. That last cut always fits: a character is at most 6 bytes in JSON (a control
+        // character as `\u0001`), so 6 * CutMessageChars + KeptFields.Length * (6 * KeptFieldChars + 64) + 64 is at most
+        // 191 232 bytes.
+        public const int KeptFieldChars = 1_024;
+        public const int CutMessageChars = 20_480;
+
+
+        // The convention root's include when none is set: <root>/<application>/<log>/<file>.
+        private const string ConventionInclude = "*/*/*";
+        private const string WindowsConventionInclude = @"*\*\*";
+
+        /// <summary>
+        /// Whether an include mask of the conventional root names <c>&lt;application&gt;/&lt;log&gt;/&lt;file&gt;</c>: three
+        /// parts, none of them <c>**</c>. A Windows agent's stamp takes the application and the log from the two parts before
+        /// the file name, so the Windows composition skips the root otherwise; the validator refuses it when it is saved.
+        /// </summary>
+        public static bool IsConventionalRootInclude(string mask) => mask.Split('\\', '/') is { Length: 3 } parts && !parts.Contains("**");
+
+        // What a cut event keeps besides its message (point 9).
+        private static readonly string[] KeptFields =
+            ["timestamp", "file", "product", "product_type", "host", "application", "log",
+             LogVrlOptions.DefaultMaskingFailedField, LogVrlOptions.DefaultFailureField, "time_adjusted", "original_time"];
+
+        // 1 to 64 characters; a dot separates nested names, none of which is empty.
+        [GeneratedRegex(@"^(?=.{1,64}$)[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$")]
+        private static partial Regex StreamFieldRegex();
+
+
+        public static string SecretUserKey(string storageClass) => $"{storageClass}_user";
+
+        public static string SecretPasswordKey(string storageClass) => $"{storageClass}_password";
+
+        public static string SinkId(string storageClass, bool containers) => containers ? $"store-{storageClass}-containers" : $"store-{storageClass}";
+
+        public static string GuardIdOf(bool containers) => containers ? ContainersGuardId : GuardId;
+
+        public static string RouterIdOf(bool containers) => containers ? ContainersRouterId : RouterId;
+
+
+        /// <summary>
+        /// The product's host configuration. <paramref name="versionKey"/>: the server's key for the version, which covers
+        /// the write logins as a keyed hash (HMAC-SHA256), so the version an agent posts to its sensors (seen by the
+        /// product's viewers) says nothing about a password.
+        /// </summary>
+        public static HostComposition Compose(HostLogInput input, LogStoreOptions store, ILogStoreSecrets secrets, byte[] versionKey,
+            HostPlatform platform = HostPlatform.Linux)
+        {
+            ArgumentNullException.ThrowIfNull(input);
+            ArgumentNullException.ThrowIfNull(store);
+            ArgumentNullException.ThrowIfNull(secrets);
+
+            if (versionKey is not { Length: >= 16 })
+                throw new ArgumentException("The version key has at least 16 bytes.", nameof(versionKey));
+
+            if (!store.IsOn)
+                return HostComposition.StoreOff;
+
+            var type = input.ProductType is null ? null : input.Rules.Types.FirstOrDefault(t => t.Name == input.ProductType);
+
+            if (input.ProductType is not null && type is null)
+                return HostComposition.Refuse($"The rules of the product type '{input.ProductType}' cannot be read.");
+
+            var defaultClass = type?.DefaultClass ?? store.DefaultClass;
+
+            if (defaultClass is null)
+                return HostComposition.Refuse("The log store has no storage class.");
+
+            // The classes a line of this product can be routed to; each needs a target in the product's tenant.
+            var classes = (type?.ClassRoutes.Select(r => r.Class) ?? []).Append(defaultClass).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            var targets = new Dictionary<string, LogStoreTarget>(StringComparer.Ordinal);
+            var retention = new Dictionary<string, TimeSpan>(StringComparer.Ordinal);
+            var secretValues = new SortedDictionary<string, string>(StringComparer.Ordinal);
+
+            foreach (var storageClass in classes)
+            {
+                var target = store.Find(storageClass, input.Tenant.AccountId, input.Tenant.ProjectId);
+
+                if (target is null)
+                    return HostComposition.Refuse($"The storage class '{storageClass}' is not written in the tenant {input.Tenant} of the product's folder.");
+
+                if (TargetProblem(target, secrets, secretValues) is { } problem)
+                    return HostComposition.Refuse(problem);
+
+                if ((target.Retention ?? store.RetentionOf(storageClass)) is not { } classRetention)
+                    return HostComposition.Refuse($"The retention of the storage class '{storageClass}' is not set: the guard's time window and the agents' deletion need it.");
+
+                targets[storageClass] = target;
+                retention[storageClass] = classRetention;
+            }
+
+            var entries = new List<HostSourceEntry>();
+            var files = new List<HostConfigurationFile>();
+            var stamps = new List<(string Id, bool Containers)>();
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var effective in input.Sources)
+            {
+                var source = effective.Source;
+
+                if (!source.Enabled)
+                    continue;
+
+                var key = KeyOf(source.Id, keys);
+                var componentId = $"src-{key}";
+                var stampId = $"stamp-{key}";
+                var fileName = $"source-{key}.json";
+
+                var (spec, skipped) = platform == HostPlatform.Windows
+                    ? WindowsSourceFile(input, type, source, componentId, stampId, classes, retention, defaultClass)
+                    : SourceFile(input, type, source, componentId, stampId, classes, retention, defaultClass);
+
+                skipped ??= HostConfigurationSchema.CheckSpec(spec, platform);
+
+                entries.Add(new HostSourceEntry(source.Id, source.Kind, effective.FromProductType, componentId, fileName, skipped));
+
+                if (skipped is not null)
+                    continue;
+
+                files.Add(new HostConfigurationFile(fileName, Hash(spec.ToJsonString()), spec));
+                stamps.Add((stampId, source.Kind == LogSourceKind.Containers));
+            }
+
+            if (stamps.Count == 0)
+                return new HostComposition(HostCompositionOutcome.NothingToSend, null, $"No log source of the product can be read by a {PlatformName(platform)} agent.", entries);
+
+            JsonObject pipeline;
+
+            try
+            {
+                pipeline = Pipeline(input, stamps, classes, targets, retention, defaultClass);
+            }
+            catch (ArgumentException ex)
+            {
+                // The generator refuses a text that would not stay a literal (SECRET[, a control character).
+                return HostComposition.Refuse($"The rules cannot be generated: {ex.Message}", entries);
+            }
+
+            if (HostConfigurationSchema.CheckSpec(pipeline, platform) is { } pipelineProblem)
+                return HostComposition.Refuse($"The generated {PipelineFile} would be refused by the agent: {pipelineProblem}", entries);
+
+            files.Insert(0, new HostConfigurationFile(PipelineFile, Hash(pipeline.ToJsonString()), pipeline));
+            files.Sort((a, b) => a.Name == PipelineFile ? -1 : b.Name == PipelineFile ? 1 : string.CompareOrdinal(a.Name, b.Name));
+
+            var version = Convert.ToHexString(HMACSHA256.HashData(versionKey, Encoding.UTF8.GetBytes(
+                string.Join("\n", files.Select(f => $"{f.Name} {f.Version}").Concat(secretValues.Select(p => $"{p.Key}={p.Value}"))))))[..16].ToLowerInvariant();
+
+            var configuration = new HostConfiguration { Version = version, Files = files, Secrets = secretValues };
+
+            if (HostConfigurationSchema.Check(configuration, platform) is { } configurationProblem)
+                return HostComposition.Refuse($"The host configuration would be refused by the agent: {configurationProblem}", entries);
+
+            return new HostComposition(HostCompositionOutcome.Composed, configuration, null, entries);
+        }
+
+
+        // The write address, login and stream fields of one class in the product's tenant; null when usable.
+        private static string TargetProblem(LogStoreTarget target, ILogStoreSecrets secrets, IDictionary<string, string> secretValues)
+        {
+            var what = $"The storage class '{target.ClassName}' in the tenant {target.Tenant}";
+
+            // The address is never quoted: it may hold a login.
+            if (!string.IsNullOrEmpty(target.WriteUri.UserInfo))
+                return $"{what}: the write address has a user part; the login is the write login, never part of the address.";
+
+            if (target.WriteUri.Scheme != Uri.UriSchemeHttps)
+                return $"{what}: the write address is not https; the agents send only over https.";
+
+            if (target.Write is null)
+                return $"{what} has no write login; the agents send only with one.";
+
+            if (!HostConfigurationSchema.IsValidSecretValue(target.Write.User))
+                return $"{what}: the write login's user cannot be sent (1 to 1024 printable characters, no quote or backslash).";
+
+            if (!secrets.TryRead(target.Write.PasswordSecret, out var password))
+                return $"{what}: the write login's password file '{target.Write.PasswordSecret}' cannot be read.";
+
+            if (!HostConfigurationSchema.IsValidSecretValue(password))
+                return $"{what}: the write login's password in '{target.Write.PasswordSecret}' cannot be sent (1 to 1024 printable characters, no quote or backslash).";
+
+            if (!ProductLogsValidator.FieldNameRegex().IsMatch(target.NameField))
+                return $"{what}: the name field '{target.NameField}' is not a plain field name.";
+
+            if (target.StreamFields.Count == 0 || target.StreamFields.Any(f => !StreamFieldRegex().IsMatch(f)))
+                return $"{what}: the stream fields must be 1 to 64 letters, digits, '_', '.' or '-'.";
+
+            secretValues[SecretUserKey(target.ClassName)] = target.Write.User;
+            secretValues[SecretPasswordKey(target.ClassName)] = password;
+
+            return null;
+        }
+
+
+        // === One file per source ===
+
+        private static (JsonObject Spec, string Skipped) SourceFile(HostLogInput input, LogProductType type, LogSource source, string componentId,
+            string stampId, IReadOnlyList<string> classes, IReadOnlyDictionary<string, TimeSpan> retention, string defaultClass)
+        {
+            JsonObject definition;
+
+            switch (source.Kind)
+            {
+                case LogSourceKind.Folder:
+                    if (source.FingerprintLines is not null || source.SkipHeaderLines is not null)
+                        return (null, "Fingerprint settings (more lines, a header to skip) are not supported by the Linux agent yet.");
+
+                    var convention = source.Id == LogSource.ConventionRootId;
+                    var folder = convention ? ConventionalRoot : source.Path;
+
+                    if (folder is null || !folder.StartsWith('/'))
+                        return (null, "A Windows folder: read by Windows agents.");
+
+                    var include = source.Include is { Count: > 0 } masks ? masks : convention ? [ConventionInclude] : [];
+                    var classOfSource = convention ? null : LogClassRoutes.ClassOf(type, source.Application ?? "*", source.Log ?? "*", defaultClass);
+
+                    // The convention root holds every application and log: a file stays as long as the longest class keeps lines.
+                    var keep = classOfSource is null ? classes.Max(c => retention[c]) : retention[classOfSource];
+
+                    definition = new JsonObject
+                    {
+                        ["type"] = "file",
+                        ["include"] = new JsonArray([.. include.Select(m => (JsonNode)Under(folder, m))]),
+                        ["exclude"] = new JsonArray([.. (source.Exclude ?? []).Select(m => (JsonNode)Under(folder, m))]),
+                        ["maxLineBytes"] = MaxLineBytes,
+                        ["retentionSecs"] = (long)Math.Ceiling(keep.TotalSeconds),
+                        ["deleteOutsideRoot"] = source.DeleteUploaded,
+                    };
+                    break;
+
+                case LogSourceKind.Journal:
+                    definition = new JsonObject
+                    {
+                        ["type"] = "journald",
+                        ["includeUnits"] = new JsonArray([.. source.Units.Select(u => (JsonNode)u)]),
+                    };
+                    break;
+
+                case LogSourceKind.Containers:
+                    // The agent ships no container it was not given by name (its policy names the prefixes it allows).
+                    if (source.IncludeNames is not { Count: > 0 })
+                        return (null, "No container names to include: the Linux agent ships only containers given by name (or name prefix).");
+
+                    // Excluded images and labels are dropped by the stamp: the Docker source has no such filters.
+                    definition = new JsonObject { ["type"] = "docker_logs" };
+                    AddList(definition, "includeContainers", source.IncludeNames);
+                    AddList(definition, "excludeContainers", source.ExcludeNames);
+                    AddList(definition, "includeImages", source.IncludeImages);
+                    AddList(definition, "includeLabels", source.IncludeLabels);
+                    break;
+
+                case LogSourceKind.WindowsEventLog:
+                    return (null, "Windows Event Log: read by Windows agents.");
+
+                default:
+                    return (null, $"Unknown source kind {source.Kind}.");
+            }
+
+            return WithStamp(input, source, componentId, stampId, definition, HostPlatform.Linux);
+        }
+
+        // A Windows agent's source: a folder under a root it resolves (the conventional root as `convention`, so no Windows
+        // root literal is written; another folder as its drive-letter path) with masks relative to it, or Event Log channels.
+        private static (JsonObject Spec, string Skipped) WindowsSourceFile(HostLogInput input, LogProductType type, LogSource source, string componentId,
+            string stampId, IReadOnlyList<string> classes, IReadOnlyDictionary<string, TimeSpan> retention, string defaultClass)
+        {
+            JsonObject definition;
+
+            switch (source.Kind)
+            {
+                case LogSourceKind.Folder:
+                    if (source.FingerprintLines is not null || source.SkipHeaderLines is not null)
+                        return (null, "Fingerprint settings (more lines, a header to skip) are not supported by the Windows agent yet.");
+
+                    var convention = source.Id == LogSource.ConventionRootId;
+
+                    if (!convention && (source.Path is null || !WindowsPaths.LooksLikeWindows(source.Path)))
+                        return (null, "A Linux folder: read by Linux agents.");
+
+                    var include = source.Include is { Count: > 0 } masks ? masks : convention ? [WindowsConventionInclude] : [];
+
+                    // The stamp takes the application and the log from the two parts before the file name, so a mask of the
+                    // conventional root names exactly <application>\<log>\<file>.
+                    if (convention && !include.All(IsConventionalRootInclude))
+                        return (null, "A mask of the conventional root on Windows names <application>\\<log>\\<file> (three parts, no '**'): " +
+                                      "the Windows agent takes the application and the log from the last parts of the path.");
+
+                    var classOfSource = convention ? null : LogClassRoutes.ClassOf(type, source.Application ?? "*", source.Log ?? "*", defaultClass);
+                    var keep = classOfSource is null ? classes.Max(c => retention[c]) : retention[classOfSource];
+
+                    definition = new JsonObject
+                    {
+                        ["type"] = "file",
+                        ["root"] = convention ? ConventionRootReference : source.Path,
+                        ["include"] = new JsonArray([.. include.Select(m => (JsonNode)WindowsMask(m))]),
+                        ["exclude"] = new JsonArray([.. (source.Exclude ?? []).Select(m => (JsonNode)WindowsMask(m))]),
+                        ["maxLineBytes"] = MaxLineBytes,
+                        ["retentionSecs"] = (long)Math.Ceiling(keep.TotalSeconds),
+                        ["deleteOutsideRoot"] = source.DeleteUploaded,
+                    };
+                    break;
+
+                case LogSourceKind.WindowsEventLog:
+                    // Only new events on the first subscription (owner decision 8 of W2): the agent renders
+                    // read_existing_events false, Vector's default.
+                    definition = new JsonObject
+                    {
+                        ["type"] = "windows_event_log",
+                        ["channels"] = new JsonArray([.. (source.Channels ?? []).Select(c => (JsonNode)c)]),
+                    };
+
+                    if (source.EventFilter is not null)
+                        definition["eventQuery"] = source.EventFilter;
+                    break;
+
+                case LogSourceKind.Journal:
+                    return (null, "The system journal: read by Linux agents; a Windows host has none.");
+
+                case LogSourceKind.Containers:
+                    return (null, "Containers: read by Linux agents; there are no containers on Windows agents.");
+
+                default:
+                    return (null, $"Unknown source kind {source.Kind}.");
+            }
+
+            return WithStamp(input, source, componentId, stampId, definition, HostPlatform.Windows);
+        }
+
+        // The source and the remap that stamps its lines, as one file's spec.
+        private static (JsonObject Spec, string Skipped) WithStamp(HostLogInput input, LogSource source, string componentId, string stampId, JsonObject definition,
+            HostPlatform platform)
+        {
+            string stamp;
+
+            try
+            {
+                stamp = Stamp(input, source, platform);
+            }
+            catch (ArgumentException ex)
+            {
+                return (null, $"The source cannot be generated: {ex.Message}");
+            }
+
+            var spec = new JsonObject
+            {
+                ["sources"] = new JsonObject { [componentId] = definition },
+                ["transforms"] = new JsonObject
+                {
+                    [stampId] = new JsonObject
+                    {
+                        ["type"] = "remap",
+                        ["inputs"] = new JsonArray(componentId),
+                        ["source"] = stamp,
+                    },
+                },
+            };
+
+            return (spec, null);
+        }
+
+        // The fields that say whose line it is (ADR-0026 point 9), set on every line of the source before the rules; the
+        // masking stage snapshots them and the parsing stage sets them again after the rules.
+        private static string Stamp(HostLogInput input, LogSource source, HostPlatform platform)
+        {
+            var vrl = new StringBuilder();
+
+            vrl.AppendLine($".product = {LogVrlGenerator.Str(input.ProductName)}");
+            vrl.AppendLine(input.ProductType is null ? "del(.product_type)" : $".product_type = {LogVrlGenerator.Str(input.ProductType)}");
+            vrl.AppendLine(".host = get_hostname() ?? (string(.host) ?? \"\")");
+
+            // A Windows file's lines end with CR LF and Vector splits on LF: the CR goes before the masking, which runs next.
+            if (platform == HostPlatform.Windows && source.Kind == LogSourceKind.Folder)
+                vrl.AppendLine($"if is_string(.message) {{ .message = replace(string!(.message), {LogVrlGenerator.Regex("\\r$")}, \"\") }}");
+
+            switch (source.Kind)
+            {
+                case LogSourceKind.Folder when source.Id == LogSource.ConventionRootId && platform == HostPlatform.Windows:
+                    // <root>\<application>\<log>\<file>, the root resolved by the agent: the two parts before the file name,
+                    // with either separator.
+                    vrl.AppendLine($"hsm_p = split(string(.file) ?? \"\", {LogVrlGenerator.Regex(@"[\\/]")})");
+                    vrl.AppendLine(source.Application is null ? ".application = string(hsm_p[-3]) ?? \"\"" : $".application = {LogVrlGenerator.Str(source.Application)}");
+                    vrl.AppendLine(source.Log is null ? ".log = string(hsm_p[-2]) ?? \"\"" : $".log = {LogVrlGenerator.Str(source.Log)}");
+                    break;
+
+                case LogSourceKind.Folder when source.Id == LogSource.ConventionRootId:
+                    // <root>/<application>/<log>/<file>
+                    vrl.AppendLine($"hsm_m = parse_regex(string(.file) ?? \"\", {LogVrlGenerator.Regex("^" + Regex.Escape(ConventionalRoot) + "/(?P<application>[^/]+)/(?P<log>[^/]+)/")}) ?? {{}}");
+                    vrl.AppendLine(source.Application is null ? ".application = string(hsm_m.application) ?? \"\"" : $".application = {LogVrlGenerator.Str(source.Application)}");
+                    vrl.AppendLine(source.Log is null ? ".log = string(hsm_m.log) ?? \"\"" : $".log = {LogVrlGenerator.Str(source.Log)}");
+                    break;
+
+                case LogSourceKind.Containers:
+                    vrl.AppendLine(source.Application is null
+                        ? $".application = replace(string(.container_name) ?? \"\", {LogVrlGenerator.Regex("^/")}, \"\")"
+                        : $".application = {LogVrlGenerator.Str(source.Application)}");
+                    vrl.AppendLine(source.Log is null ? ".log = string(.stream) ?? \"\"" : $".log = {LogVrlGenerator.Str(source.Log)}");
+
+                    // The administrator's exclusions the Docker source cannot make: the lines are not read on.
+                    if (source.ExcludeImages is { Count: > 0 } images)
+                        vrl.AppendLine($"if includes([{string.Join(", ", images.Select(LogVrlGenerator.Str))}], string(.image) ?? \"\") {{ abort }}");
+
+                    if (source.ExcludeLabels is { Count: > 0 } labels)
+                    {
+                        vrl.AppendLine("hsm_l = object(.label) ?? {}");
+
+                        foreach (var label in labels)
+                        {
+                            var at = label.IndexOf('=');
+                            var name = at < 0 ? label : label[..at];
+
+                            vrl.AppendLine(at < 0
+                                ? $"if (get(hsm_l, [{LogVrlGenerator.Str(name)}]) ?? null) != null {{ abort }}"
+                                : $"if (get(hsm_l, [{LogVrlGenerator.Str(name)}]) ?? null) == {LogVrlGenerator.Str(label[(at + 1)..])} {{ abort }}");
+                        }
+                    }
+                    break;
+
+                default:
+                    vrl.AppendLine($".application = {LogVrlGenerator.Str(source.Application ?? "")}");
+                    vrl.AppendLine($".log = {LogVrlGenerator.Str(source.Log ?? "")}");
+                    break;
+            }
+
+            return vrl.ToString().Replace("\r\n", "\n");
+        }
+
+
+        // === The shared pipeline ===
+
+        // Two chains that never meet, each with masking first: the file sources' (to the memory-buffered sinks, whose
+        // delivery the agent's deletion of read files rests on) and the containers' (to the disk-buffered sinks). The
+        // agent's helper follows every input statically, so a shared stage would make every file source reach a disk
+        // buffer, and the helper would never delete its files.
+        private static JsonObject Pipeline(HostLogInput input, IReadOnlyList<(string Id, bool Containers)> stamps, IReadOnlyList<string> classes,
+            IReadOnlyDictionary<string, LogStoreTarget> targets, IReadOnlyDictionary<string, TimeSpan> retention, string defaultClass)
+        {
+            var transforms = new JsonObject();
+            var sinks = new JsonObject();
+            var guard = Guard(classes, targets, retention);
+
+            foreach (var containers in new[] { false, true })
+            {
+                var inputs = stamps.Where(s => s.Containers == containers).Select(s => s.Id).Order(StringComparer.Ordinal).ToList();
+
+                if (inputs.Count == 0)
+                    continue;
+
+                var options = new LogVrlOptions { IdPrefix = containers ? ContainersIdPrefix : IdPrefix, DefaultClass = defaultClass };
+
+                var masking = LogVrlGenerator.Masking(input.Rules, inputs, options);
+                var parsing = LogVrlGenerator.Parsing(input.Rules, masking.Outputs, options);
+                var routes = LogVrlGenerator.ClassRoutes(input.Rules, parsing.OutputId, options);
+
+                // A stage with nothing to do (no type has parsing rules) has an empty program, which the agent refuses: it
+                // is left out, and what read from it reads from its inputs.
+                var skipped = new Dictionary<string, JsonArray>(StringComparer.Ordinal);
+
+                foreach (var component in masking.Components.Concat(parsing.Components).Concat(routes.Components))
+                {
+                    var spec = RemapSpec(component.Definition);
+                    var rewired = Rewire((JsonArray)spec["inputs"], skipped);
+
+                    if (string.IsNullOrWhiteSpace((string)spec["source"]))
+                    {
+                        skipped[component.Id] = rewired;
+                        continue;
+                    }
+
+                    spec["inputs"] = rewired;
+                    transforms[component.Id] = spec;
+                }
+
+                var guardId = GuardIdOf(containers);
+                var routerId = RouterIdOf(containers);
+
+                transforms[guardId] = new JsonObject
+                {
+                    ["type"] = "remap",
+                    ["inputs"] = Rewire(new JsonArray(routes.OutputId), skipped),
+                    ["source"] = guard,
+                };
+
+                var outputs = new JsonObject();
+
+                foreach (var storageClass in classes)
+                {
+                    outputs[storageClass] = LogVrlGenerator.ClassCondition(storageClass);
+                    sinks[SinkId(storageClass, containers)] = Sink(targets[storageClass], $"{routerId}.{storageClass}", containers);
+                }
+
+                transforms[routerId] = new JsonObject
+                {
+                    ["type"] = "route",
+                    ["inputs"] = new JsonArray(guardId),
+                    ["route"] = outputs,
+                    ["rerouteUnmatched"] = false,
+                };
+            }
+
+            return new JsonObject { ["transforms"] = transforms, ["sinks"] = sinks };
+        }
+
+        // The inputs with each left-out stage replaced by the inputs it had, in order and without repeats.
+        private static JsonArray Rewire(JsonArray inputs, IReadOnlyDictionary<string, JsonArray> skipped)
+        {
+            var ids = new List<string>();
+
+            foreach (var id in inputs.Select(i => (string)i))
+                foreach (var resolved in skipped.TryGetValue(id, out var replaced) ? replaced.Select(r => (string)r) : [id])
+                    if (!ids.Contains(resolved))
+                        ids.Add(resolved);
+
+            return new JsonArray([.. ids.Select(id => (JsonNode)id)]);
+        }
+
+        // A generated remap as the schema holds it; Vector's defaults (drop_on_abort true, drop_on_error and
+        // reroute_dropped false) are left out.
+        private static JsonObject RemapSpec(JsonObject definition)
+        {
+            var spec = new JsonObject
+            {
+                ["type"] = "remap",
+                ["inputs"] = definition["inputs"]!.DeepClone(),
+                ["source"] = (string)definition["source"],
+            };
+
+            if (definition["drop_on_abort"] is { } abort && !(bool)abort)
+                spec["dropOnAbort"] = false;
+
+            if (definition["drop_on_error"] is { } error && (bool)error)
+                spec["dropOnError"] = true;
+
+            if (definition["reroute_dropped"] is { } reroute && (bool)reroute)
+                spec["rerouteDropped"] = true;
+
+            return spec;
+        }
+
+        private static JsonObject Sink(LogStoreTarget target, string input, bool containers)
+        {
+            var address = target.WriteUri.GetLeftPart(UriPartial.Path).TrimEnd('/');
+
+            return new JsonObject
+            {
+                ["type"] = "http",
+                ["inputs"] = new JsonArray(input),
+                ["uri"] = $"{address}/insert/jsonline?_stream_fields={string.Join(",", target.StreamFields)}&_msg_field=message&_time_field=timestamp",
+                ["auth"] = new JsonObject
+                {
+                    ["strategy"] = "basic",
+                    ["user"] = HostConfigurationSchema.SecretReference(SecretUserKey(target.ClassName)),
+                    ["password"] = HostConfigurationSchema.SecretReference(SecretPasswordKey(target.ClassName)),
+                },
+                ["headers"] = new JsonObject
+                {
+                    ["AccountID"] = target.AccountId.ToString(CultureInfo.InvariantCulture),
+                    ["ProjectID"] = target.ProjectId.ToString(CultureInfo.InvariantCulture),
+                },
+                ["compression"] = "zstd",
+                ["buffer"] = containers ? "disk" : "memory",
+            };
+        }
+
+        /// <summary>
+        /// The guard, the last transform before the sinks and never part of a rule (ADR-0026 point 9): the name field of
+        /// the store, the field count, the time window (half the class's retention back, one day ahead) and the size, so the
+        /// store neither refuses a request nor silently drops a line it answered 200 for.
+        /// </summary>
+        private static string Guard(IReadOnlyList<string> classes, IReadOnlyDictionary<string, LogStoreTarget> targets, IReadOnlyDictionary<string, TimeSpan> retention)
+        {
+            var vrl = new StringBuilder();
+
+            vrl.AppendLine($"hsm_class = string({LogVrlGenerator.ClassMetadata}) ?? \"\"");
+
+            // A cut event keeps the fields that say whose line it is and the stream fields of every class, so a cut line
+            // stays in its stream.
+            var kept = KeptFields.Concat(classes.SelectMany(c => targets[c].StreamFields)).Distinct(StringComparer.Ordinal).ToList();
+
+            // Fields: the store drops a line with more than 1000.
+            vrl.AppendLine($"if length(keys(flatten(.))) > {MaxFields} {{");
+            AppendKept(vrl, "  ", kept, withMessage: true);
+            vrl.AppendLine("  hsm_k.parse_skipped = \"too_many_fields\"");
+            vrl.AppendLine("  . = hsm_k");
+            vrl.AppendLine("}");
+
+            // Time: the store drops a line older than its retention or later than its future window. Half the retention
+            // back, because a line may wait in retry during an outage.
+            vrl.AppendLine("hsm_back = 0");
+
+            for (var i = 0; i < classes.Count; i++)
+                vrl.AppendLine($"{(i == 0 ? "if" : "} else if")} hsm_class == {LogVrlGenerator.Str(classes[i])} {{ hsm_back = {(long)(retention[classes[i]].TotalSeconds / 2)}");
+
+            vrl.AppendLine("}");
+            vrl.AppendLine("hsm_now = now()");
+            vrl.AppendLine("hsm_t, hsm_te = timestamp(.timestamp)");
+            vrl.AppendLine("hsm_ok = false");
+            vrl.AppendLine("if hsm_te == null {");
+            vrl.AppendLine("  hsm_age = to_unix_timestamp(hsm_now) - to_unix_timestamp(hsm_t)");
+            vrl.AppendLine($"  hsm_ok = hsm_age <= hsm_back && hsm_age >= -{FutureSeconds}");
+            vrl.AppendLine("}");
+            vrl.AppendLine("if !hsm_ok {");
+            vrl.AppendLine("  if exists(.timestamp) { .original_time = .timestamp }");
+            vrl.AppendLine("  .timestamp = hsm_now");
+            vrl.AppendLine("  .time_adjusted = true");
+            vrl.AppendLine("}");
+
+            // Size: the store drops a line over 256 KiB. The whole event is measured, not the message alone.
+            vrl.AppendLine("hsm_b = length(encode_json(.))");
+            vrl.AppendLine($"if hsm_b > {MaxEventBytes} {{");
+            vrl.AppendLine("  hsm_msg = string(.message) ?? encode_json(.message)");
+            AppendKept(vrl, "  ", kept, withMessage: false);
+            vrl.AppendLine($"  hsm_k.message = truncate(hsm_msg, {MessageChars})");
+            vrl.AppendLine("  hsm_k.truncated = true");
+            vrl.AppendLine("  hsm_k.original_bytes = hsm_b");
+            vrl.AppendLine("  . = hsm_k");
+
+            // Measured again: the kept text fields are cut too; a field that is not text stays only when it is short.
+            vrl.AppendLine($"  if length(encode_json(.)) > {MaxEventBytes} {{");
+            vrl.AppendLine("    hsm_k = {}");
+
+            foreach (var field in kept)
+            {
+                var path = VrlPath(field);
+                vrl.AppendLine($"    if exists(.{path}) {{ hsm_v = .{path}; if is_string(hsm_v) {{ hsm_k.{path} = truncate(string(hsm_v) ?? \"\", {KeptFieldChars}) }} " +
+                               $"else if length(encode_json(hsm_v)) <= {KeptFieldChars} {{ hsm_k.{path} = hsm_v }} }}");
+            }
+
+            vrl.AppendLine("    hsm_k.message = .message");
+            vrl.AppendLine("    hsm_k.truncated = true");
+            vrl.AppendLine("    hsm_k.original_bytes = hsm_b");
+            vrl.AppendLine("    . = hsm_k");
+
+            // Still over (many long stream fields): whose line it is and a message bounded in bytes, which always fit.
+            vrl.AppendLine($"    if length(encode_json(.)) > {MaxEventBytes} {{");
+            AppendKept(vrl, "      ", KeptFields, withMessage: false);
+            vrl.AppendLine($"      hsm_k.message = truncate(hsm_msg, {CutMessageChars})");
+            vrl.AppendLine("      hsm_k.truncated = true");
+            vrl.AppendLine("      hsm_k.original_bytes = hsm_b");
+            vrl.AppendLine("      . = hsm_k");
+            vrl.AppendLine("    }");
+            vrl.AppendLine("  }");
+            vrl.AppendLine("}");
+
+            // The store's name field, where it is not `product` (an existing store's tenant): last, after both cuts, which
+            // keep `product`.
+            foreach (var storageClass in classes.Where(c => targets[c].NameField != "product"))
+                vrl.AppendLine($"if hsm_class == {LogVrlGenerator.Str(storageClass)} {{ .{targets[storageClass].NameField} = .product; del(.product) }}");
+
+            return vrl.ToString().Replace("\r\n", "\n");
+        }
+
+        private static void AppendKept(StringBuilder vrl, string indent, IReadOnlyList<string> kept, bool withMessage)
+        {
+            vrl.AppendLine($"{indent}hsm_k = {{}}");
+
+            foreach (var field in withMessage ? kept.Append("message") : kept)
+            {
+                var path = VrlPath(field);
+                vrl.AppendLine($"{indent}if exists(.{path}) {{ hsm_k.{path} = .{path} }}");
+            }
+        }
+
+        // A field name as a VRL path: a dot nests (as the store flattens nested fields), a part that is not a plain
+        // identifier is quoted.
+        private static string VrlPath(string field) =>
+            string.Join(".", field.Split('.').Select(part => PlainPathPartRegex().IsMatch(part) ? part : LogVrlGenerator.Str(part)));
+
+        [GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]*$")]
+        private static partial Regex PlainPathPartRegex();
+
+
+        // === Helpers ===
+
+        // A key for the component and file names of a source: its id in the alphabet of component ids, with a short hash
+        // of the id when the id had to change, so two sources never share a key.
+        internal static string KeyOf(string sourceId, ISet<string> taken)
+        {
+            if (sourceId == LogSource.ConventionRootId && taken.Add("root"))
+                return "root";
+
+            if (sourceId == LogSource.ConventionContainersId && taken.Add("containers"))
+                return "containers";
+
+            var plain = new string([.. sourceId.ToLowerInvariant().Select(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' ? c : '-')]).Trim('-', '_');
+
+            if (plain.Length > 40)
+                plain = plain[..40].Trim('-', '_');
+
+            var key = plain == sourceId && plain.Length > 0 && taken.Add(plain) ? plain : $"{(plain.Length > 0 ? plain + "-" : "")}{Hash(sourceId)[..8]}";
+
+            taken.Add(key);
+
+            return key;
+        }
+
+        private static string Under(string folder, string mask) => $"{folder.TrimEnd('/')}/{mask.Replace('\\', '/')}";
+
+        // A Windows mask with the native separator.
+        private static string WindowsMask(string mask) => mask.Replace('/', '\\');
+
+        private static string PlatformName(HostPlatform platform) => platform == HostPlatform.Windows ? "Windows" : "Linux";
+
+        private static void AddList(JsonObject definition, string name, IReadOnlyList<string> values)
+        {
+            if (values is { Count: > 0 })
+                definition[name] = new JsonArray([.. values.Select(v => (JsonNode)v)]);
+        }
+
+        internal static string Hash(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..16].ToLowerInvariant();
+    }
+}

@@ -1,0 +1,21 @@
+# The Vector release both HSM agents ship (product logs, ADR-0026 point 13, #2040).
+#
+# One pin for both agents. The agents read Vector's internal checkpoint file and recompute its file
+# fingerprint to decide which log files may be deleted, so they are tested against exactly this
+# build: changing a line here repeats those tests (the Linux agent's in packaging/build-deb.sh).
+#
+# Read by: src/probe-linux/packaging/fetch-vector.sh (the Linux agent's .deb) and
+# src/agent/packaging/fetch-vector.ps1 (the Windows agent: agent-windows-build.yml and
+# agent-release.yml run src/agent's bundled-Vector test against the binary it fetches).
+#
+# Format: KEY=VALUE lines, no quotes, no spaces; '#' starts a comment line. The SHA-256 values are
+# those of the release's own vector-<version>-SHA256SUMS, checked again by the fetch.
+
+VECTOR_VERSION=0.63.0
+
+# vector-<version>-x86_64-unknown-linux-musl.tar.gz: one static binary, no shared libraries, so the
+# .deb's Depends stay as they are.
+VECTOR_LINUX_X86_64_MUSL_TAR_GZ_SHA256=f69d412daca83eb4bd7bf561c92202b2ddf29123a8766412866a3d3a9a11f2cf
+
+# vector-<version>-x86_64-pc-windows-msvc.zip (the zip step 0 measured: 53,136,400 bytes).
+VECTOR_WINDOWS_X86_64_ZIP_SHA256=f424d0f40a951020b962e6a401775c16ebef79a97f5516e96d63ab122c8857d4

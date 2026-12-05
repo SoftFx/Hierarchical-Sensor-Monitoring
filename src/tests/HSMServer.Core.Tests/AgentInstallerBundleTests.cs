@@ -200,6 +200,44 @@ namespace HSMServer.Core.Tests
         }
 
         [Fact]
+        public void InstallScript_HandsTheBundledVectorToInstall()
+        {
+            // #2040: a bundle with vector\bin\vector.exe installs or updates the agent's Vector through
+            // --install --vector-from; a bundle without it runs a plain --install.
+            var script = AgentInstallerBundle.BuildInstallScript();
+            Assert.Contains("if exist \"%~dp0vector\\bin\\vector.exe\" set VECTOR_FROM=--vector-from \"%~dp0vector\"", script);
+            Assert.Contains("\"%INSTALL_DIR%\\hsm-agent.exe\" --install %VECTOR_FROM%", script);
+            Assert.True(script.IndexOf("set \"VECTOR_FROM=\"", StringComparison.Ordinal) <
+                        script.IndexOf("--install %VECTOR_FROM%", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public void InstallScript_StartsTheAgentWhenOnlyTheVectorStepFailed()
+        {
+            // #2040: --install exits 3 when the agent's service is installed and only the Vector step
+            // failed. Metrics must not stop for the log shipper: the script aborts only on another
+            // non-zero code, starts HSMAgent, and then reports the Vector failure with exit code 3.
+            var script = Normalize(AgentInstallerBundle.BuildInstallScript());
+            int At(string text)
+            {
+                var index = script.IndexOf(text, StringComparison.Ordinal);
+                Assert.True(index >= 0, "missing: " + text);
+                return index;
+            }
+
+            var install = At("--install %VECTOR_FROM%\n");
+            var saved = At("set \"INSTALL_RC=%errorlevel%\"\n");
+            var abort = At("if %INSTALL_RC% neq 0 if %INSTALL_RC% neq 3 (\n  echo HSM Agent --install failed. & pause & exit /b 1\n)");
+            var start = At("sc start HSMAgent\n");
+            var report = At("if %INSTALL_RC% equ 3 (\n  echo HSM Agent installed and started, but installing its Vector failed");
+            var exit = At("  pause & exit /b 3\n)");
+            var done = At("echo HSM Agent installed and started.\n");
+            Assert.True(install < saved && saved < abort && abort < start && start < report && report < exit && exit < done);
+            Assert.Equal("3", AgentInstallerBundle.VectorStepFailedExitCode);
+            Assert.DoesNotContain("--install %VECTOR_FROM%\nif %errorlevel% neq 0", script);
+        }
+
+        [Fact]
         public void StaticUninstallScript_MatchesGenerated()
         {
             Assert.Equal(

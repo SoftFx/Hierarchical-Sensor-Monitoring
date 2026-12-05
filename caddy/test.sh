@@ -218,6 +218,142 @@ if grep -F '"http_basic"' "$tmp/vl-compat-old-caddyfile.json" >/dev/null; then
     exit 1
 fi
 
+# Product logs, bundled store (#2036, ADR-0026 points 6 and 24). Without write logins there is
+# no log route at all: nothing under /logs/, no store upstream, no basic auth.
+logs_fail() {
+    echo "product logs route: $*" >&2
+    exit 1
+}
+for no_logs_json in "$tmp/self-signed.json" "$tmp/no-vl-routes.json"; do
+    for needle in '"dial":"logs-short:9428"' '"dial":"logs-long:9428"' '"/logs/' '"http_basic"' '"handler":"map"' \
+        '/logs-gate?' 'extra_filters' '"flush_interval"'; do
+        if grep -F "$needle" "$no_logs_json" >/dev/null; then
+            logs_fail "$(basename "$no_logs_json") without write logins contains $needle"
+        fi
+    done
+    # The read gate of the bundled store answers Caddy only (#2039): 404 on both sites, store or not.
+    expect_count "$no_logs_json" 2 '"handle":[{"handler":"subroute","routes":[{"handle":[{"handler":"static_response","status_code":404}]}]}],"match":[{"path":["/logs-gate*"]}]}'
+done
+
+# With logins for the short class only: the route of that class exists on both sites and is
+# exactly the write gate; the long class stays closed. Badly named or empty secret files are
+# skipped, and no password reaches the adapted configuration.
+log_secrets="$tmp/log-secrets"
+mkdir -p "$log_secrets"
+printf 'pw-short-0-0-not-for-network-use\n' >"$log_secrets/logs-short-0-0"
+printf 'pw-short-7-3-not-for-network-use' >"$log_secrets/logs-short-7-3"
+printf 'pw-bad-name-not-for-network-use\n' >"$log_secrets/logs-short-abc-0"
+printf 'pw-too-big-not-for-network-use\n' >"$log_secrets/logs-short-4294967296-0"
+printf 'pw-other-class-not-for-network-use\n' >"$log_secrets/logs-other-1-1"
+printf '  \n' >"$log_secrets/logs-short-5-0"
+chmod -R a+rX "$log_secrets"
+
+# The secret files alone open nothing: the route exists only while HSM_LOGS_MODE=bundled (set in
+# .env next to COMPOSE_PROFILES=product-logs). Files left behind after the bundled store was
+# turned off (mode unset, off, or a typo) must not keep a write route or shadow /logs/.
+for logs_mode in unset '' off Bundled external; do
+    if [ "$logs_mode" = unset ]; then
+        set -- -e HSM_DOMAIN=hsm.example.com
+    else
+        set -- -e HSM_DOMAIN=hsm.example.com -e "HSM_LOGS_MODE=$logs_mode"
+    fi
+    docker run --rm "$@" -e HSM_CERTIFICATE=self-signed \
+        -v "$log_secrets:/run/hsm-log-secrets:ro" \
+        "$image" caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile \
+        >"$tmp/logs-mode.json" 2>"$tmp/logs-mode.err" \
+        || logs_fail "HSM_LOGS_MODE '$logs_mode' with secret files did not adapt: $(cat "$tmp/logs-mode.err")"
+    for needle in '"dial":"logs-short:9428"' '"dial":"logs-long:9428"' '"/logs/' '"http_basic"' '"handler":"map"' \
+        '/logs-gate?' 'extra_filters'; do
+        if grep -F "$needle" "$tmp/logs-mode.json" >/dev/null; then
+            logs_fail "HSM_LOGS_MODE '$logs_mode' with secret files present still contains $needle"
+        fi
+    done
+    if grep -F 'write login(s)' "$tmp/logs-mode.err" >/dev/null; then
+        logs_fail "HSM_LOGS_MODE '$logs_mode' still loaded write logins"
+    fi
+done
+# A value other than empty, off or bundled is reported, and Caddy still starts (fail closed).
+grep -F "HSM_LOGS_MODE must be empty, off or bundled (was 'external')" "$tmp/logs-mode.err" >/dev/null \
+    || logs_fail "an unknown HSM_LOGS_MODE was not reported: $(cat "$tmp/logs-mode.err")"
+
+docker run --rm -e HSM_DOMAIN=hsm.example.com -e HSM_CERTIFICATE=self-signed -e HSM_LOGS_MODE=bundled \
+    -v "$log_secrets:/run/hsm-log-secrets:ro" \
+    "$image" caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile \
+    >"$tmp/logs-short.json" 2>"$tmp/logs-short.err"
+logs_json="$tmp/logs-short.json"
+grep -F 'product logs class short: 2 write login(s)' "$tmp/logs-short.err" >/dev/null \
+    || logs_fail "the entrypoint did not report 2 logins for the short class: $(cat "$tmp/logs-short.err")"
+grep -F 'logs-short-4294967296-0 is not a tenant of uint32 numbers' "$tmp/logs-short.err" >/dev/null \
+    || logs_fail 'an out-of-range tenant was not reported'
+grep -F 'logs-short-5-0 is empty' "$tmp/logs-short.err" >/dev/null \
+    || logs_fail 'an empty secret file was not reported'
+expect_count "$logs_json" 4 '"dial":"logs-short:9428"'
+expect_count "$logs_json" 0 '"dial":"logs-long:9428"'
+expect_count "$logs_json" 2 '"match":[{"method":["POST"],"path":["/logs/short/insert/jsonline"]}]'
+expect_count "$logs_json" 2 '"match":[{"path":["/logs/short/*"]}]'
+expect_count "$logs_json" 6 '"handler":"static_response","status_code":404'
+expect_count "$logs_json" 2 '"http_basic"'
+expect_count "$logs_json" 2 '"hash":{"algorithm":"bcrypt"}'
+expect_count "$logs_json" 2 '"username":"tenant-0-0"'
+expect_count "$logs_json" 2 '"username":"tenant-7-3"'
+expect_count "$logs_json" 0 '"username":"tenant-5-0"'
+expect_count "$logs_json" 0 'tenant-4294967296-0'
+expect_count "$logs_json" 0 'tenant-1-1'
+expect_count "$logs_json" 0 'tenant-abc'
+expect_count "$logs_json" 2 '"defaults":["refused","refused"],"destinations":["{hsm_logs_account}","{hsm_logs_project}"],"handler":"map","mappings":[{"input":"tenant-0-0","outputs":[0,0]},{"input":"tenant-7-3","outputs":[7,3]}],"source":"{http.auth.user.id}"'
+expect_count "$logs_json" 2 '"set":{"Accountid":["{hsm_logs_account}"]}'
+expect_count "$logs_json" 2 '"set":{"Projectid":["{hsm_logs_project}"]}'
+expect_count "$logs_json" 2 '"query":{"delete":["extra_fields"],"set":[{"key":"_stream_fields","val":"product,host,application,log"},{"key":"_msg_field","val":"message"},{"key":"_time_field","val":"timestamp"}]}'
+expect_count "$logs_json" 2 '"delete":["VL-Stream-Fields"]'
+expect_count "$logs_json" 2 '"delete":["VL-Msg-Field"]'
+expect_count "$logs_json" 2 '"delete":["VL-Time-Field"]'
+expect_count "$logs_json" 2 '"delete":["VL-Extra-Fields"]'
+expect_count "$logs_json" 4 '"delete":["Authorization"]'
+# The batch of a host is up to 1 MB and a single event may be larger: no body limit at all.
+expect_count "$logs_json" 0 'max_size'
+expect_count "$logs_json" 0 '"request_body"'
+if grep -F 'not-for-network-use' "$logs_json" >/dev/null; then
+    logs_fail 'a write password reached the adapted configuration'
+fi
+# The log route sits before the app handler of each site and the app upstreams are untouched;
+# the other four are the read gate's.
+expect_count "$logs_json" 6 '"dial":"app:443"'
+if grep -F '"logs"' "$logs_json" >/dev/null; then
+    logs_fail 'the log routes enabled Caddy access logs'
+fi
+
+# The read route (#2039, ADR-0026 points 21 to 23), beside the write route of a class with logins.
+# A path that is not canonical never reaches the store: the matchers see it cleaned.
+expect_count "$logs_json" 2 '"handle":[{"handler":"subroute","routes":[{"handle":[{"handler":"static_response","status_code":404}]}]}],"match":[{"vars_regexp":{"{http.request.uri}":{"name":"hsm_logs_raw_path","pattern":"^[^?]*(//|/[.]|%)"}}}]}'
+# Only the query endpoints and vmui, by GET, HEAD and POST; tenant_ids is answered by the gate.
+expect_count "$logs_json" 2 '"match":[{"method":["GET","HEAD","POST"],"path":["/logs/short/select/vmui","/logs/short/select/vmui/*","/logs/short/select/logsql/query","/logs/short/select/logsql/query_time_range","/logs/short/select/logsql/tail","/logs/short/select/logsql/hits","/logs/short/select/logsql/facets","/logs/short/select/logsql/stats_query","/logs/short/select/logsql/stats_query_range","/logs/short/select/logsql/field_names","/logs/short/select/logsql/field_values","/logs/short/select/logsql/stream_field_names","/logs/short/select/logsql/stream_field_values","/logs/short/select/logsql/stream_ids","/logs/short/select/logsql/streams"]}]'
+expect_count "$logs_json" 2 '"match":[{"method":["GET","HEAD"],"path":["/logs/short/select/tenant_ids"]}]'
+# Nothing else under select/: the 15 paths above and tenant_ids, once per site.
+expect_count "$logs_json" 32 '"/logs/short/select/'
+for needle in vmalert buildinfo '/select/logsql/delete' '"/logs/short/select/*"' '"/logs/short/select/logsql/*"'; do
+    expect_count "$logs_json" 0 "$needle"
+done
+# The gate is the app, asked by GET without the body, with the client's own headers; the X-Hsm-Logs-*
+# headers the client sends are removed before it and replaced by the gate's.
+expect_count "$logs_json" 2 '"rewrite":{"method":"GET","uri":"/logs-gate?class=short"},"transport":{"protocol":"http","tls":{"insecure_skip_verify":true}},"upstreams":[{"dial":"app:443"}]}'
+expect_count "$logs_json" 2 'tenants=1"},"transport":{"protocol":"http","tls":{"insecure_skip_verify":true}},"upstreams":[{"dial":"app:443"}]}'
+expect_count "$logs_json" 4 '"uri":"/logs-gate?class=short'
+expect_count "$logs_json" 4 '"set":{"Host":["{http.request.hostport}"],"X-Forwarded-Method":["{http.request.method}"],"X-Forwarded-Uri":["{http.request.uri}"]}'
+for header in Account Project Filter Tenants; do
+    expect_count "$logs_json" 2 "\"request\":{\"set\":{\"X-Hsm-Logs-$header\":[\"{http.reverse_proxy.header.X-Hsm-Logs-$header}\"]}}"
+done
+expect_count "$logs_json" 6 '"delete":["X-Hsm-Logs-*"]'
+# Fail closed: no tenant or no filter from the gate is 403, never a read without the filter.
+expect_count "$logs_json" 2 '{"handle":[{"handler":"static_response","status_code":403}],"match":[{"not":[{"header_regexp":{"X-Hsm-Logs-Account":{"name":"hsm_logs_account","pattern":"^[0-9]{1,10}$"},"X-Hsm-Logs-Filter":{"name":"hsm_logs_filter","pattern":"."},"X-Hsm-Logs-Project":{"name":"hsm_logs_project","pattern":"^[0-9]{1,10}$"}}}]}]}'
+expect_count "$logs_json" 2 '{"handle":[{"handler":"static_response","status_code":403}],"match":[{"not":[{"header_regexp":{"X-Hsm-Logs-Tenants":{"pattern":"^\\[.*\\]$"}}}]}]},{"handle":[{"handler":"headers","response":{"set":{"Content-Type":["application/json"]}}},{"body":"{http.request.header.X-Hsm-Logs-Tenants}","handler":"static_response","status_code":200}]}'
+# Then, in this order: the gate's tenant, the gate's filter replacing the client's and no stream
+# filter of the client's, no credentials, and the store, unbuffered for live tailing.
+expect_count "$logs_json" 2 '{"handle":[{"handler":"headers","request":{"set":{"Accountid":["{http.request.header.X-Hsm-Logs-Account}"]}}},{"handler":"headers","request":{"set":{"Projectid":["{http.request.header.X-Hsm-Logs-Project}"]}}},{"handler":"rewrite","query":{"delete":["extra_stream_filters"],"set":[{"key":"extra_filters","val":"{http.request.header.X-Hsm-Logs-Filter}"}]}},{"handler":"headers","request":{"delete":["Cookie"]}},{"handler":"headers","request":{"delete":["Authorization"]}},{"handler":"headers","request":{"delete":["X-Hsm-Logs-*"]}},{"flush_interval":-1,"handler":"reverse_proxy","upstreams":[{"dial":"logs-short:9428"}]}]}'
+expect_count "$logs_json" 2 '"flush_interval":-1'
+# Every answer of the read route, the gate's included: private, not sniffed, framed only by HSM, no CORS.
+expect_count "$logs_json" 4 '"routes":[{"handle":[{"handler":"headers","response":{"deferred":true,"delete":["Access-Control-*"],"set":{"Cache-Control":["private, no-store"],"Content-Security-Policy":["frame-ancestors '"'"'self'"'"'"],"X-Content-Type-Options":["nosniff"]}}},{"handler":"headers","request":{"delete":["X-Hsm-Logs-*"]}}'
+expect_count "$logs_json" 2 '"handle":[{"handler":"subroute","routes":[{"handle":[{"handler":"static_response","status_code":404}]}]}],"match":[{"path":["/logs-gate*"]}]}'
+
 # `caddy validate` loads and provisions the TLS issuer and DNS provider, but does not
 # request a certificate. Network isolation keeps these checks offline and prevents DNS/CA calls.
 validate_dns_provider() {

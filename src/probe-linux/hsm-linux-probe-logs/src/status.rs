@@ -1,0 +1,181 @@
+//! The helper's report to the probe: one JSON file, replaced atomically after every pass, which the
+//! unprivileged probe reads and posts as sensors (`hsm-linux-probe`, `probe_only::product_logs`).
+//! It holds no login and no log line: states, counts, versions and the reasons Vector or the
+//! helper gave.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+pub const FORMAT: &str = "hsm-linux-probe-logs-status";
+pub const VERSION: u32 = 1;
+/// Where the helper's unit (`RuntimeDirectory=hsm-linux-probe-logs`) keeps it.
+pub const DEFAULT_PATH: &str = "/run/hsm-linux-probe-logs/status.json";
+
+/// The state of one log source, as one word for the sensor and a detail for its comment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceState {
+    /// Applied; its files are read and deleted by the rule.
+    Ok,
+    /// Some of its files start with the same line: Vector reads only one of them.
+    RepeatedFirstLine,
+    /// Applied, but its configuration does not let the agent delete its files.
+    DeletionOff,
+    /// A file holds a line longer than `max_line_bytes`: it stays until an administrator acts.
+    LineTooLong,
+    /// The server's configuration for it was refused; the last good one (if any) runs.
+    NotApplied,
+    /// The helper could not look at its files.
+    Error,
+}
+
+impl SourceState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceState::Ok => "ok",
+            SourceState::RepeatedFirstLine => "repeated first line",
+            SourceState::DeletionOff => "deletion off",
+            SourceState::LineTooLong => "line too long",
+            SourceState::NotApplied => "not applied",
+            SourceState::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceStatus {
+    pub state: Option<SourceState>,
+    /// The file name, the reason, the version refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VectorStatus {
+    /// `hsm-vector.service` is active and serves its metrics.
+    pub running: bool,
+    /// The sum of `vector_component_errors_total` since the helper started, carried across
+    /// Vector restarts (the counter itself restarts with Vector).
+    pub errors_total: u64,
+    /// Likewise `vector_component_discarded_events_total`.
+    pub discarded_events_total: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigurationStatus {
+    /// The version the server sent last.
+    pub version: String,
+    /// Everything it sent is in effect.
+    pub complete: bool,
+    /// What Vector did with it, and why a part was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LagStatus {
+    /// Bytes of complete lines in the followed files that Vector has not read (not delivered:
+    /// the read position moves only on the store's 2xx).
+    pub undelivered_bytes: u64,
+    /// How long the oldest of them has waited, as far as the helper has seen (0: none).
+    pub oldest_undelivered_secs: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub format: String,
+    pub version: u32,
+    /// `CLOCK_MONOTONIC` of the pass, in ns: how old the report is.
+    pub mono_ns: u64,
+    pub wall_ms: i64,
+    pub vector: VectorStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<ConfigurationStatus>,
+    pub lag: LagStatus,
+    pub sources: BTreeMap<String, SourceStatus>,
+    /// Files deleted since the helper started.
+    pub deleted_total: u64,
+    /// Why the host configuration the probe handed over is not taken this pass: it could not be
+    /// read or was refused as a whole, or the local policy is not good (then nothing is applied).
+    /// `None` when it was read, or there is none yet. The probe shows it in `Configuration`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<String>,
+    /// Why the helper could not do part of its pass.
+    #[serde(default)]
+    pub problems: Vec<String>,
+}
+
+impl Status {
+    pub fn new(mono_ns: u64, wall_ms: i64) -> Self {
+        Self {
+            format: FORMAT.to_string(),
+            version: VERSION,
+            mono_ns,
+            wall_ms,
+            ..Self::default()
+        }
+    }
+
+    pub fn render(&self) -> String {
+        let mut text = serde_json::to_string_pretty(self).unwrap_or_default();
+        text.push('\n');
+        text
+    }
+
+    pub fn parse(text: &str) -> Result<Status, String> {
+        let status: Status =
+            serde_json::from_str(text).map_err(|error| format!("not a status: {error}"))?;
+        if status.format != FORMAT || status.version != VERSION {
+            return Err(format!(
+                "not a {FORMAT} {VERSION} file: {} {}",
+                status.format, status.version
+            ));
+        }
+        Ok(status)
+    }
+}
+
+/// Replace `path` with `text` atomically (a temp file next to it, then a rename).
+pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    let temp: PathBuf = path.with_file_name(name);
+    let written = std::fs::File::create(&temp)
+        .and_then(|mut out| out.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::rename(&temp, path));
+    written.inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_status_round_trips_and_a_foreign_file_is_refused() {
+        let mut status = Status::new(5, 6);
+        status.vector.running = true;
+        status.sources.insert(
+            "app".into(),
+            SourceStatus {
+                state: Some(SourceState::LineTooLong),
+                detail: Some("/var/log/hsm/app/x.log".into()),
+            },
+        );
+        let text = status.render();
+        assert!(text.contains("\"line_too_long\""), "{text}");
+        assert_eq!(Status::parse(&text), Ok(status));
+        assert!(Status::parse(&text.replace(FORMAT, "other")).is_err());
+        assert!(Status::parse(&text.replace("\"version\": 1", "\"version\": 2")).is_err());
+        assert!(Status::parse("{").is_err());
+    }
+}

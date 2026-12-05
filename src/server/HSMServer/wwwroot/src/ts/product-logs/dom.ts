@@ -1,0 +1,112 @@
+// Text-only DOM helpers of the product logs page (#2043). Log names, store names, source paths and descriptions come from
+// outside (any holder of a write login can write any name to the store), so the page never parses data as markup: text
+// goes through textContent and text nodes, attributes through setAttribute, and links are relative paths whose query
+// values are encoded. Nothing here takes HTML.
+
+export type Child = Node | string | null | undefined | false;
+
+export interface ElementOptions {
+    className?: string;
+    text?: string | null;
+    attrs?: Record<string, string>;
+}
+
+export function el<K extends keyof HTMLElementTagNameMap>(tag: K, options: ElementOptions = {}, ...children: Child[]): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+
+    if (options.className)
+        node.className = options.className;
+
+    if (options.text !== undefined && options.text !== null)
+        node.textContent = options.text;
+
+    for (const [name, value] of Object.entries(options.attrs ?? {}))
+        setAttr(node, name, value);
+
+    append(node, ...children);
+
+    return node;
+}
+
+export function append(node: Node, ...children: Child[]): void {
+    for (const child of children) {
+        if (child === null || child === undefined || child === false)
+            continue;
+
+        node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+    }
+}
+
+// No event handler, inline style or document attribute can be set from data, and a URL attribute takes a relative path only.
+export function setAttr(node: Element, name: string, value: string): void {
+    const lower = name.toLowerCase();
+
+    if (lower.startsWith('on') || lower === 'style' || lower === 'srcdoc')
+        throw new Error(`The attribute '${name}' is not set by this page.`);
+
+    if ((lower === 'href' || lower === 'src' || lower === 'action' || lower === 'formaction') && !isRelativePath(value))
+        throw new Error(`The ${name} '${value}' is not a relative path.`);
+
+    node.setAttribute(name, value);
+}
+
+export function isRelativePath(value: string): boolean {
+    return value.startsWith('/') && !value.startsWith('//') && !value.startsWith('/\\');
+}
+
+// A link to a path of this server; every query value is encoded.
+export function link(path: string, query: Record<string, string>, text: string, className?: string): HTMLAnchorElement {
+    const parts = Object.entries(query).map(([name, value]) => `${encodeURIComponent(name)}=${encodeURIComponent(value)}`);
+
+    return el('a', { className, text, attrs: { href: path + (parts.length > 0 ? '?' + parts.join('&') : '') } });
+}
+
+export function byId<T extends HTMLElement = HTMLElement>(id: string): T {
+    const node = document.getElementById(id);
+
+    if (!node)
+        throw new Error(`The page has no element '${id}'.`);
+
+    return node as T;
+}
+
+export function setText(node: Node, text: string | null | undefined): void {
+    node.textContent = text ?? '';
+}
+
+export function clear(node: Element): void {
+    node.replaceChildren();
+}
+
+export function show(node: Element, visible: boolean): void {
+    node.classList.toggle('d-none', !visible);
+}
+
+export function cell(text: string | null | undefined, className?: string): HTMLTableCellElement {
+    return el('td', { className, text: text ?? '' });
+}
+
+export function button(text: string, className: string, onClick: () => void, title?: string): HTMLButtonElement {
+    const node = el('button', { className, text, attrs: { type: 'button' } });
+
+    if (title)
+        node.title = title;
+
+    node.addEventListener('click', onClick);
+
+    return node;
+}
+
+export function time(value: string | null | undefined): string {
+    if (!value)
+        return '';
+
+    const date = new Date(value);
+
+    return isNaN(date.getTime()) ? value : date.toLocaleString();
+}
+
+// A row of one cell across the table: an empty state or a note.
+export function noteRow(text: string, columns: number): HTMLTableRowElement {
+    return el('tr', {}, el('td', { className: 'text-muted small', text, attrs: { colspan: String(columns) } }));
+}

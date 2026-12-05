@@ -152,7 +152,14 @@ namespace HSMServer.Controllers
                 return GetPartialNewAccessKey(key);
             }
 
-            TreeValuesCache.UpdateAccessKey(key.ToAccessKeyUpdate());
+            // The form has no "may send logs" box (#2037): that bit is an administrator's to
+            // set through the management API, and the form keeps the key's own.
+            var update = key.ToAccessKeyUpdate();
+
+            if (storedKey.Permissions.HasFlag(KeyPermissions.CanSendLogs) && update.Permissions is { } permissions)
+                update = update with { Permissions = permissions | KeyPermissions.CanSendLogs };
+
+            TreeValuesCache.UpdateAccessKey(update);
 
             if (key.CloseModal)
                 return Ok();

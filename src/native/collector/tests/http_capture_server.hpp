@@ -57,9 +57,12 @@ namespace hsm::test
         // `only_path`: capture the first request to this path; answer every other request with
         // `response_status` and keep listening (e.g. skip a runtime /commands registration to
         // capture the /list value batch that follows it). `extra_response_headers`: header lines,
-        // each ending in CRLF, added to every answer (e.g. X-Hsm-Directive lines).
-        explicit HttpCaptureServer(int response_status = 200, std::string only_path = {}, std::string extra_response_headers = {})
-            : response_status_(response_status), only_path_(std::move(only_path)), extra_response_headers_(std::move(extra_response_headers))
+        // each ending in CRLF, added to every answer (e.g. X-Hsm-Directive lines). `response_body`:
+        // the body of every answer (none by default).
+        explicit HttpCaptureServer(int response_status = 200, std::string only_path = {}, std::string extra_response_headers = {},
+                                   std::string response_body = {})
+            : response_status_(response_status), only_path_(std::move(only_path)), extra_response_headers_(std::move(extra_response_headers)),
+              response_body_(std::move(response_body))
         {
 #if defined(_WIN32)
             WSADATA wsa;
@@ -213,8 +216,15 @@ namespace hsm::test
             }
 
             const std::string response =
-                "HTTP/1.1 " + std::to_string(response_status_) + " X\r\n" + extra_response_headers_ + "Content-Length: 0\r\nConnection: close\r\n\r\n";
-            send(conn, response.c_str(), static_cast<int>(response.size()), 0);
+                "HTTP/1.1 " + std::to_string(response_status_) + " X\r\n" + extra_response_headers_ + "Content-Length: " +
+                std::to_string(response_body_.size()) + "\r\nConnection: close\r\n\r\n" + response_body_;
+            for (size_t sent = 0; sent < response.size();)
+            {
+                const int n = send(conn, response.c_str() + sent, static_cast<int>(response.size() - sent), 0);
+                if (n <= 0)
+                    break;
+                sent += static_cast<size_t>(n);
+            }
             closesocket(conn);
             return captured || only_path_.empty();
         }
@@ -241,6 +251,7 @@ namespace hsm::test
         int response_status_;
         std::string only_path_;
         std::string extra_response_headers_;
+        std::string response_body_;
         std::atomic<bool> stop_{ false };
         std::thread worker_;
         CapturedRequest request_;

@@ -62,6 +62,59 @@ namespace HSMServer.ServiceExtensions
             services.AddSingleton<HSMServer.Core.Cache.IServerSensorValues>(provider => new HSMServer.Core.Cache.ServerSensorValues(provider.GetRequiredService<ITreeValuesCache>()))
                     .AddHostedService<BackgroundServices.TableFeedSensorsService>();
 
+        // Product logs (#2037): the log model, the surface that administers it, and the hourly listing of the store's
+        // names. The store is the configured one (#2036, AddLogStore registers its options and read client) when the
+        // LogStore section turns logs on; otherwise the unconfigured one: the shared tenant 0:0, no storage classes,
+        // nothing listed. The listing service holds the model, so the model loads (and claims its reserved names in the
+        // cache) when the server starts.
+        public static IServiceCollection AddProductLogs(this IServiceCollection services) =>
+            services.AddSingleton<HSMServer.Core.ProductLogs.UnconfiguredLogStore>()
+                    .AddSingleton(provider => new HSMServer.Core.LogStore.ConfiguredLogStore(
+                        provider.GetRequiredService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetRequiredService<HSMServer.Core.LogStore.ILogStoreClient>()))
+                    .AddSingleton(ProductLogsStore<HSMServer.Core.ProductLogs.ILogStoreSettings>)
+                    .AddSingleton(ProductLogsStore<HSMServer.Core.ProductLogs.ILogStoreNameSource>)
+                    .AddSingleton(provider => new HSMServer.Core.ProductLogs.ProductLogsService(
+                        provider.GetRequiredService<IDatabaseCore>(), provider.GetRequiredService<ITreeValuesCache>(),
+                        provider.GetRequiredService<IJournalService>(), provider.GetRequiredService<HSMServer.Core.ProductLogs.ILogStoreSettings>()))
+                    // The names a reader reads through the read gate (#2039).
+                    .AddSingleton<HSMServer.Core.ProductLogs.ILogReadableNames>(provider => provider.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>())
+                    // The links to vmui on product and sensor pages (#2039); none unless the store is bundled.
+                    .AddSingleton(provider => new HSMServer.LogStore.LogsUiLinks(
+                        provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>() ?? HSMServer.Core.LogStore.LogStoreOptions.Off,
+                        provider.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>()))
+                    // The host log configuration of the agents (#2038); AddLogStore registers the options and the secret folder.
+                    .AddSingleton(HostLogConfiguration)
+                    .AddSingleton<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames>()
+                    // The store's check of a type's log-based sensors before they are saved (#2041); none without a store.
+                    .AddSingleton(provider => new HSMServer.Core.LogSensors.LogSensorDryRun(
+                        provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetService<HSMServer.Core.LogStore.ILogStoreClient>()))
+                    .AddScoped<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService>()
+                    // The log catalog (#2042): every viewer of a product reads it. Without AddLogStore it sees no store.
+                    .AddScoped(provider => new HSMServer.Model.ManagementApi.LogCatalog.LogCatalogReadService(
+                        provider.GetRequiredService<ITreeValuesCache>(), provider.GetRequiredService<IApiTokenAuthorizationService>(),
+                        provider.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>(),
+                        provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetService<HSMServer.Core.LogStore.ILogQueryAddresses>(),
+                        provider.GetService<HSMServer.Core.LogStore.LogStreamInventory>()))
+                    .AddHostedService<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNamesService>();
+
+        // The version key is kept in the secret folder while the store is on, so a restart does not change every version.
+        private static HSMServer.Core.ProductLogs.Host.HostLogConfigurationService HostLogConfiguration(IServiceProvider provider)
+        {
+            var options = provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>() ?? HSMServer.Core.LogStore.LogStoreOptions.Off;
+            var folder = new HSMServer.Core.LogStore.LogStoreSecretFolder(HSMServer.LogStore.LogStoreStartup.SecretsFolder);
+
+            return new HSMServer.Core.ProductLogs.Host.HostLogConfigurationService(
+                provider.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>(), provider.GetRequiredService<ITreeValuesCache>(), options,
+                provider.GetService<HSMServer.Core.LogStore.ILogStoreSecrets>() ?? folder,
+                versionKey: options.IsOn ? HSMServer.Core.ProductLogs.Host.HostLogConfigurationService.ReadOrCreateVersionKey(folder) : null);
+        }
+
+        // One instance serves both interfaces. Without AddLogStore (or with logs off) the store is the unconfigured one.
+        private static T ProductLogsStore<T>(IServiceProvider provider) where T : class =>
+            provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>() is { IsOn: true }
+                ? (T)(object)provider.GetRequiredService<HSMServer.Core.LogStore.ConfiguredLogStore>()
+                : (T)(object)provider.GetRequiredService<HSMServer.Core.ProductLogs.UnconfiguredLogStore>();
+
         public static IServiceCollection AddApplicationServices(this IServiceCollection services, IServerConfig config)
         {
             services.AddSingleton(config);
@@ -89,6 +142,9 @@ namespace HSMServer.ServiceExtensions
             services.AddSingleton(_ => new HSMServer.Core.TableSensors.TableReadGate(config.TableSensors.MaxConcurrentReads));
 
             services.AddTableFeedSensors();
+
+            // Product logs (#2036): the store setting and its read client; nothing runs when no store is configured.
+            HSMServer.LogStore.LogStoreStartup.AddLogStore(services, config);
 
             // The archive side of large files (#1885): archives, dump passwords, the download log and its routes.
             services.AddLargeFileArchives(config);
@@ -193,6 +249,8 @@ namespace HSMServer.ServiceExtensions
             // the adapter must be registered under it (the IChatDelivery lesson above).
             services.AddScoped<TelegramBotAdministrationService>();
             services.AddScoped<ITelegramBotRuntime, NotificationsCenterTelegramBotRuntime>();
+
+            services.AddProductLogs();
 
             // The shared folder read implementation — same shape: behind both
             // the REST folder controller and the MCP folder tools. The

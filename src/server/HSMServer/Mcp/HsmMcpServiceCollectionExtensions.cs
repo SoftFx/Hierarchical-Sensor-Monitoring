@@ -51,6 +51,8 @@ namespace HSMServer.Mcp
                 .WithTools<SensorMoveMcpTools>()
                 .WithTools<LargeFilesMcpTools>()
                 .WithTools<TelegramBotMcpTools>()
+                .WithTools<ProductLogsMcpTools>()
+                .WithTools<LogCatalogMcpTools>()
                 .Services;
         }
     }

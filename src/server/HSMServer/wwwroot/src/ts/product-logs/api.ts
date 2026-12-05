@@ -1,0 +1,267 @@
+// The JSON actions of the product logs page (#2043, ProductLogsController). Every action answers the envelope of the REST
+// surface: the DTO on success, {error, message, details} on a failure, where details maps a field key to its messages.
+// Writes carry the antiforgery token of the page in the RequestVerificationToken header.
+
+export interface ApiOk<T> {
+    ok: true;
+    status: number;
+    data: T;
+}
+
+export interface ApiFail {
+    ok: false;
+    status: number;
+    error: string;
+    message: string;
+    details: Record<string, string[]>;
+}
+
+export type ApiResult<T> = ApiOk<T> | ApiFail;
+
+// The narrowing the page uses: the project compiles without strictNullChecks, where a boolean discriminant does not narrow.
+export function failed<T>(result: ApiResult<T>): result is ApiFail {
+    return result.ok === false;
+}
+
+export type Query = Record<string, string | number | boolean | null | undefined>;
+
+
+// === The wire shapes the page reads (ProductLogsDtos.cs) ===
+
+export interface ProductListItem {
+    productId: string;
+    productName: string;
+    folderId: string | null;
+    folderName: string | null;
+    productType: string | null;
+    logsInUse: boolean;
+    unreadable: boolean;
+}
+
+export interface LogName {
+    name: string;
+    tenant: string | null;
+    origin: string;
+    addedAt: string | null;
+    addedBy: string | null;
+}
+
+export interface LogSource {
+    id?: string | null;
+    kind: string;
+    origin?: string | null;
+    enabled?: boolean | null;
+    application?: string | null;
+    log?: string | null;
+    path?: string | null;
+
+    [field: string]: unknown;
+}
+
+export interface EffectiveSource {
+    source: LogSource;
+    fromProductType: boolean;
+    implicit: boolean;
+}
+
+export interface ProductLogs {
+    productId: string;
+    productName: string;
+    tenant: string | null;
+    productType: string | null;
+    names: LogName[];
+    sources: LogSource[];
+    disabledTypeSourceIds: string[];
+    effectiveSources: EffectiveSource[];
+    revision: number;
+    productTypeRevision: number | null;
+    unreadableRows?: string[];
+}
+
+export interface ProductType {
+    name: string;
+    description: string | null;
+    sources: LogSource[];
+    revision: number;
+    productIds: string[];
+}
+
+export interface FolderTenant {
+    folderId: string;
+    tenant: string | null;
+    isDefault: boolean;
+    unreadableRows?: string[];
+}
+
+export interface HostSourceState {
+    componentId: string | null;
+    sourceId: string | null;
+    state: string | null;
+    detail: string | null;
+    at: string | null;
+}
+
+export interface HostState {
+    host: string;
+    platform: string | null;
+    version: string | null;
+    applied: boolean;
+    current: boolean;
+    problem: string | null;
+    status: string | null;
+    at: string | null;
+    sources: HostSourceState[];
+}
+
+// The host configuration of one platform (#2040, part W2): linux, then windows.
+export interface HostPlatform {
+    platform: string;
+    state: string;
+    version: string | null;
+    reason: string | null;
+    files: { name: string; version: string }[];
+    sources: { sourceId: string; kind: string; fromProductType: boolean; componentId: string | null; file: string | null; skipped: string | null }[];
+}
+
+export interface ProductHosts {
+    productId: string;
+    platforms: HostPlatform[];
+    hosts: HostState[];
+}
+
+export interface NameListItem {
+    name: string;
+    tenant: string | null;
+    productId: string;
+    productName: string | null;
+    origin: string | null;
+    orphaned: boolean;
+}
+
+export interface ReleasedNames {
+    productId: string;
+    released: string[];
+}
+
+export interface StoreNames {
+    isConfigured: boolean;
+    listedAt: string | null;
+    names: { tenant: string; name: string; lines: number; productId: string | null }[];
+}
+
+export interface PageData {
+    tab: string;
+    productId: string | null;
+    products: ProductListItem[];
+    productTypes: string[];
+}
+
+
+// === Calls ===
+
+const Base = '/ProductLogs/';
+
+// A relative path with every query value encoded; the only way the page builds a URL.
+export function actionUrl(action: string, query?: Query): string {
+    const parts = Object.entries(query ?? {})
+        .filter(([, value]) => value !== null && value !== undefined)
+        .map(([name, value]) => `${encodeURIComponent(name)}=${encodeURIComponent(String(value))}`);
+
+    return Base + encodeURIComponent(action) + (parts.length > 0 ? '?' + parts.join('&') : '');
+}
+
+export function get<T>(action: string, query?: Query): Promise<ApiResult<T>> {
+    return send<T>('GET', action, query);
+}
+
+export function post<T>(action: string, query?: Query, body?: unknown): Promise<ApiResult<T>> {
+    return send<T>('POST', action, query, body ?? {});
+}
+
+function antiForgeryToken(): string {
+    const input = document.querySelector<HTMLInputElement>('#productLogsPage input[name="__RequestVerificationToken"]');
+
+    return input ? input.value : '';
+}
+
+async function send<T>(method: string, action: string, query?: Query, body?: unknown): Promise<ApiResult<T>> {
+    const headers: Record<string, string> = { 'Accept': 'application/json' };
+
+    if (method !== 'GET') {
+        headers['Content-Type'] = 'application/json';
+        headers['RequestVerificationToken'] = antiForgeryToken();
+    }
+
+    let response: Response;
+
+    try {
+        response = await fetch(actionUrl(action, query), {
+            method,
+            headers,
+            credentials: 'same-origin',
+            redirect: 'manual',
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+    }
+    catch {
+        return fail(0, 'network', 'The server cannot be reached.');
+    }
+
+    // A redirect is the login page of an ended session, never an answer of these actions.
+    if (response.type === 'opaqueredirect' || response.status === 401)
+        return fail(response.status, 'unauthorized', 'The session ended or you are no longer an administrator: reload the page.');
+
+    const isJson = (response.headers.get('Content-Type') ?? '').includes('json');
+    let payload: any = null;
+
+    if (isJson) {
+        try {
+            payload = await response.json();
+        }
+        catch {
+            payload = null;
+        }
+    }
+
+    if (response.ok && isJson)
+        return { ok: true, status: response.status, data: payload as T };
+
+    if (response.ok)
+        return fail(response.status, 'unexpected', 'The server answered something that is not JSON: reload the page.');
+
+    return {
+        ok: false,
+        status: response.status,
+        error: typeof payload?.error === 'string' ? payload.error : `http_${response.status}`,
+        message: typeof payload?.message === 'string' ? payload.message : fallbackMessage(response.status),
+        details: detailsOf(payload?.details),
+    };
+}
+
+function fail(status: number, error: string, message: string): ApiFail {
+    return { ok: false, status, error, message, details: {} };
+}
+
+function fallbackMessage(status: number): string {
+    switch (status) {
+        case 400: return 'The request was refused (the page may be stale: reload it).';
+        case 403: return 'Product logs are administered by administrators only.';
+        case 404: return 'Not found: it may have been deleted meanwhile.';
+        default: return `The server answered ${status}.`;
+    }
+}
+
+// details: {key: [messages]} on 400 and 422; on a 409 it may carry plain pointers, which are not field errors.
+function detailsOf(details: unknown): Record<string, string[]> {
+    const result: Record<string, string[]> = {};
+
+    if (details === null || typeof details !== 'object')
+        return result;
+
+    for (const [key, value] of Object.entries(details as Record<string, unknown>)) {
+        if (Array.isArray(value))
+            result[key] = value.map(v => String(v));
+    }
+
+    return result;
+}

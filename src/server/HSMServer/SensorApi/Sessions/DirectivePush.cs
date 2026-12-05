@@ -226,7 +226,7 @@ namespace HSMServer.SensorApi.Sessions
                 if (!_cache.TryGetKey(_session.KeyId, out var key, out _) || !_cache.TryGetRootProduct(key.ProductId, out var product, out _))
                     return false;
 
-                set = _directives.For(_session.AgentVersion, product);
+                set = _directives.For(_session.AgentVersion, product, key, _session.AgentPlatform);
 
                 return true;
             }

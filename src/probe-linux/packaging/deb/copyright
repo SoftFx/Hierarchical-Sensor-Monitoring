@@ -6,3 +6,16 @@ Files: *
 Copyright: 2026 Soft-FX
 License: see-upstream
  See the upstream repository for license terms.
+
+Files: usr/lib/hsm-linux-probe/vector/vector
+Copyright: 2020 Vector Authors <vector@datadoghq.com>
+License: MPL-2.0
+ Vector (https://vector.dev), shipped unmodified as released by its authors: the release named in
+ src/vector/vector.pin of the source repository (x86_64-unknown-linux-musl build). Its source code
+ is the tag of that release, https://github.com/vectordotdev/vector/tree/v<version>, and the
+ version is what `/usr/lib/hsm-linux-probe/vector/vector --version` prints.
+ .
+ The licence text, the notices and the licences of the third-party components compiled into the
+ binary are in /usr/share/doc/hsm-linux-probe/vector/ (LICENSE, NOTICE, LICENSE-3rdparty.csv and
+ licenses/), copied from the release archive. The full text of the Mozilla Public License 2.0 is
+ also at https://mozilla.org/MPL/2.0/.
