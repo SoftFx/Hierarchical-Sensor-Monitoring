@@ -7,7 +7,10 @@
 #                             in any CI lane (no collector / Win32 dep).
 #   hsm_agent_paths   STATIC  agent paths + the protected data-dir DACL (#1279; WIN32 only), shared
 #                             by the exe and the Windows-only ACL tests.
+#   hsm_agent_vector  STATIC  product logs (#2040; WIN32 only): Vector's fingerprint + checkpoint
+#                             reader and the lifecycle of the agent's Vector service.
 #   hsm_agent_tests   EXE     name-dispatched config unit tests (+ the ACL tests on Windows).
+#   hsm_agent_vector_tests EXE  the hsm_agent_vector tests, incl. the one against the pinned vector.exe.
 #   hsm-agent         EXE     the Windows service executable (WIN32 only). Pulls the collector with
 #                             the libcurl HTTP transport (HSM_COLLECTOR_HTTP).
 cmake_minimum_required(VERSION 3.21)
@@ -21,7 +24,7 @@ if(CMAKE_HOST_WIN32 AND NOT DEFINED VCPKG_TARGET_TRIPLET)
     set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "vcpkg triplet for the self-contained agent build")
 endif()
 
-project(HsmAgent VERSION 0.6.6 LANGUAGES CXX)
+project(HsmAgent VERSION 0.7.0 LANGUAGES CXX)
 
 if(MSVC)
     # Static CRT (/MT) to match the static triplet — the exe must run on a clean machine with no VC++
@@ -62,7 +65,26 @@ if(WIN32)
     target_compile_features(hsm_agent_paths PUBLIC cxx_std_17)
     target_link_libraries(hsm_agent_paths PUBLIC advapi32)
     hsm_agent_set_warnings(hsm_agent_paths)
+
+    # Product logs (#2040): Vector's file fingerprint + checkpoints.json reader, and the lifecycle of
+    # the agent's Vector service (the SCM behind an interface, so the tests use a fake one).
+    find_package(nlohmann_json CONFIG REQUIRED)
+    add_library(hsm_agent_vector STATIC
+        src/logs/vector_fingerprint.cpp
+        src/logs/vector_checkpoints.cpp
+        src/service/vector_service.cpp
+        src/service/vector_service_win.cpp)
+    target_include_directories(hsm_agent_vector PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(hsm_agent_vector PUBLIC cxx_std_17)
+    target_link_libraries(hsm_agent_vector PUBLIC advapi32 PRIVATE nlohmann_json::nlohmann_json)
+    hsm_agent_set_warnings(hsm_agent_vector)
 endif()
+
+# The pinned vector.exe (src/vector/vector.pin, fetched by packaging/fetch-vector.ps1) the real-Vector
+# test runs against. Empty: that test is skipped, unless HSM_VECTOR_REQUIRED is ON (the CI and release
+# lanes), which makes a missing binary a failure.
+set(HSM_VECTOR_BIN "" CACHE FILEPATH "The pinned vector.exe for the bundled-Vector test")
+option(HSM_VECTOR_REQUIRED "Fail, not skip, the bundled-Vector test when HSM_VECTOR_BIN is not set" OFF)
 
 if(HSM_AGENT_BUILD_TESTS)
     enable_testing()
@@ -109,6 +131,48 @@ if(HSM_AGENT_BUILD_TESTS)
             add_test(NAME ${name} COMMAND hsm_agent_tests ${name})
             set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
+
+        # Product logs (#2040): its own executable, so the suites of the agent's other features stay apart.
+        add_executable(hsm_agent_vector_tests tests/vector_tests.cpp)
+        target_link_libraries(hsm_agent_vector_tests PRIVATE hsm_agent_vector nlohmann_json::nlohmann_json)
+        hsm_agent_set_warnings(hsm_agent_vector_tests)
+        foreach(name IN ITEMS
+                vector_fingerprint_checksum_is_crc64_ecma182
+                vector_fingerprint_default_is_first_line_with_newline
+                vector_fingerprint_crlf_keeps_carriage_return
+                vector_fingerprint_incomplete_first_line_has_none
+                vector_fingerprint_shorter_than_two_bytes_has_none
+                vector_fingerprint_several_lines_checksummed_together
+                vector_fingerprint_ignored_header_skipped_and_complete
+                vector_fingerprint_long_first_line_cut_at_max_line_bytes
+                vector_fingerprint_gzip_is_compressed
+                vector_fingerprint_file_reads_no_more_than_needed
+                vector_checkpoints_vector_own_sample_parses
+                vector_checkpoints_checksum_above_2_53_is_exact
+                vector_checkpoints_another_version_is_refused
+                vector_checkpoints_unknown_kind_or_broken_file_is_refused
+                vector_checkpoints_index_reads_every_source
+                vector_checkpoints_broken_source_fails_the_index
+                vector_checkpoints_missing_dir_or_file_is_empty
+                vector_service_spec_is_the_agents_own
+                vector_service_fresh_install_registers_without_starting
+                vector_service_update_stops_replaces_and_restarts
+                vector_service_update_of_stopped_service_does_not_start_it
+                vector_service_failed_stop_replaces_nothing
+                vector_service_failed_update_starts_vector_again
+                vector_service_bundle_without_vector
+                vector_service_reinstall_registers_installed_vector
+                vector_service_uninstall_removes_all_but_data
+                vector_bundled_checkpoints_match_the_agent)
+            add_test(NAME ${name} COMMAND hsm_agent_vector_tests ${name})
+            set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+        set(_hsm_vector_env "HSM_VECTOR_BIN=${HSM_VECTOR_BIN}")
+        if(HSM_VECTOR_REQUIRED)
+            list(APPEND _hsm_vector_env "HSM_VECTOR_REQUIRED=1")
+        endif()
+        set_tests_properties(vector_bundled_checkpoints_match_the_agent PROPERTIES
+            ENVIRONMENT "${_hsm_vector_env}" TIMEOUT 120)
     endif()
 endif()
 
@@ -147,6 +211,7 @@ if(WIN32)
         src/service/windows_service.cpp
         "${TIMESTAMP_CPP}"
     )
+    target_link_libraries(hsm-agent PRIVATE hsm_agent_vector)
     add_dependencies(hsm-agent hsm_agent_timestamp)
     # winhttp: WinHTTP for self-update HTTP (epic #1174); bcrypt: SHA-256 via Windows CNG;
     # user32: the interactive-launch message box + window-station check (#1559)

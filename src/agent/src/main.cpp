@@ -5,6 +5,9 @@
 //   --console               run AgentRuntime in the foreground (Ctrl-C to stop) for debugging
 //   --install / --uninstall register/remove the auto-start service (requires elevation); --install
 //                           also creates the data dir with its admin-only DACL (#1279)
+//   --vector-from <dir>     with --install: the bundle's vector folder; install or update the
+//                           agent's Vector (service HsmVector, #2040) from it. --install registers
+//                           HsmVector for a Vector already beside the exe; --uninstall removes it
 //   --apply-update          detached helper: waits for service to stop, swaps binaries, restarts
 //                           with health gate (epic #1174)
 //   --restart-service       detached helper: waits for service to stop, then restarts it (no swap) —
@@ -23,10 +26,13 @@ namespace hsm { namespace agent { const char* BuildTimestamp(); } }
 #include "agent/file_logger.hpp"
 #include "agent/logging.hpp"
 #include "agent/paths.hpp"
+#include "agent/dir_acl.hpp"
 #include "agent/service_install.hpp"
+#include "agent/vector_service.hpp"
 #include "agent/windows_service.hpp"
 
 #include <atomic>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -66,11 +72,61 @@ namespace
                      "  (no mode)      run as a Windows service (used by the SCM)\n"
                      "  --console      run in the foreground for debugging (Ctrl-C to stop)\n"
                      "  --install      register the auto-start service (requires elevation)\n"
-                     "  --uninstall    remove the service (requires elevation)\n"
+                     "  --uninstall    remove the service and the agent's Vector (requires elevation)\n"
+                     "  --vector-from <dir>  with --install: install or update the agent's Vector from <dir>\n"
                      "  --apply-update apply a staged update (spawned automatically by the agent)\n"
                      "  --restart-service  bounce the service to apply a config change (spawned automatically)\n"
                      "  --config <p>   use config file <p> (default: %ProgramData%\\HSM Agent\\config.json)\n"
                      "  --version      print version and exit\n";
+    }
+
+    bool IsReparsePoint(const std::filesystem::path& path)
+    {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+
+    // %ProgramData%\HSM\vector will hold the log store's write logins: the same protected DACL as the
+    // agent's data dir. A non-admin may pre-create %ProgramData%\HSM as a junction, so the parent is
+    // refused as well as the folder itself (ApplyAgentDirectoryDacl checks only the folder).
+    bool ProtectVectorDirectory(const std::filesystem::path& path, std::string& error)
+    {
+        if (IsReparsePoint(path.parent_path()))
+        {
+            error = path.parent_path().u8string() + " is a junction or symbolic link; remove it and install again";
+            return false;
+        }
+        return hsm::agent::ApplyAgentDirectoryDacl(path.wstring(), error);
+    }
+
+    // The agent's Vector (#2040), after the agent's own service step. A failure is reported and makes
+    // the command fail; the agent's service stays as installed.
+    int RunVectorStep(bool install, const std::wstring& vector_from)
+    {
+        namespace vec = hsm::agent::vector;
+        const std::wstring exe = hsm::agent::CurrentExePath();
+        if (exe.empty())
+        {
+            std::cerr << "hsm-agent: cannot resolve the executable path for Vector\n";
+            return 1;
+        }
+        const vec::VectorLayout layout = vec::DefaultVectorLayout(exe);
+        auto scm = vec::MakeWindowsServiceManager();
+        vec::VectorHost host{ *scm, ProtectVectorDirectory };
+        std::vector<std::string> log;
+        std::string error;
+        const std::filesystem::path source(vector_from);
+        const bool ok = install
+            ? vec::InstallVector(host, layout, vector_from.empty() ? nullptr : &source, log, error)
+            : vec::UninstallVector(host, layout, log, error);
+        for (const auto& line : log)
+            std::cout << "hsm-agent: " << line << '\n';
+        if (!ok)
+        {
+            std::cerr << "hsm-agent: Vector: " << error << '\n';
+            return 1;
+        }
+        return 0;
     }
 
     int RunConsole(const std::wstring& config_path)
@@ -122,6 +178,7 @@ int wmain(int argc, wchar_t** argv)
 
     std::wstring mode;
     std::wstring config_path = DefaultConfigPath();
+    std::wstring vector_from;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -133,6 +190,10 @@ int wmain(int argc, wchar_t** argv)
         else if (arg == L"--config" && i + 1 < argc)
         {
             config_path = argv[++i];
+        }
+        else if (arg == L"--vector-from" && i + 1 < argc)
+        {
+            vector_from = argv[++i];
         }
         else if (arg == L"--version" || arg == L"-v")
         {
@@ -161,10 +222,23 @@ int wmain(int argc, wchar_t** argv)
         EnsureDirectories(&acl_errors);
         for (const auto& acl_error : acl_errors)
             std::cerr << "hsm-agent: warning: " << acl_error << '\n';
-        return InstallService();
+        const int rc = InstallService();
+        return rc != 0 ? rc : RunVectorStep(/*install=*/true, vector_from);
+    }
+    if (!vector_from.empty())
+    {
+        std::cerr << "hsm-agent: --vector-from is used only with --install\n";
+        return 2;
     }
     if (mode == L"--uninstall")
-        return UninstallService();
+    {
+        // Vector first, so removing the agent leaves no Vector behind. The agent's own service is
+        // removed even when that fails (the uninstall script deletes the exe afterwards); the error
+        // and the exit code say what is left.
+        const int vector_rc = IsElevated() ? RunVectorStep(/*install=*/false, L"") : 0;
+        const int rc = UninstallService();
+        return rc != 0 ? rc : vector_rc;
+    }
     if (mode == L"--apply-update")
         return RunApplyUpdate();
     if (mode == L"--restart-service")
