@@ -174,7 +174,8 @@ namespace HSMDataCollector.LargeFiles
                 }
                 finally
                 {
-                    _timings.UploadEnding();
+                    try { _timings.UploadEnding(); }
+                    catch (Exception) { }
 
                     lock (_gate)
                     {
