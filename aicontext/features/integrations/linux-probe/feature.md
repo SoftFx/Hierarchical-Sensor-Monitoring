@@ -749,6 +749,21 @@ user, the shared folder's and metrics socket's owner and mode, both drop-ins fro
 (Vector: `/var/log/hsm` only, from its view), `PrivatePIDs=`, the narrowed state binds, the view
 commands in both units, and remove/purge (logins, views).
 
+**The crate is platform-aware (#2040, part W2 step 2; no behaviour change, no version bump).** The
+Windows agent (part W2) will run the same helper code, so the crate reads paths by a runtime
+`platform::PathFlavor` (Posix or Windows) rather than by `cfg`: `platform.rs` holds the path rules
+(case-aware `is_under`, plain absolute paths, and the Windows folder, mask, channel and event-query
+checks mirroring the server's `HostConfigurationSchema`); `policy` and `schema` parse and check by
+the host's flavor (a Windows policy has `eventLogChannels` and no `journaldUnits`/`containers`; a
+`windows_event_log` source and a file source's `root` are refused on Linux, `journald` and
+`docker_logs` on Windows; `tests/contract.rs` renders the server's Windows golden too). `apply/` is
+a portable `Applier` over a `StateFs` trait, with the Linux state folder, owners and modes, the
+metrics socket and `vector validate` in `apply/unix.rs`. The sensor table and the readings
+(`sensors.rs`: paths, units, TTL, descriptions, the `Oldest undelivered` alert, `Readings`) moved
+from the probe into the crate so both agents post the same sensors (rule 10); the probe only posts
+them. Linux output is byte-identical: the rendered golden, the base file, the policy drop-ins and
+every refusal message were compared before and after.
+
 Linux is the only supported target. The initiative is
 [`docs/initiatives/linux-docker-probe.md`](../../../../docs/initiatives/linux-docker-probe.md).
 
