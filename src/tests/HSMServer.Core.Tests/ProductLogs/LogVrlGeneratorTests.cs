@@ -100,6 +100,28 @@ namespace HSMServer.Core.Tests.ProductLogs
                 Assert.Contains($"\"{field}\"", parse);
         }
 
+        // A source without a schema (Vector's windows_event_log) leaves the root typed `any`, where `merge(., x)` is refused
+        // (E103); with a schema (file) `object(.) ?? {}` is refused (E651). Both merges take `object!(.)`, which Vector
+        // accepts in either case (the Windows golden's real-Vector test in hsm-linux-probe-logs).
+        [Fact]
+        public void TheParsedFields_AreMergedIntoTheRootAsAnObject_WithOrWithoutMaskedKeys()
+        {
+            var masked = Source(LogVrlGenerator.Parsing(SampleRules(), "in").Components.First());
+
+            var sample = SampleRules();
+            var plainRules = sample with { Types = [.. sample.Types.Select(t => t with { MaskingRules = [] })] };
+            var plain = Source(LogVrlGenerator.Parsing(plainRules, "in").Components.First());
+
+            Assert.Contains("hsm_mt = encode_json(hsm_o)", masked);
+            Assert.DoesNotContain("hsm_mt", plain);
+
+            foreach (var vrl in new[] { masked, plain })
+            {
+                Assert.Contains(". = merge(object!(.), ", vrl);
+                Assert.DoesNotContain("merge(., ", vrl);
+            }
+        }
+
         [Theory]
         [InlineData("plain", "\"plain\"")]
         [InlineData("{{ .host }}", "\"\\{\\{ .host }}\"")]

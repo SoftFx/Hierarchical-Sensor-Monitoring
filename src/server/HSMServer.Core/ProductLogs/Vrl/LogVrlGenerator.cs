@@ -471,6 +471,12 @@ namespace HSMServer.Core.ProductLogs.Vrl
             return (plain, escaped, residual, safe, key, hex);
         }
 
+        // The event's root as merge's first argument. A source that declares no schema for its events (Vector's
+        // windows_event_log) leaves `.` typed `any` downstream, and `merge(., x)` is then fallible (E103); a source that
+        // does (file) types it as an object, where a fallback such as `object(.) ?? {}` is refused (E651). `object!(.)`
+        // is accepted in both, and an event's root is always an object, so it never aborts.
+        private const string EventRoot = "object!(.)";
+
         private static void AppendStep(StringBuilder vrl, LogRuleStep step, string ruleId, IReadOnlyList<string> maskedKeys, RuleScope scope,
             string indent, LogVrlOptions options)
         {
@@ -524,7 +530,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
                             vrl.AppendLine($"{indent}  hsm_m, hsm_me = parse_json(hsm_mt)");
                             vrl.AppendLine($"{indent}  if hsm_me == null && is_object(hsm_m) && !hsm_unmasked && !match(hsm_mt, {Regex(JsonKeyPatterns(maskedKeys).Residual)}) {{");
                             vrl.AppendLine($"{indent}    hsm_x = object(hsm_m) ?? {{}}");
-                            vrl.AppendLine($"{indent}    . = merge(., hsm_x)");
+                            vrl.AppendLine($"{indent}    . = merge({EventRoot}, hsm_x)");
 
                             if (scope.Tracks)
                                 vrl.AppendLine($"{indent}    hsm_r = merge(hsm_r, hsm_x)");
@@ -533,7 +539,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
                         }
                         else
                         {
-                            vrl.AppendLine($"{indent}  . = merge(., hsm_o)");
+                            vrl.AppendLine($"{indent}  . = merge({EventRoot}, hsm_o)");
 
                             if (scope.Tracks)
                                 vrl.AppendLine($"{indent}  hsm_r = merge(hsm_r, hsm_o)");
