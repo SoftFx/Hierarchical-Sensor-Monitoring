@@ -37,7 +37,7 @@
 # The binary is built with the collector's Linux metric sources (--features
 # linux-default-sensors), i.e. the full managed-parity set plus the probe-only sensors.
 #
-# The agent reads Vector's checkpoint file and recomputes its file fingerprint (ADR-0026 point 11),
+# The agent reads Vector's checkpoint file and recomputes its file fingerprint (ADR-0026 point 13),
 # so the package is built only after hsm-linux-probe-logs's test against the very Vector binary it
 # ships has passed. VECTOR_WORK_DIR (default /tmp/hsm-vector) keeps the downloaded archive; a file
 # already there with the pinned SHA-256 is not downloaded again.
@@ -93,7 +93,7 @@ echo "==> Vector (src/vector/vector.pin)"
 VECTOR_DIR="$(bash "$PACKAGING_DIR/fetch-vector.sh" "${VECTOR_WORK_DIR:-/tmp/hsm-vector}" | tail -n1)"
 VECTOR="$VECTOR_DIR/bin/vector"
 
-# ADR-0026 point 11: the agent's fingerprint and checkpoint reader against this very binary.
+# ADR-0026 point 13: the agent's fingerprint and checkpoint reader against this very binary.
 echo "==> the agent against the bundled Vector (hsm-linux-probe-logs, --include-ignored)"
 HSM_VECTOR_BIN="$VECTOR" cargo test --locked -p hsm-linux-probe-logs -- --include-ignored
 
