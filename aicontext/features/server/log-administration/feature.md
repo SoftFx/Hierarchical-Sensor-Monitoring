@@ -25,7 +25,7 @@ Step 8.3 added the page itself: one page with six tabs (Products, Names, Product
   - A 409 shows "Changed by someone else" with the server's message and a Reload button; the draft stays on the page until the administrator reloads.
   - A names write made on the page while the draft is dirty moves the draft's base revision on only when the write's answer is exactly one revision later (only the page's own change happened). Any other change keeps the old base, so the save answers 409 rather than overwrite it.
 - **Effective sources**: what the hosts read (own, the type's, the conventional ones).
-- **Hosts** (`logs/hosts`): the configuration's state, version and files, then each host with its version (current or not), whether it applied it, its problem and the state of each of its sources. A 503 (no host configuration served) shows as a banner in the card. Platform is not part of the read model yet, so it is not shown.
+- **Hosts** (`logs/hosts`): one row per platform (linux, windows) with its configuration's state (and the reason when it is not composed), version, files and the sources it skipped with why; then each host with its platform, its version (current for its platform or not), whether it applied it, its problem and the state of each of its sources. A 503 (no host configuration served) shows as a banner in the card.
 
 ### The Names tab
 
@@ -123,6 +123,5 @@ The matrix is in `tests.md` next to this file. In `src/tests/HSMServer.Core.Test
 
 - The Product types, Store, Hosts and Deletion tabs are placeholders: rules preview, saved queries, volumes, hosts across products and deletion by filter are later steps.
 - `GetProducts` (the picker) has no REST route or MCP tool.
-- The hosts read has no platform per host, so the Hosts card shows none.
 - The sources editor does not offer the conventional sources (`convention:root`, `convention:containers`): `ProductLogsDtoMapper.ToModel` does not derive their `origin`, so a listed convention entry is refused with `sources[i].origin` on every surface. Effective sources show them as `convention`.
 - A product's revision covers its whole log model, so a sources draft is refused after a change of the product's names or type too. The page then reads the product again.

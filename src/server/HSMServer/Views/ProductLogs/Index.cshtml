@@ -153,10 +153,12 @@
                             <div class="card-body">
                                 <h6 class="card-title">Hosts</h6>
                                 <div id="plHostsBanner" class="alert alert-warning d-none" role="alert"></div>
-                                <p class="small mb-1">Configuration: <span id="plHostsState"></span> <span id="plHostsVersion" class="text-muted"></span></p>
-                                <p class="small text-muted mb-1" id="plHostsFiles"></p>
+                                <table class="table table-sm mb-3">
+                                    <thead><tr><th>Platform</th><th>Configuration</th><th>Version</th><th>Files</th><th>Skipped sources</th></tr></thead>
+                                    <tbody id="plHostPlatforms"></tbody>
+                                </table>
                                 <table class="table table-sm mb-0">
-                                    <thead><tr><th>Host</th><th>Version</th><th>Applied</th><th>Problem</th><th>Sources</th><th>At</th></tr></thead>
+                                    <thead><tr><th>Host</th><th>Platform</th><th>Version</th><th>Applied</th><th>Problem</th><th>Sources</th><th>At</th></tr></thead>
                                     <tbody id="plHosts"></tbody>
                                 </table>
                             </div>

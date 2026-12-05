@@ -643,12 +643,12 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         if (id !== state.selected)
             return;
 
+        const platforms = byId('plHostPlatforms');
+
         clear(body);
-        setText(byId('plHostsFiles'), '');
+        clear(platforms);
 
         if (api.failed(result)) {
-            setText(byId('plHostsState'), '');
-            setText(byId('plHostsVersion'), '');
             showBanner(banner, result.message);
             return;
         }
@@ -657,9 +657,23 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
 
         const hosts = result.data;
 
-        setText(byId('plHostsState'), hosts.reason ? `${hosts.state}: ${hosts.reason}` : hosts.state);
-        setText(byId('plHostsVersion'), hosts.version ? `version ${hosts.version}` : '');
-        setText(byId('plHostsFiles'), hosts.files.length > 0 ? 'Files: ' + hosts.files.map(f => `${f.name} (${f.version})`).join(', ') : '');
+        // One configuration per platform: its state (with the reason when it is not composed), version and files.
+        for (const platform of hosts.platforms ?? []) {
+            const skipped = el('td', { className: 'small' });
+
+            for (const source of platform.sources.filter(s => s.skipped))
+                skipped.appendChild(el('div', { className: 'text-break', text: `${source.sourceId}: ${source.skipped}` }));
+
+            platforms.appendChild(el('tr', {},
+                cell(platform.platform),
+                cell(platform.reason ? `${platform.state}: ${platform.reason}` : platform.state, 'text-break'),
+                cell(platform.version ?? ''),
+                cell(platform.files.map(f => `${f.name} (${f.version})`).join(', '), 'small text-break'),
+                skipped));
+        }
+
+        if (platforms.childElementCount === 0)
+            platforms.appendChild(noteRow('No platform.', 5));
 
         for (const host of hosts.hosts) {
             const sources = el('td', { className: 'small' });
@@ -669,6 +683,7 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
 
             body.appendChild(el('tr', {},
                 cell(host.host, 'text-break'),
+                cell(host.platform ?? 'unknown'),
                 cell([host.version, host.current ? 'current' : 'not current'].filter(Boolean).join(', ')),
                 cell(host.applied ? 'yes' : 'no'),
                 cell(host.problem ?? '', 'text-break'),
@@ -677,7 +692,7 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         }
 
         if (hosts.hosts.length === 0)
-            body.appendChild(noteRow('No host has reported yet.', 6));
+            body.appendChild(noteRow('No host has reported yet.', 7));
     }
 
 

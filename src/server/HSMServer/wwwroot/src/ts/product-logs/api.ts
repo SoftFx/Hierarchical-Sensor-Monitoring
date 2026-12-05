@@ -103,6 +103,7 @@ export interface HostSourceState {
 
 export interface HostState {
     host: string;
+    platform: string | null;
     version: string | null;
     applied: boolean;
     current: boolean;
@@ -112,13 +113,19 @@ export interface HostState {
     sources: HostSourceState[];
 }
 
-export interface ProductHosts {
-    productId: string;
+// The host configuration of one platform (#2040, part W2): linux, then windows.
+export interface HostPlatform {
+    platform: string;
     state: string;
     version: string | null;
     reason: string | null;
     files: { name: string; version: string }[];
     sources: { sourceId: string; kind: string; fromProductType: boolean; componentId: string | null; file: string | null; skipped: string | null }[];
+}
+
+export interface ProductHosts {
+    productId: string;
+    platforms: HostPlatform[];
     hosts: HostState[];
 }
 
