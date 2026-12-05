@@ -133,6 +133,15 @@ namespace hsm::agent::vector
         inline constexpr std::uint32_t kDelete = access::kDelete;
     } // namespace operation_access
 
+    /// What an update changed and must put back: the start type and whether Vector was to run. Saved
+    /// before the service is disabled and deleted only once it is restored, so an update killed in
+    /// between is finished by the next `--install`.
+    struct Suspension
+    {
+        StartType start_type = StartType::Manual;
+        bool running = false;
+    };
+
     /// The SCM operations the lifecycle needs. Every call returns false and fills `error` on failure.
     class ServiceManager
     {
@@ -148,14 +157,61 @@ namespace hsm::agent::vector
         /// No failure actions: the SCM restarts nothing until `Reconfigure` sets them again.
         virtual bool ClearFailureActions(const std::wstring& name, std::string& error) = 0;
         /// Stop the service and wait until it has stopped and its process has exited, or `timeout`
-        /// has passed. A service in a pending state is waited for, not refused.
+        /// has passed (`StopAndWait`).
         virtual bool Stop(const std::wstring& name, std::chrono::milliseconds timeout, std::string& error) = 0;
         virtual bool Start(const std::wstring& name, std::string& error) = 0;
         virtual bool Delete(const std::wstring& name, std::string& error) = 0;
+        /// The suspension record of an update, kept with the service (a value under its registry key,
+        /// so deleting the service deletes it). `Load` leaves `out` empty when there is none.
+        virtual bool SaveSuspension(const std::wstring& name, const Suspension& suspension, std::string& error) = 0;
+        virtual bool LoadSuspension(const std::wstring& name, std::optional<Suspension>& out, std::string& error) = 0;
+        virtual bool ClearSuspension(const std::wstring& name, std::string& error) = 0;
     };
 
     /// The real SCM (Windows only).
     std::unique_ptr<ServiceManager> MakeWindowsServiceManager();
+
+    /// Service states, with the values of winsvc.h (`vector_service_win.cpp` asserts that).
+    namespace service_state
+    {
+        inline constexpr std::uint32_t kStopped = 1;
+        inline constexpr std::uint32_t kStartPending = 2;
+        inline constexpr std::uint32_t kStopPending = 3;
+        inline constexpr std::uint32_t kRunning = 4;
+        inline constexpr std::uint32_t kContinuePending = 5;
+        inline constexpr std::uint32_t kPausePending = 6;
+        inline constexpr std::uint32_t kPaused = 7;
+    } // namespace service_state
+
+    /// What `StopAndWait` needs from one opened service: the real one in `vector_service_win.cpp`, a
+    /// scripted one in the unit tests.
+    class StopPort
+    {
+    public:
+        virtual ~StopPort() = default;
+        /// The current state (`service_state`) and process id (0 when none).
+        virtual bool QueryStatus(std::uint32_t& state, std::uint32_t& process_id, std::string& error) = 0;
+        /// Send SERVICE_CONTROL_STOP; false with the Win32 error in `code`.
+        virtual bool SendStop(std::uint32_t& code) = 0;
+        /// Open `process_id` for waiting (it replaces any process opened before); false with the
+        /// Win32 error in `code`.
+        virtual bool OpenProcess(std::uint32_t process_id, std::uint32_t& code) = 0;
+        /// Wait up to `timeout` for the opened process to exit.
+        virtual bool WaitProcess(std::chrono::milliseconds timeout) = 0;
+        /// Whether a process with this id still exists (for one that could not be opened for waiting).
+        virtual bool ProcessExists(std::uint32_t process_id) = 0;
+        virtual std::chrono::steady_clock::time_point Now() = 0;
+        virtual void Sleep(std::chrono::milliseconds duration) = 0;
+    };
+
+    /// Stop a service and wait until it is stopped and every process it ran in has exited (the image
+    /// unmapped, so the caller may replace or delete it), or until `timeout`:
+    ///   - a stop request goes only to a running or paused service; start and stop pending are waited
+    ///     out, and so is ERROR_SERVICE_CANNOT_ACCEPT_CTRL (1061, still starting);
+    ///   - each new process id is opened for waiting; one that cannot be opened is polled for until it
+    ///     is gone, and still being there at the deadline is an error naming the reason it could not
+    ///     be opened.
+    bool StopAndWait(StopPort& port, std::chrono::milliseconds timeout, std::string& error);
 
     /// What the lifecycle needs besides the SCM.
     struct VectorHost
@@ -170,27 +226,37 @@ namespace hsm::agent::vector
 
     /// Install or update the agent's Vector.
     ///
-    /// With `source` (the `vector` folder of an agent bundle, which must hold bin\vector.exe) and an
-    /// existing `HsmVector`: the service is first disabled and its failure actions cleared, so the SCM
-    /// cannot start it again in the middle of the swap (a Vector that exits non-zero after its drain
-    /// counts as a failure); then a running service is stopped, the folder's files replace those in
-    /// `layout.install_dir`, the spec and the previous start type are restored and the service is
-    /// started again if it was running. A step that fails after the service was disabled restores
-    /// what it can (failure actions, start type, the running state) and reports every failure.
-    /// Without `source` the service is registered for a Vector already in `layout.install_dir`; with
-    /// neither, nothing is done (an agent bundle without Vector).
+    /// First a swap interrupted earlier (no `layout.install_dir`, a `<install_dir>.old`) is undone.
     ///
-    /// Always creates the configuration and data directories under the protected state directory;
-    /// never removes anything from it. Lines describing each step are appended to `log`. Returns
-    /// false (with the reason in `error`) on the first step that fails.
+    /// A new service is registered (manual start, not started) after the state directory is secured
+    /// and, with `source` (the `vector` folder of an agent bundle, which must hold bin\vector.exe),
+    /// the folder copied to `layout.install_dir`.
+    ///
+    /// An existing `HsmVector` is suspended for the whole step: its start type and running state are
+    /// saved with the service (`Suspension`), it is disabled and its failure actions cleared (a Vector
+    /// that exits non-zero after its drain counts as a failure, and the SCM would restart whatever
+    /// binary is in place), and stopped if running. Then the state directory is secured, the folder
+    /// swapped (with `source`), the spec and the saved start type restored, and the service started if
+    /// it was running or its start type is automatic (an automatic service found stopped is waiting
+    /// out a failure-restart delay). The record is deleted once all of that succeeded; a saved record
+    /// found at the start (an update killed half-way) is what is restored.
+    ///
+    /// A state directory that must not be used leaves the service stopped and disabled, and says so;
+    /// a step failing after the suspension otherwise restores failure actions, start type and the
+    /// running state and reports every failure. Without `source` and without Vector in
+    /// `layout.install_dir`, nothing is done (an agent bundle without Vector).
+    ///
+    /// Never removes anything from the state directory apart from what securing it moves. Lines
+    /// describing each step are appended to `log`. Returns false (with the reason in `error`) on the
+    /// first step that fails.
     bool InstallVector(VectorHost& host, const VectorLayout& layout, const std::filesystem::path* source,
                        std::vector<std::string>& log, std::string& error);
 
     /// Remove the agent's Vector: stop and delete `HsmVector`, delete the Vector folder the service
-    /// was registered with (`VectorFolderFromCommandLine`) and the configuration directory. With no
-    /// service registered no Vector folder is deleted: `layout.install_dir` may be a bundle's copy.
-    /// The data directory stays (read positions: a reinstall does not send every file still on the
-    /// host again). Idempotent.
+    /// was registered with (`VectorFolderFromCommandLine`), its `.old` and `.new` siblings and the
+    /// configuration directory. With no service registered no Vector folder is deleted:
+    /// `layout.install_dir` may be a bundle's copy. The data directory stays (read positions: a
+    /// reinstall does not send every file still on the host again). Idempotent.
     bool UninstallVector(VectorHost& host, const VectorLayout& layout, std::vector<std::string>& log,
                          std::string& error);
 } // namespace hsm::agent::vector

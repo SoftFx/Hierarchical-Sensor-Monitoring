@@ -1,14 +1,10 @@
 // The real SCM behind hsm::agent::vector::ServiceManager, and the default layout of the agent's
 // Vector (product logs, #2040). The lifecycle logic is in vector_service.cpp.
 
-// _wgetenv is the simplest way to read %ProgramData% (paths.cpp does the same).
-#ifndef _CRT_SECURE_NO_WARNINGS
-#define _CRT_SECURE_NO_WARNINGS
-#endif
-
 #include "agent/vector_service.hpp"
 
-#include <cstdlib>
+#include "agent/paths.hpp"
+
 #include <thread>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -27,6 +23,13 @@ namespace hsm::agent::vector
     static_assert(access::kStart == SERVICE_START);
     static_assert(access::kStop == SERVICE_STOP);
     static_assert(access::kDelete == DELETE);
+    static_assert(service_state::kStopped == SERVICE_STOPPED);
+    static_assert(service_state::kStartPending == SERVICE_START_PENDING);
+    static_assert(service_state::kStopPending == SERVICE_STOP_PENDING);
+    static_assert(service_state::kRunning == SERVICE_RUNNING);
+    static_assert(service_state::kContinuePending == SERVICE_CONTINUE_PENDING);
+    static_assert(service_state::kPausePending == SERVICE_PAUSE_PENDING);
+    static_assert(service_state::kPaused == SERVICE_PAUSED);
 
     namespace
     {
@@ -109,6 +112,67 @@ namespace hsm::agent::vector
             }
             return true;
         }
+
+        class WindowsStopPort final : public StopPort
+        {
+        public:
+            explicit WindowsStopPort(SC_HANDLE service) : service_(service) {}
+
+            bool QueryStatus(std::uint32_t& state, std::uint32_t& process_id, std::string& error) override
+            {
+                SERVICE_STATUS_PROCESS status{};
+                DWORD needed = 0;
+                if (!QueryServiceStatusEx(service_, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&status),
+                        sizeof(status), &needed))
+                {
+                    error = Win32Error("querying the HsmVector service", GetLastError());
+                    return false;
+                }
+                state = status.dwCurrentState;
+                process_id = status.dwProcessId;
+                return true;
+            }
+            bool SendStop(std::uint32_t& code) override
+            {
+                SERVICE_STATUS ignored{};
+                if (ControlService(service_, SERVICE_CONTROL_STOP, &ignored))
+                    return true;
+                code = GetLastError();
+                return false;
+            }
+            bool OpenProcess(std::uint32_t process_id, std::uint32_t& code) override
+            {
+                process_.Reset(::OpenProcess(SYNCHRONIZE, FALSE, process_id));
+                code = process_.h == nullptr ? GetLastError() : ERROR_SUCCESS;
+                return process_.h != nullptr;
+            }
+            bool WaitProcess(std::chrono::milliseconds timeout) override
+            {
+                return process_.h != nullptr &&
+                       WaitForSingleObject(process_.h, static_cast<DWORD>(timeout.count())) == WAIT_OBJECT_0;
+            }
+            bool ProcessExists(std::uint32_t process_id) override
+            {
+                KernelHandle probe;
+                probe.Reset(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id));
+                if (probe.h == nullptr)
+                    return GetLastError() != ERROR_INVALID_PARAMETER; // no such process
+                DWORD exit_code = 0;
+                return !GetExitCodeProcess(probe.h, &exit_code) || exit_code == STILL_ACTIVE;
+            }
+            std::chrono::steady_clock::time_point Now() override { return std::chrono::steady_clock::now(); }
+            void Sleep(std::chrono::milliseconds duration) override { std::this_thread::sleep_for(duration); }
+
+        private:
+            SC_HANDLE service_;
+            KernelHandle process_;
+        };
+
+        // The suspension record: a REG_DWORD under the service's own key (deleted with the service),
+        // the Win32 start type in the low byte and 0x100 when Vector was to run.
+        constexpr const wchar_t* kSuspensionValue = L"HsmAgentUpdateSuspension";
+
+        std::wstring ServiceKey(const std::wstring& name) { return L"SYSTEM\\CurrentControlSet\\Services\\" + name; }
 
         class WindowsServiceManager final : public ServiceManager
         {
@@ -227,63 +291,9 @@ namespace hsm::agent::vector
                 if (!OpenVectorService(name, operation_access::kStop, scm, service, error))
                     return false;
                 // The SCM reports STOPPED as soon as the service says so, while vector.exe may still be
-                // exiting and its image still mapped; the caller replaces or deletes that file next. So
-                // every process the service runs in is opened while it runs and awaited after the stop.
-                // A pending state (a start or stop in progress, a restart by the failure actions) is
-                // waited for; a stop request is sent only to a service that can take it.
-                const auto deadline = std::chrono::steady_clock::now() + timeout;
-                const auto seconds = std::to_string(timeout.count() / 1000);
-                KernelHandle process;
-                DWORD process_id = 0;
-                for (;;)
-                {
-                    SERVICE_STATUS_PROCESS status{};
-                    DWORD needed = 0;
-                    if (!QueryServiceStatusEx(service.handle, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&status),
-                            sizeof(status), &needed))
-                    {
-                        error = Win32Error("querying the HsmVector service", GetLastError());
-                        return false;
-                    }
-                    if (status.dwProcessId != 0 && status.dwProcessId != process_id)
-                    {
-                        process_id = status.dwProcessId;
-                        process.Reset(OpenProcess(SYNCHRONIZE, FALSE, process_id));
-                    }
-                    if (status.dwCurrentState == SERVICE_STOPPED)
-                    {
-                        if (process.h == nullptr)
-                            return true;
-                        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            deadline - std::chrono::steady_clock::now());
-                        const DWORD wait = left.count() > 0 ? static_cast<DWORD>(left.count()) : 0;
-                        if (WaitForSingleObject(process.h, wait) == WAIT_OBJECT_0)
-                            return true;
-                        error = "the HsmVector process did not exit within " + seconds + " s";
-                        return false;
-                    }
-                    if (status.dwCurrentState == SERVICE_RUNNING || status.dwCurrentState == SERVICE_PAUSED)
-                    {
-                        SERVICE_STATUS ignored{};
-                        if (!ControlService(service.handle, SERVICE_CONTROL_STOP, &ignored))
-                        {
-                            const DWORD code = GetLastError();
-                            // Not accepting controls yet (still starting) or already stopping: wait.
-                            if (code != ERROR_SERVICE_NOT_ACTIVE && code != ERROR_SERVICE_CANNOT_ACCEPT_CTRL &&
-                                code != ERROR_SERVICE_REQUEST_TIMEOUT)
-                            {
-                                error = Win32Error("stopping the HsmVector service", code);
-                                return false;
-                            }
-                        }
-                    }
-                    if (std::chrono::steady_clock::now() >= deadline)
-                    {
-                        error = "the HsmVector service did not stop within " + seconds + " s";
-                        return false;
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
-                }
+                // exiting and its image still mapped; the caller replaces or deletes that file next.
+                WindowsStopPort port(service.handle);
+                return StopAndWait(port, timeout, error);
             }
 
             bool Start(const std::wstring& name, std::string& error) override
@@ -320,6 +330,48 @@ namespace hsm::agent::vector
                         error = Win32Error("deleting the HsmVector service", code);
                         return false;
                     }
+                }
+                return true;
+            }
+
+            bool SaveSuspension(const std::wstring& name, const Suspension& suspension, std::string& error) override
+            {
+                const DWORD value = ToWin32(suspension.start_type) | (suspension.running ? 0x100u : 0u);
+                const LSTATUS status = RegSetKeyValueW(HKEY_LOCAL_MACHINE, ServiceKey(name).c_str(), kSuspensionValue,
+                                                       REG_DWORD, &value, sizeof(value));
+                if (status != ERROR_SUCCESS)
+                {
+                    error = Win32Error("saving the HsmVector update record", static_cast<DWORD>(status));
+                    return false;
+                }
+                return true;
+            }
+
+            bool LoadSuspension(const std::wstring& name, std::optional<Suspension>& out, std::string& error) override
+            {
+                out.reset();
+                DWORD value = 0;
+                DWORD size = sizeof(value);
+                const LSTATUS status = RegGetValueW(HKEY_LOCAL_MACHINE, ServiceKey(name).c_str(), kSuspensionValue,
+                                                    RRF_RT_REG_DWORD, nullptr, &value, &size);
+                if (status == ERROR_FILE_NOT_FOUND)
+                    return true;
+                if (status != ERROR_SUCCESS)
+                {
+                    error = Win32Error("reading the HsmVector update record", static_cast<DWORD>(status));
+                    return false;
+                }
+                out = Suspension{ FromWin32(value & 0xFFu), (value & 0x100u) != 0 };
+                return true;
+            }
+
+            bool ClearSuspension(const std::wstring& name, std::string& error) override
+            {
+                const LSTATUS status = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, ServiceKey(name).c_str(), kSuspensionValue);
+                if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND)
+                {
+                    error = Win32Error("deleting the HsmVector update record", static_cast<DWORD>(status));
+                    return false;
                 }
                 return true;
             }
@@ -363,9 +415,8 @@ namespace hsm::agent::vector
 
     VectorLayout DefaultVectorLayout(const std::filesystem::path& agent_exe)
     {
-        const wchar_t* program_data = _wgetenv(L"ProgramData");
-        const std::filesystem::path base =
-            (program_data != nullptr && program_data[0] != L'\0') ? program_data : L"C:\\ProgramData";
+        // The known folder, not the ProgramData variable an elevated caller's environment may redirect.
+        const std::filesystem::path base = hsm::agent::ProgramDataDir();
         VectorLayout layout;
         layout.install_dir = agent_exe.parent_path() / L"vector";
         layout.state_dir = base / L"HSM" / L"vector";

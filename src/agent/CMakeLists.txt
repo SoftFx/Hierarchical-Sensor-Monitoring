@@ -63,7 +63,7 @@ if(WIN32)
     add_library(hsm_agent_paths STATIC src/paths.cpp src/dir_acl.cpp)
     target_include_directories(hsm_agent_paths PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_features(hsm_agent_paths PUBLIC cxx_std_17)
-    target_link_libraries(hsm_agent_paths PUBLIC advapi32)
+    target_link_libraries(hsm_agent_paths PUBLIC advapi32 shell32 ole32)
     hsm_agent_set_warnings(hsm_agent_paths)
 
     # Product logs (#2040): Vector's file fingerprint + checkpoints.json reader, and the lifecycle of
@@ -77,7 +77,7 @@ if(WIN32)
         src/service/vector_state_acl.cpp)
     target_include_directories(hsm_agent_vector PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_features(hsm_agent_vector PUBLIC cxx_std_17)
-    target_link_libraries(hsm_agent_vector PUBLIC advapi32 PRIVATE nlohmann_json::nlohmann_json)
+    target_link_libraries(hsm_agent_vector PUBLIC advapi32 hsm_agent_paths PRIVATE nlohmann_json::nlohmann_json)
     hsm_agent_set_warnings(hsm_agent_vector)
 endif()
 
@@ -171,9 +171,20 @@ if(HSM_AGENT_BUILD_TESTS)
                 vector_service_interrupted_swap_keeps_the_previous_vector
                 vector_service_uninstall_deletes_the_folder_the_service_ran_from
                 vector_service_folder_comes_from_the_service_command_line
+                vector_service_state_dir_comes_from_the_known_folder
+                vector_service_stopped_automatic_service_is_started_after_the_update
+                vector_service_killed_update_is_finished_by_the_next_install
+                vector_service_unsafe_state_dir_leaves_vector_stopped_and_disabled
+                vector_service_interrupted_swap_is_undone_before_looking_for_vector
+                vector_service_stop_waits_out_pending_states
+                vector_service_stop_polls_a_process_it_cannot_open
                 vector_state_refuses_a_root_owned_by_another_account
                 vector_state_refuses_reparse_points_at_every_level
                 vector_state_refuses_an_entry_owned_by_another_account
+                vector_state_is_rebuilt_when_others_could_add_to_it
+                vector_state_refuses_what_others_could_change
+                vector_state_skips_entries_that_vanish
+                vector_state_refuses_hard_links
                 vector_state_is_hardened
                 vector_bundled_checkpoints_match_the_agent)
             add_test(NAME ${name} COMMAND hsm_agent_vector_tests ${name})

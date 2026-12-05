@@ -117,6 +117,9 @@ $qc = (sc.exe qc $service | Out-String)
 if ($qc -notmatch 'DEMAND_START') { throw "the update did not restore the start type of ${service}: $qc" }
 $qfailure = (sc.exe qfailure $service | Out-String)
 if (($qfailure -split 'RESTART').Count - 1 -lt 3) { throw "the update did not restore the failure actions of ${service}: $qfailure" }
+# The record of what to restore is deleted once restored.
+$record = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$service" -Name 'HsmAgentUpdateSuspension' -ErrorAction SilentlyContinue
+if ($null -ne $record) { throw "the update left its suspension record under the $service key" }
 Assert-StateSecured
 Assert-AdminOnly $marker $false
 

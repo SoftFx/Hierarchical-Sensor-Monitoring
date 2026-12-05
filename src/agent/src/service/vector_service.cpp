@@ -22,6 +22,33 @@ namespace hsm::agent::vector
             return fs::exists(fs::symlink_status(path, ec));
         }
 
+        fs::path Sibling(const fs::path& target, const wchar_t* suffix)
+        {
+            fs::path sibling = target;
+            sibling += suffix;
+            return sibling;
+        }
+
+        // A swap interrupted after the installed folder was moved aside leaves `<target>.old` as the only
+        // copy of the previous Vector: move it back.
+        bool RecoverInterruptedSwap(const fs::path& target, std::vector<std::string>* log, std::string& error)
+        {
+            const fs::path previous = Sibling(target, L".old");
+            if (Exists(target) || !Exists(previous))
+                return true;
+            std::error_code ec;
+            fs::rename(previous, target, ec);
+            if (ec)
+            {
+                error = "the previous Vector is in " + Utf8(previous) + " and cannot be moved back to " +
+                        Utf8(target) + ": " + ec.message();
+                return false;
+            }
+            if (log != nullptr)
+                log->push_back("an interrupted Vector update was undone: " + Utf8(previous) + " moved back");
+            return true;
+        }
+
         // Copy `source` into a fresh sibling of `target`, then swap it in, so a failed copy leaves the
         // previous Vector in place rather than a half-written folder. `<target>.old` is the only copy
         // of the previous Vector while the swap runs: it is deleted only once `target` is in place,
@@ -29,21 +56,11 @@ namespace hsm::agent::vector
         bool ReplaceFolder(const fs::path& source, const fs::path& target, std::string& error)
         {
             std::error_code ec;
-            fs::path staging = target;
-            staging += L".new";
-            fs::path previous = target;
-            previous += L".old";
+            const fs::path staging = Sibling(target, L".new");
+            const fs::path previous = Sibling(target, L".old");
 
-            if (!Exists(target) && Exists(previous))
-            {
-                fs::rename(previous, target, ec);
-                if (ec)
-                {
-                    error = "the previous Vector is in " + Utf8(previous) + " and cannot be moved back to " +
-                            Utf8(target) + ": " + ec.message();
-                    return false;
-                }
-            }
+            if (!RecoverInterruptedSwap(target, nullptr, error))
+                return false;
             fs::remove_all(staging, ec);
             if (Exists(target))
                 fs::remove_all(previous, ec); // a leftover of an earlier successful swap
@@ -175,6 +192,72 @@ namespace hsm::agent::vector
         return spec;
     }
 
+    bool StopAndWait(StopPort& port, std::chrono::milliseconds timeout, std::string& error)
+    {
+        constexpr std::uint32_t kCannotAcceptControl = 1061; // ERROR_SERVICE_CANNOT_ACCEPT_CTRL
+        constexpr std::uint32_t kNotActive = 1062;           // ERROR_SERVICE_NOT_ACTIVE
+        constexpr std::uint32_t kRequestTimeout = 1053;      // ERROR_SERVICE_REQUEST_TIMEOUT
+        const auto deadline = port.Now() + timeout;
+        const std::string seconds = std::to_string(timeout.count() / 1000);
+        const auto poll = std::chrono::milliseconds(250);
+
+        std::uint32_t seen_pid = 0;      // the last process id the service reported
+        bool opened = false;             // whether seen_pid is opened for waiting
+        std::uint32_t open_error = 0;    // why it could not be opened
+        for (;;)
+        {
+            std::uint32_t state = 0;
+            std::uint32_t pid = 0;
+            if (!port.QueryStatus(state, pid, error))
+                return false;
+            if (pid != 0 && pid != seen_pid)
+            {
+                seen_pid = pid;
+                opened = port.OpenProcess(pid, open_error);
+            }
+            if (state == service_state::kStopped)
+            {
+                if (seen_pid == 0)
+                    return true;
+                if (opened)
+                {
+                    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - port.Now());
+                    if (port.WaitProcess(left.count() > 0 ? left : std::chrono::milliseconds(0)))
+                        return true;
+                    error = "the HsmVector process " + std::to_string(seen_pid) + " did not exit within " + seconds + " s";
+                    return false;
+                }
+                // Not opened (access denied, say): poll for it rather than assume it is gone.
+                if (!port.ProcessExists(seen_pid))
+                    return true;
+                if (port.Now() >= deadline)
+                {
+                    error = "the HsmVector process " + std::to_string(seen_pid) + " is still there after " + seconds +
+                            " s and could not be opened to wait for it (error " + std::to_string(open_error) + ")";
+                    return false;
+                }
+                port.Sleep(poll);
+                continue;
+            }
+            if (state == service_state::kRunning || state == service_state::kPaused)
+            {
+                std::uint32_t code = 0;
+                // Not accepting controls yet (still starting) or already stopping: wait.
+                if (!port.SendStop(code) && code != kNotActive && code != kCannotAcceptControl && code != kRequestTimeout)
+                {
+                    error = "stopping the HsmVector service failed (error " + std::to_string(code) + ")";
+                    return false;
+                }
+            }
+            if (port.Now() >= deadline)
+            {
+                error = "the HsmVector service did not stop within " + seconds + " s";
+                return false;
+            }
+            port.Sleep(poll);
+        }
+    }
+
     bool InstallVector(VectorHost& host, const VectorLayout& layout, const fs::path* source,
                        std::vector<std::string>& log, std::string& error)
     {
@@ -184,6 +267,9 @@ namespace hsm::agent::vector
             error = "no bin\\vector.exe in " + Utf8(*source);
             return false;
         }
+        // Before anything looks at the installed folder: it may be in `.old` from a killed update.
+        if (!RecoverInterruptedSwap(layout.install_dir, &log, error))
+            return false;
         const bool copy = source != nullptr && !SameFolder(*source, layout.install_dir);
         if (!copy && !fs::is_regular_file(layout.Executable(), ec))
         {
@@ -198,84 +284,104 @@ namespace hsm::agent::vector
 
         if (!state.exists)
         {
+            if (!EnsureStateDirectories(host, layout, log, error))
+                return false;
             if (copy)
             {
                 if (!ReplaceFolder(*source, layout.install_dir, error))
                     return false;
                 log.push_back("Vector copied to " + Utf8(layout.install_dir));
             }
-            if (!EnsureStateDirectories(host, layout, log, error))
-                return false;
             if (!host.scm.Create(spec, error))
                 return false;
             log.push_back("service HsmVector registered (manual start, not started)");
             return true;
         }
 
-        // An update of the binary. A Vector stopping after its drain may exit non-zero, which the SCM
-        // counts as a failure and answers with a restart of whatever binary is in place, in the middle
-        // of the swap; an automatic-start service could also be started by anyone. So the service is
-        // disabled and its failure actions cleared first, and both are put back at the end.
-        const bool suspend = copy;
-        const bool was_running = state.running;
-        const StartType saved_start = state.start_type;
-        bool suspended = false;
+        // An existing service is suspended for the whole step. A Vector stopping after its drain may
+        // exit non-zero, which the SCM counts as a failure and answers with a restart of whatever binary
+        // is in place, in the middle of the swap; an automatic-start service could also be started by
+        // anyone. So the service is disabled and its failure actions cleared first. What it was is saved
+        // with the service before that, so an update killed half-way is finished by the next one.
+        std::optional<Suspension> pending;
+        if (!host.scm.LoadSuspension(kServiceName, pending, error))
+            return false;
+        const Suspension saved = pending ? *pending : Suspension{ state.start_type, state.running };
+        if (pending)
+            log.push_back(std::string("finishing an interrupted HsmVector update (start type ") +
+                          StartTypeName(saved.start_type) + (saved.running ? ", running)" : ", stopped)"));
+        else if (!host.scm.SaveSuspension(kServiceName, saved, error))
+            return false;
+        // An automatic service found stopped may be inside a failure-restart delay: it is to run.
+        const bool start_after = saved.running || saved.start_type == StartType::Automatic;
 
-        // A step that fails after the suspension must not leave Vector disabled or, if it was shipping,
-        // stopped: restore the failure actions, the start type and the running state (the previous
-        // binary is still in place when the swap failed) and report every failure.
-        const auto fail = [&]() {
-            if (!suspended)
-                return false;
+        // Put back what the suspension changed; the record goes only when all of it worked.
+        const auto restore = [&]() {
             std::string restore_error;
+            bool restored = true;
             if (!host.scm.Reconfigure(spec, restore_error))
+            {
                 error += "; restoring the HsmVector settings failed too: " + restore_error;
+                restored = false;
+            }
             restore_error.clear();
-            if (!host.scm.SetStartType(kServiceName, saved_start, restore_error))
-                error += "; restoring the HsmVector start type (" + std::string(StartTypeName(saved_start)) +
+            if (!host.scm.SetStartType(kServiceName, saved.start_type, restore_error))
+            {
+                error += "; restoring the HsmVector start type (" + std::string(StartTypeName(saved.start_type)) +
                          ") failed too: " + restore_error;
+                restored = false;
+            }
             restore_error.clear();
-            if (was_running && !host.scm.Start(kServiceName, restore_error))
+            if (start_after && !host.scm.Start(kServiceName, restore_error))
+            {
                 error += "; starting HsmVector again failed too: " + restore_error;
+                restored = false;
+            }
+            restore_error.clear();
+            if (restored && !host.scm.ClearSuspension(kServiceName, restore_error))
+                error += "; " + restore_error;
             return false;
         };
 
-        if (suspend)
+        if (!host.scm.SetStartType(kServiceName, StartType::Disabled, error))
+            return restore();
+        if (!host.scm.ClearFailureActions(kServiceName, error))
+            return restore();
+        if (state.running)
         {
-            if (!host.scm.SetStartType(kServiceName, StartType::Disabled, error))
-                return false;
-            suspended = true;
-            if (!host.scm.ClearFailureActions(kServiceName, error))
-                return fail();
-            if (was_running)
-            {
-                if (!host.scm.Stop(kServiceName, host.stop_timeout, error))
-                    return fail();
-                log.push_back("stopped HsmVector to replace its binary");
-            }
+            if (!host.scm.Stop(kServiceName, host.stop_timeout, error))
+                return restore();
+            log.push_back("stopped HsmVector for the update");
+        }
+
+        // A state directory that must not be used: Vector is not started on it.
+        if (!EnsureStateDirectories(host, layout, log, error))
+        {
+            error += "; HsmVector is left stopped and disabled: fix the state directory and run --install again";
+            return false;
+        }
+        if (copy)
+        {
             if (!ReplaceFolder(*source, layout.install_dir, error))
-                return fail();
+                return restore();
             log.push_back("Vector copied to " + Utf8(layout.install_dir));
         }
-
-        if (!EnsureStateDirectories(host, layout, log, error))
-            return fail();
         if (!host.scm.Reconfigure(spec, error))
-            return fail();
-        if (suspend)
+            return restore();
+        if (!host.scm.SetStartType(kServiceName, saved.start_type, error))
+            return restore();
+        log.push_back(std::string("service HsmVector updated (start type ") + StartTypeName(saved.start_type) + " kept)");
+        if (start_after)
         {
-            if (!host.scm.SetStartType(kServiceName, saved_start, error))
-                return fail();
-            suspended = false;
-        }
-        log.push_back(std::string("service HsmVector updated (start type ") + StartTypeName(saved_start) + " kept)");
-
-        if (suspend && was_running)
-        {
+            // The record stays on failure: the next --install starts it again.
             if (!host.scm.Start(kServiceName, error))
                 return false;
-            log.push_back("HsmVector started again");
+            log.push_back("HsmVector started");
         }
+        std::string clear_error;
+        if (!host.scm.ClearSuspension(kServiceName, clear_error))
+            log.push_back("the HsmVector update record could not be deleted (" + clear_error +
+                          "); the next --install restores the same settings again");
         return true;
     }
 
@@ -300,7 +406,12 @@ namespace hsm::agent::vector
         bool removed = false;
         std::vector<fs::path> dirs{ layout.ConfigDir() };
         if (installed)
+        {
+            // The previous copy and the staging folder of an update killed half-way go with it.
             dirs.push_back(*installed);
+            dirs.push_back(Sibling(*installed, L".old"));
+            dirs.push_back(Sibling(*installed, L".new"));
+        }
         for (const fs::path& dir : dirs)
         {
             removed = fs::remove_all(dir, ec) > 0 || removed;
