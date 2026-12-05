@@ -1,9 +1,11 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using HSMCommon.Model;
 using HSMCommon.TaskResult;
 using HSMDatabase.AccessManager;
 using HSMDatabase.AccessManager.DatabaseEntities;
+using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
 using HSMDatabase.AccessManager.DatabaseSettings;
 using HSMServer.Core.DataLayer;
 
@@ -234,6 +236,83 @@ namespace HSMServer.Core.Tests.Infrastructure
                 throw new InvalidOperationException("Simulated DB failure for a dump password removal");
 
             _inner.RemoveDumpPasswords(productId);
+        }
+
+        // Optional injection point for the writes of the product-logs model (#2037): the name of the write.
+        public Func<string, bool> ShouldFailProductLogsOp { get; set; }
+
+        private void FailProductLogs(string op)
+        {
+            if (ShouldFailProductLogsOp?.Invoke(op) == true)
+                throw new InvalidOperationException($"Simulated DB failure for {op}");
+        }
+
+        // Keys of product-logs rows that read as unreadable (a row the database cannot deserialize): the row stays stored
+        // and the scan reports its key, as the real scan does for a corrupt row.
+        public HashSet<string> UnreadableProductLogsKeys { get; } = new(StringComparer.Ordinal);
+
+        private ProductLogsRows<T> WithUnreadable<T>(ProductLogsRows<T> rows, Func<T, string> keyOf)
+        {
+            var unreadable = rows.Rows.Where(r => UnreadableProductLogsKeys.Contains(keyOf(r))).ToList();
+
+            return new ProductLogsRows<T>([.. rows.Rows.Except(unreadable)], [.. rows.UnreadableKeys, .. unreadable.Select(keyOf)]);
+        }
+
+        public ProductLogsRows<ProductLogsEntity> GetAllProductLogs() =>
+            WithUnreadable(_inner.GetAllProductLogs(), r => "ProductLogs_" + r.ProductId);
+
+        public void PutProductLogs(ProductLogsEntity entity)
+        {
+            FailProductLogs(nameof(PutProductLogs));
+            _inner.PutProductLogs(entity);
+        }
+
+        public void RemoveProductLogs(Guid productId)
+        {
+            FailProductLogs(nameof(RemoveProductLogs));
+            _inner.RemoveProductLogs(productId);
+        }
+
+        public ProductLogsRows<LogProductTypeEntity> GetAllLogProductTypes() =>
+            WithUnreadable(_inner.GetAllLogProductTypes(), r => "LogProductType_" + r.Name);
+
+        public void PutLogProductType(LogProductTypeEntity entity)
+        {
+            FailProductLogs(nameof(PutLogProductType));
+            _inner.PutLogProductType(entity);
+        }
+
+        public void RemoveLogProductType(string name)
+        {
+            FailProductLogs(nameof(RemoveLogProductType));
+            _inner.RemoveLogProductType(name);
+        }
+
+        public LogSettingsEntity GetLogSettings()
+        {
+            FailProductLogs(nameof(GetLogSettings));
+            return _inner.GetLogSettings();
+        }
+
+        public void PutLogSettings(LogSettingsEntity entity)
+        {
+            FailProductLogs(nameof(PutLogSettings));
+            _inner.PutLogSettings(entity);
+        }
+
+        public ProductLogsRows<FolderLogTenantEntity> GetAllFolderLogTenants() =>
+            WithUnreadable(_inner.GetAllFolderLogTenants(), r => "FolderLogTenant_" + r.FolderId);
+
+        public void PutFolderLogTenant(FolderLogTenantEntity entity)
+        {
+            FailProductLogs(nameof(PutFolderLogTenant));
+            _inner.PutFolderLogTenant(entity);
+        }
+
+        public void RemoveFolderLogTenant(Guid folderId)
+        {
+            FailProductLogs(nameof(RemoveFolderLogTenant));
+            _inner.RemoveFolderLogTenant(folderId);
         }
 
         // Optional injection point for sensor entity update failures, used to

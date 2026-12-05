@@ -9,6 +9,7 @@ using HSMServer.Core.Journal;
 using HSMServer.Core.Model;
 using HSMServer.Core.TableOfChanges;
 using HSMServer.Model.ManagementApi.Alerts;
+using HSMServer.Model.ManagementApi.Journal;
 using HSMServer.Validation;
 
 namespace HSMServer.Model.ManagementApi.AccessKeys
@@ -65,6 +66,8 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
 
         private const int NameMaxLength = 100;
 
+        internal const string SendLogsAdminOnlyMessage = "Only an administrator may grant or remove 'canSendLogs'.";
+
         // The sibling surfaces' fixed-conflict pattern: the core's null
         // return carries its reason in the server log only.
         private const string NotCreatedMessage = "The access key could not be created.";
@@ -118,6 +121,9 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
                 else
                     errorMap.Add("permissions", [permissionError]);
             }
+
+            if ((flags & KeyPermissions.CanSendLogs) != 0 && !IsAdministrator(user))
+                errorMap.TryAdd("permissions", [SendLogsAdminOnlyMessage]);
 
             if (errorMap.Count > 0)
                 return PolicyWriteResult<AccessKeyDto>.Fail(PolicyWriteOutcome.Validation, Flatten(errorMap));
@@ -176,6 +182,20 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
                     flags = parsed;
                 else
                     errorMap.Add("permissions", [permissionError]);
+            }
+
+            // "May send logs" is an administrator's to grant or take away (#2037). A manager's
+            // list keeps the key's own bit whatever it says about it, so a manager who
+            // re-permissions a key neither grants log sending nor silently drops it; naming it
+            // on a key that lacks it is refused.
+            if (flags is { } requested && !IsAdministrator(user))
+            {
+                var keyHasIt = (key.Permissions & KeyPermissions.CanSendLogs) != 0;
+
+                if ((requested & KeyPermissions.CanSendLogs) != 0 && !keyHasIt)
+                    errorMap.TryAdd("permissions", [SendLogsAdminOnlyMessage]);
+                else
+                    flags = keyHasIt ? requested | KeyPermissions.CanSendLogs : requested;
             }
 
             KeyState? state = null;
@@ -317,7 +337,7 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
 
             if (!AccessKeyDtoMapper.TryParsePermissions(names, out permissions, out var unknownName))
             {
-                error = $"The permission '{unknownName}' is not one of 'canSendSensorData', 'canAddNodes', 'canAddSensors', 'canReadSensorData'.";
+                error = $"The permission '{unknownName}' is not one of 'canSendSensorData', 'canAddNodes', 'canAddSensors', 'canReadSensorData', 'canSendLogs'.";
 
                 return false;
             }
@@ -333,6 +353,8 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
 
             return true;
         }
+
+        private bool IsAdministrator(ClaimsPrincipal user) => JournalAdministrationService.PrincipalIsAdmin(user, _users);
 
         private static IDictionary<string, string[]> Flatten(Dictionary<string, List<string>> errorMap) =>
             errorMap.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray());

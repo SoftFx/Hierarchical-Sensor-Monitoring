@@ -92,6 +92,11 @@ namespace HSMServer.Core.Cache
         private readonly ConcurrentDictionary<string, ProductModel> _productsByName = new(StringComparer.Ordinal);
         private readonly object _productsByNameLock = new();
 
+        // The log names of products beyond their current names (#2037): one namespace with the root product names, so a
+        // name belongs to one product. Guarded by _productsByNameLock, like _productsByName; the product-logs model claims
+        // and releases its names through the methods below, and a rename keeps the old name here by itself.
+        private readonly Dictionary<string, Guid> _logNameClaims = new(StringComparer.Ordinal);
+
         private readonly CDict<bool> _fileHistoryLocks = new(); // TODO: get file history should be fixed without this crutch
 
         // Refused registrations per (product, path) pair (#2009), for WarnRefusedRegistration: a path is
@@ -333,6 +338,10 @@ namespace HSMServer.Core.Cache
             // throw only fires in the TOCTOU race window.
             lock (_productsByNameLock)
             {
+                if (_logNameClaims.ContainsKey(request.ProductModel.DisplayName))
+                    throw new InvalidOperationException(
+                        $"Cannot add root product '{productName}': name already in use as a log name of another product");
+
                 if (!_productsByName.TryAdd(request.ProductModel.DisplayName, request.ProductModel))
                     throw new InvalidOperationException(
                         $"Cannot add root product '{productName}': name already in use by another root product");
@@ -428,6 +437,11 @@ namespace HSMServer.Core.Cache
             if (RenameRefusal(product, request) is { } refusal)
                 return TaskResult.FromError(refusal);
 
+            if (product.IsRoot && request.Name is { } newName && newName != product.DisplayName &&
+                GetNameHolder(newName) is { } holder && holder != product.Id)
+                return TaskResult.FromError($"Cannot rename '{product.DisplayName}' to '{newName}': the name is already in use by another product " +
+                                            "(as its name or as one of its log names).");
+
             if (!product.IsRoot)
                 product = product.Root;
 
@@ -507,6 +521,10 @@ namespace HSMServer.Core.Cache
             {
                 lock (_productsByNameLock)
                 {
+                    if (_logNameClaims.TryGetValue(requestedName, out var holder) && holder != product.Id)
+                        throw new InvalidOperationException(
+                            $"Cannot rename root product {product.Id} from '{oldName}' to '{requestedName}': target name already in use as a log name of another product");
+
                     if (!_productsByName.TryAdd(requestedName, product))
                         throw new InvalidOperationException(
                             $"Cannot rename root product {product.Id} from '{oldName}' to '{requestedName}': target name already in use");
@@ -521,10 +539,19 @@ namespace HSMServer.Core.Cache
             {
                 if (requestedName is not null)
                 {
-                    var nameToRelease = product.DisplayName == requestedName ? oldName : requestedName;
+                    var renamed = product.DisplayName == requestedName;
+                    var nameToRelease = renamed ? oldName : requestedName;
 
                     lock (_productsByNameLock)
+                    {
                         _productsByName.TryRemove(new KeyValuePair<string, ProductModel>(nameToRelease, product));
+
+                        // A rename keeps the old name as a log name of the product (#2037): its stored lines carry it.
+                        // Claimed in the same step that frees it as a product name, so no other product can take it in
+                        // between; the product-logs model records it when it sees the rename.
+                        if (renamed)
+                            _logNameClaims.TryAdd(oldName, product.Id);
+                    }
                 }
             }
 
@@ -996,6 +1023,57 @@ namespace HSMServer.Core.Cache
         public bool TryGetProductByName(string name, out ProductModel product)
         {
             return _productsByName.TryGetValue(name, out product);
+        }
+
+        public Guid? GetNameHolder(string name)
+        {
+            if (name is null)
+                return null;
+
+            lock (_productsByNameLock)
+            {
+                if (_productsByName.TryGetValue(name, out var product))
+                    return product.Id;
+
+                return _logNameClaims.TryGetValue(name, out var holder) ? holder : null;
+            }
+        }
+
+        public bool TryClaimLogName(string name, Guid productId, out Guid holder)
+        {
+            ArgumentNullException.ThrowIfNull(name);
+
+            lock (_productsByNameLock)
+            {
+                if (_productsByName.TryGetValue(name, out var product) && product.Id != productId)
+                {
+                    holder = product.Id;
+                    return false;
+                }
+
+                if (_logNameClaims.TryGetValue(name, out holder) && holder != productId)
+                    return false;
+
+                _logNameClaims[name] = productId;
+                holder = productId;
+                return true;
+            }
+        }
+
+        public void ReleaseLogName(string name, Guid productId)
+        {
+            if (name is null)
+                return;
+
+            lock (_productsByNameLock)
+                if (_logNameClaims.TryGetValue(name, out var holder) && holder == productId)
+                    _logNameClaims.Remove(name);
+        }
+
+        public IReadOnlyDictionary<string, Guid> GetLogNameClaims()
+        {
+            lock (_productsByNameLock)
+                return new Dictionary<string, Guid>(_logNameClaims, StringComparer.Ordinal);
         }
 
         public bool TryGetProductNameById(Guid id, out string name)

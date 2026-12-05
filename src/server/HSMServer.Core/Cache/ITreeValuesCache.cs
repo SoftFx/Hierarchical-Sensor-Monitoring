@@ -58,6 +58,23 @@ namespace HSMServer.Core.Cache
         ProductModel GetProduct(Guid id);
         ProductModel GetProductByName(string name);
         bool TryGetProductByName(string name, out ProductModel product);
+
+        /// <summary>
+        /// The product that holds a name in the one namespace of root product names and log names (#2037), or null. A
+        /// name belongs to one product: its current name, a former name, or a log name an administrator attached.
+        /// </summary>
+        Guid? GetNameHolder(string name);
+
+        /// <summary>
+        /// Claims a log name for a root product, atomically with the product-name index: false (and the holder) when
+        /// another product holds the name. Claiming a name the product already holds succeeds.
+        /// </summary>
+        bool TryClaimLogName(string name, Guid productId, out Guid holder);
+
+        /// <summary>Releases a log name the product holds; nothing happens when another product holds it.</summary>
+        void ReleaseLogName(string name, Guid productId);
+
+        IReadOnlyDictionary<string, Guid> GetLogNameClaims();
         bool TryGetProductNameById(Guid id, out string name);
         List<ProductModel> GetProducts();
         List<ProductModel> GetAllNodes();

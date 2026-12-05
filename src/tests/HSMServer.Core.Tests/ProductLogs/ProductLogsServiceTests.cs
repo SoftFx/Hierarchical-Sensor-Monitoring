@@ -1,0 +1,849 @@
+using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
+using HSMServer.Core.Cache.UpdateEntities;
+using HSMServer.Core.Journal;
+using HSMServer.Core.Model;
+using HSMServer.Core.ProductLogs;
+using HSMServer.Core.ProductLogs.Vrl;
+using HSMServer.Core.TableOfChanges;
+using HSMServer.Core.Tests.Infrastructure;
+using HSMServer.Core.Tests.MonitoringCoreTests;
+using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
+using Moq;
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Xunit;
+
+namespace HSMServer.Core.Tests.ProductLogs
+{
+    public sealed class ProductLogsFixture : DatabaseFixture
+    {
+        protected override string DatabaseFolder => nameof(ProductLogsServiceTests);
+    }
+
+
+    /// <summary>
+    /// The log model of products (#2037) over a real cache and a real configuration database: one namespace of product
+    /// names and log names, the rename that keeps the old name, the names a deleted product leaves, the folder tenant, the
+    /// rule checks and the journal.
+    /// </summary>
+    public sealed class ProductLogsServiceTests : MonitoringCoreTestsBase<ProductLogsFixture>, IDisposable
+    {
+        private static readonly InitiatorInfo Admin = InitiatorInfo.AsUser("admin");
+
+        private readonly FailingDatabaseCore _database;
+        private readonly Mock<IJournalService> _journal = new();
+        private readonly ConcurrentQueue<JournalRecordModel> _records = new();
+        private readonly List<ProductLogsService> _services = [];
+
+
+        public ProductLogsServiceTests(ProductLogsFixture fixture, DatabaseRegisterFixture registerFixture)
+            : base(fixture, registerFixture, addTestProduct: false)
+        {
+            _database = new FailingDatabaseCore(_databaseCoreManager.DatabaseCore, _ => false);
+            _journal.Setup(j => j.AddRecord(It.IsAny<JournalRecordModel>())).Callback<JournalRecordModel>(_records.Enqueue);
+        }
+
+        public void Dispose()
+        {
+            foreach (var service in _services)
+                service.Dispose();
+        }
+
+
+        // === One namespace of names ===
+
+        [Fact]
+        public async Task AddLogName_TheNameOfAnotherProduct_IsRefused()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var b = await AddProductAsync();
+
+            var result = service.AddLogName(a.Id, b.DisplayName, null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+            Assert.Contains(b.DisplayName, result.Message);
+            Assert.Equal(b.Id, _valuesCache.GetNameHolder(b.DisplayName));
+        }
+
+        [Fact]
+        public async Task AddLogName_ALogNameOfAnotherProduct_IsRefused()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var b = await AddProductAsync();
+            var legacy = Unique("legacy");
+
+            Assert.True(service.AddLogName(a.Id, legacy, null, Admin).Success);
+
+            var result = service.AddLogName(b.Id, legacy, null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+            Assert.Equal(a.Id, _valuesCache.GetNameHolder(legacy));
+            Assert.DoesNotContain(service.GetProduct(b.Id).Value.Model.Names, n => n.Name == legacy);
+        }
+
+        [Fact]
+        public async Task AddProduct_WithANameHeldAsALogName_IsRefused()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var legacy = Unique("legacy");
+
+            Assert.True(service.AddLogName(a.Id, legacy, null, Admin).Success);
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => _valuesCache.AddProductAsync(legacy, Guid.Empty));
+
+            Assert.Contains("name already in use", error.Message);
+            Assert.Null(_valuesCache.GetProductByName(legacy));
+        }
+
+        [Fact]
+        public async Task Rename_ToALogNameOfAnotherProduct_IsRefused()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var b = await AddProductAsync();
+            var legacy = Unique("legacy");
+            var bName = b.DisplayName;
+
+            Assert.True(service.AddLogName(a.Id, legacy, null, Admin).Success);
+
+            var result = await RenameAsync(b, legacy);
+
+            Assert.False(result.IsOk);
+            Assert.Equal(bName, b.DisplayName);
+            Assert.Equal(a.Id, _valuesCache.GetNameHolder(legacy));
+        }
+
+        [Fact]
+        public async Task AddLogName_TheOwnName_IsRefused_AndRemovingIt_IsRefused()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+
+            Assert.Equal(ProductLogsOutcome.Invalid, service.AddLogName(a.Id, a.DisplayName, null, Admin).Outcome);
+            Assert.Equal(ProductLogsOutcome.Invalid, service.RemoveLogName(a.Id, a.DisplayName, null, Admin).Outcome);
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData(" padded")]
+        [InlineData("line\nbreak")]
+        public async Task AddLogName_AMalformedName_IsRefused(string name)
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+
+            Assert.Equal(ProductLogsOutcome.Invalid, service.AddLogName(a.Id, name, null, Admin).Outcome);
+        }
+
+        [Fact]
+        public async Task RemoveLogName_ReleasesTheName()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var legacy = Unique("legacy");
+
+            Assert.True(service.AddLogName(a.Id, legacy, null, Admin).Success);
+            Assert.True(service.RemoveLogName(a.Id, legacy, null, Admin).Success);
+
+            Assert.Null(_valuesCache.GetNameHolder(legacy));
+            Assert.NotNull(await _valuesCache.AddProductAsync(legacy, Guid.Empty));
+        }
+
+
+        // === A rename keeps the old name ===
+
+        [Fact]
+        public async Task Rename_KeepsTheOldName_AsALogNameOfTheProduct()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var oldName = a.DisplayName;
+            var newName = Unique("renamed");
+
+            Assert.True((await RenameAsync(a, newName)).IsOk);
+
+            var view = service.GetProduct(a.Id).Value;
+            var former = Assert.Single(view.Model.Names);
+
+            Assert.Equal(oldName, former.Name);
+            Assert.Equal(LogNameOrigin.FormerName, former.Origin);
+            Assert.Equal(LogTenant.Default, former.Tenant);
+            Assert.Equal(a.Id, _valuesCache.GetNameHolder(oldName));
+            Assert.Equal(a.Id, _valuesCache.GetNameHolder(newName));
+
+            // Stored, so it survives a restart.
+            var row = Assert.Single(_databaseCoreManager.DatabaseCore.GetAllProductLogs().Rows, r => r.ProductId == a.Id);
+            Assert.Equal(newName, row.LastSeenOwnName);
+            Assert.Contains(row.Names, n => n.Name == oldName);
+
+            // And no other product takes the old name.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => _valuesCache.AddProductAsync(oldName, Guid.Empty));
+            Assert.Contains(_records, r => r.Kind == JournalKinds.ProductLogs && r.NewValue.Contains(oldName));
+        }
+
+        [Fact]
+        public async Task Rename_BackToTheOwnFormerName_IsAllowed()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var first = a.DisplayName;
+            var second = Unique("renamed");
+
+            Assert.True((await RenameAsync(a, second)).IsOk);
+            Assert.True((await RenameAsync(a, first)).IsOk);
+
+            Assert.Equal(first, a.DisplayName);
+
+            var names = service.GetProduct(a.Id).Value.Model.Names.Select(n => n.Name).ToList();
+            Assert.Equal([second], names);
+            Assert.Equal(a.Id, _valuesCache.GetNameHolder(first));
+            Assert.Equal(a.Id, _valuesCache.GetNameHolder(second));
+        }
+
+        [Fact]
+        public async Task Load_ARenameMadeWhileTheModelDidNotRun_KeepsTheOldName()
+        {
+            var a = await AddProductAsync();
+            var oldName = Unique("before-downgrade");
+
+            // The row as the previous run left it; the product has been renamed since (on a server without the model).
+            _databaseCoreManager.DatabaseCore.PutProductLogs(new ProductLogsEntity { ProductId = a.Id, LastSeenOwnName = oldName, ProductType = null });
+
+            var service = CreateService();
+
+            var entry = Assert.Single(service.GetProduct(a.Id).Value.Model.Names);
+            Assert.Equal(oldName, entry.Name);
+            Assert.Equal(LogNameOrigin.FormerName, entry.Origin);
+            Assert.Equal(a.Id, _valuesCache.GetNameHolder(oldName));
+        }
+
+
+        // === The race between a product name and a log name ===
+
+        [Fact]
+        public async Task AProductCreateAndALogNameClaimOfOneName_ExactlyOneWins()
+        {
+            var service = CreateService();
+            var owner = await AddProductAsync();
+
+            for (var i = 0; i < 100; i++)
+            {
+                var name = Unique("race");
+                using var start = new ManualResetEventSlim();
+
+                var create = Task.Run(async () =>
+                {
+                    start.Wait();
+                    try
+                    {
+                        return await _valuesCache.AddProductAsync(name, Guid.Empty);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        return null;
+                    }
+                });
+
+                var claim = Task.Run(() =>
+                {
+                    start.Wait();
+                    return service.AddLogName(owner.Id, name, null, Admin);
+                });
+
+                start.Set();
+
+                var created = await create;
+                var claimed = await claim;
+
+                Assert.True(created is not null ^ claimed.Success,$"iteration {i}: product {(created is null ? "refused" : "created")}, claim {claimed.Outcome}");
+                Assert.Equal(created?.Id ?? owner.Id, _valuesCache.GetNameHolder(name));
+            }
+        }
+
+
+        // === A deleted product's names stay reserved ===
+
+        [Fact]
+        public async Task Delete_AProductWithLogs_LeavesItsNamesReserved_UntilReleased()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var name = a.DisplayName;
+            var legacy = Unique("legacy");
+
+            Assert.True(service.AddLogName(a.Id, legacy, null, Admin).Success);
+            await RemoveAsync(a);
+
+            var orphaned = service.GetLogNames(orphanedOnly: true);
+            Assert.Contains(orphaned, n => n.Name == name && n.Orphaned);
+            Assert.Contains(orphaned, n => n.Name == legacy && n.Orphaned);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => _valuesCache.AddProductAsync(name, Guid.Empty));
+            Assert.Equal(ProductLogsOutcome.Conflict, service.AddLogName((await AddProductAsync()).Id, legacy, null, Admin).Outcome);
+
+            var released = service.ReleaseOrphanedNames(a.Id, Admin);
+
+            Assert.True(released.Success);
+            Assert.Null(_valuesCache.GetNameHolder(name));
+            Assert.NotNull(await _valuesCache.AddProductAsync(name, Guid.Empty));
+        }
+
+        [Fact]
+        public async Task Delete_AProductWithoutLogs_FreesItsName()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var name = a.DisplayName;
+
+            await RemoveAsync(a);
+
+            Assert.Null(_valuesCache.GetNameHolder(name));
+            Assert.Empty(service.GetLogNames(orphanedOnly: true));
+        }
+
+
+        // === Folder tenant ===
+
+        [Fact]
+        public async Task FolderTenant_CannotChange_OnceAProductOfTheFolderHasLogs()
+        {
+            var service = CreateService();
+            var folder = Guid.NewGuid();
+            var a = await AddProductAsync(folder);
+
+            Assert.True(service.SetFolderTenant(folder, new LogTenant(1, 2), Admin).Success);
+            Assert.Equal(new LogTenant(1, 2), service.GetProduct(a.Id).Value.Tenant);
+
+            CreateType(service, "gateway");
+            Assert.True(service.SetProductType(a.Id, "gateway", Admin).Success);
+
+            var refused = service.SetFolderTenant(folder, LogTenant.Default, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, refused.Outcome);
+            Assert.Equal(new LogTenant(1, 2), service.GetFolderTenant(folder));
+        }
+
+        [Fact]
+        public async Task FolderMove_OfAProductWithLogs_KeepsTheOldTenant()
+        {
+            var service = CreateService();
+            var other = Guid.NewGuid();
+            var a = await AddProductAsync();
+
+            Assert.True(service.SetFolderTenant(other, new LogTenant(5, 0), Admin).Success);
+            CreateType(service, "backend");
+            Assert.True(service.SetProductType(a.Id, "backend", Admin).Success);
+
+            var moved = await _valuesCache.UpdateProductAsync(new ProductUpdate { Id = a.Id, FolderId = other, Initiator = Admin }, default);
+            Assert.True(moved.IsOk, moved.Error);
+
+            var view = service.GetProduct(a.Id).Value;
+            Assert.Equal(new LogTenant(5, 0), view.Tenant);
+            Assert.Contains(view.Model.Names, n => n.Name == a.DisplayName && n.Tenant == LogTenant.Default && n.Origin == LogNameOrigin.FormerTenant);
+        }
+
+
+        // === Types, sources and rules ===
+
+        [Fact]
+        public async Task SetTypeRules_ARuleThatSetsAStampedField_IsRefused_AndThePreviousRulesStay()
+        {
+            var service = CreateService();
+            var type = CreateType(service, "gateway");
+
+            var good = new LogTypeRules { ParsingRules = [Rule(new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "module", Value = "api" })] };
+            Assert.True(service.SetTypeRules("gateway", good, null, Admin).Success);
+            var revision = service.GetProductType("gateway").Value.Revision;
+
+            foreach (var stamped in new[] { "product", "product_type", "host", "application", "log" })
+            {
+                var bad = new LogTypeRules { ParsingRules = [Rule(new LogRuleStep { Kind = LogRuleStepKind.Set, Field = stamped, Value = "evil" })] };
+                var result = service.SetTypeRules("gateway", bad, null, Admin);
+
+                Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+                Assert.Contains("parsingRules[0].steps[0].field", result.Errors.Keys);
+            }
+
+            var regexGroup = new LogTypeRules
+            {
+                ParsingRules = [Rule(new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = "^(?P<product>\\w+) (?P<level>\\w+)" })],
+            };
+            Assert.Contains("parsingRules[0].steps[0].pattern", service.SetTypeRules("gateway", regexGroup, null, Admin).Errors.Keys);
+
+            var rename = new LogTypeRules { ParsingRules = [Rule(new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "svc", Field = "application" })] };
+            Assert.Contains("parsingRules[0].steps[0].field", service.SetTypeRules("gateway", rename, null, Admin).Errors.Keys);
+
+            var after = service.GetProductType("gateway").Value;
+            Assert.Equal(revision, after.Revision);
+            Assert.Equal("module", Assert.Single(Assert.Single(after.ParsingRules).Steps).Field);
+        }
+
+        [Fact]
+        public async Task TheRuleSetOfAProduct_HoldsTheMaskingOfAllTypes_AndOnlyItsOwnType()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var untyped = await AddProductAsync();
+
+            CreateType(service, "gateway");
+            CreateType(service, "backend");
+            Assert.True(service.SetProductType(a.Id, "gateway", Admin).Success);
+            Assert.True(service.SetGlobalMasking([new LogMaskingRule { Kind = LogMaskingKind.FixTags, Tags = [554] }], Admin).Success);
+
+            var rules = service.GetRuleSet(a.Id).Value;
+
+            Assert.Equal("gateway", Assert.Single(rules.Types).Name);
+            Assert.Single(rules.GlobalMasking);
+
+            Assert.Empty(service.GetRuleSet(untyped.Id).Value.Types);
+            Assert.Single(service.GetRuleSet(untyped.Id).Value.GlobalMasking);
+            Assert.Equal(ProductLogsOutcome.NotFound, service.GetRuleSet(Guid.NewGuid()).Outcome);
+        }
+
+        [Fact]
+        public async Task TheRuleSetOfAProduct_IsNotGiven_WhileARowItComesFromCannotBeRead()
+        {
+            var a = await AddProductAsync();
+            var typeName = "gone-" + Guid.NewGuid().ToString("N")[..8];
+
+            var first = CreateService();
+            CreateType(first, typeName);
+            Assert.True(first.SetProductType(a.Id, typeName, Admin).Success);
+            first.Dispose();
+            _services.Remove(first);
+
+            // The type's row is lost: a host configuration without its masking rules is not generated.
+            _databaseCoreManager.DatabaseCore.RemoveLogProductType(typeName);
+            var second = CreateService();
+            Assert.Equal(ProductLogsOutcome.Conflict, second.GetRuleSet(a.Id).Outcome);
+            second.Dispose();
+            _services.Remove(second);
+
+            // The masking rules of all types cannot be read: no product gets its rules.
+            var untyped = await AddProductAsync();
+            _database.ShouldFailProductLogsOp = op => op == nameof(FailingDatabaseCore.GetLogSettings);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, CreateService().GetRuleSet(untyped.Id).Outcome);
+        }
+
+        // === A row that failed to read or parse is never replaced or deleted ===
+
+        [Fact]
+        public void UnreadableMaskingRulesOfAllTypes_AreNotOverwritten_AndTheConflictNamesTheRow()
+        {
+            var stored = new LogMaskingRule { Kind = LogMaskingKind.JsonKeys, Keys = ["password"] };
+            Assert.True(CreateService().SetGlobalMasking([stored], Admin).Success);
+            var before = JsonSerializer.Serialize(_databaseCoreManager.DatabaseCore.GetLogSettings());
+
+            _database.ShouldFailProductLogsOp = op => op == nameof(FailingDatabaseCore.GetLogSettings);
+            var service = CreateService();
+            _database.ShouldFailProductLogsOp = null;
+
+            Assert.Contains("LogSettings_", service.UnreadableRows);
+
+            var result = service.SetGlobalMasking([new LogMaskingRule { Kind = LogMaskingKind.JsonKeys, Keys = ["secret"] }], Admin);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+            Assert.Contains("LogSettings_", result.Message);
+            Assert.Equal(before, JsonSerializer.Serialize(_databaseCoreManager.DatabaseCore.GetLogSettings()));
+        }
+
+        [Fact]
+        public void AFolderTenantThatDoesNotParse_IsUnreadable_AndIsNeitherReplacedNorRemoved()
+        {
+            var folder = Guid.NewGuid();
+            var key = "FolderLogTenant_" + folder;
+            _databaseCoreManager.DatabaseCore.PutFolderLogTenant(new FolderLogTenantEntity { FolderId = folder, Tenant = "not a tenant" });
+
+            var service = CreateService();
+
+            Assert.Contains(key, service.UnreadableRows);
+            Assert.True(service.IsRowUnreadable(key));
+
+            foreach (var tenant in new LogTenant?[] { new LogTenant(3, 7), null })
+            {
+                var result = service.SetFolderTenant(folder, tenant, Admin);
+
+                Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+                Assert.Contains(key, result.Message);
+            }
+
+            Assert.Equal("not a tenant", Assert.Single(_databaseCoreManager.DatabaseCore.GetAllFolderLogTenants().Rows, r => r.FolderId == folder).Tenant);
+            Assert.Empty(_records);
+        }
+
+        [Fact]
+        public void AnUnreadableFolderTenant_IsNotReplaced()
+        {
+            var folder = Guid.NewGuid();
+            var key = "FolderLogTenant_" + folder;
+            Assert.True(CreateService().SetFolderTenant(folder, new LogTenant(3, 7), Admin).Success);
+            _database.UnreadableProductLogsKeys.Add(key);
+
+            var service = CreateService();
+            var result = service.SetFolderTenant(folder, new LogTenant(4, 4), Admin);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+            Assert.Contains(key, result.Message);
+            Assert.Equal("3:7", Assert.Single(_databaseCoreManager.DatabaseCore.GetAllFolderLogTenants().Rows, r => r.FolderId == folder).Tenant);
+        }
+
+        [Fact]
+        public void AnUnreadableProductType_IsNeitherReplacedNorRemoved_AndReadsAsUnreadable()
+        {
+            var name = "broken-" + Guid.NewGuid().ToString("N")[..8];
+            var key = "LogProductType_" + name;
+            CreateType(CreateService(), name);
+            _database.UnreadableProductLogsKeys.Add(key);
+
+            var service = CreateService();
+
+            var outcomes = new[]
+            {
+                service.GetProductType(name),
+                service.CreateType(name, null, Admin),
+                service.UpdateTypeDescription(name, "changed", Admin),
+                service.SetTypeSources(name, [], Admin),
+                service.SetTypeRules(name, new LogTypeRules(), null, Admin),
+                service.DeleteType(name, Admin),
+            };
+
+            Assert.All(outcomes, result =>
+            {
+                Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+                Assert.Contains(key, result.Message);
+            });
+            Assert.Contains(_databaseCoreManager.DatabaseCore.GetAllLogProductTypes().Rows, r => r.Name == name);
+        }
+
+        [Fact]
+        public async Task AnUnreadableProductRow_IsNotReplaced_AndTheViewNamesIt()
+        {
+            var a = await AddProductAsync();
+            var key = "ProductLogs_" + a.Id;
+            Assert.True(CreateService().AddLogName(a.Id, Unique("legacy"), null, Admin).Success);
+            var before = JsonSerializer.Serialize(_databaseCoreManager.DatabaseCore.GetAllProductLogs().Rows.Single(r => r.ProductId == a.Id));
+            _database.UnreadableProductLogsKeys.Add(key);
+
+            var service = CreateService();
+
+            Assert.Contains(key, service.GetProduct(a.Id).Value.UnreadableRows);
+
+            var result = service.AddLogName(a.Id, Unique("other"), null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+            Assert.Contains(key, result.Message);
+            Assert.Equal(before, JsonSerializer.Serialize(_databaseCoreManager.DatabaseCore.GetAllProductLogs().Rows.Single(r => r.ProductId == a.Id)));
+        }
+
+        [Fact]
+        public void SetTypeRules_AStaleRevision_IsAConflict()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+
+            var rules = new LogTypeRules { ClassRoutes = [new LogClassRoute("*", "audit", "long")] };
+
+            Assert.Equal(ProductLogsOutcome.Conflict, service.SetTypeRules("gateway", rules, expectedRevision: 99, Admin).Outcome);
+            Assert.True(service.SetTypeRules("gateway", rules, expectedRevision: 1, Admin).Success);
+        }
+
+        // === The budget of what one host runs: the masking of all types and one product type ===
+
+        private static LogMaskingRule[] RegexMasking(int count, string pattern) =>
+            [.. Enumerable.Range(0, count).Select(i => new LogMaskingRule { Kind = LogMaskingKind.Regex, Pattern = pattern + "|q" + i, Replacement = "x" })];
+
+        [Fact]
+        public void SetTypeRules_MoreRegularExpressionsThanAHostMayRun_AreRefused()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+
+            Assert.True(service.SetGlobalMasking(RegexMasking(10, "a"), Admin).Success);
+
+            var many = new LogTypeRules { MaskingRules = RegexMasking(ProductLogsValidator.MaxHostRegexes - 9, "b") };
+            var result = service.SetTypeRules("gateway", many, null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("rules", result.Errors.Keys);
+            Assert.Empty(service.GetProductType("gateway").Value.MaskingRules);
+
+            Assert.True(service.SetTypeRules("gateway", many with { MaskingRules = RegexMasking(ProductLogsValidator.MaxHostRegexes - 10, "b") }, null, Admin).Success);
+        }
+
+        [Fact]
+        public void SetGlobalMasking_ThatPutsAHostOfAnyTypeOverTheBudget_IsRefused()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+            CreateType(service, "backend");
+
+            Assert.True(service.SetTypeRules("backend", new LogTypeRules { MaskingRules = RegexMasking(40, "b") }, null, Admin).Success);
+
+            var result = service.SetGlobalMasking(RegexMasking(ProductLogsValidator.MaxHostRegexes - 39, "a"), Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("backend", string.Join(" ", result.Errors["maskingRules"]));
+            Assert.Empty(service.GetGlobalMasking().Rules);
+        }
+
+        [Fact]
+        public void SetTypeRules_MorePatternTextThanAHostMayRun_IsRefused()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+
+            var count = ProductLogsValidator.MaxHostPatternCharacters / ProductLogsValidator.MaxPatternLength + 1;
+            var result = service.SetTypeRules("gateway", new LogTypeRules { MaskingRules = RegexMasking(count, new string('a', ProductLogsValidator.MaxPatternLength - 10)) }, null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("rules", result.Errors.Keys);
+        }
+
+        [Fact]
+        public void SetTypeRules_MoreUnicodeClassCopiesThanAHostMayRun_AreRefused()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+
+            var count = ProductLogsValidator.MaxHostUnicodeWeight / LogRegexBudget.MaxUnicodeClassRepetition + 1;
+            var result = service.SetTypeRules("gateway", new LogTypeRules { MaskingRules = RegexMasking(count, @"\w{16}") }, null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("rules", result.Errors.Keys);
+        }
+
+        private static LogTypeRules LookupOf(int length) => new()
+        {
+            ParsingRules =
+            [
+                Rule(new LogRuleStep
+                {
+                    Kind = LogRuleStepKind.Set, Field = "looked", Source = "message",
+                    Table = Enumerable.Range(0, ProductLogsValidator.MaxTableEntries).ToDictionary(i => "k" + i, i => new string('v', length)),
+                }),
+            ],
+        };
+
+        [Fact]
+        public void SetTypeRules_ThatMakeTheHostRulesLargerThanTheCap_AreRefused()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+
+            var result = service.SetTypeRules("gateway", LookupOf(300), null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("rules", result.Errors.Keys);
+            Assert.Empty(service.GetProductType("gateway").Value.ParsingRules);
+        }
+
+        [Fact]
+        public void SetGlobalMasking_ThatMakesTheHostRulesOfATypeLargerThanTheCap_IsRefused()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+
+            // A lookup that brings the type 4 KiB short of the cap, and one JSON-key rule well within the regex budget
+            // that weighs more than those 4 KiB.
+            static int SizeOf(int length) => Encoding.UTF8.GetByteCount(LogVrlGenerator.ToTransforms(LogVrlGenerator.All(
+                new LogRuleSet([], [new LogProductType { Name = "gateway", ParsingRules = LookupOf(length).ParsingRules }]), "in")).ToJsonString());
+
+            var perCharacter = SizeOf(151) - SizeOf(150);
+            var length = 150 + (ProductLogsValidator.MaxHostRulesBytes - 4096 - SizeOf(150)) / perCharacter;
+
+            Assert.True(service.SetTypeRules("gateway", LookupOf(length), null, Admin).Success);
+
+            var masking = new List<LogMaskingRule>
+            {
+                new() { Kind = LogMaskingKind.JsonKeys, Keys = [.. Enumerable.Range(0, ProductLogsValidator.MaxListItems).Select(k => $"key{k}" + new string('k', 12))] },
+            };
+
+            var result = service.SetGlobalMasking(masking, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("gateway", string.Join(" ", result.Errors["maskingRules"]));
+            Assert.Contains("KiB", string.Join(" ", result.Errors["maskingRules"]));
+            Assert.Empty(service.GetGlobalMasking().Rules);
+        }
+
+        [Fact]
+        public void SetTypeRules_ThatTheDatabaseRefuses_ChangeNothing()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+
+            _database.ShouldFailProductLogsOp = op => op == nameof(FailingDatabaseCore.PutLogProductType);
+
+            var result = service.SetTypeRules("gateway", new LogTypeRules { DefaultClass = "long" }, null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+            Assert.Null(service.GetProductType("gateway").Value.DefaultClass);
+        }
+
+        [Fact]
+        public async Task Sources_AWindowsChannelInTwoSourcesInEffect_IsRefused()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            CreateType(service, "gateway");
+
+            Assert.True(service.SetTypeSources("gateway", [EventLog("type-events", "Application", "System")], Admin).Success);
+            Assert.True(service.SetProductType(a.Id, "gateway", Admin).Success);
+
+            var own = service.SetProductSources(a.Id, [EventLog(null, "application")], [], Admin);
+            Assert.Equal(ProductLogsOutcome.Invalid, own.Outcome);
+
+            // Switching the type's source off for the product frees the channel.
+            Assert.True(service.SetProductSources(a.Id, [EventLog(null, "Application")], ["type-events"], Admin).Success);
+
+            var view = service.GetProduct(a.Id).Value;
+            Assert.DoesNotContain(view.EffectiveSources, s => s.Source.Id == "type-events");
+            Assert.Contains(view.EffectiveSources, s => s.Source.Id == LogSource.ConventionRootId && s.Implicit);
+        }
+
+        [Fact]
+        public async Task Sources_AFolderSource_NeedsAnAbsolutePathMasksAndNames()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+
+            var result = service.SetProductSources(a.Id, [new LogSource { Kind = LogSourceKind.Folder, Path = "relative\\logs" }], [], Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("sources[0].path", result.Errors.Keys);
+            Assert.Contains("sources[0].include", result.Errors.Keys);
+            Assert.Contains("sources[0].application", result.Errors.Keys);
+
+            var ok = service.SetProductSources(a.Id,
+                [new LogSource { Kind = LogSourceKind.Folder, Path = "C:\\HSM\\Logs", Include = ["*.log", "Archives/*.txt"], Application = "hsm", Log = "server" }], [], Admin);
+
+            Assert.True(ok.Success);
+            Assert.False(Assert.Single(ok.Value.Model.Sources).DeleteUploaded);
+
+            var config = service.GetAgentLogConfig(a.Id);
+            Assert.Contains(config.Sources, s => s.Source.Path == "C:\\HSM\\Logs");
+            Assert.NotNull(config.Revision);
+        }
+
+        [Fact]
+        public async Task DeleteType_InUse_IsRefused()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            CreateType(service, "gateway");
+            Assert.True(service.SetProductType(a.Id, "gateway", Admin).Success);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, service.DeleteType("gateway", Admin).Outcome);
+            Assert.True(service.SetProductType(a.Id, null, Admin).Success);
+            Assert.True(service.DeleteType("gateway", Admin).Success);
+        }
+
+        [Fact]
+        public async Task Changes_AreJournaled_AsProductLogs_AndTheProductRowIsUntouched()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var productRow = JsonSerializer.Serialize(_databaseCoreManager.DatabaseCore.GetProduct(a.Id.ToString()));
+
+            CreateType(service, "gateway");
+            Assert.True(service.SetProductType(a.Id, "gateway", Admin).Success);
+            Assert.True(service.AddLogName(a.Id, Unique("legacy"), new LogTenant(0, 1), Admin).Success);
+            Assert.True(service.SetGlobalMasking([new LogMaskingRule { Kind = LogMaskingKind.FixTags, Tags = [554, 925] }], Admin).Success);
+
+            Assert.All(_records, r => Assert.Equal(JournalKinds.ProductLogs, r.Kind));
+            Assert.Contains(_records, r => r.PropertyName == "Product type" && r.NewValue == "gateway" && r.ProductId == a.Id.ToString());
+            Assert.Contains(_records, r => r.PropertyName == "Log name" && r.NewValue.Contains("tenant 0:1"));
+            Assert.Contains(_records, r => r.PropertyName == "Masking rules of all types");
+            Assert.All(_records, r => Assert.Equal(Admin.ToString(), r.Initiator));
+
+            // The model is stored in rows of its own: the product's row (which a previous server version rewrites) is as it was.
+            Assert.Equal(productRow, JsonSerializer.Serialize(_databaseCoreManager.DatabaseCore.GetProduct(a.Id.ToString())));
+        }
+
+        [Fact]
+        public async Task AStoreName_EqualToAProduct_IsAttachedByItself_TheRestAreListed()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var unknown = Unique("windows-events");
+            var store = new FakeStore(new LogTenant(0, 1), (a.DisplayName, 10), (unknown, 3));
+
+            var states = await service.AttachStoreNamesAsync(store, TimeSpan.FromDays(1), default);
+
+            var mine = Assert.Single(states, s => s.Name == a.DisplayName);
+            Assert.Equal(a.Id, mine.ProductId);
+            Assert.True(mine.AttachedNow);
+            Assert.Null(Assert.Single(states, s => s.Name == unknown).ProductId);
+
+            Assert.Contains(service.GetProduct(a.Id).Value.Model.Names, n => n.Name == a.DisplayName && n.Tenant == new LogTenant(0, 1) && n.Origin == LogNameOrigin.Store);
+
+            // A second pass attaches nothing new.
+            Assert.DoesNotContain(await service.AttachStoreNamesAsync(store, TimeSpan.FromDays(1), default), s => s.AttachedNow);
+        }
+
+
+        private ProductLogsService CreateService()
+        {
+            var service = new ProductLogsService(_database, _valuesCache, _journal.Object, new UnconfiguredLogStore());
+            _services.Add(service);
+            return service;
+        }
+
+        private static LogProductType CreateType(ProductLogsService service, string name)
+        {
+            var result = service.CreateType(name, null, Admin);
+            Assert.True(result.Success, result.Message);
+            return result.Value;
+        }
+
+        private static LogParsingRule Rule(params LogRuleStep[] steps) => new() { Steps = steps };
+
+        private static LogSource EventLog(string id, params string[] channels) =>
+            new() { Id = id, Kind = LogSourceKind.WindowsEventLog, Channels = channels, Application = "windows", Log = "events" };
+
+        private async Task<ProductModel> AddProductAsync(Guid? folder = null)
+        {
+            var product = await _valuesCache.AddProductAsync(Unique("product"), Guid.Empty);
+
+            if (folder is not null)
+            {
+                var result = await _valuesCache.UpdateProductAsync(new ProductUpdate { Id = product.Id, FolderId = folder, Initiator = Admin }, default);
+                Assert.True(result.IsOk, result.Error);
+            }
+
+            return product;
+        }
+
+        private Task<HSMCommon.TaskResult.TaskResult> RenameAsync(ProductModel product, string name) =>
+            _valuesCache.UpdateProductAsync(new ProductUpdate { Id = product.Id, Name = name, Initiator = Admin }, default);
+
+        private async Task RemoveAsync(ProductModel product)
+        {
+            await _valuesCache.RemoveProductAsync(product.Id, Admin);
+            Assert.Null(_valuesCache.GetProduct(product.Id));
+        }
+
+        private static string Unique(string prefix) => $"{prefix}_{Guid.NewGuid():N}";
+
+
+        private sealed class FakeStore(LogTenant tenant, params (string Name, long Lines)[] values) : ILogStoreNameSource
+        {
+            public bool IsConfigured => true;
+
+            public IReadOnlyList<LogTenant> Tenants => [tenant];
+
+            public Task<IReadOnlyList<StoreNameValue>> GetNameValuesAsync(LogTenant asked, TimeSpan window, CancellationToken token) =>
+                Task.FromResult<IReadOnlyList<StoreNameValue>>(asked == tenant ? [.. values.Select(v => new StoreNameValue(v.Name, v.Lines))] : []);
+        }
+    }
+}

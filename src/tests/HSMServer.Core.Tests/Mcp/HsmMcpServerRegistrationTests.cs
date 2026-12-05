@@ -35,11 +35,13 @@ namespace HSMServer.Core.Tests.Mcp
 
             Assert.Equal(
             [
+                "add_product_log_name",
                 "create_access_key",
                 "create_alert_schedule",
                 "create_alert_template",
                 "create_chat",
                 "create_chat_telegram_invitation",
+                "create_log_product_type",
                 "create_product",
                 "create_sensor_policy",
                 "create_sensor_ttl_policy",
@@ -47,6 +49,7 @@ namespace HSMServer.Core.Tests.Mcp
                 "delete_alert_schedule",
                 "delete_alert_template",
                 "delete_chat",
+                "delete_log_product_type",
                 "delete_sensor",
                 "delete_sensor_policy",
                 "delete_sensor_ttl_policy",
@@ -57,9 +60,14 @@ namespace HSMServer.Core.Tests.Mcp
                 "get_chat",
                 "get_chat_setup_guide",
                 "get_folder",
+                "get_folder_log_tenant",
                 "get_journal_record",
                 "get_large_file",
+                "get_log_masking_rules",
+                "get_log_product_type",
                 "get_node",
+                "get_product_log_host_rules",
+                "get_product_logs",
                 "get_sensor",
                 "get_sensor_history",
                 "get_telegram_bot",
@@ -69,19 +77,31 @@ namespace HSMServer.Core.Tests.Mcp
                 "list_chats",
                 "list_folders",
                 "list_journal_records",
+                "list_log_names",
+                "list_log_product_types",
                 "list_products",
                 "list_sensor_policies",
                 "list_sensor_ttl_policies",
+                "list_store_log_names",
                 "move_sensors",
                 "mute_sensor",
+                "release_orphaned_log_names",
+                "remove_product_log_name",
                 "remove_sensor_alias",
                 "rollback_journal_record",
                 "send_chat_test_message",
+                "set_folder_log_tenant",
+                "set_log_masking_rules",
+                "set_log_product_type_rules",
+                "set_log_product_type_sources",
+                "set_product_log_sources",
+                "set_product_log_type",
                 "unmute_sensor",
                 "update_access_key",
                 "update_alert_schedule",
                 "update_alert_template",
                 "update_chat",
+                "update_log_product_type",
                 "update_sensor_policy",
                 "update_sensor_ttl_policy",
                 "update_telegram_bot",
@@ -148,7 +168,7 @@ namespace HSMServer.Core.Tests.Mcp
 
             var tools = provider.GetRequiredService<IEnumerable<McpServerTool>>().ToList();
 
-            Assert.Equal(50, tools.Count);
+            Assert.Equal(70, tools.Count);
             Assert.All(tools, tool =>
             {
                 var schema = tool.ProtocolTool.OutputSchema;

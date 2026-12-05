@@ -612,7 +612,7 @@
             <param name="author">Author substring filter (case-insensitive).</param>
             <param name="fromUtc">Recorded at or after (UTC ISO 8601; default now - 30 days).</param>
             <param name="toUtc">Recorded at or before (UTC ISO 8601).</param>
-            <param name="kind">Entity kind: sensorDataPolicies, sensorTtlPolicies, productTtlPolicies, alertTemplate, alertSchedule, nodeSettings, treeCrud, folder, chat, serverSettings or other.</param>
+            <param name="kind">Entity kind: sensorDataPolicies, sensorTtlPolicies, productTtlPolicies, alertTemplate, alertSchedule, nodeSettings, treeCrud, folder, chat, serverSettings, productLogs or other.</param>
             <param name="productId">Only records of this root product.</param>
             <param name="entityId">Only records keyed by this entity id.</param>
             <param name="limit">Page size, 1..200 (default 100).</param>
@@ -728,6 +728,110 @@
         </member>
         <member name="M:HSMServer.Controllers.ProductController.UpdateSensorGroups(HSMServer.Model.ViewModel.SensorGroupsRequest)">
             <summary>Update which sensor groups agents under this product should collect (#1198).</summary>
+        </member>
+        <member name="T:HSMServer.Controllers.ProductLogsApiController">
+            <summary>
+            Product logs (#2037): the log names, sources and product type of a product, the product types with their masking,
+            parsing and class-routing rules, the masking rules of all types, the log tenant of a folder, and the names found
+            in the log store. HSM configures Vector on the hosts from these; no log line passes through HSM. Administrators
+            only, on every action; every change is recorded in the journal (kind productLogs).
+            </summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.GetProductLogs(System.Guid)">
+            <summary>
+            The log model of a root product: its product type, its log names (its own name first, then the names it was
+            given or kept from a rename), its own log sources and the sources its hosts read in effect. Administrators only.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.SetProductLogType(System.Guid,HSMServer.Model.ManagementApi.ProductLogs.SetProductLogTypeRequestDto)">
+            <summary>
+            Sets the product type of a product (null or empty: none): its hosts then read the type's sources and run its
+            rules. Administrators only.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.AddLogName(System.Guid,HSMServer.Model.ManagementApi.ProductLogs.AddLogNameRequestDto)">
+            <summary>
+            Adds a log name to a product: lines stored under that name (in the given tenant, or the folder's) belong to it.
+            A name is one product's only; another product's name or log name answers 409. Administrators only.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.RemoveLogName(System.Guid,System.String,System.String)">
+            <summary>
+            Removes a log name of a product (in every tenant when none is given); the product's own name stays.
+            Administrators only.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.SetProductLogSources(System.Guid,HSMServer.Model.ManagementApi.ProductLogs.SetProductLogSourcesRequestDto)">
+            <summary>
+            Replaces the product's own log sources and the ids of its type's sources it does not read. A Windows Event Log
+            channel may be in one source of the product only. Administrators only.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.GetProductLogHostRules(System.Guid)">
+            <summary>
+            The transforms of the host Vector configuration the product's rules make (masking first, then parsing, then
+            the class routes), with their revision. Administrators only.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.GetLogNames(System.Boolean)">
+            <summary>
+            Every log name: each product's own name, the names products were given or kept, and the names deleted products
+            left (orphaned=true lists only those). Administrators only.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.ReleaseOrphanedLogNames(System.Guid)">
+            <summary>
+            Releases the log names a deleted product left: another product may take them afterwards. Administrators only.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.GetStoreLogNames">
+            <summary>
+            The values of the name field the last hourly listing of the log store found, each with the product it belongs
+            to (none: attach it by adding it as a log name). Empty while no store is configured. Administrators only.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.GetLogMaskingRules">
+            <summary>The masking rules of all product types: they run on every host first. Administrators only.</summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.SetLogMaskingRules(HSMServer.Model.ManagementApi.ProductLogs.SetLogMaskingRulesRequestDto)">
+            <summary>Replaces the masking rules of all product types. Administrators only.</summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.GetLogProductTypes">
+            <summary>The product types. Administrators only.</summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.GetLogProductType(System.String)">
+            <summary>A product type with its sources and rules, and the products of the type. Administrators only.</summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.CreateLogProductType(HSMServer.Model.ManagementApi.ProductLogs.CreateLogProductTypeRequestDto)">
+            <summary>
+            Creates a product type: a name of lower-case letters, digits, '-' and '_', and a description. Administrators only.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.UpdateLogProductType(System.String,HSMServer.Model.ManagementApi.ProductLogs.UpdateLogProductTypeRequestDto)">
+            <summary>Changes the description of a product type. Administrators only.</summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.DeleteLogProductType(System.String)">
+            <summary>Deletes a product type no product has. Administrators only.</summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.SetLogProductTypeSources(System.String,HSMServer.Model.ManagementApi.ProductLogs.SetLogProductTypeSourcesRequestDto)">
+            <summary>Replaces the log sources every product of the type reads. Administrators only.</summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.SetLogProductTypeRules(System.String,HSMServer.Model.ManagementApi.ProductLogs.SetLogProductTypeRulesRequestDto)">
+            <summary>
+            Replaces the rules of a product type as a whole: masking rules, parsing rules, class routes and the default
+            class. No rule may write a field the host configuration sets (product, product_type, host, application, log)
+            or a reserved one; a refused set leaves the previous one in force. Pass expectedRevision to refuse a change
+            made over a newer one (409). Administrators only.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.GetFolderLogTenant(System.Guid)">
+            <summary>The log tenant of a folder's products (AccountID:ProjectID). Administrators only.</summary>
+        </member>
+        <member name="M:HSMServer.Controllers.ProductLogsApiController.SetFolderLogTenant(System.Guid,HSMServer.Model.ManagementApi.ProductLogs.SetFolderLogTenantRequestDto)">
+            <summary>
+            Sets the log tenant of a folder's products (null or empty: the shared default). Refused (409) once a product of
+            the folder has logs in use: stored lines cannot move to another tenant. Administrators only.
+            </summary>
         </member>
         <member name="T:HSMServer.Controllers.ProductPoliciesApiController">
             <summary>
@@ -1822,6 +1926,12 @@
             (<see cref="T:HSMServer.Model.ManagementApi.Alerts.AlertReadService"/> for the reads,
             <see cref="T:HSMServer.Model.ManagementApi.Alerts.PolicyAdministrationService"/> (#1500) for the writes), the
             same engines the REST policy controllers run on.
+            </summary>
+        </member>
+        <member name="T:HSMServer.Mcp.ProductLogsMcpTools">
+            <summary>
+            The product-logs tools of the MCP surface (#2037): a thin rendering of
+            <see cref="T:HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService"/>, the engine the REST controller runs. Administrators only.
             </summary>
         </member>
         <member name="T:HSMServer.Mcp.ProductsMcpTools">
@@ -4758,6 +4868,68 @@
             rather than object so the published schema is a string-keyed map (values
             serialize by runtime type — the union is published explicitly by
             ManagementApiErrorDetailsSchemaFilter); the three fields are always present.
+            </summary>
+        </member>
+        <member name="T:HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService">
+            <summary>
+            The product-logs surface of the management API (#2037): log names, sources and product type of a product, product
+            types with their rules, the masking rules of all types, folder tenants, the names found in the store, and the
+            transforms a product's rules make for its hosts. Administrators only, reads included: the server-settings rule
+            (a read-only token of an administrator may read). Transport-agnostic: the REST controller and the MCP tools both
+            call it and get the area's envelopes back. Every change is journaled by <see cref="T:HSMServer.Core.ProductLogs.ProductLogsService"/>.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService.GetHostRules(System.Guid,System.Security.Claims.ClaimsPrincipal)">
+            <summary>The transforms the product's rules make for its hosts, as step 3 puts them into a host configuration.</summary>
+        </member>
+        <member name="T:HSMServer.Model.ManagementApi.ProductLogs.ProductLogsDtoMapper">
+            <summary>
+            The model of product logs to its wire shapes and back (#2037). A kind the model does not know is an error under
+            the item-indexed key of its field (<c>sources[1].kind</c>), collected with the others of the request.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Model.ManagementApi.ProductLogs.ProductLogsDtoMapper.TryParseTenant(System.String,System.Nullable{HSMServer.Core.ProductLogs.LogTenant}@)">
+            <summary>A tenant written "AccountID:ProjectID"; null or empty is no tenant. False: not a tenant.</summary>
+        </member>
+        <member name="T:HSMServer.Model.ManagementApi.ProductLogs.ProductLogsDtoMapper.Errors">
+            <summary>Field-keyed messages of one request, in the area's details shape.</summary>
+        </member>
+        <member name="T:HSMServer.Model.ManagementApi.ProductLogs.ProductLogsDto">
+            <summary>The log model of a product as it is in effect.</summary>
+        </member>
+        <member name="T:HSMServer.Model.ManagementApi.ProductLogs.LogSourceDto">
+            <summary>One thing a host reads logs from. The kind decides which of the kind-specific fields apply.</summary>
+        </member>
+        <member name="T:HSMServer.Model.ManagementApi.ProductLogs.LogProductTypeDto">
+            <summary>A product type: the log format of its products, with their shared sources and rules.</summary>
+        </member>
+        <member name="T:HSMServer.Model.ManagementApi.ProductLogs.SetLogProductTypeRulesRequestDto">
+            <summary>The rule set of a product type, replaced as a whole.</summary>
+        </member>
+        <member name="T:HSMServer.Model.ManagementApi.ProductLogs.LogNameListItemDto">
+            <summary>A log name of any product: its own name, an extra one, or one a deleted product left.</summary>
+        </member>
+        <member name="T:HSMServer.Model.ManagementApi.ProductLogs.StoreLogNamesDto">
+            <summary>The values of the name field the last listing of the store found.</summary>
+        </member>
+        <member name="T:HSMServer.Model.ManagementApi.ProductLogs.ProductLogHostRulesDto">
+            <summary>
+            The transforms of the host Vector configuration the product's rules make (masking, parsing, class routes), with
+            their revision: what step 3 puts into each host configuration of the product.
+            </summary>
+        </member>
+        <member name="T:HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames">
+            <summary>
+            The values of the store's name field the last listing found (#2037), with the product each is attached to. Read by
+            the management surface; written by <see cref="T:HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNamesService"/> only.
+            </summary>
+        </member>
+        <member name="T:HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNamesService">
+            <summary>
+            Lists the values of the name field in the store every hour and attaches each value equal to a product's name to
+            that product (#2037): with an existing store, the products find the lines it already holds. Does nothing while no
+            store is configured. Holding the log model, it also makes the model load when the server starts, so the names it
+            reserves are claimed before any product can be created or renamed.
             </summary>
         </member>
         <member name="T:HSMServer.Model.ManagementApi.SensorTree.CreateProductRequestDto">

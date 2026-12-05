@@ -1,0 +1,316 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+
+namespace HSMServer.Core.ProductLogs
+{
+    /// <summary>
+    /// A VictoriaLogs tenant: the pair AccountID:ProjectID, written <c>0:0</c>. A query addresses one tenant; logs cannot
+    /// be moved between tenants after they were written (ADR-0026).
+    /// </summary>
+    public readonly record struct LogTenant(uint AccountId, uint ProjectId)
+    {
+        public static LogTenant Default { get; } = new(0, 0);
+
+
+        public override string ToString() => $"{AccountId.ToString(CultureInfo.InvariantCulture)}:{ProjectId.ToString(CultureInfo.InvariantCulture)}";
+
+        public static bool TryParse(string text, out LogTenant tenant)
+        {
+            tenant = default;
+
+            if (string.IsNullOrEmpty(text))
+                return false;
+
+            var colon = text.IndexOf(':');
+
+            if (colon <= 0 || colon == text.Length - 1)
+                return false;
+
+            if (!uint.TryParse(text.AsSpan(0, colon), NumberStyles.None, CultureInfo.InvariantCulture, out var account) ||
+                !uint.TryParse(text.AsSpan(colon + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var project))
+                return false;
+
+            tenant = new LogTenant(account, project);
+            return true;
+        }
+    }
+
+
+    /// <summary>Where a log name of a product beyond its own name came from.</summary>
+    public enum LogNameOrigin : byte
+    {
+        // Added by an administrator.
+        Administrator = 0,
+
+        // A name the product had before a rename: its stored lines still carry it.
+        FormerName = 1,
+
+        // Found in the name field of an existing store, equal to the product's name (attached by itself) or attached by
+        // an administrator from the list of unattached names.
+        Store = 2,
+
+        // The product's own name in a tenant it no longer writes to (its folder moved to another tenant).
+        FormerTenant = 3,
+    }
+
+
+    /// <summary>
+    /// A log name of a product beyond the first one (its own name, which is never stored): the name and the tenant where
+    /// lines carry it; a null tenant is the tenant of the product's folder.
+    /// </summary>
+    public sealed record LogNameEntry(string Name, LogTenant? Tenant, LogNameOrigin Origin, DateTime AddedAt, string AddedBy);
+
+
+    public enum LogSourceKind : byte
+    {
+        Folder = 0,
+        WindowsEventLog = 1,
+        Journal = 2,
+        Containers = 3,
+    }
+
+
+    public enum LogSourceOrigin : byte
+    {
+        // Set by an HSM administrator.
+        Administrator = 0,
+
+        // The conventional root or the output of all containers: present on every host without being listed; a listed
+        // entry with the convention's id changes or switches it off.
+        Convention = 1,
+
+        // Reported by a collector (later, not used yet).
+        Collector = 2,
+    }
+
+
+    /// <summary>
+    /// One thing a host reads logs from. The kind decides which of the kind-specific members are set; the others are null.
+    /// <see cref="Application"/> and <see cref="Log"/> name the lines of a source outside the conventional root (the root
+    /// derives them from the path).
+    /// </summary>
+    public sealed record LogSource
+    {
+        public const string ConventionRootId = "convention:root";
+        public const string ConventionContainersId = "convention:containers";
+
+
+        public string Id { get; init; }
+
+        public LogSourceKind Kind { get; init; }
+
+        public LogSourceOrigin Origin { get; init; }
+
+        public bool Enabled { get; init; } = true;
+
+        public string Application { get; init; }
+
+        public string Log { get; init; }
+
+        // Folder.
+        public string Path { get; init; }
+
+        public IReadOnlyList<string> Include { get; init; }
+
+        public IReadOnlyList<string> Exclude { get; init; }
+
+        // Whether the agent may delete an uploaded file (ADR-0026 point 10); off unless switched on (open decision 11).
+        public bool DeleteUploaded { get; init; }
+
+        public int? FingerprintLines { get; init; }
+
+        public int? SkipHeaderLines { get; init; }
+
+        // Windows Event Log: a channel may be in one source only.
+        public IReadOnlyList<string> Channels { get; init; }
+
+        public string EventFilter { get; init; }
+
+        // System journal.
+        public IReadOnlyList<string> Units { get; init; }
+
+        // Containers.
+        public IReadOnlyList<string> IncludeNames { get; init; }
+
+        public IReadOnlyList<string> ExcludeNames { get; init; }
+
+        public IReadOnlyList<string> IncludeImages { get; init; }
+
+        public IReadOnlyList<string> ExcludeImages { get; init; }
+
+        public IReadOnlyList<string> IncludeLabels { get; init; }
+
+        public IReadOnlyList<string> ExcludeLabels { get; init; }
+
+
+        public static bool IsConventionId(string id) => id == ConventionRootId || id == ConventionContainersId;
+    }
+
+
+    /// <summary>The log model of one root product (#2037). Immutable: a change publishes a new instance.</summary>
+    public sealed record ProductLogs
+    {
+        public Guid ProductId { get; init; }
+
+        public string ProductType { get; init; }
+
+        public string LastSeenOwnName { get; init; }
+
+        public DateTime? OrphanedAt { get; init; }
+
+        public IReadOnlyList<LogNameEntry> Names { get; init; } = [];
+
+        public IReadOnlyList<LogSource> Sources { get; init; } = [];
+
+        public IReadOnlyList<string> DisabledTypeSourceIds { get; init; } = [];
+
+        public long Revision { get; init; }
+
+
+        /// <summary>Whether the product's logs are in use: it has a type, a name beyond its own, or a source.</summary>
+        public bool HasLogs => ProductType is not null || Names.Count > 0 || Sources.Count > 0;
+    }
+
+
+    public enum LogRuleStepKind : byte
+    {
+        // Parse a field (the message by default) with a parser; the fields it yields are added to the line.
+        Parse = 0,
+
+        // Set a field: to a constant, from another field, or by a lookup table keyed by another field.
+        Set = 1,
+
+        Rename = 2,
+
+        // Convert a field: upper, lower, integer, float, boolean.
+        Convert = 3,
+
+        // Parse a field into the line's time.
+        Timestamp = 4,
+
+        // Do not keep the line when a field holds one of the values.
+        Drop = 5,
+    }
+
+
+    public enum LogParser : byte
+    {
+        Regex = 0,
+        Json = 1,
+        Logfmt = 2,
+        KeyValue = 3,
+    }
+
+
+    /// <summary>
+    /// One step of a parsing rule. Which members a step uses depends on its kind:
+    /// Parse: Parser, Source (default the message), Pattern (Regex);
+    /// Set: Field and exactly one of Value, Source, or Source + Table (with Value as the default of the lookup);
+    /// Rename: Source → Field; Convert: Field, To; Timestamp: Source, Format; Drop: Field, Values.
+    /// </summary>
+    public sealed record LogRuleStep
+    {
+        public LogRuleStepKind Kind { get; init; }
+
+        public LogParser Parser { get; init; }
+
+        public string Field { get; init; }
+
+        public string Source { get; init; }
+
+        public string Value { get; init; }
+
+        public string Pattern { get; init; }
+
+        public string Format { get; init; }
+
+        public string To { get; init; }
+
+        public IReadOnlyList<string> Values { get; init; }
+
+        public IReadOnlyDictionary<string, string> Table { get; init; }
+    }
+
+
+    /// <summary>A parsing rule of a product type: its steps run on the lines of the applications and logs it matches.</summary>
+    public sealed record LogParsingRule
+    {
+        public string Id { get; init; }
+
+        // Globs over the application and the log of a line (* and ?); "*" matches every one.
+        public string Application { get; init; } = "*";
+
+        public string Log { get; init; } = "*";
+
+        public IReadOnlyList<LogRuleStep> Steps { get; init; } = [];
+    }
+
+
+    public enum LogMaskingKind : byte
+    {
+        // The values of FIX tags (554 password, 925 new password, ...): `tag=value` up to the next SOH or |.
+        FixTags = 0,
+
+        // The string values of JSON keys (apiKey, signature, secret, token, password, ...), at any depth of the text.
+        JsonKeys = 1,
+
+        // A pattern and its replacement (capture groups as ${1}).
+        Regex = 2,
+    }
+
+
+    /// <summary>A masking rule: replaces credentials in the message before it is parsed and stored (decision 20).</summary>
+    public sealed record LogMaskingRule
+    {
+        public string Id { get; init; }
+
+        public LogMaskingKind Kind { get; init; }
+
+        public IReadOnlyList<int> Tags { get; init; }
+
+        public IReadOnlyList<string> Keys { get; init; }
+
+        public string Pattern { get; init; }
+
+        public string Replacement { get; init; }
+    }
+
+
+    /// <summary>Which storage class keeps the lines of the applications and logs a route matches; the first match wins.</summary>
+    public sealed record LogClassRoute(string Application, string Log, string Class);
+
+
+    /// <summary>A product type: names the log format of its products; carries their shared sources and rules.</summary>
+    public sealed record LogProductType
+    {
+        public string Name { get; init; }
+
+        public string Description { get; init; }
+
+        public IReadOnlyList<LogSource> Sources { get; init; } = [];
+
+        public IReadOnlyList<LogParsingRule> ParsingRules { get; init; } = [];
+
+        public IReadOnlyList<LogMaskingRule> MaskingRules { get; init; } = [];
+
+        public IReadOnlyList<LogClassRoute> ClassRoutes { get; init; } = [];
+
+        public string DefaultClass { get; init; }
+
+        public long Revision { get; init; }
+    }
+
+
+    /// <summary>The rule set of a product type, replaced as a whole.</summary>
+    public sealed record LogTypeRules
+    {
+        public IReadOnlyList<LogParsingRule> ParsingRules { get; init; } = [];
+
+        public IReadOnlyList<LogMaskingRule> MaskingRules { get; init; } = [];
+
+        public IReadOnlyList<LogClassRoute> ClassRoutes { get; init; } = [];
+
+        public string DefaultClass { get; init; }
+    }
+}

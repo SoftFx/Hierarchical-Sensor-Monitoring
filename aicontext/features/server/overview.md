@@ -180,6 +180,7 @@ TypeScript 5.3 + Webpack 5:
 - `linux-probe-download/` - its Linux sibling (#1424): per-product probe `.tar.gz` with `install.sh`, staged from `probe-release.txt`.
 - `large-file-download/` - how a large file value leaves the server (#1885, ADR-0022): the AES-256 zip built once and re-encrypted per password version, the web and `/api/v1` download with its order of checks, the hand-over to the bundled Caddy, the download log and their self-monitoring.
 - `dump-password/` - the password of a root product under which its large file values are given out (#1885): set and seen by a Manager of the product or an admin on the settings page, generated or typed, versioned, never in an API answer, a log or a journal value.
+- `product-logs/` - the server's half of product logs (#2037, ADR-0026): the log names, log sources and product type of a product, the masking, parsing and class-routing rules of each type, folder log tenants, the names found in the store, the `canSendLogs` key permission, and the Vector transforms the rules make for the host configuration. HSM configures Vector on the hosts and is not in the data path. Administrators only, through `/api/v1` and `/mcp`.
 - `web-ui-access/` - which sensors, nodes and folders a web user can address by id in the tree page, the history routes and the per-node journal (`UserTreeAccess`), and how collector- and user-supplied text is put into pages (encoding rules for views and scripts, file previews).
 - `background-services/` - hosted services, queue workers, startup/shutdown.
 

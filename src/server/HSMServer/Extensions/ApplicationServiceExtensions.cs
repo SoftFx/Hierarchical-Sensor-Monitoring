@@ -62,6 +62,21 @@ namespace HSMServer.ServiceExtensions
             services.AddSingleton<HSMServer.Core.Cache.IServerSensorValues>(provider => new HSMServer.Core.Cache.ServerSensorValues(provider.GetRequiredService<ITreeValuesCache>()))
                     .AddHostedService<BackgroundServices.TableFeedSensorsService>();
 
+        // Product logs (#2037): the log model, the surface that administers it, and the hourly listing of the store's
+        // names. Until the store connection (step 1) is wired, the store is the unconfigured one: the shared tenant 0:0,
+        // no storage classes, nothing listed. The listing service holds the model, so the model loads (and claims its
+        // reserved names in the cache) when the server starts.
+        public static IServiceCollection AddProductLogs(this IServiceCollection services) =>
+            services.AddSingleton<HSMServer.Core.ProductLogs.UnconfiguredLogStore>()
+                    .AddSingleton<HSMServer.Core.ProductLogs.ILogStoreSettings>(provider => provider.GetRequiredService<HSMServer.Core.ProductLogs.UnconfiguredLogStore>())
+                    .AddSingleton<HSMServer.Core.ProductLogs.ILogStoreNameSource>(provider => provider.GetRequiredService<HSMServer.Core.ProductLogs.UnconfiguredLogStore>())
+                    .AddSingleton(provider => new HSMServer.Core.ProductLogs.ProductLogsService(
+                        provider.GetRequiredService<IDatabaseCore>(), provider.GetRequiredService<ITreeValuesCache>(),
+                        provider.GetRequiredService<IJournalService>(), provider.GetRequiredService<HSMServer.Core.ProductLogs.ILogStoreSettings>()))
+                    .AddSingleton<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames>()
+                    .AddScoped<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService>()
+                    .AddHostedService<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNamesService>();
+
         public static IServiceCollection AddApplicationServices(this IServiceCollection services, IServerConfig config)
         {
             services.AddSingleton(config);
@@ -193,6 +208,8 @@ namespace HSMServer.ServiceExtensions
             // the adapter must be registered under it (the IChatDelivery lesson above).
             services.AddScoped<TelegramBotAdministrationService>();
             services.AddScoped<ITelegramBotRuntime, NotificationsCenterTelegramBotRuntime>();
+
+            services.AddProductLogs();
 
             // The shared folder read implementation — same shape: behind both
             // the REST folder controller and the MCP folder tools. The
