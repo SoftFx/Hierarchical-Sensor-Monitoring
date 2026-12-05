@@ -126,6 +126,10 @@ namespace HSMDatabase.AccessManager
         void PutLogTypeSensors(LogTypeSensorsEntity entity);
         void RemoveLogTypeSensors(string typeName);
 
+        ProductLogsRows<LogTypeQueriesEntity> ReadAllLogTypeQueries();
+        void PutLogTypeQueries(LogTypeQueriesEntity entity);
+        void RemoveLogTypeQueries(string typeName);
+
         LogSensorStateEntity ReadLogSensorState();
         void PutLogSensorState(LogSensorStateEntity entity);
 

@@ -258,6 +258,38 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
 
 
     /// <summary>
+    /// The saved queries of a product type (#2043): LogsQL queries readers open from the log catalog, in a row of their own
+    /// beside the type's row (saving them changes nothing a host configuration is made from).
+    /// </summary>
+    public sealed class LogTypeQueriesEntity
+    {
+        public string TypeName { get; set; }
+
+        public List<LogSavedQueryEntity> Queries { get; set; } = [];
+
+        public long Revision { get; set; }
+
+
+        public override string ToString() => $"saved queries of product type {TypeName}";
+    }
+
+
+    public sealed class LogSavedQueryEntity
+    {
+        public string Id { get; set; }
+
+        public string Name { get; set; }
+
+        public string Description { get; set; }
+
+        // The query language: "logsql".
+        public string Language { get; set; }
+
+        public string Query { get; set; }
+    }
+
+
+    /// <summary>
     /// Where the sensors from logs (#2041) stopped, so that a restart catches up its downtime: the end of the last window
     /// each job posted, and the streams seen with what is posted for them.
     /// </summary>

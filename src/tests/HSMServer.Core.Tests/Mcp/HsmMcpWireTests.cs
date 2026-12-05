@@ -1127,6 +1127,8 @@ namespace HSMServer.Core.Tests.Mcp
                 HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.FolderLogTenantEntity>([], []));
             database.Setup(d => d.GetAllLogTypeSensors()).Returns(new HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.ProductLogsRows<
                 HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.LogTypeSensorsEntity>([], []));
+            database.Setup(d => d.GetAllLogTypeQueries()).Returns(new HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.ProductLogsRows<
+                HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.LogTypeQueriesEntity>([], []));
 
             return database.Object;
         }
