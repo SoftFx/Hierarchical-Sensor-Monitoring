@@ -200,6 +200,18 @@ namespace HSMServer.Core.Tests
         }
 
         [Fact]
+        public void InstallScript_HandsTheBundledVectorToInstall()
+        {
+            // #2040: a bundle with vector\bin\vector.exe installs or updates the agent's Vector through
+            // --install --vector-from; a bundle without it runs a plain --install.
+            var script = AgentInstallerBundle.BuildInstallScript();
+            Assert.Contains("if exist \"%~dp0vector\\bin\\vector.exe\" set VECTOR_FROM=--vector-from \"%~dp0vector\"", script);
+            Assert.Contains("\"%INSTALL_DIR%\\hsm-agent.exe\" --install %VECTOR_FROM%", script);
+            Assert.True(script.IndexOf("set \"VECTOR_FROM=\"", StringComparison.Ordinal) <
+                        script.IndexOf("--install %VECTOR_FROM%", StringComparison.Ordinal));
+        }
+
+        [Fact]
         public void StaticUninstallScript_MatchesGenerated()
         {
             Assert.Equal(

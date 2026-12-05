@@ -4,8 +4,9 @@
 # fingerprint to decide which log files may be deleted, so they are tested against exactly this
 # build: changing a line here repeats those tests (the Linux agent's in packaging/build-deb.sh).
 #
-# Read by: src/probe-linux/packaging/fetch-vector.sh (the Linux agent's .deb). The Windows agent
-# reads it from part W1 on.
+# Read by: src/probe-linux/packaging/fetch-vector.sh (the Linux agent's .deb) and
+# src/agent/packaging/fetch-vector.ps1 (the Windows agent: agent-windows-build.yml and
+# agent-release.yml run src/agent's bundled-Vector test against the binary it fetches).
 #
 # Format: KEY=VALUE lines, no quotes, no spaces; '#' starts a comment line. The SHA-256 values are
 # those of the release's own vector-<version>-SHA256SUMS, checked again by the fetch.

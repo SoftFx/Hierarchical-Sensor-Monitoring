@@ -8,6 +8,7 @@ setlocal
 ::   update-hsmagent-service.cmd
 ::   uninstall-hsmagent-service.cmd
 ::   hsm-agent.exe                 <- built by cmake, gitignored
+::   vector\                       <- optional: fetch-vector.ps1 output (bin\vector.exe + licences)
 ::   config.json                   <- edit before first install if needed
 
 net session >nul 2>&1
@@ -78,7 +79,11 @@ if exist "%~dp0config.json" (
   )
 )
 
-"%INSTALL_DIR%\hsm-agent.exe" --install
+:: The agent's Vector (product logs, #2040): a bundle with a vector\ folder installs or updates it
+:: beside the agent (service HsmVector, not started until the server configures it).
+set "VECTOR_FROM="
+if exist "%~dp0vector\bin\vector.exe" set VECTOR_FROM=--vector-from "%~dp0vector"
+"%INSTALL_DIR%\hsm-agent.exe" --install %VECTOR_FROM%
 if %errorlevel% neq 0 (
   echo HSM Agent --install failed. & pause & exit /b 1
 )

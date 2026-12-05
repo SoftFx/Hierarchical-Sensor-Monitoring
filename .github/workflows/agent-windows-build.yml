@@ -4,8 +4,10 @@ name: HSM Agent build (Windows)
 # (epic #1167). The agent links the in-tree collector with the libcurl HTTP transport, so it builds
 # only on Windows with vcpkg (curl). The lane:
 #   - configures + builds src/agent in Release with warnings-as-errors,
-#   - runs the portable config-parser ctest suite,
-#   - stages the publishable bundle payload (hsm-agent.exe + config.json template + install scripts)
+#   - fetches the Vector release pinned in src/vector/vector.pin (product logs, #2040) and runs the
+#     ctest suite with it, so the agent's fingerprint + checkpoint reader is checked against the
+#     very vector.exe it ships (ADR-0026 point 13),
+#   - stages the publishable bundle payload (hsm-agent.exe + vector\ + config.json template + install scripts)
 #     and uploads it as an artifact. The server's per-product download (W6/W7) consumes hsm-agent.exe
 #     (wiring the artifact into the server image is the release step, W9). The exe is unsigned here;
 #     code-signing is a later release step.
@@ -15,12 +17,14 @@ on:
     branches: [master, develop]
     paths:
       - 'src/agent/**'
+      - 'src/vector/**'
       - '.github/workflows/agent-windows-build.yml'
   pull_request:
     # ready_for_review so the lane runs when a draft is marked ready.
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'src/agent/**'
+      - 'src/vector/**'
       - '.github/workflows/agent-windows-build.yml'
   workflow_dispatch:
 
@@ -40,6 +44,15 @@ jobs:
         with:
           vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
 
+      # The pinned Vector (~53 MB zip): SHA-256 from src/vector/vector.pin, any other refused, then
+      # `vector.exe --version` must report the pinned version. Its folder is what the bundle ships.
+      - name: Fetch the pinned Vector
+        id: vector
+        shell: pwsh
+        run: |
+          $dir = (& src/agent/packaging/fetch-vector.ps1 "$env:RUNNER_TEMP/hsm-vector" | Select-Object -Last 1)
+          "dir=$dir" >> $env:GITHUB_OUTPUT
+
       - name: Configure (Release, HTTP transport on)
         # The agent CMake forces HSM_COLLECTOR_HTTP=ON on Windows AND the x64-windows-static triplet +
         # static CRT, so the produced hsm-agent.exe is a self-contained single binary (no libcurl/zlib
@@ -52,12 +65,14 @@ jobs:
           cmake -S src/agent -B build/agent
           -DHSM_AGENT_WERROR=ON
           -DHSM_COLLECTOR_WERROR=ON
+          -DHSM_VECTOR_BIN=${{ steps.vector.outputs.dir }}/bin/vector.exe
+          -DHSM_VECTOR_REQUIRED=ON
           -DCMAKE_TOOLCHAIN_FILE=${{ env.VCPKG_ROOT }}/scripts/buildsystems/vcpkg.cmake
 
       - name: Build
         run: cmake --build build/agent --config Release --parallel
 
-      - name: Test (config parser)
+      - name: Test (config parser, Vector reader against the pinned vector.exe)
         run: ctest --test-dir build/agent -C Release --output-on-failure
 
       # Bare launch (#1559): with no arguments and no SCM the exe prints one stderr line and exits 2. A
@@ -151,6 +166,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "--uninstall failed ($LASTEXITCODE)" }
           Write-Host "service install + console-resilience + uninstall smoke ok"
 
+      # The agent's Vector (#2040) as a real service: registered (manual start, LocalSystem,
+      # --watch-config --threads 2), started with a minimal configuration, updated, uninstalled.
+      - name: Vector service smoke
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem -Recurse -Path build/agent -Filter hsm-agent.exe | Select-Object -First 1).FullName
+          & src/agent/tests/vector_service_smoke.ps1 -Exe $exe -Vector "${{ steps.vector.outputs.dir }}"
+
       - name: Stage bundle payload
         shell: bash
         run: |
@@ -158,6 +181,9 @@ jobs:
           exe=$(find build/agent -name 'hsm-agent.exe' -type f | head -1)
           echo "agent exe: $exe"
           cp "$exe" staging/hsm-agent.exe
+          # The pinned Vector with its licences and NOTICE.txt (#2040); the install script passes it to
+          # --install --vector-from.
+          cp -r "$(cygpath -u '${{ steps.vector.outputs.dir }}')" staging/vector
           cp src/agent/config.template.json staging/config.json
           cp src/agent/packaging/install-hsmagent-service.cmd staging/install-hsmagent-service.cmd
           cp src/agent/packaging/uninstall-hsmagent-service.cmd staging/uninstall-hsmagent-service.cmd

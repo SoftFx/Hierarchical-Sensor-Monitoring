@@ -2029,6 +2029,13 @@
             no .NET/MSI on the client. Pure + side-effect-free so it is unit-tested without a web host.
             </summary>
         </member>
+        <member name="F:HSMServer.Model.Agent.AgentInstallerBundle.VectorFolder">
+            <summary>
+            The bundle folder the install script hands to <c>hsm-agent.exe --install --vector-from</c>
+            (product logs, #2040). The server does not put it into the zip yet; the script skips the
+            step when the folder is absent.
+            </summary>
+        </member>
         <member name="F:HSMServer.Model.Agent.AgentInstallerBundle.StagingFolder">
             <summary>Directory under wwwroot the server build stages the pinned agent exe + version.txt into.</summary>
         </member>
@@ -2047,6 +2054,7 @@
             Installer script: stops any running service, copies the exe, restricts the data dir to
             SYSTEM + Administrators (#1279, before the key-bearing config lands in it), copies config on
             first install only (never overwrites a user-customised config), registers and starts the service.
+            A <see cref="F:HSMServer.Model.Agent.AgentInstallerBundle.VectorFolder"/> beside the script is handed to <c>--install --vector-from</c> (#2040).
             Requires Administrator (prints an error and pauses if not elevated).
             </summary>
         </member>

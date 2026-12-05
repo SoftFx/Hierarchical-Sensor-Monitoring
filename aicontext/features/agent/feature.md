@@ -1,6 +1,6 @@
 # Feature: HSM Agent (Windows service)
 
-> Owner: agent | Last reviewed: 2026-11-11 | Canonical: yes
+> Owner: agent | Last reviewed: 2026-12-05 | Canonical: yes
 > Scope: The standalone **HSM Agent** product (`src/agent/`) — an always-on Windows service that hosts the native collector and streams this computer's metrics to an HSM server with zero client-side configuration. This feature owns the service host, config, and logging; it owns NO wire behavior (that all lives in `collector/` + `integrations/native-collector`).
 
 ---
@@ -351,6 +351,74 @@ entry) so `MainModule` is probed once per name rather than throwing every tick.
 Aggregating by exe name (not PID, not PDH `#n` suffix) keeps a stable sensor identity over time.
 **Out of scope:** browser tab/site attribution (needs browser-level instrumentation; tracked separately).
 
+## Product logs: the agent's Vector (#2040, part W1)
+
+Epic #2034, ADR-0026 points 11–18. The agent carries the Vector release pinned in `src/vector/vector.pin`
+(one pin for both agents; the Linux agent's side is `integrations/linux-probe/feature.md`) and installs it
+as a Windows service of its own. **Nothing configures or starts it yet**: the part that receives the host
+configuration from the server writes the configuration, switches the service to automatic start and
+starts it.
+
+**Packaging.** `src/agent/packaging/fetch-vector.ps1 <work-dir>` downloads
+`vector-<version>-x86_64-pc-windows-msvc.zip`, refuses any SHA-256 but the pinned one, checks that
+`vector.exe --version` reports the pinned version, and lays out `<work-dir>\vector-<version>\` — the folder
+the agent ships as `<agent dir>\vector\`: `bin\vector.exe` unmodified, `LICENSE.txt` (MPL-2.0),
+`LICENSE-3rdparty.csv`, `licenses\`, and a `NOTICE.txt` written by the script (unmodified build, the
+source tag `https://github.com/vectordotdev/vector/tree/v<version>`, the archive's SHA-256). The Windows
+archive has no NOTICE of its own (the Linux one has); its `config\` examples and README are not shipped.
+`agent-release.yml` publishes that folder as `hsm-agent-vector.zip` (+ `.sha256`) beside `hsm-agent.exe`;
+`agent-windows-build.yml` puts it into the bundle artifact as `vector\`. **Not yet:** the server's
+per-product zip (`AgentInstallerBundle`) and `server-build.yml` staging do not carry `vector\` — that is a
+server-side follow-up once an agent release with the asset exists; the generated install script already
+handles the folder.
+
+**Layout** — apart from any Vector installed by other means (Vector's own `vector service install` uses
+the service name `vector`; the MSI `C:\Program Files\Vector`):
+
+| What | Where |
+|---|---|
+| binary + licences | `<agent dir>\vector\` (`%ProgramFiles%\HSM Agent\vector\`) |
+| service | `HsmVector`, LocalSystem, own process, **manual start**, restart on failure after 5 s / 5 s / 60 s (count reset after a day; a non-zero exit counts) |
+| command line | `"<agent dir>\vector\bin\vector.exe" --config-dir "%ProgramData%\HSM\vector\config" --watch-config --threads 2` (never `--dangerously-allow-env-var-interpolation`) |
+| state | `%ProgramData%\HSM\vector\` with the agent's protected SYSTEM + Administrators DACL (the store's write logins will live there); a junction at `%ProgramData%\HSM` or at the folder itself is refused |
+| configuration | `%ProgramData%\HSM\vector\config\` (written by the agent only, a later part) |
+| data | `%ProgramData%\HSM\vector\data\` (read positions, buffers; the base configuration, a later part, sets `data_dir` to it) |
+
+**Why manual start and not automatic (deviation from ADR-0026 point 18's "auto start"):** with an empty
+configuration directory Vector exits at once; an automatic service would fail and be restarted on every
+boot. The Linux unit is installed disabled for the same reason. An update keeps whatever start type the
+service has (`ChangeServiceConfigW` with `SERVICE_NO_CHANGE`).
+
+**Lifecycle** (`src/service/vector_service.cpp`; the SCM behind `vector::ServiceManager`):
+
+- `hsm-agent --install --vector-from <bundle>\vector` (the install script passes it when the bundle has
+  `vector\bin\vector.exe`): a running `HsmVector` is stopped (and its process awaited, so the image is
+  unmapped), the bundle folder replaces `<agent dir>\vector\` (copied to `vector.new`, swapped in, so a
+  failed copy keeps the old one), the state, config and data folders are created and protected, the
+  service is created or brought to the spec, and started again if it was running (also when a step after
+  the stop fails, with whatever binary is then in place). The data and config
+  folders are never touched. A failure makes `--install` exit non-zero after the agent's own service is
+  registered.
+- `--install` without `--vector-from` registers the service for a Vector already beside the exe, and does
+  nothing when there is none (bundles without Vector).
+- `--uninstall` stops and deletes `HsmVector`, deletes `<agent dir>\vector\` and the config folder, keeps
+  the data folder (a reinstall does not re-send every file still on the host); the agent's own service is
+  removed even if the Vector step fails. The agent has no purge mode, so the data folder stays until an
+  administrator deletes `%ProgramData%\HSM\vector`.
+- The manual update script (`update-hsmagent-service.cmd`) and self-update swap only `hsm-agent.exe`; a
+  new Vector arrives through the install script.
+
+**Fingerprint and checkpoints** (`include/agent/vector_fingerprint.hpp`, `vector_checkpoints.hpp`, the C++
+twin of `src/probe-linux/hsm-linux-probe-logs`): CRC-64/ECMA-182 of the first `lines` lines including the
+newline (a CRLF line keeps its CR), after `ignored_header_bytes`, within `max_line_bytes` (a full window
+without enough newlines is checksummed as it is); no fingerprint for a file under two bytes, a file shorter
+than its header, or a window that ends before the `lines`-th newline; a gzip file is `Compressed` and never
+deleted. `checkpoints.json` is read only as version `"1"` with `first_lines_checksum` /
+`first_line_checksum` / `dev_inode` fingerprints, checksums and positions as exact unsigned 64-bit
+integers (nlohmann/json; a negative, fractional or larger number is refused); anything else is an error and
+`CheckpointIndex::Read` fails as a whole, so the deletion rule (a later part) deletes nothing. The reader
+is not called by the agent yet.
+
 ## Logging
 
 `AgentRuntime` installs a fan-out `SetLogger`: the **rolling file** sink takes every line
@@ -415,6 +483,19 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   lane (`agent-release.yml`) runs the identical smoke step. The exe is also staged into the server
   image by `server-build.yml` (copied into `wwwroot/agent/` before publish) so the download serves a
   real bundle.
+- **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 27 cases): the
+  fingerprint and checkpoint cases of the Rust crate, plus the lifecycle against a fake SCM (fresh
+  install registers without starting; an update stops, replaces after the stop, restarts and keeps start
+  type, config and data; a stopped service stays stopped; a failed stop replaces nothing; a step that
+  fails after the stop starts Vector again; no Vector in the
+  bundle is a no-op; uninstall removes all but data, twice). `vector_bundled_checkpoints_match_the_agent`
+  runs the real pinned `vector.exe` (`-DHSM_VECTOR_BIN=`) over plain, CRLF, duplicate-first-line,
+  too-short, `lines: 2`, header-skip and over-long files and requires every checkpoint to be one the
+  agent predicts, at the file's size; without the binary it is skipped, and the CI and release lanes set
+  `-DHSM_VECTOR_REQUIRED=ON` so a skip fails. With the newline dropped from the checksum it fails with 8
+  mismatches. `tests/vector_service_smoke.ps1` (CI and release, elevated runner only) registers the
+  service from the fetched folder, checks `sc qc` / `sc qfailure` / the state-dir ACL, starts it with a
+  minimal configuration, updates it while running, and uninstalls it.
 - Live E2E mirrors the already-proven collector recipe (#1166): against a Dockerized
   `hsmonitoring/hierarchical_sensor_monitoring:latest`, the host sensors land in the tree under
   `<computer>/.computer/...` for the key's product. In HTTP mode `SentCount()` stays 0 (in-memory
