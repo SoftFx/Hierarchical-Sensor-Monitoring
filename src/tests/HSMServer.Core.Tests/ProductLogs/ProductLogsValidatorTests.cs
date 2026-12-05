@@ -98,6 +98,65 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === The cost of a pattern on every host ===
+
+        [Theory]
+        [InlineData(@"a{65}")]
+        [InlineData(@"a{1,65}")]
+        [InlineData(@"a{65,}")]
+        [InlineData(@"(?:a{2}){3}")]
+        [InlineData(@"(?:[\w\W]{1,300}a){1,8}")]
+        [InlineData(@"(?:ab{2})+{2}")]
+        [InlineData(@"\w{17}")]
+        [InlineData(@"\d{1,30}")]
+        [InlineData(@"\s{20,}")]
+        [InlineData(@"\p{L}{17}")]
+        [InlineData(@"\pL{17}")]
+        [InlineData(@".{20}")]
+        [InlineData(@"[\w-]{20}")]
+        [InlineData(@"[^,]{20}")]
+        [InlineData(@"[[:^alpha:]]{20}")]
+        [InlineData(@"(?:x\w){17}")]
+        [InlineData(@"(?x)\w {30}")]
+        [InlineData(@"(?-u)\w{8}(?u)\w{17}")]
+        [InlineData(@"\w{16}\w{16}\w{16}\w{16}\w")]
+        public void ACostlyPattern_IsRefused(string pattern)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.CheckMaskingRules([new LogMaskingRule { Kind = LogMaskingKind.Regex, Pattern = pattern, Replacement = "x" }], "m", errors);
+            ProductLogsValidator.CheckRules(Rules(new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = "(?P<x>" + pattern + ")" }), null, errors);
+
+            Assert.True(errors.ToDictionary().ContainsKey("m[0].pattern"), errors.ToString());
+            Assert.True(errors.ToDictionary().ContainsKey("parsingRules[0].steps[0].pattern"), errors.ToString());
+        }
+
+        [Theory]
+        [InlineData(@"a{64}")]
+        [InlineData(@"a{2,64}")]
+        [InlineData(@"\w{16}")]
+        [InlineData(@"\w+")]
+        [InlineData(@"(?-u)\w{64}")]
+        [InlineData(@"(?-u:[\w.]{1,64})")]
+        [InlineData(@"(?i-u)\d{30}")]
+        [InlineData(@"[A-Za-z0-9_]{64}")]
+        [InlineData(@"[[:alpha:]]{64}")]
+        [InlineData(@"x{2}y{3}(?:ab)*")]
+        [InlineData(@"\{100\}")]
+        [InlineData(@"[{]100}")]
+        [InlineData(@"^(?P<lvl>\w+) (?<rest>.*)$")]
+        [InlineData(@"pw=\S+")]
+        [InlineData(@"\x{41}{3}\u{42}{2}")]
+        public void APatternWithinTheBudget_IsAccepted(string pattern)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.CheckMaskingRules([new LogMaskingRule { Kind = LogMaskingKind.Regex, Pattern = pattern, Replacement = "x" }], "m", errors);
+
+            Assert.False(errors.Any, errors.ToString());
+        }
+
+
         internal static LogTypeRules Rules(params LogRuleStep[] steps) =>
             new() { ParsingRules = [new LogParsingRule { Id = "r1", Steps = steps }] };
     }

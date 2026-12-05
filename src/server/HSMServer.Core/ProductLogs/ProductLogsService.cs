@@ -565,6 +565,11 @@ namespace HSMServer.Core.ProductLogs
                     Revision = current.Revision + 1,
                 };
 
+                ProductLogsValidator.CheckHostRules(new LogRuleSet(_globalMasking, [next]), "rules", errors);
+
+                if (errors.Any)
+                    return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
+
                 var changes = new List<JournalAppender.Change>();
                 AddRuleChange(changes, "Parsing rules", current.ParsingRules, next.ParsingRules);
                 AddRuleChange(changes, "Masking rules", current.MaskingRules, next.MaskingRules);
@@ -602,6 +607,15 @@ namespace HSMServer.Core.ProductLogs
             {
                 if (_unreadableRows.Contains(LogSettingsRowKey))
                     return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Conflict(UnreadableMessage(LogSettingsRowKey));
+
+                // The masking rules of all types run on every host: with no type, and with each type.
+                ProductLogsValidator.CheckHostRules(new LogRuleSet(rules, []), "maskingRules", errors);
+
+                foreach (var type in _types.Values.OrderBy(t => t.Name, StringComparer.Ordinal))
+                    ProductLogsValidator.CheckHostRules(new LogRuleSet(rules, [type]), "maskingRules", errors);
+
+                if (errors.Any)
+                    return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Invalid(errors.ToDictionary());
 
                 var changes = new List<JournalAppender.Change>();
                 AddRuleChange(changes, "Masking rules of all types", _globalMasking, rules);

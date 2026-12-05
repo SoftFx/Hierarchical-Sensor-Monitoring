@@ -27,6 +27,12 @@ namespace HSMServer.Core.ProductLogs
         public const int MaxPatternLength = 2000;
         public const int MaxTextLength = 4000;
 
+        // The budget of the rules one host runs (the masking rules of all types and one product type): every regular
+        // expression is compiled by Vector on every host of the type.
+        public const int MaxHostRegexes = 64;
+        public const int MaxHostPatternCharacters = 16 * 1024;
+        public const int MaxHostUnicodeWeight = 256;
+
 
         /// <summary>
         /// The fields that say whose line it is, set by the generated host configuration: no rule may produce them
@@ -572,7 +578,44 @@ namespace HSMServer.Core.ProductLogs
                 return false;
             }
 
+            if (LogRegexBudget.Of(pattern).Problem is { } costly)
+            {
+                errors.Add(key, costly);
+                return false;
+            }
+
             return true;
+        }
+
+        /// <summary>
+        /// The budget of the rules one host runs, the masking rules of all types and (at most) one product type: every
+        /// regular expression in them is compiled by Vector on every host of the type. Checked on every save that changes
+        /// one of them (<see cref="MaxHostRegexes"/>, <see cref="MaxHostPatternCharacters"/>, <see cref="MaxHostUnicodeWeight"/>).
+        /// </summary>
+        public static void CheckHostRules(LogRuleSet rules, string key, Errors errors)
+        {
+            var patterns = (rules.GlobalMasking ?? []).Concat(rules.Types.SelectMany(t => t.MaskingRules ?? []))
+                .Where(r => r?.Kind == LogMaskingKind.Regex).Select(r => r.Pattern)
+                .Concat(rules.Types.SelectMany(t => t.ParsingRules ?? []).SelectMany(r => r?.Steps ?? [])
+                    .Where(s => s?.Kind == LogRuleStepKind.Parse && s.Parser == LogParser.Regex).Select(s => s.Pattern))
+                .Where(p => p is not null)
+                .ToList();
+
+            var host = rules.Types.Count == 1 ? $"A host of the product type '{rules.Types[0].Name}'" : "A host of a product without a type";
+
+            if (patterns.Count > MaxHostRegexes)
+                errors.Add(key, $"{host} would run {patterns.Count} regular expressions; at most {MaxHostRegexes} (the masking rules of all types count for every host).");
+
+            var characters = patterns.Sum(p => (long)p.Length);
+
+            if (characters > MaxHostPatternCharacters)
+                errors.Add(key, $"{host} would run regular expressions of {characters} characters in all; at most {MaxHostPatternCharacters}.");
+
+            var weight = patterns.Sum(p => (long)LogRegexBudget.Of(p).UnicodeWeight);
+
+            if (weight > MaxHostUnicodeWeight)
+                errors.Add(key, $"{host} would compile {weight} copies of Unicode classes (\\w, \\d, \\s, \\p{{..}}, '.', a negated class) in all; " +
+                                $"at most {MaxHostUnicodeWeight}: use ASCII classes ([A-Za-z0-9_]) or (?-u).");
         }
 
         private static void CheckRuleId(string id, string key, HashSet<string> ids, Errors errors)

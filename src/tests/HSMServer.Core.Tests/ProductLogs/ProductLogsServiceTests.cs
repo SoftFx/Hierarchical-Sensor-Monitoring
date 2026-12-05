@@ -555,6 +555,71 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.True(service.SetTypeRules("gateway", rules, expectedRevision: 1, Admin).Success);
         }
 
+        // === The budget of what one host runs: the masking of all types and one product type ===
+
+        private static LogMaskingRule[] RegexMasking(int count, string pattern) =>
+            [.. Enumerable.Range(0, count).Select(i => new LogMaskingRule { Kind = LogMaskingKind.Regex, Pattern = pattern + "|q" + i, Replacement = "x" })];
+
+        [Fact]
+        public void SetTypeRules_MoreRegularExpressionsThanAHostMayRun_AreRefused()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+
+            Assert.True(service.SetGlobalMasking(RegexMasking(10, "a"), Admin).Success);
+
+            var many = new LogTypeRules { MaskingRules = RegexMasking(ProductLogsValidator.MaxHostRegexes - 9, "b") };
+            var result = service.SetTypeRules("gateway", many, null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("rules", result.Errors.Keys);
+            Assert.Empty(service.GetProductType("gateway").Value.MaskingRules);
+
+            Assert.True(service.SetTypeRules("gateway", many with { MaskingRules = RegexMasking(ProductLogsValidator.MaxHostRegexes - 10, "b") }, null, Admin).Success);
+        }
+
+        [Fact]
+        public void SetGlobalMasking_ThatPutsAHostOfAnyTypeOverTheBudget_IsRefused()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+            CreateType(service, "backend");
+
+            Assert.True(service.SetTypeRules("backend", new LogTypeRules { MaskingRules = RegexMasking(40, "b") }, null, Admin).Success);
+
+            var result = service.SetGlobalMasking(RegexMasking(ProductLogsValidator.MaxHostRegexes - 39, "a"), Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("backend", string.Join(" ", result.Errors["maskingRules"]));
+            Assert.Empty(service.GetGlobalMasking().Rules);
+        }
+
+        [Fact]
+        public void SetTypeRules_MorePatternTextThanAHostMayRun_IsRefused()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+
+            var count = ProductLogsValidator.MaxHostPatternCharacters / ProductLogsValidator.MaxPatternLength + 1;
+            var result = service.SetTypeRules("gateway", new LogTypeRules { MaskingRules = RegexMasking(count, new string('a', ProductLogsValidator.MaxPatternLength - 10)) }, null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("rules", result.Errors.Keys);
+        }
+
+        [Fact]
+        public void SetTypeRules_MoreUnicodeClassCopiesThanAHostMayRun_AreRefused()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+
+            var count = ProductLogsValidator.MaxHostUnicodeWeight / LogRegexBudget.MaxUnicodeClassRepetition + 1;
+            var result = service.SetTypeRules("gateway", new LogTypeRules { MaskingRules = RegexMasking(count, @"\w{16}") }, null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("rules", result.Errors.Keys);
+        }
+
         [Fact]
         public void SetTypeRules_ThatTheDatabaseRefuses_ChangeNothing()
         {
