@@ -411,6 +411,49 @@ pub fn check_windows_mask(mask: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An absolute Windows pattern as the agent renders it (a source's folder joined with one of its
+/// masks): a drive-letter path whose every part is a plain name or a mask part.
+pub fn check_windows_pattern(pattern: &str) -> Result<(), String> {
+    let raw = pattern.as_bytes();
+    let drive_letter = raw.len() >= 3
+        && raw[0].is_ascii_alphabetic()
+        && raw[1] == b':'
+        && PathFlavor::Windows.is_separator(raw[2]);
+    if !drive_letter {
+        return Err("not an absolute drive-letter pattern".into());
+    }
+    for part in pattern[3..].split(['\\', '/']) {
+        if is_refused_pattern_part(part) {
+            return Err(format!(
+                "the part '{part}': no empty, '.' or '..' part, no wildcard in a part that starts with '.'"
+            ));
+        }
+        check_part(part, true)?;
+    }
+    Ok(())
+}
+
+/// The folder a pattern reads under: the part before its first wildcard, up to its last
+/// separator (Posix: `/` for a pattern right under the root; Windows: `C:\` for one right under
+/// the drive's root).
+pub fn pattern_folder(pattern: &str, flavor: PathFlavor) -> &str {
+    let literal = pattern
+        .find(['*', '?', '[', '{'])
+        .map_or(pattern, |at| &pattern[..at]);
+    match flavor {
+        PathFlavor::Posix => match literal.rfind('/') {
+            Some(0) => "/",
+            Some(at) => &literal[..at],
+            None => "",
+        },
+        PathFlavor::Windows => match literal.rfind(['\\', '/']) {
+            Some(2) if drive(literal.as_bytes(), flavor).is_some() => &literal[..3],
+            Some(at) => &literal[..at],
+            None => "",
+        },
+    }
+}
+
 // --- Windows Event Log: the server's CheckChannel and CheckEventQuery. -------------------------
 
 /// Vector 0.63's `windows_event_log`: at most 63 channels a source.
@@ -726,6 +769,37 @@ mod tests {
             assert!(check_event_query(query).is_err(), "{query:?}");
         }
         assert!(check_event_query(&format!("*[{}]", "a".repeat(4096))).is_err());
+    }
+
+    #[test]
+    fn windows_patterns_and_their_folders() {
+        check_windows_pattern(r"C:\ProgramData\HSM\logs\*\*\*").unwrap();
+        check_windows_pattern(r"C:\Logs\Gateway\archive\*.txt").unwrap();
+        for pattern in [
+            r"\\server\share\*.log",
+            r"Logs\*.log",
+            r"C:\Logs\..\*.log",
+            r"C:\Logs\.*\x.log",
+            r"C:\Logs\a:b\*.log",
+            r"C:\PROGRA~1\*.log",
+        ] {
+            assert!(check_windows_pattern(pattern).is_err(), "{pattern}");
+        }
+        let folder = |pattern| pattern_folder(pattern, PathFlavor::Windows);
+        assert_eq!(folder(r"C:\Logs\Gateway\*.log"), r"C:\Logs\Gateway");
+        assert_eq!(
+            folder(r"C:\Logs\Gateway\archive\*.txt"),
+            r"C:\Logs\Gateway\archive"
+        );
+        assert_eq!(
+            folder(r"C:\ProgramData\HSM\logs\*\*\*"),
+            r"C:\ProgramData\HSM\logs"
+        );
+        assert_eq!(folder(r"C:\*.log"), r"C:\");
+        assert_eq!(folder("D:/Logs/*.log"), "D:/Logs");
+        let posix = |pattern| pattern_folder(pattern, PathFlavor::Posix);
+        assert_eq!(posix("/var/log/hsm/app/*.log"), "/var/log/hsm/app");
+        assert_eq!(posix("/**"), "/");
     }
 
     #[test]

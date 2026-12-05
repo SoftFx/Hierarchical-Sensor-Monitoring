@@ -8,7 +8,9 @@
 //! * `files` — one entry per log source (plus whatever shared files the server chooses), each with
 //!   the rule version it came with and its `spec`: the structure of `crate::schema`, never Vector
 //!   configuration. The helper renders Vector's JSON from it; the retention, `maxLineBytes` and
-//!   `deleteOutsideRoot` of each `file` source are part of it;
+//!   `deleteOutsideRoot` of each `file` source are part of it. The envelope is the same for a
+//!   Windows agent (#2040, part W2); only the specs differ, and `crate::schema` reads them by the
+//!   host's platform;
 //! * `secrets` — the log store's write logins, for Vector's `file` secret backend.
 //!
 //! It holds credentials, so the helper reads it only from a regular file that nobody but its owner
@@ -36,8 +38,9 @@ pub struct SourcePolicy {
     pub retention_secs: u64,
     /// The source's `max_line_bytes`; must equal the configuration's (fail closed otherwise).
     pub max_line_bytes: u64,
-    /// Delete delivered files outside the conventional root (`/var/log/hsm`) too, within the
-    /// policy's deletion roots. Off unless the server says so.
+    /// Delete delivered files outside the conventional root (`/var/log/hsm`;
+    /// `%ProgramData%\HSM\logs` on Windows) too, within the policy's deletion roots. Off unless
+    /// the server says so.
     pub delete_outside_root: bool,
 }
 
