@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Serialization;
 
 namespace HSMServer.Model.ManagementApi.ProductLogs
 {
@@ -15,6 +16,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // Changes with every save; pass it as expectedRevision to refuse a change made over a newer one.
         public long Revision { get; init; }
+
+        // In the answer of a save only: the sensors the log store could not check in time (away, busy, slow), saved unchecked;
+        // their runs report what the store says then. Absent when every sensor was checked.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public IReadOnlyList<string> Unchecked { get; init; }
     }
 
 

@@ -535,6 +535,41 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         [Fact]
+        public async Task ASlowStore_HoldsTheSaveForTheCheckDeadlineAtMost_AndTheAnswerNamesTheSensorsSavedUnchecked()
+        {
+            var (_, type) = await WorldAsync();
+
+            // The store answers "fast" at once; every other query in 2 s, whatever the token says.
+            var client = new Mock<ILogStoreClient>();
+            client.Setup(c => c.QueryAsync(It.IsAny<LogStoreTarget>(), It.IsAny<string>(), It.IsAny<LogStoreScope>(), It.IsAny<int>(),
+                                           It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+                  .Returns<LogStoreTarget, string, LogStoreScope, int, TimeSpan, CancellationToken>(async (_, query, _, _, _, _) =>
+                  {
+                      if (!query.Contains("(fast)"))
+                          await Task.Delay(TimeSpan.FromSeconds(2));
+
+                      return LogStoreResult<LogStoreRows>.Ok(new LogStoreRows([], false));
+                  });
+
+            var dryRun = new HSMServer.Core.LogSensors.LogSensorDryRun(BundledOptions(), client.Object, deadline: TimeSpan.FromMilliseconds(500));
+            var sensors = new[] { CountSensor("Fast", "fast") }.Concat(Enumerable.Range(0, 19).Select(i => CountSensor($"Slow {i:00}"))).ToList();
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var saved = await Controller(dryRun: dryRun).SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto { Sensors = sensors }, default);
+            watch.Stop();
+
+            // 20 queries of 2 s one after another would take 40 s; four at a time, 10 s.
+            Assert.Equal(200, StatusOf(saved));
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"{watch.Elapsed}");
+            Assert.Equal(sensors.Skip(1).Select(s => s.Name), Assert.IsType<LogTypeSensorsDto>(BodyOf(saved)).Unchecked);
+            Assert.Equal(1, _model.GetTypeSensors(type).Value.Revision);
+
+            // Every sensor checked: no list.
+            Assert.Null(Assert.IsType<LogTypeSensorsDto>(BodyOf(await Controller(dryRun: DryRun(LogStoreCallStatus.Ok)).SetLogProductTypeSensors(type,
+                new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Fast", "fast")] }, default))).Unchecked);
+        }
+
+        [Fact]
         public async Task AQueryTheStoreRefuses_Is422UnderItsFilter_AndAStoreThatCannotBeAsked_DoesNotBlockTheSave()
         {
             var (_, type) = await WorldAsync();

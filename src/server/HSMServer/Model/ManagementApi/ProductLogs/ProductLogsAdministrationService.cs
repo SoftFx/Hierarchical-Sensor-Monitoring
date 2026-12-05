@@ -271,16 +271,20 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             if (shape.Any)
                 return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Invalid, shape.ToDictionary());
 
+            IReadOnlyList<string> notChecked = null;
+
             if (_dryRun is not null && normalized.Count > 0)
             {
-                var refused = await _dryRun.CheckAsync(normalized, token);
+                var check = await _dryRun.CheckAsync(normalized, token);
 
-                if (refused.Count > 0)
-                    return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Invalid, refused);
+                if (check.Refused.Count > 0)
+                    return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Invalid, check.Refused);
+
+                notChecked = check.Unchecked.Count > 0 ? check.Unchecked : null;
             }
 
             return ToWrite(_model.SetTypeSensors(name, normalized, request?.ExpectedRevision, ChangeSetRecorder.InitiatorOf(caller, _users)),
-                LogSensorsDtoMapper.ToDto);
+                sensors => LogSensorsDtoMapper.ToDto(sensors) with { Unchecked = notChecked });
         }
 
 
