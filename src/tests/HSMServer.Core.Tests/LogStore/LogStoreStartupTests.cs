@@ -4,13 +4,14 @@ using HSMServer.ServerConfiguration;
 using Microsoft.Extensions.Configuration;
 using System;
 using System.IO;
+using System.Net.Security;
 using System.Text;
 using Xunit;
 
 namespace HSMServer.Core.Tests.LogStore
 {
     // The server side of the store connection at startup (#2036): the write login files HSM's Caddy would still load
-    // although no configured class and tenant uses them.
+    // although no configured class and tenant uses them, and the read client's connection handler.
     public sealed class LogStoreStartupTests : IDisposable
     {
         private readonly string _folder = Path.Combine(Path.GetTempPath(), $"hsm-log-secrets-{Guid.NewGuid():N}");
@@ -66,6 +67,30 @@ namespace HSMServer.Core.Tests.LogStore
         public void FindStaleWriteLogins_NoFolder_None()
         {
             Assert.Empty(LogStoreStartup.FindStaleWriteLogins(_folder, Bundled("""{ "Tenants": "0:0" }""")));
+        }
+
+        [Fact]
+        public void PrimaryHandler_RenewsItsConnections_ChecksCertificates()
+        {
+            // The client lives in a singleton for the server's lifetime: its connections are renewed, so a store
+            // whose address resolves elsewhere (a recreated container, a moved DNS name) is found again.
+            using var handler = LogStoreStartup.CreatePrimaryHandler(Bundled("""{ "Tenants": "0:0" }"""));
+
+            Assert.Equal(LogStoreStartup.ConnectionLifetime, handler.PooledConnectionLifetime);
+            Assert.True(handler.PooledConnectionLifetime <= TimeSpan.FromMinutes(5));
+            Assert.Null(handler.SslOptions.RemoteCertificateValidationCallback);
+        }
+
+        [Fact]
+        public void PrimaryHandler_AllowUntrustedCertificate_AcceptsAnyCertificate()
+        {
+            var options = new LogStoreOptions { Mode = LogStoreMode.Existing, Targets = [], AllowUntrustedCertificate = true };
+
+            using var handler = LogStoreStartup.CreatePrimaryHandler(options);
+
+            Assert.Equal(LogStoreStartup.ConnectionLifetime, handler.PooledConnectionLifetime);
+            Assert.NotNull(handler.SslOptions.RemoteCertificateValidationCallback);
+            Assert.True(handler.SslOptions.RemoteCertificateValidationCallback(null, null, null, SslPolicyErrors.RemoteCertificateChainErrors));
         }
     }
 }

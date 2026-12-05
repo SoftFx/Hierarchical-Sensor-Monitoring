@@ -94,6 +94,22 @@ namespace HSMServer.LogStore
                             .ToList();
         }
 
+        // How long a connection to the store is reused before a new one is opened (and its name resolved again).
+        internal static readonly TimeSpan ConnectionLifetime = TimeSpan.FromMinutes(5);
+
+        // The read client is captured by singletons (ConfiguredLogStore, the startup check) for the server's lifetime,
+        // so IHttpClientFactory never rotates its handler: the handler renews its own connections instead, and a
+        // store whose address now resolves elsewhere (a recreated container, a moved DNS name) is found again.
+        internal static SocketsHttpHandler CreatePrimaryHandler(LogStoreOptions options)
+        {
+            var handler = new SocketsHttpHandler { PooledConnectionLifetime = ConnectionLifetime };
+
+            if (options.AllowUntrustedCertificate)
+                handler.SslOptions.RemoteCertificateValidationCallback = static (_, _, _, _) => true;
+
+            return handler;
+        }
+
         [GeneratedRegex("^logs-[a-z][a-z0-9-]*-[0-9]+-[0-9]+$")]
         private static partial Regex WriteLoginFileRegex();
 
@@ -106,12 +122,7 @@ namespace HSMServer.LogStore
 
             // Each call has its own timeout (VictoriaLogsClient); the client's own is off.
             services.AddHttpClient<ILogStoreClient, VictoriaLogsClient>(client => client.Timeout = Timeout.InfiniteTimeSpan)
-                    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
-                    {
-                        ServerCertificateCustomValidationCallback = options.AllowUntrustedCertificate
-                            ? HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
-                            : null,
-                    });
+                    .ConfigurePrimaryHttpMessageHandler(() => CreatePrimaryHandler(options));
 
             if (options.IsOn)
                 services.AddHostedService<LogStoreStartupCheck>();
