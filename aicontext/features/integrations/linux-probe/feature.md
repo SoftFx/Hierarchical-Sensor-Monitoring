@@ -632,8 +632,10 @@ Modules:
   narrowed policy, a source refused by the policy or by Vector leaving the shared pipeline running,
   a pipeline with no source left refused and removed), `src/prune.rs`, `tests/contract.rs` (the
   server's golden `tests/contracts/product-logs/host-configuration.json`, or
-  `HSM_HOST_CONFIGURATION_CONTRACT`, through the envelope check, the schema, a permissive policy and
-  pruning; skipped with a message when absent), `src/schema.rs` (about 50 refusals), `tests/vector_host.rs` (real Vector,
+  `HSM_HOST_CONFIGURATION_CONTRACT`, through the envelope check, the schema, a permissive policy
+  (its read roots, journal units and `containers: ["gateway-"]`) and pruning: every file renders
+  but an unfiltered container source, and a pruning note is allowed only for what read a refused
+  file; a missing golden file fails the test), `src/schema.rs` (about 50 refusals), `tests/vector_host.rs` (real Vector,
   `#[ignore]`, run by `build-deb.sh` with `--features insecure-test-sinks`: every schema component
   accepted by real Vector (the remap drop options and a `.dropped` input included), the golden
   configuration rendered and pruned validates, a source with VRL Vector refuses leaves the shared
