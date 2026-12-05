@@ -76,10 +76,11 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
                 // A disconnected caller must not keep the per-item evaluator pass running.
                 cancellation.ThrowIfCancellationRequested();
 
-                if (!product.IsRoot || _model.GetProduct(product.Id) is not { Success: true, Value: { Model.HasLogs: true } view})
+                // Sight first (silent): an invisible product's view is never built.
+                if (!product.IsRoot || !_authorization.IsVisible(user, ApiTokenResource.Product(product.Id)))
                     continue;
 
-                if (_authorization.IsVisible(user, ApiTokenResource.Product(product.Id)))
+                if (_model.GetProduct(product.Id) is { Success: true, Value: { Model.HasLogs: true } view })
                     all.Add(view);
             }
 

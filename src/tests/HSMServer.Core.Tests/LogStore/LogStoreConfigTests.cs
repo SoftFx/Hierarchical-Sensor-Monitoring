@@ -414,7 +414,7 @@ namespace HSMServer.Core.Tests.LogStore
         // === The addresses readers query (#2042) ===
 
         [Fact]
-        public void Existing_QueryUrlAndUiUrl_AreTheClassesOwn_AndQueryFallsBackToTheReadAddress()
+        public void Existing_QueryUrlAndUiUrl_AreTheClassesOwn_AndQueryFallsBackToTheReadUrl_NeverTheWriteUrl()
         {
             var config = Bind("""
                 { "LogStore": { "Mode": "Existing", "Existing": { "Classes": [
@@ -434,7 +434,33 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Equal(new Uri("https://r2.example.com"), config.Options.Find("mid", 0, 0).QueryUri);
             Assert.Null(config.Options.Find("mid", 0, 0).UiUri);
 
-            Assert.Equal(new Uri("https://w3.example.com"), config.Options.Find("long", 0, 0).QueryUri);
+            // Only WriteUrl: HSM reads there, but it is never published.
+            Assert.Equal(new Uri("https://w3.example.com"), config.Options.Find("long", 0, 0).ReadUri);
+            Assert.Null(config.Options.Find("long", 0, 0).QueryUri);
+        }
+
+        /// <summary>
+        /// From the settings to what the log catalog publishes (#2042): QueryUrl wins, else ReadUrl; a class with only
+        /// WriteUrl publishes no address, because its ingest address would reach every viewer of a product.
+        /// </summary>
+        [Fact]
+        public void TheCatalogAddress_IsQueryUrlElseReadUrl_NeverTheWriteUrl()
+        {
+            var config = Bind("""
+                { "LogStore": { "Mode": "Existing", "Existing": { "Classes": [
+                  { "Name": "short", "WriteUrl": "https://w1.example.com", "ReadUrl": "https://r1.example.com", "QueryUrl": "https://q1.example.com", "Tenants": [ { } ] },
+                  { "Name": "mid", "WriteUrl": "https://w2.example.com", "ReadUrl": "https://r2.example.com", "Tenants": [ { } ] },
+                  { "Name": "long", "WriteUrl": "https://w3.example.com", "Tenants": [ { } ] } ] } } }
+                """);
+
+            Assert.Empty(config.Resolve(Domain));
+            var addresses = new StoreQueryAddresses(config.Options);
+
+            Assert.Equal("https://q1.example.com", addresses.Of(config.Options.Find("short", 0, 0)).Url);
+            Assert.Equal("https://r2.example.com", addresses.Of(config.Options.Find("mid", 0, 0)).Url);
+
+            var writeOnly = addresses.Of(config.Options.Find("long", 0, 0));
+            Assert.Equal(("store", null, StoreQueryAddresses.NoReadAddressUnavailable), (writeOnly.Via, writeOnly.Url, writeOnly.Unavailable));
         }
 
         [Theory]

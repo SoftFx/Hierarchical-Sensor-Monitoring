@@ -209,8 +209,10 @@ namespace HSMServer.ServerConfiguration
                 var readUri = string.IsNullOrWhiteSpace(storageClass.ReadUrl)
                     ? writeUri
                     : ToUri(storageClass.ReadUrl, $"{at}.{nameof(ExistingLogStoreClassConfig.ReadUrl)}", errors);
+                // Published to every viewer of a product (the log catalog): only an address set to be read at, never
+                // the write address HSM's own reads fall back to.
                 var queryUri = string.IsNullOrWhiteSpace(storageClass.QueryUrl)
-                    ? readUri
+                    ? string.IsNullOrWhiteSpace(storageClass.ReadUrl) ? null : readUri
                     : ToUri(storageClass.QueryUrl, $"{at}.{nameof(ExistingLogStoreClassConfig.QueryUrl)}", errors);
                 var uiUri = string.IsNullOrWhiteSpace(storageClass.UiUrl)
                     ? null
@@ -452,7 +454,8 @@ namespace HSMServer.ServerConfiguration
         public string ReadUrl { get; set; } = string.Empty;
 
         // The address people and AI agents query the store at, under its own access (the log catalog shows it to every
-        // viewer of a product, #2042); empty: ReadUrl. Set it when HSM reads through an address others cannot reach.
+        // viewer of a product, #2042); empty: ReadUrl; neither set: none, never WriteUrl (the class cannot be queried
+        // from the catalog). Set it when HSM reads through an address others cannot reach.
         public string QueryUrl { get; set; } = string.Empty;
 
         // The store's web UI (vmui), for links; empty: none.

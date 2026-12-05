@@ -41,13 +41,16 @@ namespace HSMServer.Core.LogStore
 
 
     /// <summary>
-    /// The store's own addresses: an existing store's query address (its QueryUrl, else its read address), under the
+    /// The store's own addresses: an existing store's query address (its QueryUrl, else its ReadUrl, never its write
+    /// address; neither set: unavailable), under the
     /// store's own access; the bundled store cannot be read from outside until HSM's read gate exists (step 4). An
     /// address with a user part is never given: it may hold a password.
     /// </summary>
     public sealed class StoreQueryAddresses : ILogQueryAddresses
     {
         public const string BundledUnavailable = "read through HSM's read gate, not installed yet";
+
+        public const string NoReadAddressUnavailable = "no read address is set for this class (QueryUrl or ReadUrl); ask the store's operator";
 
         public const string UserPartUnavailable = "the query address has a user part, which is never shown; ask the store's operator";
 
@@ -75,7 +78,11 @@ namespace HSMServer.Core.LogStore
             if (target.IsBundled)
                 return new LogQueryAddress { Via = "none", Auth = "none", Unavailable = BundledUnavailable };
 
-            var url = target.QueryUri ?? target.ReadUri;
+            // QueryUri only: ReadUri falls back to the write address, which is never published.
+            var url = target.QueryUri;
+
+            if (url is null)
+                return new LogQueryAddress { Via = "store", Auth = "storeLogin", Unavailable = NoReadAddressUnavailable };
 
             if (HasUserPart(url))
                 return new LogQueryAddress { Via = "store", Auth = "storeLogin", Unavailable = UserPartUnavailable };

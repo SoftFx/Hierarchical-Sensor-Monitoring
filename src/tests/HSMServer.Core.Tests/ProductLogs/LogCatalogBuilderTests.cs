@@ -229,14 +229,19 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
         [Fact]
-        public void AnExistingStoreWithoutAQueryAddress_IsQueriedAtItsReadAddress()
+        public void AnExistingStoreWithoutAPublishedAddress_CannotBeQueried_AndNeitherItsReadNorWriteAddressIsShown()
         {
             var store = ExistingStore(Existing("short", 0));
 
             var catalog = LogCatalogBuilder.Build(StandardView(), StandardType(), false, store, new StoreQueryAddresses(store), null);
+            var query = catalog.Stores[0].Query;
 
-            Assert.Equal("http://vl-short.internal:9428", catalog.Stores[0].Query.Url);
-            Assert.Null(catalog.Stores[0].Query.Ui);
+            Assert.Equal(("store", "storeLogin"), (query.Via, query.Auth));
+            Assert.Null(query.Url);
+            Assert.Null(query.Ui);
+            Assert.Equal(StoreQueryAddresses.NoReadAddressUnavailable, query.Unavailable);
+            Assert.DoesNotContain("vl-short.internal", Json(catalog));
+            Assert.DoesNotContain(WriteHost, Json(catalog));
         }
 
         [Fact]
