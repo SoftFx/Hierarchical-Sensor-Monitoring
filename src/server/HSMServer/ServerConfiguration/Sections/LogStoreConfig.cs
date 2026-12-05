@@ -125,7 +125,8 @@ namespace HSMServer.ServerConfiguration
         public static string RetentionVariable(string className) =>
             $"HSM_LOGS_{className.ToUpperInvariant().Replace('-', '_')}_RETENTION";
 
-        // The retention docker-compose.yml gives a bundled class whose variable is not set.
+        // The bundled classes, with the retention docker-compose.yml gives one whose variable is not set. Only these
+        // have a store (logs-<class>), a write route in Caddy's entrypoint and a retention variable.
         private static readonly Dictionary<string, string> _bundledDefaultRetention = new(StringComparer.Ordinal)
         {
             ["short"] = "60d",
@@ -273,7 +274,9 @@ namespace HSMServer.ServerConfiguration
                 errors.Add($"{prefix}.{nameof(BundledLogStoreConfig.Classes)} is empty: name the storage classes of docker-compose.yml (short,long).");
 
             foreach (var name in classes)
-                CheckClassName(name, $"{prefix}.{nameof(BundledLogStoreConfig.Classes)}", errors);
+                if (!_bundledDefaultRetention.ContainsKey(name))
+                    errors.Add($"{prefix}.{nameof(BundledLogStoreConfig.Classes)}: '{name}' is not a class of docker-compose.yml " +
+                               $"({string.Join(", ", _bundledDefaultRetention.Keys)}): it has no store and no write route.");
 
             if (classes.Distinct(StringComparer.Ordinal).Count() != classes.Length)
                 errors.Add($"{prefix}.{nameof(BundledLogStoreConfig.Classes)} names a class twice (was '{bundled.Classes}').");

@@ -236,15 +236,14 @@ namespace HSMServer.Core.Tests.LogStore
         }
 
         [Fact]
-        public void Bundled_Retention_DefaultsToTheComposeDefaults_UnknownForOtherClasses()
+        public void Bundled_Retention_DefaultsToTheComposeDefaults()
         {
-            var config = Bind("""{ "LogStore": { "Mode": "Bundled", "Bundled": { "Classes": "short,long,audit" } } }""");
+            var config = Bind("""{ "LogStore": { "Mode": "Bundled", "Bundled": { "Classes": "short,long" } } }""");
 
             Assert.Empty(config.Resolve(Domain, BundledMode));
 
             Assert.Equal(TimeSpan.FromDays(60), config.Options.RetentionOf("short"));
             Assert.Equal(TimeSpan.FromDays(365), config.Options.RetentionOf("long"));
-            Assert.Null(config.Options.RetentionOf("audit"));
             Assert.Empty(config.Warnings);
         }
 
@@ -260,8 +259,11 @@ namespace HSMServer.Core.Tests.LogStore
 
         [Theory]
         [InlineData("""{ "Classes": "" }""", "Classes is empty")]
-        [InlineData("""{ "Classes": "short,Short" }""", "is not a class name")]
+        [InlineData("""{ "Classes": "short,Short" }""", "'Short' is not a class of docker-compose.yml")]
         [InlineData("""{ "Classes": "short,short" }""", "names a class twice")]
+        // docker-compose.yml runs a store, and Caddy's entrypoint a write route, for short and long only.
+        [InlineData("""{ "Classes": "short,audit" }""", "'audit' is not a class of docker-compose.yml (short, long)")]
+        [InlineData("""{ "Classes": "long-term" }""", "'long-term' is not a class of docker-compose.yml (short, long)")]
         [InlineData("""{ "Tenants": "" }""", "Tenants is empty")]
         [InlineData("""{ "Tenants": "0" }""", "is not a tenant")]
         [InlineData("""{ "Tenants": "-1:0" }""", "is not a tenant")]
