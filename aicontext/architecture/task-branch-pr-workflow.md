@@ -31,7 +31,7 @@ focused re-review status.
 
 ## Review/Fix Loop
 
-- Before every push, review what the push adds: see the pre-push self-review rule in `CLAUDE.md` → Review Rules (the single copy of it). The PR bot (`claude-review.yml`) is the second reader, not the first.
+- PR review is the Codex review/autofix loop (`codex-review.yml`): see `CLAUDE.md` → Review Rules (the single copy of the rule) and `docs/agents/codex-review.md`. Read the autofix decisions; pull its commits before the next push.
 - Run role-based review when the PR touches compatibility-sensitive or shared behavior.
 - Fix confirmed blockers.
 - Rerun only focused roles after fixes.

@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "findings"],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "One or two sentences on the change and the overall verdict."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["priority", "title", "file", "line", "details", "suggested_fix"],
+        "properties": {
+          "priority": { "type": "string", "enum": ["P0", "P1", "P2"] },
+          "title": { "type": "string", "description": "One line naming the defect." },
+          "file": { "type": "string", "description": "Repository-relative path." },
+          "line": { "type": ["integer", "null"], "description": "1-based line in the PR head, or null." },
+          "details": { "type": "string", "description": "Failure scenario: concrete input or state, and the wrong result." },
+          "suggested_fix": { "type": "string", "description": "The smallest change that removes the defect." }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["commit_title", "decisions"],
+  "properties": {
+    "commit_title": {
+      "type": "string",
+      "description": "Imperative commit title, at most 72 characters, for the fixes made. Empty when nothing was changed."
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["finding", "decision", "reason"],
+        "properties": {
+          "finding": { "type": "string", "description": "The finding's title, as given." },
+          "decision": { "type": "string", "enum": ["fixed", "declined"] },
+          "reason": { "type": "string", "description": "What was changed, or why the finding is not a defect of this PR." }
+        }
+      }
+    }
+  }
+}

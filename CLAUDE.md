@@ -151,7 +151,11 @@ When adding new functionality:
 - Initial review may use a role pack selected from changed surfaces.
 - Re-review after fixes must be focused: rerun only roles whose risk area changed.
 - Findings should lead with severity, file/line references, impact, and suggested fix.
-- **Review your own diff before pushing it.** Each push reviews what it adds, after committing it (a range sees committed work only): the first push reviews the whole branch (`git fetch origin master`, then `/code-review medium origin/master...HEAD` or `/matt:code-review origin/master`), a later push only its new commits (`/code-review medium @{upstream}..HEAD`). After a rebase onto master or a merge of master, review the whole branch again with the first-push command, then push with `git push --force-with-lease`. Adjudicate the findings and fix what is real. Commits that only fix a review finding are re-verified (build, narrowest tests), not re-reviewed; if a fix goes beyond its finding, run the same review again and keep declining findings you already declined. This holds for every push, with or without `/work-issue`; this bullet is the only copy of the rule — other docs link here. The PR bot (`claude-review.yml`) is the second reader, not the first: every round of it is a paid API call plus a full rebuild/verify/push cycle, and its rounds are worth spending on what a local pass could not see.
+- **PR review is the Codex loop.** `codex-review.yml` reviews every non-draft PR on open, on ready and on each push, posts the findings (P0–P2) as a PR comment, and autofixes P0/P1 findings in up to `CODEX_AUTOFIX_MAX_ROUNDS` rounds (default 3): Codex fixes or declines each finding, the workflow pushes the fix to the PR branch, and the new commit is reviewed again. The `No P0/P1 findings` check is red while such findings remain. How it works, how to stop it, setup: `docs/agents/codex-review.md`. This bullet is the only copy of the rule — other docs link here.
+  - Open PRs as draft while work is in progress; every push to a ready PR is a paid review.
+  - Autofix commits land on your branch: `git pull --rebase` before your next push.
+  - Read the autofix decisions before handoff: a fix can be wrong, and a declined finding can be real. Adjudicate findings by their nature, not by their source.
+  - A local review before pushing (`/code-review medium origin/master...HEAD`, `/matt:code-review origin/master`, the `codex` plugin) is optional, for a second look at a large or risky change.
 - Never merge to `master` or `main`; stop at human handoff.
 
 ## Compatibility Rules
