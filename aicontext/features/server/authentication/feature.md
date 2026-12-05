@@ -61,7 +61,7 @@ Not operator-visible. The observable signals of a lost/rotated ring are behavior
 ## Dependencies
 
 - Depends on: ASP.NET Core Data Protection (shared framework)
-- Used by: cookie authentication (`Authentication`), antiforgery (MVC/Razor forms)
+- Used by: cookie authentication (`Authentication`), antiforgery (MVC/Razor forms); through the cookie, the log read gate (#2039): vmui and the log queries of a signed-in browser are allowed on the web session that Caddy's `forward_auth` passes to `/logs-gate`, so a lost ring also signs vmui readers out (`aicontext/features/server/log-read-gate/feature.md`)
 
 ## Tests
 
