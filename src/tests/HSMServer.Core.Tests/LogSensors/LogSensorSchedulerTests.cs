@@ -287,6 +287,34 @@ namespace HSMServer.Core.Tests.LogSensors
 
 
         [Fact]
+        public async Task TheLinksOfTheBundledStore_OpenVmuiBehindTheReadGate()
+        {
+            var plain = Target();
+            var bundled = new LogStoreTarget
+            {
+                ClassName = plain.ClassName,
+                WriteUri = new Uri("https://hsm.example.com/logs/standard"),
+                AccountId = 0,
+                ProjectId = 0,
+                StreamFields = plain.StreamFields,
+                NameField = plain.NameField,
+                ReadUri = plain.ReadUri,
+                IsBundled = true,
+            };
+            var store = new LogStoreOptions { Mode = LogStoreMode.Bundled, Targets = [bundled] };
+            _client.Answer = (query, _) => query.Contains("max(_time) last") ? Rows(StreamRow("gw", "gateway", "main", 7, "2026-12-05T10:04:00Z")) : Rows();
+
+            var scheduler = new LogSensorScheduler(store, _client, new LogGateQueryAddresses(store),
+                () => Inputs([Product(_gateway, "gw", "gateway")]), _values, _stateStore, null, () => _now);
+
+            await scheduler.TickAsync();
+            await scheduler.WhenPosted();
+
+            var lines = _values.Posted(_gateway).Single(v => v.Value.Path == ".logs/gateway/main/Lines");
+            Assert.Contains("https://hsm.example.com/logs/standard/select/vmui/#/?query=", lines.Value.Comment);
+        }
+
+        [Fact]
         public async Task AChurnOfProductsTypesAndDefinitions_KeepsTheStateBounded_AndTheRowRoundTrips()
         {
             var options = LogSensorOptions.Default with { StreamForgetAfter = TimeSpan.FromMinutes(30), CatchUpHorizon = TimeSpan.FromHours(1) };

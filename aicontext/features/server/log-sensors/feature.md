@@ -15,7 +15,7 @@ HSM reads the log store with statistics queries only (ADR-0026, point 4: no log 
 
 Each product also gets `.logs/Log sensors` (Bool, no alert): false while a class or tenant its logs are in cannot be read, its type's sensors cannot be read, or it has more streams than are posted; the comment says what is wrong. Posted when it changes and hourly.
 
-A value's comment says what it counts and ends with a link to the lines of its window in the store's web UI (`UiUrl` through `ILogQueryAddresses`, vmui's `#/?query=...&g0.end_input=...` with the tenant), at most 2 KB and never with a value from the logs; without a UI address the comment says `No UI address is set for the log store.`
+A value's comment says what it counts and ends with a link to the lines of its window in the store's web UI (the `Ui` of `ILogQueryAddresses`: for the bundled store vmui behind HSM's read gate, `https://<HSM>/logs/<class>/select/vmui/`, see `../log-read-gate/feature.md`; for an existing store its `UiUrl`; vmui's `#/?query=...&g0.end_input=...` with the tenant), at most 2 KB and never with a value from the logs; without a UI address the comment says `No UI address is set for the log store.`
 
 ## Invariants
 
@@ -105,4 +105,4 @@ See `tests.md`.
 - A restart while lanes still hold batches posts those windows again (their cursors were not saved).
 - An average merged across a product's names or colliding streams is the largest of the averages, not a weighted one.
 - A store answering more than 10 000 rows for a window is cut off; the rest of that window is not posted (logged once per job, counted in `Values not posted`).
-- The read gate (step 4) is not used: HSM reads with the store's read login, and the links point at the store's own UI.
+- HSM's own queries do not go through the read gate (#2039): the scheduler reads with the store's read login; only the links in the comments point at the gate's vmui for the bundled store, where the reader's own filter applies.
