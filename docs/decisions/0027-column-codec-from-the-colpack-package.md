@@ -27,7 +27,7 @@ decoding, and the server must keep writing exactly the bytes its golden sets pin
 1. **HSM takes the shared codec from the ColPack package and keeps no copy of it.** From ColPack: `ColPack.Format`
    (`ByteSink`, `ByteReader`, `IntColumn`, `DoubleColumn`, `StringColumn`, `Presence`, `RawBits`, `Crc32C`,
    `ChunkFormatException`/`ChunkFormatError`, `Corrupt`, `PayloadTooLargeException`, and `ZstdFrame` with its results
-   `ZstdFrameInfo`, `ZstdDecompressResult`, `ZstdDecompressStatus`) and `ColPack.Batches`
+   `ZstdFrameInfo`, `ZstdFrameHeaderStatus`, `ZstdDecompressResult`, `ZstdDecompressStatus`) and `ColPack.Batches`
    (`TableBatch`, `TableBatchColumn`, `TableBatchHeader`, `TableBatchCodec`, `TableBatchFormatException`/`Error`,
    `TableBatchEncodeStats`, `TableColumnType`, `TableNullMap`).
 2. **What is HSM's stays in HSM:** the sealed chunk (`ChunkCodec`: header, checksum, zstd, chunking; `PayloadWriter`,
@@ -37,9 +37,10 @@ decoding, and the server must keep writing exactly the bytes its golden sets pin
    `UnknownVersion`, before the rest of the header, as its own codec did. Format 2 and its `String` column type are not
    HSM's: the block format and format 1 refuse type 4 where they refuse an unknown type. The check that stored bytes
    are exactly one zstd frame and the decompression into a buffer of the declared length are ColPack's `ZstdFrame`,
-   which reports what it found and throws nothing; `ChunkCodec` and `TableBlockReader` keep their own refusals on top
-   of it (which frames they accept, in what order, with which exception, error and message), so a chunk or a block is
-   refused exactly as before.
+   which reports what it found and throws nothing; `ChunkCodec`, `TableBlockReader` and the server's check of a large
+   file's pieces (`FilePiece`: zstd's reading of the frame header, the window a piece asks for, the decompression with
+   a window limit) keep their own refusals on top of it (which frames they accept, in what order, with which exception,
+   error and message), so a chunk, a block or a piece is refused exactly as before.
 3. **HSM pins the package version** (`ColPack` 0.1.0 in every project that references it; NuGet resolves the lowest
    version a reference allows, so the build uses exactly that one). **Upgrading it is a deliberate pull request**
    whose guard is HSM's own golden sets: the golden chunks (`Golden/`) and the golden table batches
