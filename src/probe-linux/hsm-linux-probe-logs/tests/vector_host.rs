@@ -667,6 +667,22 @@ fn a_reload_stuck_behind_a_retrying_sink_is_followed_by_a_restart() {
                 .is_ok_and(|metrics| metrics.errors_total > 0.0)
         },
     );
+    // Between two attempts a reload sometimes did complete (seen once in 2026-12 on a build
+    // container). A request held in flight never ends before its 60 s timeout, so the reload is
+    // stuck every time: something now accepts on that port and never answers.
+    let holder = TcpListener::bind(nobody.trim_start_matches("http://").trim_end_matches('/'))
+        .expect("the free port was taken meanwhile");
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = holder.accept() {
+            held.push(stream);
+            let _ = held_tx.send(());
+        }
+    });
+    held_rx
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| panic!("no retry reached the holder; Vector's log:\n{}", host.log()));
     let changed = host.configuration(
         "v2",
         vec![("app.json", host.app_spec(&format!("{nobody}changed")))],
