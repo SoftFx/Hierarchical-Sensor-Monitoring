@@ -74,7 +74,7 @@ What the hosts would make of lines with a product type's rules, before they are 
   - Journaled as a read: `Rules preview`, with `N line(s) pasted` or `from the store`, never a line.
   - No line is logged at any level.
   - The request and answer types are classes whose `ToString` names the type and counts only, because MVC writes action arguments at Trace.
-  - `AddHsmMcpServer` keeps the `ModelContextProtocol` log categories at Information. Below it the SDK writes whole JSON-RPC messages, tool arguments included, through its "...Sensitive" log variants (a wire test shows it).
+  - `AddHsmMcpServer` floors the `ModelContextProtocol` log categories at Information (`McpLogFloor`). Below it the SDK writes whole JSON-RPC messages, tool arguments included, through its "...Sensitive" log variants (a wire test shows it). The floor is not a logging filter: it wraps the application's `ILoggerFactory`, so an SDK logger is never enabled below Information, and no configuration (a more specific category, a provider's own level) turns it back on.
 - **The page.** The Preview card under "What is not kept" works as follows:
   - It takes pasted lines (one per row, with one application and log for all of them) or "Recent lines from the store".
   - It sends the draft on the page, saved or not. When the JSON editor is open, it sends the editor's text.

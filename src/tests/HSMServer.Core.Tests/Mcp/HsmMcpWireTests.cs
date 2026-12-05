@@ -20,6 +20,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -563,21 +564,23 @@ namespace HSMServer.Core.Tests.Mcp
 
 
         /// <summary>
-        /// The log catalog (#2042) over the wire: a viewer's token calls it and gets the guide and an empty page with its
-        /// paging echo as structured content (the stubbed model holds no product whose logs are in use).
-        /// </summary>
-        /// <summary>
         /// The SDK writes a whole JSON-RPC message (a tool's arguments: a rules preview's lines, #2043) through its
         /// "...Sensitive" log variants when its logger is enabled at Trace. The server sets the minimum level to Trace for every
         /// category, so AddHsmMcpServer keeps the SDK's categories at Information: nothing it logs holds an argument.
         /// </summary>
-        [Fact]
-        public async Task Wire_NoLogOfTheSdk_HoldsAToolsArguments_UnderTheServersTraceLevel()
+        /// <remarks>
+        /// The floor is not a filter: configuration cannot lower it, neither by a more specific category nor for one
+        /// provider (the second case turns both on, as an appsettings.json or an environment variable could).
+        /// </remarks>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Wire_NoLogOfTheSdk_HoldsAToolsArguments_UnderTheServersTraceLevel(bool configurationAsksForTrace)
         {
             const string Marker = "line-7f1e2d9c-never-logged";
             var logs = new CapturingLoggerProvider();
 
-            using var host = BuildHost(logs);
+            using var host = BuildHost(logs, configurationAsksForTrace);
             host.Start();
 
             await using (var client = await ConnectAsync(host))
@@ -622,6 +625,10 @@ namespace HSMServer.Core.Tests.Mcp
         }
 
 
+        /// <summary>
+        /// The log catalog (#2042) over the wire: a viewer's token calls it and gets the guide and an empty page with its
+        /// paging echo as structured content (the stubbed model holds no product whose logs are in use).
+        /// </summary>
         [Fact]
         public async Task Wire_GetLogCatalog_AnswersTheGuide_AsStructuredContent()
         {
@@ -1095,9 +1102,21 @@ namespace HSMServer.Core.Tests.Mcp
         }
 
 
-        private IHost BuildHost(Microsoft.Extensions.Logging.ILoggerProvider logs = null)
+        private IHost BuildHost(Microsoft.Extensions.Logging.ILoggerProvider logs = null, bool configurationAsksForTrace = false)
         {
+            const string SdkServer = "ModelContextProtocol.Server.McpServer";
+
             return Host.CreateDefaultBuilder()
+                // Configuration that asks for the SDK's server at Trace: for every provider, and for the capturing one.
+                .ConfigureAppConfiguration(configuration =>
+                {
+                    if (configurationAsksForTrace)
+                        configuration.AddInMemoryCollection(new Dictionary<string, string>
+                        {
+                            [$"Logging:LogLevel:{SdkServer}"] = "Trace",
+                            [$"Logging:{nameof(CapturingLoggerProvider)}:LogLevel:{HsmMcpServiceCollectionExtensions.McpLogCategory}"] = "Trace",
+                        });
+                })
                 // The server's own setting (Program.cs): every level is passed on, the filters decide.
                 .ConfigureLogging(logging =>
                 {
@@ -1106,6 +1125,9 @@ namespace HSMServer.Core.Tests.Mcp
 
                     logging.SetMinimumLevel(Microsoft.Extensions.Logging.LogLevel.Trace);
                     logging.AddProvider(logs);
+
+                    if (configurationAsksForTrace)
+                        logging.AddFilter(SdkServer, Microsoft.Extensions.Logging.LogLevel.Trace);
                 })
                 // Development turns on ValidateScopes + ValidateOnBuild: a
                 // root-scope resolution of the scoped SensorTreeReadService (or

@@ -1,6 +1,5 @@
 using HSMServer.ServerConfiguration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Protocol;
 
 namespace HSMServer.Mcp
@@ -22,9 +21,9 @@ namespace HSMServer.Mcp
             services.AddHttpContextAccessor();
 
             // The SDK writes whole JSON-RPC messages (tool arguments and results: a rules preview's lines among them, #2043)
-            // through its "...Sensitive" log variants whenever its logger is enabled at Trace, at any level the variant has.
-            // Information and above only: its logger is then never enabled at Trace, and it writes the variants without them.
-            services.AddLogging(logging => logging.AddFilter(McpLogCategory, LogLevel.Information));
+            // through its "...Sensitive" log variants whenever its logger is enabled at Trace. Its loggers are floored at
+            // Information, below the filters, so no configuration turns them back on (McpLogFloor).
+            services.AddMcpLogFloor(McpLogCategory);
 
             return services.AddMcpServer(options =>
                 {

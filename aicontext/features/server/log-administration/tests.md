@@ -69,7 +69,7 @@ Over the real log model, cache and configuration database, with a cookie `User` 
   - the draft's masking replaces the saved one;
   - the byte limit is removed.
 
-`Mcp/HsmMcpWireTests.Wire_NoLogOfTheSdk_HoldsAToolsArguments_UnderTheServersTraceLevel` sends a real tools/call of `preview_log_product_type_rules` with a marker line through the in-memory host at Trace. No captured log holds the marker, and no `ModelContextProtocol` log is below Information. **Fail-first:** without the filter in `AddHsmMcpServer`, the SDK's Trace log of the received message holds the line.
+`Mcp/HsmMcpWireTests.Wire_NoLogOfTheSdk_HoldsAToolsArguments_UnderTheServersTraceLevel` sends a real tools/call of `preview_log_product_type_rules` with a marker line through the in-memory host at Trace. No captured log holds the marker, and no `ModelContextProtocol` log is below Information. A second case adds configuration that asks for `ModelContextProtocol.Server.McpServer` at Trace (for every provider and for the capturing one) and a code filter at Trace: the same holds. **Fail-first:** without the floor in `AddHsmMcpServer`, the SDK's Trace log of the received message holds the line; with a logging filter in its place (the first fix), the configuration case holds it.
 
 `ProductLogs/RustRegexTests.cs` covers:
 
