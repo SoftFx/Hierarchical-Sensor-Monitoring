@@ -991,7 +991,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             using var hosts = new HSMServer.Core.ProductLogs.Host.HostLogConfigurationService(service, _valuesCache, HostConfigurationComposerTests.Store(),
                 HostConfigurationComposerTests.Secrets());
-            var version = hosts.Get(product.Id).Version;
+            var version = hosts.Get(product.Id, HSMServer.Core.ProductLogs.Host.HostPlatform.Linux).Version;
             var typeRevision = service.GetProductType(name).Value.Revision;
             var rulesChanged = 0;
             service.RulesChanged += () => rulesChanged++;
@@ -1009,7 +1009,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             Assert.Equal(typeRevision, service.GetProductType(name).Value.Revision);
             Assert.Equal(0, rulesChanged);
-            Assert.Equal(version, hosts.Get(product.Id).Version);
+            Assert.Equal(version, hosts.Get(product.Id, HSMServer.Core.ProductLogs.Host.HostPlatform.Linux).Version);
 
             var record = Assert.Single(_records);
             Assert.Equal("Log-based sensors", record.PropertyName);
