@@ -1200,7 +1200,7 @@ namespace
         return sid;
     }
 
-    // Owner and DACL of `path` (the entry itself) as SDDL, e.g. "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".
+    // Owner and DACL of `path` (the entry itself) as SDDL, e.g. "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".
     std::string Sddl(const fs::path& path)
     {
         const HANDLE handle = CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -1571,6 +1571,64 @@ namespace
         fs::remove_all(base, ec);
     }
 
+    // Every ACE of the entry's DACL is an inherited one (flag ID), and there is at least one.
+    bool OnlyInherited(const std::string& sddl)
+    {
+        const std::size_t dacl = sddl.find("D:");
+        if (dacl == std::string::npos)
+            return false;
+        std::size_t aces = 0;
+        for (std::size_t open = sddl.find('(', dacl); open != std::string::npos; open = sddl.find('(', open + 1))
+        {
+            const std::size_t close = sddl.find(')', open);
+            const std::string ace = sddl.substr(open + 1, close - open - 1);
+            const std::size_t first = ace.find(';');
+            const std::string flags = ace.substr(first + 1, ace.find(';', first + 1) - first - 1);
+            if (flags.find("ID") == std::string::npos)
+                return false;
+            ++aces;
+        }
+        return aces > 0;
+    }
+
+    // What is created in the state dir after it is secured (config and data by the install, Vector's
+    // own files at run time) inherits its ACEs: in a fresh tree, one secured in place and a rebuilt one.
+    void StateChildrenInheritItsAces()
+    {
+        AsThisUser as;
+        const fs::path base = ScratchDir("state-inherit");
+        const fs::path state = base / "HSM" / "vector";
+        std::string error;
+        const auto created_later_inherit = [&](const std::string& when, const std::string& name) {
+            const fs::path dir = state / name;
+            const fs::path file = dir / "sub" / "file.json";
+            WriteFile(file, "{}");
+            Check(Contains(Sddl(state), "D:PAI("), when + ": vector hands its ACEs down: " + Sddl(state));
+            Check(OnlyInherited(Sddl(dir)) && Contains(Sddl(dir), "D:AI("), when + ": " + name + " has inherited ACEs only: " + Sddl(dir));
+            Check(OnlyInherited(Sddl(dir / "sub")), when + ": a folder in it too: " + Sddl(dir / "sub"));
+            Check(OnlyInherited(Sddl(file)), when + ": a file in it too: " + Sddl(file));
+        };
+
+        Check(vec::HardenVectorState(state, as.how, error), "setup: fresh: " + error);
+        created_later_inherit("fresh", "config");
+
+        Check(vec::HardenVectorState(state, as.how, error), "setup: in place: " + error);
+        Check(OnlyInherited(Sddl(state / "config")), "in place: config keeps inherited ACEs: " + Sddl(state / "config"));
+        Check(Contains(Sddl(state / "config"), "D:AI(") && Contains(Sddl(state / "config" / "sub"), "D:AI("),
+              "in place: a folder secured inside hands its ACEs down too: " + Sddl(state / "config" / "sub"));
+        Check(Contains(Sddl(state / "config" / "sub" / "file.json"), "D:AI(") &&
+                  OnlyInherited(Sddl(state / "config" / "sub" / "file.json")),
+              "in place: a file secured inside: " + Sddl(state / "config" / "sub" / "file.json"));
+        created_later_inherit("in place", "data");
+
+        Check(Icacls(state / "data", L"*S-1-5-32-545:(AD)"), "setup: Users may add to data");
+        Check(vec::HardenVectorState(state, as.how, error), "setup: rebuilt: " + error);
+        Check(OnlyInherited(Sddl(state / "data")), "rebuilt: data has inherited ACEs only: " + Sddl(state / "data"));
+        created_later_inherit("rebuilt", "later");
+        std::error_code ec;
+        fs::remove_all(base, ec);
+    }
+
     // Elevated only (the CI runner): owner Administrators and the protected DACL on HSM and vector,
     // inherited SYSTEM + Administrators only on everything inside, explicit ACEs gone.
     void StateIsHardened()
@@ -1587,7 +1645,7 @@ namespace
         fs::create_directories(fresh.parent_path().parent_path());
         std::string error;
         Check(vec::HardenVectorState(fresh, error), "fresh: " + error);
-        const std::string top = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+        const std::string top = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
         Check(Sddl(fresh.parent_path()) == top, "HSM: " + Sddl(fresh.parent_path()));
         Check(Sddl(fresh) == top, "vector: " + Sddl(fresh));
 
@@ -1598,6 +1656,12 @@ namespace
         Check(vec::HardenVectorState(state, error), "setup: " + error);
         WriteFile(state / "config" / "00-base.json", "{}");
         WriteFile(state / "data" / "files_a" / "checkpoints.json", "{}");
+        const std::string dir = "O:BAD:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)";
+        const std::string file = "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)";
+        // What is created after the hardening (the install's config and data, Vector's files) inherits.
+        Check(Sddl(state / "config") == dir, "config created after it: " + Sddl(state / "config"));
+        Check(Sddl(state / "data" / "files_a" / "checkpoints.json") == file,
+              "a file created after it: " + Sddl(state / "data" / "files_a" / "checkpoints.json"));
         const fs::path opened = state / "data" / "files_a" / "checkpoints.json";
         Check(_wsystem((L"icacls \"" + opened.wstring() + L"\" /grant *S-1-1-0:R >nul").c_str()) == 0,
               "setup: an explicit Everyone ACE");
@@ -1605,8 +1669,6 @@ namespace
         Check(vec::HardenVectorState(state, error), "existing: " + error);
         Check(Sddl(state.parent_path()) == top, "HSM: " + Sddl(state.parent_path()));
         Check(Sddl(state) == top, "vector: " + Sddl(state));
-        const std::string dir = "O:BAD:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)";
-        const std::string file = "O:BAD:(A;ID;FA;;;SY)(A;ID;FA;;;BA)";
         Check(Sddl(state / "config") == dir, "config: " + Sddl(state / "config"));
         Check(Sddl(state / "data" / "files_a") == dir, "data\\files_a: " + Sddl(state / "data" / "files_a"));
         Check(Sddl(state / "config" / "00-base.json") == file, "00-base.json: " + Sddl(state / "config" / "00-base.json"));
@@ -1921,6 +1983,7 @@ namespace
             { "vector_state_refuses_what_others_could_change", StateRefusesWhatOthersCouldChange },
             { "vector_state_skips_entries_that_vanish", StateSkipsEntriesThatVanish },
             { "vector_state_refuses_hard_links", StateRefusesHardLinks },
+            { "vector_state_children_inherit_its_aces", StateChildrenInheritItsAces },
             { "vector_state_is_hardened", StateIsHardened },
             { "vector_bundled_checkpoints_match_the_agent", AgentReadsTheCheckpointsOfTheBundledVector },
         };

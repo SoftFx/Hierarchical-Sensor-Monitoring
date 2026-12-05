@@ -54,8 +54,9 @@ namespace hsm::agent::vector
         };
 
         // An absolute security descriptor: the owner, a DACL of full control for every granted principal
-        // with `ace_flags`, protected or not. (SetKernelObjectSecurity keeps SE_DACL_PROTECTED; it drops
-        // SE_DACL_AUTO_INHERITED, which is why that bit is not set: the ACEs keep INHERITED_ACE.)
+        // with `ace_flags`, protected or not, marked auto-inherited. The mark matters: what is created in a
+        // folder whose DACL is not marked gets the inheritable ACEs as explicit ones (no INHERITED_ACE),
+        // as the elevated install showed on a fresh config folder. Apply sets it (see there).
         struct Descriptor
         {
             SECURITY_DESCRIPTOR sd{};
@@ -74,7 +75,8 @@ namespace hsm::agent::vector
                     ok = ok && AddAccessAllowedAceEx(dacl, ACL_REVISION, ace_flags, FILE_ALL_ACCESS, sid) != 0;
                 ok = ok && InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
                      SetSecurityDescriptorOwner(&sd, owner, FALSE) && SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE) &&
-                     SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, control);
+                     SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ,
+                                                  control | SE_DACL_AUTO_INHERITED);
                 if (!ok)
                     error = "building a security descriptor failed (error " + std::to_string(GetLastError()) + ")";
                 return ok;
@@ -317,14 +319,21 @@ namespace hsm::agent::vector
 
         bool Apply(const fs::path& path, HANDLE handle, Descriptor& descriptor, std::string& error)
         {
-            // SetKernelObjectSecurity sets exactly this descriptor on this handle; unlike
-            // Set(Named)SecurityInfo it walks no children.
-            if (!SetKernelObjectSecurity(handle, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &descriptor.sd))
-            {
-                error = Failed(path, "SetKernelObjectSecurity", GetLastError());
-                return false;
-            }
-            return true;
+            // SetKernelObjectSecurity sets this descriptor on this handle; unlike Set(Named)SecurityInfo it
+            // walks no children. Twice: first exactly this owner and DACL (the call drops the
+            // auto-inherited mark), then the same DACL with SE_DACL_AUTO_INHERIT_REQ, which keeps the
+            // object's inherited ACEs (now these) and its explicit ones from the descriptor (none on an
+            // entry inside; all on HSM and vector, which are protected) and marks the DACL auto-inherited.
+            const auto set = [&](SECURITY_INFORMATION what, bool request) {
+                SetSecurityDescriptorControl(&descriptor.sd, SE_DACL_AUTO_INHERIT_REQ, request ? SE_DACL_AUTO_INHERIT_REQ : 0);
+                const bool ok = SetKernelObjectSecurity(handle, what, &descriptor.sd) != 0;
+                const DWORD code = GetLastError();
+                SetSecurityDescriptorControl(&descriptor.sd, SE_DACL_AUTO_INHERIT_REQ, 0);
+                if (!ok)
+                    error = Failed(path, "SetKernelObjectSecurity", code);
+                return ok;
+            };
+            return set(OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, false) && set(DACL_SECURITY_INFORMATION, true);
         }
 
         bool List(const fs::path& dir, std::vector<std::wstring>& names, std::string& error)
@@ -554,6 +563,22 @@ namespace hsm::agent::vector
                 if (!MoveFileExW(aside.c_str(), state.c_str(), 0))
                     error += "; the previous one is in " + Utf8(aside);
                 return false;
+            }
+            // Creation does not keep the auto-inherited mark, without which what is created in it later
+            // gets explicit ACEs; Apply sets it.
+            {
+                FileHandle created;
+                created.h = Open(state, CheckAccess(true));
+                if (created.h == INVALID_HANDLE_VALUE)
+                {
+                    error = Failed(state, "opening it anew", GetLastError()) + "; the previous one is in " + Utf8(aside);
+                    return false;
+                }
+                if (!Apply(state, created.h, ctx.top, error))
+                {
+                    error += "; the previous one is in " + Utf8(aside);
+                    return false;
+                }
             }
             std::vector<fs::path> emptied;
             if (!MoveTree(ctx, aside, state, emptied, error))

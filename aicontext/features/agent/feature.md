@@ -474,7 +474,11 @@ commands), so:
     content, is **refused**: a rebuild could not trust what it would move.
 - Then `HSM` and `HSM\vector` get owner Administrators and the protected DACL, and every entry inside
   owner Administrators and only the inherited SYSTEM + Administrators ACEs (explicit ACEs are dropped).
-  A folder is secured before it is listed, so nothing is added to it unseen.
+  A folder is secured before it is listed, so nothing is added to it unseen. Every DACL is marked
+  auto-inherited (`SE_DACL_AUTO_INHERITED`, set by a second `SetKernelObjectSecurity` with
+  `SE_DACL_AUTO_INHERIT_REQ`; creation and a plain set drop the mark): without it what is created later
+  (the install's `config` and `data`, Vector's own files) got the ACEs as explicit ones, not inherited,
+  as the first elevated smoke showed.
 - An entry that disappears while the tree is walked (deleted or renamed since it was listed, or with a
   delete still pending: `STATUS_DELETE_PENDING`, which Win32 reports as access denied, is told apart
   through `RtlGetLastNtStatus`) is skipped; any other failure to open one, a real access denial
@@ -561,7 +565,7 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   lane (`agent-release.yml`) runs the identical smoke step. The exe is also staged into the server
   image by `server-build.yml` (copied into `wwwroot/agent/` before publish) so the download serves a
   real bundle.
-- **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 49 cases): the
+- **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 50 cases): the
   fingerprint and checkpoint cases of the Rust crate, plus reads that stop once decided, an open file
   that can still be renamed, deleted and replaced the way Vector does (`FILE_SHARE_DELETE`), and a
   junction among the sources that is not followed; the lifecycle against a fake SCM that enforces the
@@ -578,13 +582,14 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   bundle's copy; the state dir comes from the known folder, not the environment); `StopAndWait`
   against a fake port with a virtual clock (pending states and 1061 waited out; a process that cannot
   be opened polled until gone, or reported with the open error); the state directory, run as the
-  current user standing in for Administrators (a root owned by another account is refused; a junction
+  default owner of the test process standing in for Administrators (a root owned by another account is refused; a junction
   at the root, the state dir, `config` or deep in `data` is refused and its target untouched; an entry
   owned by another account is refused; a hard-linked file is refused; add-only rights for others are
   rebuilt into new folders with the files' identities kept, a handle on `vector` left on the old
   object, a handle inside refusing with nothing changed; delete, security or file-write rights for
   others, and any on `HSM`, are refused; an entry deleted or delete-pending mid-walk is skipped while a
-  real access denial is an error; elevated only, skipped otherwise: owner and DACLs exactly as
+  real access denial is an error; what is created after a fresh, in-place or rebuilt hardening inherits
+  the ACEs and every DACL is marked auto-inherited; elevated only, skipped otherwise: owner and DACLs exactly as
   described, explicit ACEs gone, a rebuild under Administrators). `vector_bundled_checkpoints_match_the_agent`
   runs the real pinned `vector.exe` (`-DHSM_VECTOR_BIN=`) over plain, CRLF, duplicate-first-line,
   too-short, `lines: 2`, header-skip and over-long files and requires every checkpoint to be one the
