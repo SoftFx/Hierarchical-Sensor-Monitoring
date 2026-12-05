@@ -327,9 +327,14 @@ namespace HSMServer.Core.Tests.ProductLogs
             var guard = (string)FileSpec(Compose(store: StoreWithItsOwnFields("service", "env", "deploy-zone", "k8s.pod")), HostConfigurationComposer.PipelineFile)
                 ["transforms"]![HostConfigurationComposer.GuardId]!["source"];
 
-            foreach (var kept in new[] { "if exists(.env) { hsm_k.env = .env }", "if exists(.\"deploy-zone\") { hsm_k.\"deploy-zone\" = .\"deploy-zone\" }",
-                                         "if exists(.k8s.pod) { hsm_k.k8s.pod = .k8s.pod }", "if exists(.product) { hsm_k.product = .product }" })
-                Assert.Equal(2, Regex.Matches(guard, Regex.Escape(kept)).Count);
+            // Kept whole by the field cut and the size cut, and cut to KeptFieldChars by the size cut measured again; the
+            // last-resort cut keeps only the stamped fields (`product`), not the store's own.
+            foreach (var (path, whole) in new[] { ("env", 2), ("\"deploy-zone\"", 2), ("k8s.pod", 2), ("product", 3) })
+            {
+                Assert.Equal(whole, Regex.Matches(guard, Regex.Escape($"if exists(.{path}) {{ hsm_k.{path} = .{path} }}")).Count);
+                Assert.Single(Regex.Matches(guard, Regex.Escape(
+                    $"if exists(.{path}) {{ hsm_v = .{path}; if is_string(hsm_v) {{ hsm_k.{path} = truncate(string(hsm_v) ?? \"\", {HostConfigurationComposer.KeptFieldChars}) }}")));
+            }
         }
 
         [Theory]

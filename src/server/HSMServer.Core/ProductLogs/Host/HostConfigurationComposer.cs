@@ -52,6 +52,14 @@ namespace HSMServer.Core.ProductLogs.Host
         public const int MaxFields = 900;
         public const long FutureSeconds = 86_400;
 
+        // A cut that is still over MaxEventBytes (truncate counts characters, the size bytes; the kept fields are whole)
+        // cuts each kept text field to KeptFieldChars characters; one still over keeps only KeptFields and CutMessageChars
+        // characters of the message. That last cut always fits: a character is at most 6 bytes in JSON (a control
+        // character as `\u0001`), so 6 * CutMessageChars + KeptFields.Length * (6 * KeptFieldChars + 64) + 64 is at most
+        // 191 232 bytes.
+        public const int KeptFieldChars = 1_024;
+        public const int CutMessageChars = 20_480;
+
 
         // The convention root's include when none is set: <root>/<application>/<log>/<file>.
         private const string ConventionInclude = "*/*/*";
@@ -562,6 +570,32 @@ namespace HSMServer.Core.ProductLogs.Host
             vrl.AppendLine("  hsm_k.truncated = true");
             vrl.AppendLine("  hsm_k.original_bytes = hsm_b");
             vrl.AppendLine("  . = hsm_k");
+
+            // Measured again: the kept text fields are cut too; a field that is not text stays only when it is short.
+            vrl.AppendLine($"  if length(encode_json(.)) > {MaxEventBytes} {{");
+            vrl.AppendLine("    hsm_k = {}");
+
+            foreach (var field in kept)
+            {
+                var path = VrlPath(field);
+                vrl.AppendLine($"    if exists(.{path}) {{ hsm_v = .{path}; if is_string(hsm_v) {{ hsm_k.{path} = truncate(string(hsm_v) ?? \"\", {KeptFieldChars}) }} " +
+                               $"else if length(encode_json(hsm_v)) <= {KeptFieldChars} {{ hsm_k.{path} = hsm_v }} }}");
+            }
+
+            vrl.AppendLine("    hsm_k.message = .message");
+            vrl.AppendLine("    hsm_k.truncated = true");
+            vrl.AppendLine("    hsm_k.original_bytes = hsm_b");
+            vrl.AppendLine("    . = hsm_k");
+
+            // Still over (many long stream fields): whose line it is and a message bounded in bytes, which always fit.
+            vrl.AppendLine($"    if length(encode_json(.)) > {MaxEventBytes} {{");
+            AppendKept(vrl, "      ", KeptFields, withMessage: false);
+            vrl.AppendLine($"      hsm_k.message = truncate(hsm_msg, {CutMessageChars})");
+            vrl.AppendLine("      hsm_k.truncated = true");
+            vrl.AppendLine("      hsm_k.original_bytes = hsm_b");
+            vrl.AppendLine("      . = hsm_k");
+            vrl.AppendLine("    }");
+            vrl.AppendLine("  }");
             vrl.AppendLine("}");
 
             // The store's name field, where it is not `product` (an existing store's tenant): last, after both cuts, which

@@ -80,6 +80,51 @@ namespace HSMServer.Core.Tests.ProductLogs
             }, composition.Configuration);
         }
 
+        // The cut is measured again: its message counts characters while the store counts bytes, and the kept fields are
+        // whole, so a cut event can still be over the size. A message of 4-byte characters (cut to 32 768 of them: 128 KiB)
+        // beside a long stream field, and a huge stream field, still fit and keep the stream fields; a line with more
+        // long stream fields than fit keeps whose line it is and a shorter message.
+        [VectorFact]
+        public void ACutLine_AlwaysFitsTheStore()
+        {
+            var many = Enumerable.Range(0, 150).Select(i => $"s{i}").ToArray();
+            var composition = HostConfigurationComposerTests.Compose(store: HostConfigurationComposerTests.StoreWithItsOwnFields(["service", "env", "deploy-zone", .. many]));
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+
+            var fits = $"length(encode_json(.)) <= {HostConfigurationComposer.MaxEventBytes}";
+            var emoji = string.Concat(Enumerable.Repeat("\U0001F600", 40_000));
+            const string file = "/var/log/hsm/api/main/a.log";
+
+            var crowded = new JsonObject { ["message"] = emoji, ["file"] = file, ["env"] = "prod", ["deploy-zone"] = "eu-1" };
+
+            foreach (var field in many)
+                crowded[field] = new string('v', 2_000);
+
+            var whole = Whole(composition.Configuration);
+            whole["tests"] = new JsonArray(
+                Test("a message of 4-byte characters beside a long stream field", "stamp-root",
+                    new JsonObject { ["message"] = emoji, ["file"] = file, ["env"] = new string('e', 120_000), ["deploy-zone"] = "eu-1" },
+                    $"{HostConfigurationComposer.RouterId}.short",
+                    fits, ".truncated == true", "strlen(string!(.message)) == 32768", "starts_with(string!(.env), \"eee\")", ".\"deploy-zone\" == \"eu-1\"",
+                    ".service == \"gateway-eu\"", $"to_int!(.original_bytes) > {HostConfigurationComposer.MaxEventBytes}"),
+                Test("a huge stream field", "stamp-root",
+                    new JsonObject { ["message"] = "x", ["file"] = file, ["env"] = new string('e', 300_000), ["deploy-zone"] = "eu-1", ["extra"] = "y" },
+                    $"{HostConfigurationComposer.RouterId}.short",
+                    fits, ".truncated == true", ".message == \"x\"", "starts_with(string!(.env), \"eee\")", ".\"deploy-zone\" == \"eu-1\"", "!exists(.extra)",
+                    ".service == \"gateway-eu\""),
+                Test("more long stream fields than fit", "stamp-root",
+                    crowded, $"{HostConfigurationComposer.RouterId}.short",
+                    fits, ".truncated == true", "starts_with(string!(.message), \"\U0001F600\")", ".service == \"gateway-eu\"", ".application == \"api\"",
+                    ".log == \"main\"", $".file == \"{file}\"", "!exists(.s0)", $"to_int!(.original_bytes) > {HostConfigurationComposer.MaxEventBytes}"));
+
+            Run(folder =>
+            {
+                File.WriteAllText(Path.Combine(folder, "vector.json"), whole.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                return "test /w/vector.json";
+            }, composition.Configuration);
+        }
+
         [VectorFact]
         public void TheComposedConfiguration_StampsRoutesAndGuardsLines()
         {
