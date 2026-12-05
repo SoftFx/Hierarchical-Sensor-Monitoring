@@ -4,9 +4,11 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using NLog;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -14,7 +16,7 @@ namespace HSMServer.LogStore
 {
     // The server side of the store connection at startup (#2036): report the setting, create the bundled store's write
     // logins, register the read client.
-    public static class LogStoreStartup
+    public static partial class LogStoreStartup
     {
         public static string SecretsFolder => Path.Combine(ServerConfig.ConfigPath, LogStoreConfig.SecretsFolderName);
 
@@ -62,7 +64,38 @@ namespace HSMServer.LogStore
                     logger.Error($"Product logs: the write login {login} could not be created in {SecretsFolder}: {ex.Message}");
                 }
             }
+
+            try
+            {
+                foreach (var file in FindStaleWriteLogins(SecretsFolder, options))
+                    logger.Warn($"Product logs: {file} in {SecretsFolder} is the write login of no configured class and tenant, but HSM's " +
+                                "Caddy still accepts writes with it. Delete the file and restart Caddy (docker compose restart caddy) to close it.");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                logger.Warn($"Product logs: the write logins in {SecretsFolder} could not be listed: {ex.Message}");
+            }
         }
+
+        // The files of the form Caddy's entrypoint loads as write logins (logs-<class>-<account>-<project>) that are
+        // not the write login of a configured class and tenant: left behind when a tenant or a class was removed from
+        // the settings. Sorted; none when the folder does not exist.
+        internal static IReadOnlyList<string> FindStaleWriteLogins(string folder, LogStoreOptions options)
+        {
+            if (!Directory.Exists(folder))
+                return [];
+
+            var configured = options.Targets.Select(t => t.Write?.PasswordSecret).Where(n => n is not null).ToHashSet(StringComparer.Ordinal);
+
+            return Directory.EnumerateFiles(folder)
+                            .Select(Path.GetFileName)
+                            .Where(name => WriteLoginFileRegex().IsMatch(name) && !configured.Contains(name))
+                            .Order(StringComparer.Ordinal)
+                            .ToList();
+        }
+
+        [GeneratedRegex("^logs-[a-z][a-z0-9-]*-[0-9]+-[0-9]+$")]
+        private static partial Regex WriteLoginFileRegex();
 
         public static IServiceCollection AddLogStore(this IServiceCollection services, IServerConfig config)
         {
