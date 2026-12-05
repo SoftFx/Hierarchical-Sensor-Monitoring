@@ -599,7 +599,9 @@ Modules:
   refused when it is a link or another user's; file `O_EXCL|O_NOFOLLOW` temp, 0600, fsync, rename,
   folder fsync). `none` is handed over as `{"version":"none","files":[],"secrets":{}}`, so the
   helper stops Vector rather than keeping the last configuration. The same version again, a version
-  already in the file at start, or a 304 fetches or writes nothing. Any other answer, no answer, a
+  already in the file at start, or a 304 while the file holds the wanted version (checked as the
+  helper reads it) fetches or writes nothing; any other 304 (the server sends none: a proxy) counts
+  as a failure ("unexpected 304"). Any other answer, no answer, a
   body over the limit or one that is not a configuration keeps the file in effect and is retried
   after 30 s, doubling to 10 min, at once for a new version; a stop request cancels a transfer within
   about a second. Every failure is a WARN once per reason and shows in `Configuration`.

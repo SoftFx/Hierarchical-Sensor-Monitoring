@@ -24,7 +24,8 @@
 //!
 //! `log-configuration:none` is handed over as an empty configuration with the version `none`: the
 //! helper then stops Vector and removes its files (a missing handover would leave Vector running
-//! what it had). The same version again, or a 304, changes nothing.
+//! what it had). The same version again changes nothing, and so does a 304 when the file in place
+//! holds the wanted version; any other 304 (the server sends none) is a failure like a 503.
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -194,7 +195,7 @@ pub struct Fetcher<F> {
     delivery: SharedDelivery,
     fetch: F,
     dir: PathBuf,
-    /// The directive a completed fetch answered (200 handed over, or 304): not fetched again until
+    /// The directive a completed fetch answered (200 handed over, or a 304 over it): not fetched again until
     /// the directive changes.
     settled: Option<Wanted>,
     /// The directive the backoff below belongs to.
@@ -393,7 +394,26 @@ impl<F: Fetch> Fetcher<F> {
                     }
                     (text, sent)
                 }
-                (304, _) => return Ok(()),
+                (304, _) => {
+                    // The server never sends one (no conditional request is made); a proxy might.
+                    // "Not modified" is only true when the file in place, as the helper reads it,
+                    // holds the wanted version; else nothing is in effect for it: retried.
+                    let in_place = read_handed_over(&self.dir.join(FILE_NAME));
+                    if in_place.as_deref() != Some(version.as_str()) {
+                        return Err(format!(
+                            "unexpected 304 from the server: no handover of {version} is in place"
+                        ));
+                    }
+                    self.delivery
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .handed_over = Some(HandedOver {
+                        version: version.clone(),
+                        // When it was written is not known: not compared with the helper's passes.
+                        at_mono_ns: 0,
+                    });
+                    return Ok(());
+                }
                 (status, body) => {
                     let reason = printable(&String::from_utf8_lossy(&body), MAX_REASON);
                     return Err(if reason.is_empty() {
@@ -836,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn an_oversize_answer_is_refused_and_a_304_changes_nothing() {
+    fn an_oversize_answer_is_refused_and_a_304_over_the_wanted_handover_changes_nothing() {
         // The collector refuses a body over the limit; the fetcher gets its error.
         let mut world = World::new(vec![
             Err("server get failed: limit exceeded (4): GET /api/agent/log-configuration: the answer is larger than 16777216 bytes.".into()),
@@ -847,12 +867,61 @@ mod tests {
         let problem = world.delivery().problem.unwrap();
         assert!(problem.contains("larger than 16777216 bytes"), "{problem}");
         assert_eq!(world.handover(), None);
+        // The wanted version is in place by the time a 304 comes: "not modified" is true.
+        write_handover(&world.dir.join(DIR_NAME), &configuration("aa01")).unwrap();
         world.step(32);
         assert_eq!(world.calls(), 2);
         assert_eq!(world.delivery().problem, None);
-        assert_eq!(world.handover(), None, "a 304 writes nothing");
+        assert_eq!(
+            world.delivery().handed_over.map(|h| h.version),
+            Some("aa01".into())
+        );
+        assert_eq!(
+            world.handover(),
+            Some(configuration("aa01")),
+            "a 304 writes nothing"
+        );
         world.step(100);
         assert_eq!(world.calls(), 2, "and is not asked again");
+    }
+
+    #[test]
+    fn an_unexpected_304_is_a_problem_and_is_retried() {
+        let mut world = World::new(vec![
+            ok("aa01"),
+            Ok((304, Vec::new())),
+            Ok((304, Vec::new())),
+            ok("aa02"),
+        ]);
+        world.directive("aa01", 0);
+        world.step(2);
+        // A 304 for a version that is not in place (a proxy's, say): the old one stays in effect.
+        world.directive("aa02", 10);
+        world.step(12);
+        assert_eq!(world.calls(), 2);
+        let problem = world
+            .delivery()
+            .problem
+            .expect("a 304 without the handover");
+        assert!(
+            problem.contains("unexpected 304 from the server: no handover of aa02 is in place"),
+            "{problem}"
+        );
+        assert_eq!(world.handover(), Some(configuration("aa01")));
+        assert_eq!(
+            world.delivery().handed_over.map(|h| h.version),
+            Some("aa01".into())
+        );
+        // Retried with the backoff, until the configuration comes.
+        world.step(41);
+        assert_eq!(world.calls(), 2);
+        world.step(42);
+        assert_eq!(world.calls(), 3);
+        assert!(world.delivery().problem.unwrap().contains("unexpected 304"));
+        world.step(102);
+        assert_eq!(world.calls(), 4);
+        assert_eq!(world.delivery().problem, None);
+        assert_eq!(world.handover(), Some(configuration("aa02")));
     }
 
     #[test]
