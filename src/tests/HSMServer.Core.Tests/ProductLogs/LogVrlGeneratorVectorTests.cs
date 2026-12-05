@@ -306,6 +306,19 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
         [VectorFact]
+        public void ADynamicParser_DropsAReservedKey_InAnyCaseAndWithSpacesAround()
+        {
+            var router = Router();
+
+            RunInVector(TypeWith([], new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json }),
+                Test("a reserved key in another case or with spaces does not join the line",
+                    Line("tts", "app", "main", """{"HOST":"evil"," product ":"evil","Log":"evil","_MSG":"evil","Message":"evil","level":"info"}"""),
+                    LogVrlGenerator.ClassOutput(router, "standard"),
+                    "!exists(.HOST)", "!exists(.\" product \")", "!exists(.Log)", "!exists(._MSG)", "!exists(.Message)",
+                    ".level == \"info\"", ".host == \"h1\""));
+        }
+
+        [VectorFact]
         public void ASecretReference_NeverReachesTheHost_AndTextNearOneStaysLiteral()
         {
             // Vector replaces SECRET[backend.key] in the configuration text with the host's secret, string literals

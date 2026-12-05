@@ -424,16 +424,17 @@ namespace HSMServer.Core.ProductLogs.Vrl
                             _ => throw new ArgumentOutOfRangeException(nameof(step), $"Unknown parser {step.Parser}"),
                         };
 
+                        // Compared as the validator compares them: a key in another case or with spaces around is dropped too.
                         var reserved = string.Join(", ", ProductLogsValidator.ReservedFields
                             .Concat([options.MessageField, options.TimeField, options.FailureField, options.MaskingFailedField])
-                            .Distinct().Order(StringComparer.Ordinal).Select(Str));
+                            .Select(ProductLogsValidator.ReservedForm).Distinct().Order(StringComparer.Ordinal).Select(Str));
 
                         vrl.AppendLine($"{indent}hsm_p, hsm_err = {parse}");
                         vrl.AppendLine($"{indent}if hsm_err == null && is_object(hsm_p) {{");
                         // parse_json answers any type, so the object is taken with a fallback; logfmt and key-value
                         // answer an object, and Vector refuses a fallback that cannot happen (E651).
                         vrl.AppendLine(step.Parser == LogParser.Json ? $"{indent}  hsm_o = object(hsm_p) ?? {{}}" : $"{indent}  hsm_o = hsm_p");
-                        vrl.AppendLine($"{indent}  hsm_o = filter(hsm_o) -> |hsm_k, _hsm_v| {{ !includes([{reserved}], hsm_k) }}");
+                        vrl.AppendLine($"{indent}  hsm_o = filter(hsm_o) -> |hsm_k, _hsm_v| {{ !includes([{reserved}], downcase(strip_whitespace(hsm_k))) }}");
 
                         if (maskedKeys.Count > 0)
                         {

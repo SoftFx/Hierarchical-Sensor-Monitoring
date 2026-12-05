@@ -213,6 +213,29 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === Reserved names in any case ===
+
+        [Theory]
+        [InlineData("Product")]
+        [InlineData("HOST")]
+        [InlineData("Product_Type")]
+        [InlineData("Message")]
+        [InlineData("TIMESTAMP")]
+        [InlineData("_MSG")]
+        [InlineData("Hsm_Rule_Failed")]
+        public void AReservedFieldName_InAnotherCase_IsRefused(string name)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.CheckRules(Rules(
+                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = name, Value = "evil" },
+                new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = $"(?P<{name}>\\S+)" }), null, errors);
+
+            Assert.True(errors.ToDictionary().ContainsKey("parsingRules[0].steps[0].field"), errors.ToString());
+            Assert.True(errors.ToDictionary().ContainsKey("parsingRules[0].steps[1].pattern"), errors.ToString());
+        }
+
+
         internal static LogTypeRules Rules(params LogRuleStep[] steps) =>
             new() { ParsingRules = [new LogParsingRule { Id = "r1", Steps = steps }] };
     }

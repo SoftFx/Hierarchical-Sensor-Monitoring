@@ -51,6 +51,12 @@ namespace HSMServer.Core.ProductLogs
                 "_msg", "_time", "_stream", "_stream_id", "_stream_fields"]),
             StringComparer.Ordinal);
 
+        /// <summary>A name as the reserved names are compared: trimmed and lower-cased (they are all lower-case).</summary>
+        public static string ReservedForm(string name) => name?.Trim().ToLowerInvariant();
+
+        /// <summary>Whether a rule may not produce the name: a stamped or reserved field in any case, with spaces around or not.</summary>
+        public static bool IsReserved(string name) => name is not null && ReservedFields.Contains(ReservedForm(name));
+
         /// <summary>
         /// Vector replaces <c>SECRET[backend.key]</c> anywhere in its configuration text with a secret of the host, string
         /// and regex literals included, and stops on a key it does not have: no text an administrator writes may hold it.
@@ -535,7 +541,7 @@ namespace HSMServer.Core.ProductLogs
                 case LogRuleStepKind.Rename:
                     CheckReadField(step.Source, $"{key}.source", errors, required: true);
 
-                    if (step.Source is not null && ReservedFields.Contains(step.Source))
+                    if (step.Source is not null && IsReserved(step.Source))
                         errors.Add($"{key}.source", $"The field '{step.Source}' cannot be renamed.");
 
                     ReportWritten(step.Field, $"{key}.field", errors);
@@ -578,10 +584,10 @@ namespace HSMServer.Core.ProductLogs
             if (field is null || !FieldNameRegex().IsMatch(field))
                 return "a field name is 1 to 64 letters, digits or '_', starting with a letter or '_'.";
 
-            if (StampedFields.Contains(field))
+            if (StampedFields.Contains(ReservedForm(field)))
                 return $"the field '{field}' says whose line it is: the host configuration sets it and no rule may.";
 
-            if (ReservedFields.Contains(field))
+            if (IsReserved(field))
                 return $"the field '{field}' is reserved and no rule may set it.";
 
             return null;
