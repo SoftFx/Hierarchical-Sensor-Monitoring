@@ -802,6 +802,41 @@ namespace HSMServer.Core.ProductLogs
             }
         }
 
+        /// <summary>
+        /// What the host configuration of the product's agents is composed from (step 3): its name, type, folder tenant,
+        /// sources in effect and rules. A conflict while a stored row it needs cannot be read (the masking rules of all
+        /// types, the product's own row, its type, its folder's tenant): a configuration without the masking rules would let
+        /// the credentials they mask leave the host, and one in the default tenant would write the product's lines where
+        /// they can never be moved from. NotFound for an unknown product; Ok with a null value when the product's logs are
+        /// not in use (nothing is composed for it).
+        /// </summary>
+        public ProductLogsResult<Host.HostLogInput> GetHostInput(Guid productId)
+        {
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<Host.HostLogInput>.NotFound();
+
+                foreach (var key in new[] { LogSettingsRowKey, ProductRowKey(productId) }
+                             .Concat(product.FolderId is { } folder ? [FolderTenantRowKey(folder)] : []))
+                    if (_unreadableRows.Contains(key))
+                        return ProductLogsResult<Host.HostLogInput>.Conflict(UnreadableMessage(key));
+
+                var model = ModelOf(product);
+
+                LogProductType type = null;
+
+                if (model.ProductType is { } name && !_types.TryGetValue(name, out type))
+                    return ProductLogsResult<Host.HostLogInput>.Conflict($"The stored product type '{name}' of the product cannot be read ({TypeRowKey(name)}).");
+
+                if (!model.HasLogs)
+                    return ProductLogsResult<Host.HostLogInput>.Ok(null);
+
+                return ProductLogsResult<Host.HostLogInput>.Ok(new Host.HostLogInput(product.Id, product.DisplayName, model.ProductType, TenantOf(product),
+                    EffectiveSources(model), new LogRuleSet(_globalMasking, type is null ? [] : [type])));
+            }
+        }
+
         public AgentLogConfig GetAgentLogConfig(Guid productId)
         {
             lock (_lock)
