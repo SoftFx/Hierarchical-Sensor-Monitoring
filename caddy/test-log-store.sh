@@ -23,11 +23,17 @@ dc() {
         -f "$tmp/docker-compose.yml" -f "$tmp/docker-compose.override.yml" "$@"
 }
 cleanup() {
+    status=$?
     dc down --volumes --remove-orphans >/dev/null 2>&1 || true
-    # The stores and Caddy write their folders as root.
-    docker run --rm -v "$tmp:/t" --entrypoint rm "$stub_image" -rf /t/LogStore /t/CaddyData /t/Config \
-        >/dev/null 2>&1 || true
-    rm -rf "$tmp"
+    # Docker creates the bind-mount sources and the containers write into them as root (LogStore/,
+    # CaddyData/, LargeFiles/archives, Config/...), which a non-root runner cannot delete: hand the
+    # whole tree back to this user from a container first.
+    docker run --rm -v "$tmp:/t" --entrypoint chown "$stub_image" -R "$(id -u):$(id -g)" /t >/dev/null 2>&1 || true
+    if ! rm -rf "$tmp"; then
+        echo "log store compose test: could not remove $tmp" >&2
+        [ "$status" -ne 0 ] || status=1
+    fi
+    exit "$status"
 }
 trap cleanup EXIT
 fail() {
