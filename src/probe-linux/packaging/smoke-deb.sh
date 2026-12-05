@@ -49,6 +49,7 @@ CONTENTS="$(dpkg-deb --contents "$DEB")"
 echo "$CONTENTS"
 for path in ./usr/bin/hsm-linux-probe ./lib/systemd/system/hsm-linux-probe.service \
     ./usr/bin/hsm-linux-probe-io ./lib/systemd/system/hsm-linux-probe-io.service \
+    ./usr/bin/hsm-linux-probe-logs ./lib/systemd/system/hsm-linux-probe-logs.service \
     ./usr/share/hsm-linux-probe/config.example.json ./usr/lib/hsm-linux-probe/docker-access.sh \
     ./usr/lib/tmpfiles.d/hsm-linux-probe.conf ./usr/share/doc/hsm-linux-probe/copyright \
     ./etc/hsm-linux-probe/ ./usr/lib/hsm-linux-probe/vector/vector ./lib/systemd/system/hsm-vector.service \
@@ -101,6 +102,25 @@ head -1 "$HELPER/snapshot" | grep -qE '^hsm-linux-probe-io 2 seq=1 mono_ns=[0-9]
 grep -qE '^1 [0-9]+ 0 0 [01] [0-9]+ [0-9]+ ([0-9]+|-) ([0-9]+|-) [0-9]+ ' "$HELPER/snapshot" ||
     fail "the snapshot has no readable line for pid 1: $(head -3 "$HELPER/snapshot")"
 [[ ! -e "$HELPER/snapshot.tmp" ]] || fail "the helper left its temp file"
+
+echo "==> the product logs helper (#2040): no host configuration yet"
+if ldd /usr/bin/hsm-linux-probe-logs | grep -q 'not found'; then
+    fail "the installed logs helper has an unresolved shared library"
+fi
+LOGS_LINE="$(hsm-linux-probe-logs --version)"
+[[ "$LOGS_LINE" == "hsm-linux-probe-logs $EXPECTED" ]] ||
+    fail "hsm-linux-probe-logs --version says '$LOGS_LINE', expected $EXPECTED"
+LOGS="$(mktemp -d)"
+hsm-linux-probe-logs --once --host-configuration "$LOGS/none.json" --status "$LOGS/status.json" \
+    --state-dir "$LOGS/state" --root "$LOGS/root" 2>"$LOGS/stderr.log" ||
+    fail "the logs helper failed without a host configuration: $(cat "$LOGS/stderr.log")"
+grep -qE '"format": *"hsm-linux-probe-logs-status"' "$LOGS/status.json" ||
+    fail "the logs helper wrote no status: $(cat "$LOGS/status.json" 2>&1)"
+grep -qE '"running": *false' "$LOGS/status.json" ||
+    fail "the status says Vector runs without a configuration: $(cat "$LOGS/status.json")"
+if hsm-linux-probe-logs --metrics-address 0.0.0.0:59598 --once 2>/dev/null; then
+    fail "the logs helper accepted a metrics address off loopback"
+fi
 
 echo "==> the bundled Vector (#2040)"
 PIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/vector/vector.pin"
@@ -195,6 +215,12 @@ apt-get install -y -qq --no-install-recommends systemd >/dev/null 2>&1 ||
     fail "cannot install systemd for systemd-analyze"
 systemd-analyze verify /lib/systemd/system/hsm-vector.service ||
     fail "systemd-analyze rejects hsm-vector.service"
+[[ ! -e /etc/systemd/system/multi-user.target.wants/hsm-linux-probe-logs.service ]] ||
+    fail "the package enabled hsm-linux-probe-logs.service"
+systemd-analyze verify /lib/systemd/system/hsm-linux-probe-logs.service ||
+    fail "systemd-analyze rejects hsm-linux-probe-logs.service"
+# The helper reloads Vector with `systemctl kill --kill-whom=main --signal=SIGHUP`.
+systemctl --help | grep -q -- '--kill-whom' || fail "this systemctl has no --kill-whom"
 
 echo "==> postinst results"
 PASSWD="$(getent passwd hsm-probe)" || fail "postinst did not create the hsm-probe user"
@@ -250,8 +276,14 @@ mkdir -p /var/lib/hsm-vector/config /var/lib/hsm-vector/data/files_root /var/lib
 printf '{}\n' >/var/lib/hsm-vector/config/00-base.json
 printf '{"short_user":"writer","short_password":"smoke-not-a-real-password"}\n' >/var/lib/hsm-vector/secrets.json
 printf '{"version":"1","checkpoints":[]}\n' >/var/lib/hsm-vector/data/files_root/checkpoints.json
+printf '{"version":"v1","files":{}}\n' >/var/lib/hsm-vector/applied.json
+mkdir -p /var/lib/hsm-linux-probe/product-logs /run/hsm-linux-probe-logs
+printf '{}\n' >/var/lib/hsm-linux-probe/product-logs/host-configuration.json
+printf '{}\n' >/run/hsm-linux-probe-logs/status.json
 mkdir -p /etc/systemd/system/multi-user.target.wants
 ln -sf /lib/systemd/system/hsm-vector.service /etc/systemd/system/multi-user.target.wants/hsm-vector.service
+ln -sf /lib/systemd/system/hsm-linux-probe-logs.service \
+    /etc/systemd/system/multi-user.target.wants/hsm-linux-probe-logs.service
 apt-get remove -y -qq hsm-linux-probe >/dev/null
 [[ ! -e /usr/lib/hsm-linux-probe/vector/vector ]] || fail "remove left the Vector binary"
 [[ ! -e /lib/systemd/system/hsm-vector.service ]] || fail "remove left the Vector unit"
@@ -260,6 +292,13 @@ apt-get remove -y -qq hsm-linux-probe >/dev/null
 [[ ! -e /var/lib/hsm-vector/staging ]] || fail "remove left Vector's staging folder"
 [[ ! -e /var/lib/hsm-vector/secrets.json ]] || fail "remove left the log store's write login in secrets.json"
 [[ -e /var/lib/hsm-vector/data/files_root/checkpoints.json ]] || fail "remove dropped Vector's read positions"
+[[ ! -e /var/lib/hsm-vector/applied.json ]] || fail "remove left the record of the applied configuration"
+[[ ! -e /var/lib/hsm-linux-probe/product-logs ]] ||
+    fail "remove left the host configuration (it carries the write logins)"
+[[ ! -e /run/hsm-linux-probe-logs ]] || fail "remove left the logs helper's status"
+[[ ! -e /usr/bin/hsm-linux-probe-logs ]] || fail "remove left the logs helper"
+[[ ! -L /etc/systemd/system/multi-user.target.wants/hsm-linux-probe-logs.service ]] ||
+    fail "remove left the logs helper's enablement link"
 
 echo "==> purge"
 # The top-CPU drop-in the server bundle's install.sh writes (#1479): postrm must remove it.

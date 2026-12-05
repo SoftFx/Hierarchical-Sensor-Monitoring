@@ -343,6 +343,57 @@ are later parts of #2040. The crate `hsm-linux-probe-logs` holds what the deleti
 with `lines`, `ignored_header_bytes`, `max_line_bytes`, the two-byte gzip check; gzip files are
 `Compressed` and never deleted) and `checkpoints` (`<data_dir>/<source>/checkpoints.json`, version
 "1" only, `u64` checksums parsed exactly; any other format is an error, so nothing is deleted).
+
+**Product logs: the root helper and the sensors (#2040, probe 0.16.0)** — part L2 of step 5. A new
+binary in the same crate, `hsm-linux-probe-logs` (feature `helper`, on by default; the probe links
+the crate with `default-features = false` and uses only `status`), runs as root under
+`hsm-linux-probe-logs.service` (installed disabled; `CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_FOWNER
+CAP_SYS_PTRACE`, loopback-only network, `ProtectSystem=full`, `ProtectHome=read-only`,
+`MemoryMax=512M`). Why a separate root helper: the probe has no capability and `MemoryMax=64M`
+(`vector validate` needs 100–230 MiB), cannot write `/var/lib/hsm-vector`, manage units, read other
+processes' `/proc/<pid>/fd` or delete other users' files; `hsm-linux-probe-io` has no network and runs
+no child. Input: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` (`host_config`:
+version, files `{name, version, content}`, per-source `{id, retentionSecs, maxLineBytes,
+deleteOutsideRoot}`, secrets), an internal handover, not the step-3 wire format; read only as a
+regular file owned by root or `hsm-probe` with no group/other bits. Nothing writes it yet. Modules:
+- `apply` — ADR-0026 points 15–16 and 18: stage each file, `vector validate --no-environment
+  --resolve-secrets --config-json` on `00-base.json` + staging with a cleared environment, rename into
+  place, keep the last good file (refusal reported with its version, secret values redacted from
+  messages); `secrets` writes `/var/lib/hsm-vector/secrets.json` 0600 atomically; `00-base.json` =
+  data dir, `file` secret backend `store`, API off, `internal_metrics` → `prometheus_exporter` on
+  `127.0.0.1:59598`. Vector is started (first files), stopped (none) or its reload confirmed from
+  `vector_reloaded_total` vs `vector_component_errors_total{error_code=config_load|reload}`; changed
+  logins alone → SIGHUP (`systemctl kill --kill-whom=main --signal=SIGHUP`). Unconfirmed in 30 s → restart (a sink in retry never
+  finishes reloading, direct.md Q1); refused or not back after a restart → the last good set is put
+  back. `applied.json` records what is in effect; an incomplete apply is retried every 5 min.
+- `deletion` (+ `topology`, `files`, `writers`) — ADR-0026 points 11–13, all six conditions of
+  point 12, fail closed: the read position of the fingerprint in exactly one source equals the size;
+  the fingerprint is unique on the host (never delivered otherwise); mtime older than the source's
+  retention; no writer by `/proc/*/fd` matched on (dev, inode) with `fdinfo` flags `O_WRONLY|O_RDWR`;
+  the sink is the acknowledged files sink (http, acks on, memory buffer blocking, `retry_strategy:
+  all`; source `read_from: beginning`, no `ignore_checkpoints`/`remove_after_secs`/`encoding`, `\n`
+  delimiter, a `data_dir`); no line of `max_line_bytes` or more (the policy's limit must equal the
+  source's). Then `renameat2(RENAME_NOREPLACE)` to `.<name>.hsm-deleting[-n]` (a name no source
+  pattern matches), re-scan writers, compare dev/inode/size/mtime, unlink or rename back;
+  `restore_hidden` at start. Outside `/var/log/hsm` only with `deleteOutsideRoot`. Symlinks, hard
+  links, gzip, unknown settings and any survey doubt keep the files. Every 5 min.
+- `status` — `/run/hsm-linux-probe-logs/status.json` every 30 s: Vector running (active + metrics
+  answer), errors (component errors + `vector_http_client_errors_total` + responses ≥ 400; retries
+  are not component errors), discarded events, lag (bytes of complete unread lines, age of the oldest
+  since it was first seen behind), configuration version/complete/problem, per-source state.
+- Probe side: `probe_only/product_logs.rs`, on with the top-level `productLogs.enabled`; posts every
+  60 s `<module>/Product logs/Vector running` (Bool, TTL 5 min), `Undelivered bytes` (Int, saturates
+  at `i32::MAX`), `Oldest undelivered` (Int s, Instant alert > 3600 hourly, warning icon), `Errors` and
+  `Discarded events` (per-minute deltas; none after a helper restart), `Configuration` (String, Error
+  when incomplete), `Sources/<id>` (String state, detail in the comment, at most 100). A status older
+  than 90 s posts nothing.
+- `hsm-vector.service` now runs `--threads 2`; a stuck reload ignores SIGTERM, so the restart ends with systemd's SIGKILL after `TimeoutStopSec=75s`. Packaging: helper
+  binary and unit in the .deb, upgrade markers, remove deletes `applied.json`, `staging/`, the
+  handover folder and the helper's status. Tests: `tests/deletion.rs` (each condition alone, a
+  writer opening during the check, a line appended during it, a reopen after the rename), `tests/
+  apply.rs` (fakes), `tests/vector_host.rs` (real Vector, `#[ignore]`, run by `build-deb.sh`: start,
+  folder reload, SIGHUP reload of rotated logins, refused file, stop, stuck reload → restart, a
+  delivered file deleted and nothing else).
 Its test `tests/bundled_vector.rs` (`#[ignore]`, needs `HSM_VECTOR_BIN`) runs the real binary over
 files covering every fingerprint rule and requires every checkpoint to be one the agent predicts,
 at the file's size; `build-deb.sh` runs it against the binary it packages (ADR-0026 point 13).

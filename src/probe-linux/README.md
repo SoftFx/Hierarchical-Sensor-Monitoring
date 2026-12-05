@@ -965,9 +965,10 @@ few processes above 1 MiB/s — plus at most `2 × count` per day.
 
 From 0.15.0 the package carries [Vector](https://vector.dev), which reads the host's log files,
 journal and container output and sends them to the product's log store (epic #2034,
-[ADR-0026](../../docs/decisions/0026-product-logs-vector-and-victorialogs-set-up-by-hsm.md)). The
-probe will configure and watch it from the server's settings; this release only ships it, so
-nothing runs yet:
+[ADR-0026](../../docs/decisions/0026-product-logs-vector-and-victorialogs-set-up-by-hsm.md)). From
+0.16.0 the root helper `hsm-linux-probe-logs` configures, runs and watches it and deletes delivered
+files (below); what the server sends and how the probe hands it over is the next part of #2040, so
+nothing runs on its own yet:
 
 - **The pinned release, unmodified.** `src/vector/vector.pin` names the version and the SHA-256 of
   its archives; `packaging/fetch-vector.sh` downloads the static `x86_64-unknown-linux-musl` build
@@ -978,7 +979,8 @@ nothing runs yet:
   `Depends`.
 - **Its own unit**, `hsm-vector.service`, installed **disabled** and inert until the probe has written
   `/var/lib/hsm-vector/config/00-base.json`: `vector --config-dir /var/lib/hsm-vector/config
-  --watch-config`, root with no capability but `CAP_DAC_READ_SEARCH`, its state in
+  --watch-config --threads 2`, root with no capability but
+  `CAP_DAC_READ_SEARCH`, its state in
   `/var/lib/hsm-vector`. Its own name, binary and directories, so a Vector installed by other means
   keeps running beside it. Upgrade stops and restarts it like the probe (its read positions stay);
   remove deletes its configuration and the log store's login; purge deletes everything.
@@ -988,6 +990,66 @@ nothing runs yet:
   rule and compares. `build-deb.sh` runs it with the binary it is about to package, so a package
   whose Vector the agent does not understand is never built; changing the pin repeats it.
 
+### The product logs helper (0.16.0)
+
+`hsm-linux-probe-logs` (`hsm-linux-probe-logs.service`, root, installed **disabled**) does
+everything that needs root, so the probe keeps none of it: the probe runs as `hsm-probe` with no
+capability and `MemoryMax=64M`, while `vector validate` alone takes 100–230 MiB, `/var/lib/hsm-vector`
+is root's, units are managed through systemd, and deletion reads other users' `/proc/<pid>/fd` and
+deletes other users' files. The top disk I/O helper is a single-purpose reader with no network and
+no child program, so it does not take this on. Capabilities: `CAP_DAC_READ_SEARCH`,
+`CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_SYS_PTRACE`; network only to 127.0.0.1 (Vector's metrics);
+`ProtectSystem=full`, `ProtectHome=read-only` (a delivered file under `/home` is kept, not deleted);
+`MemoryMax=512M`.
+
+- **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — an internal format,
+  not the server's message: the version, one Vector configuration file per log source (name,
+  version, content), per source the retention and `max_line_bytes` (and whether files outside
+  `/var/log/hsm` may be deleted), and the log store's write logins. Read only when it is a regular
+  file owned by root or `hsm-probe` with no group or other access. The probe does not write it yet.
+- **Every 30 s** it applies a changed configuration (ADR-0026 points 15–16): each file is staged and
+  checked with `vector validate --no-environment --resolve-secrets` on the base file plus the
+  staging copy, with a cleared environment; a refused file keeps the last good one and is reported
+  with its version. The write logins go to `/var/lib/hsm-vector/secrets.json` (0600, temp file +
+  rename + folder fsync) and are referenced as `SECRET[store.<key>]`; no message quotes a login.
+  `00-base.json` holds the data directory, the `file` secret backend, Vector's API off and a
+  `prometheus_exporter` on `127.0.0.1:59598` (not Vector's default 9598). Then it starts Vector
+  (first files), stops it (no files), or confirms the reload from `vector_reloaded_total` and the
+  `config_load`/`reload` component errors; rotated logins alone are reloaded with SIGHUP. A reload
+  not confirmed in 30 s (a sink in retry never finishes reloading, direct.md Q1) is followed by a
+  restart (such a Vector does not act on SIGTERM either: systemd's SIGKILL after
+  `TimeoutStopSec=75s` ends it); a Vector that does not come back puts the last good configuration back and restarts
+  again. `applied.json` records the version and files in effect. An incomplete apply is retried
+  every 5 minutes.
+- **Deletion** (every 5 minutes; ADR-0026 points 11–13): a file is deleted only if Vector's read
+  position for its fingerprint exists in exactly one source and equals its size, no other file has
+  that fingerprint, it was last changed longer ago than the source's retention, no process holds it
+  open for writing (`/proc/*/fd` matched by device and inode, counted only when `fdinfo` shows
+  `O_WRONLY`/`O_RDWR`), the source's sink is the acknowledged files sink (http, acknowledgements on,
+  memory buffer that blocks, `retry_strategy: all`; the source reads from the beginning, keeps its
+  checkpoints, no `remove_after_secs`, `\n` lines), and no line reaches the source's
+  `max_line_bytes`. It then renames the file to a hidden name in the same folder that no source
+  pattern matches (`renameat2(RENAME_NOREPLACE)`), checks again for writers and that device, inode,
+  size and change time are the same, and unlinks it or renames it back; a hidden file left by a stop
+  is renamed back at start. Outside `/var/log/hsm` nothing is deleted unless the source says so.
+  Symlinks, hard-linked files, gzip files, a source whose settings the agent does not recognise,
+  and any doubt in the survey (an unreadable folder, a `/proc` scan error, an unreadable checkpoint)
+  keep every file concerned.
+- **Status**: `/run/hsm-linux-probe-logs/status.json` (`root:hsm-probe` 0640), which the probe posts
+  when `productLogs.enabled` is set in its config:
+
+| Sensor | Type | Meaning |
+|---|---|---|
+| `<module>/Product logs/Vector running` | Bool, TTL 5 min | `hsm-vector.service` is active and its metrics answer |
+| `…/Undelivered bytes` | Int, bytes | complete lines Vector has not had acknowledged (its read position moves on the store's 2xx only); saturates at 2 GiB |
+| `…/Oldest undelivered` | Int, seconds | how long the oldest of them has waited; alert above 3600 s, hourly |
+| `…/Errors` | Int, per minute | component errors and failed or refused requests (each retry counts) |
+| `…/Discarded events` | Int, per minute | events Vector discarded |
+| `…/Configuration` | String | `<version> applied`, or Error with what was not applied |
+| `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `not applied`, `error`; the file or reason in the comment |
+
+A missing or stale status (older than 90 s) posts nothing, so `Vector running` turns to Timeout.
+
 ## Crate layout
 
 ```
@@ -995,14 +1057,17 @@ src/probe-linux/
   hsm-collector-sys/   raw FFI declarations for the ABI subset the probe uses + the CMake build
   hsm-collector/       safe RAII wrapper: Collector, typed sensor handles, alerts, log sink
   hsm-linux-probe/     the binary: config, logging, signals, lifecycle wiring, sensor registration
-    src/probe_only/    probe-only sources (host.rs, disks/, docker/, top_cpu/, top_disk_io/) and their threads
+    src/probe_only/    probe-only sources (host.rs, disks/, docker/, top_cpu/, top_disk_io/, network/,
+                       product_logs.rs) and their threads
     fixtures/docker/   Engine API captures from demo-server
   hsm-linux-probe-io/  the root helper of top disk I/O (#1547): reads /proc/<pid>/{stat,io,task/*/io,exe}, writes
                        the snapshot; its library (stat parser, scan, reaper walk, snapshot format,
                        clocks) is shared with the probe
   hsm-linux-probe-logs/ product logs (#2040): Vector's file fingerprint and checkpoint reader, tested
-                       against the bundled Vector (tests/bundled_vector.rs)
-  packaging/           systemd units (probe, helper), config skeleton, maintainer scripts, build-deb.sh,
+                       against the bundled Vector (tests/bundled_vector.rs); the root helper
+                       hsm-linux-probe-logs (configuration apply, deletion, status; tests/apply.rs,
+                       tests/deletion.rs, tests/vector_host.rs against the real Vector)
+  packaging/           systemd units (probe, helpers, Vector), config skeleton, maintainer scripts, build-deb.sh,
                        smoke-deb.sh (install smoke), docker-access.sh (Docker socket drop-in),
                        hsm-linux-probe.tmpfiles (log ageing)
   RUNBOOK.md           install / upgrade / rollback, retention, disk-standby acceptance, cost
@@ -1258,6 +1323,11 @@ server bundle; added only by hand to `/etc/hsm-linux-probe/config.json`:
   [Top disk I/O processes](#top-disk-io-processes-1547); it also needs `hsm-linux-probe-io.service`
   running, which the bundle's `install.sh` enables from this block. The server bundle never writes
   this block.
+* `productLogs` (optional, **top level**; #2040): `enabled` (`false`). On, the probe posts the
+  `Product logs/…` sensors from the logs helper's status (see
+  [The product logs helper](#the-product-logs-helper-0160)); it needs
+  `hsm-linux-probe-logs.service` running, which is enabled by hand until the server's part of
+  #2040 does it.
 
 ## Running
 

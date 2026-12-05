@@ -18,6 +18,13 @@ restart_if_marked() {
             systemctl start hsm-vector.service >/dev/null || true
         fi
     fi
+    # Its helper, after Vector: it applies what the server sent and goes on deleting.
+    if [ -e /run/hsm-linux-probe-logs.restart-after-upgrade ]; then
+        rm -f /run/hsm-linux-probe-logs.restart-after-upgrade
+        if [ -d /run/systemd/system ]; then
+            systemctl start hsm-linux-probe-logs.service >/dev/null || true
+        fi
+    fi
 }
 
 case "$1" in

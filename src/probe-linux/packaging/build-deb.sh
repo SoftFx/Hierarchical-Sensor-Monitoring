@@ -15,6 +15,9 @@
 #   /usr/bin/hsm-linux-probe
 #   /usr/bin/hsm-linux-probe-io                     (the root helper of top disk I/O, #1547)
 #   /lib/systemd/system/hsm-linux-probe-io.service  (installed disabled; install.sh enables it)
+#   /usr/bin/hsm-linux-probe-logs                   (the root helper of product logs, #2040)
+#   /lib/systemd/system/hsm-linux-probe-logs.service (installed disabled; enabled by hand until the
+#                                                    server bundle does it)
 #   /lib/systemd/system/hsm-linux-probe.service     (kept under /lib, where the trials put it:
 #                                                    moving a file between /lib and /usr/lib across
 #                                                    versions is unsafe with dpkg on a merged /usr)
@@ -29,7 +32,7 @@
 #                                                    src/vector/vector.pin, unmodified - fetched and
 #                                                    checked by fetch-vector.sh)
 #   /usr/share/doc/hsm-linux-probe/vector/          (its LICENSE, NOTICE, LICENSE-3rdparty.csv, licenses/)
-#   /lib/systemd/system/hsm-vector.service          (installed disabled; the agent starts it)
+#   /lib/systemd/system/hsm-vector.service          (installed disabled; the logs helper starts it)
 # postinst creates the hsm-probe system user/group and reloads systemd; a fresh install does NOT
 # enable or start the unit, an upgrade restarts it if it was running (prerm leaves a /run marker);
 # prerm disables it on remove; postrm purges state/logs.
@@ -88,6 +91,10 @@ BINARY="$CARGO_TARGET_DIR/release/hsm-linux-probe"
 cargo build --release --locked -p hsm-linux-probe-io
 HELPER="$CARGO_TARGET_DIR/release/hsm-linux-probe-io"
 "$HELPER" --version
+# The product logs helper (#2040): configures and runs Vector, deletes delivered files.
+cargo build --release --locked -p hsm-linux-probe-logs
+LOGS_HELPER="$CARGO_TARGET_DIR/release/hsm-linux-probe-logs"
+"$LOGS_HELPER" --version
 
 echo "==> Vector (src/vector/vector.pin)"
 VECTOR_DIR="$(bash "$PACKAGING_DIR/fetch-vector.sh" "${VECTOR_WORK_DIR:-/tmp/hsm-vector}" | tail -n1)"
@@ -100,7 +107,7 @@ HSM_VECTOR_BIN="$VECTOR" cargo test --locked -p hsm-linux-probe-logs -- --includ
 # The Depends line below is fixed, so prove the binary needs nothing outside it: every shared
 # library it loads must come from libcurl4t64, libc6, libstdc++6 or libgcc-s1.
 echo "==> shared-library closure"
-NEEDED="$(objdump -p "$BINARY" "$HELPER" | awk '/NEEDED/ {print $2}' | sort -u)"
+NEEDED="$(objdump -p "$BINARY" "$HELPER" "$LOGS_HELPER" | awk '/NEEDED/ {print $2}' | sort -u)"
 echo "$NEEDED"
 while read -r lib; do
     case "$lib" in
@@ -136,8 +143,10 @@ install -m 0755 "$BINARY" "$ROOT/usr/bin/hsm-linux-probe"
 strip --strip-unneeded "$ROOT/usr/bin/hsm-linux-probe"
 install -m 0755 "$HELPER" "$ROOT/usr/bin/hsm-linux-probe-io"
 strip --strip-unneeded "$ROOT/usr/bin/hsm-linux-probe-io"
+install -m 0755 "$LOGS_HELPER" "$ROOT/usr/bin/hsm-linux-probe-logs"
+strip --strip-unneeded "$ROOT/usr/bin/hsm-linux-probe-logs"
 install -m 0644 "$PACKAGING_DIR/hsm-linux-probe.service" "$PACKAGING_DIR/hsm-linux-probe-io.service" \
-    "$PACKAGING_DIR/hsm-vector.service" "$ROOT/lib/systemd/system/"
+    "$PACKAGING_DIR/hsm-linux-probe-logs.service" "$PACKAGING_DIR/hsm-vector.service" "$ROOT/lib/systemd/system/"
 # Vector as released (not stripped: the MPL-2.0 obligations are simplest for the unmodified
 # executable), with every licence and notice file of its archive.
 install -m 0755 "$VECTOR" "$ROOT/usr/lib/hsm-linux-probe/vector/vector"

@@ -166,17 +166,21 @@ too, set `src/server/HSMServer/probe-release.txt` back to it and release the ser
 ```bash
 sudo ./hsm-linux-probe-<product>/uninstall.sh   # from a bundle: purge + key + config + CA + drop-ins
 # or by hand:
-sudo systemctl disable --now hsm-linux-probe hsm-linux-probe-io
+sudo systemctl disable --now hsm-linux-probe hsm-linux-probe-io hsm-linux-probe-logs hsm-vector
 sudo shred -u /etc/hsm-linux-probe/access-key
 sudo apt-get purge -y hsm-linux-probe           # removes config, state, logs, the Docker and
                                                 # top-CPU drop-ins (the latter from 0.7.0 on)
                                                 # and the top disk I/O helper (0.9.0; advanced, opt-in)
                                                 # and, from 0.15.0, Vector: its unit, binary and
                                                 # /var/lib/hsm-vector (product logs, #2040)
+                                                # and, from 0.16.0, its root helper
+                                                # hsm-linux-probe-logs
 ```
 
-`apt-get remove` (without purge) stops and disables `hsm-vector` and deletes its configuration and
-the log store's login (`/var/lib/hsm-vector/config/`, `secrets.json`), but keeps Vector's read
+`apt-get remove` (without purge) stops and disables `hsm-linux-probe-logs` and `hsm-vector` and
+deletes Vector's configuration and the log store's login (`/var/lib/hsm-vector/config/`,
+`staging/`, `secrets.json`, `applied.json`, and the host configuration the probe handed to the
+helper, `/var/lib/hsm-linux-probe/product-logs/`), but keeps Vector's read
 positions (`/var/lib/hsm-vector/data/`), so a reinstall does not send every file still on the host
 again; purge deletes them too.
 
@@ -199,7 +203,10 @@ be delivered by the time the queue overflows or the stop drain ends is dropped a
 | Upgrade marker | `/run/hsm-linux-probe.restart-after-upgrade` | by `prerm` during an upgrade of a running probe | until the new `postinst` (tmpfs: gone at reboot) |
 | Config, key | `/etc/hsm-linux-probe/config.json`, `access-key` | by the operator / `install.sh`; the package only seeds a missing config | until purge (config) / `uninstall.sh` or by hand (key) |
 | Unit drop-ins | `/etc/systemd/system/hsm-linux-probe.service.d/`: `docker.conf` (postinst, where a docker group exists), `top-cpu.conf` (`install.sh`, while the config on the host enables top-CPU) | at install | until `uninstall.sh` or remove/purge |
-| Vector (product logs, #2040; from 0.15.0) | `/var/lib/hsm-vector/` (`hsm-vector.service`'s `StateDirectory=`, 0700 root): `config/` (one file per log source), `secrets.json` (the log store's write login, 0600), `data/` (read positions, container buffer) | by the agent and Vector while the server has the product's logs on (later parts of #2040; the unit is installed disabled and has no configuration until then) | `config/` and `secrets.json` until remove; `data/` until purge, also across upgrades. Upgrade marker `/run/hsm-vector.restart-after-upgrade` as for the probe |
+| Vector (product logs, #2040; from 0.15.0) | `/var/lib/hsm-vector/` (`hsm-vector.service`'s `StateDirectory=`, 0700 root): `config/` (one file per log source, `00-base.json` first), `staging/` (a file being validated), `secrets.json` (the log store's write logins, 0600), `applied.json` (the configuration in effect, from 0.16.0), `data/` (read positions, container buffer) | by the logs helper (`hsm-linux-probe-logs`, from 0.16.0) and Vector while the helper has a host configuration (the server's part of #2040 sends it; both units are installed disabled) | `config/`, `staging/`, `secrets.json`, `applied.json` until remove; `data/` until purge, also across upgrades. Upgrade markers `/run/hsm-vector.restart-after-upgrade` and `/run/hsm-linux-probe-logs.restart-after-upgrade` as for the probe |
+| Product logs handover (0.16.0) | `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` (the probe's `StateDirectory=`, 0700) | by the probe from the server's message (not yet: the server's part of #2040) | until remove (it carries the write logins) |
+| Product logs status (0.16.0) | `/run/hsm-linux-probe-logs/status.json` (tmpfs, `0640 root:hsm-probe`) | by `hsm-linux-probe-logs` every 30 s | replaced each time; gone when the helper stops |
+| Delivered log files (0.16.0) | the files Vector follows, e.g. `/var/log/hsm/<application>/<log>/` | by the applications | **deleted** by the logs helper once delivered and older than the source's retention (README, "The product logs helper"); a file it cannot vouch for stays and shows in `Product logs/Sources/<source>` |
 | Top disk I/O snapshot (advanced, opt-in — see the last chapter) | `/run/hsm-linux-probe-io/snapshot` (tmpfs, `0640 root:hsm-probe`, the helper's `RuntimeDirectory=`) | by `hsm-linux-probe-io` every `periodMs` while `topDiskIo` is on | replaced each time; kept when the helper stops or restarts (`RuntimeDirectoryPreserve=yes`); removed by `install.sh` with `topDiskIo` off, by `uninstall.sh` and by remove/purge; gone at reboot |
 
 Nothing else is written: `ProtectSystem=strict` leaves the state and log directories as the unit's

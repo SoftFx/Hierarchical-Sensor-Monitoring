@@ -1,0 +1,87 @@
+# systemd unit for hsm-linux-probe-logs, the root helper of product logs (#2040; ADR-0026 points
+# 11-18).
+#
+# WHY IT EXISTS. Everything the agent does to the host's Vector needs root, and the probe
+# (hsm-linux-probe.service: user hsm-probe, no capabilities, MemoryMax=64M) must stay without it:
+#   * writing /var/lib/hsm-vector (root, 0700): the configuration directory, the write logins
+#     (secrets.json, 0600) and the record of the last good configuration;
+#   * `vector validate` of every file before it goes in (100-230 MiB, a child of this unit);
+#   * starting, reloading, restarting and stopping hsm-vector.service (systemctl);
+#   * deleting delivered log files (ADR-0026 point 12): reading Vector's read positions and every
+#     log file, the /proc/<pid>/fd and fdinfo of every process (the write-mode check), and renaming
+#     and unlinking files owned by other users.
+# The top disk I/O helper (hsm-linux-probe-io.service) cannot carry it: it is a single-purpose
+# reader with no network, no child programs and no write outside /run.
+#
+# INPUT. /var/lib/hsm-linux-probe/product-logs/host-configuration.json, which the probe writes from
+# what the server sends (the rules, the write logins, retention and max_line_bytes per source). The
+# helper reads it only when it is a regular file owned by root or hsm-probe with no group or other
+# access. OUTPUT. /run/hsm-linux-probe-logs/status.json (root:hsm-probe 0640): Vector's state, the
+# undelivered lag, the applied version and the state of each source; the probe posts it as the
+# `Product logs/...` sensors.
+#
+# The .deb installs it disabled; prerm (remove) disables it. It is meant to run where the top-level
+# productLogs block of /etc/hsm-linux-probe/config.json is on: the server bundle's install.sh does
+# not enable it yet (it comes with the server's part of #2040), so until then an operator runs
+# `systemctl enable --now hsm-linux-probe-logs.service`.
+
+[Unit]
+Description=HSM Linux probe: product logs (configures Vector, deletes delivered files; root helper)
+Documentation=https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/blob/master/src/probe-linux/README.md
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hsm-linux-probe-logs
+# Exit 2 is bad arguments: restarting cannot fix that.
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=2
+# SIGTERM is taken between steps, never in the middle of a delete; one pass ends within ~2 min
+# (a reload waits 30 s, a restart up to 60 s plus Vector's own 75 s stop).
+TimeoutStopSec=180s
+
+User=root
+Group=hsm-probe
+RuntimeDirectory=hsm-linux-probe-logs
+RuntimeDirectoryMode=0750
+UMask=0027
+
+# CAP_DAC_READ_SEARCH: read every log file and Vector's data directory. CAP_SYS_PTRACE: the
+# /proc/<pid>/fd and fdinfo of other users' processes (the write-mode check). CAP_DAC_OVERRIDE and
+# CAP_FOWNER: rename and unlink a delivered file in another user's folder or a sticky one.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_PTRACE
+NoNewPrivileges=yes
+# It must see every pid.
+ProtectProc=default
+
+# --- Hardening ----------------------------------------------------------------------------------
+# /usr, /boot and /etc read-only; /var is writable, since a source may follow files outside
+# /var/log/hsm when the server says it may delete there. /home is read-only: a delivered file
+# under /home is kept (reported, never deleted).
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# systemctl talks to systemd over a unix socket; Vector's metrics are read on 127.0.0.1 only.
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+# `vector validate` runs as a child (up to ~230 MiB on a large configuration).
+MemoryMax=512M
+CPUQuota=50%
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
