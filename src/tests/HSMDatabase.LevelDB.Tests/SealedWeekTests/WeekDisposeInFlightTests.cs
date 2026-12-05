@@ -143,8 +143,13 @@ public sealed class WeekDisposeInFlightTests : IDisposable
     // The sensor-move merge reads a week (a lease) and writes into it in the same loop. Dispose must not hold the
     // gate while it waits for that lease: the write would wait for the gate, Dispose for the lease, until the cap
     // closes the database under the merge's iterator. The write is refused instead, and the merge lets its lease go.
+    //
+    // Dispose and the write each run on a thread of their own (#2012): xUnit runs the test classes in parallel, and on a
+    // small CI runner their blocking waits can keep the pool busy for seconds, so a write queued to the pool started
+    // too late and was taken for a write that waited for the gate. The waits below only detect a fault: with the cap
+    // well above them, a write that waited for the gate could come back only once Dispose closed the lease by the cap.
     [Fact]
-    public async Task Dispose_RefusesTheWriteOfAReaderThatHoldsALease_AndDoesNotWaitForIt()
+    public void Dispose_RefusesTheWriteOfAReaderThatHoldsALease_AndDoesNotWaitForIt()
     {
         var week = Week();
         var cap = SensorValuesWeek.ReadDrainTimeout;
@@ -158,25 +163,44 @@ public sealed class WeekDisposeInFlightTests : IDisposable
             using var rows = week.GetKeysValuesTo(start, end).GetEnumerator();
             Assert.True(rows.MoveNext(), "the week has no row to read"); // the lease is held from here
 
-            var dispose = Task.Run(_core.Dispose);
+            var dispose = OnOwnThread(_core.Dispose);
 
             // The week is closing once a new read is refused.
             var deadline = DateTime.UtcNow + Patience;
             while (!ReadRefused(week, end))
             {
                 Assert.True(DateTime.UtcNow < deadline, "the week did not start closing");
-                await Task.Delay(10);
+                Thread.Sleep(10);
             }
 
-            var put = Task.Run(() => week.PutSensorValueOrThrow(new DbKey(Guid.NewGuid(), Day.Ticks).ToBytes(), rows.Current.value));
+            using var writing = new ManualResetEventSlim();
+            Exception refusal = null;
 
-            Assert.True(await Task.WhenAny(put, Task.Delay(TimeSpan.FromSeconds(2))) == put,
-                "the write waited for the gate while Dispose waited for the writer's own lease");
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => put);
+            var put = OnOwnThread(() =>
+            {
+                writing.Set();
+
+                try
+                {
+                    week.PutSensorValueOrThrow(new DbKey(Guid.NewGuid(), Day.Ticks).ToBytes(), rows.Current.value);
+                }
+                catch (Exception e)
+                {
+                    refusal = e;
+                }
+            });
+
+            Assert.True(writing.Wait(Patience), "the write's thread did not start");
+            Assert.True(put.Wait(Patience), "the write waited for the gate while Dispose waited for the writer's own lease");
+            Assert.IsType<ObjectDisposedException>(refusal);
+
+            // Dispose can end only once the lease goes back: it is still waiting for it, so it did not close the week
+            // under the merge to let the write through.
+            Assert.False(dispose.IsCompleted, "Dispose closed the week under the lease of the merge");
 
             rows.Dispose(); // the merge unwinds: its lease goes back
 
-            await dispose.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.True(dispose.Wait(Patience), "Dispose did not end once the lease went back");
 
             Directory.Delete(_root, recursive: true);
         }
@@ -185,6 +209,11 @@ public sealed class WeekDisposeInFlightTests : IDisposable
             SensorValuesWeek.ReadDrainTimeout = cap;
         }
     }
+
+
+    // A thread of its own, not one of the pool: the work starts at once however busy the pool is.
+    private static Task OnOwnThread(Action action) =>
+        Task.Factory.StartNew(action, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
 
     private static bool ReadRefused(SensorValuesWeek week, byte[] key)
