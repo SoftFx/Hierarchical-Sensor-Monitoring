@@ -1,0 +1,77 @@
+# systemd unit for the Vector the HSM Linux probe ships (product logs, #2040; ADR-0026 point 17).
+#
+# The .deb built by packaging/build-deb.sh installs it as /lib/systemd/system/hsm-vector.service,
+# DISABLED: Vector runs only while the HSM server says it takes this product's logs, and the agent
+# starts and stops it (a later part of #2040). Its own name, binary and directories, so it never
+# collides with a Vector installed on the host by other means (the official package's vector.service,
+# /usr/bin/vector, /etc/vector, /var/lib/vector), which may run beside it.
+#
+#   binary          /usr/lib/hsm-linux-probe/vector/vector (the pinned release, unmodified:
+#                   src/vector/vector.pin; licences in /usr/share/doc/hsm-linux-probe/vector/)
+#   configuration   /var/lib/hsm-vector/config/  written by the agent only, one file per log source,
+#                   each validated before it is moved in (Vector does not start while an invalid
+#                   file is there, ADR-0026 point 13); no environment interpolation (point 14)
+#   data            /var/lib/hsm-vector/data/    read positions and the container buffer: kept across
+#                   Vector and agent upgrades, removed only by purge (point 17)
+#   secrets         /var/lib/hsm-vector/secrets.json  the log store's write logins the server gives the
+#                   agent, for Vector's `file` secret backend (0600; never in a configuration file)
+#
+# Vector posts straight to the log store of each storage class (owner, 2026-12-05): HSM configures
+# it and is not in the data path. The HSM access key never reaches Vector.
+#
+# Root, so it reads the log folders of every application, the system journal and the Docker
+# socket, but with no capability except CAP_DAC_READ_SEARCH (read any file): it cannot write
+# outside its state directory, change ownership, load modules or trace processes.
+
+[Unit]
+Description=HSM log shipper (Vector, managed by the HSM Linux probe)
+Documentation=https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/blob/master/src/probe-linux/README.md
+After=network-online.target docker.service
+Wants=network-online.target
+# Nothing to run until the agent has written the base configuration.
+ConditionPathExists=/var/lib/hsm-vector/config/00-base.json
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/hsm-linux-probe/vector/vector --config-dir /var/lib/hsm-vector/config --watch-config
+Restart=always
+RestartSec=5s
+# Vector drains for up to 60 s on SIGTERM (--graceful-shutdown-limit-secs); this is the backstop.
+TimeoutStopSec=75s
+# Every log file it follows is an open descriptor; the default soft limit of 1024 is too low.
+LimitNOFILE=65536
+
+User=root
+Group=root
+StateDirectory=hsm-vector
+StateDirectoryMode=0700
+UMask=0077
+
+# --- Hardening ----------------------------------------------------------------------------------
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+NoNewPrivileges=yes
+# Read-only everywhere but StateDirectory=. Log folders under /home are read too.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+# Outbound HTTPS to the log store, the Docker socket, journalctl's pipe, the metrics listener on
+# loopback. (No MemoryDenyWriteExecute and no SystemCallFilter yet: neither has been run against
+# Vector; the field run of #2040 decides.)
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

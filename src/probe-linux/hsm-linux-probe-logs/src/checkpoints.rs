@@ -1,0 +1,348 @@
+//! Vector's file checkpoints, read by the agent.
+//!
+//! Each file source keeps its read positions in `<data_dir>/<source id>/checkpoints.json`
+//! (`lib/file-source-common/src/checkpointer.rs` in Vector 0.63):
+//!
+//! ```json
+//! {"version":"1","checkpoints":[{"fingerprint":{"first_lines_checksum":78910},"position":1234,
+//!   "modified":"2021-07-12T18:19:11.769003Z"}]}
+//! ```
+//!
+//! No path is stored: a position belongs to a fingerprint ([`crate::fingerprint`]). The checksum
+//! is a `u64` and often above 2^53, so it is parsed as an integer, never through a float.
+//!
+//! Vector writes the file whole (`checkpoints.new.json`, then a rename), about once a second. The
+//! agent reads only `checkpoints.json`: a copy that is one write behind holds positions that are
+//! smaller or equal, which can only keep a file longer. A format other than version "1", an
+//! unknown fingerprint kind or a malformed file is an error, never an empty set: the caller must
+//! then delete nothing.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// The file name of a source's checkpoints in its data subdirectory.
+pub const CHECKPOINT_FILE_NAME: &str = "checkpoints.json";
+
+/// A fingerprint as Vector stores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileFingerprint {
+    /// `first_lines_checksum` (written as `first_line_checksum` by older Vector versions).
+    #[serde(alias = "first_line_checksum")]
+    FirstLinesChecksum(u64),
+    /// `dev_inode`, for a source set to `fingerprint.strategy: device_and_inode`. The agent never
+    /// writes such a source.
+    DevInode(u64, u64),
+}
+
+/// One read position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub fingerprint: FileFingerprint,
+    /// Bytes of the file Vector has read and, with acknowledgements, had accepted downstream.
+    pub position: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "version")]
+enum State {
+    #[serde(rename = "1")]
+    V1 { checkpoints: Vec<RawCheckpoint> },
+}
+
+#[derive(Deserialize)]
+struct RawCheckpoint {
+    fingerprint: FileFingerprint,
+    position: u64,
+}
+
+/// Why checkpoints could not be read. Any of these means: delete nothing.
+#[derive(Debug)]
+pub enum CheckpointError {
+    Io { path: PathBuf, error: io::Error },
+    Format { path: PathBuf, message: String },
+}
+
+impl fmt::Display for CheckpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, error } => write!(f, "cannot read {}: {error}", path.display()),
+            Self::Format { path, message } => write!(
+                f,
+                "{} is not a Vector checkpoint file of version 1: {message}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CheckpointError {}
+
+/// Parse the content of one `checkpoints.json`. `path` names it in the error.
+pub fn parse_checkpoints(json: &[u8], path: &Path) -> Result<Vec<Checkpoint>, CheckpointError> {
+    let State::V1 { checkpoints } =
+        serde_json::from_slice::<State>(json).map_err(|error| CheckpointError::Format {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
+    Ok(checkpoints
+        .into_iter()
+        .map(|raw| Checkpoint {
+            fingerprint: raw.fingerprint,
+            position: raw.position,
+        })
+        .collect())
+}
+
+/// The checkpoints of the source whose data subdirectory is `source_dir`. A source that has not
+/// written its file yet has none.
+pub fn read_source_checkpoints(source_dir: &Path) -> Result<Vec<Checkpoint>, CheckpointError> {
+    let path = source_dir.join(CHECKPOINT_FILE_NAME);
+    match fs::read(&path) {
+        Ok(json) => parse_checkpoints(&json, &path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(CheckpointError::Io { path, error }),
+    }
+}
+
+/// A read position and the source that holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourcePosition {
+    /// The source id: the name of its data subdirectory.
+    pub source: String,
+    pub position: u64,
+}
+
+/// Every file source's positions under one Vector data directory, by fingerprint checksum.
+#[derive(Clone, Debug, Default)]
+pub struct CheckpointIndex {
+    by_checksum: HashMap<u64, Vec<SourcePosition>>,
+    sources: Vec<String>,
+}
+
+impl CheckpointIndex {
+    /// Read every `<data_dir>/<source id>/checkpoints.json`. Subdirectories without one (a disk
+    /// buffer, an event log source, a source that has read nothing yet) contribute nothing. A
+    /// missing data directory is an empty index.
+    pub fn read(data_dir: &Path) -> Result<Self, CheckpointError> {
+        let mut index = Self::default();
+        let entries = match fs::read_dir(data_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(index),
+            Err(error) => {
+                return Err(CheckpointError::Io {
+                    path: data_dir.to_path_buf(),
+                    error,
+                })
+            }
+        };
+        let io_error = |error| CheckpointError::Io {
+            path: data_dir.to_path_buf(),
+            error,
+        };
+        let mut dirs = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(io_error)?;
+            if entry.file_type().map_err(io_error)?.is_dir() {
+                dirs.push(entry);
+            }
+        }
+        dirs.sort_by_key(|entry| entry.file_name());
+        for entry in dirs {
+            let source = entry.file_name().to_string_lossy().into_owned();
+            let dir = entry.path();
+            if !dir.join(CHECKPOINT_FILE_NAME).exists() {
+                continue;
+            }
+            index.add(&source, &read_source_checkpoints(&dir)?);
+        }
+        Ok(index)
+    }
+
+    /// Add one source's checkpoints.
+    pub fn add(&mut self, source: &str, checkpoints: &[Checkpoint]) {
+        self.sources.push(source.to_owned());
+        for checkpoint in checkpoints {
+            if let FileFingerprint::FirstLinesChecksum(checksum) = checkpoint.fingerprint {
+                self.by_checksum
+                    .entry(checksum)
+                    .or_default()
+                    .push(SourcePosition {
+                        source: source.to_owned(),
+                        position: checkpoint.position,
+                    });
+            }
+        }
+    }
+
+    /// Every position kept for a file with this checksum, in source order. The deletion rule
+    /// needs exactly one.
+    pub fn positions(&self, checksum: u64) -> &[SourcePosition] {
+        self.by_checksum
+            .get(&checksum)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// The sources that had a checkpoint file, sorted.
+    pub fn sources(&self) -> &[String] {
+        &self.sources
+    }
+
+    /// The number of checksum positions held for `source`.
+    pub fn count_for(&self, source: &str) -> usize {
+        self.by_checksum
+            .values()
+            .flatten()
+            .filter(|position| position.source == source)
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(json: &str) -> Result<Vec<Checkpoint>, CheckpointError> {
+        parse_checkpoints(json.as_bytes(), Path::new("checkpoints.json"))
+    }
+
+    #[test]
+    fn vector_own_deserialization_sample_parses() {
+        // test_checkpointer_deserialization in Vector's checkpointer.rs.
+        let parsed = parse(
+            r#"{
+              "version": "1",
+              "checkpoints": [
+                { "fingerprint": { "dev_inode": [ 1, 2 ] }, "position": 1234,
+                  "modified": "2021-07-12T18:19:11.769003Z" },
+                { "fingerprint": { "first_line_checksum": 1234 }, "position": 1234,
+                  "modified": "2021-07-12T18:19:11.769003Z" },
+                { "fingerprint": { "first_lines_checksum": 78910 }, "position": 1234,
+                  "modified": "2021-07-12T18:19:11.769003Z" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                Checkpoint {
+                    fingerprint: FileFingerprint::DevInode(1, 2),
+                    position: 1234
+                },
+                Checkpoint {
+                    fingerprint: FileFingerprint::FirstLinesChecksum(1234),
+                    position: 1234
+                },
+                Checkpoint {
+                    fingerprint: FileFingerprint::FirstLinesChecksum(78910),
+                    position: 1234
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_checksum_above_two_to_the_53_is_exact() {
+        let parsed = parse(
+            r#"{"version":"1","checkpoints":[{"fingerprint":{"first_lines_checksum":18446744073709551557},"position":9007199254740993}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed[0].fingerprint,
+            FileFingerprint::FirstLinesChecksum(18_446_744_073_709_551_557)
+        );
+        assert_eq!(parsed[0].position, 9_007_199_254_740_993);
+    }
+
+    #[test]
+    fn another_format_version_is_refused() {
+        let error = parse(r#"{"version":"2","checkpoints":[]}"#).unwrap_err();
+        assert!(matches!(error, CheckpointError::Format { .. }), "{error}");
+        assert!(parse(r#"{"checkpoints":[]}"#).is_err());
+    }
+
+    #[test]
+    fn an_unknown_fingerprint_kind_or_a_broken_file_is_refused() {
+        assert!(parse(
+            r#"{"version":"1","checkpoints":[{"fingerprint":{"something_new":1},"position":1}]}"#
+        )
+        .is_err());
+        assert!(parse(
+            r#"{"version":"1","checkpoints":[{"fingerprint":{"first_lines_checksum":-1},"position":1}]}"#
+        )
+        .is_err());
+        assert!(parse(r#"{"version":"1","checkpoints":[{"#).is_err());
+        assert!(parse("").is_err());
+    }
+
+    #[test]
+    fn the_index_reads_every_source_and_skips_what_is_not_a_file_source() {
+        let data = std::env::temp_dir().join(format!("hsm-logs-ckpt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        for dir in ["files_a", "files_b", "buffer", "files_empty"] {
+            fs::create_dir_all(data.join(dir)).unwrap();
+        }
+        fs::write(
+            data.join("files_a").join(CHECKPOINT_FILE_NAME),
+            r#"{"version":"1","checkpoints":[{"fingerprint":{"first_lines_checksum":7},"position":70},{"fingerprint":{"first_lines_checksum":8},"position":80}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            data.join("files_b").join(CHECKPOINT_FILE_NAME),
+            r#"{"version":"1","checkpoints":[{"fingerprint":{"first_lines_checksum":7},"position":71},{"fingerprint":{"dev_inode":[1,2]},"position":5}]}"#,
+        )
+        .unwrap();
+        fs::write(data.join("buffer").join("buffer.db"), b"not ours").unwrap();
+        fs::write(data.join("top-level-file"), b"ignored").unwrap();
+
+        let index = CheckpointIndex::read(&data).unwrap();
+        fs::remove_dir_all(&data).unwrap();
+
+        assert_eq!(index.sources(), ["files_a", "files_b"]);
+        assert_eq!(
+            index.positions(7),
+            [
+                SourcePosition {
+                    source: "files_a".into(),
+                    position: 70
+                },
+                SourcePosition {
+                    source: "files_b".into(),
+                    position: 71
+                },
+            ]
+        );
+        assert_eq!(index.positions(8).len(), 1);
+        assert!(index.positions(9).is_empty());
+        assert_eq!(index.count_for("files_a"), 2);
+        assert_eq!(index.count_for("files_b"), 1);
+    }
+
+    #[test]
+    fn a_broken_source_file_fails_the_whole_index() {
+        let data = std::env::temp_dir().join(format!("hsm-logs-ckpt-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        fs::create_dir_all(data.join("files_a")).unwrap();
+        fs::write(data.join("files_a").join(CHECKPOINT_FILE_NAME), b"{").unwrap();
+        let result = CheckpointIndex::read(&data);
+        fs::remove_dir_all(&data).unwrap();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_missing_data_directory_or_checkpoint_file_is_empty() {
+        let missing = std::env::temp_dir().join("hsm-logs-ckpt-does-not-exist");
+        assert!(CheckpointIndex::read(&missing)
+            .unwrap()
+            .sources()
+            .is_empty());
+        assert!(read_source_checkpoints(&missing).unwrap().is_empty());
+    }
+}

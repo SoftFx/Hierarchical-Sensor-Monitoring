@@ -7,6 +7,8 @@ if [ -d /run/systemd/system ]; then
             # The top disk I/O helper (#1547), enabled by install.sh where the config asks for it:
             # disabled here so no enablement link outlives the unit file.
             systemctl disable --now hsm-linux-probe-io.service >/dev/null 2>&1 || true
+            # The log shipper (#2040): removing the agent leaves no Vector running.
+            systemctl disable --now hsm-vector.service >/dev/null 2>&1 || true
             ;;
         upgrade)
             # Remember a running probe, so the new package's postinst starts it again: an upgrade
@@ -15,6 +17,13 @@ if [ -d /run/systemd/system ]; then
                 touch /run/hsm-linux-probe.restart-after-upgrade 2>/dev/null || true
             fi
             systemctl stop hsm-linux-probe.service >/dev/null 2>&1 || true
+            # The same for Vector, whose binary the upgrade replaces: the new agent reads the
+            # checkpoints of the Vector it ships, so the old one must not keep running. Its data
+            # directory (read positions, container buffer) stays.
+            if systemctl is-active --quiet hsm-vector.service; then
+                touch /run/hsm-vector.restart-after-upgrade 2>/dev/null || true
+            fi
+            systemctl stop hsm-vector.service >/dev/null 2>&1 || true
             ;;
     esac
 fi

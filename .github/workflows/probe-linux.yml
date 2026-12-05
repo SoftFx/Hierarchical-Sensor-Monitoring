@@ -15,6 +15,7 @@ on:
     paths:
       - 'src/probe-linux/**'
       - 'src/native/collector/**'
+      - 'src/vector/**'
       - '.github/workflows/probe-linux.yml'
   pull_request:
     # ready_for_review is required so the lane runs when a draft is marked ready (marking ready
@@ -23,6 +24,7 @@ on:
     paths:
       - 'src/probe-linux/**'
       - 'src/native/collector/**'
+      - 'src/vector/**'
       - '.github/workflows/probe-linux.yml'
   workflow_dispatch:
 
@@ -86,9 +88,10 @@ jobs:
   deb:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
-    # Green runs take 1-1.5 min (slowest seen: 1 min 14 s); 10 min leaves room for a cold rustup
-    # and crate download inside the container while still ending a stalled mirror quickly.
-    timeout-minutes: 10
+    # Green runs took 1-1.5 min (slowest seen: 1 min 14 s) before the package carried Vector (#2040);
+    # now it also downloads the pinned Vector release (57 MB), runs the agent's test against it and
+    # compresses a ~160 MB binary. 20 min still ends a stalled mirror long before GitHub's 6 h.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 

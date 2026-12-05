@@ -11,6 +11,13 @@ restart_if_marked() {
             systemctl start hsm-linux-probe.service >/dev/null || true
         fi
     fi
+    # The log shipper (#2040), stopped by prerm for the binary swap: shipping goes on.
+    if [ -e /run/hsm-vector.restart-after-upgrade ]; then
+        rm -f /run/hsm-vector.restart-after-upgrade
+        if [ -d /run/systemd/system ]; then
+            systemctl start hsm-vector.service >/dev/null || true
+        fi
+    fi
 }
 
 case "$1" in

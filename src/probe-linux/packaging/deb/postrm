@@ -14,12 +14,21 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     # Its last snapshot, kept across stops (RuntimeDirectoryPreserve=yes): every process's pid, name
     # and I/O counters must not outlive the package until the next reboot.
     rm -rf /run/hsm-linux-probe-io
+    # The log shipper (#2040). Its enablement link, when prerm could not disable it (no running
+    # systemd). Its configuration and the log store's write logins in secrets.json go with the
+    # package; its data directory (read positions, container buffer) stays until purge, so a
+    # reinstall does not send every file still on the host again.
+    rm -f /etc/systemd/system/multi-user.target.wants/hsm-vector.service
+    rm -rf /var/lib/hsm-vector/config /var/lib/hsm-vector/staging
+    rm -f /var/lib/hsm-vector/secrets.json
 fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 if [ "$1" = "purge" ]; then
     rm -rf /var/lib/hsm-linux-probe /var/log/hsm-linux-probe
+    # Vector's state as well: removing the agent leaves no Vector behind.
+    rm -rf /var/lib/hsm-vector
     # The config postinst seeded (no longer a conffile, so dpkg does not purge it) and any
     # leftovers of the conffile era; the access key placed by install.sh is the operator's.
     rm -f /etc/hsm-linux-probe/config.json /etc/hsm-linux-probe/config.json.dpkg-dist \
