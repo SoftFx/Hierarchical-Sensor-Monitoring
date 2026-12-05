@@ -63,13 +63,18 @@ namespace HSMServer.Mcp
             McpToolWriteErrors.Unwrap(_service.RemoveLogName(productId, name, tenant, User));
 
         [McpServerTool(Name = "set_product_log_sources", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("Replaces the log sources of a root product: folders (path, include and exclude masks, deleteUploaded), Windows Event Log channels, journal units, containers. Kinds: 'folder', 'windowsEventLog', 'journal', 'containers'. A source with id 'convention:root' or 'convention:containers' changes or switches off a conventional source. A Windows Event Log channel may be in one source only." + Admin)]
+        [Description("Replaces the log sources of a root product: folders (path, include and exclude masks, deleteUploaded), Windows Event Log channels, journal units, containers. Kinds: 'folder', 'windowsEventLog', 'journal', 'containers'. A source with id 'convention:root' or 'convention:containers' changes or switches off a conventional source. A Windows Event Log channel may be in one source only. Pass expectedRevision (from get_product_logs) to refuse a change made over a newer one." + Admin)]
         public ProductLogsDto SetProductLogSources(
             [Description("The product's own sources, replacing the current ones.")] LogSourceDto[] sources,
             [Description("Root product id.")] Guid productId,
-            [Description("Ids of the product type's sources this product does not read.")] string[] disabledTypeSourceIds = null) =>
-            McpToolWriteErrors.Unwrap(_service.SetProductSources(productId,
-                new SetProductLogSourcesRequestDto { Sources = sources, DisabledTypeSourceIds = disabledTypeSourceIds }, User));
+            [Description("Ids of the product type's sources this product does not read.")] string[] disabledTypeSourceIds = null,
+            [Description("The revision the product's log model was read at (from get_product_logs).")] long? expectedRevision = null) =>
+            McpToolWriteErrors.Unwrap(_service.SetProductSources(productId, new SetProductLogSourcesRequestDto
+            {
+                Sources = sources,
+                DisabledTypeSourceIds = disabledTypeSourceIds,
+                ExpectedRevision = expectedRevision,
+            }, User));
 
         [McpServerTool(Name = "get_product_log_host_rules", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
         [Description("Gets the Vector transforms the product's rules make for its hosts (masking first, then parsing, then the class routes) and their revision: what each host configuration of the product carries." + Admin)]
@@ -111,9 +116,11 @@ namespace HSMServer.Mcp
         public LogMaskingRulesDto GetLogMaskingRules() => McpToolErrors.Unwrap(_service.GetMaskingRules(User));
 
         [McpServerTool(Name = "set_log_masking_rules", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("Replaces the masking rules of all product types. Kinds: 'fixTags' (tags: FIX tag numbers whose values are masked), 'jsonKeys' (keys: JSON keys whose string values are masked), 'regex' (pattern and replacement, groups as ${1})." + Admin)]
-        public LogMaskingRulesDto SetLogMaskingRules([Description("The rules, replacing the current ones.")] LogMaskingRuleDto[] rules) =>
-            McpToolWriteErrors.Unwrap(_service.SetMaskingRules(new SetLogMaskingRulesRequestDto { Rules = rules }, User));
+        [Description("Replaces the masking rules of all product types. Kinds: 'fixTags' (tags: FIX tag numbers whose values are masked), 'jsonKeys' (keys: JSON keys whose string values are masked), 'regex' (pattern and replacement, groups as ${1}). Pass expectedRevision (from get_log_masking_rules) to refuse a change made over newer rules." + Admin)]
+        public LogMaskingRulesDto SetLogMaskingRules(
+            [Description("The rules, replacing the current ones.")] LogMaskingRuleDto[] rules,
+            [Description("The revision the rules were read at (from get_log_masking_rules).")] long? expectedRevision = null) =>
+            McpToolWriteErrors.Unwrap(_service.SetMaskingRules(new SetLogMaskingRulesRequestDto { Rules = rules, ExpectedRevision = expectedRevision }, User));
 
 
         // === Product types ===
@@ -151,11 +158,13 @@ namespace HSMServer.Mcp
         }
 
         [McpServerTool(Name = "set_log_product_type_sources", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("Replaces the log sources every product of the type reads (shapes as in set_product_log_sources)." + Admin)]
+        [Description("Replaces the log sources every product of the type reads (shapes as in set_product_log_sources). Pass expectedRevision (from get_log_product_type) to refuse a change made over a newer type." + Admin)]
         public LogProductTypeDto SetLogProductTypeSources(
             [Description("Product type name.")] string name,
-            [Description("The type's sources, replacing the current ones.")] LogSourceDto[] sources) =>
-            McpToolWriteErrors.Unwrap(_service.SetProductTypeSources(name, new SetLogProductTypeSourcesRequestDto { Sources = sources }, User));
+            [Description("The type's sources, replacing the current ones.")] LogSourceDto[] sources,
+            [Description("The revision the type was read at (from get_log_product_type).")] long? expectedRevision = null) =>
+            McpToolWriteErrors.Unwrap(_service.SetProductTypeSources(name,
+                new SetLogProductTypeSourcesRequestDto { Sources = sources, ExpectedRevision = expectedRevision }, User));
 
         [McpServerTool(Name = "set_log_product_type_rules", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
         [Description("Replaces the rules of a product type as a whole. Masking rules as in set_log_masking_rules. A parsing rule has application and log globs (* and ?) and steps: 'parse' (parser 'regex' with named groups, 'json', 'logfmt', 'keyValue'), 'set' (field to value, or from source, or through a table), 'rename' (source to field), 'convert' (field to 'upper', 'lower', 'integer', 'float', 'boolean'), 'timestamp' (source parsed with format into the time), 'drop' (field one of values: the line is not kept). Class routes pick the storage class per application and log; defaultClass for the rest. No rule may write product, product_type, host, application, log, message or another reserved field. A refused set leaves the previous one in force; pass expectedRevision to refuse a change made over a newer set." + Admin)]

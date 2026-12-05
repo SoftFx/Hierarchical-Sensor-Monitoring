@@ -96,7 +96,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 if (errors.Any)
                     return PolicyWriteResult<ProductLogsDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
 
-                return ToWrite(_model.SetProductSources(productId, sources, request?.DisabledTypeSourceIds ?? [], initiator), ProductLogsDtoMapper.ToDto);
+                return ToWrite(_model.SetProductSources(productId, sources, request?.DisabledTypeSourceIds ?? [], initiator, request?.ExpectedRevision),
+                    ProductLogsDtoMapper.ToDto);
             });
 
         /// <summary>The transforms the product's rules make for its hosts, as step 3 puts them into a host configuration.</summary>
@@ -184,7 +185,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 if (errors.Any)
                     return PolicyWriteResult<LogProductTypeDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
 
-                return ToWrite(_model.SetTypeSources(name, sources, initiator), TypeDto);
+                return ToWrite(_model.SetTypeSources(name, sources, initiator, request?.ExpectedRevision), TypeDto);
             });
 
         public PolicyWriteResult<LogProductTypeDto> SetProductTypeRules(string name, SetLogProductTypeRulesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
@@ -304,7 +305,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 if (errors.Any)
                     return PolicyWriteResult<LogMaskingRulesDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
 
-                var result = _model.SetGlobalMasking(rules, initiator);
+                var result = _model.SetGlobalMasking(rules, initiator, request?.ExpectedRevision);
 
                 return result.Success
                     ? PolicyWriteResult<LogMaskingRulesDto>.Ok(MaskingDto())

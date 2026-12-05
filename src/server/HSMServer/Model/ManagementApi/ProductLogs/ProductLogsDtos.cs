@@ -141,6 +141,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // Ids of sources of the product's type this product does not read.
         public IReadOnlyList<string> DisabledTypeSourceIds { get; init; }
+
+        // The revision of the product's log model (ProductLogsDto.Revision) the change was made against; a newer stored
+        // one answers 409. The revision counts every change of the model (type, names, sources). Null: no check.
+        public long? ExpectedRevision { get; init; }
     }
 
 
@@ -184,6 +188,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     public sealed record SetLogProductTypeSourcesRequestDto
     {
         public IReadOnlyList<LogSourceDto> Sources { get; init; }
+
+        // The revision of the type (LogProductTypeDto.Revision) the change was made against; a newer stored one answers
+        // 409. Null: no check.
+        public long? ExpectedRevision { get; init; }
     }
 
 
@@ -286,6 +294,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     public sealed record SetLogMaskingRulesRequestDto
     {
         public IReadOnlyList<LogMaskingRuleDto> Rules { get; init; }
+
+        // The revision of the masking rules (LogMaskingRulesDto.Revision) the change was made against; a newer stored one
+        // answers 409. Null: no check.
+        public long? ExpectedRevision { get; init; }
     }
 
 

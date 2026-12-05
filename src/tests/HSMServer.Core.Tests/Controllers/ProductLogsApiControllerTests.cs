@@ -409,6 +409,103 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(["sources[1].kind"], ErrorOf(result).Details.Keys);
         }
 
+        // === The revision a whole-list write was made against (#2043) ===
+
+        [Fact]
+        public async Task TheProductsSources_AreRefusedOverANewerRevision_AsTheTypesRulesAre()
+        {
+            var (product, type) = await WorldAsync();
+            var revision = Assert.IsType<ProductLogsDto>(BodyOf(Controller().GetProductLogs(product.Id))).Revision;
+            var folder = new LogSourceDto { Kind = "folder", Path = "C:/logs/a", Include = ["*.log"], Application = "a", Log = "main" };
+
+            var set = Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto { Sources = [folder], ExpectedRevision = revision });
+            Assert.Equal(200, StatusOf(set));
+            Assert.Equal(revision + 1, Assert.IsType<ProductLogsDto>(BodyOf(set)).Revision);
+
+            var stale = Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto { Sources = [], ExpectedRevision = revision });
+            Assert.Equal(409, StatusOf(stale));
+            Assert.Equal(StaleRulesError(type), (ErrorOf(stale).Error, ErrorOf(stale).Message.Contains("changed meanwhile")));
+            Assert.Single(_model.GetProduct(product.Id).Value.Model.Sources);
+            Assert.Equal(revision + 1, _model.GetProduct(product.Id).Value.Model.Revision);
+
+            // Absent: no check, as before.
+            Assert.Equal(200, StatusOf(Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto { Sources = [] })));
+            Assert.Empty(_model.GetProduct(product.Id).Value.Model.Sources);
+        }
+
+        [Fact]
+        public async Task TheTypesSources_AreRefusedOverANewerRevision()
+        {
+            var (_, type) = await WorldAsync();
+            var revision = _model.GetProductType(type).Value.Revision;
+            var folder = new LogSourceDto { Kind = "folder", Path = "C:/logs/a", Include = ["*.log"], Application = "a", Log = "main" };
+
+            var set = Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [folder], ExpectedRevision = revision });
+            Assert.Equal(200, StatusOf(set));
+            Assert.Equal(revision + 1, Assert.IsType<LogProductTypeDto>(BodyOf(set)).Revision);
+
+            var stale = Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [], ExpectedRevision = revision });
+            Assert.Equal(409, StatusOf(stale));
+            Assert.Equal(StaleRulesError(type), (ErrorOf(stale).Error, ErrorOf(stale).Message.Contains("changed meanwhile")));
+            Assert.Single(_model.GetProductType(type).Value.Sources);
+
+            Assert.Equal(200, StatusOf(Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [] })));
+            Assert.Empty(_model.GetProductType(type).Value.Sources);
+        }
+
+        [Fact]
+        public async Task TheMaskingRulesOfAllTypes_AreRefusedOverANewerRevision()
+        {
+            var (_, type) = await WorldAsync();
+            var revision = Assert.IsType<LogMaskingRulesDto>(BodyOf(Controller().GetLogMaskingRules())).Revision;
+            var rule = new LogMaskingRuleDto { Kind = "jsonKeys", Keys = [$"k{Guid.NewGuid():N}"] };
+
+            var set = Controller().SetLogMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [rule], ExpectedRevision = revision });
+            Assert.Equal(200, StatusOf(set));
+            Assert.Equal(revision + 1, Assert.IsType<LogMaskingRulesDto>(BodyOf(set)).Revision);
+
+            var stale = Controller().SetLogMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [], ExpectedRevision = revision });
+            Assert.Equal(409, StatusOf(stale));
+            Assert.Equal(StaleRulesError(type), (ErrorOf(stale).Error, ErrorOf(stale).Message.Contains("changed meanwhile")));
+            Assert.Single(_model.GetGlobalMasking().Rules);
+
+            Assert.Equal(200, StatusOf(Controller().SetLogMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [] })));
+            Assert.Empty(_model.GetGlobalMasking().Rules);
+        }
+
+        [Fact]
+        public async Task TheWholeListMcpTools_TakeTheExpectedRevision()
+        {
+            var (product, type) = await WorldAsync();
+            var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
+            var folder = new LogSourceDto { Kind = "folder", Path = "C:/logs/a", Include = ["*.log"], Application = "a", Log = "main" };
+
+            var productRevision = tools.GetProductLogs(product.Id).Revision;
+            Assert.Equal(productRevision + 1, tools.SetProductLogSources([folder], product.Id, expectedRevision: productRevision).Revision);
+            Assert.Throws<McpException>(() => tools.SetProductLogSources([], product.Id, expectedRevision: productRevision));
+
+            var typeRevision = tools.GetLogProductType(type).Revision;
+            Assert.Equal(typeRevision + 1, tools.SetLogProductTypeSources(type, [folder], expectedRevision: typeRevision).Revision);
+            Assert.Throws<McpException>(() => tools.SetLogProductTypeSources(type, [], expectedRevision: typeRevision));
+
+            var maskingRevision = tools.GetLogMaskingRules().Revision;
+            var rule = new LogMaskingRuleDto { Kind = "jsonKeys", Keys = [$"k{Guid.NewGuid():N}"] };
+            Assert.Equal(maskingRevision + 1, tools.SetLogMaskingRules([rule], expectedRevision: maskingRevision).Revision);
+            Assert.Throws<McpException>(() => tools.SetLogMaskingRules([], expectedRevision: maskingRevision));
+
+            Assert.Empty(tools.SetLogMaskingRules([]).Rules);
+        }
+
+        // The 409 of the type's rules written over a newer revision, the envelope the other whole-list writes answer too.
+        private (string Error, bool Meanwhile) StaleRulesError(string type)
+        {
+            var revision = _model.GetProductType(type).Value.Revision;
+            var stale = Controller().SetLogProductTypeRules(type, new SetLogProductTypeRulesRequestDto { ExpectedRevision = revision + 1 });
+
+            Assert.Equal(409, StatusOf(stale));
+            return (ErrorOf(stale).Error, ErrorOf(stale).Message.Contains("changed meanwhile"));
+        }
+
         [Fact]
         public async Task AFolderTenant_IsSetGivenAndCleared_AndAnUnknownFolderIs404()
         {

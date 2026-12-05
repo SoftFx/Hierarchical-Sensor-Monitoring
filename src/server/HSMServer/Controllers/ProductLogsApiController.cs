@@ -94,7 +94,8 @@ namespace HSMServer.Controllers
 
         /// <summary>
         /// Replaces the product's own log sources and the ids of its type's sources it does not read. A Windows Event Log
-        /// channel may be in one source of the product only. Administrators only.
+        /// channel may be in one source of the product only. Pass expectedRevision (the revision of the product's log
+        /// model, from GET) to refuse a change made over a newer one (409). Administrators only.
         /// </summary>
         [HttpPut("products/{productId:guid}/logs/sources")]
         [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]
@@ -193,7 +194,10 @@ namespace HSMServer.Controllers
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult GetLogMaskingRules() => _service.GetMaskingRules(User).ToActionResult();
 
-        /// <summary>Replaces the masking rules of all product types. Administrators only.</summary>
+        /// <summary>
+        /// Replaces the masking rules of all product types. Pass expectedRevision to refuse a change made over newer rules
+        /// (409). Administrators only.
+        /// </summary>
         [HttpPut("logs/maskingRules")]
         [ProducesResponseType(typeof(LogMaskingRulesDto), StatusCodes.Status200OK)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
@@ -272,7 +276,10 @@ namespace HSMServer.Controllers
             return result.Success ? NoContent() : PolicyWriteResult.ToActionResult(result.Failure);
         }
 
-        /// <summary>Replaces the log sources every product of the type reads. Administrators only.</summary>
+        /// <summary>
+        /// Replaces the log sources every product of the type reads. Pass expectedRevision (of the type) to refuse a change
+        /// made over a newer one (409). Administrators only.
+        /// </summary>
         [HttpPut("logProductTypes/{name}/sources")]
         [ProducesResponseType(typeof(LogProductTypeDto), StatusCodes.Status200OK)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
