@@ -172,9 +172,12 @@ function Show-StartDiagnostics() {
     Try-Start 'without --watch-config'
     sc.exe config $service binPath= $original | Out-Null
 
-    icacls $state /grant "${account}:(OI)(CI)M" | Out-Null
-    Try-Start 'with modify on the state dir'
-    icacls $state /remove:g $account | Out-Null
+    # Which right on the state dir itself (this folder only, nothing inherited) Vector needs.
+    foreach ($rights in '(OI)(CI)M', '(X)', '(RA)', '(RD)', '(RD,RA)', '(RX)', '(AD)', '(WD)') {
+        icacls $state /grant "${account}:$rights" | Out-Null
+        Try-Start "with $rights on the state dir"
+        icacls $state /remove:g $account | Out-Null
+    }
 
     sc.exe privs $service 'SeChangeNotifyPrivilege/SeCreateGlobalPrivilege/SeImpersonatePrivilege/SeIncreaseWorkingSetPrivilege' | Out-Null
     Try-Start 'with SeChangeNotify, SeCreateGlobal, SeImpersonate, SeIncreaseWorkingSet'
