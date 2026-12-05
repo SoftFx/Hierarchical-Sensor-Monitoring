@@ -355,6 +355,37 @@ namespace HSMServer.Controllers
             CancellationToken token) =>
             (await _service.SetProductTypeSensorsAsync(name, request, User, token)).ToActionResult();
 
+        /// <summary>The saved queries of a product type (#2043), with their revision. Administrators only.</summary>
+        [HttpGet("logProductTypes/{name}/queries")]
+        [ProducesResponseType(typeof(LogTypeQueriesDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status503ServiceUnavailable)]
+        public IActionResult GetLogProductTypeQueries(string name) => _service.GetProductTypeQueries(name, User).ToActionResult();
+
+        /// <summary>
+        /// Replaces the saved queries of a product type as a whole (at most 50): each a LogsQL query (pipes allowed, at most
+        /// 4 KB, no SECRET[) with a name (1 to 64 characters, no '/' or '\', unique ignoring case), an optional description
+        /// and the language "logsql". The log catalog gives them to every reader of the type's products. The store runs each
+        /// query once before the save: a query it refuses answers 422; one it could not check in time is saved and named in
+        /// "unchecked". Saving changes no host configuration. Pass expectedRevision to refuse a change made over a newer one
+        /// (409). Administrators only.
+        /// </summary>
+        [HttpPut("logProductTypes/{name}/queries")]
+        [ProducesResponseType(typeof(LogTypeQueriesDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public async Task<IActionResult> SetLogProductTypeQueries(string name, [FromBody] SetLogProductTypeQueriesRequestDto request,
+            CancellationToken token) =>
+            (await _service.SetProductTypeQueriesAsync(name, request, User, token)).ToActionResult();
+
 
         /// <summary>The log tenant of a folder's products (AccountID:ProjectID). Administrators only.</summary>
         [HttpGet("folders/{folderId:guid}/logTenant")]

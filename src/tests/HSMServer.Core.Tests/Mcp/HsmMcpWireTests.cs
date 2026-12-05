@@ -139,6 +139,10 @@ namespace HSMServer.Core.Tests.Mcp
 
             // The admin page's seams (#2043).
             "get_log_store",
+
+            // The saved queries of a product type (#2043).
+            "get_log_product_type_queries",
+            "set_log_product_type_queries",
         ];
 
 
@@ -747,7 +751,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(76, tools.Count);
+                Assert.Equal(78, tools.Count);
 
                 foreach (var tool in tools)
                 {

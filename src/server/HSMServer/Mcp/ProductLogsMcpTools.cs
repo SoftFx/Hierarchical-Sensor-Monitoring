@@ -209,6 +209,24 @@ namespace HSMServer.Mcp
                 ExpectedRevision = expectedRevision,
             }, User, token));
 
+        [McpServerTool(Name = "get_log_product_type_queries", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Gets the saved queries of a product type with their revision (see set_log_product_type_queries)." + Admin)]
+        public LogTypeQueriesDto GetLogProductTypeQueries([Description("Product type name.")] string name) =>
+            McpToolErrors.Unwrap(_service.GetProductTypeQueries(name, User));
+
+        [McpServerTool(Name = "set_log_product_type_queries", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Replaces the saved queries of a product type as a whole (at most 50). Each is a LogsQL query (pipes allowed, at most 4 KB, no SECRET[) with a name (1 to 64 characters, no '/' or '\\', not starting with '.', unique ignoring case), an optional description and language 'logsql' (the default). The log catalog (get_log_catalog) gives them to every reader of the type's products. The store runs each query once first, for 15 s at most: a query it refuses is an error, and 'unchecked' in the answer names the queries it could not check in time, saved all the same. Saving changes no host configuration. Pass expectedRevision (from get_log_product_type_queries) to refuse a change made over a newer set." + Admin)]
+        public async Task<LogTypeQueriesDto> SetLogProductTypeQueries(
+            [Description("Product type name.")] string name,
+            [Description("The type's saved queries, replacing the current ones; empty removes them.")] LogSavedQueryDto[] queries,
+            [Description("The revision the queries were read at.")] long? expectedRevision = null,
+            CancellationToken token = default) =>
+            McpToolWriteErrors.Unwrap(await _service.SetProductTypeQueriesAsync(name, new SetLogProductTypeQueriesRequestDto
+            {
+                Queries = queries,
+                ExpectedRevision = expectedRevision,
+            }, User, token));
+
 
         // === Folder tenants ===
 
