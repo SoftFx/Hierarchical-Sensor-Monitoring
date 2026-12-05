@@ -364,7 +364,9 @@ files; `hsm-linux-probe-io` has no network and runs no child. Input:
 `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` (`host_config`: `{version, files:
 [{name, version, spec}], secrets}`; `spec` is the structured schema below; secret values 1–1024
 printable ASCII without `"`, `\` or `SECRET[`); read only as a regular file (`O_NOFOLLOW|O_NONBLOCK`,
-fstat) owned by root or `hsm-probe` with no group/other bits, at most 16 MiB. Nothing writes it yet.
+fstat) owned by root or `hsm-probe` with no group/other bits, at most 16 MiB. The probe writes it
+(part L3, below); a handover the helper cannot read or refuses as a whole is named in its status
+(`handover`), and so is a local policy that is not good (nothing is applied then).
 
 *Why structured (security review of L2, 2026-12-05).* With Vector JSON as the handover, whoever
 writes the host configuration had unconfined root: an `exec` secret backend runs during `vector
@@ -581,6 +583,46 @@ Modules:
   `Discarded events` (per-minute deltas; none after a helper restart), `Configuration` (String, Error
   when incomplete), `Sources/<id>` (String state, detail in the comment, at most 100). A status older
   than 90 s posts nothing.
+- **Fetch and handover (part L3).** With `productLogs.enabled` the probe states `X-Agent-Version`
+  (its own version) and `X-Agent-Platform: linux` on every request to the server (before Start,
+  `hsm_collector_set_extra_request_header`), which is what makes the server send it directives at
+  all, and records the server's `log-configuration:<version>` / `log-configuration:none`
+  (`hsm_collector_set_server_directive_handler`; over HTTP the `X-Hsm-Directive` headers of a data
+  answer, over a session the server's pushes). The directive handler only records the latest one
+  (`probe_only/log_configuration.rs`, `Inbox`); a source of its own (1 s tick) acts on it once it has
+  held for 2 s (a burst costs one fetch), fetches `GET
+  /api/agent/log-configuration?platform=linux` through the collector (`hsm_collector_server_get`,
+  collector 0.17.0: the collector's own address, TLS settings, request timeout, `Key` and extra
+  headers; libcurl only, no HTTP or JSON code of the probe's), at most **4 MiB** (a quarter of the helper's 16, for
+  the memory budget below), checks it with the
+  helper's own parser, and writes it atomically to
+  `$STATE_DIRECTORY/product-logs/host-configuration.json` (folder 0700, created when missing and
+  refused when it is a link or another user's; file `O_EXCL|O_NOFOLLOW` temp, 0600, fsync, rename,
+  folder fsync). `none` is handed over as `{"version":"none","files":[],"secrets":{}}`, so the
+  helper stops Vector rather than keeping the last configuration. The same version again, a version
+  already in the file at start, or a 304 while the file holds the wanted version (checked as the
+  helper reads it) fetches or writes nothing; any other 304 (the server sends none: a proxy) counts
+  as a failure ("unexpected 304"). Any other answer, no answer, a
+  body over the limit or one that is not a configuration keeps the file in effect and is retried
+  after 30 s, doubling to 10 min, at once for a new version; a stop request cancels a transfer within
+  about a second. Every failure is a WARN once per reason and shows in `Configuration`.
+  *Memory budget:* the probe runs under `MemoryMax=64M` and resides in 5–20 MiB; a fetch holds the
+  collector's buffer (grown geometrically, up to 2x the body), the copy handed to Rust (made while
+  that buffer lives), then the text and its parsed form: about 5x the body, 20 MiB at 4 MiB, 80 MiB
+  at 16 (an OOM-kill and a crash loop on the same directive, every probe sensor down). The server
+  composes far less: one `pipeline.json` whose rule transforms are capped at 256 KiB per host
+  (`ProductLogsValidator.MaxHostRulesBytes`; 28 KB in the golden contract) plus about 0.5 KB per
+  source, at most 100. A larger one is "not fetched: … larger than 4194304 bytes" in
+  `Configuration`, and the one in effect stays. The server's own guard
+  (`HostConfigurationSchema.MaxConfigurationBytes`) is still 16 MiB.
+- **`Configuration`** always starts with a version (the server's `ParseReport` reads it): `<v>
+  applied` from the helper; otherwise Error with, first that applies, (1) `<wanted> not fully
+  applied: not fetched: <reason>; tried again in N s; <v> is in effect` (or `nothing is in
+  effect`), also for a directive that names no version; (2) `<handed over> not fully applied:
+  hsm-linux-probe-logs.service did not take it: <the helper's handover reason>`; (3) `<handed over>
+  not fully applied: hsm-linux-probe-logs.service has not taken it (see its journal)` when a helper
+  pass that began after the write reports another version; (4) the helper's own `not fully
+  applied: <problem>`.
 - `hsm-vector.service` now runs `--threads 2` as the system user `hsm-vector` (postinst creates it)
   with `AmbientCapabilities=CapabilityBoundingSet=CAP_DAC_READ_SEARCH` (inherited by the `journalctl`
   it runs), `StateDirectory=hsm-vector/data`: it cannot ask systemd over D-Bus to manage units
