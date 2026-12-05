@@ -105,6 +105,9 @@ namespace HSMServer.ServiceExtensions
 
             services.AddTableFeedSensors();
 
+            // Product logs (#2036): the store setting and its read client; nothing runs when no store is configured.
+            HSMServer.LogStore.LogStoreStartup.AddLogStore(services, config);
+
             // The archive side of large files (#1885): archives, dump passwords, the download log and its routes.
             services.AddLargeFileArchives(config);
             // The uploads of large files (#1883), for the file connection of step 2 (#1884), and the store's pass

@@ -1,0 +1,333 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace HSMServer.Core.LogStore
+{
+    // The read client of a VictoriaLogs store (#2036): the HTTP query API with the tenant in the AccountID/ProjectID
+    // headers and the read login as basic auth. The HttpClient comes from the factory; its own timeout is not used, each
+    // call has its own.
+    public sealed class VictoriaLogsClient : ILogStoreClient
+    {
+        public static readonly TimeSpan HealthTimeout = TimeSpan.FromSeconds(5);
+
+        public static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(30);
+
+        // A field_values answer for a limit in the thousands is tens of kilobytes; anything far larger is not one.
+        public const int MaxResponseBytes = 8 << 20;
+
+        public const int MaxLimit = 100_000;
+
+        private const int MaxErrorBodyChars = 300;
+
+        private readonly HttpClient _http;
+        private readonly ILogStoreSecrets _secrets;
+
+
+        public VictoriaLogsClient(HttpClient http, ILogStoreSecrets secrets)
+        {
+            _http = http ?? throw new ArgumentNullException(nameof(http));
+            _secrets = secrets ?? throw new ArgumentNullException(nameof(secrets));
+        }
+
+
+        public async Task<LogStoreResult<LogStoreHealth>> GetHealthAsync(LogStoreTarget target, CancellationToken token)
+        {
+            ArgumentNullException.ThrowIfNull(target);
+
+            var watch = Stopwatch.StartNew();
+
+            if (target.IsBundled)
+            {
+                var health = await SendAsync(target, null, "/health", HealthTimeout, token);
+
+                if (!health.IsOk)
+                    return LogStoreResult<LogStoreHealth>.Fail(health.Status, health.Message);
+            }
+
+            // A read of the last minute's field names checks the address, the login and the tenant together.
+            var now = DateTime.UtcNow;
+            var read = await SendAsync(target, target.Read, "/select/logsql/field_names", HealthTimeout, token,
+                                       ("query", "*"), ("start", Unix(now.AddMinutes(-1))), ("end", Unix(now)));
+
+            if (!read.IsOk)
+                return LogStoreResult<LogStoreHealth>.Fail(read.Status, read.Message);
+
+            var parsed = ParseValues(read.Value, out _);
+
+            return parsed is null
+                ? LogStoreResult<LogStoreHealth>.Fail(LogStoreCallStatus.InvalidResponse, $"{target}: field_names answered something that is not a value list.")
+                : LogStoreResult<LogStoreHealth>.Ok(new LogStoreHealth(watch.Elapsed));
+        }
+
+        public async Task<LogStoreResult<LogStoreFieldValues>> GetFieldValuesAsync(LogStoreTarget target, string field, DateTime fromUtc, DateTime toUtc,
+                                                                                   int limit, CancellationToken token)
+        {
+            ArgumentNullException.ThrowIfNull(target);
+            ArgumentException.ThrowIfNullOrWhiteSpace(field);
+
+            if (limit < 1 || limit > MaxLimit)
+                throw new ArgumentOutOfRangeException(nameof(limit), limit, $"Expected 1..{MaxLimit}.");
+
+            if (toUtc < fromUtc)
+                throw new ArgumentException($"The end ({toUtc:O}) is before the start ({fromUtc:O}).", nameof(toUtc));
+
+            var path = target.StreamFields.Contains(field, StringComparer.Ordinal)
+                ? "/select/logsql/stream_field_values"
+                : "/select/logsql/field_values";
+
+            var answer = await SendAsync(target, target.Read, path, QueryTimeout, token,
+                                         ("query", "*"), ("field", field), ("start", Unix(fromUtc)), ("end", Unix(toUtc)),
+                                         ("limit", limit.ToString(CultureInfo.InvariantCulture)));
+
+            if (!answer.IsOk)
+                return LogStoreResult<LogStoreFieldValues>.Fail(answer.Status, answer.Message);
+
+            var values = ParseValues(answer.Value, out var error);
+
+            return values is null
+                ? LogStoreResult<LogStoreFieldValues>.Fail(LogStoreCallStatus.InvalidResponse, $"{target}: {path} answered something that is not a value list: {error}")
+                : LogStoreResult<LogStoreFieldValues>.Ok(new LogStoreFieldValues(values, values.Count >= limit));
+        }
+
+
+        public async Task<LogStoreResult<LogStoreDropCounters>> GetDropCountersAsync(LogStoreTarget target, CancellationToken token)
+        {
+            ArgumentNullException.ThrowIfNull(target);
+
+            var answer = await SendAsync(target, target.Read, "/metrics", QueryTimeout, token);
+
+            return answer.IsOk
+                ? LogStoreResult<LogStoreDropCounters>.Ok(ParseDropCounters(Encoding.UTF8.GetString(answer.Value)))
+                : LogStoreResult<LogStoreDropCounters>.Fail(answer.Status, answer.Message);
+        }
+
+
+        // The Prometheus text format: "vl_rows_dropped_total{reason="too_many_fields"} 3" and
+        // "vl_too_long_lines_skipped_total 0". Series of one reason with other labels are added up.
+        internal static LogStoreDropCounters ParseDropCounters(string text)
+        {
+            const string dropped = "vl_rows_dropped_total";
+            const string tooLong = "vl_too_long_lines_skipped_total";
+
+            var byReason = new SortedDictionary<string, long>(StringComparer.Ordinal);
+            long skipped = 0;
+            var found = false;
+
+            foreach (var raw in text.Split('\n'))
+            {
+                var line = raw.Trim();
+
+                if (line.Length == 0 || line[0] == '#')
+                    continue;
+
+                var nameEnd = line.IndexOfAny(['{', ' ']);
+
+                if (nameEnd <= 0)
+                    continue;
+
+                var name = line[..nameEnd];
+
+                if (name != dropped && name != tooLong)
+                    continue;
+
+                var labelsEnd = line[nameEnd] == '{' ? line.IndexOf('}', nameEnd) : nameEnd - 1;
+
+                if (labelsEnd < 0)
+                    continue;
+
+                var valueText = line[(labelsEnd + 1)..].Trim().Split(' ')[0];
+
+                if (!double.TryParse(valueText, NumberStyles.Float, CultureInfo.InvariantCulture, out var value))
+                    continue;
+
+                found = true;
+
+                if (name == tooLong)
+                {
+                    skipped += (long)value;
+                    continue;
+                }
+
+                var labels = line[nameEnd] == '{' ? line[(nameEnd + 1)..labelsEnd] : string.Empty;
+                var reason = LabelValue(labels, "reason") ?? string.Empty;
+
+                byReason[reason] = (byReason.TryGetValue(reason, out var sum) ? sum : 0) + (long)value;
+            }
+
+            return new LogStoreDropCounters(byReason, skipped, found);
+        }
+
+        private static string LabelValue(string labels, string name)
+        {
+            var key = name + "=\"";
+            var start = labels.IndexOf(key, StringComparison.Ordinal);
+
+            while (start > 0 && labels[start - 1] != ',' && labels[start - 1] != ' ')
+                start = labels.IndexOf(key, start + 1, StringComparison.Ordinal);
+
+            if (start < 0)
+                return null;
+
+            start += key.Length;
+            var end = labels.IndexOf('"', start);
+
+            return end < 0 ? null : labels[start..end];
+        }
+
+
+        private async Task<LogStoreResult<byte[]>> SendAsync(LogStoreTarget target, LogStoreLogin login, string path, TimeSpan timeout,
+                                                             CancellationToken token, params (string Name, string Value)[] query)
+        {
+            var uri = BuildUri(target.ReadUri, path, query);
+
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+
+            request.Headers.Add("AccountID", target.AccountId.ToString(CultureInfo.InvariantCulture));
+            request.Headers.Add("ProjectID", target.ProjectId.ToString(CultureInfo.InvariantCulture));
+
+            if (login is not null && !string.IsNullOrEmpty(login.User))
+            {
+                if (!_secrets.TryRead(login.PasswordSecret, out var password))
+                    return LogStoreResult<byte[]>.Fail(LogStoreCallStatus.MissingSecret,
+                                                       $"{target}: the password of the read login '{login.User}' is not in the secret file '{login.PasswordSecret}'.");
+
+                request.Headers.Authorization = new AuthenticationHeaderValue("Basic",
+                    Convert.ToBase64String(Encoding.UTF8.GetBytes($"{login.User}:{password}")));
+            }
+
+            using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeoutSource.CancelAfter(timeout);
+
+            try
+            {
+                using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutSource.Token);
+
+                var body = await ReadLimitedAsync(response.Content, timeoutSource.Token);
+
+                if (body is null)
+                    return LogStoreResult<byte[]>.Fail(LogStoreCallStatus.InvalidResponse,
+                                                       $"{target}: {path} answered more than {MaxResponseBytes} bytes.");
+
+                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    return LogStoreResult<byte[]>.Fail(LogStoreCallStatus.Unauthorized,
+                                                       $"{target}: {path} answered {(int)response.StatusCode} for {(login is null ? "no login" : $"the user '{login.User}'")}.");
+
+                if (!response.IsSuccessStatusCode)
+                    return LogStoreResult<byte[]>.Fail(LogStoreCallStatus.BadStatus,
+                                                       $"{target}: {path} answered {(int)response.StatusCode}: {Excerpt(body)}");
+
+                return LogStoreResult<byte[]>.Ok(body);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                return LogStoreResult<byte[]>.Fail(LogStoreCallStatus.Timeout, $"{target}: {path} did not answer within {timeout.TotalSeconds:0} s.");
+            }
+            catch (HttpRequestException ex)
+            {
+                return LogStoreResult<byte[]>.Fail(LogStoreCallStatus.Unreachable, $"{target}: {ex.Message}");
+            }
+            catch (IOException ex)
+            {
+                return LogStoreResult<byte[]>.Fail(LogStoreCallStatus.Unreachable, $"{target}: {ex.Message}");
+            }
+        }
+
+        internal static Uri BuildUri(Uri baseUri, string path, IEnumerable<(string Name, string Value)> query)
+        {
+            var builder = new StringBuilder(baseUri.GetLeftPart(UriPartial.Path).TrimEnd('/')).Append(path);
+            var separator = '?';
+
+            foreach (var (name, value) in query)
+            {
+                builder.Append(separator).Append(name).Append('=').Append(Uri.EscapeDataString(value));
+                separator = '&';
+            }
+
+            return new Uri(builder.ToString());
+        }
+
+        private static async Task<byte[]> ReadLimitedAsync(HttpContent content, CancellationToken token)
+        {
+            if (content.Headers.ContentLength > MaxResponseBytes)
+                return null;
+
+            await using var stream = await content.ReadAsStreamAsync(token);
+            using var buffer = new MemoryStream();
+
+            var chunk = new byte[81920];
+            int read;
+
+            while ((read = await stream.ReadAsync(chunk, token)) > 0)
+            {
+                if (buffer.Length + read > MaxResponseBytes)
+                    return null;
+
+                buffer.Write(chunk, 0, read);
+            }
+
+            return buffer.ToArray();
+        }
+
+        // {"values":[{"value":"x","hits":12}, ...]}: the shape of field_names, field_values and stream_field_values.
+        internal static List<LogStoreFieldValue> ParseValues(byte[] body, out string error)
+        {
+            error = null;
+
+            try
+            {
+                using var document = JsonDocument.Parse(body);
+
+                if (document.RootElement.ValueKind != JsonValueKind.Object
+                    || !document.RootElement.TryGetProperty("values", out var values)
+                    || values.ValueKind != JsonValueKind.Array)
+                {
+                    error = "no \"values\" array";
+                    return null;
+                }
+
+                var result = new List<LogStoreFieldValue>(values.GetArrayLength());
+
+                foreach (var item in values.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("value", out var value) || value.ValueKind != JsonValueKind.String)
+                    {
+                        error = "an item without a string \"value\"";
+                        return null;
+                    }
+
+                    var hits = item.TryGetProperty("hits", out var h) && h.ValueKind == JsonValueKind.Number && h.TryGetInt64(out var n) ? n : 0;
+
+                    result.Add(new LogStoreFieldValue(value.GetString(), hits));
+                }
+
+                return result;
+            }
+            catch (JsonException ex)
+            {
+                error = ex.Message;
+                return null;
+            }
+        }
+
+        private static string Unix(DateTime utc) =>
+            new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc)).ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+
+        private static string Excerpt(byte[] body)
+        {
+            var text = Encoding.UTF8.GetString(body, 0, Math.Min(body.Length, MaxErrorBodyChars * 4)).Trim();
+
+            return text.Length <= MaxErrorBodyChars ? text : text[..MaxErrorBodyChars] + "...";
+        }
+    }
+}

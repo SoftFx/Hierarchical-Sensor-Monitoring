@@ -1,0 +1,128 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace HSMServer.Core.LogStore
+{
+    // The reads the server makes from the log store with a class's read login (ADR-0026, point 20; #2036). Expected
+    // failures are answered as a status, never thrown: the callers are background services that report a state, and a
+    // store that is away is an ordinary state.
+    public interface ILogStoreClient
+    {
+        // Bundled: the instance's /health, then a read. Existing: a read with the read login (its proxy may not route
+        // /health). The write login is not checked here: only the hosts write.
+        Task<LogStoreResult<LogStoreHealth>> GetHealthAsync(LogStoreTarget target, CancellationToken token);
+
+        // The values of a field in the tenant's lines between from and to, with their line counts, at most limit of
+        // them (VictoriaLogs field_values; stream_field_values when the field is a stream field of the tenant, which is
+        // cheaper).
+        Task<LogStoreResult<LogStoreFieldValues>> GetFieldValuesAsync(LogStoreTarget target, string field, DateTime fromUtc, DateTime toUtc,
+                                                                      int limit, CancellationToken token);
+
+        // The store's counters of lines it answered 200 for and then dropped (/metrics of the class's instance: one
+        // per instance, not per tenant). An existing store's proxy must let the read login reach /metrics.
+        Task<LogStoreResult<LogStoreDropCounters>> GetDropCountersAsync(LogStoreTarget target, CancellationToken token);
+    }
+
+
+    public static class LogStoreClientExtensions
+    {
+        // The log names found in the tenant: the values of its name field. Step 2 attaches them to products.
+        public static Task<LogStoreResult<LogStoreFieldValues>> GetNameValuesAsync(this ILogStoreClient client, LogStoreTarget target,
+                                                                                    DateTime fromUtc, DateTime toUtc, int limit, CancellationToken token) =>
+            client.GetFieldValuesAsync(target, target.NameField, fromUtc, toUtc, limit, token);
+
+        // The log names found in a tenant over every class written in it, the line counts added up: what the log model's
+        // store listing (ILogStoreNameSource of #2037) asks for. A class that cannot be read fails the whole answer, so a
+        // name is never reported as gone because its class was away.
+        public static async Task<LogStoreResult<LogStoreFieldValues>> GetTenantNameValuesAsync(this ILogStoreClient client, LogStoreOptions options,
+                                                                                                uint accountId, uint projectId, DateTime fromUtc,
+                                                                                                DateTime toUtc, int limit, CancellationToken token)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+
+            var lines = new Dictionary<string, long>(StringComparer.Ordinal);
+            var truncated = false;
+
+            foreach (var target in options.TargetsOf(accountId, projectId))
+            {
+                var answer = await client.GetNameValuesAsync(target, fromUtc, toUtc, limit, token);
+
+                if (!answer.IsOk)
+                    return LogStoreResult<LogStoreFieldValues>.Fail(answer.Status, answer.Message);
+
+                truncated |= answer.Value.Truncated;
+
+                foreach (var value in answer.Value.Values)
+                    lines[value.Value] = lines.GetValueOrDefault(value.Value) + value.Hits;
+            }
+
+            var values = new List<LogStoreFieldValue>(lines.Count);
+
+            foreach (var (name, hits) in lines)
+                values.Add(new LogStoreFieldValue(name, hits));
+
+            values.Sort((a, b) => string.CompareOrdinal(a.Value, b.Value));
+
+            return LogStoreResult<LogStoreFieldValues>.Ok(new LogStoreFieldValues(values, truncated));
+        }
+    }
+
+
+    public enum LogStoreCallStatus
+    {
+        Ok,
+        // The login names a secret file that is missing or empty.
+        MissingSecret,
+        // Name resolution, connection or TLS failed.
+        Unreachable,
+        Timeout,
+        // 401 or 403: the login is wrong or may not read this tenant or path.
+        Unauthorized,
+        // Any other non-2xx answer.
+        BadStatus,
+        // A 2xx answer that is not what the endpoint returns, or larger than the client reads.
+        InvalidResponse,
+    }
+
+
+    public sealed record LogStoreResult<T>(LogStoreCallStatus Status, T Value, string Message)
+    {
+        public bool IsOk => Status == LogStoreCallStatus.Ok;
+
+        public static LogStoreResult<T> Ok(T value) => new(LogStoreCallStatus.Ok, value, string.Empty);
+
+        public static LogStoreResult<T> Fail(LogStoreCallStatus status, string message) => new(status, default, message);
+    }
+
+
+    public sealed record LogStoreHealth(TimeSpan Latency);
+
+
+    public sealed record LogStoreFieldValue(string Value, long Hits);
+
+
+    // Truncated: the store returned as many values as were asked for, so there may be more.
+    public sealed record LogStoreFieldValues(IReadOnlyList<LogStoreFieldValue> Values, bool Truncated);
+
+
+    // vl_rows_dropped_total by reason (too_big_timestamp, too_small_timestamp, too_many_fields, debug, ...) and
+    // vl_too_long_lines_skipped_total, as counted since the instance started. Found: the answer held at least one of
+    // them (false means /metrics of something that is not VictoriaLogs, or of a version without them).
+    public sealed record LogStoreDropCounters(IReadOnlyDictionary<string, long> RowsDroppedByReason, long TooLongLinesSkipped, bool Found)
+    {
+        public long Total
+        {
+            get
+            {
+                var total = TooLongLinesSkipped;
+
+                foreach (var value in RowsDroppedByReason.Values)
+                    total += value;
+
+                return total;
+            }
+        }
+    }
+}
