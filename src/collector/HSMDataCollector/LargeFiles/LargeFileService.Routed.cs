@@ -250,19 +250,22 @@ namespace HSMDataCollector.LargeFiles
         // The same in the native collector.
         private void ReleaseAllRouted(string why)
         {
-            List<Routed> all;
+            DropBegunRouted(why);
+            GiveBackRouted();
+        }
+
+        // The first half of ReleaseAllRouted. A stop calls it as soon as the upload in progress is over, so the drop is
+        // counted while the collector's sensors still take it; the values that had not begun wait for GiveBackRouted.
+        private void DropBegunRouted(string why)
+        {
+            List<Routed> dropped;
 
             lock (_gate)
             {
-                all = _routed.ToList();
-                _routed.Clear();
-                _routedBytes = 0;
+                dropped = _routed.Where(r => r.Began).ToList();
+                _routed.RemoveAll(r => r.Began);
+                _routedBytes = _routed.Sum(r => r.Size);
             }
-
-            foreach (var item in all.Where(r => !r.Began))
-                GiveBack(item);
-
-            var dropped = all.Where(r => r.Began).ToList();
 
             if (dropped.Count == 0)
                 return;
@@ -271,6 +274,23 @@ namespace HSMDataCollector.LargeFiles
 
             try { _countDroppedFileValues?.Invoke(dropped.Count); }
             catch (Exception) { }
+        }
+
+        // The second half of ReleaseAllRouted: every routed value still held goes back to the file queue. A stop calls it
+        // once the file queue's loop is over (#2013), so the stop drain is its only sender.
+        private void GiveBackRouted()
+        {
+            List<Routed> back;
+
+            lock (_gate)
+            {
+                back = _routed.ToList();
+                _routed.Clear();
+                _routedBytes = 0;
+            }
+
+            foreach (var item in back)
+                GiveBack(item);
         }
 
         private void CountDroppedFile(Routed item, string reason)

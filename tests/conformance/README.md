@@ -284,6 +284,8 @@ polls until the expectation holds; `0` checks once.
 | `session_server_refuse_upgrades\|status` / `session_server_accept_upgrades` | every upgrade is refused with this HTTP status / upgrades are accepted again (the default) |
 | `session_server_ack\|op\|status` | requests of `op` (`list`, `commands`) are acknowledged with this status from now on (default 200); a status outside 2xx is a failure ack with an `error` text. `0` is no status and is refused: `session_server_stay_silent` leaves a request without an ack |
 | `session_server_stay_silent\|count` | the next `count` requests are recorded and get no ack |
+| `session_server_stay_silent_on_list\|text\|count` | (#2013) the next `count` `list` frames that contain `text` are recorded and get no ack; `0` lifts it |
+| `stop_waits_before_value_loops_for_list\|text\|timeout_ms` | (#2013) the next stops, right before they stop the loops that send values (managed: the four queue loops; native: the worker), wait until the server has a `list` request that contains `text`, at most `timeout_ms`; then a `session_server_stay_silent_on_list` still armed is lifted. C#: the seam `DataCollector.BeforeQueueLoopsStopForTests`; native: `large_files::test::BeforeWorkerStop` |
 | `session_server_stop_answering_pings` | heartbeats are recorded and not answered: to the collector the server has gone quiet |
 | `session_server_drop_sessions` | every open session is cut without a close handshake |
 | `session_server_close_sessions\|code` | every open session is closed by the server with this close code (a server that shuts down says `1001`); the answer is left to the collector |

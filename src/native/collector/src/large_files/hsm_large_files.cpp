@@ -2621,6 +2621,12 @@ namespace hsm::collector::large_files
 
     void LargeFiles::Stop() noexcept
     {
+        StopUploader();
+        ReleaseRouted();
+    }
+
+    void LargeFiles::StopUploader() noexcept
+    {
 #if defined(HSM_COLLECTOR_LARGE_FILES)
         std::thread thread;
         {
@@ -2660,18 +2666,57 @@ namespace hsm::collector::large_files
             ReleaseThreadToken(impl_->thread_token_.exchange(0));
             (void)token;
         }
+        // With the uploader joined nothing begins any more: the drops are counted now, while the collector's stop
+        // still folds them into its overflow sensor; the sends that had not begun wait for ReleaseRouted (#2013).
+        ReleaseRoutedOf(/*begun_only=*/true);
+#endif
+    }
+
+    void LargeFiles::ReleaseRouted() noexcept
+    {
+        ReleaseRoutedOf(/*begun_only=*/false);
+    }
+
+    void LargeFiles::ReleaseRoutedOf(bool begun_only) noexcept
+    {
+#if defined(HSM_COLLECTOR_LARGE_FILES)
         // Routed sends are values. One no begin was answered for goes back to the value queue, whose stop
         // drain sends it the ordinary way (or drops and counts it when it does not fit a frame): a
         // server without file connections loses nothing it gets today. One whose upload had begun is
         // dropped, said and counted, as the value queue drops what it could not send at a stop.
         std::deque<std::shared_ptr<RoutedFile>> routed;
+        try
         {
             std::lock_guard<std::mutex> guard(shared_->mutex);
-            routed.swap(impl_->routed_);
-            impl_->routed_full_said_ = false;
-            impl_->routed_bytes_ = 0;
-            for (const auto& one : routed)
-                impl_->file_not_before_.erase(one->id);
+            if (begun_only)
+            {
+                for (auto it = impl_->routed_.begin(); it != impl_->routed_.end();)
+                {
+                    if (!(*it)->begun)
+                    {
+                        ++it;
+                        continue;
+                    }
+                    impl_->routed_bytes_ -= (*it)->content ? static_cast<std::int64_t>((*it)->content->size()) : 0;
+                    impl_->file_not_before_.erase((*it)->id);
+                    routed.push_back(*it);
+                    it = impl_->routed_.erase(it);
+                }
+                if (impl_->routed_.empty())
+                    impl_->routed_full_said_ = false;
+            }
+            else
+            {
+                routed.swap(impl_->routed_);
+                impl_->routed_full_said_ = false;
+                impl_->routed_bytes_ = 0;
+                for (const auto& one : routed)
+                    impl_->file_not_before_.erase(one->id);
+            }
+        }
+        catch (...)
+        {
+            // push_back of a shared_ptr: what was taken so far is released below, the rest at ReleaseRouted.
         }
         for (const auto& one : routed)
         {
@@ -2692,6 +2737,8 @@ namespace hsm::collector::large_files
             {
             }
         }
+#else
+        (void)begun_only;
 #endif
     }
 
