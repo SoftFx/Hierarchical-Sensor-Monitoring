@@ -53,11 +53,21 @@ namespace HSMServer.LogStore
         public static string Build(string className, string query, LogTenant tenant, DateTime? endUtc, TimeSpan range)
         {
             ArgumentException.ThrowIfNullOrEmpty(className);
+
+            return BuildAt("/logs/" + Uri.EscapeDataString(className) + LogGateQueryAddresses.UiPath, query, tenant, endUtc, range);
+        }
+
+        /// <summary>
+        /// The address of a vmui at <paramref name="ui"/> (as the read gate gives it, <see cref="LogQueryAddress.Ui"/>) with
+        /// the query, the time range and the tenant: the log catalog's links of saved queries (#2043).
+        /// </summary>
+        public static string BuildAt(string ui, string query, LogTenant tenant, DateTime? endUtc, TimeSpan range)
+        {
+            ArgumentException.ThrowIfNullOrEmpty(ui);
             ArgumentException.ThrowIfNullOrEmpty(query);
 
-            var url = new StringBuilder("/logs/").Append(Uri.EscapeDataString(className)).Append(LogGateQueryAddresses.UiPath)
-                                                  .Append("#/?query=").Append(Uri.EscapeDataString(query))
-                                                  .Append("&g0.range_input=").Append(Duration(range));
+            var url = new StringBuilder(ui).Append("#/?query=").Append(Uri.EscapeDataString(query))
+                                           .Append("&g0.range_input=").Append(Duration(range));
 
             url.Append(endUtc is { } end
                 ? "&g0.end_input=" + Uri.EscapeDataString(VmuiTime(end)) + "&g0.relative_time=none"

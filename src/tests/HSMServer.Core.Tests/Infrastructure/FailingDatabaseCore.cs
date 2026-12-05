@@ -330,6 +330,21 @@ namespace HSMServer.Core.Tests.Infrastructure
             _inner.RemoveLogTypeSensors(typeName);
         }
 
+        public ProductLogsRows<LogTypeQueriesEntity> GetAllLogTypeQueries() =>
+            WithUnreadable(_inner.GetAllLogTypeQueries(), r => "LogTypeQueries_" + r.TypeName);
+
+        public void PutLogTypeQueries(LogTypeQueriesEntity entity)
+        {
+            FailProductLogs(nameof(PutLogTypeQueries));
+            _inner.PutLogTypeQueries(entity);
+        }
+
+        public void RemoveLogTypeQueries(string typeName)
+        {
+            FailProductLogs(nameof(RemoveLogTypeQueries));
+            _inner.RemoveLogTypeQueries(typeName);
+        }
+
         public LogSensorStateEntity GetLogSensorState()
         {
             FailProductLogs(nameof(GetLogSensorState));

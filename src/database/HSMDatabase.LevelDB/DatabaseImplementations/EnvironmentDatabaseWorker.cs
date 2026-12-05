@@ -1487,6 +1487,24 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
 
         public void RemoveLogTypeSensors(string typeName) => _database.DeleteSynced(Encoding.UTF8.GetBytes(LogTypeSensorsPrefix + typeName));
 
+        // The saved queries of a product type (#2043): "LogTypeQueries_<type name>".
+        private const string LogTypeQueriesPrefix = "LogTypeQueries_";
+
+        public ProductLogsRows<LogTypeQueriesEntity> ReadAllLogTypeQueries() =>
+            ReadRows<LogTypeQueriesEntity>(LogTypeQueriesPrefix, (key, row) => !string.IsNullOrEmpty(row.TypeName) && row.TypeName == key);
+
+        public void PutLogTypeQueries(LogTypeQueriesEntity entity)
+        {
+            ArgumentNullException.ThrowIfNull(entity);
+
+            if (string.IsNullOrEmpty(entity.TypeName))
+                throw new ArgumentException("The saved queries need the name of their product type.", nameof(entity));
+
+            _database.PutSynced(Encoding.UTF8.GetBytes(LogTypeQueriesPrefix + entity.TypeName), JsonSerializer.SerializeToUtf8Bytes(entity));
+        }
+
+        public void RemoveLogTypeQueries(string typeName) => _database.DeleteSynced(Encoding.UTF8.GetBytes(LogTypeQueriesPrefix + typeName));
+
         public LogSensorStateEntity ReadLogSensorState() =>
             _database.TryRead(LogSensorStateKey, out var value) ? JsonSerializer.Deserialize<LogSensorStateEntity>(value) : null;
 

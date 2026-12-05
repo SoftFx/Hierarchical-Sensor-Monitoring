@@ -257,6 +257,47 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
 
+        // === Saved queries (#2043) ===
+
+        [Fact]
+        public async Task TheSavedQueries_AreThoseOfTheProductsType_AndAnUnreadableRowOfThemIsNamed()
+        {
+            var product = await InUseAsync("queried");
+            See(product.Id);
+            var type = $"type-{Guid.NewGuid():N}"[..20];
+            var setup = InitiatorInfo.AsUser("setup");
+
+            Assert.True(_model.CreateType(type, null, setup).Success);
+            Assert.True(_model.SetProductType(product.Id, type, setup).Success);
+            Assert.Empty(Read(product.Id).Items[0].SavedQueries);
+
+            Assert.True(_model.SetTypeQueries(type, [new LogSavedQuery { Name = "Errors", Description = "any log", Query = "level:error" }], null, setup).Success);
+
+            var item = Assert.Single(Read(product.Id).Items);
+            var query = Assert.Single(item.SavedQueries);
+            Assert.Equal(("Errors", "any log", "logsql", "level:error"), (query.Name, query.Description, query.Language, query.Query));
+            Assert.Equal(item.Stores.Select(s => s.Class), query.Links.Select(l => l.Class));
+            Assert.Empty(item.UnreadableRows);
+
+            // A row of them that cannot be read: the rest of the catalog, and the row's key.
+            var key = ProductLogsService.TypeQueriesRowKey(type);
+            var database = new Infrastructure.FailingDatabaseCore(_databaseCoreManager.DatabaseCore, _ => false);
+            database.UnreadableProductLogsKeys.Add(key);
+            using var model = new ProductLogsService(database, _valuesCache, new Mock<IJournalService>().Object,
+                new ConfiguredLogStore(_store, new Mock<ILogStoreClient>().Object));
+
+            var partial = Assert.Single(Assert.IsType<LogCatalogDto>(BodyOf(
+                new LogCatalogApiController(new LogCatalogReadService(_valuesCache, _authorization, model, _store, new StoreQueryAddresses(_store), _inventory))
+                {
+                    ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } },
+                }.GetLogCatalog(product.Id, 1, 50))).Items);
+
+            Assert.Equal([key], partial.UnreadableRows);
+            Assert.Empty(partial.SavedQueries);
+            Assert.Equal(item.Stores.Count, partial.Stores.Count);
+        }
+
+
         // === The MCP tool ===
 
         [Fact]

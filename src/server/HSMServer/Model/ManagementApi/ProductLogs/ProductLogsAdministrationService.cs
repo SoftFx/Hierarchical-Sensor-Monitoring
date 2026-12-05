@@ -306,6 +306,52 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         }
 
 
+        // === Saved queries of a product type (#2043) ===
+
+        public ManagementReadResult<LogTypeQueriesDto> GetProductTypeQueries(string name, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ToRead(_model.GetTypeQueries(name), LogSavedQueriesDtoMapper.ToDto));
+
+        /// <summary>
+        /// Replaces the saved queries of a type: the shapes are checked, then the store runs each query once (a query it
+        /// refuses is a 422 under queries[i].query; a store that cannot be asked does not block the save), then the model
+        /// saves them under the expected revision.
+        /// </summary>
+        public async Task<PolicyWriteResult<LogTypeQueriesDto>> SetProductTypeQueriesAsync(string name, SetLogProductTypeQueriesRequestDto request,
+            ClaimsPrincipal caller, CancellationToken token, IProductLogsAccess access = null)
+        {
+            if (!AccessOf(caller, access).CanWrite)
+                return PolicyWriteResult<LogTypeQueriesDto>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
+
+            // The checks of the model first (they are cheap), so the store is asked only about queries that would be saved;
+            // the model checks them again under its lock.
+            var shape = new ProductLogsValidator.Errors();
+            var normalized = LogSavedQueryValidator.Normalize(LogSavedQueriesDtoMapper.ToModel(request?.Queries), shape);
+
+            if (shape.Any)
+                return PolicyWriteResult<LogTypeQueriesDto>.Fail(PolicyWriteOutcome.Invalid, shape.ToDictionary());
+
+            var current = _model.GetTypeQueries(name);
+
+            if (!current.Success)
+                return Fail<LogTypeQueriesDto, LogTypeQueries>(current);
+
+            IReadOnlyList<string> notChecked = null;
+
+            if (_dryRun is not null && normalized.Count > 0)
+            {
+                var check = await _dryRun.CheckQueriesAsync(normalized, token);
+
+                if (check.Refused.Count > 0)
+                    return PolicyWriteResult<LogTypeQueriesDto>.Fail(PolicyWriteOutcome.Invalid, check.Refused);
+
+                notChecked = check.Unchecked.Count > 0 ? check.Unchecked : null;
+            }
+
+            return ToWrite(_model.SetTypeQueries(name, normalized, request?.ExpectedRevision, ChangeSetRecorder.InitiatorOf(caller, _users)),
+                queries => LogSavedQueriesDtoMapper.ToDto(queries) with { Unchecked = notChecked });
+        }
+
+
         // === The masking rules of all types ===
 
         public ManagementReadResult<LogMaskingRulesDto> GetMaskingRules(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
