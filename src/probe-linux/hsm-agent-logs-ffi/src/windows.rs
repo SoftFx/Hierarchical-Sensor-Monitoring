@@ -2,7 +2,7 @@ use std::cell::UnsafeCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Instant, SystemTime};
 
 use hsm_linux_probe_logs::sensors::{
@@ -16,23 +16,62 @@ use serde_json::{json, Value};
 
 /// `hsm_logs_t`: one host's product logs between passes.
 ///
-/// A pass calls the host's callbacks, and a callback may call back into the library. Only a pass
-/// takes the agent mutably, and only after it set `busy`: a pass entered while another runs
-/// (re-entered from a callback, or from another thread) is refused without touching the agent, and
-/// a close during a pass only sets `close_after_pass`, which the running pass acts on when it
-/// returns.
+/// A pass calls the host's callbacks, a callback may call back into the library, and the agent
+/// may call from more than one thread. One atomic state word decides who may touch the agent,
+/// every transition a single compare-and-swap:
+///
+/// * a pass: `IDLE -> BUSY` on entry (anything else: refused, the agent untouched), and on exit
+///   `BUSY -> IDLE`; when that fails the state is `BUSY_CLOSE` (a close came during the pass), and
+///   the pass frees the agent and sets `CLOSED`;
+/// * a close: `IDLE -> CLOSED` frees the agent; `BUSY -> BUSY_CLOSE` leaves it to the running pass;
+///   `BUSY_CLOSE` or `CLOSED`: nothing more to do.
+///
+/// So the agent is freed exactly once, by the one thread that won it, and only while no pass
+/// holds it. The handle's own allocation (this state word) is never freed: a call that races a
+/// close, or comes after it, reads `CLOSED` and returns an error instead of touching freed memory.
+/// That costs a few bytes per handle the process ever opened; the contract is still that a handle
+/// is not used after `hsm_logs_close`.
 pub struct HsmLogs {
-    busy: AtomicBool,
-    close_after_pass: AtomicBool,
-    agent: UnsafeCell<WindowsAgent>,
+    state: AtomicU8,
+    agent: UnsafeCell<Option<WindowsAgent>>,
+    /// Tests only: how many times the agent was freed, and how many of them by a pass.
+    #[cfg(test)]
+    freed: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    freed_by_pass: std::sync::atomic::AtomicUsize,
 }
 
-/// Clears `busy` when the pass ends, a panic included.
-struct Busy<'a>(&'a AtomicBool);
+const IDLE: u8 = 0;
+const BUSY: u8 = 1;
+const BUSY_CLOSE: u8 = 2;
+const CLOSED: u8 = 3;
 
-impl Drop for Busy<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+impl HsmLogs {
+    /// Free the agent. Only the thread that moved the state to `CLOSED` calls it.
+    ///
+    /// # Safety
+    /// The caller won the agent (no other reference to it exists, nor can one be made).
+    unsafe fn free_agent(&self) {
+        let agent = (*self.agent.get()).take();
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(agent)));
+        #[cfg(test)]
+        self.freed.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The end of a pass that won `IDLE -> BUSY`.
+    fn leave(&self) {
+        if self
+            .state
+            .compare_exchange(BUSY, IDLE, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // BUSY_CLOSE: only this pass can leave it, so the agent is still ours.
+            // SAFETY: the pass holds the agent until it stores CLOSED.
+            unsafe { self.free_agent() };
+            #[cfg(test)]
+            self.freed_by_pass.fetch_add(1, Ordering::SeqCst);
+            self.state.store(CLOSED, Ordering::Release);
+        }
     }
 }
 
@@ -100,25 +139,15 @@ pub unsafe extern "C" fn hsm_logs_open(
         }
         let agent = WindowsAgent::open(&layout, *host)?;
         Ok(Box::into_raw(Box::new(HsmLogs {
-            busy: AtomicBool::new(false),
-            close_after_pass: AtomicBool::new(false),
-            agent: UnsafeCell::new(agent),
+            state: AtomicU8::new(IDLE),
+            agent: UnsafeCell::new(Some(agent)),
+            #[cfg(test)]
+            freed: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            freed_by_pass: std::sync::atomic::AtomicUsize::new(0),
         })))
     })
     .unwrap_or(std::ptr::null_mut())
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Tests only: handles freed on this thread.
-    static DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-impl Drop for HsmLogs {
-    fn drop(&mut self) {
-        DROPS.with(|drops| drops.set(drops.get() + 1));
-    }
 }
 
 #[cfg(test)]
@@ -128,8 +157,8 @@ thread_local! {
 }
 
 /// # Safety
-/// `logs` came from [`hsm_logs_open`] and is not closed; `handover_path` is a NUL-terminated
-/// string; `error` is NULL or writable.
+/// `logs` came from [`hsm_logs_open`]; `handover_path` is a NUL-terminated string; `error` is NULL
+/// or writable.
 #[no_mangle]
 pub unsafe extern "C" fn hsm_logs_pass(
     logs: *mut HsmLogs,
@@ -137,27 +166,36 @@ pub unsafe extern "C" fn hsm_logs_pass(
     wall_ms: i64,
     error: *mut *mut c_char,
 ) -> *mut c_char {
-    let mut ran = false;
+    let Some(handle) = logs.as_ref() else {
+        return guarded(error, || Err::<*mut c_char, _>("logs is NULL".into()))
+            .unwrap_or(std::ptr::null_mut());
+    };
+    // The one deciding step: only a pass that moves IDLE -> BUSY touches the agent.
+    if let Err(state) =
+        handle
+            .state
+            .compare_exchange(IDLE, BUSY, Ordering::AcqRel, Ordering::Acquire)
+    {
+        let message = if state == CLOSED {
+            "hsm_logs_pass: the handle is closed: not run"
+        } else {
+            "hsm_logs_pass: the handle is in a pass already (called from a callback, or from \
+             another thread): not run"
+        };
+        return guarded(error, || Err::<*mut c_char, _>(message.into()))
+            .unwrap_or(std::ptr::null_mut());
+    }
     let status = guarded(error, || {
-        // Shared until `busy` is ours: a re-entered call never makes a second `&mut`.
-        let handle = logs.as_ref().ok_or("logs is NULL")?;
         let handover = text(handover_path, "handover_path")?;
-        if handle.busy.swap(true, Ordering::Acquire) {
-            return Err(
-                "hsm_logs_pass: the handle is in a pass already (called from a callback, \
-                        or from another thread): not run"
-                    .into(),
-            );
-        }
-        ran = true;
-        let _busy = Busy(&handle.busy);
         #[cfg(test)]
         if PANIC_IN_PASS.with(|flag| flag.replace(false)) {
             panic!("injected");
         }
-        // SAFETY: `busy` was false and is ours until `_busy` drops: no other reference to the
-        // agent exists, and a re-entered pass returns above without making one.
-        let agent = &mut *handle.agent.get();
+        // SAFETY: this pass moved the state to BUSY: no other reference to the agent exists until
+        // `leave`, and nothing else frees it meanwhile (a close only marks BUSY_CLOSE).
+        let agent = (*handle.agent.get())
+            .as_mut()
+            .ok_or("hsm_logs_pass: no agent (closed)")?;
         let status = agent.pass(
             Path::new(handover),
             SystemTime::now(),
@@ -167,10 +205,8 @@ pub unsafe extern "C" fn hsm_logs_pass(
         Ok(into_c(status.render()))
     })
     .unwrap_or(std::ptr::null_mut());
-    // A close a callback asked for during this pass happens now that the pass is over.
-    if ran && (*logs).close_after_pass.load(Ordering::Acquire) {
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(logs))));
-    }
+    // After a panic too: catch_unwind returned above.
+    handle.leave();
     status
 }
 
@@ -310,19 +346,36 @@ pub unsafe extern "C" fn hsm_logs_free(text: *mut c_char) {
 }
 
 /// # Safety
-/// `logs` is NULL or came from [`hsm_logs_open`] and is not closed yet. During a pass on it (a
-/// callback closing it) the close is deferred to the end of that pass.
+/// `logs` is NULL or came from [`hsm_logs_open`]. During a pass on it (a callback closing it, or
+/// another thread) the close is left to that pass, which frees the agent when it returns.
 #[no_mangle]
 pub unsafe extern "C" fn hsm_logs_close(logs: *mut HsmLogs) {
-    if logs.is_null() {
+    let Some(handle) = logs.as_ref() else {
         return;
+    };
+    let mut state = handle.state.load(Ordering::Acquire);
+    loop {
+        let next = match state {
+            IDLE => CLOSED,
+            BUSY => BUSY_CLOSE,
+            // Closed, or already left to the running pass.
+            _ => return,
+        };
+        match handle
+            .state
+            .compare_exchange(state, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                if next == CLOSED {
+                    // SAFETY: this close moved IDLE -> CLOSED: no pass holds the agent, and none
+                    // can take it any more.
+                    handle.free_agent();
+                }
+                return;
+            }
+            Err(now) => state = now,
+        }
     }
-    // During a pass (a callback closing the handle): the pass frees it when it returns.
-    if (*logs).busy.load(Ordering::Acquire) {
-        (*logs).close_after_pass.store(true, Ordering::Release);
-        return;
-    }
-    let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(logs))));
 }
 
 #[cfg(test)]
@@ -643,7 +696,7 @@ mod tests {
         reentry.entered = true;
         if reentry.close {
             hsm_logs_close(reentry.logs);
-            reentry.drops_at_close = Some(DROPS.with(|drops| drops.get()));
+            reentry.drops_at_close = Some((*reentry.logs).freed.load(Ordering::SeqCst));
             return 0;
         }
         let mut error = std::ptr::null_mut();
@@ -700,21 +753,82 @@ mod tests {
     fn a_close_from_a_callback_waits_for_the_pass() {
         let dir = scratch("close");
         let reentry = reentering(&dir, true);
-        let before = DROPS.with(|drops| drops.get());
+        let freed = || unsafe { (*reentry.logs).freed.load(Ordering::SeqCst) };
         let mut error = std::ptr::null_mut();
         let status =
             unsafe { hsm_logs_pass(reentry.logs, reentry.handover.as_ptr(), 1, &mut error) };
         assert!(error.is_null());
-        assert_eq!(
-            reentry.drops_at_close,
-            Some(before),
-            "not freed inside the pass"
-        );
+        assert_eq!(reentry.drops_at_close, Some(0), "not freed inside the pass");
         assert_eq!(Status::parse(&take(status)).unwrap().wall_ms, 1);
-        assert_eq!(
-            DROPS.with(|drops| drops.get()),
-            before + 1,
-            "freed once, after the pass"
+        assert_eq!(freed(), 1, "freed once, after the pass");
+        // Closed: a late pass or close is refused or ignored, and frees nothing more.
+        let status =
+            unsafe { hsm_logs_pass(reentry.logs, reentry.handover.as_ptr(), 2, &mut error) };
+        assert!(status.is_null());
+        assert!(take(error).contains("closed"));
+        unsafe { hsm_logs_close(reentry.logs) };
+        assert_eq!(freed(), 1);
+    }
+
+    /// A pass on one thread and a close on another, released together, many times: the agent is
+    /// freed exactly once, never while a pass holds it, and a pass refused for a close never
+    /// touches it. Run in release too (`cargo test --release`), where the window is narrow.
+    #[test]
+    fn a_pass_and_a_close_on_two_threads_free_the_agent_exactly_once() {
+        use std::sync::{Arc, Barrier};
+        let dir = scratch("stress");
+        let handover = CString::new(dir.join("handover.json").display().to_string()).unwrap();
+        // Spins of different lengths on both sides, so each wins some rounds.
+        let spin = |n: i64| {
+            for _ in 0..n * 200 {
+                std::hint::spin_loop();
+            }
+        };
+        let (mut ran, mut refused, mut by_pass) = (0, 0, 0);
+        for round in 0..2000 {
+            let logs = open(&dir) as usize;
+            let barrier = Arc::new(Barrier::new(2));
+            let (pass_barrier, pass_handover) = (barrier.clone(), handover.clone());
+            let pass = std::thread::spawn(move || {
+                pass_barrier.wait();
+                spin(round % 5);
+                let mut error = std::ptr::null_mut();
+                let status = unsafe {
+                    hsm_logs_pass(
+                        logs as *mut HsmLogs,
+                        pass_handover.as_ptr(),
+                        round,
+                        &mut error,
+                    )
+                };
+                if status.is_null() {
+                    Err(take(error))
+                } else {
+                    Ok(take(status))
+                }
+            });
+            barrier.wait();
+            spin(round % 3);
+            unsafe { hsm_logs_close(logs as *mut HsmLogs) };
+            match pass.join().unwrap() {
+                Ok(status) => {
+                    assert_eq!(Status::parse(&status).unwrap().wall_ms, round);
+                    ran += 1;
+                }
+                Err(message) => {
+                    assert!(message.contains("closed"), "{message}");
+                    refused += 1;
+                }
+            }
+            let handle = unsafe { &*(logs as *const HsmLogs) };
+            assert_eq!(handle.freed.load(Ordering::SeqCst), 1, "round {round}");
+            by_pass += handle.freed_by_pass.load(Ordering::SeqCst);
+            assert_eq!(handle.state.load(Ordering::SeqCst), CLOSED);
+            assert!(unsafe { (*handle.agent.get()).is_none() });
+        }
+        eprintln!(
+            "passes that ran: {ran} (the close left to the pass: {by_pass}), refused after the \
+             close: {refused}"
         );
     }
 }

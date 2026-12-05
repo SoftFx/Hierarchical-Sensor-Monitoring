@@ -7,11 +7,15 @@
  * the status a pass returned into the values of the product logs sensors (the table is the golden
  * tests/contracts/product-logs/sensors.json). A handle is used from one thread at a time.
  *
- * Re-entry: hsm_logs_pass calls the hsm_logs_host_t callbacks. A callback may call
- * hsm_logs_readings, hsm_logs_sensor_table and hsm_logs_free, but a call of hsm_logs_pass on a
- * handle that is in a pass (from a callback, or from another thread) returns NULL with an error
- * and does nothing; hsm_logs_close on it only marks it, and the running pass closes it when it
- * returns (the handle must not be used after that pass).
+ * Re-entry and overlap: hsm_logs_pass calls the hsm_logs_host_t callbacks. A callback may call
+ * hsm_logs_readings, hsm_logs_sensor_table and hsm_logs_free. A call of hsm_logs_pass on a handle
+ * that is in a pass (from a callback, or from another thread) returns NULL with an error and does
+ * nothing. hsm_logs_close during a pass only marks the handle, and the running pass closes it when
+ * it returns.
+ *
+ * A handle must not be used after hsm_logs_close returns (nor after the pass that a close during
+ * it was left to). The guard above protects against overlap and re-entry, not against such a use:
+ * the library refuses one it sees as an error, but that is not a contract.
  *
  * Every function returns an error instead of throwing or aborting: a panic inside the library is
  * caught at the boundary. Every string it returns is UTF-8, NUL-terminated, and freed with
@@ -107,8 +111,8 @@ char* hsm_logs_sensor_table(char** error);
 /* Frees a string this library returned. NULL is ignored. */
 void hsm_logs_free(char* text);
 
-/* Closes a handle. NULL is ignored. Called from a callback during a pass on the same handle, the
- * close happens when that pass returns. */
+/* Closes a handle. NULL is ignored. During a pass on the same handle (a callback, or another
+ * thread), the close happens when that pass returns. The handle must not be used afterwards. */
 void hsm_logs_close(hsm_logs_t* logs);
 
 #ifdef __cplusplus
