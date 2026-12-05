@@ -1,7 +1,7 @@
 # Feature: Product logs: the administration page
 
 > Owner: server | Last reviewed: 2026-12-05 | Canonical: yes
-> Scope: the web page administrators use to run product logs (#2043, step 8 of epic #2034) and the backend seams it stands on. Step 8.1 added the seams; step 8.3 the page with its Products and Names tabs. The other tabs come in steps 8.2 and 8.4 to 8.7 (the plan is in the comments of issue #2043).
+> Scope: the web page administrators use to run product logs (#2043, step 8 of epic #2034) and the backend seams it stands on. Step 8.1 added the seams; step 8.3 the page with its Products and Names tabs; step 8.4 the Product types tab. The other tabs come in steps 8.5 to 8.7 (the plan is in the comments of issue #2043).
 
 ---
 
@@ -15,7 +15,7 @@ Product logs are administered through `ProductLogsAdministrationService` (`aicon
 
 Step 8.2 added the saved queries of a product type (`GET`/`PUT /api/v1/logProductTypes/{name}/queries`, `get_log_product_type_queries` / `set_log_product_type_queries`), on the same seam, with `expectedRevision`, the store's dry run and the journal of the log-based sensors; the log catalog gives them to readers. Their rules are in `aicontext/features/server/product-logs/feature.md` ("Saved queries").
 
-Step 8.3 added the page itself: one page with six tabs (Products, Names, Product types, Store, Hosts, Deletion). Products and Names work; the other four say they are coming.
+Step 8.3 added the page itself: one page with six tabs (Products, Names, Product types, Store, Hosts, Deletion). Step 8.4 made the Product types tab work; Store, Hosts and Deletion say they are coming.
 
 ### The Products tab
 
@@ -26,6 +26,7 @@ Step 8.3 added the page itself: one page with six tabs (Products, Names, Product
 - **Own sources**: edited as a list, one card per source with the fields of its kind (lists one per line). The kind select also offers the conventional root and all containers: either is listed once, switched off, with its kind fixed and (for the root) no path; enabling it again or narrowing its masks or names changes the conventional source instead. **Sources of the product type**: a checkbox per source of the type; unchecked ids are sent as `disabledTypeSourceIds`, and an id the type no longer has stays listed until it is unchecked. Both go in one `SetProductSources` with `expectedRevision` and `expectedTypeRevision`, the revisions the draft was read at.
   - A 409 shows "Changed by someone else" with the server's message and a Reload button; the draft stays on the page until the administrator reloads.
   - A names write made on the page while the draft is dirty moves the draft's base revision on only when the write's answer is exactly one revision later (only the page's own change happened). Any other change keeps the old base, so the save answers 409 rather than overwrite it.
+- **Number fields** take whole numbers only: `1.5`, `2e3` or a word marks the field `is-invalid` with "A whole number." and leaves the draft as it was (the page never sends a value the administrator did not type); a save refuses to send while such a mark is on the page. The same holds on the Product types tab (`fields.ts`).
 - **Effective sources**: what the hosts read (own, the type's, the conventional ones).
 - **Hosts** (`logs/hosts`): one row per platform (linux, windows) with its configuration's state (and the reason when it is not composed), version, files and the sources it skipped with why; then each host with its platform, its version (current for its platform or not), whether it applied it, its problem and the state of each of its sources. A 503 (no host configuration served) shows as a banner in the card.
 
@@ -36,6 +37,18 @@ Step 8.3 added the page itself: one page with six tabs (Products, Names, Product
 - Every log name, with its tenant, product (a link that opens the product on the Products tab) and origin, filtered by name or product.
 - The names of deleted products, one row per product, with Release (all its names at once).
 - The names the last store listing found that are attached to no product, each with a product picker and Attach, which is `AddLogName` with the store name and its tenant. A note says when the store is not configured or not listed yet.
+- After an Attach (or a Release), the product open on the Products tab is read again when it is the one changed, as this page's own write: a dirty sources draft stays, and its base revision follows only when the answer is exactly one revision later.
+
+### The Product types tab (step 8.4)
+
+- **The picker** lists every type with the number of its products. **New product type**: a name and a description (`CreateProductType`; 422 under `name`, `description`). The open type shows its revision and its products, its **description** (`UpdateProductType`) and **Delete the type** after a confirmation (`DeleteProductType`; a type products still have answers 409, shown in the type's summary). A created or deleted type updates the type select of the Products tab.
+- **Sections**, deep-linked as `?tab=types&type=<name>&section=rules|sources|masking|sensors|queries` (`ProductLogsPageViewModel` keeps a type only when it is one of the types, compared exactly, and opens `rules` for any other section):
+  - **Rules.** The parsing rules as a structured editor: each rule's id, application and log globs and its steps in order, one row per step with the members of its kind (`parse` with its parser, source and, for `regex`, pattern; `set` with field, value or source and a `key=value` lookup table; `rename`; `convert` with its target; `timestamp` with its strptime format; `drop` with its values). Rules and steps move up and down. **Edit as JSON** switches the parsing rules to a text area, the fallback for anything the editor does not show; the page opens in it when the stored rules hold a step kind or a member the editor does not know, and goes back only when the JSON parses as an array the editor covers. **Storage classes**: the class routes (application and log globs, class) and the default class, as selects of the store's classes from `Store` (`GET logs/store`), or text fields while the store is off. **What is not kept**: every `drop` step (application and log of its rule, field, values), whose values are edited in place, removed ("Keep these lines", taking the rule when it was its only step) or added as a new rule of one drop step. **What a product's hosts get**: the transforms the saved rules make for a product of the type (`HostRules`, the `hostRules` read). All of it, with the type's own masking, is one write, `SetProductTypeRules` with `expectedRevision`.
+  - **Sources.** The type's sources as a list of the Products tab's source cards (`sources.ts`, shared), without the conventional ones (they belong to products). `SetProductTypeSources` with `expectedRevision`.
+  - **Masking.** The type's own masking rules (FIX tags, JSON keys, a regular expression and its replacement), saved with the rules; and the **masking of all types**, its own whole-list write (`SetMaskingRules` with its own revision, after a confirmation, since it applies to every product), with the unreadable-row banner of `MaskingRules`.
+  - **Sensors from logs.** Each sensor's name, id, unit, grouping, LogsQL filter, statistic and field, period and window, and an optional alert condition. `SetProductTypeSensors` with `expectedRevision`. The answer is the store's dry run: a refused filter is a 422 on `sensors[i].filter`; a change of value kind is the server's 422 on `sensors[i].stat` ("Rename it …"), shown on the field; a sensor the store could not check in time is named from `unchecked`; with no store the page says nothing was checked.
+  - **Saved queries.** Each query's name, id, language and query text, with `SetProductTypeQueries`, `expectedRevision`, the same dry run on `queries[i].query` and `unchecked`. **Where the saved queries open**: for a product of the type, `ProductQueryLinks` gives each query per store (class and tenant) with its scope (`product`: limited to the product; `type`: given as written, so its results can hold other products' lines) and, for the bundled store, vmui as a path on HSM's own origin.
+- **Drafts and revisions.** Every section is a whole-list draft with the revision it was read at, sent back as `expectedRevision`. A 409 shows "Changed by someone else" with the server's message and a Reload; the draft stays until the administrator reloads. The rules, the sources and the description share the type's revision: after one of them is saved, another dirty draft's base moves on only when the answer is exactly one revision after the base it was saved against. A 422 maps each key to the field that carries it; a type's rules write marks fields in both the Rules section and the type's masking. Picking a type advances a selection generation, as on the Products tab, and drops answers for the type picked before; switching with a dirty draft asks first.
 
 ### Errors on the page
 
@@ -52,7 +65,7 @@ Step 8.3 added the page itself: one page with six tabs (Products, Names, Product
 - **The page is administrators only twice.** `ProductLogsController` carries `[AuthorizeIsAdmin]` (on top of `BaseController`'s `[Authorize]`), and every action passes `CookieAdminAccess(CurrentUser)`. A viewer gets 401 from the attribute; one let past it would get the service's 403. The Configuration menu item and the product page's "Administer logs" link are shown to administrators only (`UserRoleHelper.IsProductLogsPageAllowed`).
 - **Every action that is not a GET checks the antiforgery token** (`[ValidateAntiForgeryToken]`; the page sends the `RequestVerificationToken` header from `@Html.AntiForgeryToken()`), and the GETs change nothing. A reflection test pins that every action declares a verb and that every non-GET one validates the token.
 - **The page answers the REST envelopes.** Each action is one service call rendered by `ToActionResult`, so its 403, 404, 409, 422 and 503 carry the same `error`, `message` and `details` keys as `/api/v1` (rule 4: no logic in the controller).
-- **Data from outside is text.** Log names, store names (any holder of a write login can write any name), source paths and descriptions reach the page as JSON only: the initial data is a `<script type="application/json">` block serialized by System.Text.Json with its default encoder (`<` and `>` are `\u003C` and `\u003E`), and the scripts render with `textContent`, text nodes and `setAttribute` (`dom.ts` refuses `on*`, `style` and non-relative URLs). Links are relative paths with `encodeURIComponent`; there is no iframe.
+- **Data from outside is text.** Log names, store names (any holder of a write login can write any name), source paths, descriptions, type names, rule text, patterns and values, sensor names and filters, query names and text reach the page as JSON only: the initial data is a `<script type="application/json">` block serialized by System.Text.Json with its default encoder (`<` and `>` are `\u003C` and `\u003E`), and the scripts render with `textContent`, text nodes and `setAttribute` (`dom.ts` refuses `on*`, `style` and non-relative URLs). Links are relative paths with `encodeURIComponent`; there is no iframe. A vmui link is made only of a `path` the server answered (`ProductQueryLinks`) that is a relative path under `/logs/` with no control character or backslash (`dom.ts` `logsUiLink`); anything else is shown without a link.
 - **The journal names the person.** Writes through the cookie seam are journaled with the web user's name, the way token writes name the token's owner (`ChangeSetRecorder.InitiatorOf` reads both).
 - **A stale revision changes nothing.** The whole-list writes are a type's rules, sources, log-based sensors and saved queries, a product's sources, and the masking rules of all types. `ProductLogsService` compares `expectedRevision` with the stored revision under its lock. A difference is the 409 the type's rules already answered ("changed meanwhile … read it again"). Absent means no check.
   - The revisions are those the reads already return. A product's is the revision of its whole log model: a change of its type or names also makes a sources draft stale.
@@ -71,6 +84,9 @@ Step 8.3 added the page itself: one page with six tabs (Products, Names, Product
 | `GET /ProductLogs?tab=&product=` | `ProductLogsController.Index`, `Views/ProductLogs/Index.cshtml`, `ProductLogsPageViewModel` | The page; `tab` is one of `products`, `names`, `types`, `store`, `hosts`, `deletion` (anything else opens `products`); `product` selects a root product (an unknown id selects nothing) |
 | Page reads (GET): `Products`, `Product?productId`, `Hosts?productId`, `ProductTypes`, `ProductType?name`, `FolderTenant?folderId`, `Names?orphaned`, `StoreNames` | `ProductLogsController` | Cookie and administrator; the DTOs of `/api/v1`. `Products` answers `ProductLogsListItemDto[]` `{productId, productName, folderId, folderName, productType, logsInUse, unreadable}` |
 | Page writes (POST, antiforgery): `SetProductType`, `AddLogName`, `RemoveLogName` (`{name, tenant}` in the body), `SetProductSources`, `SetFolderTenant`, `ReleaseOrphanedNames` | `ProductLogsController` | The request DTOs of `/api/v1` with the ids in the query |
+| `GET /ProductLogs?tab=types&type=&section=` | `ProductLogsController.Index`, `ProductLogsPageViewModel.TypeName`, `Section` | Step 8.4: `type` opens a type (only one of the types, compared exactly); `section` is one of `rules`, `sources`, `masking`, `sensors`, `queries` (anything else opens `rules`) |
+| Page reads of the types tab (GET): `Store`, `MaskingRules`, `ProductTypeSensors?name`, `ProductTypeQueries?name`, `ProductQueryLinks?productId`, `HostRules?productId` | `ProductLogsController` | The service's reads; `ProductQueryLinks` is page-only (`GetProductQueryLinks`, no REST route or MCP tool: readers have the log catalog). It answers `ProductQueryLinksDto` `{productId, productType, queries[{id, name, links[{class, tenant, query, scope, path}]}], unreadableRows?}`, built by `LogCatalogBuilder` as the catalog gives the product's readers; `path` is `LogsUiLinks.Build` (`/logs/<class>/select/vmui/#/?query=…`, the last hour), null for a store other than the bundled one |
+| Page writes of the types tab (POST, antiforgery): `CreateProductType`, `UpdateProductType?name`, `DeleteProductType?name`, `SetProductTypeSources?name`, `SetProductTypeRules?name`, `SetMaskingRules`, `SetProductTypeSensors?name`, `SetProductTypeQueries?name` | `ProductLogsController` | The request DTOs of `/api/v1`; the same 422 keys and 409 as REST. `CreateProductType` answers 200 with the type (REST: 201), `DeleteProductType` 200 with it (REST: 204) |
 
 The fields of `logs/store`:
 
@@ -94,7 +110,8 @@ The fields of `logs/store`:
 | `src/server/HSMServer/Controllers/ProductLogsController.cs` | The page and its JSON actions |
 | `src/server/HSMServer/Model/ProductLogsPage/ProductLogsPageViewModel.cs` | The tab, the selected product and the initial JSON |
 | `src/server/HSMServer/Views/ProductLogs/Index.cshtml` | The tab shell, the Products and Names panes, the placeholders |
-| `src/server/HSMServer/wwwroot/src/ts/product-logs/` | `api.ts` (fetch, antiforgery header, envelope), `dom.ts` (text-only helpers), `errors.ts` (422 keys to fields, banners), `products.ts`, `names.ts`, `index.ts` (tabs, deep links); imported by `wwwroot/src/index.js` |
+| `src/server/HSMServer/wwwroot/src/ts/product-logs/` | `api.ts` (fetch, antiforgery header, envelope), `dom.ts` (text-only helpers, the `/logs/` link check), `errors.ts` (422 keys to fields, banners), `fields.ts` (labelled fields with their 422 keys; whole numbers only), `lists.ts`, `sources.ts` (the source cards of both tabs), `masking.ts`, `rules.ts`, `sensors.ts` (sensors, saved queries and their links), `products.ts`, `names.ts`, `types.ts` (the Product types tab), `index.ts` (tabs, deep links); imported by `wwwroot/src/index.js` |
+| `src/server/HSMServer/Model/ManagementApi/ProductLogs/LogSavedQueriesDtos.cs` | `ProductQueryLinksDto` and the page's link mapping (`ToPageLink`) |
 
 ## Storage / Persistence
 
@@ -124,10 +141,11 @@ The matrix is in `tests.md` next to this file. In `src/tests/HSMServer.Core.Test
 - `LogStore/LogStoreConfigTests.cs`: the disk cap.
 - `Swagger/ManagementApiSwaggerTests.cs`: the status codes of `logs/store` and of the saved queries.
 - `Mcp/HsmMcpServerRegistrationTests.cs`, `Mcp/HsmMcpWireTests.cs`: the tool count (78) and names.
-- `Controllers/ProductLogsControllerTests.cs` and `Views/EncodedOutputViewTests.cs`: the page (see `tests.md`).
+- `Controllers/ProductLogsControllerTests.cs` and `Views/EncodedOutputViewTests.cs`: the page, its Product types tab included (see `tests.md`).
 
 ## Known Issues / Limitations
 
-- The Product types, Store, Hosts and Deletion tabs are placeholders: rules preview, the saved-query editor, volumes, hosts across products and deletion by filter are later steps (the saved queries have their backend, step 8.2).
-- `GetProducts` (the picker) has no REST route or MCP tool.
+- The Store, Hosts and Deletion tabs are placeholders: the rules preview (8.5), volumes and hosts across products (8.6) and deletion by filter (8.7) are later steps.
+- `GetProducts` (the picker) and `GetProductQueryLinks` have no REST route or MCP tool.
+- The structured step editor covers the step kinds and members of today's model; anything else (a new member, a kind the page does not know) is edited as JSON.
 - A product's revision covers its whole log model, so a sources draft is refused after a change of the product's names or type too. The page then reads the product again.

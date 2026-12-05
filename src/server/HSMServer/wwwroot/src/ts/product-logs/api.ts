@@ -82,8 +82,141 @@ export interface ProductType {
     name: string;
     description: string | null;
     sources: LogSource[];
+    parsingRules?: ParsingRule[];
+    maskingRules?: MaskingRule[];
+    classRoutes?: ClassRoute[];
+    defaultClass?: string | null;
     revision: number;
     productIds: string[];
+}
+
+// A step of a parsing rule (LogRuleStepDto): the kind decides which members apply. Members the page does not know are kept
+// as they are, so a step edited as JSON keeps what the structured editor does not show.
+export interface RuleStep {
+    kind: string;
+    parser?: string | null;
+    field?: string | null;
+    source?: string | null;
+    value?: string | null;
+    pattern?: string | null;
+    format?: string | null;
+    to?: string | null;
+    values?: string[] | null;
+    table?: Record<string, string> | null;
+
+    [member: string]: unknown;
+}
+
+export interface ParsingRule {
+    id?: string | null;
+    application?: string | null;
+    log?: string | null;
+    steps: RuleStep[];
+
+    [member: string]: unknown;
+}
+
+export interface MaskingRule {
+    id?: string | null;
+    kind: string;
+    tags?: number[] | null;
+    keys?: string[] | null;
+    pattern?: string | null;
+    replacement?: string | null;
+
+    [member: string]: unknown;
+}
+
+export interface ClassRoute {
+    application?: string | null;
+    log?: string | null;
+    class?: string | null;
+}
+
+export interface MaskingRules {
+    rules: MaskingRule[];
+    revision: number;
+    unreadableRows?: string[];
+}
+
+export interface SensorAlert {
+    operation: string;
+    target: number;
+}
+
+export interface SensorDefinition {
+    id?: string | null;
+    name?: string | null;
+    description?: string | null;
+    filter?: string | null;
+    stat?: string | null;
+    field?: string | null;
+    group?: string | null;
+    periodMinutes?: number | null;
+    windowMinutes?: number | null;
+    unit?: string | null;
+    alert?: SensorAlert | null;
+
+    [member: string]: unknown;
+}
+
+export interface TypeSensors {
+    productType: string;
+    sensors: SensorDefinition[];
+    revision: number;
+    unchecked?: string[];
+}
+
+export interface SavedQuery {
+    id?: string | null;
+    name?: string | null;
+    description?: string | null;
+    language?: string | null;
+    query?: string | null;
+
+    [member: string]: unknown;
+}
+
+export interface TypeQueries {
+    productType: string;
+    queries: SavedQuery[];
+    revision: number;
+    unchecked?: string[];
+}
+
+export interface QueryLink {
+    class: string;
+    tenant: string;
+    query: string;
+    scope: string;
+    path: string | null;
+}
+
+export interface ProductQueryLinks {
+    productId: string;
+    productType: string | null;
+    queries: { id: string | null; name: string; links: QueryLink[] }[];
+    unreadableRows?: string[];
+}
+
+export interface StoreClass {
+    name: string;
+    retentionDays: number | null;
+    maxDisk: string | null;
+    nameField: string;
+}
+
+export interface LogStore {
+    mode: string;
+    readPath: string;
+    defaultClass: string | null;
+    classes: StoreClass[];
+}
+
+export interface HostRules {
+    productId: string;
+    revision: string;
+    transforms: unknown;
 }
 
 export interface FolderTenant {
@@ -154,6 +287,8 @@ export interface PageData {
     productId: string | null;
     products: ProductListItem[];
     productTypes: string[];
+    typeName: string | null;
+    section: string | null;
 }
 
 

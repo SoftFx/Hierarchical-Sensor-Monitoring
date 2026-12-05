@@ -61,6 +61,19 @@ export function link(path: string, query: Record<string, string>, text: string, 
     return el('a', { className, text, attrs: { href: path + (parts.length > 0 ? '?' + parts.join('&') : '') } });
 }
 
+// A link to vmui behind HSM's read gate, as the server answered it: a path on this origin under /logs/ only (the server
+// builds it with the query encoded). Anything else is not linked: null.
+export function logsUiLink(path: string | null | undefined, text: string): HTMLAnchorElement | null {
+    if (!path || !isLogsUiPath(path))
+        return null;
+
+    return el('a', { text, attrs: { href: path, target: '_blank', rel: 'noopener noreferrer' } });
+}
+
+export function isLogsUiPath(path: string): boolean {
+    return isRelativePath(path) && path.startsWith('/logs/') && !/[\u0000-\u001f\\]/.test(path);
+}
+
 export function byId<T extends HTMLElement = HTMLElement>(id: string): T {
     const node = document.getElementById(id);
 

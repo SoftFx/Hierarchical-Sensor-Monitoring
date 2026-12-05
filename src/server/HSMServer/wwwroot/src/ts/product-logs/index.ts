@@ -1,10 +1,12 @@
 // The product logs administration page (#2043): reads the page's JSON block, starts its tabs and keeps the address in
-// step with the open tab and product, so ?tab=products&product=<id> and ?tab=names deep-link. Runs only on that page.
+// step with the open tab, product, type and section, so ?tab=products&product=<id>, ?tab=names and
+// ?tab=types&type=<name>&section=rules|sources|masking|sensors|queries deep-link. Runs only on that page.
 
 import { PageData } from './api';
 import { byId } from './dom';
 import { initNames, NamesTab } from './names';
 import { initProducts } from './products';
+import { initTypes, TypesTab } from './types';
 
 function start(): void {
     if (!document.getElementById('productLogsPage'))
@@ -15,12 +17,20 @@ function start(): void {
     const banner = byId('plBanner');
     let currentTab = data.tab || 'products';
     let currentProduct: string | null = data.productId ?? null;
+    let types: TypesTab | null = null;
 
     function syncAddress(): void {
         const query = [`tab=${encodeURIComponent(currentTab)}`];
 
         if (currentTab === 'products' && currentProduct)
             query.push(`product=${encodeURIComponent(currentProduct)}`);
+
+        if (currentTab === 'types' && types) {
+            const { type, section } = types.current();
+
+            if (type)
+                query.push(`type=${encodeURIComponent(type)}`, `section=${encodeURIComponent(section)}`);
+        }
 
         window.history.replaceState(null, '', `/ProductLogs?${query.join('&')}`);
     }
@@ -44,18 +54,24 @@ function start(): void {
         products.select(productId);
     });
 
+    types = initTypes(data, products, syncAddress);
+
+    function opened(tab: string): void {
+        if (tab === 'names')
+            void names.load();
+
+        if (tab === 'types')
+            void types.load();
+    }
+
     document.querySelectorAll<HTMLElement>('#plTabs [data-pl-tab]').forEach(trigger =>
         trigger.addEventListener('shown.bs.tab', () => {
             currentTab = trigger.dataset.plTab ?? 'products';
             syncAddress();
-
-            if (currentTab === 'names')
-                void names.load();
+            opened(currentTab);
         }));
 
-    if (currentTab === 'names')
-        void names.load();
-
+    opened(currentTab);
     syncAddress();
 }
 
