@@ -71,7 +71,8 @@ namespace HSMServer.Core.Tests.LogSensors
         [InlineData("level:\"x\\\")y\") OR (z")]
         [InlineData("level:'x\\')y') OR (z")]
         public void AFilter_ThatCouldLeaveItsParentheses_IsRefused(string filter) =>
-            Assert.NotNull(LogSensorValidator.CheckFilter(filter));
+            // For that reason, not another (an unclosed quote, say).
+            Assert.Matches(@"'\)'|'\('|'#'|range filter", LogSensorValidator.CheckFilter(filter) ?? string.Empty);
 
         [Theory]
         [InlineData("level:\"x)y\"")]

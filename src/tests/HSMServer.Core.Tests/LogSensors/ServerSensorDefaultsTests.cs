@@ -185,6 +185,7 @@ namespace HSMServer.Core.Tests.LogSensors
             Assert.Empty(await _values.AddServerValuesAsync(product.Id, [Value(".logs/app/main/Last line", 1, T0, disableTtl: true)]));
             Assert.Empty(await _values.AddServerValuesAsync(product.Id, [Value(".tables/Rows", 1, T0, disableTtl: false, template: null)]));
 
+            Assert.NotEmpty(Sensor(product, ".logs/app/main/Last line").Policies.TTLPolicies);
             Assert.All(Sensor(product, ".logs/app/main/Last line").Policies.TTLPolicies, p => Assert.True(p.IsDisabled));
             Assert.Contains(Sensor(product, ".tables/Rows").Policies.TTLPolicies, p => !p.IsDisabled);
         }

@@ -238,7 +238,8 @@ namespace HSMServer.Core.Tests.LogSensors
             await store.WriteAsync(new LogTenant(1, 0), [VictoriaLogsContainer.Line(name, "gateway", "main", Base, "another tenant")]);
 
             var values = new RecordingValues();
-            var scheduler = new LogSensorScheduler(new LogStoreOptions { Mode = LogStoreMode.Existing, Targets = [store.Target()] }, store.Client(), null,
+            var client = new RowsSeen(store.Client());
+            var scheduler = new LogSensorScheduler(new LogStoreOptions { Mode = LogStoreMode.Existing, Targets = [store.Target()] }, client, null,
                 () => Inputs([Product(product, name)]), values, null, null, () => Base + TimeSpan.FromMinutes(7.5));
 
             await scheduler.TickAsync();
@@ -250,7 +251,11 @@ namespace HSMServer.Core.Tests.LogSensors
             Assert.Equal(1, values.Int(product, ".logs/-/-/Lines"));
             Assert.Equal(TimeSpan.FromMilliseconds(1),
                 ((TimeSpanSensorValue)values.Last(product, ".logs/gateway/main/Last line")).Value);
-            Assert.DoesNotContain(values.All(), v => v.Value.Comment?.Contains(other) == true);
+
+            // The scope is the store's: it answers no row of the other product (whose lines are in the window), not the
+            // scheduler dropping rows of names it does not own.
+            Assert.Contains(client.Rows, r => r.GetValueOrDefault("product") == name);
+            Assert.DoesNotContain(client.Rows, r => r.GetValueOrDefault("product") == other);
         }
 
         [VictoriaLogsFact]
@@ -464,6 +469,35 @@ namespace HSMServer.Core.Tests.LogSensors
 
             Assert.True(result.IsOk, $"{result.Status}: {result.Message}");
             return result.Value.Rows;
+        }
+
+
+        // The real client, keeping every row the store answered.
+        private sealed class RowsSeen(ILogStoreClient inner) : ILogStoreClient
+        {
+            public ConcurrentQueue<IReadOnlyDictionary<string, string>> Rows { get; } = new();
+
+            public Task<LogStoreResult<LogStoreHealth>> GetHealthAsync(LogStoreTarget target, CancellationToken token) => inner.GetHealthAsync(target, token);
+
+            public Task<LogStoreResult<LogStoreFieldValues>> GetFieldValuesAsync(LogStoreTarget target, string field, DateTime fromUtc, DateTime toUtc, int limit,
+                CancellationToken token) => inner.GetFieldValuesAsync(target, field, fromUtc, toUtc, limit, token);
+
+            public Task<LogStoreResult<LogStoreDropCounters>> GetDropCountersAsync(LogStoreTarget target, CancellationToken token) => inner.GetDropCountersAsync(target, token);
+
+            public Task<LogStoreResult<LogStoreStreams>> GetStreamsAsync(LogStoreTarget target, DateTime fromUtc, DateTime toUtc, int limit, CancellationToken token) =>
+                inner.GetStreamsAsync(target, fromUtc, toUtc, limit, token);
+
+            public async Task<LogStoreResult<LogStoreRows>> QueryAsync(LogStoreTarget target, string query, LogStoreScope scope, int maxRows, TimeSpan timeout,
+                CancellationToken token)
+            {
+                var answer = await inner.QueryAsync(target, query, scope, maxRows, timeout, token);
+
+                if (answer.IsOk)
+                    foreach (var row in answer.Value.Rows)
+                        Rows.Enqueue(row);
+
+                return answer;
+            }
         }
 
 
