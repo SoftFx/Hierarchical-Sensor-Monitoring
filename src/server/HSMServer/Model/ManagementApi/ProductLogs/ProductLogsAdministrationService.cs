@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Claims;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using HSMServer.Authentication;
@@ -9,6 +10,7 @@ using HSMServer.Core.LogSensors;
 using HSMServer.Core.LogStore;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
+using HSMServer.Core.ProductLogs.Preview;
 using HSMServer.Core.ProductLogs.Vrl;
 using HSMServer.Folders;
 using HSMServer.Model.Authentication;
@@ -42,16 +44,18 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         private readonly LogSensorScheduler _scheduler;
         private readonly LogStoreOptions _storeOptions;
         private readonly ILogQueryAddresses _queryAddresses;
+        private readonly LogPreviewStoreReader _previewReader;
 
 
         public ProductLogsAdministrationService(ProductLogsService model, ProductLogsStoreNames storeNames, ILogStoreSettings store,
             ILogStoreNameSource storeSource, IFolderManager folders, IApiTokenAuthorizationService authorization, IUserManager users,
             HostLogConfigurationService hosts = null, LogSensorDryRun dryRun = null, LogSensorScheduler scheduler = null,
-            LogStoreOptions storeOptions = null, ILogQueryAddresses queryAddresses = null)
+            LogStoreOptions storeOptions = null, ILogQueryAddresses queryAddresses = null, LogPreviewStoreReader previewReader = null)
         {
             _storeOptions = storeOptions ?? LogStoreOptions.Off;
             _queryAddresses = queryAddresses ?? new StoreQueryAddresses(_storeOptions);
             _scheduler = scheduler;
+            _previewReader = previewReader;
             _hosts = hosts;
             _dryRun = dryRun;
             _model = model;
@@ -230,6 +234,149 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
                 return ToWrite(_model.SetTypeRules(name, rules, request.ExpectedRevision, initiator), TypeDto);
             });
+
+
+        // === The rules preview (#2043, D1 and D2) ===
+
+        public const int MaxPreviewLines = LogPreviewStoreReader.MaxLines;
+
+        public const int MaxPreviewLineBytes = LogPreviewStoreReader.MaxLineBytes;
+
+        public const int MaxPreviewFieldChars = 1024;
+
+        /// <summary>The whole preview's deadline: the store's read and the lines' evaluation; lines left past it are counted, not previewed.</summary>
+        public static readonly TimeSpan PreviewDeadline = TimeSpan.FromSeconds(20);
+
+        /// <summary>
+        /// What a type's rules (a draft, or the saved ones) make of pasted lines or of the most recent lines of the type's
+        /// products in the store (<see cref="LogPreviewStoreReader"/>). A read: administrators only, journaled (without a line),
+        /// nothing stored or cached, no line logged. The answer never holds a line as it came: its message is the masked one.
+        /// </summary>
+        public async Task<ManagementReadResult<LogRulesPreviewDto>> PreviewProductTypeRulesAsync(string name, PreviewLogProductTypeRulesRequestDto request,
+            ClaimsPrincipal caller, CancellationToken token, IProductLogsAccess access = null)
+        {
+            if (!AccessOf(caller, access).CanRead)
+                return ManagementReadResult<LogRulesPreviewDto>.Fail(ManagementReadOutcome.Forbidden, message: NotAdminMessage);
+
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            var errors = new ProductLogsDtoMapper.Errors();
+            var pasted = request?.Lines ?? [];
+            var fromStore = request?.FromStore == true;
+
+            if (fromStore && pasted.Count > 0)
+                errors.Add("lines", "Either lines or fromStore, not both.");
+            else if (!fromStore && pasted.Count == 0)
+                errors.Add("lines", "At least one line, or fromStore.");
+            else if (pasted.Count > MaxPreviewLines)
+                errors.Add("lines", $"At most {MaxPreviewLines} lines.");
+            else
+                for (var i = 0; i < pasted.Count; i++)
+                    CheckPreviewLine(pasted[i], $"lines[{i}]", errors);
+
+            var draft = request?.Rules is { } rules ? ProductLogsDtoMapper.ToModel(rules, errors) : null;
+
+            if (errors.Any)
+                return ManagementReadResult<LogRulesPreviewDto>.Fail(ManagementReadOutcome.ValidationFailed, errors.ToDictionary());
+
+            var set = _model.GetPreviewRules(name, draft);
+
+            if (set.Outcome != ProductLogsOutcome.Ok)
+                return ToRead(set, _ => (LogRulesPreviewDto)null);
+
+            IReadOnlyList<LogPreviewInput> inputs;
+            LogPreviewStoreDto store = null;
+
+            if (fromStore)
+            {
+                var read = _previewReader is null
+                    ? new LogPreviewStoreRead(LogPreviewStoreStatus.Off, [], 0, [])
+                    : await _previewReader.ReadAsync(_model.GetReadableNames(set.Value.Products), token);
+
+                inputs = read.Lines;
+                store = new LogPreviewStoreDto
+                {
+                    Status = JsonNamingPolicy.CamelCase.ConvertName(read.Status.ToString()),
+                    WindowHours = (int)LogPreviewStoreReader.Window.TotalHours,
+                    Skipped = read.Skipped,
+                    Failures = read.Failures,
+                };
+            }
+            else
+                inputs = [.. pasted.Select(l => new LogPreviewInput { Message = l.Message, Application = l.Application, Log = l.Log })];
+
+            var preview = new LogRulePreview(set.Value.Rules, name, new LogVrlOptions { DefaultClass = _store.DefaultClass }, set.Value.DraftMaskingFrom,
+                draftRules: draft is not null);
+            var lines = new List<LogPreviewLineDto>(inputs.Count);
+
+            foreach (var input in inputs)
+            {
+                if (started.Elapsed > PreviewDeadline)
+                    break;
+
+                token.ThrowIfCancellationRequested();
+                lines.Add(PreviewLineDto(input, preview.Run(input)));
+            }
+
+            _model.JournalRulesPreview(name, fromStore ? "from the store" : "pasted", lines.Count, ChangeSetRecorder.InitiatorOf(caller, _users));
+
+            return ManagementReadResult<LogRulesPreviewDto>.Ok(new LogRulesPreviewDto
+            {
+                Engine = LogRulePreview.Engine,
+                Approximate = true,
+                ProductType = name,
+                Source = fromStore ? "store" : "lines",
+                Lines = lines,
+                RuleProblems = [.. preview.Problems.Select(p => new LogPreviewRuleProblemDto
+                {
+                    Kind = p.Kind,
+                    Scope = ScopeName(p.Scope),
+                    Id = p.Id,
+                    Problem = p.Problem,
+                })],
+                NotPreviewed = inputs.Count - lines.Count,
+                Store = store,
+            });
+        }
+
+        // The messages name the limit only, never the line.
+        private static void CheckPreviewLine(LogPreviewLineRequestDto line, string key, ProductLogsDtoMapper.Errors errors)
+        {
+            if (line is null)
+            {
+                errors.Add(key, "A line is required.");
+                return;
+            }
+
+            if (line.Message is null)
+                errors.Add($"{key}.message", "A message is required.");
+            else if (System.Text.Encoding.UTF8.GetByteCount(line.Message) > MaxPreviewLineBytes)
+                errors.Add($"{key}.message", $"At most {MaxPreviewLineBytes} bytes (UTF-8).");
+
+            if (line.Application is { Length: > MaxPreviewFieldChars })
+                errors.Add($"{key}.application", $"At most {MaxPreviewFieldChars} characters.");
+
+            if (line.Log is { Length: > MaxPreviewFieldChars })
+                errors.Add($"{key}.log", $"At most {MaxPreviewFieldChars} characters.");
+        }
+
+        private static LogPreviewLineDto PreviewLineDto(LogPreviewInput input, LogPreviewLine line) => new()
+        {
+            Application = input.Application,
+            Log = input.Log,
+            Product = input.Product,
+            Host = input.Host,
+            Message = line.Message,
+            Fields = Vrl.ToJsonObject(line.Fields ?? new Dictionary<string, object>()),
+            Rules = [.. line.Rules.Select(r => new LogPreviewRuleHitDto { Kind = r.Kind, Scope = ScopeName(r.Scope), Id = r.Id, Count = r.Count })],
+            RuleFailed = line.RuleFailed,
+            MaskingFailed = line.MaskingFailed,
+            Dropped = line.Dropped,
+            Class = line.Class,
+            Redactions = line.Redactions,
+            Notes = line.Notes,
+        };
+
+        private static string ScopeName(LogPreviewScope scope) => JsonNamingPolicy.CamelCase.ConvertName(scope.ToString());
 
 
         // === Log-based sensors of a product type (#2041) ===

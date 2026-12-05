@@ -83,6 +83,13 @@ namespace HSMServer.Core.ProductLogs
 
 
     /// <summary>
+    /// The rules a preview of a type runs (#2043): the masking of all types and the type with the draft in it, the index of
+    /// the type's first masking rule that comes from the draft, and the type's products (whose lines a preview may read).
+    /// </summary>
+    public sealed record LogPreviewRules(LogRuleSet Rules, int DraftMaskingFrom, IReadOnlyList<Guid> Products);
+
+
+    /// <summary>
     /// The log model of products (#2037, ADR-0026): the product type and log names of each root product, the log sources of
     /// products and product types, the parsing, masking and class rules of each type, the masking rules of all types and
     /// the tenant of each folder. Kept in memory, stored in rows of its own (see <see cref="ProductLogsEntity"/>), changed
@@ -1180,6 +1187,67 @@ namespace HSMServer.Core.ProductLogs
                 return ProductLogsResult<LogRuleSet>.Ok(new LogRuleSet(_globalMasking, type is null ? [] : [type]));
             }
         }
+
+        /// <summary>
+        /// The rules a preview of a type runs (#2043): the masking of all types and the type's saved masking always (a draft
+        /// can add masking, never take the masking in force away from what the preview shows), then the draft's masking rules
+        /// that are not among the saved ones; the draft's parsing rules, class routes and default class instead of the saved
+        /// ones. Null draft: the saved rules. The draft is checked as a save would check it (Invalid); a conflict while the
+        /// masking of all types or the type cannot be read, since a preview without them could show what they mask.
+        /// </summary>
+        public ProductLogsResult<LogPreviewRules> GetPreviewRules(string name, LogTypeRules draft)
+        {
+            if (draft is not null)
+            {
+                var errors = new ProductLogsValidator.Errors();
+                draft = WithRuleIds(draft);
+                ProductLogsValidator.CheckRules(draft, _store.StorageClasses, errors);
+
+                if (errors.Any)
+                    return ProductLogsResult<LogPreviewRules>.Invalid(errors.ToDictionary());
+            }
+
+            lock (_lock)
+            {
+                if (name is not null && _unreadableRows.Contains(TypeRowKey(name)))
+                    return ProductLogsResult<LogPreviewRules>.Conflict(UnreadableMessage(TypeRowKey(name)));
+
+                if (_unreadableRows.Contains(LogSettingsRowKey))
+                    return ProductLogsResult<LogPreviewRules>.Conflict(UnreadableMessage(LogSettingsRowKey));
+
+                if (name is null || !_types.TryGetValue(name, out var current))
+                    return ProductLogsResult<LogPreviewRules>.NotFound();
+
+                var saved = current.MaskingRules ?? [];
+                var type = draft is null ? current : current with
+                {
+                    MaskingRules = [.. saved, .. draft.MaskingRules.Where(r => !saved.Any(s => SameMasking(s, r)))],
+                    ParsingRules = draft.ParsingRules,
+                    ClassRoutes = draft.ClassRoutes,
+                    DefaultClass = draft.DefaultClass,
+                };
+
+                var products = _products.Values.Where(p => p.OrphanedAt is null && p.ProductType == name).Select(p => p.ProductId).ToList();
+
+                return ProductLogsResult<LogPreviewRules>.Ok(new LogPreviewRules(new LogRuleSet(_globalMasking, [type]), saved.Count, products));
+            }
+        }
+
+        /// <summary>
+        /// Journals a preview of a type's rules (#2043): a read, on file because an administrator may have read lines from the
+        /// store with it (ADR-0026 point 4 as amended by D1). Where the lines came from and how many, never a line.
+        /// </summary>
+        public const string RulesPreviewJournalProperty = "Rules preview";
+
+        public void JournalRulesPreview(string name, string source, int lines, InitiatorInfo initiator)
+        {
+            lock (_lock)
+                Journal(TypeEntityId(name), null, $"product type {name}", initiator, [new(RulesPreviewJournalProperty, "", $"{lines} line(s) {source}")]);
+        }
+
+        private static bool SameMasking(LogMaskingRule a, LogMaskingRule b) =>
+            a is not null && b is not null && a.Id == b.Id && a.Kind == b.Kind && a.Pattern == b.Pattern && a.Replacement == b.Replacement
+            && (a.Tags ?? []).SequenceEqual(b.Tags ?? []) && (a.Keys ?? []).SequenceEqual(b.Keys ?? [], StringComparer.Ordinal);
 
         /// <summary>
         /// What the host configuration of the product's agents is composed from (step 3): its name, type, folder tenant,

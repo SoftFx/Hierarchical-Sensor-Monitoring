@@ -1,5 +1,6 @@
 using HSMServer.ServerConfiguration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Protocol;
 
 namespace HSMServer.Mcp
@@ -11,12 +12,19 @@ namespace HSMServer.Mcp
     // HsmMcpServerRegistrationTests).
     public static class HsmMcpServiceCollectionExtensions
     {
+        public const string McpLogCategory = "ModelContextProtocol";
+
         public static IServiceCollection AddHsmMcpServer(this IServiceCollection services)
         {
             // The tools resolve the caller through the ambient HTTP context
             // (McpToolContext), which holds only while every tools/call executes
             // INLINE within its POST — see the stateless pin below.
             services.AddHttpContextAccessor();
+
+            // The SDK writes whole JSON-RPC messages (tool arguments and results: a rules preview's lines among them, #2043)
+            // through its "...Sensitive" log variants whenever its logger is enabled at Trace, at any level the variant has.
+            // Information and above only: its logger is then never enabled at Trace, and it writes the variants without them.
+            services.AddLogging(logging => logging.AddFilter(McpLogCategory, LogLevel.Information));
 
             return services.AddMcpServer(options =>
                 {

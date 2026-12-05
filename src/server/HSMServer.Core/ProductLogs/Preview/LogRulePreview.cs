@@ -8,7 +8,7 @@ using HSMServer.Core.ProductLogs.Vrl;
 
 namespace HSMServer.Core.ProductLogs.Preview
 {
-    /// <summary>Where a masking rule of a preview comes from: the rules of all types, the type's saved ones, or the draft.</summary>
+    /// <summary>Where a rule of a preview comes from: the masking of all types, the type's saved rules, or the draft.</summary>
     public enum LogPreviewScope : byte
     {
         All = 0,
@@ -110,15 +110,18 @@ namespace HSMServer.Core.ProductLogs.Preview
         private readonly LogProductType _type;
         private readonly string _typeName;
         private readonly Credentials _credentials;
+        private readonly LogPreviewScope _rulesScope;
 
 
         /// <param name="rules">The masking of all types and the type (with its masking: the saved rules, then the draft's).</param>
         /// <param name="typeName">The type the lines are of.</param>
         /// <param name="draftMaskingFrom">The index of the type's first masking rule that comes from the draft.</param>
         /// <param name="redactCredentials">Whether the credentials check redacts what still looks like a credential.</param>
+        /// <param name="draftRules">Whether the type's parsing rules and class routes come from a draft (their scope in the answer).</param>
         public LogRulePreview(LogRuleSet rules, string typeName, LogVrlOptions options = null, int draftMaskingFrom = int.MaxValue,
-            bool redactCredentials = true, TimeSpan? matchTimeout = null)
+            bool redactCredentials = true, TimeSpan? matchTimeout = null, bool draftRules = false)
         {
+            _rulesScope = draftRules ? LogPreviewScope.Draft : LogPreviewScope.Type;
             ArgumentNullException.ThrowIfNull(rules);
 
             _options = options ?? new LogVrlOptions();
@@ -146,8 +149,8 @@ namespace HSMServer.Core.ProductLogs.Preview
 
                 foreach (var route in _type.ClassRoutes)
                 {
-                    var app = Glob(route.Application, ClassRouteKind, LogPreviewScope.Type, route.Class);
-                    var log = Glob(route.Log, ClassRouteKind, LogPreviewScope.Type, route.Class);
+                    var app = Glob(route.Application, ClassRouteKind, _rulesScope, route.Class);
+                    var log = Glob(route.Log, ClassRouteKind, _rulesScope, route.Class);
 
                     _routes.Add((app, log, route.Class));
                 }
@@ -253,7 +256,7 @@ namespace HSMServer.Core.ProductLogs.Preview
                     if (!Matches(rule.App, line, "application", notes) || !Matches(rule.LogGlob, line, "log", notes))
                         continue;
 
-                    hits.Add(new LogPreviewRuleHit(ParsingKind, LogPreviewScope.Type, rule.Rule.Id, 1));
+                    hits.Add(new LogPreviewRuleHit(ParsingKind, _rulesScope, rule.Rule.Id, 1));
 
                     if (!RunRule(rule, line, notes))
                     {
@@ -550,8 +553,8 @@ namespace HSMServer.Core.ProductLogs.Preview
             var parsing = new Parsing
             {
                 Rule = rule,
-                App = Glob(rule.Application, ParsingKind, LogPreviewScope.Type, rule.Id),
-                LogGlob = Glob(rule.Log, ParsingKind, LogPreviewScope.Type, rule.Id),
+                App = Glob(rule.Application, ParsingKind, _rulesScope, rule.Id),
+                LogGlob = Glob(rule.Log, ParsingKind, _rulesScope, rule.Id),
                 Tracks = (rule.Steps ?? []).SelectMany(ProductLogsValidator.ReadsOf).Any(r => !IsLineField(r.Field)),
                 Reserved = [.. ProductLogsValidator.ReservedFields
                     .Concat([_options.MessageField, _options.TimeField, _options.FailureField, _options.MaskingFailedField])
@@ -582,7 +585,7 @@ namespace HSMServer.Core.ProductLogs.Preview
             if (problem is not null)
             {
                 parsing.Problem = problem;
-                _problems.Add(new LogPreviewRuleProblem(ParsingKind, LogPreviewScope.Type, rule.Id, problem));
+                _problems.Add(new LogPreviewRuleProblem(ParsingKind, _rulesScope, rule.Id, problem));
             }
 
             return parsing;

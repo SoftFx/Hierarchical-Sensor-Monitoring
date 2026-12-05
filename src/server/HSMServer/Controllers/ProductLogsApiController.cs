@@ -324,6 +324,28 @@ namespace HSMServer.Controllers
         public IActionResult SetLogProductTypeRules(string name, [FromBody] SetLogProductTypeRulesRequestDto request) =>
             _service.SetProductTypeRules(name, request, User).ToActionResult();
 
+        /// <summary>
+        /// Previews a product type's rules (#2043): what a host would make of lines with them. Pass the draft as rules (the
+        /// shape of PUT .../rules; null previews the saved ones) and either up to 50 lines (message at most 32 KB, application,
+        /// log) or fromStore: true for the most recent lines (at most 50, of the last 24 hours) of the type's products, read
+        /// with each class's read login. The masking in force always runs first; the draft's masking rules run after it. Per
+        /// line the answer has the masked message (never the line as sent), the fields the rules produced, the rules that
+        /// fired, ruleFailed, maskingFailed, dropped and the storage class. Computed in .NET by mirroring the host's VRL
+        /// (engine "dotnet", approximate: true); a rule it cannot evaluate as Vector would is listed in ruleProblems. Nothing
+        /// is stored, cached or logged; the preview is journaled without its lines. Administrators only.
+        /// </summary>
+        [HttpPost("logProductTypes/{name}/rules/preview")]
+        [ProducesResponseType(typeof(LogRulesPreviewDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status503ServiceUnavailable)]
+        public async Task<IActionResult> PreviewLogProductTypeRules(string name, [FromBody] PreviewLogProductTypeRulesRequestDto request,
+            CancellationToken token) =>
+            (await _service.PreviewProductTypeRulesAsync(name, request, User, token)).ToActionResult();
+
         /// <summary>The log-based sensors of a product type (#2041), with their revision. Administrators only.</summary>
         [HttpGet("logProductTypes/{name}/sensors")]
         [ProducesResponseType(typeof(LogTypeSensorsDto), StatusCodes.Status200OK)]

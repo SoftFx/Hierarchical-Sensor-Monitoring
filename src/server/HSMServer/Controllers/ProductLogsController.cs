@@ -173,5 +173,13 @@ namespace HSMServer.Controllers
         [ValidateAntiForgeryToken]
         public async Task<IActionResult> SetProductTypeQueries(string name, [FromBody] SetLogProductTypeQueriesRequestDto request, CancellationToken token) =>
             (await _service.SetProductTypeQueriesAsync(name, request, CurrentUser, token, Access)).ToActionResult();
+
+
+        // === The rules preview (step 8.5): a read sent as a POST (the draft and the lines are its body) ===
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> PreviewProductTypeRules(string name, [FromBody] PreviewLogProductTypeRulesRequestDto request, CancellationToken token) =>
+            (await _service.PreviewProductTypeRulesAsync(name, request, CurrentUser, token, Access)).ToActionResult();
     }
 }

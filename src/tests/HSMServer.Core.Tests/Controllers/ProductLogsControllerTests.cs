@@ -663,6 +663,8 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.UpdateProductType), true, c => c.UpdateProductType(type, new UpdateLogProductTypeRequestDto { Description = "changed" })),
             new(nameof(ProductLogsController.SetProductTypeSources), true, c => c.SetProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [] })),
             new(nameof(ProductLogsController.SetProductTypeRules), true, c => c.SetProductTypeRules(type, new SetLogProductTypeRulesRequestDto())),
+            new(nameof(ProductLogsController.PreviewProductTypeRules), false, c => c.PreviewProductTypeRules(type,
+                new PreviewLogProductTypeRulesRequestDto { Lines = [new LogPreviewLineRequestDto { Message = "a line" }] }, CancellationToken.None).GetAwaiter().GetResult()),
             new(nameof(ProductLogsController.SetMaskingRules), true, c => c.SetMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [] })),
             new(nameof(ProductLogsController.SetProductTypeSensors), true, c => c.SetProductTypeSensors(type,
                 new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, CancellationToken.None).GetAwaiter().GetResult()),
