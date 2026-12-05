@@ -180,6 +180,17 @@ impl CheckpointIndex {
         }
     }
 
+    /// Add another data directory's index (a source with a `data_dir` of its own).
+    pub fn merge(&mut self, other: CheckpointIndex) {
+        for (checksum, positions) in other.by_checksum {
+            self.by_checksum
+                .entry(checksum)
+                .or_default()
+                .extend(positions);
+        }
+        self.sources.extend(other.sources);
+    }
+
     /// Every position kept for a file with this checksum, in source order. The deletion rule
     /// needs exactly one.
     pub fn positions(&self, checksum: u64) -> &[SourcePosition] {

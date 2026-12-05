@@ -1,18 +1,48 @@
-//! Product logs on the host (epic #2034, step 5 #2040): the parts of the bundled Vector the agent
-//! depends on.
+//! Product logs on the host (epic #2034, step 5 #2040): the root helper of the HSM Linux probe that
+//! runs the bundled Vector.
 //!
-//! Vector reads and ships the log files; the agent deletes a file only once Vector's read position
-//! for it equals its size, and only after the period the server keeps it (ADR-0026, points 11 and
-//! 12). Vector keeps those positions in an internal file and keys them by a fingerprint of the
-//! file's first line, so the agent recomputes the fingerprint and reads that file itself. Both are
-//! Vector internals: the version is pinned (`src/vector/vector.pin`), and the test
-//! `tests/bundled_vector.rs`, which `packaging/build-deb.sh` runs against the binary it packages,
-//! checks this crate against what that Vector writes (point 11).
+//! Vector reads and ships the log files straight to the log store; HSM only configures it
+//! (ADR-0026). This crate is the agent's side of that:
 //!
-//! * [`fingerprint`] — Vector's `first_lines_checksum` of a file (CRC-64/ECMA-182);
-//! * [`checkpoints`] — `<data_dir>/<source id>/checkpoints.json`, read and indexed by fingerprint.
+//! * [`fingerprint`] and [`checkpoints`] — the two Vector internals the agent depends on: the file
+//!   fingerprint (CRC-64/ECMA-182 of the first lines) and the file that keeps Vector's read
+//!   position per fingerprint. The version is pinned (`src/vector/vector.pin`) and the tests that
+//!   `packaging/build-deb.sh` runs against the binary it packages check both against what that
+//!   Vector writes (point 13);
+//! * [`topology`] — what the agent reads of the configuration in effect;
+//! * `files` — the log files the sources follow, their fingerprints and read positions;
+//! * `writers` — which files a process holds open for writing (`/proc`);
+//! * `deletion` — the deletion rule of points 11 and 12 and its safe delete;
+//! * [`host_config`] — the host configuration the helper applies (its input from the probe);
+//! * `secrets` — the log store's write logins in Vector's `file` secret backend;
+//! * `apply` — base file, staging, `vector validate`, the move into place, the reload check and
+//!   the restart when a reload does not complete (point 15);
+//! * `service` and `metrics` — `hsm-vector.service` through systemd, and Vector's internal
+//!   metrics on loopback;
+//! * [`status`] — what the helper reports to the probe, which posts it as sensors;
+//! * `helper` — one pass of the helper (`src/main.rs` runs it every 30 s).
 //!
-//! The deletion rule and the root helper that applies it are later parts of #2040.
+//! The probe itself uses only [`status`] and builds this crate without the `helper` feature.
 
 pub mod checkpoints;
 pub mod fingerprint;
+pub mod host_config;
+pub mod status;
+pub mod topology;
+
+#[cfg(all(target_os = "linux", feature = "helper"))]
+pub mod apply;
+#[cfg(all(target_os = "linux", feature = "helper"))]
+pub mod deletion;
+#[cfg(all(target_os = "linux", feature = "helper"))]
+pub mod files;
+#[cfg(all(target_os = "linux", feature = "helper"))]
+pub mod helper;
+#[cfg(feature = "helper")]
+pub mod metrics;
+#[cfg(target_os = "linux")]
+pub mod secrets;
+#[cfg(target_os = "linux")]
+pub mod service;
+#[cfg(target_os = "linux")]
+pub mod writers;
