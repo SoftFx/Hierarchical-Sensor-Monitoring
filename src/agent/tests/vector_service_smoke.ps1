@@ -119,12 +119,52 @@ $base = @{
     sinks    = @{ smoke_out = @{ type = 'blackhole'; inputs = @('smoke_internal') } }
 } | ConvertTo-Json -Depth 5
 [IO.File]::WriteAllText((Join-Path $config '00-smoke.json'), $base)
-Start-Service -Name $service
-Wait-State 'Running'
-Start-Sleep -Seconds 5
-if ((Get-State) -ne 'Running') {
-    Get-WinEvent -LogName System -MaxEvents 10 | Format-List TimeCreated, ProviderName, Message | Out-String | Write-Host
-    throw "$service stopped by itself"
+
+# Why HsmVector did not start: its configuration, every folder on the way to what it reads and
+# writes, the SCM's events, and Vector's own output, run as NT SERVICE\HsmVector through a cmd.exe
+# wrapper (the SCM gives up on the wrapper after 30 s; Vector has printed by then).
+function Show-StartDiagnostics() {
+    Write-Host '--- diagnostics: HsmVector did not start ---'
+    foreach ($q in 'qc', 'qprivs', 'qsidtype', 'queryex') { sc.exe $q $service | Out-String | Write-Host }
+    $paths = @()
+    $p = Join-Path $installed 'bin\vector.exe'
+    while ($p) { $paths += $p; $p = Split-Path -Parent $p }
+    $paths += @($config, (Join-Path $config '00-smoke.json'), $data)
+    foreach ($path in $paths) { icacls $path 2>&1 | Out-String | Write-Host }
+    Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 7000, 7009, 7023, 7024, 7034, 7038, 7041; StartTime = (Get-Date).AddMinutes(-15) } -ErrorAction SilentlyContinue |
+        Format-List TimeCreated, Id, Message | Out-String | Write-Host
+    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 1, 2; StartTime = (Get-Date).AddMinutes(-15) } -ErrorAction SilentlyContinue |
+        Format-List TimeCreated, Id, ProviderName, Message | Out-String | Write-Host
+
+    $console = Join-Path $data 'vector-console.log'
+    $exe = Join-Path $installed 'bin\vector.exe'
+    $wrapped = "`"$env:SystemRoot\System32\cmd.exe`" /c `"`"$exe`" --config-dir `"$config`" --threads 2 > `"$console`" 2>&1`""
+    sc.exe config $service binPath= $wrapped | Out-String | Write-Host
+    sc.exe start $service | Out-String | Write-Host
+    Start-Sleep -Seconds 15
+    Write-Host "--- Vector's own output as NT SERVICE\HsmVector ($console) ---"
+    if (Test-Path $console) { Get-Content -LiteralPath $console -Raw | Write-Host } else { Write-Host '(no output file: cmd.exe could not write data\ or did not run)' }
+    Get-Process -Name vector -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+
+    Write-Host '--- the same registration as LocalSystem, for comparison ---'
+    $original = "`"$exe`" --config-dir `"$config`" --watch-config --threads 2"
+    sc.exe config $service binPath= $original obj= LocalSystem | Out-String | Write-Host
+    try { Start-Service -Name $service; Start-Sleep -Seconds 3; Write-Host "as LocalSystem: $(Get-State)" }
+    catch { Write-Host "as LocalSystem it does not start either: $($_.Exception.Message)" }
+    Stop-Service -Name $service -Force -ErrorAction SilentlyContinue
+}
+
+try {
+    Start-Service -Name $service
+    Wait-State 'Running'
+    Start-Sleep -Seconds 5
+    if ((Get-State) -ne 'Running') { throw "$service stopped by itself" }
+}
+catch {
+    $failure = $_.Exception.Message
+    Show-StartDiagnostics
+    throw "$service did not run as NT SERVICE\HsmVector: $failure"
 }
 $marker = Join-Path $data 'smoke-marker.txt'
 Set-Content -Path $marker -Value 'kept across the update and the uninstall'
