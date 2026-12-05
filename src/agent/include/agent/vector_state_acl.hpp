@@ -79,9 +79,10 @@ namespace hsm::agent::vector
     /// `HSM\logs`, the conventional root of product logs (vector_acl.hpp, `LogsRootSddl`): created with
     /// its security when missing, else its own DACL and owner set again (nothing below it is touched).
     /// A reparse point, a file or a folder owned by anyone but the granted principals is refused. With
-    /// `how.grant_vector` false (the uninstall) a missing folder is not created, and the inherited copies
-    /// of HsmVector's ACE are removed from what is below, through handles that follow no link; an entry
-    /// that cannot be changed is named in `log` and left as it is.
+    /// `how.grant_vector` false (the uninstall) a missing folder is not created and only the root's DACL
+    /// loses HsmVector's ACEs: what is below belongs to the accounts that created it and is never walked
+    /// (a walk by name could be redirected by a junction swapped in between two steps). The inherited
+    /// copies left below name the SID of a deleted service, which no process holds; `log` says so.
     bool SecureProductLogsRoot(const std::filesystem::path& logs_dir, const StateHardening& how,
                                std::vector<std::string>& log, std::string& error);
 

@@ -737,106 +737,6 @@ namespace hsm::agent::vector
             return true;
         }
 
-        // The DACL of `handle` without the inherited ACEs of `sid`; false with nothing to do.
-        bool WithoutInheritedAcesOf(HANDLE handle, PSID sid, std::vector<BYTE>& acl, SECURITY_DESCRIPTOR_CONTROL& control,
-                                    DWORD& code)
-        {
-            code = ERROR_SUCCESS;
-            DWORD needed = 0;
-            GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, nullptr, 0, &needed);
-            std::vector<BYTE> buffer(needed > 0 ? needed : sizeof(SECURITY_DESCRIPTOR));
-            BOOL present = FALSE;
-            BOOL defaulted = FALSE;
-            PACL dacl = nullptr;
-            DWORD revision = 0;
-            if (!GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, buffer.data(), static_cast<DWORD>(buffer.size()),
-                    &needed) ||
-                !GetSecurityDescriptorDacl(buffer.data(), &present, &dacl, &defaulted) ||
-                !GetSecurityDescriptorControl(buffer.data(), &control, &revision))
-            {
-                code = GetLastError();
-                return false;
-            }
-            if (!present || dacl == nullptr)
-                return false;
-            acl.assign(dacl->AclSize, 0);
-            auto* out = reinterpret_cast<PACL>(acl.data());
-            if (!InitializeAcl(out, static_cast<DWORD>(acl.size()), ACL_REVISION))
-            {
-                code = GetLastError();
-                return false;
-            }
-            bool changed = false;
-            for (DWORD i = 0; i < dacl->AceCount; ++i)
-            {
-                void* raw = nullptr;
-                if (!GetAce(dacl, i, &raw))
-                    continue;
-                const auto* header = static_cast<const ACE_HEADER*>(raw);
-                if ((header->AceFlags & INHERITED_ACE) != 0 &&
-                    (header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_DENIED_ACE_TYPE) &&
-                    EqualSid(&static_cast<ACCESS_ALLOWED_ACE*>(raw)->SidStart, sid))
-                {
-                    changed = true;
-                    continue;
-                }
-                if (!AddAce(out, ACL_REVISION, MAXDWORD, raw, header->AceSize))
-                {
-                    code = GetLastError();
-                    return false;
-                }
-            }
-            return changed;
-        }
-
-        // The inherited copies of Vector's ACE removed from everything below `dir` (the uninstall's
-        // HSM\logs). Explicit ACEs, owners and links are left alone; what cannot be changed is logged.
-        void StripInheritedVectorAces(Context& ctx, const fs::path& dir, std::vector<std::string>& log)
-        {
-            std::vector<std::wstring> names;
-            std::string error;
-            if (!List(dir, names, error))
-            {
-                log.push_back(error);
-                return;
-            }
-            for (const auto& name : names)
-            {
-                const fs::path path = dir / name;
-                FileHandle handle;
-                const Opened opened = OpenChild(ctx, path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, handle, error);
-                if (opened == Opened::Gone)
-                    continue;
-                if (opened == Opened::Failed)
-                {
-                    log.push_back(error + "; HsmVector's inherited read access is left on it");
-                    continue;
-                }
-                BY_HANDLE_FILE_INFORMATION file{};
-                if (!GetFileInformationByHandle(handle.h, &file) || (file.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-                    continue; // a link: nothing behind it is changed
-                std::vector<BYTE> acl;
-                SECURITY_DESCRIPTOR_CONTROL control = 0;
-                DWORD code = ERROR_SUCCESS;
-                if (WithoutInheritedAcesOf(handle.h, ctx.vector, acl, control, code))
-                {
-                    SECURITY_DESCRIPTOR sd{};
-                    if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ||
-                        !SetSecurityDescriptorDacl(&sd, TRUE, reinterpret_cast<PACL>(acl.data()), FALSE) ||
-                        !SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED,
-                            control & (SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED)) ||
-                        !SetKernelObjectSecurity(handle.h, DACL_SECURITY_INFORMATION, &sd))
-                        code = GetLastError();
-                }
-                if (code != ERROR_SUCCESS)
-                    log.push_back(Failed(path, "removing HsmVector's inherited ACE", code));
-                const bool is_dir = (file.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                handle.Close();
-                if (is_dir)
-                    StripInheritedVectorAces(ctx, path, log);
-            }
-        }
-
         bool SecureLogsRoot(Context& ctx, const fs::path& logs_dir, std::vector<std::string>& log, std::string& error)
         {
             FileHandle handle;
@@ -853,11 +753,16 @@ namespace hsm::agent::vector
                     return true;
                 return CreateSecured(logs_dir, ctx.logs, error);
             }
+            // Only the root, through a handle that follows no link: what is below belongs to the accounts
+            // that created it, and any walk by name there could be redirected by a junction swapped in
+            // between two steps. The uninstall leaves the inherited copies of Vector's ACE below: they
+            // name the SID of a deleted service, which no process holds any more (only a service of that
+            // name, which an administrator would have to register, runs with it).
             if (!CheckTopDirectory(ctx, logs_dir, handle.h, error) || !Apply(logs_dir, handle.h, ctx.logs, error))
                 return false;
-            handle.Close();
             if (!ctx.how.grant_vector)
-                StripInheritedVectorAces(ctx, logs_dir, log);
+                log.push_back("HsmVector's ACEs taken off " + Utf8(logs_dir) +
+                              "; the copies the folders below inherited are left (inert once the service is deleted)");
             return true;
         }
 

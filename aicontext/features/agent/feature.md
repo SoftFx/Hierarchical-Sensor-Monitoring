@@ -615,6 +615,8 @@ O:BA D:PAI (D;;0x4;;;VS) (A;OICI;FA;;;SY) (A;OICI;FA;;;BA) (A;;0x1200ad;;;AU) (A
 - `(A;OICI;0x1200a9;;;VS)`: Vector reads everything below. `(D;;0x4;;;VS)`: the virtual account is an
   Authenticated User too, and must not create folders it would then own.
 - SYSTEM and Administrators full; deletion of delivered files is the agent's (LocalSystem) job.
+- `--install` sets the root's own DACL only (a handle that follows no link); folders created before
+  keep what they inherited then.
 - Read roots outside this folder are never given an ACL by the agent (an administrator grants
   `NT SERVICE\HsmVector` read where a product logs).
 
@@ -628,9 +630,14 @@ builds and, elevated, with the file itself).
 
 **Uninstall.** The service is deleted; `config`, `shared`, `staging`, `handover`, `metrics` and
 `applied.json` are deleted; `data`, `HSM\logs` and the policy file stay. `VS`'s ACEs are taken back:
-`data` becomes SY + BA only (and what Vector owned there is given to Administrators), the logs root
-loses its `VS` ACEs, and the inherited copies below it are removed through handles that follow no link
-(an entry that cannot be changed is named in the output and left).
+`data` becomes SY + BA only (and what Vector owned there is given to Administrators; walked while no
+process runs as `VS`: the service is stopped and deleted first, and nobody else may write there), and the
+logs root loses its `VS` ACEs through a handle that follows no link. **Nothing below the logs root is
+walked**, at install or uninstall: it belongs to the accounts that created it, and a walk by name could
+be redirected by a junction swapped in between two steps (Codex review of step 4). The inherited copies
+of `VS`'s read ACE left below are inert: they name the SID of a deleted service, which no process holds
+(only a service registered again under that name, by an administrator, would run with it, and the
+install grants it that read anyway); the uninstall's output says so.
 
 **SCM callbacks** (`MakeLogsHost`, for `hsm_logs_open`; not called by `hsm-agent.exe` until step 5):
 `query_state` (a missing service is success with `exists` 0; a pending state counts as running),
@@ -647,7 +654,8 @@ compared as SDDL with the tables above; `ZoneOf`; the service SID; the policy ex
 creates, cannot write another account's folder, Vector cannot create one; fail-first: an inheritable
 `AU` write ACE lets one account write another's file); the zones applied as this account (fresh and in
 place, a Vector grant on `staging` refused, a file in `metrics`' place refused, the uninstall's release);
-the logs root (junction refused) and the policy file (written once, content kept, hard link and folder
+the logs root (junction refused; the release changes the root only: a folder, a file and a junction's
+target below keep their descriptors byte for byte — with the earlier walk this failed) and the policy file (written once, content kept, hard link and folder
 refused); the production entry point refused unelevated (1307); the callbacks against a fake SCM.
 `hsm_agent_vector_tests` (52 cases) adds the account in the spec, the LocalSystem conversion and the
 uninstall's deletions; its elevated case checks the zone descriptors and an HsmVector-owned file
@@ -657,7 +665,7 @@ the folders prepared as this account and `tests/windows_agent_state.rs` run over
 `config` and `shared`, and not under a no-read-up label; the policy file is the defaults and passes
 `policy_file.rs`); elevated, `sc qc` / `qprivs` / `qsidtype`, every descriptor, Vector as its account
 copying a line from `HSM\logs` to `metrics` with a login from `shared`, the write-restricted experiment
-(reported), and the uninstall leaving no `VS` ACE. `tests/vector_service_smoke.ps1` (CI, elevated)
+(reported), and the uninstall leaving no `VS` ACE on `data` and the logs root and nothing below it changed. `tests/vector_service_smoke.ps1` (CI, elevated)
 checks the account, privileges, SID type and zone grants of the real `HsmVector`.
 
 ## Logging

@@ -20,7 +20,8 @@
 #      writes to metrics\ and data\ as its own account.
 #   4. The write-restricted SID experiment (ADR-0026 point 18): reported, never a failure.
 #   5. uninstall: no service, no config\, shared\, staging\, handover\, metrics\, applied.json; data\,
-#      HSM\logs and the policy file stay, and no ACE of the service's SID is left in them.
+#      HSM\logs and the policy file stay, data\ and the HSM\logs root without an ACE of the service's SID,
+#      and what is below HSM\logs untouched (its inherited copies stay: inert once the service is gone).
 param(
     [Parameter(Mandatory = $true)] [string] $Tool,
     [Parameter(Mandatory = $true)] [string] $Vector,
@@ -129,6 +130,7 @@ try {
     $line = 'product logs smoke ' + ('x' * 300)
     Set-Content -LiteralPath (Join-Path $app 'app.log') -Value $line -Encoding ascii
     [IO.File]::WriteAllText((Join-Path $state 'shared\secrets.json'), '{"name": "smoke-out"}')
+    $appBefore = (Get-Acl -LiteralPath $app).GetSecurityDescriptorSddlForm('Access')
     $out = Join-Path $state 'metrics\smoke-out.log'
     $config = @{
         data_dir = (Join-Path $state 'data')
@@ -178,10 +180,11 @@ try {
     foreach ($kept in (Join-Path $state 'data'), $logs, $policy) {
         if (-not (Test-Path $kept)) { throw "the uninstall removed $kept" }
     }
-    foreach ($path in @((Join-Path $state 'data'), $logs, $app, (Join-Path $app 'app.log'))) {
+    foreach ($path in @((Join-Path $state 'data'), $logs)) {
         $sddl = (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm('Access')
         if ($sddl.Contains($sid)) { throw "$path still has an ACE of $Service after the uninstall: $sddl" }
     }
+    if ((Get-Acl -LiteralPath $app).GetSecurityDescriptorSddlForm('Access') -ne $appBefore) { throw "the uninstall walked below HSM\logs" }
     Write-Host "product logs smoke, elevated part: ok"
 }
 finally {

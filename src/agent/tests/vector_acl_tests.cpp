@@ -550,6 +550,7 @@ namespace
         fs::create_directories(logs.parent_path());
         std::vector<std::string> notes;
         std::string error;
+        std::error_code ec_unused;
         Check(vec::SecureProductLogsRoot(logs, as.how, notes, error), "fresh: " + error);
         const std::string expected = Normalize(vec::LogsRootSddl(as.who));
         Check(Sddl(logs) == expected, "fresh: " + Sddl(logs) + " expected " + expected);
@@ -561,18 +562,30 @@ namespace
         Check(vec::SecureProductLogsRoot(logs, as.how, notes, error), "again: " + error);
         Check(Sddl(logs) == expected, "the DACL is set again: " + Sddl(logs));
 
-        // The uninstall.
+        // The uninstall touches the root only: nothing below it is walked (a walk by name could be sent
+        // through a junction swapped in between two steps), so what is below keeps its descriptor, the
+        // inherited copies of Vector's ACE included (inert once the service is deleted).
         Check(_wsystem((L"icacls \"" + (logs / "app" / "app.log").wstring() + L"\" /grant *S-1-5-32-545:R >nul").c_str()) == 0,
               "setup: an application's own explicit ACE");
+        const fs::path outside = base / "outside";
+        fs::create_directories(outside);
+        Check(MakeJunction(logs / "app" / "link", outside), "setup: a junction below the root");
+        const std::string app_before = Sddl(logs / "app");
+        const std::string file_before = Sddl(logs / "app" / "app.log");
+        const std::string outside_before = Sddl(outside);
         vec::StateHardening release = as.how;
         release.grant_vector = false;
+        notes.clear();
         Check(vec::SecureProductLogsRoot(logs, release, notes, error), "released: " + error);
         Check(!Contains(Sddl(logs), kHsmVectorSmokeSid), "the root names Vector no more: " + Sddl(logs));
-        Check(!Contains(Sddl(logs / "app"), kHsmVectorSmokeSid) && !Contains(Sddl(logs / "app" / "app.log"), kHsmVectorSmokeSid),
-              "nor what is below: " + Sddl(logs / "app" / "app.log"));
-        Check(Contains(Sddl(logs / "app" / "app.log"), ";;;BU)"), "the application's own ACE stays: " + Sddl(logs / "app" / "app.log"));
+        Check(Sddl(logs) == Normalize(vec::LogsRootSddl(vec::AclPrincipals{ as.who.owner, as.who.full, "", as.who.users })),
+              "the root is the release descriptor: " + Sddl(logs));
+        Check(Sddl(logs / "app") == app_before, "the folder below is untouched: " + Sddl(logs / "app") + " was " + app_before);
+        Check(Sddl(logs / "app" / "app.log") == file_before, "the file below is untouched: " + Sddl(logs / "app" / "app.log"));
+        Check(Sddl(outside) == outside_before, "the junction's target is untouched");
         Check(ReadFile(logs / "app" / "app.log") == "a line", "the logs stay");
-        Check(notes.empty(), "nothing it could not change");
+        Check(notes.size() == 1 && Contains(notes.front(), "inert"), "one note on the inherited copies left");
+        fs::remove(logs / "app" / "link", ec_unused);
 
         // A release with no HSM\logs creates nothing.
         const fs::path none = base / "none" / "HSM" / "logs";
