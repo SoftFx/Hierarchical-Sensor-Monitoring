@@ -4,6 +4,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
@@ -242,7 +243,6 @@ namespace HSMServer.Core.Tests.ProductLogs
                      "!exists(.hsm_rule_failed)", "!exists(.hsm_masking_failed)", .. conditions]);
 
             RunInVector(rules,
-                Masked("a key spelled with a \\u escape", """{"apiKey":"s-esc","level":"info"}""", "s-esc", ".apiKey == \"***\"", ".level == \"info\""),
                 Masked("a number", """{"password":12345,"level":"info"}""", "12345", ".password == \"***\""),
                 Masked("a boolean and null", """{"password":true,"apiKey":null}""", "true", ".password == \"***\"", ".apiKey == \"***\""),
                 Masked("another case", """{"APIKEY":"s-case"}""", "s-case", ".APIKEY == \"***\""),
@@ -257,6 +257,83 @@ namespace HSMServer.Core.Tests.ProductLogs
                 Test("a parsed logfmt field named by a masking rule of all types is masked",
                     Line("lf", "app", "main", "password=s-lf level=info"), output,
                     ".password == \"***\"", ".level == \"info\""));
+        }
+
+        // A backslash and a 'u', written so that no tool on the way reads them as an escape.
+        private static readonly string U = "\\" + "u";
+
+        // A JSON text written inside a JSON string, escaped as a JSON encoder writes it (\" and \\).
+        private static string Embed(string json) =>
+            JsonSerializer.Serialize(json, new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+
+        // The JSON {"a":{"a":...{secretKey:secret}}} with each level written inside a string of the level above.
+        private static string NestedInStrings(int levels, string secretKey, string secret)
+        {
+            var json = $"{{\"{secretKey}\":\"{secret}\",\"n\":1}}";
+
+            for (var i = 0; i < levels; i++)
+                json = $"{{\"a\":{Embed(json)}}}";
+
+            return json;
+        }
+
+        [VectorFact]
+        public void JsonKeyMasking_ReadsKeysSpelledWithEscapes_AtTheTopAndInJsonWrittenInStrings()
+        {
+            var rules = new LogRuleSet(
+                [new LogMaskingRule { Id = "all", Kind = LogMaskingKind.JsonKeys, Keys = ["password"] }],
+                [
+                    new LogProductType
+                    {
+                        Name = "js",
+                        MaskingRules = [new LogMaskingRule { Id = "own", Kind = LogMaskingKind.JsonKeys, Keys = ["apiKey"] }],
+                        ParsingRules = [new LogParsingRule { Id = "json", Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json }] }],
+                    },
+                ]);
+
+            var output = LogVrlGenerator.ClassOutput(Router(), "standard");
+
+            var top = $"{{\"api{U}004bey\":\"s-top\",\"level\":\"info\"}}";
+            var inner = $"{{\"inner\":{Embed($"{{\"pass{U}0077ord\":\"s-in1\"}}")}}}";
+            var messages = new[] { top, inner, NestedInStrings(2, $"api{U}004bey", "s-in2"), NestedInStrings(3, $"pass{U}0077ord", "s-in3"),
+                                   NestedInStrings(3, "password", "s-in3p") };
+
+            Assert.All(messages[..4], m => Assert.Contains(U + "00", m));
+
+            JsonObject Masked(string name, string message, string secret, params string[] conditions) =>
+                Test(name, Line("js", "app", "main", message), output,
+                    [$"!contains(encode_json(.), {LogVrlGenerator.Str(secret)})", "!exists(.hsm_rule_failed)", "!exists(.hsm_masking_failed)", .. conditions]);
+
+            JsonObject Refused(string name, string message, string secret) =>
+                Test(name, Line("js", "app", "main", message), output,
+                    ".message == \"[masking failed]\"", ".hsm_masking_failed == true", $"!contains(encode_json(.), {LogVrlGenerator.Str(secret)})");
+
+            RunInVector(rules,
+                Masked("a key spelled with a \\u escape", top, "s-top", ".apiKey == \"***\"", ".level == \"info\""),
+                Masked("an escaped key in JSON inside a string", inner, "s-in1"),
+                Masked("an escaped key two strings deep", messages[2], "s-in2"),
+                Masked("an escaped key three strings deep", messages[3], "s-in3"),
+                Masked("a plain key three strings deep", messages[4], "s-in3p"),
+                Refused("an escaped key four strings deep is not stored", NestedInStrings(4, $"pass{U}0077ord", "s-in4"), "s-in4"),
+                Refused("a plain key four strings deep is not stored", NestedInStrings(4, "password", "s-in4p"), "s-in4p"),
+                Refused("an escaped key in text that is not JSON is not stored", $"body={{\"pass{U}0077ord\":\"s-txt\"}}", "s-txt"),
+                Test("text that is not JSON with a \\u that names no key is stored as it is",
+                    Line("js", "app", "main", "open C:\\users\\data"), output,
+                    ".message == \"open C:\\\\users\\\\data\"", "!exists(.hsm_masking_failed)"));
+        }
+
+        [VectorFact]
+        public void ARuleReadsAFieldItProduced_EvenWhenItsValueIsNull()
+        {
+            var rules = TypeWith([],
+                new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json },
+                new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "old", Field = "renamed" },
+                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "copy", Source = "n" });
+
+            RunInVector(rules,
+                Test("a parsed null field is present, as on the line",
+                    Line("tts", "app", "main", """{"old":null,"n":null}"""), LogVrlGenerator.ClassOutput(Router(), "standard"),
+                    "exists(.renamed)", ".renamed == null", "!exists(.old)", "exists(.copy)", ".copy == null", "!exists(.hsm_rule_failed)"));
         }
 
         [VectorFact]

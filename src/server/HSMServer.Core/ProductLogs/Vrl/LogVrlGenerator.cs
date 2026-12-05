@@ -333,17 +333,28 @@ namespace HSMServer.Core.ProductLogs.Vrl
         {
             if (rule.Kind == LogMaskingKind.JsonKeys)
             {
-                // A key spelled with \u escapes is read as written: a message that has one and is JSON is masked in its
-                // canonical form (keys as plain text).
-                vrl.AppendLine($"{indent}if contains(msg, {Str("\\u")}) {{");
+                var patterns = JsonKeyPatterns(rule.Keys);
+
+                // A key spelled with \u escapes, or written in JSON inside a JSON string, is read as written: a JSON
+                // message that has an escape is masked in its canonical form, with the JSON written in its strings
+                // decoded and masked too, down to JsonStringDepth strings deep.
+                vrl.AppendLine($"{indent}if contains(msg, {Str("\\u")}) || contains(msg, {Str("\\\"")}) {{");
                 vrl.AppendLine($"{indent}  hsm_j, hsm_je = parse_json(msg)");
-                vrl.AppendLine($"{indent}  if hsm_je == null && (is_object(hsm_j) || is_array(hsm_j)) {{ msg = encode_json(hsm_j) }}");
+                vrl.AppendLine($"{indent}  if hsm_je == null && (is_object(hsm_j) || is_array(hsm_j)) {{");
+                vrl.AppendLine($"{indent}    hsm_w = {{\"v\": hsm_j}}");
+                AppendJsonStringDecoding(vrl, "hsm_w", 1, patterns.Plain, indent + "    ");
+                vrl.AppendLine($"{indent}    msg = encode_json(hsm_w.v)");
+                vrl.AppendLine($"{indent}  }}");
                 vrl.AppendLine($"{indent}}}");
 
                 AppendJsonKeyMasking(vrl, "msg", rule.Keys, indent);
 
-                // A value nested deeper than the patterns read is not stored: the line goes to the masking-failed marker.
-                vrl.AppendLine($"{indent}if match(msg, {Regex(JsonKeyPatterns(rule.Keys).Residual)}) {{ abort }}");
+                // What the patterns could not mask is not stored (fail closed): a value nested deeper than they read, or
+                // a masked key at any escape depth (\u escapes decoded) whose value is not "***". The line goes to the
+                // masking-failed marker.
+                vrl.AppendLine($"{indent}if match(msg, {Regex(patterns.Residual)}) {{ abort }}");
+                AppendUnmaskedCheck(vrl, "msg", patterns, indent);
+                vrl.AppendLine($"{indent}if hsm_unmasked {{ abort }}");
                 return;
             }
 
@@ -359,6 +370,43 @@ namespace HSMServer.Core.ProductLogs.Vrl
             vrl.AppendLine($"{indent}msg = replace(msg, {Regex(pattern)}, {Str(replacement)})");
         }
 
+        /// <summary>How many strings deep JSON written inside JSON strings is decoded and masked.</summary>
+        public const int JsonStringDepth = 3;
+
+        // Every string of the JSON in holder.v that is itself JSON (an object or an array) becomes its canonical text
+        // with the keys masked, the JSON in its own strings first, down to JsonStringDepth levels.
+        private static void AppendJsonStringDecoding(StringBuilder vrl, string holder, int level, string plain, string indent)
+        {
+            var v = $"hsm_v{level}";
+            var s = $"hsm_s{level}";
+            var w = $"hsm_w{level}";
+            var t = $"hsm_t{level}";
+
+            vrl.AppendLine($"{indent}{holder} = map_values({holder}, recursive: true) -> |{v}| {{");
+            vrl.AppendLine($"{indent}  if is_string({v}) {{");
+            vrl.AppendLine($"{indent}    {s}, hsm_e{level} = parse_json(string!({v}))");
+            vrl.AppendLine($"{indent}    if hsm_e{level} == null && (is_object({s}) || is_array({s})) {{");
+            vrl.AppendLine($"{indent}      {w} = {{\"v\": {s}}}");
+
+            if (level < JsonStringDepth)
+                AppendJsonStringDecoding(vrl, w, level + 1, plain, indent + "      ");
+
+            vrl.AppendLine($"{indent}      {t} = encode_json({w}.v)");
+            vrl.AppendLine($"{indent}      replace({t}, {Regex(plain)}, {Str("${1}\"***\"")})");
+            vrl.AppendLine($"{indent}    }} else {{ {v} }}");
+            vrl.AppendLine($"{indent}  }} else {{ {v} }}");
+            vrl.AppendLine($"{indent}}}");
+        }
+
+        // Sets hsm_unmasked: whether the text, with its \u escapes decoded, still has a masked key (at any escape depth)
+        // whose value is not "***".
+        private static void AppendUnmaskedCheck(StringBuilder vrl, string variable, (string Plain, string Escaped, string Residual, string Safe, string Key, string Hex) patterns, string indent)
+        {
+            vrl.AppendLine($"{indent}hsm_d = decode_percent(replace({variable}, {Regex(patterns.Hex)}, {Str("%$1")}))");
+            vrl.AppendLine($"{indent}hsm_d = replace(hsm_d, {Regex(patterns.Safe)}, \"\")");
+            vrl.AppendLine($"{indent}hsm_unmasked = match(hsm_d, {Regex(patterns.Key)})");
+        }
+
         private static void AppendJsonKeyMasking(StringBuilder vrl, string variable, IEnumerable<string> keys, string indent)
         {
             var patterns = JsonKeyPatterns(keys);
@@ -368,19 +416,42 @@ namespace HSMServer.Core.ProductLogs.Vrl
         }
 
         /// <summary>
+        /// Every regular expression a JSON-key masking rule with these keys compiles on the host, one entry per place
+        /// it is written (the JSON in strings is masked at each of <see cref="JsonStringDepth"/> levels).
+        /// </summary>
+        public static IReadOnlyList<string> JsonKeyMaskingPatterns(IEnumerable<string> keys)
+        {
+            var patterns = JsonKeyPatterns(keys);
+
+            return [.. Enumerable.Repeat(patterns.Plain, 1 + JsonStringDepth), patterns.Escaped, patterns.Residual, patterns.Safe, patterns.Key, patterns.Hex];
+        }
+
+        /// <summary>
+        /// Every regular expression a json, logfmt or key-value parse step compiles on the host to mask the fields it
+        /// produces under these keys (the JSON keys of the masking rules of all types and of its own type).
+        /// </summary>
+        public static IReadOnlyList<string> JsonKeyParsePatterns(IEnumerable<string> keys)
+        {
+            var patterns = JsonKeyPatterns(keys);
+
+            return [patterns.Plain, patterns.Escaped, patterns.Residual, patterns.Safe, patterns.Key, patterns.Hex];
+        }
+
+        /// <summary>
         /// The patterns that mask the value of a JSON key (any case) in JSON text: <c>Plain</c> for a key of the text
         /// itself, <c>Escaped</c> for a key of JSON written inside a JSON string (<c>\"apiKey\":\"x\"</c>). A value is a
         /// string, a number, <c>true</c>, <c>false</c>, <c>null</c>, or an array or object nested at most three deep; it
         /// becomes <c>"***"</c>. <c>Residual</c> finds a masked key still followed by an array or object: one nested
-        /// deeper than the patterns read.
+        /// deeper than the patterns read. <c>Key</c> finds a masked key at any escape depth, <c>Safe</c> one whose value
+        /// is <c>"***"</c>, and <c>Hex</c> a <c>\u00XX</c> escape at any escape depth (decoded before the check).
         /// </summary>
-        internal static (string Plain, string Escaped, string Residual) JsonKeyPatterns(IEnumerable<string> keys)
+        internal static (string Plain, string Escaped, string Residual, string Safe, string Key, string Hex) JsonKeyPatterns(IEnumerable<string> keys)
         {
             var names = "(?i:" + string.Join("|", keys.Select(EscapeRegexLiteral)) + ")";
 
             const string scalar = @"-?[0-9][0-9.eE+\-]*|true|false|null";
             const string nested = @"[\[{](?:[^\[\]{}]|[\[{](?:[^\[\]{}]|[\[{][^\[\]{}]*[\]}])*[\]}])*[\]}]";
-            const string space = @"(?:\s|\\[nrt])*";
+            const string space = @"(?:\s|\\+[nrt])*";
 
             var plain = @"(""" + names + @"""\s*:\s*)(?:""(?:[^""\\]|\\.)*""|" + scalar + "|" + nested + ")";
 
@@ -389,9 +460,15 @@ namespace HSMServer.Core.ProductLogs.Vrl
             var escapedString = @"\\""(?:[^""\\]|\\\\\\\\|\\\\\\""|\\\\[^""\\]|\\[^""\\])*\\""";
             var escaped = @"(\\""" + names + @"\\""" + space + ":" + space + ")(?:" + escapedString + "|" + scalar + "|" + nested + ")";
 
-            var residual = @"\\?""" + names + @"\\?""" + space + ":" + space + @"[\[{]";
+            // A key at any escape depth: JSON in a string in a string... quotes its keys with ever more backslashes.
+            var key = @"\\*""" + names + @"\\*""" + space + ":" + space;
+            var residual = key + @"[\[{]";
+            var safe = key + @"\\*""\*\*\*\\*""";
 
-            return (plain, escaped, residual);
+            // A \u escape of an ASCII character at any escape depth, as a percent escape.
+            const string hex = @"\\+u00([0-9a-fA-F]{2})";
+
+            return (plain, escaped, residual, safe, key, hex);
         }
 
         private static void AppendStep(StringBuilder vrl, LogRuleStep step, string ruleId, IReadOnlyList<string> maskedKeys, RuleScope scope,
@@ -443,8 +520,9 @@ namespace HSMServer.Core.ProductLogs.Vrl
                             // Fields the patterns cannot mask are not merged: the rule fails on the line.
                             vrl.AppendLine($"{indent}  hsm_mt = encode_json(hsm_o)");
                             AppendJsonKeyMasking(vrl, "hsm_mt", maskedKeys, indent + "  ");
+                            AppendUnmaskedCheck(vrl, "hsm_mt", JsonKeyPatterns(maskedKeys), indent + "  ");
                             vrl.AppendLine($"{indent}  hsm_m, hsm_me = parse_json(hsm_mt)");
-                            vrl.AppendLine($"{indent}  if hsm_me == null && is_object(hsm_m) && !match(hsm_mt, {Regex(JsonKeyPatterns(maskedKeys).Residual)}) {{");
+                            vrl.AppendLine($"{indent}  if hsm_me == null && is_object(hsm_m) && !hsm_unmasked && !match(hsm_mt, {Regex(JsonKeyPatterns(maskedKeys).Residual)}) {{");
                             vrl.AppendLine($"{indent}    hsm_x = object(hsm_m) ?? {{}}");
                             vrl.AppendLine($"{indent}    . = merge(., hsm_x)");
 
@@ -544,7 +622,8 @@ namespace HSMServer.Core.ProductLogs.Vrl
 
             public string Read(string field) => !tracks || IsLineField(field, options) ? Path(field) : Local(field);
 
-            public string Exists(string field) => !tracks || IsLineField(field, options) ? $"exists({Path(field)})" : $"{Local(field)} != null";
+            // Present, as exists() reads the line: a field the rule produced with a null value is present.
+            public string Exists(string field) => !tracks || IsLineField(field, options) ? $"exists({Path(field)})" : $"includes(keys(hsm_r), {Str(field)})";
 
             public string Assign(string field, string value) =>
                 tracks ? $"{Path(field)} = {value}; {Local(field)} = {Path(field)}" : $"{Path(field)} = {value}";

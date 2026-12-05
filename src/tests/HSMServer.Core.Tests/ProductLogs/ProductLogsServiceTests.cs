@@ -3,6 +3,7 @@ using HSMServer.Core.Cache.UpdateEntities;
 using HSMServer.Core.Journal;
 using HSMServer.Core.Model;
 using HSMServer.Core.ProductLogs;
+using HSMServer.Core.ProductLogs.Vrl;
 using HSMServer.Core.TableOfChanges;
 using HSMServer.Core.Tests.Infrastructure;
 using HSMServer.Core.Tests.MonitoringCoreTests;
@@ -12,6 +13,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -651,18 +653,26 @@ namespace HSMServer.Core.Tests.ProductLogs
             var service = CreateService();
             CreateType(service, "gateway");
 
-            Assert.True(service.SetTypeRules("gateway", LookupOf(150), null, Admin).Success);
+            // A lookup that brings the type 4 KiB short of the cap, and one JSON-key rule well within the regex budget
+            // that weighs more than those 4 KiB.
+            static int SizeOf(int length) => Encoding.UTF8.GetByteCount(LogVrlGenerator.ToTransforms(LogVrlGenerator.All(
+                new LogRuleSet([], [new LogProductType { Name = "gateway", ParsingRules = LookupOf(length).ParsingRules }]), "in")).ToJsonString());
 
-            var masking = Enumerable.Range(0, 10).Select(r => new LogMaskingRule
+            var perCharacter = SizeOf(151) - SizeOf(150);
+            var length = 150 + (ProductLogsValidator.MaxHostRulesBytes - 4096 - SizeOf(150)) / perCharacter;
+
+            Assert.True(service.SetTypeRules("gateway", LookupOf(length), null, Admin).Success);
+
+            var masking = new List<LogMaskingRule>
             {
-                Kind = LogMaskingKind.JsonKeys,
-                Keys = [.. Enumerable.Range(0, ProductLogsValidator.MaxListItems).Select(k => $"key{r}x{k}" + new string('k', 50))],
-            }).ToList();
+                new() { Kind = LogMaskingKind.JsonKeys, Keys = [.. Enumerable.Range(0, ProductLogsValidator.MaxListItems).Select(k => $"key{k}" + new string('k', 12))] },
+            };
 
             var result = service.SetGlobalMasking(masking, Admin);
 
             Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
             Assert.Contains("gateway", string.Join(" ", result.Errors["maskingRules"]));
+            Assert.Contains("KiB", string.Join(" ", result.Errors["maskingRules"]));
             Assert.Empty(service.GetGlobalMasking().Rules);
         }
 

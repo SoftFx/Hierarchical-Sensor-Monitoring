@@ -548,6 +548,10 @@ namespace HSMServer.Core.ProductLogs
                     if (step.Source is not null && IsReserved(step.Source))
                         errors.Add($"{key}.source", $"The field '{step.Source}' cannot be renamed.");
 
+                    // A rename onto itself would delete the field.
+                    if (step.Source is not null && step.Source == step.Field)
+                        errors.Add($"{key}.field", "A field cannot be renamed to itself.");
+
                     ReportWritten(step.Field, $"{key}.field", errors);
                     break;
 
@@ -662,6 +666,28 @@ namespace HSMServer.Core.ProductLogs
                 .Where(p => p is not null)
                 .ToList();
 
+            // The patterns generated for JSON-key masking: those of every rule, and those of every json, logfmt or
+            // key-value parse step, which masks the fields it produces under the keys of all types and of its type.
+            var globalKeys = (rules.GlobalMasking ?? []).Where(r => r?.Kind == LogMaskingKind.JsonKeys && r.Keys is not null).ToList();
+
+            foreach (var rule in globalKeys.Concat(rules.Types.SelectMany(t => t.MaskingRules ?? []).Where(r => r?.Kind == LogMaskingKind.JsonKeys && r.Keys is not null)))
+                patterns.AddRange(LogVrlGenerator.JsonKeyMaskingPatterns(rule.Keys));
+
+            foreach (var type in rules.Types)
+            {
+                var keys = globalKeys.Concat((type.MaskingRules ?? []).Where(r => r?.Kind == LogMaskingKind.JsonKeys && r.Keys is not null))
+                    .SelectMany(r => r.Keys).Where(k => k is not null).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+                if (keys.Count == 0)
+                    continue;
+
+                var steps = (type.ParsingRules ?? []).SelectMany(r => r?.Steps ?? [])
+                    .Count(s => s?.Kind == LogRuleStepKind.Parse && s.Parser is LogParser.Json or LogParser.Logfmt or LogParser.KeyValue);
+
+                for (var i = 0; i < steps; i++)
+                    patterns.AddRange(LogVrlGenerator.JsonKeyParsePatterns(keys));
+            }
+
             var host = rules.Types.Count == 1 ? $"A host of the product type '{rules.Types[0].Name}'" : "A host of a product without a type";
 
             if (patterns.Count > MaxHostRegexes)
@@ -675,7 +701,7 @@ namespace HSMServer.Core.ProductLogs
             var weight = patterns.Sum(p => (long)LogRegexBudget.Of(p).UnicodeWeight);
 
             if (weight > MaxHostUnicodeWeight)
-                errors.Add(key, $"{host} would compile {weight} copies of Unicode classes (\\w, \\d, \\s, \\p{{..}}, '.', a negated class) in all; " +
+                errors.Add(key, $"{host} would compile {weight} copies of Unicode classes (\\w, \\d, \\s, \\b, \\p{{..}}, '.', a negated class) in all; " +
                                 $"at most {MaxHostUnicodeWeight}: use ASCII classes ([A-Za-z0-9_]) or (?-u).");
 
             // The transforms themselves, as the host configuration carries them (checked last: the generation needs

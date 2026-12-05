@@ -49,7 +49,7 @@ namespace HSMServer.Core.ProductLogs
                 parser.Problem = "The pattern closes a group it did not open.";
 
             if (parser.Problem is null && info.Weight > MaxUnicodeWeight)
-                parser.Problem = $"The pattern repeats Unicode classes (\\w, \\d, \\s, \\p{{..}}, '.', a negated class) {info.Weight} times " +
+                parser.Problem = $"The pattern repeats Unicode classes (\\w, \\d, \\s, \\b, \\p{{..}}, '.', a negated class) {info.Weight} times " +
                                  $"after its counted repetitions; at most {MaxUnicodeWeight}: use ASCII classes ([A-Za-z0-9_]) or (?-u).";
 
             return new Measure(parser.Problem, (int)info.Weight);
@@ -218,7 +218,7 @@ namespace HSMServer.Core.ProductLogs
                     else if (atom.Counted)
                         Problem = $"A counted repetition must not hold another counted repetition: '{counted.Value}'.";
                     else if (atom.Unicode && bound > MaxUnicodeClassRepetition)
-                        Problem = $"A Unicode class (\\w, \\d, \\s, \\p{{..}}, '.', a negated class) is repeated at most {MaxUnicodeClassRepetition} " +
+                        Problem = $"A Unicode class (\\w, \\d, \\s, \\b, \\p{{..}}, '.', a negated class) is repeated at most {MaxUnicodeClassRepetition} " +
                                   $"times ('{counted.Value}'): use ASCII classes ([A-Za-z0-9_]) or turn Unicode off with (?-u).";
 
                     atom = atom with { Counted = true, Weight = Math.Min(atom.Weight * Math.Max(bound, 1), int.MaxValue) };
@@ -245,7 +245,8 @@ namespace HSMServer.Core.ProductLogs
 
                 switch (pattern[Position++])
                 {
-                    case 'w' or 'W' or 'd' or 'D' or 's' or 'S':
+                    // \b and \B read Unicode word characters around them in Unicode mode, as \w does.
+                    case 'w' or 'W' or 'd' or 'D' or 's' or 'S' or 'b' or 'B':
                         return Unicode(flags.Unicode);
 
                     case 'p' or 'P':

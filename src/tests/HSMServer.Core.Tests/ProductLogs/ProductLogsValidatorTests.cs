@@ -2,6 +2,7 @@ using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Vrl;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Xunit;
 
 namespace HSMServer.Core.Tests.ProductLogs
@@ -233,6 +234,58 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             Assert.True(errors.ToDictionary().ContainsKey("parsingRules[0].steps[0].field"), errors.ToString());
             Assert.True(errors.ToDictionary().ContainsKey("parsingRules[0].steps[1].pattern"), errors.ToString());
+        }
+
+
+        // === Review round 2 ===
+
+        [Fact]
+        public void ARenameOfAFieldToItself_IsRefused()
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.CheckRules(Rules(
+                new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = "(?P<lvl>[a-z]+)" },
+                new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "lvl", Field = "lvl" }), null, errors);
+
+            Assert.True(errors.ToDictionary().ContainsKey("parsingRules[0].steps[1].field"), errors.ToString());
+        }
+
+        [Theory]
+        [InlineData(@"(?:\bx){17}")]
+        [InlineData(@"(?:\Bx){17}")]
+        public void AWordBoundary_IsAUnicodeClass_InUnicodeMode(string pattern)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.CheckMaskingRules([new LogMaskingRule { Kind = LogMaskingKind.Regex, Pattern = pattern, Replacement = "x" }], "m", errors);
+
+            Assert.True(errors.Any, pattern);
+            Assert.Equal(1, LogRegexBudget.Of(@"\bword").UnicodeWeight);
+            Assert.Equal(1, LogRegexBudget.Of(@"\Bword").UnicodeWeight);
+            Assert.Equal(0, LogRegexBudget.Of(@"(?-u)\bword\B").UnicodeWeight);
+        }
+
+        [Fact]
+        public void TheHostBudget_CountsThePatternsGeneratedForJsonKeyRules()
+        {
+            var perRule = LogVrlGenerator.JsonKeyMaskingPatterns(["apiKey"]).Count;
+            var rules = Enumerable.Range(0, ProductLogsValidator.MaxHostRegexes / perRule + 1)
+                .Select(i => new LogMaskingRule { Id = "j" + i, Kind = LogMaskingKind.JsonKeys, Keys = ["apiKey"] }).ToList();
+
+            var errors = new ProductLogsValidator.Errors();
+            ProductLogsValidator.CheckHostRules(new LogRuleSet(rules, []), "k", errors);
+            Assert.Contains("regular expressions", errors.ToString());
+
+            // The characters of the key lists count too: a few rules of long keys reach the total.
+            var keys = Enumerable.Range(0, ProductLogsValidator.MaxListItems).Select(i => "key" + i + new string('k', 55)).ToList();
+            var wide = Enumerable.Range(0, 3).Select(i => new LogMaskingRule { Id = "w" + i, Kind = LogMaskingKind.JsonKeys, Keys = keys }).ToList();
+
+            errors = new ProductLogsValidator.Errors();
+            ProductLogsValidator.CheckHostRules(new LogRuleSet(wide, []), "k", errors);
+            Assert.Contains("characters", errors.ToString());
+
+            Assert.True(LogVrlGenerator.JsonKeyMaskingPatterns(["apiKey"]).Sum(p => LogRegexBudget.Of(p).UnicodeWeight) > 0);
         }
 
 
