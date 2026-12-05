@@ -26,7 +26,8 @@ decoding, and the server must keep writing exactly the bytes its golden sets pin
 
 1. **HSM takes the shared codec from the ColPack package and keeps no copy of it.** From ColPack: `ColPack.Format`
    (`ByteSink`, `ByteReader`, `IntColumn`, `DoubleColumn`, `StringColumn`, `Presence`, `RawBits`, `Crc32C`,
-   `ChunkFormatException`/`ChunkFormatError`, `Corrupt`, `PayloadTooLargeException`) and `ColPack.Batches`
+   `ChunkFormatException`/`ChunkFormatError`, `Corrupt`, `PayloadTooLargeException`, and `ZstdFrame` with its results
+   `ZstdFrameInfo`, `ZstdDecompressResult`, `ZstdDecompressStatus`) and `ColPack.Batches`
    (`TableBatch`, `TableBatchColumn`, `TableBatchHeader`, `TableBatchCodec`, `TableBatchFormatException`/`Error`,
    `TableBatchEncodeStats`, `TableColumnType`, `TableNullMap`).
 2. **What is HSM's stays in HSM:** the sealed chunk (`ChunkCodec`: header, checksum, zstd, chunking; `PayloadWriter`,
@@ -34,7 +35,11 @@ decoding, and the server must keep writing exactly the bytes its golden sets pin
    (`HSMTableBlocks`), and `HsmTableBatchCodec`, which holds ColPack's batch codec to **format 1**: HSM writes format 1
    by naming it, not by a default of the package, and refuses a stored batch of any other version as
    `UnknownVersion`, before the rest of the header, as its own codec did. Format 2 and its `String` column type are not
-   HSM's: the block format and format 1 refuse type 4 where they refuse an unknown type.
+   HSM's: the block format and format 1 refuse type 4 where they refuse an unknown type. The check that stored bytes
+   are exactly one zstd frame and the decompression into a buffer of the declared length are ColPack's `ZstdFrame`,
+   which reports what it found and throws nothing; `ChunkCodec` and `TableBlockReader` keep their own refusals on top
+   of it (which frames they accept, in what order, with which exception, error and message), so a chunk or a block is
+   refused exactly as before.
 3. **HSM pins the package version** (`ColPack` 0.1.0 in every project that references it; NuGet resolves the lowest
    version a reference allows, so the build uses exactly that one). **Upgrading it is a deliberate pull request**
    whose guard is HSM's own golden sets: the golden chunks (`Golden/`) and the golden table batches
@@ -45,7 +50,7 @@ decoding, and the server must keep writing exactly the bytes its golden sets pin
    the golden sets, the chunk tests (template strings inside chunks among them) and the format-1 hold of
    `HsmTableBatchCodec`.
 5. **The collector package depends on ColPack.** `HSMTableBlocks.dll`, bundled into the HSMDataCollector package,
-   now uses ColPack's `TableColumnType` and `TableNullMap`, so the collector references the `ColPack` package directly,
+   now uses ColPack's `TableColumnType`, `TableNullMap` and `ZstdFrame`, so the collector references the `ColPack` package directly,
    as it does the other packages of the bundled assembly; the package lists it for every target framework.
 
 ## Consequences

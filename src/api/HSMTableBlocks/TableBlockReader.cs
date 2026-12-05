@@ -4,8 +4,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using ColPack.Batches;
-using ZstdSharp;
-using ZstdSharp.Unsafe;
+using ColPack.Format;
 
 namespace HSMTableBlocks
 {
@@ -218,48 +217,30 @@ namespace HSMTableBlocks
         /// The payload is exactly one zstd frame (not a skippable frame) that spans every compressed byte; a declared
         /// content size must equal the header's decompressed length. Walks the frame's block headers only.
         /// </summary>
-        private static unsafe void ValidateFrame(ReadOnlySpan<byte> compressed, int decompressedLength)
+        private static void ValidateFrame(ReadOnlySpan<byte> compressed, int decompressedLength)
         {
-            if (compressed.Length < 4 || BinaryPrimitives.ReadUInt32LittleEndian(compressed) != TableBlockFormat.ZstdFrameMagic)
+            var frame = ZstdFrame.Inspect(compressed);
+
+            if (!frame.IsFrame)
                 throw Error(TableBlockError.CorruptFrame, "the payload does not start with a zstd frame");
-
-            fixed (byte* source = compressed)
-            {
-                ulong contentSize = Methods.ZSTD_getFrameContentSize(source, (nuint)compressed.Length);
-                if (contentSize == ZstdContentSizeError)
-                    throw Error(TableBlockError.CorruptFrame, "the zstd frame header is invalid");
-                if (contentSize != ZstdContentSizeUnknown && contentSize != (ulong)decompressedLength)
-                    throw Error(TableBlockError.LengthMismatch, $"the zstd frame declares {contentSize} bytes, the header {decompressedLength}");
-
-                nuint frameSize = Methods.ZSTD_findFrameCompressedSize(source, (nuint)compressed.Length);
-                if (Methods.ZSTD_isError(frameSize) || frameSize != (nuint)compressed.Length)
-                    throw Error(TableBlockError.CorruptFrame, "the payload is not exactly one zstd frame");
-            }
+            if (!frame.HeaderIsValid)
+                throw Error(TableBlockError.CorruptFrame, "the zstd frame header is invalid");
+            if (frame.DeclaresContentSize && frame.ContentSize != (ulong)decompressedLength)
+                throw Error(TableBlockError.LengthMismatch, $"the zstd frame declares {frame.ContentSize} bytes, the header {decompressedLength}");
+            if (!frame.IsExactlyOneFrame)
+                throw Error(TableBlockError.CorruptFrame, "the payload is not exactly one zstd frame");
         }
-
-        private const ulong ZstdContentSizeUnknown = ulong.MaxValue;
-        private const ulong ZstdContentSizeError = ulong.MaxValue - 1;
 
         private static void Decompress(ReadOnlySpan<byte> compressed, Span<byte> destination)
         {
-            int written;
+            var result = ZstdFrame.Decompress(compressed, destination);
 
-            try
-            {
-                using var decompressor = new Decompressor();
-                written = decompressor.Unwrap(compressed, destination);
-            }
-            catch (ZstdException ex) when (ex.Code == ZSTD_ErrorCode.ZSTD_error_dstSize_tooSmall)
-            {
-                throw Error(TableBlockError.LengthMismatch, $"the payload decompresses to more than the declared {destination.Length} bytes", ex);
-            }
-            catch (ZstdException ex)
-            {
-                throw Error(TableBlockError.CorruptFrame, "the zstd frame does not decompress: " + ex.Message, ex);
-            }
-
-            if (written != destination.Length)
-                throw Error(TableBlockError.LengthMismatch, $"the payload decompresses to {written} bytes, the header declares {destination.Length}");
+            if (result.Status == ZstdDecompressStatus.DestinationTooSmall)
+                throw Error(TableBlockError.LengthMismatch, $"the payload decompresses to more than the declared {destination.Length} bytes", result.Error);
+            if (result.Status == ZstdDecompressStatus.Corrupt)
+                throw Error(TableBlockError.CorruptFrame, "the zstd frame does not decompress: " + result.Error.Message, result.Error);
+            if (result.Status != ZstdDecompressStatus.DestinationFilled)
+                throw Error(TableBlockError.LengthMismatch, $"the payload decompresses to {result.Written} bytes, the header declares {destination.Length}");
         }
 
 

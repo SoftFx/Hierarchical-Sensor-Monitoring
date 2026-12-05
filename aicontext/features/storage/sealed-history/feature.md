@@ -9,7 +9,7 @@
 
 A **chunk** is a bounded run of one sensor's history rows encoded as one value: a fixed header, then column streams compressed with zstd. The codec (`HSMDatabase.SealedHistory.ChunkCodec`) is a pure library: it encodes rows into chunks and decodes chunks back into rows. It does not store anything: the sealed week store (#1803, section below) keeps and reads chunks, and the sealing job (#1804, section below) seals closed weeks, removes their source rows after a keep period, folds late values into the chunks and unseals weeks.
 
-The column coders a chunk's payload is made of (integer, double and string columns, presence, raw bits, the byte sink and reader, CRC-32C, `ChunkFormatException`) come from the **ColPack** package (`ColPack.Format`, ADR-0027): the owner's library (Apache-2.0), taken at a pinned version, with no copy in HSM. What makes a chunk stays in HSM: `ChunkCodec` (header, checksum, zstd, chunking), the column order per value type (`PayloadWriter`, `PayloadReader`), the refusals (`RowValidator`) and the fidelity rule (`RowFidelity`). The layouts below are what those coders write; an upgrade of the package must leave the golden chunks byte for byte (Tests).
+The column coders a chunk's payload is made of (integer, double and string columns, presence, raw bits, the byte sink and reader, CRC-32C, `ChunkFormatException`, and `ZstdFrame`, the one-frame check and the bounded decompression) come from the **ColPack** package (`ColPack.Format`, ADR-0027): the owner's library (Apache-2.0), taken at a pinned version, with no copy in HSM. What makes a chunk stays in HSM: `ChunkCodec` (header, checksum, zstd, chunking; which frames it accepts and how it refuses the others, on top of `ZstdFrame`), the column order per value type (`PayloadWriter`, `PayloadReader`), the refusals (`RowValidator`) and the fidelity rule (`RowFidelity`). The layouts below are what those coders write; an upgrade of the package must leave the golden chunks byte for byte (Tests).
 
 A row is `(Key, Value)`: `Key` is the tick part of the storage key `sensorId | tick`, `Value` one of the `BaseValue` records from `HSMCommon`. File values are never sealed.
 
@@ -256,7 +256,7 @@ Against 125,812,706 B (10.58 B/row) with dictionary-only strings and zstd 3, 27.
 |---|---|
 | `src/database/HSMDatabase.SealedHistory/ChunkCodec.cs` | Public API, header, checksum, zstd, chunking. |
 | `src/database/HSMDatabase.SealedHistory/Format/PayloadWriter.cs`, `PayloadReader.cs` | Column order per value type. |
-| `ColPack` package, `ColPack.Format` (`IntColumn`, `DoubleColumn`, `StringColumn`, `Presence`, `RawBits`, `Crc32C`, `ChunkFormatException`) | Column encodings, presence; the string template mode (tokenizing, restoration, bounds); the checksum (ADR-0027). |
+| `ColPack` package, `ColPack.Format` (`IntColumn`, `DoubleColumn`, `StringColumn`, `Presence`, `RawBits`, `Crc32C`, `ChunkFormatException`, `ZstdFrame`) | Column encodings, presence; the string template mode (tokenizing, restoration, bounds); the checksum; the one-frame check and the bounded decompression (ADR-0027). |
 | `src/database/HSMDatabase.SealedHistory/Format/RowValidator.cs` | Refusals; the `ReceivingTime` rounding. |
 | `src/database/HSMDatabase.SealedHistory/RowFidelity.cs` | The fidelity rule as a comparison. |
 | `src/tests/HSMDatabase.SealedHistory.Tests/` | Round trips, persisted-member guard, golden chunks, corruption, refusals. |

@@ -50,8 +50,6 @@ namespace HSMDatabase.SealedHistory
 
         internal const int ZstdLevel = 15;
 
-        private const uint ZstdFrameMagic = 0xFD2FB528;
-
         private const int EncoderRevisionOffset = 5;
 
         private const int ChecksumOffset = 36;
@@ -272,39 +270,26 @@ namespace HSMDatabase.SealedHistory
         /// content size equals the header's payload length, and the frame spans every stored byte. Checked before
         /// anything is allocated for decompression.
         /// </summary>
-        private static unsafe void ValidateZstdFrame(ReadOnlySpan<byte> stored, int payloadLength)
+        private static void ValidateZstdFrame(ReadOnlySpan<byte> stored, int payloadLength)
         {
-            if (stored.Length < 4 || BinaryPrimitives.ReadUInt32LittleEndian(stored) != ZstdFrameMagic)
+            var frame = ZstdFrame.Inspect(stored);
+
+            if (!frame.IsFrame)
                 throw Corrupt.Error("the stored payload does not start with a zstd frame");
-
-            fixed (byte* source = stored)
-            {
-                ulong contentSize = ZstdSharp.Unsafe.Methods.ZSTD_getFrameContentSize(source, (nuint)stored.Length);
-                if (contentSize != (ulong)payloadLength)
-                    throw Corrupt.Error($"the zstd frame does not declare a content size of {payloadLength} bytes");
-
-                nuint frameSize = ZstdSharp.Unsafe.Methods.ZSTD_findFrameCompressedSize(source, (nuint)stored.Length);
-                if (ZstdSharp.Unsafe.Methods.ZSTD_isError(frameSize) || frameSize != (nuint)stored.Length)
-                    throw Corrupt.Error("the stored payload is not exactly one zstd frame");
-            }
+            if (!frame.DeclaresContentSize || frame.ContentSize != (ulong)payloadLength)
+                throw Corrupt.Error($"the zstd frame does not declare a content size of {payloadLength} bytes");
+            if (!frame.IsExactlyOneFrame)
+                throw Corrupt.Error("the stored payload is not exactly one zstd frame");
         }
 
         private static ReadOnlySpan<byte> Decompress(ReadOnlySpan<byte> stored, Span<byte> destination)
         {
-            int written;
+            var result = ZstdFrame.Decompress(stored, destination);
 
-            try
-            {
-                using var decompressor = new Decompressor();
-                written = decompressor.Unwrap(stored, destination);
-            }
-            catch (ZstdException ex)
-            {
-                throw new ChunkFormatException(ChunkFormatError.Corrupt, "zstd payload does not decompress: " + ex.Message, ex);
-            }
-
-            if (written != destination.Length)
-                throw Corrupt.Error($"zstd payload decompressed to {written} bytes, the header declares {destination.Length}");
+            if (result.Error is not null)
+                throw new ChunkFormatException(ChunkFormatError.Corrupt, "zstd payload does not decompress: " + result.Error.Message, result.Error);
+            if (result.Status != ZstdDecompressStatus.DestinationFilled)
+                throw Corrupt.Error($"zstd payload decompressed to {result.Written} bytes, the header declares {destination.Length}");
 
             return destination;
         }

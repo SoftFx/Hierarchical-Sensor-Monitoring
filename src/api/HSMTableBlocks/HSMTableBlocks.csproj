@@ -6,8 +6,6 @@
     <TargetFramework>netstandard2.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
-    <!-- The zstd frame checks call ZstdSharp.Unsafe.Methods over a pinned span, as ChunkCodec does. -->
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IsPackable>false</IsPackable>
     <Description>Writes and reads table blocks: the rows of several table sensors for one collector tick (ADR-0021).</Description>
