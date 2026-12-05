@@ -182,7 +182,15 @@ namespace HSMDataCollector.Core
             var routedReleased = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var fileLoopOver = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var largeFilesStop = largeFiles != null && flush
-                ? Task.Run(() => largeFiles.Stop(fileLoopOver.Task, () => routedReleased.TrySetResult(true)))
+                ? Task.Run(async () =>
+                {
+                    var stopped = largeFiles.StopUpload();
+
+                    // Awaited, not waited: the queue's stop that ends it needs the thread pool too.
+                    await fileLoopOver.Task.ConfigureAwait(false);
+
+                    largeFiles.FinishStop(stopped, () => routedReleased.TrySetResult(true));
+                })
                 : Task.CompletedTask;
 
             if (largeFiles == null || !flush)

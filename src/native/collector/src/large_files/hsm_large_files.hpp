@@ -250,7 +250,9 @@ namespace hsm::collector::large_files
         /// back to the value queue (before its stop drain); one whose upload had begun is dropped, said
         /// and counted. Idempotent. StopUploader, then ReleaseRouted.
         void Stop() noexcept;
-        /// The first half of Stop: the upload in progress cut and the uploader joined. Idempotent.
+        /// The first half of Stop: the upload in progress cut and the uploader joined; then a routed send whose
+        /// upload had begun is dropped, said and counted (before the collector folds its drops for the final
+        /// overflow bar). Idempotent.
         void StopUploader() noexcept;
         /// The second half of Stop: the routed sends back to the value queue, or dropped. A collector's stop
         /// calls it once its worker is joined (#2013): a value given back while the worker still ran could be
@@ -278,6 +280,8 @@ namespace hsm::collector::large_files
 
     private:
         void MakeThread();
+        // Takes the routed sends whose upload had begun (begun_only) or all of them, and drops or gives each back.
+        void ReleaseRoutedOf(bool begun_only) noexcept;
 
         struct Impl;
         std::unique_ptr<Impl> impl_;

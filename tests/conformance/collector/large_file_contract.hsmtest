@@ -420,7 +420,8 @@ a_routed_value_that_has_not_begun_at_a_stop_goes_in_the_stop_drain|expect_routed
 # native: the worker), so the drain is its only sender. Given back while they still ran, a loop would take it and send it;
 # the stop's cancellation would cut that send after the server had stored the frame, and the drain would send it again.
 # The stop is held right before it stops those loops, until a list frame with the value reached the server or for 1 s;
-# the server leaves that frame without an ack, so the cancellation always finds its send in flight.
+# the server leaves that frame without an ack, so the cancellation always finds its send in flight. The one list frame
+# is the drain's, and it is answered.
 
 a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|session_server_hello|65536|30
 a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|create_collector_on_session|50|20|5000
@@ -435,6 +436,7 @@ a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|session_server_sta
 a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|stop_waits_before_value_loops_for_list|97,97,97,97,97,97,97,97|1000
 a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|stop
 a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|expect_session_requests_containing|list|97,97,97,97,97,97,97,97|1|5
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|expect_session_accepted_contains|list|97,97,97,97,97,97,97,97|0
 a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|expect_routed_file_values_waiting|0|0
 # --- the access key can no longer send ---
 

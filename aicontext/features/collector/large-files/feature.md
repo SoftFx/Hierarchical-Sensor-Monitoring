@@ -184,7 +184,9 @@ as soon as it is taken, as a queued value does.
   the uploader's stop has given them back, and the uploader's stop gives them back only once the file queue's loop is
   over (stopped, or past its stop bound, in which case the file queue is not drained) (#2013): given back while that
   loop still ran, a value could be taken and sent by it, its send cut by the queue's stop after the server had stored
-  the frame, and sent again by the drain. So the drain is the only sender of a given-back value, and sends it once. The
+  the frame, and sent again by the drain. So the drain is the only sender of a given-back value: it sends it at most once
+  (not at all when the file queue is not drained, or an earlier value send of the drain failed). A routed value whose
+  upload had begun is dropped and counted as soon as the upload in progress is over, before that wait. The
   native collector gives them back once its worker is joined (`LargeFiles::StopUploader` before the worker's stop,
   `LargeFiles::ReleaseRouted` after it). Conformance: `large_file_contract`,
   `a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only`. A value given back to a file queue that is not drained (a Dispose after a

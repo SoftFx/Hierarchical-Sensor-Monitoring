@@ -4346,6 +4346,7 @@ namespace
                 // session_server_stay_silent_on_list still armed is lifted.
                 Require(step.size() >= 3, "stop_waits_before_value_loops_for_list requires a text and a timeout in ms");
                 Require(state.collector.value != nullptr, "stop_waits_before_value_loops_for_list: no collector");
+#if defined(HSM_COLLECTOR_LARGE_FILES)
                 auto* const scripted = &server;
                 const std::string text = step[1];
                 const int timeout_ms = ToInt(step[2]);
@@ -4361,6 +4362,10 @@ namespace
                         std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     scripted->StaySilentOnListContaining(text, 0);
                 });
+#else
+                // The seam lives with the large file test seams; the one fixture that uses the verb runs in that build.
+                Require(false, "stop_waits_before_value_loops_for_list needs the build with large files");
+#endif
                 return;
             }
 

@@ -115,7 +115,8 @@ uploader instead of a `list` frame. The 10 MiB cap of these calls stays; the cal
   connections loses nothing it gets today. A collector's stop gives it back only once the worker is joined
   (`LargeFiles::StopUploader` before `StopWorker`, `LargeFiles::ReleaseRouted` after it; 0.16.2, #2013): given back
   while the worker still ran, it could be sent by the worker, that send cancelled by `StopWorker` after the server had
-  stored the frame, re-enqueued, and sent a second time by the drain; one whose upload had begun is a dropped value, and its part expires on
+  stored the frame, re-enqueued, and sent a second time by the drain. One whose upload had begun is dropped and counted
+  by `StopUploader`, before the stop folds its drops for the final `Queue overflow` bar; one whose upload had begun is a dropped value, and its part expires on
   the server (Stop cancels the connection, so no `discard` goes out).
 - **No route, no change**: the collector learns that the server has no file connections from a refused upgrade
   (404 or 400), remembered until the next session; then, and in a build without large files, with the HTTP
