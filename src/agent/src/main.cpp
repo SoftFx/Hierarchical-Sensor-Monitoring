@@ -81,15 +81,6 @@ namespace
                      "  --version      print version and exit\n";
     }
 
-    // %ProgramData%\HSM\vector will hold the configuration Vector runs as LocalSystem and the log
-    // store's write logins; any user may create folders in %ProgramData%. HardenVectorState creates or
-    // takes over %ProgramData%\HSM and the state dir, refusing reparse points and anything a non-admin
-    // owns (vector_state_acl.hpp).
-    bool ProtectVectorDirectory(const std::filesystem::path& path, std::string& error)
-    {
-        return hsm::agent::vector::HardenVectorState(path, error);
-    }
-
     // The agent's Vector (#2040), after the agent's own service step. A failure is reported and gives
     // the command its own exit code (exit_codes.hpp); the agent's service stays as installed.
     bool RunVectorStep(bool install, const std::wstring& vector_from)
@@ -103,7 +94,18 @@ namespace
         }
         const vec::VectorLayout layout = vec::DefaultVectorLayout(exe);
         auto scm = vec::MakeWindowsServiceManager();
-        vec::VectorHost host{ *scm, ProtectVectorDirectory };
+        // %ProgramData%\HSM\vector holds the configuration Vector runs and the log store's write logins;
+        // any user may create folders in %ProgramData%. PrepareVectorState creates or takes over
+        // %ProgramData%\HSM and the state dir, refusing reparse points and anything a non-admin owns,
+        // grants NT SERVICE\HsmVector its folders, and sets up HSM\logs and the policy file
+        // (vector_state_acl.hpp, vector_acl.hpp). ReleaseVectorState takes the grants back.
+        vec::VectorHost host{ *scm,
+            [&layout](const std::filesystem::path& path, std::string& e) {
+                return vec::PrepareVectorState(path, layout.service_name, e);
+            },
+            [&layout](const std::filesystem::path& path, std::vector<std::string>& notes, std::string& e) {
+                return vec::ReleaseVectorState(path, layout.service_name, notes, e);
+            } };
         std::vector<std::string> log;
         std::string error;
         const std::filesystem::path source(vector_from);

@@ -203,6 +203,7 @@ namespace hsm::agent::vector
                 }
                 state.exists = true;
                 state.running = status.dwCurrentState != SERVICE_STOPPED;
+                state.current_state = status.dwCurrentState;
                 state.start_type = FromWin32(config->dwStartType);
                 state.command_line = config->lpBinaryPathName != nullptr ? config->lpBinaryPathName : L"";
                 return true;
@@ -216,7 +217,9 @@ namespace hsm::agent::vector
                     error = Win32Error("opening the service control manager", GetLastError());
                     return false;
                 }
-                // lpServiceStartName = nullptr: LocalSystem, as the agent itself.
+                // Registered as LocalSystem first and moved to its account once the SID type and the
+                // privileges are set, the same steps as converting an earlier LocalSystem HsmVector.
+                // It is not started in between.
                 ScHandle service(CreateServiceW(scm.handle, spec.name.c_str(), spec.display_name.c_str(),
                     SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, ToWin32(spec.start_type), SERVICE_ERROR_NORMAL,
                     spec.command_line.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr));
@@ -225,7 +228,7 @@ namespace hsm::agent::vector
                     error = Win32Error("creating the HsmVector service", GetLastError());
                     return false;
                 }
-                return ApplyExtras(service.handle, spec, error);
+                return ApplyExtras(service.handle, spec, error) && SetAccount(service.handle, spec, error);
             }
 
             bool Reconfigure(const ServiceSpec& spec, std::string& error) override
@@ -236,16 +239,10 @@ namespace hsm::agent::vector
                 ScHandle service;
                 if (!OpenVectorService(spec.name, operation_access::kReconfigure, scm, service, error))
                     return false;
-                // SERVICE_NO_CHANGE keeps the start type the later parts of #2040 set. The account
-                // goes back to LocalSystem (".\LocalSystem" with no password).
-                if (!ChangeServiceConfigW(service.handle, SERVICE_WIN32_OWN_PROCESS, SERVICE_NO_CHANGE,
-                        SERVICE_ERROR_NORMAL, spec.command_line.c_str(), nullptr, nullptr, nullptr,
-                        L"LocalSystem", L"", spec.display_name.c_str()))
-                {
-                    error = Win32Error("reconfiguring the HsmVector service", GetLastError());
-                    return false;
-                }
-                return ApplyExtras(service.handle, spec, error);
+                // The SID type and the privileges before the account (a LocalSystem HsmVector of an
+                // earlier agent is converted here), then the account and command line. SERVICE_NO_CHANGE
+                // keeps the start type the later parts of #2040 set.
+                return ApplyExtras(service.handle, spec, error) && SetAccount(service.handle, spec, error);
             }
 
             bool SetStartType(const std::wstring& name, StartType type, std::string& error) override
@@ -377,9 +374,46 @@ namespace hsm::agent::vector
             }
 
         private:
-            // Description and failure actions: restart on every failure, a non-zero exit included.
+            // The command line, display name and account. A virtual account (`NT SERVICE\<name>`) has
+            // no password: lpPassword is null.
+            static bool SetAccount(SC_HANDLE service, const ServiceSpec& spec, std::string& error)
+            {
+                if (!ChangeServiceConfigW(service, SERVICE_WIN32_OWN_PROCESS, SERVICE_NO_CHANGE, SERVICE_ERROR_NORMAL,
+                        spec.command_line.c_str(), nullptr, nullptr, nullptr, spec.account.c_str(), nullptr,
+                        spec.display_name.c_str()))
+                {
+                    error = Win32Error("setting the account and command line of the HsmVector service", GetLastError());
+                    return false;
+                }
+                return true;
+            }
+
+            // SID type, required privileges, description and failure actions: restart on every failure,
+            // a non-zero exit included.
             static bool ApplyExtras(SC_HANDLE service, const ServiceSpec& spec, std::string& error)
             {
+                SERVICE_SID_INFO sid{};
+                sid.dwServiceSidType = spec.sid_type == ServiceSidType::Restricted ? SERVICE_SID_TYPE_RESTRICTED
+                                                                                    : SERVICE_SID_TYPE_UNRESTRICTED;
+                if (!ChangeServiceConfig2W(service, SERVICE_CONFIG_SERVICE_SID_INFO, &sid))
+                {
+                    error = Win32Error("setting the SID type of the HsmVector service", GetLastError());
+                    return false;
+                }
+                // A double-NUL-terminated list; an empty one would mean "every privilege of the account".
+                std::wstring privileges;
+                for (const auto& privilege : spec.required_privileges)
+                    privileges += privilege + L'\0';
+                privileges += L'\0';
+                SERVICE_REQUIRED_PRIVILEGES_INFOW required{};
+                required.pmszRequiredPrivileges = privileges.data();
+                if (!spec.required_privileges.empty() &&
+                    !ChangeServiceConfig2W(service, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &required))
+                {
+                    error = Win32Error("setting the required privileges of the HsmVector service", GetLastError());
+                    return false;
+                }
+
                 std::wstring description = spec.description;
                 SERVICE_DESCRIPTIONW desc{};
                 desc.lpDescription = description.data();

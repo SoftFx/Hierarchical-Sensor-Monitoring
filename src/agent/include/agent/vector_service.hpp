@@ -12,14 +12,21 @@
 ///   configuration   %ProgramData%\HSM\vector\config\     written by the agent only (a later part)
 ///   data            %ProgramData%\HSM\vector\data\       read positions and buffers: kept across Vector
 ///                   and agent updates and across an uninstall (the agent has no purge mode)
+///   also            shared\ (the logins), metrics\ (Vector's internal metrics), staging\, handover\ and
+///                   applied.json (the agent's own), all under %ProgramData%\HSM\vector
+///   product logs    %ProgramData%\HSM\logs\ (any local account may create its application folder) and
+///                   the host's policy %ProgramData%\HSM\logs-policy.json
 ///
 /// `%ProgramData%\HSM` and `%ProgramData%\HSM\vector` are made the agent's own (owner Administrators,
-/// a protected SYSTEM + Administrators DACL, reparse points and entries a non-admin owns refused) by
-/// `HardenVectorState` (vector_state_acl.hpp): Vector runs the configuration there as LocalSystem, and
-/// the store's write logins will live there.
+/// a protected SYSTEM + Administrators DACL, reparse points and entries a non-admin owns refused) and
+/// each folder Vector uses gets its own grant by `PrepareVectorState` (vector_state_acl.hpp,
+/// vector_acl.hpp): Vector runs the configuration there, and the store's write logins live there.
 ///
-/// The service `HsmVector` runs `vector.exe --config-dir <config> --watch-config --threads 2` as
-/// LocalSystem and restarts on failure. It is registered with manual (demand) start and is NOT
+/// The service `HsmVector` runs `vector.exe --config-dir <config> --watch-config --threads 2` as the
+/// virtual account `NT SERVICE\HsmVector` (ADR-0026 point 18 as amended by #2040 W2) with
+/// SeChangeNotifyPrivilege as its only privilege and an unrestricted service SID, and restarts on
+/// failure. An HsmVector an earlier agent registered as LocalSystem is converted by the next
+/// `--install`. It is registered with manual (demand) start and is NOT
 /// started by the install: with an empty configuration directory Vector exits at once, and an
 /// automatic start would make the service fail and restart on every boot. The part of #2040 that
 /// writes the first host configuration switches it to automatic start and starts it; an update keeps
@@ -45,17 +52,47 @@ namespace hsm::agent::vector
         L"Sends this computer's product logs to the log store the HSM server configures. Vector, "
         L"installed and configured by the HSM Agent.";
 
+    /// The service SID type (`SERVICE_CONFIG_SERVICE_SID_INFO`).
+    enum class ServiceSidType
+    {
+        /// SERVICE_SID_TYPE_UNRESTRICTED: the service SID in the token (the owner's choice).
+        Unrestricted,
+        /// SERVICE_SID_TYPE_RESTRICTED: write-restricted as well (the smoke's experiment only).
+        Restricted,
+    };
+
     /// Where the agent's Vector lives.
     struct VectorLayout
     {
         /// `<agent dir>\vector`: bin\vector.exe and the licence files.
         std::filesystem::path install_dir;
-        /// `%ProgramData%\HSM\vector`: protected; holds config\ and data\.
+        /// `%ProgramData%\HSM\vector`: protected; holds config\, data\ and the rest below.
         std::filesystem::path state_dir;
+        /// `HsmVector`. Another name only for the elevated smoke, which must not touch a real install.
+        std::wstring service_name = kServiceName;
+        /// Unrestricted. Restricted only for the elevated smoke's experiment.
+        ServiceSidType sid_type = ServiceSidType::Unrestricted;
 
         std::filesystem::path Executable() const { return install_dir / L"bin" / L"vector.exe"; }
         std::filesystem::path ConfigDir() const { return state_dir / L"config"; }
         std::filesystem::path DataDir() const { return state_dir / L"data"; }
+        /// The logins (Vector's `file` secret backend) and anything else Vector reads besides its
+        /// configuration.
+        std::filesystem::path SharedDir() const { return state_dir / L"shared"; }
+        /// Vector's internal metrics (its `file` sink).
+        std::filesystem::path MetricsDir() const { return state_dir / L"metrics"; }
+        /// Where each change is validated first; nothing for Vector.
+        std::filesystem::path StagingDir() const { return state_dir / L"staging"; }
+        /// Where the agent puts the host configuration it fetched for its product logs pass; nothing
+        /// for Vector.
+        std::filesystem::path HandoverDir() const { return state_dir / L"handover"; }
+        std::filesystem::path HandoverFile() const { return HandoverDir() / L"host-configuration.json"; }
+        /// What the last pass applied; nothing for Vector.
+        std::filesystem::path AppliedFile() const { return state_dir / L"applied.json"; }
+        /// `%ProgramData%\HSM\logs`: the conventional root of product logs.
+        std::filesystem::path ProductLogsRoot() const { return state_dir.parent_path() / L"logs"; }
+        /// `%ProgramData%\HSM\logs-policy.json`: the host's own limits.
+        std::filesystem::path PolicyFile() const { return state_dir.parent_path() / L"logs-policy.json"; }
     };
 
     /// The layout beside the agent executable `agent_exe` and under `%ProgramData%`.
@@ -91,10 +128,16 @@ namespace hsm::agent::vector
         /// counts as a failure); the failure count resets after `reset_period`.
         std::vector<std::chrono::milliseconds> restart_delays;
         std::chrono::seconds reset_period{ 0 };
+        /// The account, `NT SERVICE\<name>` (a virtual account: no password).
+        std::wstring account;
+        /// `SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO`: every other privilege is removed from its token.
+        std::vector<std::wstring> required_privileges;
+        ServiceSidType sid_type = ServiceSidType::Unrestricted;
     };
 
-    /// The spec of `HsmVector` for `layout`: LocalSystem (the default account), manual start,
-    /// restart after 5 s, 5 s, then 60 s, the count reset after a day.
+    /// The spec of `layout.service_name` for `layout`: `NT SERVICE\<name>` with SeChangeNotifyPrivilege
+    /// only and the SID type of the layout, manual start, restart after 5 s, 5 s, then 60 s, the count
+    /// reset after a day.
     ServiceSpec MakeVectorServiceSpec(const VectorLayout& layout);
 
     struct ServiceState
@@ -102,6 +145,8 @@ namespace hsm::agent::vector
         bool exists = false;
         /// Anything but SERVICE_STOPPED (a pending state included).
         bool running = false;
+        /// The SERVICE_* state (`service_state`); 0 when it does not exist.
+        std::uint32_t current_state = 0;
         StartType start_type = StartType::Manual;
         /// The registered command line (`lpBinaryPathName`).
         std::wstring command_line;
@@ -148,10 +193,11 @@ namespace hsm::agent::vector
     public:
         virtual ~ServiceManager() = default;
         virtual bool Query(const std::wstring& name, ServiceState& state, std::string& error) = 0;
-        /// Create the service (LocalSystem, own process) with every setting of `spec`.
+        /// Create the service (own process) with every setting of `spec`, its account included.
         virtual bool Create(const ServiceSpec& spec, std::string& error) = 0;
-        /// Bring an existing service to `spec` (command line, account, description, failure
-        /// actions), keeping its start type.
+        /// Bring an existing service to `spec` (command line, account, privileges, SID type,
+        /// description, failure actions), keeping its start type: an HsmVector registered as
+        /// LocalSystem by an earlier agent becomes `NT SERVICE\HsmVector` here.
         virtual bool Reconfigure(const ServiceSpec& spec, std::string& error) = 0;
         virtual bool SetStartType(const std::wstring& name, StartType type, std::string& error) = 0;
         /// No failure actions: the SCM restarts nothing until `Reconfigure` sets them again.
@@ -217,9 +263,13 @@ namespace hsm::agent::vector
     struct VectorHost
     {
         ServiceManager& scm;
-        /// Makes the state directory the agent's own: `HardenVectorState` (vector_state_acl.hpp) in
-        /// production. Returns false, with the reason, when it must not be used.
+        /// Makes the state directory the agent's own and grants Vector what it needs:
+        /// `PrepareVectorState` (vector_state_acl.hpp) in production. Returns false, with the reason,
+        /// when it must not be used.
         std::function<bool(const std::filesystem::path&, std::string&)> protect_directory;
+        /// Takes Vector's grants back once the service is deleted: `ReleaseVectorState` in production.
+        /// Lines for `log` name what could not be changed; false, with the reason, on a failure.
+        std::function<bool(const std::filesystem::path&, std::vector<std::string>&, std::string&)> release_directory;
         /// How long a stop may take. Vector drains for up to 60 s on a stop request.
         std::chrono::milliseconds stop_timeout{ 75000 };
     };
@@ -253,10 +303,12 @@ namespace hsm::agent::vector
                        std::vector<std::string>& log, std::string& error);
 
     /// Remove the agent's Vector: stop and delete `HsmVector`, delete the Vector folder the service
-    /// was registered with (`VectorFolderFromCommandLine`), its `.old` and `.new` siblings and the
-    /// configuration directory. With no service registered no Vector folder is deleted:
-    /// `layout.install_dir` may be a bundle's copy. The data directory stays (read positions: a
-    /// reinstall does not send every file still on the host again). Idempotent.
+    /// was registered with (`VectorFolderFromCommandLine`), its `.old` and `.new` siblings, the
+    /// configuration, the logins (`shared`), `metrics`, `staging`, `handover` and `applied.json`, then
+    /// take Vector's grants back (`release_directory`). With no service registered no Vector folder is
+    /// deleted: `layout.install_dir` may be a bundle's copy. The data directory stays (read positions: a
+    /// reinstall does not send every file still on the host again), and so do `HSM\logs` and the policy
+    /// file. Idempotent.
     bool UninstallVector(VectorHost& host, const VectorLayout& layout, std::vector<std::string>& log,
                          std::string& error);
 } // namespace hsm::agent::vector
