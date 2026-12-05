@@ -439,7 +439,7 @@ namespace HSMServer.Core.Cache
 
             if (product.IsRoot && request.Name is { } newName && newName != product.DisplayName &&
                 GetNameHolder(newName) is { } holder && holder != product.Id)
-                return TaskResult.FromError($"Cannot rename '{product.DisplayName}' to '{newName}': the name belongs to another product " +
+                return TaskResult.FromError($"Cannot rename '{product.DisplayName}' to '{newName}': the name is already in use by another product " +
                                             "(as its name or as one of its log names).");
 
             if (!product.IsRoot)
