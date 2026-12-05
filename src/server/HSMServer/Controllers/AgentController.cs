@@ -2,6 +2,7 @@ using HSMServer.Attributes;
 using HSMServer.Authentication;
 using HSMServer.Constants;
 using HSMServer.Core.Cache;
+using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Middleware;
 using HSMServer.Model.Agent;
 using HSMServer.ServerConfiguration;
@@ -240,6 +241,33 @@ namespace HSMServer.Controllers
 
             Response.Headers["X-Agent-Sha256"] = sha256;
             return PhysicalFile(exePath, "application/octet-stream", AgentInstallerBundle.ExeName);
+        }
+
+
+        /// <summary>
+        /// The host log configuration of the agent's product (#2038): what its Vector reads, how lines are masked,
+        /// parsed and guarded, and where they go, with the store's write logins of the product's tenant. Key-header
+        /// authentication as <see cref="GetExe"/>; only a key with canSendLogs gets it. The agent asks when the
+        /// directive <c>log-configuration:&lt;version&gt;</c> names a version it has not applied.
+        /// 401: no valid product key; 403: the key may not receive logs; 404: nothing to send (the store is off, or the
+        /// product's logs are not in use); 503: refused now (a needed row or login cannot be read; the agent keeps the
+        /// configuration it has). Never cached.
+        /// </summary>
+        [HttpGet("log-configuration")]
+        [AllowAnonymous]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)] // carries the store's write logins
+        public IActionResult GetLogConfiguration([FromServices] HostLogConfigurationService logs)
+        {
+            var answer = logs.Serve(Request.Headers["Key"].ToString(), HttpContext.Connection.RemoteIpAddress?.ToString());
+
+            return answer.Status switch
+            {
+                HostConfigurationAnswerStatus.Ok => Content(answer.Configuration.ToJson(), "application/json"),
+                HostConfigurationAnswerStatus.Unauthorized => Unauthorized(answer.Message),
+                HostConfigurationAnswerStatus.Forbidden => StatusCode(StatusCodes.Status403Forbidden, answer.Message),
+                HostConfigurationAnswerStatus.NotFound => NotFound(answer.Message),
+                _ => StatusCode(StatusCodes.Status503ServiceUnavailable, answer.Message),
+            };
         }
 
 

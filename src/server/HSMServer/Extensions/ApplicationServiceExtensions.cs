@@ -76,6 +76,11 @@ namespace HSMServer.ServiceExtensions
                     .AddSingleton(provider => new HSMServer.Core.ProductLogs.ProductLogsService(
                         provider.GetRequiredService<IDatabaseCore>(), provider.GetRequiredService<ITreeValuesCache>(),
                         provider.GetRequiredService<IJournalService>(), provider.GetRequiredService<HSMServer.Core.ProductLogs.ILogStoreSettings>()))
+                    // The host log configuration of the agents (#2038); AddLogStore registers the options and the secret folder.
+                    .AddSingleton(provider => new HSMServer.Core.ProductLogs.Host.HostLogConfigurationService(
+                        provider.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>(), provider.GetRequiredService<ITreeValuesCache>(),
+                        provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>() ?? HSMServer.Core.LogStore.LogStoreOptions.Off,
+                        provider.GetService<HSMServer.Core.LogStore.ILogStoreSecrets>() ?? new HSMServer.Core.LogStore.LogStoreSecretFolder(HSMServer.LogStore.LogStoreStartup.SecretsFolder)))
                     .AddSingleton<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames>()
                     .AddScoped<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService>()
                     .AddHostedService<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNamesService>();

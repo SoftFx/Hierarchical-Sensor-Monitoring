@@ -572,7 +572,7 @@ namespace HSMServer.Controllers
 
             HttpContext.TryGetPublicApiInfo(out var info);
 
-            foreach (var directive in _directives.For(agentVersion, info?.Product))
+            foreach (var directive in _directives.For(agentVersion, info?.Product, info?.Key))
                 Response.Headers.Append(AgentDirectives.Header, directive);
         }
 
