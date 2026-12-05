@@ -643,6 +643,37 @@ pub fn read_regular(path: &Path, limit: u64) -> std::io::Result<(std::fs::Metada
     Ok((metadata, text))
 }
 
+/// [`read_regular`] on Windows: the file is opened without following a reparse point, and one
+/// that is a reparse point (a symbolic link, a junction, anything else) or a directory is refused.
+#[cfg(windows)]
+pub fn read_regular(path: &Path, limit: u64) -> std::io::Result<(std::fs::Metadata, String)> {
+    use std::io::Read;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` and `FILE_ATTRIBUTE_REPARSE_POINT`.
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const REPARSE_POINT: u32 = 0x400;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    if metadata.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("larger than {limit} bytes"),
+        ));
+    }
+    let mut text = String::new();
+    file.take(limit).read_to_string(&mut text)?;
+    Ok((metadata, text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,15 +710,20 @@ mod tests {
             Some(Path::new("/srv/app/logs"))
         );
         // Writable only through the view root prepares, never the path itself (a link there
-        // would make its target writable).
-        let helper = policy.unit_drop_in();
-        assert!(helper
-            .contains("BindPaths=-/run/hsm-linux-probe-view/delete/srv/app/logs:/srv/app/logs\n"));
-        assert!(!helper.contains("ReadWritePaths"));
+        // would make its target writable). systemd's drop-ins: Linux paths, joined as Linux joins.
+        #[cfg(unix)]
+        {
+            let helper = policy.unit_drop_in();
+            assert!(helper.contains(
+                "BindPaths=-/run/hsm-linux-probe-view/delete/srv/app/logs:/srv/app/logs\n"
+            ));
+            assert!(!helper.contains("ReadWritePaths"));
+        }
     }
 
     /// Vector's unit sees the read roots from their view, and the journal and the Docker socket
-    /// only when the policy allows a unit or a container.
+    /// only when the policy allows a unit or a container. (systemd's drop-ins: Linux only.)
+    #[cfg(unix)]
     #[test]
     fn vectors_view_of_the_host_follows_the_policy() {
         let defaults = Policy::default().vector_drop_in();
@@ -779,7 +815,7 @@ mod tests {
     }
 
     fn windows() -> Platform {
-        Platform::windows(r"C:\ProgramData")
+        Platform::windows(r"C:\ProgramData").unwrap()
     }
 
     /// A Windows host's file: its own fields, drive-letter roots compared without case, and the

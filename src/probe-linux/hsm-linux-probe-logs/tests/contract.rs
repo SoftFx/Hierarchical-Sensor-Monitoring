@@ -222,7 +222,7 @@ fn the_servers_windows_host_configuration_is_what_the_windows_agent_takes() {
         "host-configuration.windows.json",
     );
     eprintln!("golden file: {}", path.display());
-    let platform = Platform::windows(r"C:\ProgramData");
+    let platform = Platform::windows(r"C:\ProgramData").unwrap();
     let configuration = HostConfiguration::parse(&text).expect("the envelope parses");
     configuration.check().expect("the envelope checks");
     assert!(!configuration.files.is_empty());

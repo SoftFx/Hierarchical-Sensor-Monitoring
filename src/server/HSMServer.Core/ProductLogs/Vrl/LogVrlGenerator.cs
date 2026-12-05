@@ -471,6 +471,14 @@ namespace HSMServer.Core.ProductLogs.Vrl
             return (plain, escaped, residual, safe, key, hex);
         }
 
+        // The event's root wherever a function takes it. A source that declares no schema for its events (Vector's
+        // windows_event_log) can leave `.` typed `any` downstream, and a call that needs an object is then fallible
+        // (`merge(., x)`: E103; `flatten(.)` as an argument: E630). Where such a source joins file sources the type
+        // Vector infers varies from run to run, so a set passes `vector validate` only some of the time. A source that
+        // declares one (file) types it as an object, where a fallback such as `object(.) ?? {}` is refused (E651).
+        // `object!(.)` is accepted in both, and an event's root is always an object, so it never aborts.
+        internal const string EventRoot = "object!(.)";
+
         private static void AppendStep(StringBuilder vrl, LogRuleStep step, string ruleId, IReadOnlyList<string> maskedKeys, RuleScope scope,
             string indent, LogVrlOptions options)
         {
@@ -524,7 +532,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
                             vrl.AppendLine($"{indent}  hsm_m, hsm_me = parse_json(hsm_mt)");
                             vrl.AppendLine($"{indent}  if hsm_me == null && is_object(hsm_m) && !hsm_unmasked && !match(hsm_mt, {Regex(JsonKeyPatterns(maskedKeys).Residual)}) {{");
                             vrl.AppendLine($"{indent}    hsm_x = object(hsm_m) ?? {{}}");
-                            vrl.AppendLine($"{indent}    . = merge(., hsm_x)");
+                            vrl.AppendLine($"{indent}    . = merge({EventRoot}, hsm_x)");
 
                             if (scope.Tracks)
                                 vrl.AppendLine($"{indent}    hsm_r = merge(hsm_r, hsm_x)");
@@ -533,7 +541,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
                         }
                         else
                         {
-                            vrl.AppendLine($"{indent}  . = merge(., hsm_o)");
+                            vrl.AppendLine($"{indent}  . = merge({EventRoot}, hsm_o)");
 
                             if (scope.Tracks)
                                 vrl.AppendLine($"{indent}  hsm_r = merge(hsm_r, hsm_o)");

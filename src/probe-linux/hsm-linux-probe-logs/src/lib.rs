@@ -49,6 +49,10 @@ pub mod topology;
 
 #[cfg(feature = "helper")]
 pub mod prune;
+#[cfg(all(any(target_os = "linux", windows), feature = "helper"))]
+pub mod report;
+#[cfg(all(any(target_os = "linux", windows), feature = "helper"))]
+pub mod rule;
 #[cfg(feature = "helper")]
 pub mod schema;
 
@@ -56,7 +60,7 @@ pub mod schema;
 pub mod apply;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod deletion;
-#[cfg(all(target_os = "linux", feature = "helper"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "helper"))]
 pub mod files;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod folder;
@@ -69,5 +73,7 @@ pub mod secrets;
 pub mod service;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod view;
+#[cfg(all(windows, feature = "helper"))]
+pub mod win;
 #[cfg(target_os = "linux")]
 pub mod writers;

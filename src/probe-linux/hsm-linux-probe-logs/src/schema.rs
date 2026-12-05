@@ -1008,8 +1008,11 @@ fn check_windows_file(what: &str, file: &FileSourceSpec, policy: &Policy) -> Res
         plain(&format!("{what}: pattern"), mask, 256)?;
         platform::check_windows_mask(mask)
             .map_err(|error| format!("{what}: pattern '{mask}': {error}"))?;
+        // What Vector gets, checked as `check_rendered` checks it: a `convention` root is the
+        // platform's, which nothing above checked.
+        let pattern = platform::join(root, mask, PathFlavor::Windows);
+        check_windows_pattern(&format!("{what}: pattern"), &pattern)?;
         if include {
-            let pattern = platform::join(root, mask, PathFlavor::Windows);
             policy
                 .check_read(Path::new(platform::pattern_folder(
                     &pattern,
@@ -1721,7 +1724,7 @@ mod tests {
         Policy::parse_for(
             r#"{"sinkHosts": ["logs.example.com"], "readRoots": ["C:\\ProgramData\\HSM\\logs", "C:\\Logs\\Gateway"],
                 "eventLogChannels": ["Application", "System"]}"#,
-            Platform::windows(r"C:\ProgramData"),
+            Platform::windows(r"C:\ProgramData").unwrap(),
         )
         .unwrap()
     }
@@ -1805,13 +1808,39 @@ mod tests {
             r#"{"sinkHosts": ["logs.example.com"], "readRoots": ["C:\\ProgramData\\HSM\\logs", "C:\\Logs\\Gateway"], "eventLogChannels": ["Application"]}"#,
         ] {
             let narrowed =
-                Policy::parse_for(narrowed, Platform::windows(r"C:\ProgramData")).unwrap();
+                Policy::parse_for(narrowed, Platform::windows(r"C:\ProgramData").unwrap()).unwrap();
             assert!(check_rendered(&text, &narrowed).is_err(), "{narrowed:?}");
         }
         // Linux refuses a Windows rendering, and the other way round.
         assert!(check_rendered(&text, &policy()).is_err());
         let linux = render(&standard(), &policy()).unwrap();
         assert!(check_rendered(&linux, &windows).is_err());
+    }
+
+    /// Bot finding 1 on the step 2 PR: a `convention` root resolved from a `%ProgramData%` that is
+    /// not a plain name rendered fine and then failed `check_rendered`, so the helper would apply
+    /// it and stop Vector over it on the next pass. `render` refuses what `check_rendered` refuses.
+    #[test]
+    fn a_convention_root_that_is_not_plain_is_refused_when_rendered() {
+        for program_data in [r"C:\Données", r"C:\PROGRA~3", r"C:\ProgramData\..\Windows"] {
+            let conventional = format!(r"{program_data}\HSM\logs");
+            // Built by hand: `Platform::windows` itself refuses these.
+            let platform = Platform {
+                flavor: PathFlavor::Windows,
+                conventional_root: conventional.into(),
+                policy_file: format!(r"{program_data}\HSM\logs-policy.json"),
+            };
+            let policy = Policy {
+                sink_hosts: vec!["logs.example.com".into()],
+                event_log_channels: vec!["Application".into(), "System".into()],
+                ..Policy::defaults_for(platform)
+            };
+            let mut spec = windows_standard();
+            spec["sources"].as_object_mut().unwrap().remove("gw");
+            let rendered = render(&spec, &policy);
+            assert!(rendered.is_err(), "{program_data}: rendered {rendered:?}");
+            assert!(Platform::windows(program_data).is_err(), "{program_data}");
+        }
     }
 
     /// Each change makes the Windows standard file one a Windows agent refuses; each mirrors a

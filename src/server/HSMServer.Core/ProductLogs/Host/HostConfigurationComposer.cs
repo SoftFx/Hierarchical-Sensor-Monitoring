@@ -641,7 +641,7 @@ namespace HSMServer.Core.ProductLogs.Host
             var kept = KeptFields.Concat(classes.SelectMany(c => targets[c].StreamFields)).Distinct(StringComparer.Ordinal).ToList();
 
             // Fields: the store drops a line with more than 1000.
-            vrl.AppendLine($"if length(keys(flatten(.))) > {MaxFields} {{");
+            vrl.AppendLine($"if length(keys(flatten({LogVrlGenerator.EventRoot}))) > {MaxFields} {{");
             AppendKept(vrl, "  ", kept, withMessage: true);
             vrl.AppendLine("  hsm_k.parse_skipped = \"too_many_fields\"");
             vrl.AppendLine("  . = hsm_k");

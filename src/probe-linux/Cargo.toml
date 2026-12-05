@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["hsm-collector-sys", "hsm-collector", "hsm-linux-probe", "hsm-linux-probe-io", "hsm-linux-probe-logs"]
+members = ["hsm-collector-sys", "hsm-collector", "hsm-linux-probe", "hsm-linux-probe-io", "hsm-linux-probe-logs", "hsm-agent-logs-ffi"]
 
 [workspace.package]
 version = "0.16.0"
@@ -26,6 +26,22 @@ crc = "3"
 glob = "0.3"
 # The product logs helper's schema checks (component ids, sink URIs, denied VRL functions).
 regex = "1"
+# The Windows layer of the product logs crate (#2040, part W2): relative opens without following
+# reparse points, POSIX delete, the restricted `vector validate`, the policy file's ACL.
+windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
 
 [profile.release]
 # A long-running daemon on a 4-core host: optimize for size/locality, and keep panics

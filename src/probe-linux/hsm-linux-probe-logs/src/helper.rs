@@ -2,23 +2,21 @@
 //! track the lag, run the deletion rule when it is due, read Vector's metrics, and build the
 //! status the probe posts.
 
-use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::apply::{policies_of, Applier, ApplyReport, FileOutcome, Validator, VectorOutcome};
-use crate::deletion::{Deleter, Kept, PassReport};
-use crate::files::{Survey, Undelivered};
+use crate::apply::{policies_of, Applier, ApplyReport, Validator};
+use crate::deletion::{Deleter, PassReport};
+use crate::files::Survey;
 use crate::host_config::{HostConfiguration, SourcePolicy};
 use crate::metrics::MetricsSource;
 use crate::policy::{Policy, HELPER_DROP_IN, VECTOR_DROP_IN};
+pub use crate::report::LagTracker;
+use crate::report::{problem_of, source_states, Counter};
 use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
-use crate::status::{
-    ConfigurationStatus, LagStatus, SourceState, SourceStatus, Status, VectorStatus,
-};
+use crate::status::{ConfigurationStatus, Status, VectorStatus};
 use crate::topology::FileSource;
-use crate::writers::FileId;
 
 /// What the helper is told at start.
 #[derive(Clone, Debug)]
@@ -36,55 +34,6 @@ pub struct Settings {
     pub deletion_period: Duration,
     /// How often a configuration that was not fully applied is tried again.
     pub retry_period: Duration,
-}
-
-/// How long the oldest undelivered lines of each file have waited: a file's lines that were
-/// complete when it was first seen behind are "waiting since" then, until Vector's position passes
-/// the end they had; then the next lines start a new wait.
-#[derive(Debug, Default)]
-pub struct LagTracker {
-    waiting: HashMap<FileId, (Instant, u64)>,
-}
-
-impl LagTracker {
-    pub fn update(&mut self, behind: &[Undelivered], now: Instant) -> LagStatus {
-        let mut next = HashMap::new();
-        let mut status = LagStatus::default();
-        for file in behind {
-            status.undelivered_bytes += file.end - file.position;
-            let entry = match self.waiting.get(&file.id) {
-                Some((since, target)) if file.position < *target => (*since, *target),
-                _ => (now, file.end),
-            };
-            status.oldest_undelivered_secs = status
-                .oldest_undelivered_secs
-                .max(now.saturating_duration_since(entry.0).as_secs());
-            next.insert(file.id, entry);
-        }
-        self.waiting = next;
-        status
-    }
-}
-
-/// Cumulative counters across Vector restarts.
-#[derive(Debug, Default)]
-struct Counter {
-    last: Option<f64>,
-    total: u64,
-}
-
-impl Counter {
-    fn add(&mut self, now: f64) {
-        let delta = match self.last {
-            Some(last) if now >= last => now - last,
-            // Vector restarted: its counter started again.
-            Some(_) => now,
-            // The first reading is the baseline.
-            None => 0.0,
-        };
-        self.total = self.total.saturating_add(delta as u64);
-        self.last = Some(now);
-    }
 }
 
 pub struct Helper<V, S, M> {
@@ -265,163 +214,16 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         }
 
         // 5. Per source.
-        status.sources = self.source_states(&sources, &policies);
-    }
-
-    fn source_states(
-        &self,
-        sources: &[FileSource],
-        policies: &[SourcePolicy],
-    ) -> BTreeMap<String, SourceStatus> {
-        let mut states: BTreeMap<String, SourceStatus> = BTreeMap::new();
-        let mut raise = |id: &str, state: SourceState, detail: Option<String>| {
-            let entry = states.entry(id.to_string()).or_default();
-            if entry.state.is_none_or(|current| state > current) {
-                *entry = SourceStatus {
-                    state: Some(state),
-                    detail,
-                };
-            }
-        };
-        if let Some((_, _, report, _)) = &self.applied {
-            for (id, file) in &report.sources {
-                match report.files.get(file) {
-                    Some(FileOutcome::Refused {
-                        version, reason, ..
-                    }) => raise(
-                        id,
-                        SourceState::NotApplied,
-                        Some(format!("{file} {version}: {reason}")),
-                    ),
-                    _ => raise(id, SourceState::Ok, None),
-                }
-            }
-        }
-        for source in sources {
-            raise(&source.id, SourceState::Ok, None);
-            if let Some(why) = source.deletion_blockers.first() {
-                raise(&source.id, SourceState::DeletionOff, Some(why.clone()));
-            } else if !policies.iter().any(|policy| policy.id == source.id) {
-                raise(
-                    &source.id,
-                    SourceState::DeletionOff,
-                    Some("no retention from the server".into()),
-                );
-            }
-        }
-        if let Some((report, _)) = &self.deletion {
-            for (id, path, kept) in &report.kept {
-                let path = path.display().to_string();
-                match kept {
-                    Kept::LineTooLong => raise(id, SourceState::LineTooLong, Some(path)),
-                    Kept::RepeatedFirstLine => {
-                        raise(id, SourceState::RepeatedFirstLine, Some(path))
-                    }
-                    Kept::Error { message } => raise(id, SourceState::Error, Some(message.clone())),
-                    _ => {}
-                }
-            }
-        }
-        states
+        status.sources = source_states(
+            self.applied.as_ref().map(|(_, _, report, _)| report),
+            &sources,
+            &policies,
+            &survey,
+            self.deletion.as_ref().map(|(report, _)| report),
+        );
     }
 }
 
 fn not_found(path: &Path) -> bool {
     matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
-}
-
-fn problem_of(report: &ApplyReport) -> Option<String> {
-    let mut problems = Vec::new();
-    match &report.vector {
-        VectorOutcome::RolledBack { reason } => problems.push(format!("rolled back: {reason}")),
-        VectorOutcome::Failed { reason } => problems.push(format!("failed: {reason}")),
-        VectorOutcome::Restarted => {
-            problems.push("the reload was not confirmed; Vector was restarted".into())
-        }
-        _ => {}
-    }
-    if let Some(Err(reason)) = &report.secrets {
-        problems.push(format!("logins refused: {reason}"));
-    }
-    for (name, outcome) in &report.files {
-        match outcome {
-            FileOutcome::Refused {
-                version, reason, ..
-            } => problems.push(format!("{name} {version} refused: {reason}")),
-            FileOutcome::RemovalRefused { reason, .. } => {
-                problems.push(format!("{name} not removed: {reason}"))
-            }
-            _ => {}
-        }
-    }
-    for (name, notes) in &report.pruned {
-        for note in notes {
-            problems.push(format!("{name}: {note}"));
-        }
-    }
-    (!problems.is_empty()).then(|| problems.join("; "))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn behind(ino: u64, position: u64, end: u64) -> Undelivered {
-        Undelivered {
-            id: (1, ino),
-            source: "app".into(),
-            position,
-            end,
-        }
-    }
-
-    #[test]
-    fn the_oldest_wait_restarts_only_when_its_lines_are_read() {
-        let mut lag = LagTracker::default();
-        let start = Instant::now();
-        let at = |secs| start + Duration::from_secs(secs);
-        // Behind at 0..100: waiting since 0.
-        assert_eq!(
-            lag.update(&[behind(1, 0, 100)], at(0))
-                .oldest_undelivered_secs,
-            0
-        );
-        // More lines come, Vector reads some but not past 100: still waiting since 0.
-        let status = lag.update(&[behind(1, 50, 300)], at(60));
-        assert_eq!(
-            (status.undelivered_bytes, status.oldest_undelivered_secs),
-            (250, 60)
-        );
-        // Past 100: the wait starts again for the lines up to 300.
-        assert_eq!(
-            lag.update(&[behind(1, 120, 300)], at(90))
-                .oldest_undelivered_secs,
-            0
-        );
-        assert_eq!(
-            lag.update(&[behind(1, 150, 400)], at(200))
-                .oldest_undelivered_secs,
-            110
-        );
-        // Caught up: nothing waits.
-        assert_eq!(lag.update(&[], at(210)), LagStatus::default());
-        assert_eq!(
-            lag.update(&[behind(1, 400, 500)], at(220))
-                .oldest_undelivered_secs,
-            0
-        );
-    }
-
-    #[test]
-    fn counters_carry_across_restarts() {
-        let mut counter = Counter::default();
-        counter.add(10.0);
-        assert_eq!(counter.total, 0);
-        counter.add(15.0);
-        assert_eq!(counter.total, 5);
-        counter.add(2.0);
-        assert_eq!(counter.total, 7);
-        counter.add(3.0);
-        assert_eq!(counter.total, 8);
-    }
 }

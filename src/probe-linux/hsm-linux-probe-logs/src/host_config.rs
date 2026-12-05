@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+#[cfg(unix)]
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};

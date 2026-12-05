@@ -247,6 +247,28 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // An Event Log source declares no schema, so `.` can be typed `any` in the shared pipeline, and Vector's inference
+        // of it varies from run to run where it joins file sources: a call that needs an object then fails `vector
+        // validate` only some of the time (E103 on merge, E630 on flatten). Every such call takes `object!(.)`.
+        [Fact]
+        public void NoTransform_PassesTheBareRootWhereAnObjectIsNeeded()
+        {
+            var composition = Compose();
+            var sources = composition.Configuration.Files
+                .SelectMany(f => f.Spec["transforms"] is JsonObject transforms ? transforms.Select(t => (string)t.Value!["source"]) : [])
+                .Where(source => source is not null)
+                .ToList();
+
+            Assert.Contains(sources, source => source.Contains("flatten(object!(.))"));
+            Assert.Contains(sources, source => source.Contains("merge(object!(.), "));
+
+            foreach (var source in sources)
+            {
+                Assert.DoesNotContain("flatten(.)", source);
+                Assert.DoesNotContain("merge(., ", source);
+            }
+        }
+
         // === Golden file shared with the Windows agent ===
 
         /// <summary>

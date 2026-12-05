@@ -14,21 +14,53 @@
 //! blocking (a FIFO swapped in is not waited on); the open file must be a regular file with the
 //! device and inode the name had, and its fingerprint and unread complete lines are read from that
 //! open file only.
+//!
+//! The survey itself is the same on Windows (#2040, part W2): only how one matched name is opened
+//! differs, there `crate::win::files` (relative opens that follow no reparse point). A name
+//! reached through a link there is not surveyed, and turns deletion off for its source
+//! ([`Survey::deletion_off`]); on Linux such a name is simply not surveyed (Vector's view does not
+//! follow it either), so that map stays empty.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{File, Metadata};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::fs::Metadata;
 use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use glob::{MatchOptions, Pattern};
 
 use crate::checkpoints::CheckpointIndex;
-use crate::fingerprint::{fingerprint_reader, Fingerprint};
+#[cfg(target_os = "linux")]
+use crate::fingerprint::fingerprint_reader;
+use crate::fingerprint::Fingerprint;
+#[cfg(target_os = "linux")]
 use crate::folder::Folder;
 use crate::topology::FileSource;
-use crate::writers::FileId;
+
+/// A file's identity: (device, inode) on Linux; on Windows (volume serial number, the 128-bit
+/// file id folded to 64 bits) for the survey's bookkeeping — the delete itself compares the whole
+/// `FILE_ID_INFO` through its handle.
+#[cfg(target_os = "linux")]
+pub use crate::writers::FileId;
+#[cfg(not(target_os = "linux"))]
+pub type FileId = (u64, u64);
+
+/// What looking at one matched name came to.
+#[derive(Debug)]
+pub(crate) enum Found {
+    File(SurveyedFile),
+    /// Not a regular file, gone, or outside the roots: not this survey's business.
+    Skipped,
+    /// Reached through a link (Windows): not surveyed, and its source deletes nothing.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Linked(String),
+}
 
 /// One file a source follows.
 #[derive(Clone, Debug)]
@@ -64,6 +96,9 @@ pub struct Survey {
     /// What the survey could not see. Any doubt turns deletion off for the whole pass: a file the
     /// survey missed might share a fingerprint.
     pub doubts: Vec<String>,
+    /// Sources whose patterns reach a name through a link (a junction, a symbolic link, any
+    /// reparse point; Windows only), with the first such name: they delete nothing.
+    pub deletion_off: BTreeMap<String, String>,
 }
 
 impl Survey {
@@ -144,9 +179,17 @@ impl Survey {
                 if excludes.iter().any(|pattern| pattern.matches(&text)) {
                     continue;
                 }
-                match survey_file(&path, source, roots, &self.index) {
-                    Ok(Some(file)) => self.files.push(file),
-                    Ok(None) => {}
+                #[cfg(target_os = "linux")]
+                let found = survey_file(&path, source, roots, &self.index)
+                    .map(|file| file.map_or(Found::Skipped, Found::File));
+                #[cfg(windows)]
+                let found = crate::win::files::survey_file(&path, source, roots, &self.index);
+                match found {
+                    Ok(Found::File(file)) => self.files.push(file),
+                    Ok(Found::Skipped) => {}
+                    Ok(Found::Linked(why)) => {
+                        self.deletion_off.entry(source.id.clone()).or_insert(why);
+                    }
                     Err(error) => self.doubts.push(error),
                 }
             }
@@ -204,7 +247,7 @@ pub struct Undelivered {
 }
 
 /// Vector's read position of a fingerprint in one source (none yet is 0).
-fn read_position(index: &CheckpointIndex, checksum: u64, source: &str) -> u64 {
+pub(crate) fn read_position(index: &CheckpointIndex, checksum: u64, source: &str) -> u64 {
     index
         .positions(checksum)
         .iter()
@@ -215,12 +258,14 @@ fn read_position(index: &CheckpointIndex, checksum: u64, source: &str) -> u64 {
 }
 
 /// Gone between the listing and the look (rotated away): not this pass's business.
+#[cfg(target_os = "linux")]
 fn gone(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
 }
 
 /// A link met on the way (`ELOOP`, or `ENOTDIR` for a link where a folder was expected): Vector's
 /// view does not follow it either.
+#[cfg(target_os = "linux")]
 fn linked(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
@@ -231,6 +276,7 @@ fn linked(error: &io::Error) -> bool {
 /// Open the regular file `path` names, as described in the module: `Ok(None)` when it is not a
 /// regular file, is gone, is outside `roots`, or is reached through a link (Vector cannot see it
 /// either); an error when the name changed between the look and the open.
+#[cfg(target_os = "linux")]
 pub fn open_surveyed(path: &Path, roots: &[PathBuf]) -> Result<Option<(File, Metadata)>, String> {
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
         return Ok(None);
@@ -266,6 +312,7 @@ pub fn open_surveyed(path: &Path, roots: &[PathBuf]) -> Result<Option<(File, Met
     Ok(Some((file, metadata)))
 }
 
+#[cfg(target_os = "linux")]
 fn survey_file(
     path: &Path,
     source: &FileSource,
@@ -399,6 +446,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hsm-files-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -406,6 +454,7 @@ mod tests {
         dir
     }
 
+    #[cfg(target_os = "linux")]
     fn source(include: &Path) -> FileSource {
         FileSource {
             id: "app".into(),
@@ -417,6 +466,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn mkfifo(path: &Path) {
         let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         // SAFETY: mkfifo reads a NUL-terminated path.
@@ -426,6 +476,7 @@ mod tests {
     /// Third review: Vector's view follows no link under a read root, so the survey follows none
     /// either: not a file link, not a folder link anywhere in the path (even one that stays inside
     /// the roots), not a root that is itself a link.
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_files_reached_without_a_link_under_a_read_root_are_surveyed() {
         let dir = scratch("roots");
@@ -489,6 +540,7 @@ mod tests {
 
     /// Re-review: a FIFO under a matched name, even one swapped in for a regular file between
     /// the look and the open, never blocks the survey and is never read.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_fifo_under_a_matched_name_is_never_waited_on() {
         let dir = scratch("fifo");
@@ -544,6 +596,7 @@ mod tests {
     }
 
     /// Only a regular file is opened; a folder or a device under a matched name is not.
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_a_regular_file_under_the_roots_is_opened() {
         let dir = scratch("changed");
