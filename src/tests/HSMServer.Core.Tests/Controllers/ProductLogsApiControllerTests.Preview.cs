@@ -101,6 +101,12 @@ namespace HSMServer.Core.Tests.Controllers
             var refused = Service().PreviewProductTypeRulesAsync(type, PastedPreview(Secret), viewer, default, new CookieAdminAccess(viewer)).GetAwaiter().GetResult();
 
             Assert.Equal(403, StatusOf(refused.ToActionResult()));
+
+            // The MCP tool goes through the same gate with the token's caller.
+            var tools = new HSMServer.Mcp.ProductLogsMcpTools(Service(), HttpOf(_caller));
+            Assert.ThrowsAny<ModelContextProtocol.McpException>(() => tools.PreviewLogProductTypeRules(type,
+                [new LogPreviewLineRequestDto { Message = Secret, Application = "app", Log = "main" }]).GetAwaiter().GetResult());
+
             Assert.Empty(_records);
         }
 

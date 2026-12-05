@@ -30,7 +30,8 @@ Over the real log model, cache and configuration database, with a cookie `User` 
 
 - **Who and how.**
   - Both controllers carry `[ResponseCache(NoStore = true, Location = None)]`, and the preview actions do not override it.
-  - A caller who is not an administrator (token or cookie) gets 403, and nothing is journaled.
+  - A caller who is not an administrator (token or cookie) gets 403, the MCP tool refuses the same token with an error, and nothing is journaled.
+  - The page action is a POST with `[ValidateAntiForgeryToken]` (pinned with every page write by `ProductLogsControllerTests.EveryActionThatIsNotAGet_ValidatesTheAntiforgeryToken`), and both preview actions are in the page's and the service's operations tables, whose tests refuse a viewer every action.
   - The action is in both authorization tables, the page's operations table and the service's seam table. It is a read: a read-only administrator token previews, and the preview's record is the only journal record a read makes.
 - **Journaled as a read.** One record, `Rules preview` = `2 line(s) pasted`. It names the initiator and holds no line.
 - **404 and 400.** An unknown type is 404. A draft that a save refuses is 400 with the save's keys.
