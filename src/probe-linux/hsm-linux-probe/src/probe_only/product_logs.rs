@@ -1,14 +1,8 @@
 //! Product logs (#2040): the sensors of the Vector that ships this host's logs.
 //!
-//! | Sensor | Type · unit | Alert |
-//! |---|---|---|
-//! | `Product logs/Vector running` | Bool, TTL 5 min | — (a missing value turns it to Timeout) |
-//! | `Product logs/Undelivered bytes` | Int · bytes (saturates at 2 GiB) | — |
-//! | `Product logs/Oldest undelivered` | Int · seconds | value > 3600 → notification, hourly |
-//! | `Product logs/Errors` | Int · count per minute | — |
-//! | `Product logs/Discarded events` | Int · count per minute | — |
-//! | `Product logs/Configuration` | String | — |
-//! | `Product logs/Sources/<source>` | String: `ok`, `repeated first line`, `deletion off`, `line too long`, `not applied`, `error`; the detail in the comment | — |
+//! The sensor table and what a status means for it are the crate's
+//! (`hsm_linux_probe_logs::sensors`), shared with any agent that runs the bundled Vector (rule 10);
+//! this source reads the status and posts the readings through the collector.
 //!
 //! # Two processes
 //!
@@ -20,11 +14,6 @@
 //! reads it every minute and posts it. A status that is missing, unreadable or older than three
 //! helper passes is one WARN per outage and nothing is posted, so `Vector running` turns to
 //! Timeout.
-//!
-//! "Undelivered" counts complete lines Vector has not read yet: its read position of a file moves
-//! only when the log store answered 2xx (ADR-0026 point 7), so a store that refuses or is
-//! unreachable shows here first. Errors are Vector's component errors and failed or refused
-//! requests (each retry counts), per minute.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,170 +25,30 @@ use hsm_collector::{
     SensorOptions, SensorStatus, StringSensor,
 };
 use hsm_linux_probe_io::clock::monotonic_ns;
+use hsm_linux_probe_logs::sensors::{
+    self, oldest_undelivered_description, path, source_path, Readings, CONFIGURATION,
+    CONFIGURATION_DESCRIPTION, DISCARDED_EVENTS, DISCARDED_EVENTS_DESCRIPTION, ERRORS,
+    ERRORS_DESCRIPTION, MAX_SOURCES, OLDEST_ALERT_TEMPLATE, OLDEST_UNDELIVERED, PERIOD, RUNNING,
+    RUNNING_DESCRIPTION, RUNNING_TTL, SOURCES, SOURCE_DESCRIPTION, STALE, UNDELIVERED_BYTES,
+    UNDELIVERED_BYTES_DESCRIPTION, UNIT_BYTES, UNIT_COUNT, UNIT_SECONDS,
+};
 use hsm_linux_probe_logs::status::Status;
 
-use super::log_configuration::{Delivery, SharedDelivery, Wanted};
+use super::log_configuration::SharedDelivery;
 use super::{FailureLog, Source};
 use crate::config::ProductLogsConfig;
 use crate::logging::{Level, Logger};
 
-pub const ROOT: &str = "Product logs";
+pub use hsm_linux_probe_logs::sensors::{OLDEST_ALERT_SECS, ROOT};
 /// The helper's status (`hsm_linux_probe_logs::status`).
 pub const STATUS: &str = hsm_linux_probe_logs::status::DEFAULT_PATH;
-pub const HELPER_UNIT: &str = "hsm-linux-probe-logs.service";
+pub use hsm_linux_probe_logs::service::HELPER_UNIT;
 
-const PERIOD: Duration = Duration::from_secs(60);
-/// The helper writes every 30 s: three passes missed is an outage.
-const STALE: Duration = Duration::from_secs(90);
-const RUNNING_TTL: Duration = Duration::from_secs(5 * 60);
-/// The default alert of `Oldest undelivered` (approved design: more than 1 h).
-pub const OLDEST_ALERT_SECS: i32 = 3600;
-/// At most this many per-source sensors (the server has no sensor delete).
-const MAX_SOURCES: usize = 100;
-
-const UNIT_BYTES: i32 = 1;
-const UNIT_SECONDS: i32 = 1011;
-const UNIT_COUNT: i32 = 1100;
-
-/// What one status means for the sensors; a pure function of the status and the previous one.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Readings {
-    pub running: bool,
-    /// Saturates at `i32::MAX` (2 GiB), the widest an Int sensor carries.
-    pub undelivered_bytes: i32,
-    pub oldest_undelivered_secs: i32,
-    /// Since the previous status; `None` for the first one, or after the helper restarted (its
-    /// totals started again).
-    pub errors: Option<i32>,
-    pub discarded: Option<i32>,
-    /// `None` until the server sent a configuration.
-    pub configuration: Option<(String, SensorStatus)>,
-    /// (source, state, detail)
-    pub sources: Vec<(String, String, Option<String>)>,
-}
-
-fn saturated(value: u64) -> i32 {
-    i32::try_from(value).unwrap_or(i32::MAX)
-}
-
-fn delta(now: u64, before: Option<u64>) -> Option<i32> {
-    match before {
-        Some(before) if now >= before => Some(saturated(now - before)),
-        _ => None,
-    }
-}
-
-/// The `Configuration` sensor: always the version first (the server reads it from the text:
-/// `<version> applied`, or `<version> not fully applied: <why>`), then, by what went wrong first:
-///
-/// 1. the probe could not fetch or hand over what the server wants (`delivery.problem`): the
-///    version wanted, why, and what the helper has in effect;
-/// 2. the helper did not take the handover this pass (`status.handover`: unreadable, refused as a
-///    whole, or no good local policy): the version handed over, and why;
-/// 3. the helper's pass began after the probe handed a version over, yet it reports another one;
-/// 4. else what the helper reports of the configuration it applied.
-pub fn configuration_reading(
-    status: &Status,
-    delivery: Option<&Delivery>,
-) -> Option<(String, SensorStatus)> {
-    let helper = status.configuration.as_ref();
-    let handed_over = delivery.and_then(|delivery| delivery.handed_over.as_ref());
-    if let Some((delivery, problem)) =
-        delivery.and_then(|delivery| delivery.problem.as_ref().map(|p| (delivery, p)))
-    {
-        let wanted = delivery
-            .wanted
-            .as_ref()
-            .map(Wanted::version)
-            .or(handed_over.map(|h| h.version.as_str()))
-            .or(helper.map(|c| c.version.as_str()))
-            .unwrap_or("?");
-        let in_effect = match helper {
-            Some(c) if c.complete => format!("{} is in effect", c.version),
-            Some(c) => format!("{} is partly in effect", c.version),
-            None => "nothing is in effect".to_string(),
-        };
-        return Some((
-            format!("{wanted} not fully applied: {problem}; {in_effect}"),
-            SensorStatus::Error,
-        ));
-    }
-    if let Some(reason) = &status.handover {
-        let version = handed_over
-            .map(|h| h.version.as_str())
-            .or(helper.map(|c| c.version.as_str()))
-            .unwrap_or("?");
-        return Some((
-            format!("{version} not fully applied: {HELPER_UNIT} did not take it: {reason}"),
-            SensorStatus::Error,
-        ));
-    }
-    if let Some(handed_over) = handed_over {
-        let read_since = handed_over.at_mono_ns != 0 && status.mono_ns > handed_over.at_mono_ns;
-        if read_since && helper.map(|c| c.version.as_str()) != Some(handed_over.version.as_str()) {
-            return Some((
-                format!(
-                    "{} not fully applied: {HELPER_UNIT} has not taken it (see its journal)",
-                    handed_over.version
-                ),
-                SensorStatus::Error,
-            ));
-        }
-    }
-    helper.map(|configuration| {
-        if configuration.complete {
-            (
-                format!("{} applied", configuration.version),
-                SensorStatus::Ok,
-            )
-        } else {
-            (
-                format!(
-                    "{} not fully applied: {}",
-                    configuration.version,
-                    configuration
-                        .problem
-                        .as_deref()
-                        .unwrap_or("see the helper's log")
-                ),
-                SensorStatus::Error,
-            )
-        }
-    })
-}
-
-impl Readings {
-    /// `delivery`: what the probe fetched and handed to the helper (`log_configuration`), when it
-    /// fetches; `None` leaves `Configuration` to the helper's report alone.
-    pub fn of(status: &Status, previous: Option<&Status>, delivery: Option<&Delivery>) -> Readings {
-        let configuration = configuration_reading(status, delivery);
-        Readings {
-            running: status.vector.running,
-            undelivered_bytes: saturated(status.lag.undelivered_bytes),
-            oldest_undelivered_secs: saturated(status.lag.oldest_undelivered_secs),
-            errors: delta(
-                status.vector.errors_total,
-                previous.map(|p| p.vector.errors_total),
-            ),
-            discarded: delta(
-                status.vector.discarded_events_total,
-                previous.map(|p| p.vector.discarded_events_total),
-            ),
-            configuration,
-            sources: status
-                .sources
-                .iter()
-                .filter_map(|(id, source)| {
-                    source.state.map(|state| {
-                        (
-                            id.clone(),
-                            state.as_str().to_string(),
-                            source.detail.clone(),
-                        )
-                    })
-                })
-                .collect(),
-        }
+/// The collector's status of a reading's.
+fn collector_status(status: sensors::SensorStatus) -> SensorStatus {
+    match status {
+        sensors::SensorStatus::Ok => SensorStatus::Ok,
+        sensors::SensorStatus::Error => SensorStatus::Error,
     }
 }
 
@@ -258,10 +107,6 @@ struct ProductLogs<'c> {
 
 const WHAT: &str = "product logs";
 
-fn path(name: &str) -> String {
-    format!("{ROOT}/{name}")
-}
-
 impl ProductLogs<'_> {
     fn read(&self, now_ns: u64) -> Result<Status, String> {
         let text = std::fs::read_to_string(&self.status_path).map_err(|error| {
@@ -289,44 +134,38 @@ impl ProductLogs<'_> {
             let options = SensorOptions::default()
                 .with_ttl(RUNNING_TTL)
                 .with_aggregate_data(true)
-                .with_description(
-                    "The Vector that ships this host's logs (`hsm-vector.service`) runs and serves \
-                     its metrics. Posted every minute by the root helper's status; a missing \
-                     value turns the sensor to Timeout.",
-                );
-            match collector.bool_sensor(&path("Vector running"), &options) {
+                .with_description(RUNNING_DESCRIPTION);
+            match collector.bool_sensor(&path(RUNNING), &options) {
                 Ok(sensor) => self.sensors.running = Some(sensor),
-                Err(error) => problems.push(format!("Vector running: {error}")),
+                Err(error) => problems.push(format!("{RUNNING}: {error}")),
             }
         }
         if let Some(sensor) = &self.sensors.running {
             if let Err(error) = sensor.add(readings.running) {
-                problems.push(format!("Vector running: {error}"));
+                problems.push(format!("{RUNNING}: {error}"));
             }
         }
         for (slot, name, value, unit, description) in [
             (
                 &mut self.sensors.undelivered,
-                "Undelivered bytes",
+                UNDELIVERED_BYTES,
                 Some(readings.undelivered_bytes),
                 UNIT_BYTES,
-                "Bytes of complete lines in the log files Vector follows that the log store has \
-                 not acknowledged yet (Vector's read position moves only on the store's 2xx).",
+                UNDELIVERED_BYTES_DESCRIPTION,
             ),
             (
                 &mut self.sensors.errors,
-                "Errors",
+                ERRORS,
                 readings.errors,
                 UNIT_COUNT,
-                "Vector's errors in the last minute: component errors and requests to the log \
-                 store that failed or were refused (each retry counts).",
+                ERRORS_DESCRIPTION,
             ),
             (
                 &mut self.sensors.discarded,
-                "Discarded events",
+                DISCARDED_EVENTS,
                 readings.discarded,
                 UNIT_COUNT,
-                "Events Vector discarded in the last minute.",
+                DISCARDED_EVENTS_DESCRIPTION,
             ),
         ] {
             let Some(value) = value else { continue };
@@ -351,31 +190,27 @@ impl ProductLogs<'_> {
         if self.sensors.oldest.is_none() {
             match register_oldest(collector) {
                 Ok(sensor) => self.sensors.oldest = Some(sensor),
-                Err(error) => problems.push(format!("Oldest undelivered: {error}")),
+                Err(error) => problems.push(format!("{OLDEST_UNDELIVERED}: {error}")),
             }
         }
         if let Some(sensor) = &self.sensors.oldest {
             if let Err(error) = sensor.add(readings.oldest_undelivered_secs) {
-                problems.push(format!("Oldest undelivered: {error}"));
+                problems.push(format!("{OLDEST_UNDELIVERED}: {error}"));
             }
         }
         if let Some((text, status)) = &readings.configuration {
             if self.sensors.configuration.is_none() {
                 let options = SensorOptions::default()
                     .with_aggregate_data(true)
-                    .with_description(
-                        "The host configuration the server sent for this host's Vector: its \
-                         version, and whether all of it is in effect (Error: a part was refused \
-                         or Vector did not take it; the last good configuration keeps running).",
-                    );
-                match collector.string_sensor(&path("Configuration"), &options) {
+                    .with_description(CONFIGURATION_DESCRIPTION);
+                match collector.string_sensor(&path(CONFIGURATION), &options) {
                     Ok(sensor) => self.sensors.configuration = Some(sensor),
-                    Err(error) => problems.push(format!("Configuration: {error}")),
+                    Err(error) => problems.push(format!("{CONFIGURATION}: {error}")),
                 }
             }
             if let Some(sensor) = &self.sensors.configuration {
-                if let Err(error) = sensor.add_with(text, *status, None) {
-                    problems.push(format!("Configuration: {error}"));
+                if let Err(error) = sensor.add_with(text, collector_status(*status), None) {
+                    problems.push(format!("{CONFIGURATION}: {error}"));
                 }
             }
         }
@@ -392,33 +227,21 @@ impl ProductLogs<'_> {
                 }
                 let options = SensorOptions::default()
                     .with_aggregate_data(true)
-                    .with_description(
-                        "The state of this log source on the host: `ok`; `repeated first line` \
-                         (files start with the same line, Vector reads one of them); `deletion \
-                         off` (its configuration does not let the agent delete delivered files); \
-                         `line too long` (a line over max_line_bytes, which Vector discards: the \
-                         file stays until an administrator acts); `not applied` (the server's \
-                         configuration was refused); `error`. The comment names the file or the \
-                         reason.",
-                    );
-                match collector.string_sensor(&path(&format!("Sources/{id}")), &options) {
+                    .with_description(SOURCE_DESCRIPTION);
+                match collector.string_sensor(&source_path(id), &options) {
                     Ok(sensor) => {
                         self.sensors.sources.insert(id.clone(), sensor);
                     }
                     Err(error) => {
-                        problems.push(format!("Sources/{id}: {error}"));
+                        problems.push(format!("{SOURCES}/{id}: {error}"));
                         continue;
                     }
                 }
             }
             if let Some(sensor) = self.sensors.sources.get(id) {
-                let status = if state == "ok" {
-                    SensorStatus::Ok
-                } else {
-                    SensorStatus::Error
-                };
+                let status = collector_status(sensors::source_status(state));
                 if let Err(error) = sensor.add_with(state, status, detail.as_deref()) {
-                    problems.push(format!("Sources/{id}: {error}"));
+                    problems.push(format!("{SOURCES}/{id}: {error}"));
                 }
             }
         }
@@ -433,12 +256,8 @@ impl ProductLogs<'_> {
 fn register_oldest(collector: &Collector) -> hsm_collector::Result<IntSensor<'_>> {
     let options = SensorOptions::default()
         .with_unit(UNIT_SECONDS)
-        .with_description(format!(
-            "How long the oldest lines of this host's log files have waited for the log store's \
-             acknowledgement, in seconds (0: nothing waits). Alert above {OLDEST_ALERT_SECS} s: \
-             the host keeps its files while delivery is broken, and this is where it shows."
-        ));
-    let sensor = collector.int_sensor(&path("Oldest undelivered"), &options)?;
+        .with_description(oldest_undelivered_description());
+    let sensor = collector.int_sensor(&path(OLDEST_UNDELIVERED), &options)?;
     let alert = collector
         .alert(AlertKind::Instant)?
         .condition(
@@ -448,7 +267,7 @@ fn register_oldest(collector: &Collector) -> hsm_collector::Result<IntSensor<'_>
             AlertTarget::Const(OLDEST_ALERT_SECS.to_string()),
         )?
         .scheduled_notification(
-            "[$product]$path: log lines waiting $value s for the log store",
+            OLDEST_ALERT_TEMPLATE,
             instant_hourly_schedule_anchor(),
             AlertRepeat::Hourly,
             true,
@@ -520,156 +339,6 @@ mod tests {
             },
         );
         status
-    }
-
-    #[test]
-    fn readings_follow_the_status() {
-        let first = Readings::of(&status(10, true), None, None);
-        assert!(first.running);
-        assert_eq!(
-            (first.undelivered_bytes, first.oldest_undelivered_secs),
-            (512, 3700)
-        );
-        assert_eq!(
-            (first.errors, first.discarded),
-            (None, None),
-            "the first one is the baseline"
-        );
-        assert_eq!(
-            first.configuration,
-            Some(("rules-7 applied".to_string(), SensorStatus::Ok))
-        );
-        assert_eq!(
-            first.sources,
-            vec![(
-                "app".to_string(),
-                "line too long".to_string(),
-                Some("/var/log/hsm/app/a.log".to_string())
-            )]
-        );
-        let second = Readings::of(&status(15, false), Some(&status(10, true)), None);
-        assert_eq!((second.errors, second.discarded), (Some(5), Some(0)));
-        let (text, sensor_status) = second.configuration.unwrap();
-        assert!(
-            text.contains("not fully applied: app.json refused"),
-            "{text}"
-        );
-        assert_eq!(sensor_status, SensorStatus::Error);
-        // The helper restarted: its totals started again, nothing is posted for that minute.
-        assert_eq!(
-            Readings::of(&status(3, true), Some(&status(10, true)), None).errors,
-            None
-        );
-        // More than an Int sensor carries: the widest value, not a wrapped one.
-        let mut huge = status(10, true);
-        huge.lag.undelivered_bytes = 5 << 30;
-        assert_eq!(Readings::of(&huge, None, None).undelivered_bytes, i32::MAX);
-    }
-
-    #[test]
-    fn configuration_names_what_the_probe_could_not_hand_over() {
-        use crate::probe_only::log_configuration::HandedOver;
-        let helper = status(1, true); // rules-7 applied, pass at mono 1 ns
-        let handed = |version: &str, at_mono_ns: u64| HandedOver {
-            version: version.into(),
-            at_mono_ns,
-        };
-        // Nothing fetched yet, or all in order: the helper's own word.
-        let quiet = Delivery::default();
-        assert_eq!(
-            configuration_reading(&helper, Some(&quiet)),
-            Some(("rules-7 applied".to_string(), SensorStatus::Ok))
-        );
-        // 1. The fetch failed: the version wanted, why, and what stays in effect.
-        let failed = Delivery {
-            wanted: Some(Wanted::Version("rules-8".into())),
-            handed_over: Some(handed("rules-7", 0)),
-            problem: Some("not fetched: the server answered 503: no write login".into()),
-        };
-        assert_eq!(
-            configuration_reading(&helper, Some(&failed)),
-            Some((
-                "rules-8 not fully applied: not fetched: the server answered 503: no write \
-                 login; rules-7 is in effect"
-                    .to_string(),
-                SensorStatus::Error
-            ))
-        );
-        // The sensor posts it.
-        assert_eq!(
-            Readings::of(&helper, None, Some(&failed)).configuration,
-            configuration_reading(&helper, Some(&failed))
-        );
-        assert_eq!(
-            Readings::of(&helper, None, Some(&failed))
-                .configuration
-                .map(|(_, status)| status),
-            Some(SensorStatus::Error)
-        );
-        let mut nothing_yet = helper.clone();
-        nothing_yet.configuration = None;
-        let (text, _) = configuration_reading(&nothing_yet, Some(&failed)).unwrap();
-        assert!(text.ends_with("; nothing is in effect"), "{text}");
-        // 2. The helper refused the handover this pass: the version handed over, and why.
-        let mut refused = helper.clone();
-        refused.handover = Some(
-            "/var/lib/hsm-linux-probe/product-logs/host-configuration.json is readable by others"
-                .into(),
-        );
-        let delivered = Delivery {
-            wanted: Some(Wanted::Version("rules-8".into())),
-            handed_over: Some(handed("rules-8", 0)),
-            problem: None,
-        };
-        assert_eq!(
-            configuration_reading(&refused, Some(&delivered)),
-            Some((
-                format!(
-                    "rules-8 not fully applied: {HELPER_UNIT} did not take it: \
-                     /var/lib/hsm-linux-probe/product-logs/host-configuration.json is readable \
-                     by others"
-                ),
-                SensorStatus::Error
-            ))
-        );
-        // Without the probe's fetch (`None`) the helper's refusal still shows.
-        let (text, sensor_status) = configuration_reading(&refused, None).unwrap();
-        assert!(
-            text.starts_with("rules-7 not fully applied: ") && text.contains("readable by others"),
-            "{text}"
-        );
-        assert_eq!(sensor_status, SensorStatus::Error);
-        // 3. A pass that began after the handover reports another version.
-        let mut later = helper.clone();
-        later.mono_ns = 5_000;
-        let in_place = Delivery {
-            wanted: Some(Wanted::Version("rules-8".into())),
-            handed_over: Some(handed("rules-8", 4_000)),
-            problem: None,
-        };
-        let (text, sensor_status) = configuration_reading(&later, Some(&in_place)).unwrap();
-        assert!(
-            text.starts_with("rules-8 not fully applied: ") && text.contains("has not taken it"),
-            "{text}"
-        );
-        assert_eq!(sensor_status, SensorStatus::Error);
-        // ... but a pass that began before it has simply not read it yet.
-        later.mono_ns = 3_000;
-        assert_eq!(
-            configuration_reading(&later, Some(&in_place)),
-            Some(("rules-7 applied".to_string(), SensorStatus::Ok))
-        );
-        // Once it took it, its word again.
-        later.mono_ns = 5_000;
-        later.configuration.as_mut().unwrap().version = "rules-8".into();
-        assert_eq!(
-            configuration_reading(&later, Some(&in_place)),
-            Some(("rules-8 applied".to_string(), SensorStatus::Ok))
-        );
-        assert_eq!(
-            Readings::of(&later, None, Some(&in_place)).configuration,
-            Some(("rules-8 applied".to_string(), SensorStatus::Ok))
-        );
     }
 
     #[test]

@@ -36,6 +36,9 @@ use std::time::{Duration, Instant};
 use hsm_collector::Collector;
 use hsm_linux_probe_io::clock::monotonic_ns;
 use hsm_linux_probe_logs::host_config::{self, HostConfiguration};
+/// The delivery's types are the crate's: the `Configuration` sensor reads them
+/// (`hsm_linux_probe_logs::sensors`).
+pub use hsm_linux_probe_logs::sensors::{Delivery, HandedOver, Wanted, NOTHING};
 
 use super::Source;
 use crate::config::ProductLogsConfig;
@@ -43,8 +46,6 @@ use crate::logging::Logger;
 
 /// The directive's name.
 pub const DIRECTIVE: &str = "log-configuration";
-/// The directive's argument when there is nothing to ship.
-pub const NOTHING: &str = "none";
 /// Where the configuration is fetched. `platform`: the server keys compositions by platform from
 /// part W2 on (a missing value is linux); a server before it ignores the argument.
 pub const PATH: &str = "/api/agent/log-configuration?platform=linux";
@@ -81,25 +82,6 @@ const TICK: Duration = Duration::from_secs(1);
 const RETRY_NOTE: &str = "; tried again in ";
 /// At most this much of a refusal's text is reported.
 const MAX_REASON: usize = 300;
-
-/// What the server wants this host to run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Wanted {
-    /// `log-configuration:none`: nothing to ship.
-    Nothing,
-    /// `log-configuration:<version>`.
-    Version(String),
-}
-
-impl Wanted {
-    /// The version as the helper and the sensor name it.
-    pub fn version(&self) -> &str {
-        match self {
-            Wanted::Nothing => NOTHING,
-            Wanted::Version(version) => version,
-        }
-    }
-}
 
 /// The directive `log-configuration:<payload>`: `None` for another directive, an error for a
 /// payload that is not a version (1–64 of letters, digits, `.`, `_`, `-`).
@@ -156,26 +138,6 @@ impl Inbox {
             Err(reason) => inbox.refused = Some(reason),
         }
     }
-}
-
-/// What has been handed to the helper.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HandedOver {
-    pub version: String,
-    /// `CLOCK_MONOTONIC` when the file was in place: a helper status from a pass that began later
-    /// has read it.
-    pub at_mono_ns: u64,
-}
-
-/// What the `Configuration` sensor needs to know of the delivery.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Delivery {
-    /// What the server wants (the latest directive).
-    pub wanted: Option<Wanted>,
-    pub handed_over: Option<HandedOver>,
-    /// Why the wanted configuration is not handed over: the last fetch failed, or the server's
-    /// directive named no version. `None` once it is handed over.
-    pub problem: Option<String>,
 }
 
 pub type SharedDelivery = Arc<Mutex<Delivery>>;

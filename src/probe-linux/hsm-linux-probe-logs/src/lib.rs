@@ -32,15 +32,18 @@
 //! * `service` and `metrics` — `hsm-vector.service` through systemd, and Vector's internal
 //!   metrics over a unix socket only Vector's user may connect to;
 //! * [`status`] — what the helper reports to the probe, which posts it as sensors;
+//! * [`sensors`] — those sensors: their table (paths, types, units, alert) and what one status
+//!   means for them, the same for every agent that runs the bundled Vector;
 //! * `helper` — one pass of the helper (`src/main.rs` runs it every 30 s).
 //!
-//! The probe itself uses only [`status`] and builds this crate without the `helper` feature.
+//! The probe itself uses only [`status`] and [`sensors`] and builds this crate without the `helper` feature.
 
 pub mod checkpoints;
 pub mod fingerprint;
 pub mod host_config;
 pub mod platform;
 pub mod policy;
+pub mod sensors;
 pub mod status;
 pub mod topology;
 
