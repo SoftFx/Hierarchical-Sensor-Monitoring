@@ -172,6 +172,88 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
 
+        // === The cookie seam of the admin page (#2043) ===
+
+        [Fact]
+        public void EveryPublicMethodOfTheService_TakesTheAccessSeam()
+        {
+            var methods = typeof(ProductLogsAdministrationService).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+
+            Assert.NotEmpty(methods);
+            Assert.All(methods, m => Assert.Contains(m.GetParameters(), p => p.ParameterType == typeof(IProductLogsAccess) && p.HasDefaultValue));
+            Assert.Equal(methods.Select(m => m.Name).Order(StringComparer.Ordinal),
+                ServiceOperations(Guid.Empty, "t", null).Select(o => o.Action).Order(StringComparer.Ordinal));
+        }
+
+        [Fact]
+        public async Task ACookieAdministrator_ReadsAndWritesEverything_WithoutTheTokenEvaluator_AndTheJournalNamesThem()
+        {
+            var (product, type) = await WorldAsync();
+            Admit(read: false, write: false);
+            var user = new User("cookie-admin") { Id = Guid.NewGuid(), IsAdmin = true };
+
+            foreach (var operation in ServiceOperations(product.Id, type, new CookieAdminAccess(user), user))
+            {
+                var status = StatusOf(operation.Call());
+
+                Assert.True(status != 403, $"{operation.Action}: {status}");
+            }
+
+            _authorization.Verify(a => a.AuthorizeServerSettingsRead(It.IsAny<ClaimsPrincipal>()), Times.Never);
+            _authorization.Verify(a => a.AuthorizeServerSettingsWrite(It.IsAny<ClaimsPrincipal>()), Times.Never);
+
+            Assert.NotEmpty(_records);
+            Assert.All(_records, r => Assert.Equal(InitiatorInfo.AsUser("cookie-admin").ToString(), r.Initiator));
+        }
+
+        [Fact]
+        public async Task ACookieUserWhoIsNotAnAdministrator_IsRefusedEverything_AndNothingChanges()
+        {
+            var (product, type) = await WorldAsync();
+            var before = Snapshot(product.Id, type);
+            var user = new User("cookie-viewer") { Id = Guid.NewGuid(), IsAdmin = false };
+
+            foreach (var operation in ServiceOperations(product.Id, type, new CookieAdminAccess(user), user))
+            {
+                var result = operation.Call();
+
+                Assert.True(StatusOf(result) == 403, $"{operation.Action}: {StatusOf(result)}");
+                Assert.Equal(ManagementApiErrors.ForbiddenCode, ErrorOf(result).Error);
+            }
+
+            Assert.Empty(_records);
+            Assert.Equal(before, Snapshot(product.Id, type));
+        }
+
+        [Fact]
+        public async Task TheCookieSeam_ReadsTheUsersRoleWhenAsked_NotWhenBuilt()
+        {
+            var (product, _) = await WorldAsync();
+            var user = new User("cookie-admin") { Id = Guid.NewGuid(), IsAdmin = true };
+            var access = new CookieAdminAccess(user);
+
+            Assert.Equal(200, StatusOf(Service().GetProduct(product.Id, user, access).ToActionResult()));
+
+            user.IsAdmin = false;
+
+            Assert.Equal(403, StatusOf(Service().GetProduct(product.Id, user, access).ToActionResult()));
+            Assert.Equal(403, StatusOf(Service().SetProductSources(product.Id, new SetProductLogSourcesRequestDto(), user, access).ToActionResult()));
+        }
+
+        [Fact]
+        public async Task WithoutTheSeam_ACookieAdministrator_IsRefused_AsTheBearerOnlyRoutesRefuseHim()
+        {
+            var (product, _) = await WorldAsync();
+            Admit(read: false, write: false);
+            var user = new User("cookie-admin") { Id = Guid.NewGuid(), IsAdmin = true };
+
+            Assert.Equal(403, StatusOf(Service().GetProduct(product.Id, user).ToActionResult()));
+            Assert.Equal(403, StatusOf(Service().SetProductSources(product.Id, new SetProductLogSourcesRequestDto(), user).ToActionResult()));
+            _authorization.Verify(a => a.AuthorizeServerSettingsRead(user), Times.Once);
+            _authorization.Verify(a => a.AuthorizeServerSettingsWrite(user), Times.Once);
+        }
+
+
         // === The wire ===
 
         [Fact]
@@ -825,6 +907,45 @@ namespace HSMServer.Core.Tests.Controllers
                 Sensors = [CountSensor("Errors")],
             }, default).GetAwaiter().GetResult()),
         ];
+
+        private sealed record ServiceOperation(string Action, bool IsWrite, Func<IActionResult> Call);
+
+        // Every method of the service, called the way the admin page calls it: the web user as the caller, the seam given.
+        private IEnumerable<ServiceOperation> ServiceOperations(Guid product, string type, IProductLogsAccess access, ClaimsPrincipal caller = null)
+        {
+            var service = Service();
+
+            return
+            [
+                new(nameof(ProductLogsAdministrationService.GetProduct), false, () => service.GetProduct(product, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetHostRules), false, () => service.GetHostRules(product, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetHosts), false, () => service.GetHosts(product, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetProductSensors), false, () => service.GetProductSensors(product, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetLogNames), false, () => service.GetLogNames(false, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetStoreNames), false, () => service.GetStoreNames(caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetMaskingRules), false, () => service.GetMaskingRules(caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetProductTypes), false, () => service.GetProductTypes(caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetProductType), false, () => service.GetProductType(type, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetFolderTenant), false, () => service.GetFolderTenant(_folderId, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetProductTypeSensors), false, () => service.GetProductTypeSensors(type, caller, access).ToActionResult()),
+
+                new(nameof(ProductLogsAdministrationService.SetProductType), true, () => service.SetProductType(product, new SetProductLogTypeRequestDto { ProductType = type }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.AddLogName), true, () => service.AddLogName(product, new AddLogNameRequestDto { Name = $"legacy_{Guid.NewGuid():N}" }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.RemoveLogName), true, () => service.RemoveLogName(product, "legacy", null, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetProductSources), true, () => service.SetProductSources(product, new SetProductLogSourcesRequestDto(), caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.ReleaseOrphanedNames), true, () => service.ReleaseOrphanedNames(Guid.NewGuid(), caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetMaskingRules), true, () => service.SetMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [] }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.CreateProductType), true, () => service.CreateProductType(new CreateLogProductTypeRequestDto { Name = UniqueType() }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.UpdateProductType), true, () => service.UpdateProductType(type, new UpdateLogProductTypeRequestDto { Description = "changed" }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetProductTypeSources), true, () => service.SetProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [] }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetProductTypeRules), true, () => service.SetProductTypeRules(type, new SetLogProductTypeRulesRequestDto(), caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetProductTypeSensorsAsync), true, () => service.SetProductTypeSensorsAsync(type,
+                    new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, caller, default, access).GetAwaiter().GetResult().ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetFolderTenant), true, () => service.SetFolderTenant(_folderId, new SetFolderLogTenantRequestDto { Tenant = "3:7" }, caller, access).ToActionResult()),
+                // Last: the type is in use by the product above.
+                new(nameof(ProductLogsAdministrationService.DeleteProductType), true, () => service.DeleteProductType(type, caller, access).ToActionResult()),
+            ];
+        }
 
         private async Task<(ProductModel Product, string Type)> WorldAsync()
         {
