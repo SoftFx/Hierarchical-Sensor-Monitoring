@@ -273,6 +273,11 @@ namespace HSMServer.Core.ProductLogs
 
                 case LogSourceKind.Containers:
                     CheckTexts(source.IncludeNames, $"{key}.includeNames", 256, errors);
+
+                    // As the Linux agent's helper checks them: Vector takes a name as a prefix of the name or the id.
+                    if (source.IncludeNames?.Any(n => Host.HostConfigurationSchema.CheckContainer(n) is not null) == true)
+                        errors.Add($"{key}.includeNames", "Container names or name prefixes: letters, digits, '_', '.' or '-', starting with a letter or digit, " +
+                                                          "up to 128, and not only the digits and letters a-f (that would also match container ids).");
                     CheckTexts(source.ExcludeNames, $"{key}.excludeNames", 256, errors);
                     CheckTexts(source.IncludeImages, $"{key}.includeImages", 512, errors);
                     CheckTexts(source.ExcludeImages, $"{key}.excludeImages", 512, errors);
@@ -783,8 +788,8 @@ namespace HSMServer.Core.ProductLogs
                 errors.Add(key, "An absolute path (/var/log/app or C:\\Logs\\App).");
             else if (path.IndexOfAny(['*', '?']) >= 0)
                 errors.Add(key, "The path names a folder; file masks go to 'include'.");
-            else if (path.Split('/', '\\').Contains(".."))
-                errors.Add(key, "The path must not contain '..'.");
+            else if (path.Split('/', '\\').Any(part => part is "." or ".."))
+                errors.Add(key, "The path must not contain '.' or '..' parts.");
         }
 
         private static void CheckMasks(IReadOnlyList<string> masks, string key, Errors errors)
@@ -795,8 +800,9 @@ namespace HSMServer.Core.ProductLogs
             if (masks.Count > MaxListItems)
                 errors.Add(key, $"At most {MaxListItems} masks.");
             else if (masks.Any(m => string.IsNullOrEmpty(m) || m.Length > 256 || HasControl(m) || m.StartsWith('/') || m.Contains(':') ||
-                                    m.Split('/', '\\').Contains("..")))
-                errors.Add(key, "Masks relative to the folder (*.log, Archives/*.txt): no '..', no absolute path, up to 256 characters.");
+                                    m.Split('/', '\\').Any(Host.HostConfigurationSchema.IsRefusedPatternPart)))
+                errors.Add(key, "Masks relative to the folder (*.log, Archives/*.txt), up to 256 characters: no absolute path, no empty, '.' or '..' part, " +
+                                "no wildcard in a part that starts with '.' (it would match '..').");
 
             CheckNoSecretReference(masks, key, errors);
         }

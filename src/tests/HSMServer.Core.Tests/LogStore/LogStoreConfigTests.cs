@@ -165,6 +165,18 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.False(config.Options.IsOn);
         }
 
+        // An address with a login is refused without being quoted: the error is logged.
+        [Fact]
+        public void Existing_AnAddressWithALogin_IsRefused_WithoutQuotingIt()
+        {
+            var config = Bind("{ \"LogStore\": { \"Mode\": \"Existing\", \"Existing\": { \"Classes\": [ { \"Name\": \"short\", \"WriteUrl\": \"https://u:s3cret@a\", \"Tenants\": [ { } ] } ] } } }");
+
+            var errors = config.Resolve(Domain);
+
+            Assert.Contains(errors, e => e.Contains("user part, not shown", StringComparison.Ordinal));
+            Assert.DoesNotContain(errors, e => e.Contains("s3cret", StringComparison.Ordinal));
+        }
+
         [Fact]
         public void Existing_UnreadableRetention_IsUnknown_AndOnlyWarned()
         {

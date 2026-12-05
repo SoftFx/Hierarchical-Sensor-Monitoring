@@ -14,6 +14,7 @@ using HSMServer.SensorApi;
 using Moq;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Xunit;
@@ -257,6 +258,102 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === The cache ===
+
+        // The secrets are read while composing, after the log model's lock: a source change made then is not in the
+        // composition, which is not cached, so the next request has the change.
+        [Fact]
+        public async Task AChangeWhileComposing_IsNotLostToTheCache()
+        {
+            ProductLogsService logs = null;
+            ProductModel a = null;
+            var secrets = new CallbackSecrets(_secrets);
+            (logs, var hosts) = CreateServices(secrets: secrets);
+            a = await AddProductAsync(logs, CreateType(logs));
+
+            secrets.OnRead = () =>
+            {
+                secrets.OnRead = null;
+                var source = new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" };
+                Assert.True(logs.SetProductSources(a.Id, [source], null, Admin).Success);
+            };
+
+            Assert.DoesNotContain(Composed(hosts, a).Files, f => f.Name == "source-srv.json");
+            Assert.Contains(Composed(hosts, a).Files, f => f.Name == "source-srv.json");
+        }
+
+        // A composition that throws is a refusal, cached like any answer: the directive and the data answer carrying it never fail.
+        [Fact]
+        public async Task ACompositionThatThrows_IsARefusal_CachedForTheMaxAge()
+        {
+            var secrets = new CallbackSecrets(_secrets);
+            var (logs, hosts) = CreateServices(secrets: secrets);
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            secrets.OnRead = () => throw new InvalidOperationException("broken");
+
+            var composition = hosts.Get(a.Id);
+            var reads = secrets.Reads;
+
+            Assert.Equal(HostCompositionOutcome.Refused, composition.Outcome);
+            Assert.Equal(HostLogConfigurationService.CompositionFailed, composition.Reason);
+            Assert.Null(hosts.DirectiveFor(key));
+            Assert.Equal(HostConfigurationAnswerStatus.Unavailable, hosts.Serve(key.Id.ToString(), null).Status);
+            Assert.DoesNotContain(Directives(hosts, a, key), d => d.StartsWith(HostLogConfigurationService.Directive, StringComparison.Ordinal));
+            Assert.Equal(reads, secrets.Reads);
+
+            secrets.OnRead = null;
+            _time.Advance(HostLogConfigurationService.MaxAge);
+
+            Assert.Equal(HostCompositionOutcome.Composed, hosts.Get(a.Id).Outcome);
+        }
+
+        [Fact]
+        public async Task ADeletedKey_LeavesNoDelivery()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            Assert.Equal(HostConfigurationAnswerStatus.Ok, hosts.Serve(key.Id.ToString(), null).Status);
+            Assert.Single(hosts.GetStates(a.Id).Deliveries);
+
+            Assert.NotNull(_valuesCache.RemoveAccessKey(key.Id));
+
+            Assert.Empty(hosts.GetStates(a.Id).Deliveries);
+        }
+
+        // The version is keyed by the server: the same key gives the same version (after a restart too, the key being kept
+        // in the secret folder), another key another one.
+        [Fact]
+        public async Task TheVersion_DependsOnTheServersKey_KeptInTheSecretFolder()
+        {
+            var (logs, first) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var (_, other) = CreateServices(versionKey: [.. Enumerable.Repeat((byte)9, 32)]);
+
+            Assert.NotEqual(Composed(first, a).Version, Composed(other, a).Version);
+
+            var folder = Path.Combine(Path.GetTempPath(), "hsm-version-key-" + Guid.NewGuid().ToString("N"));
+
+            try
+            {
+                var key = HostLogConfigurationService.ReadOrCreateVersionKey(new LogStoreSecretFolder(folder));
+
+                Assert.NotNull(key);
+                Assert.True(key.Length >= 16);
+                Assert.True(File.Exists(Path.Combine(folder, HostLogConfigurationService.VersionKeySecret)));
+                Assert.Equal(key, HostLogConfigurationService.ReadOrCreateVersionKey(new LogStoreSecretFolder(folder)));
+                Assert.Empty(HSMServer.LogStore.LogStoreStartup.FindStaleWriteLogins(folder, _store));
+            }
+            finally
+            {
+                Directory.Delete(folder, recursive: true);
+            }
+        }
+
+
         // === Refused while something cannot be read ===
 
         [Fact]
@@ -386,13 +483,14 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
-        private (ProductLogsService Logs, HostLogConfigurationService Hosts) CreateServices(LogStoreOptions store = null)
+        private (ProductLogsService Logs, HostLogConfigurationService Hosts) CreateServices(LogStoreOptions store = null, ILogStoreSecrets secrets = null,
+            byte[] versionKey = null)
         {
             store ??= _store;
 
             var settings = store.IsOn ? (ILogStoreSettings)new ConfiguredLogStore(store, new Mock<ILogStoreClient>().Object) : new UnconfiguredLogStore();
             var logs = new ProductLogsService(_database, _valuesCache, _journal.Object, settings);
-            var hosts = new HostLogConfigurationService(logs, _valuesCache, store, _secrets, _time);
+            var hosts = new HostLogConfigurationService(logs, _valuesCache, store, secrets ?? _secrets, _time, versionKey ?? HostConfigurationComposerTests.VersionKey);
 
             _disposables.Add(logs);
             _disposables.Add(hosts);
@@ -472,5 +570,21 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
         private static string Unique(string prefix) => $"{prefix}_{Guid.NewGuid():N}";
+
+
+        // The test logins, with a hook run on every read (while composing).
+        private sealed class CallbackSecrets(ILogStoreSecrets inner) : ILogStoreSecrets
+        {
+            public Action OnRead { get; set; }
+
+            public int Reads { get; private set; }
+
+            public bool TryRead(string name, out string value)
+            {
+                Reads++;
+                OnRead?.Invoke();
+                return inner.TryRead(name, out value);
+            }
+        }
     }
 }

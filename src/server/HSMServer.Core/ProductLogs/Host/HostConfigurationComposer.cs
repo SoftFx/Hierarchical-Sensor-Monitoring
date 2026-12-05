@@ -22,9 +22,10 @@ namespace HSMServer.Core.ProductLogs.Host
     /// the store setting and the write logins: the same input gives the same configuration and version.
     ///
     /// One file per log source (<c>source-&lt;key&gt;.json</c>: the source and the remap that stamps the fields that say whose
-    /// line it is) and one shared <c>pipeline.json</c>: the masking, parsing and class stages of the rules
-    /// (<see cref="LogVrlGenerator"/>), the guard (ADR-0026 point 9), the class router and one http sink per storage class
-    /// (and one more per class with a disk buffer for container output, point 7). Every sink posts to the class's write
+    /// line it is) and one shared <c>pipeline.json</c> with two chains that never meet, one for the file and journal sources
+    /// (<c>logs_</c>) and one for the containers (<c>logs_ctr_</c>): each has the masking, parsing and class stages of the
+    /// rules (<see cref="LogVrlGenerator"/>), the guard (ADR-0026 point 9), the class router and one http sink per storage
+    /// class, with a memory buffer for the files and a disk buffer for the containers (point 7). Every sink posts to the class's write
     /// address in the tenant of the product's folder, with that class and tenant's write login (secret references only;
     /// the values travel in <see cref="HostConfiguration.Secrets"/>). The HSM access key is not an input.
     /// </summary>
@@ -32,9 +33,13 @@ namespace HSMServer.Core.ProductLogs.Host
     {
         public const string ConventionalRoot = "/var/log/hsm";
         public const string PipelineFile = "pipeline.json";
+        // The file sources' chain and the containers' (see Pipeline).
         public const string IdPrefix = "logs_";
         public const string GuardId = IdPrefix + "guard";
         public const string RouterId = IdPrefix + "class";
+        public const string ContainersIdPrefix = "logs_ctr_";
+        public const string ContainersGuardId = ContainersIdPrefix + "guard";
+        public const string ContainersRouterId = ContainersIdPrefix + "class";
 
         // The file source keeps long lines for the guard, which cuts them (point 7).
         public const long MaxLineBytes = 4L << 20;
@@ -47,8 +52,6 @@ namespace HSMServer.Core.ProductLogs.Host
         public const int MaxFields = 900;
         public const long FutureSeconds = 86_400;
 
-        public const string ContainersKind = "containers";
-        public const string KindMetadata = "%hsm_kind";
 
         // The convention root's include when none is set: <root>/<application>/<log>/<file>.
         private const string ConventionInclude = "*/*/*";
@@ -58,7 +61,8 @@ namespace HSMServer.Core.ProductLogs.Host
             ["timestamp", "file", "product", "product_type", "host", "application", "log",
              LogVrlOptions.DefaultMaskingFailedField, LogVrlOptions.DefaultFailureField, "time_adjusted", "original_time"];
 
-        [GeneratedRegex("^[A-Za-z0-9_.-]{1,64}$")]
+        // 1 to 64 characters; a dot separates nested names, none of which is empty.
+        [GeneratedRegex(@"^(?=.{1,64}$)[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$")]
         private static partial Regex StreamFieldRegex();
 
 
@@ -68,14 +72,24 @@ namespace HSMServer.Core.ProductLogs.Host
 
         public static string SinkId(string storageClass, bool containers) => containers ? $"store-{storageClass}-containers" : $"store-{storageClass}";
 
-        public static string RouterOutput(string storageClass, bool containers) => containers ? $"{storageClass}_containers" : storageClass;
+        public static string GuardIdOf(bool containers) => containers ? ContainersGuardId : GuardId;
+
+        public static string RouterIdOf(bool containers) => containers ? ContainersRouterId : RouterId;
 
 
-        public static HostComposition Compose(HostLogInput input, LogStoreOptions store, ILogStoreSecrets secrets)
+        /// <summary>
+        /// The product's host configuration. <paramref name="versionKey"/>: the server's key for the version, which covers
+        /// the write logins as a keyed hash (HMAC-SHA256), so the version an agent posts to its sensors (seen by the
+        /// product's viewers) says nothing about a password.
+        /// </summary>
+        public static HostComposition Compose(HostLogInput input, LogStoreOptions store, ILogStoreSecrets secrets, byte[] versionKey)
         {
             ArgumentNullException.ThrowIfNull(input);
             ArgumentNullException.ThrowIfNull(store);
             ArgumentNullException.ThrowIfNull(secrets);
+
+            if (versionKey is not { Length: >= 16 })
+                throw new ArgumentException("The version key has at least 16 bytes.", nameof(versionKey));
 
             if (!store.IsOn)
                 return HostComposition.StoreOff;
@@ -164,7 +178,8 @@ namespace HSMServer.Core.ProductLogs.Host
             files.Insert(0, new HostConfigurationFile(PipelineFile, Hash(pipeline.ToJsonString()), pipeline));
             files.Sort((a, b) => a.Name == PipelineFile ? -1 : b.Name == PipelineFile ? 1 : string.CompareOrdinal(a.Name, b.Name));
 
-            var version = Hash(string.Join("\n", files.Select(f => $"{f.Name} {f.Version}").Concat(secretValues.Select(p => $"{p.Key}={p.Value}"))));
+            var version = Convert.ToHexString(HMACSHA256.HashData(versionKey, Encoding.UTF8.GetBytes(
+                string.Join("\n", files.Select(f => $"{f.Name} {f.Version}").Concat(secretValues.Select(p => $"{p.Key}={p.Value}"))))))[..16].ToLowerInvariant();
 
             var configuration = new HostConfiguration { Version = version, Files = files, Secrets = secretValues };
 
@@ -179,6 +194,10 @@ namespace HSMServer.Core.ProductLogs.Host
         private static string TargetProblem(LogStoreTarget target, ILogStoreSecrets secrets, IDictionary<string, string> secretValues)
         {
             var what = $"The storage class '{target.ClassName}' in the tenant {target.Tenant}";
+
+            // The address is never quoted: it may hold a login.
+            if (!string.IsNullOrEmpty(target.WriteUri.UserInfo))
+                return $"{what}: the write address has a user part; the login is the write login, never part of the address.";
 
             if (target.WriteUri.Scheme != Uri.UriSchemeHttps)
                 return $"{what}: the write address is not https; the agents send only over https.";
@@ -253,6 +272,10 @@ namespace HSMServer.Core.ProductLogs.Host
                     break;
 
                 case LogSourceKind.Containers:
+                    // The agent ships no container it was not given by name (its policy names the prefixes it allows).
+                    if (source.IncludeNames is not { Count: > 0 })
+                        return (null, "No container names to include: the Linux agent ships only containers given by name (or name prefix).");
+
                     // Excluded images and labels are dropped by the stamp: the Docker source has no such filters.
                     definition = new JsonObject { ["type"] = "docker_logs" };
                     AddList(definition, "includeContainers", source.IncludeNames);
@@ -320,7 +343,6 @@ namespace HSMServer.Core.ProductLogs.Host
                         ? $".application = replace(string(.container_name) ?? \"\", {LogVrlGenerator.Regex("^/")}, \"\")"
                         : $".application = {LogVrlGenerator.Str(source.Application)}");
                     vrl.AppendLine(source.Log is null ? ".log = string(.stream) ?? \"\"" : $".log = {LogVrlGenerator.Str(source.Log)}");
-                    vrl.AppendLine($"{KindMetadata} = {LogVrlGenerator.Str(ContainersKind)}");
 
                     // The administrator's exclusions the Docker source cannot make: the lines are not read on.
                     if (source.ExcludeImages is { Count: > 0 } images)
@@ -354,69 +376,75 @@ namespace HSMServer.Core.ProductLogs.Host
 
         // === The shared pipeline ===
 
+        // Two chains that never meet, each with masking first: the file sources' (to the memory-buffered sinks, whose
+        // delivery the agent's deletion of read files rests on) and the containers' (to the disk-buffered sinks). The
+        // agent's helper follows every input statically, so a shared stage would make every file source reach a disk
+        // buffer, and the helper would never delete its files.
         private static JsonObject Pipeline(HostLogInput input, IReadOnlyList<(string Id, bool Containers)> stamps, IReadOnlyList<string> classes,
             IReadOnlyDictionary<string, LogStoreTarget> targets, IReadOnlyDictionary<string, TimeSpan> retention, string defaultClass)
         {
-            var options = new LogVrlOptions { IdPrefix = IdPrefix, DefaultClass = defaultClass };
-
-            var masking = LogVrlGenerator.Masking(input.Rules, [.. stamps.Select(s => s.Id).Order(StringComparer.Ordinal)], options);
-            var parsing = LogVrlGenerator.Parsing(input.Rules, masking.Outputs, options);
-            var routes = LogVrlGenerator.ClassRoutes(input.Rules, parsing.OutputId, options);
-
             var transforms = new JsonObject();
-
-            // A stage with nothing to do (no type has parsing rules) has an empty program, which the agent refuses: it is
-            // left out, and what read from it reads from its inputs.
-            var skipped = new Dictionary<string, JsonArray>(StringComparer.Ordinal);
-
-            foreach (var component in masking.Components.Concat(parsing.Components).Concat(routes.Components))
-            {
-                var spec = RemapSpec(component.Definition);
-                var inputs = Rewire((JsonArray)spec["inputs"], skipped);
-
-                if (string.IsNullOrWhiteSpace((string)spec["source"]))
-                {
-                    skipped[component.Id] = inputs;
-                    continue;
-                }
-
-                spec["inputs"] = inputs;
-                transforms[component.Id] = spec;
-            }
-
-            transforms[GuardId] = new JsonObject
-            {
-                ["type"] = "remap",
-                ["inputs"] = Rewire(new JsonArray(routes.OutputId), skipped),
-                ["source"] = Guard(classes, targets, retention),
-            };
-
-            var files = stamps.Any(s => !s.Containers);
-            var containers = stamps.Any(s => s.Containers);
-            var outputs = new JsonObject();
             var sinks = new JsonObject();
+            var guard = Guard(classes, targets, retention);
 
-            foreach (var storageClass in classes)
+            foreach (var containers in new[] { false, true })
             {
-                foreach (var isContainers in new[] { false, true })
+                var inputs = stamps.Where(s => s.Containers == containers).Select(s => s.Id).Order(StringComparer.Ordinal).ToList();
+
+                if (inputs.Count == 0)
+                    continue;
+
+                var options = new LogVrlOptions { IdPrefix = containers ? ContainersIdPrefix : IdPrefix, DefaultClass = defaultClass };
+
+                var masking = LogVrlGenerator.Masking(input.Rules, inputs, options);
+                var parsing = LogVrlGenerator.Parsing(input.Rules, masking.Outputs, options);
+                var routes = LogVrlGenerator.ClassRoutes(input.Rules, parsing.OutputId, options);
+
+                // A stage with nothing to do (no type has parsing rules) has an empty program, which the agent refuses: it
+                // is left out, and what read from it reads from its inputs.
+                var skipped = new Dictionary<string, JsonArray>(StringComparer.Ordinal);
+
+                foreach (var component in masking.Components.Concat(parsing.Components).Concat(routes.Components))
                 {
-                    if (isContainers ? !containers : !files)
+                    var spec = RemapSpec(component.Definition);
+                    var rewired = Rewire((JsonArray)spec["inputs"], skipped);
+
+                    if (string.IsNullOrWhiteSpace((string)spec["source"]))
+                    {
+                        skipped[component.Id] = rewired;
                         continue;
+                    }
 
-                    var kind = $"{KindMetadata} {(isContainers ? "==" : "!=")} {LogVrlGenerator.Str(ContainersKind)}";
-
-                    outputs[RouterOutput(storageClass, isContainers)] = $"{LogVrlGenerator.ClassCondition(storageClass)} && {kind}";
-                    sinks[SinkId(storageClass, isContainers)] = Sink(targets[storageClass], $"{RouterId}.{RouterOutput(storageClass, isContainers)}", isContainers);
+                    spec["inputs"] = rewired;
+                    transforms[component.Id] = spec;
                 }
-            }
 
-            transforms[RouterId] = new JsonObject
-            {
-                ["type"] = "route",
-                ["inputs"] = new JsonArray(GuardId),
-                ["route"] = outputs,
-                ["rerouteUnmatched"] = false,
-            };
+                var guardId = GuardIdOf(containers);
+                var routerId = RouterIdOf(containers);
+
+                transforms[guardId] = new JsonObject
+                {
+                    ["type"] = "remap",
+                    ["inputs"] = Rewire(new JsonArray(routes.OutputId), skipped),
+                    ["source"] = guard,
+                };
+
+                var outputs = new JsonObject();
+
+                foreach (var storageClass in classes)
+                {
+                    outputs[storageClass] = LogVrlGenerator.ClassCondition(storageClass);
+                    sinks[SinkId(storageClass, containers)] = Sink(targets[storageClass], $"{routerId}.{storageClass}", containers);
+                }
+
+                transforms[routerId] = new JsonObject
+                {
+                    ["type"] = "route",
+                    ["inputs"] = new JsonArray(guardId),
+                    ["route"] = outputs,
+                    ["rerouteUnmatched"] = false,
+                };
+            }
 
             return new JsonObject { ["transforms"] = transforms, ["sinks"] = sinks };
         }
@@ -493,13 +521,13 @@ namespace HSMServer.Core.ProductLogs.Host
 
             vrl.AppendLine($"hsm_class = string({LogVrlGenerator.ClassMetadata}) ?? \"\"");
 
-            // The store's name field, where it is not `product` (an existing store's tenant).
-            foreach (var storageClass in classes.Where(c => targets[c].NameField != "product"))
-                vrl.AppendLine($"if hsm_class == {LogVrlGenerator.Str(storageClass)} {{ .{targets[storageClass].NameField} = .product; del(.product) }}");
+            // A cut event keeps the fields that say whose line it is and the stream fields of every class, so a cut line
+            // stays in its stream.
+            var kept = KeptFields.Concat(classes.SelectMany(c => targets[c].StreamFields)).Distinct(StringComparer.Ordinal).ToList();
 
             // Fields: the store drops a line with more than 1000.
             vrl.AppendLine($"if length(keys(flatten(.))) > {MaxFields} {{");
-            AppendKept(vrl, "  ", withMessage: true);
+            AppendKept(vrl, "  ", kept, withMessage: true);
             vrl.AppendLine("  hsm_k.parse_skipped = \"too_many_fields\"");
             vrl.AppendLine("  . = hsm_k");
             vrl.AppendLine("}");
@@ -529,23 +557,39 @@ namespace HSMServer.Core.ProductLogs.Host
             vrl.AppendLine("hsm_b = length(encode_json(.))");
             vrl.AppendLine($"if hsm_b > {MaxEventBytes} {{");
             vrl.AppendLine("  hsm_msg = string(.message) ?? encode_json(.message)");
-            AppendKept(vrl, "  ", withMessage: false);
+            AppendKept(vrl, "  ", kept, withMessage: false);
             vrl.AppendLine($"  hsm_k.message = truncate(hsm_msg, {MessageChars})");
             vrl.AppendLine("  hsm_k.truncated = true");
             vrl.AppendLine("  hsm_k.original_bytes = hsm_b");
             vrl.AppendLine("  . = hsm_k");
             vrl.AppendLine("}");
 
+            // The store's name field, where it is not `product` (an existing store's tenant): last, after both cuts, which
+            // keep `product`.
+            foreach (var storageClass in classes.Where(c => targets[c].NameField != "product"))
+                vrl.AppendLine($"if hsm_class == {LogVrlGenerator.Str(storageClass)} {{ .{targets[storageClass].NameField} = .product; del(.product) }}");
+
             return vrl.ToString().Replace("\r\n", "\n");
         }
 
-        private static void AppendKept(StringBuilder vrl, string indent, bool withMessage)
+        private static void AppendKept(StringBuilder vrl, string indent, IReadOnlyList<string> kept, bool withMessage)
         {
             vrl.AppendLine($"{indent}hsm_k = {{}}");
 
-            foreach (var field in withMessage ? KeptFields.Append("message") : KeptFields)
-                vrl.AppendLine($"{indent}if exists(.{field}) {{ hsm_k.{field} = .{field} }}");
+            foreach (var field in withMessage ? kept.Append("message") : kept)
+            {
+                var path = VrlPath(field);
+                vrl.AppendLine($"{indent}if exists(.{path}) {{ hsm_k.{path} = .{path} }}");
+            }
         }
+
+        // A field name as a VRL path: a dot nests (as the store flattens nested fields), a part that is not a plain
+        // identifier is quoted.
+        private static string VrlPath(string field) =>
+            string.Join(".", field.Split('.').Select(part => PlainPathPartRegex().IsMatch(part) ? part : LogVrlGenerator.Str(part)));
+
+        [GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]*$")]
+        private static partial Regex PlainPathPartRegex();
 
 
         // === Helpers ===

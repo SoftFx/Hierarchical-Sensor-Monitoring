@@ -91,6 +91,65 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.True(errors.ToDictionary().ContainsKey(key), $"expected an error at {key}, got: {errors}");
         }
 
+        // As the Linux agent's helper checks the patterns it reads: no '.', '..' or empty part, and no wildcard in a part
+        // that starts with '.' (the glob Vector uses would match it against '..').
+        [Theory]
+        [InlineData("include", "./x.log")]
+        [InlineData("include", "a/../x.log")]
+        [InlineData("include", "a//x.log")]
+        [InlineData("include", "archive/")]
+        [InlineData("include", ".*/x.log")]
+        [InlineData("include", "a/.?/x.log")]
+        [InlineData("exclude", ".[.a]/x.log")]
+        [InlineData("exclude", ".{a,.}\\x.log")]
+        [InlineData("path", "/var/log/./app")]
+        public void AFolderPatternTheHelperRefuses_IsRefused(string field, string text)
+        {
+            var source = new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var/log/app", Include = ["*.log"] };
+            source = field switch
+            {
+                "include" => source with { Include = [text] },
+                "exclude" => source with { Exclude = [text] },
+                _ => source with { Path = text },
+            };
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([source], ofType: false, errors);
+
+            Assert.True(errors.ToDictionary().ContainsKey($"sources[0].{field}"), $"expected an error at {field}, got: {errors}");
+        }
+
+        [Theory]
+        [InlineData("*.log")]
+        [InlineData(".hidden.log")]
+        [InlineData("archive/*.txt")]
+        [InlineData("a.b/*.log")]
+        public void AFolderPatternTheHelperTakes_IsAccepted(string mask)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var/log/app", Include = [mask] }],
+                ofType: false, errors);
+
+            Assert.False(errors.Any, errors.ToString());
+        }
+
+        // A container filter is a name prefix of the name or the id: a name, and not only hex digits.
+        [Theory]
+        [InlineData("abc123", false)]
+        [InlineData("-web", false)]
+        [InlineData("web/1", false)]
+        [InlineData("gateway-", true)]
+        [InlineData("web_1.a", true)]
+        public void AContainerName_IsANamePrefixThatCannotMatchAnId(string name, bool accepted)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Containers, IncludeNames = [name] }], ofType: false, errors);
+
+            Assert.Equal(accepted, !errors.ToDictionary().ContainsKey("sources[0].includeNames"));
+        }
+
         [Fact]
         public void TheGenerator_RefusesASecretReference_InAStringAndInARegex()
         {

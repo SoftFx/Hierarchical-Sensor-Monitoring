@@ -1,16 +1,15 @@
 {
-  "version": "d6ddc7b3073c26c5",
+  "version": "8d2456e0e7eb4ecf",
   "files": [
     {
       "name": "pipeline.json",
-      "version": "4e74a5df2d408649",
+      "version": "3df2b6f4585b87ca",
       "spec": {
         "transforms": {
           "logs_mask": {
             "type": "remap",
             "inputs": [
               "stamp-audit-journal-a240870d",
-              "stamp-containers",
               "stamp-root",
               "stamp-srv-logs"
             ],
@@ -63,10 +62,67 @@
               "logs_guard"
             ],
             "route": {
-              "long": "%hsm_class == \"long\" && %hsm_kind != \"containers\"",
-              "long_containers": "%hsm_class == \"long\" && %hsm_kind == \"containers\"",
-              "short": "%hsm_class == \"short\" && %hsm_kind != \"containers\"",
-              "short_containers": "%hsm_class == \"short\" && %hsm_kind == \"containers\""
+              "long": "%hsm_class == \"long\"",
+              "short": "%hsm_class == \"short\""
+            },
+            "rerouteUnmatched": false
+          },
+          "logs_ctr_mask": {
+            "type": "remap",
+            "inputs": [
+              "stamp-containers"
+            ],
+            "source": "%hsm_stamp = {\"application\": .application, \"host\": .host, \"log\": .log, \"product\": .product, \"product_type\": .product_type}\nif exists(.message) {\n  msg = if is_string(.message) { string!(.message) } else { encode_json(.message) }\n  msg = replace(msg, r'Bearer [A-Za-z0-9._-]+', \"Bearer ***\")\n  hsm_type = %hsm_stamp.product_type\n  if hsm_type == \"gateway\" {\n    msg = replace(msg, r'(^|[\\x01|\\r\\n])(554|925)=[^\\x01|\\r\\n]*', \"$\\{1}$\\{2}=***\")\n    if contains(msg, \"\\\\u\") || contains(msg, \"\\\\\\\"\") {\n      hsm_j, hsm_je = parse_json(msg)\n      if hsm_je == null && (is_object(hsm_j) || is_array(hsm_j)) {\n        hsm_w = {\"v\": hsm_j}\n        hsm_w = map_values(hsm_w, recursive: true) -> |hsm_v1| {\n          if is_string(hsm_v1) {\n            hsm_s1, hsm_e1 = parse_json(string!(hsm_v1))\n            if hsm_e1 == null && (is_object(hsm_s1) || is_array(hsm_s1)) {\n              hsm_w1 = {\"v\": hsm_s1}\n              hsm_w1 = map_values(hsm_w1, recursive: true) -> |hsm_v2| {\n                if is_string(hsm_v2) {\n                  hsm_s2, hsm_e2 = parse_json(string!(hsm_v2))\n                  if hsm_e2 == null && (is_object(hsm_s2) || is_array(hsm_s2)) {\n                    hsm_w2 = {\"v\": hsm_s2}\n                    hsm_w2 = map_values(hsm_w2, recursive: true) -> |hsm_v3| {\n                      if is_string(hsm_v3) {\n                        hsm_s3, hsm_e3 = parse_json(string!(hsm_v3))\n                        if hsm_e3 == null && (is_object(hsm_s3) || is_array(hsm_s3)) {\n                          hsm_w3 = {\"v\": hsm_s3}\n                          hsm_t3 = encode_json(hsm_w3.v)\n                          replace(hsm_t3, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n                        } else { hsm_v3 }\n                      } else { hsm_v3 }\n                    }\n                    hsm_t2 = encode_json(hsm_w2.v)\n                    replace(hsm_t2, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n                  } else { hsm_v2 }\n                } else { hsm_v2 }\n              }\n              hsm_t1 = encode_json(hsm_w1.v)\n              replace(hsm_t1, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n            } else { hsm_v1 }\n          } else { hsm_v1 }\n        }\n        msg = encode_json(hsm_w.v)\n      }\n    }\n    msg = replace(msg, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n    msg = replace(msg, r'(\\\\\"(?i:password)\\\\\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*)(?:\\\\\"(?:[^\"\\\\]|\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\"|\\\\\\\\[^\"\\\\]|\\\\[^\"\\\\])*\\\\\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\\\\\"***\\\\\\\"\")\n    if match(msg, r'\\\\*\"(?i:password)\\\\*\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*[\\[{]') { abort }\n    hsm_d = decode_percent(replace(msg, r'\\\\+u00([0-9a-fA-F]{2})', \"%$1\"))\n    hsm_d = replace(hsm_d, r'\\\\*\"(?i:password)\\\\*\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*\\\\*\"\\*\\*\\*\\\\*\"', \"\")\n    hsm_unmasked = match(hsm_d, r'\\\\*\"(?i:password)\\\\*\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*')\n    if hsm_unmasked { abort }\n  }\n  .message = msg\n}\n",
+            "dropOnError": true,
+            "rerouteDropped": true
+          },
+          "logs_ctr_mask_failed": {
+            "type": "remap",
+            "inputs": [
+              "logs_ctr_mask.dropped"
+            ],
+            "source": "%hsm_stamp = {\"application\": .application, \"host\": .host, \"log\": .log, \"product\": .product, \"product_type\": .product_type}\n.message = \"[masking failed]\"\n.hsm_masking_failed = true\n",
+            "dropOnAbort": false
+          },
+          "logs_ctr_parse": {
+            "type": "remap",
+            "inputs": [
+              "logs_ctr_mask",
+              "logs_ctr_mask_failed"
+            ],
+            "source": "if .hsm_masking_failed != true {\n  hsm_type = %hsm_stamp.product_type\n  if hsm_type == \"gateway\" {\n    if match((string(.application) ?? \"\"), r'^api.*$') && true {\n      hsm_p, hsm_err = parse_json(string(.message) ?? \"\")\n      if hsm_err == null && is_object(hsm_p) {\n        hsm_o = object(hsm_p) ?? {}\n        hsm_o = filter(hsm_o) -> |hsm_k, _hsm_v| { !includes([\"_msg\", \"_stream\", \"_stream_fields\", \"_stream_id\", \"_time\", \"application\", \"host\", \"hsm_masking_failed\", \"hsm_rule_failed\", \"log\", \"message\", \"product\", \"product_type\", \"timestamp\"], downcase(strip_whitespace(hsm_k))) }\n        hsm_mt = encode_json(hsm_o)\n        hsm_mt = replace(hsm_mt, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n        hsm_mt = replace(hsm_mt, r'(\\\\\"(?i:password)\\\\\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*)(?:\\\\\"(?:[^\"\\\\]|\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\"|\\\\\\\\[^\"\\\\]|\\\\[^\"\\\\])*\\\\\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\\\\\"***\\\\\\\"\")\n        hsm_d = decode_percent(replace(hsm_mt, r'\\\\+u00([0-9a-fA-F]{2})', \"%$1\"))\n        hsm_d = replace(hsm_d, r'\\\\*\"(?i:password)\\\\*\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*\\\\*\"\\*\\*\\*\\\\*\"', \"\")\n        hsm_unmasked = match(hsm_d, r'\\\\*\"(?i:password)\\\\*\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*')\n        hsm_m, hsm_me = parse_json(hsm_mt)\n        if hsm_me == null && is_object(hsm_m) && !hsm_unmasked && !match(hsm_mt, r'\\\\*\"(?i:password)\\\\*\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*[\\[{]') {\n          hsm_x = object(hsm_m) ?? {}\n          . = merge(., hsm_x)\n        } else { .hsm_rule_failed = \"json-lines\" }\n      } else { .hsm_rule_failed = \"json-lines\" }\n    }\n  }\n}\n"
+          },
+          "logs_ctr_restamp": {
+            "type": "remap",
+            "inputs": [
+              "logs_ctr_parse"
+            ],
+            "source": "if %hsm_stamp.application != null { .application = %hsm_stamp.application } else { del(.application) }\nif %hsm_stamp.host != null { .host = %hsm_stamp.host } else { del(.host) }\nif %hsm_stamp.log != null { .log = %hsm_stamp.log } else { del(.log) }\nif %hsm_stamp.product != null { .product = %hsm_stamp.product } else { del(.product) }\nif %hsm_stamp.product_type != null { .product_type = %hsm_stamp.product_type } else { del(.product_type) }\n",
+            "dropOnAbort": false
+          },
+          "logs_ctr_route": {
+            "type": "remap",
+            "inputs": [
+              "logs_ctr_restamp"
+            ],
+            "source": "hsm_type = %hsm_stamp.product_type\nif hsm_type == \"gateway\" {\n  if match((string(.application) ?? \"\"), r'^audit$') && true { %hsm_class = \"long\" } else { %hsm_class = \"short\" }\n}\nif %hsm_class == null { %hsm_class = \"short\" }\n",
+            "dropOnAbort": false
+          },
+          "logs_ctr_guard": {
+            "type": "remap",
+            "inputs": [
+              "logs_ctr_route"
+            ],
+            "source": "hsm_class = string(%hsm_class) ?? \"\"\nif length(keys(flatten(.))) > 900 {\n  hsm_k = {}\n  if exists(.timestamp) { hsm_k.timestamp = .timestamp }\n  if exists(.file) { hsm_k.file = .file }\n  if exists(.product) { hsm_k.product = .product }\n  if exists(.product_type) { hsm_k.product_type = .product_type }\n  if exists(.host) { hsm_k.host = .host }\n  if exists(.application) { hsm_k.application = .application }\n  if exists(.log) { hsm_k.log = .log }\n  if exists(.hsm_masking_failed) { hsm_k.hsm_masking_failed = .hsm_masking_failed }\n  if exists(.hsm_rule_failed) { hsm_k.hsm_rule_failed = .hsm_rule_failed }\n  if exists(.time_adjusted) { hsm_k.time_adjusted = .time_adjusted }\n  if exists(.original_time) { hsm_k.original_time = .original_time }\n  if exists(.message) { hsm_k.message = .message }\n  hsm_k.parse_skipped = \"too_many_fields\"\n  . = hsm_k\n}\nhsm_back = 0\nif hsm_class == \"long\" { hsm_back = 15768000\n} else if hsm_class == \"short\" { hsm_back = 2592000\n}\nhsm_now = now()\nhsm_t, hsm_te = timestamp(.timestamp)\nhsm_ok = false\nif hsm_te == null {\n  hsm_age = to_unix_timestamp(hsm_now) - to_unix_timestamp(hsm_t)\n  hsm_ok = hsm_age <= hsm_back && hsm_age >= -86400\n}\nif !hsm_ok {\n  if exists(.timestamp) { .original_time = .timestamp }\n  .timestamp = hsm_now\n  .time_adjusted = true\n}\nhsm_b = length(encode_json(.))\nif hsm_b > 245760 {\n  hsm_msg = string(.message) ?? encode_json(.message)\n  hsm_k = {}\n  if exists(.timestamp) { hsm_k.timestamp = .timestamp }\n  if exists(.file) { hsm_k.file = .file }\n  if exists(.product) { hsm_k.product = .product }\n  if exists(.product_type) { hsm_k.product_type = .product_type }\n  if exists(.host) { hsm_k.host = .host }\n  if exists(.application) { hsm_k.application = .application }\n  if exists(.log) { hsm_k.log = .log }\n  if exists(.hsm_masking_failed) { hsm_k.hsm_masking_failed = .hsm_masking_failed }\n  if exists(.hsm_rule_failed) { hsm_k.hsm_rule_failed = .hsm_rule_failed }\n  if exists(.time_adjusted) { hsm_k.time_adjusted = .time_adjusted }\n  if exists(.original_time) { hsm_k.original_time = .original_time }\n  hsm_k.message = truncate(hsm_msg, 32768)\n  hsm_k.truncated = true\n  hsm_k.original_bytes = hsm_b\n  . = hsm_k\n}\n"
+          },
+          "logs_ctr_class": {
+            "type": "route",
+            "inputs": [
+              "logs_ctr_guard"
+            ],
+            "route": {
+              "long": "%hsm_class == \"long\"",
+              "short": "%hsm_class == \"short\""
             },
             "rerouteUnmatched": false
           }
@@ -90,24 +146,6 @@
             "compression": "zstd",
             "buffer": "memory"
           },
-          "store-long-containers": {
-            "type": "http",
-            "inputs": [
-              "logs_class.long_containers"
-            ],
-            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,application,log&_msg_field=message&_time_field=timestamp",
-            "auth": {
-              "strategy": "basic",
-              "user": "SECRET[store.long_user]",
-              "password": "SECRET[store.long_password]"
-            },
-            "headers": {
-              "AccountID": "7",
-              "ProjectID": "0"
-            },
-            "compression": "zstd",
-            "buffer": "disk"
-          },
           "store-short": {
             "type": "http",
             "inputs": [
@@ -126,10 +164,28 @@
             "compression": "zstd",
             "buffer": "memory"
           },
+          "store-long-containers": {
+            "type": "http",
+            "inputs": [
+              "logs_ctr_class.long"
+            ],
+            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,application,log&_msg_field=message&_time_field=timestamp",
+            "auth": {
+              "strategy": "basic",
+              "user": "SECRET[store.long_user]",
+              "password": "SECRET[store.long_password]"
+            },
+            "headers": {
+              "AccountID": "7",
+              "ProjectID": "0"
+            },
+            "compression": "zstd",
+            "buffer": "disk"
+          },
           "store-short-containers": {
             "type": "http",
             "inputs": [
-              "logs_class.short_containers"
+              "logs_ctr_class.short"
             ],
             "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,application,log&_msg_field=message&_time_field=timestamp",
             "auth": {
@@ -172,11 +228,14 @@
     },
     {
       "name": "source-containers.json",
-      "version": "862fac21726dc8c6",
+      "version": "ff9a7a30c0265400",
       "spec": {
         "sources": {
           "src-containers": {
-            "type": "docker_logs"
+            "type": "docker_logs",
+            "includeContainers": [
+              "gateway-"
+            ]
           }
         },
         "transforms": {
@@ -185,7 +244,7 @@
             "inputs": [
               "src-containers"
             ],
-            "source": ".product = \"gateway-eu\"\n.product_type = \"gateway\"\n.host = get_hostname() ?? (string(.host) ?? \"\")\n.application = replace(string(.container_name) ?? \"\", r'^/', \"\")\n.log = string(.stream) ?? \"\"\n%hsm_kind = \"containers\"\n"
+            "source": ".product = \"gateway-eu\"\n.product_type = \"gateway\"\n.host = get_hostname() ?? (string(.host) ?? \"\")\n.application = replace(string(.container_name) ?? \"\", r'^/', \"\")\n.log = string(.stream) ?? \"\"\n"
           }
         }
       }

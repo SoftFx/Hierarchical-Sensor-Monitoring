@@ -353,7 +353,10 @@ namespace HSMServer.ServerConfiguration
                 && string.IsNullOrEmpty(uri.Query) && string.IsNullOrEmpty(uri.Fragment) && string.IsNullOrEmpty(uri.UserInfo))
                 return uri;
 
-            errors.Add($"{key} must be an absolute http(s) address with an optional path prefix and no query or login (was '{text}').");
+            // An address with a user part is not quoted: it may hold a password.
+            var was = text?.Contains('@') == true ? "an address with a user part, not shown" : $"'{text}'";
+
+            errors.Add($"{key} must be an absolute http(s) address with an optional path prefix and no query or login (was {was}).");
             return null;
         }
 

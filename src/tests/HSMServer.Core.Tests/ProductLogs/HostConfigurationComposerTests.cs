@@ -22,6 +22,20 @@ namespace HSMServer.Core.Tests.ProductLogs
     }
 
 
+    /// <summary>Runs when the Linux agent's helper source (part L2 of #2040) is in the repository; skipped, visibly, otherwise.</summary>
+    public sealed class HelperSchemaFactAttribute : FactAttribute
+    {
+        public static string SchemaPath =>
+            Path.Combine(HostConfigurationComposerTests.RepositoryRoot(), "src", "probe-linux", "hsm-linux-probe-logs", "src", "schema.rs");
+
+        public HelperSchemaFactAttribute()
+        {
+            if (!File.Exists(SchemaPath))
+                Skip = "The Linux agent's helper (hsm-linux-probe-logs, part L2 of #2040) is not in this repository yet";
+        }
+    }
+
+
     /// <summary>
     /// The host configuration of a product's Linux agents (#2038): the structure the agent's root helper takes, composed
     /// from the product's sources, its type's rules and the store's classes in the folder's tenant, with the guard and one
@@ -96,10 +110,11 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             type ??= GatewayType();
 
+            // The containers convention as an administrator sets it for the product: the agent ships only containers named.
             var sources = new List<EffectiveLogSource>
             {
                 new(new LogSource { Id = LogSource.ConventionRootId, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention }, false, true),
-                new(new LogSource { Id = LogSource.ConventionContainersId, Kind = LogSourceKind.Containers, Origin = LogSourceOrigin.Convention }, false, true),
+                new(new LogSource { Id = LogSource.ConventionContainersId, Kind = LogSourceKind.Containers, Origin = LogSourceOrigin.Convention, IncludeNames = ["gateway-"] }, false, false),
             };
 
             sources.AddRange((own ??
@@ -114,8 +129,11 @@ namespace HSMServer.Core.Tests.ProductLogs
                 new LogRuleSet([new LogMaskingRule { Id = "all", Kind = LogMaskingKind.Regex, Pattern = "Bearer [A-Za-z0-9._-]+", Replacement = "Bearer ***" }], [type]));
         }
 
-        private static HostComposition Compose(HostLogInput input = null, LogStoreOptions store = null, MemorySecrets secrets = null) =>
-            HostConfigurationComposer.Compose(input ?? Input(), store ?? Store(), secrets ?? Secrets());
+        // The server's version key of the tests.
+        internal static readonly byte[] VersionKey = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];
+
+        internal static HostComposition Compose(HostLogInput input = null, LogStoreOptions store = null, MemorySecrets secrets = null, byte[] versionKey = null) =>
+            HostConfigurationComposer.Compose(input ?? Input(), store ?? Store(), secrets ?? Secrets(), versionKey ?? VersionKey);
 
 
         // === The structure ===
@@ -208,9 +226,14 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             var journal = Compose().Sources.Single(s => s.SourceId == "Audit:Journal").ComponentId;
 
-            Assert.Equal(["stamp-" + journal["src-".Length..], "stamp-containers", "stamp-root", "stamp-srv-logs"], Strings(mask["inputs"]));
+            Assert.Equal(["stamp-" + journal["src-".Length..], "stamp-root", "stamp-srv-logs"], Strings(mask["inputs"]));
             Assert.True((bool)mask["dropOnError"]);
             Assert.True((bool)mask["rerouteDropped"]);
+
+            var containersMask = FileSpec(Compose(), HostConfigurationComposer.PipelineFile)["transforms"]!["logs_ctr_mask"]!.AsObject();
+
+            Assert.Equal(["stamp-containers"], Strings(containersMask["inputs"]));
+            Assert.True((bool)containersMask["dropOnError"]);
         }
 
         [Fact]
@@ -232,7 +255,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal("memory", (string)shortSink["buffer"]);
             Assert.Equal(["logs_class.short"], Strings(shortSink["inputs"]));
             Assert.Equal("disk", (string)sinks["store-short-containers"]!["buffer"]);
-            Assert.Equal(["logs_class.short_containers"], Strings(sinks["store-short-containers"]!["inputs"]));
+            Assert.Equal(["logs_ctr_class.short"], Strings(sinks["store-short-containers"]!["inputs"]));
 
             // Only the folder's tenant's logins, never another tenant's.
             Assert.Equal(new Dictionary<string, string>
@@ -269,25 +292,56 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Contains("> 900", guard);
         }
 
-        [Fact]
-        public void AStoreWhoseNameFieldIsNotProduct_GetsTheNameThere()
+        // An existing store's tenant: the product's name in its own field, and stream fields of its own.
+        internal static LogStoreOptions StoreWithItsOwnFields(params string[] streamFields)
         {
             var store = Store();
-            store = new LogStoreOptions
+
+            return new LogStoreOptions
             {
                 Mode = store.Mode,
                 Targets = [.. store.Targets.Select(t => new LogStoreTarget
                 {
                     ClassName = t.ClassName, WriteUri = t.WriteUri, Write = t.Write, AccountId = t.AccountId, ProjectId = t.ProjectId,
-                    StreamFields = ["service"], NameField = "service", ReadUri = t.ReadUri, IsBundled = false, Retention = t.Retention,
+                    StreamFields = streamFields, NameField = "service", ReadUri = t.ReadUri, IsBundled = false, Retention = t.Retention,
                 })],
             };
+        }
 
-            var pipeline = FileSpec(Compose(store: store), HostConfigurationComposer.PipelineFile);
+        [Fact]
+        public void AStoreWhoseNameFieldIsNotProduct_GetsTheNameThere_AfterBothCuts()
+        {
+            var pipeline = FileSpec(Compose(store: StoreWithItsOwnFields("service")), HostConfigurationComposer.PipelineFile);
             var guard = (string)pipeline["transforms"]![HostConfigurationComposer.GuardId]!["source"];
+            var rename = guard.IndexOf("if hsm_class == \"short\" { .service = .product; del(.product) }", StringComparison.Ordinal);
 
-            Assert.Contains("if hsm_class == \"short\" { .service = .product; del(.product) }", guard);
+            Assert.True(rename > 0, guard);
+            // Both cuts keep `product`; the name moves after them, so a cut line keeps it.
+            Assert.True(rename > guard.LastIndexOf(". = hsm_k", StringComparison.Ordinal), guard);
             Assert.StartsWith("https://logs.example.com/insert/jsonline?_stream_fields=service&", (string)pipeline["sinks"]!["store-short"]!["uri"]);
+        }
+
+        [Fact]
+        public void ACutLine_KeepsTheStreamFieldsOfTheStore()
+        {
+            var guard = (string)FileSpec(Compose(store: StoreWithItsOwnFields("service", "env", "deploy-zone", "k8s.pod")), HostConfigurationComposer.PipelineFile)
+                ["transforms"]![HostConfigurationComposer.GuardId]!["source"];
+
+            foreach (var kept in new[] { "if exists(.env) { hsm_k.env = .env }", "if exists(.\"deploy-zone\") { hsm_k.\"deploy-zone\" = .\"deploy-zone\" }",
+                                         "if exists(.k8s.pod) { hsm_k.k8s.pod = .k8s.pod }", "if exists(.product) { hsm_k.product = .product }" })
+                Assert.Equal(2, Regex.Matches(guard, Regex.Escape(kept)).Count);
+        }
+
+        [Theory]
+        [InlineData("a..b")]
+        [InlineData(".a")]
+        [InlineData("a b")]
+        public void AStreamFieldThatIsNotAPath_IsARefusal(string field)
+        {
+            var composition = Compose(store: StoreWithItsOwnFields("service", field));
+
+            Assert.Equal(HostCompositionOutcome.Refused, composition.Outcome);
+            Assert.Contains("stream fields", composition.Reason);
         }
 
         [Fact]
@@ -304,15 +358,13 @@ namespace HSMServer.Core.Tests.ProductLogs
         [Fact]
         public void ContainerExclusionsTheDockerSourceCannotMake_AreInTheStamp()
         {
-            var input = Input(own:
-            [
-                new LogSource
-                {
-                    Id = LogSource.ConventionContainersId, Kind = LogSourceKind.Containers, Origin = LogSourceOrigin.Convention,
-                    IncludeNames = ["app-"], ExcludeImages = ["busybox:latest"], ExcludeLabels = ["noisy", "tier=debug"],
-                },
-            ]);
-            input = input with { Sources = [.. input.Sources.Where(s => s.Source.Id != LogSource.ConventionContainersId || !s.Implicit)] };
+            var containers = new LogSource
+            {
+                Id = LogSource.ConventionContainersId, Kind = LogSourceKind.Containers, Origin = LogSourceOrigin.Convention,
+                IncludeNames = ["app-"], ExcludeImages = ["busybox:latest"], ExcludeLabels = ["noisy", "tier=debug"],
+            };
+            var input = Input(own: [containers]);
+            input = input with { Sources = [.. input.Sources.Where(s => s.Source.Id != LogSource.ConventionContainersId || ReferenceEquals(s.Source, containers))] };
 
             var spec = FileSpec(Compose(input), "source-containers.json");
             var stamp = (string)spec["transforms"]!["stamp-containers"]!["source"];
@@ -321,7 +373,99 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Contains("if includes([\"busybox:latest\"], string(.image) ?? \"\") { abort }", stamp);
             Assert.Contains("if (get(hsm_l, [\"noisy\"]) ?? null) != null { abort }", stamp);
             Assert.Contains("if (get(hsm_l, [\"tier\"]) ?? null) == \"debug\" { abort }", stamp);
-            Assert.Contains("%hsm_kind = \"containers\"", stamp);
+        }
+
+        /// <summary>
+        /// The file sources and the containers go through chains that never meet, each masked first: the agent's helper
+        /// follows every input statically (any reader of <c>x</c> or <c>x.&lt;output&gt;</c> is downstream of <c>x</c>), and
+        /// deletes a read file only when every sink its source reaches has a memory buffer (ADR-0026 points 7 and 12).
+        /// </summary>
+        [Fact]
+        public void FileSourcesAndContainers_ReachOnlyTheirOwnSinks_EachMaskedFirst()
+        {
+            var composition = Compose();
+            var components = composition.Configuration.Files
+                .SelectMany(f => new[] { "sources", "transforms", "sinks" }.SelectMany(section =>
+                    (f.Spec[section]?.AsObject() ?? []).Select(p => (Id: p.Key, Section: section, Spec: p.Value!.AsObject()))))
+                .ToList();
+
+            List<string> Readers(string id) =>
+                [.. components.Where(c => c.Spec["inputs"] is JsonArray inputs && inputs.Any(i => (string)i == id || ((string)i).StartsWith(id + ".", StringComparison.Ordinal)))
+                              .Select(c => c.Id)];
+
+            List<string> Downstream(string source)
+            {
+                var seen = new List<string>();
+                var queue = new Queue<string>([source]);
+
+                while (queue.TryDequeue(out var id))
+                    foreach (var reader in Readers(id).Where(r => !seen.Contains(r)))
+                    {
+                        seen.Add(reader);
+                        queue.Enqueue(reader);
+                    }
+
+                return seen;
+            }
+
+            var sources = components.Where(c => c.Section == "sources").ToList();
+
+            Assert.Equal(4, sources.Count);
+
+            foreach (var source in sources)
+            {
+                var containers = (string)source.Spec["type"] == "docker_logs";
+                var stamp = Assert.Single(Readers(source.Id));
+                var sinks = Downstream(source.Id).Where(id => components.Single(c => c.Id == id).Section == "sinks").ToList();
+
+                Assert.Equal((containers ? HostConfigurationComposer.ContainersIdPrefix : HostConfigurationComposer.IdPrefix) + "mask", Assert.Single(Readers(stamp)));
+                Assert.Equal(["store-long", "store-short"], sinks.Select(s => s.Replace("-containers", "")).Order(StringComparer.Ordinal));
+                Assert.All(sinks, sink => Assert.Equal(containers ? "disk" : "memory", (string)components.Single(c => c.Id == sink).Spec["buffer"]));
+            }
+        }
+
+        // The convention as it comes when nobody set it: no names, which the agent's helper refuses (it ships no container it
+        // was not given by name). The source is left out with the reason; the rest is composed.
+        [Fact]
+        public void TheContainersConventionWithoutNames_IsLeftOut_WithTheReason()
+        {
+            var input = Input();
+            input = input with
+            {
+                Sources = [.. input.Sources.Select(s => s.Source.Id == LogSource.ConventionContainersId
+                    ? new EffectiveLogSource(new LogSource { Id = LogSource.ConventionContainersId, Kind = LogSourceKind.Containers, Origin = LogSourceOrigin.Convention }, false, true)
+                    : s)],
+            };
+
+            var composition = Compose(input);
+            var entry = composition.Sources.Single(s => s.SourceId == LogSource.ConventionContainersId);
+
+            Assert.Equal(HostCompositionOutcome.Composed, composition.Outcome);
+            Assert.False(entry.Included);
+            Assert.Contains("container names", entry.Skipped);
+            Assert.DoesNotContain("source-containers.json", composition.Configuration.Files.Select(f => f.Name));
+            Assert.DoesNotContain(FileSpec(composition, HostConfigurationComposer.PipelineFile)["sinks"]!.AsObject(), s => s.Key.EndsWith("-containers"));
+        }
+
+        // A name any host's policy refuses leaves the source out with the helper's reason.
+        [Theory]
+        [InlineData("abc123", "could also match container ids")]
+        [InlineData("-app", "is not a container name")]
+        [InlineData("app/web", "is not a container name")]
+        public void AContainerNameTheHelperRefuses_LeavesTheSourceOut(string name, string reason)
+        {
+            var input = Input();
+            input = input with
+            {
+                Sources = [.. input.Sources.Select(s => s.Source.Id == LogSource.ConventionContainersId
+                    ? new EffectiveLogSource(s.Source with { IncludeNames = ["gateway-", name] }, false, false)
+                    : s)],
+            };
+
+            var entry = Compose(input).Sources.Single(s => s.SourceId == LogSource.ConventionContainersId);
+
+            Assert.False(entry.Included);
+            Assert.Contains(reason, entry.Skipped);
         }
 
         [Fact]
@@ -368,6 +512,24 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.NotEqual(before.Version, after.Version);
             Assert.Equal(before.Configuration.Files.Select(f => f.Version), after.Configuration.Files.Select(f => f.Version));
             Assert.Equal("rotated-password-0123456789", after.Configuration.Secrets["short_password"]);
+        }
+
+        // The version is seen by the product's viewers (the agent posts it): it is keyed by the server, so it cannot be
+        // checked against a guessed password.
+        [Fact]
+        public void TheVersion_IsKeyedByTheServer_AndIsNoPlainHashOfThePasswords()
+        {
+            var composition = Compose();
+            var other = Compose(versionKey: [.. Enumerable.Repeat((byte)7, 32)]);
+
+            Assert.NotEqual(composition.Version, other.Version);
+            Assert.Equal(composition.Configuration.Files.Select(f => f.Version), other.Configuration.Files.Select(f => f.Version));
+
+            var plain = HostConfigurationComposer.Hash(string.Join("\n", composition.Configuration.Files.Select(f => $"{f.Name} {f.Version}")
+                .Concat(composition.Configuration.Secrets.Select(p => $"{p.Key}={p.Value}"))));
+
+            Assert.NotEqual(plain, composition.Version);
+            Assert.Throws<ArgumentException>(() => Compose(versionKey: new byte[8]));
         }
 
 
@@ -431,6 +593,17 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
         [Fact]
+        public void AWriteAddressWithAUserPart_IsARefusal_ThatNeverQuotesIt()
+        {
+            var composition = Compose(store: Store(writeUrl: "https://writer:pa55word@logs.example.com"));
+
+            Assert.Equal(HostCompositionOutcome.Refused, composition.Outcome);
+            Assert.Contains("user part", composition.Reason);
+            Assert.DoesNotContain("pa55word", composition.Reason);
+            Assert.DoesNotContain("logs.example.com", composition.Reason);
+        }
+
+        [Fact]
         public void ATypeWhoseRulesAreMissing_IsARefusal()
         {
             var input = Input() with { Rules = new LogRuleSet([], []) };
@@ -441,7 +614,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [Fact]
         public void TheStoreOff_ComposesNothing()
         {
-            Assert.Equal(HostCompositionOutcome.StoreOff, HostConfigurationComposer.Compose(Input(), LogStoreOptions.Off, Secrets()).Outcome);
+            Assert.Equal(HostCompositionOutcome.StoreOff, Compose(store: LogStoreOptions.Off).Outcome);
         }
 
         [Fact]
@@ -527,6 +700,22 @@ namespace HSMServer.Core.Tests.ProductLogs
                 ("helper's id", v => v["sinks"]!["hsm_metrics"] = v["sinks"]!["class_short"]!.DeepClone()),
                 ("id twice", v => v["sinks"]!["app"] = v["sinks"]!["class_short"]!.DeepClone()),
                 ("socket sink", v => v["sinks"]!["class_short"]!["type"] = "socket"),
+                // A part the glob would match against '.' or '..' (the helper's review 2, item 1), and the root itself.
+                ("dot part with ?", v => v["sources"]!["app"]!["include"] = new JsonArray("/var/log/hsm/app/.?/x.log")),
+                ("dot part with a class", v => v["sources"]!["app"]!["include"] = new JsonArray("/var/log/hsm/app/.[.a]/x.log")),
+                ("dot part with braces", v => v["sources"]!["app"]!["include"] = new JsonArray("/var/log/hsm/.{a,.}/x.log")),
+                ("dot part with * in an exclude", v => v["sources"]!["app"]!["exclude"] = new JsonArray("/var/log/hsm/.*/x.log")),
+                ("dot part", v => v["sources"]!["app"]!["include"] = new JsonArray("/var/log/hsm/./x.log")),
+                ("the root", v => v["sources"]!["app"]!["include"] = new JsonArray("/")),
+                // Containers: none named, or a filter no policy allows.
+                ("every container", v => v["sources"]!["ctr"]!["includeContainers"] = new JsonArray()),
+                ("no includeContainers", v => v["sources"]!["ctr"]!.AsObject().Remove("includeContainers")),
+                ("container filter that also matches container ids", v => v["sources"]!["ctr"]!["includeContainers"] = new JsonArray("app-", "abc123")),
+                ("container filter that is not a name", v => v["sources"]!["ctr"]!["includeContainers"] = new JsonArray("-app")),
+                // VRL that writes event contents to Vector's own log (the helper's review 2, item 5).
+                ("log", v => v["transforms"]!["mask_app"]!["source"] = "log(\"LEAKED: \" + string!(.message), level: \"error\")"),
+                ("assert", v => v["transforms"]!["mask_app"]!["source"] = "assert!(false, string!(.message))"),
+                ("assert_eq", v => v["transforms"]!["keep"]!["condition"] = "assert_eq!(.message, 1, message: string!(.message))"),
             };
 
             Assert.Null(HostConfigurationSchema.CheckSpec(HelperStandardSpec()));
@@ -542,13 +731,29 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.NotNull(HostConfigurationSchema.CheckSpec(new JsonObject()));
         }
 
+        /// <summary>The cases of the helper's <c>a_word_that_contains_a_denied_name_is_not_a_call</c>.</summary>
         [Fact]
         public void AWordThatContainsADeniedName_IsNotACall()
         {
             Assert.Null(HostConfigurationSchema.CheckVrl("x", ".my_http_request_count = 1"));
             Assert.Null(HostConfigurationSchema.CheckVrl("x", ".x = \"dns_lookup_done\""));
             Assert.NotNull(HostConfigurationSchema.CheckVrl("x", ".x = dns_lookup (\"a\")"));
-            Assert.NotNull(HostConfigurationSchema.CheckVrl("x", "# get_env_var\n."));
+
+            // A name that is not called: a field, a string, a comment.
+            Assert.Null(HostConfigurationSchema.CheckVrl("x", "# get_env_var\n."));
+            Assert.Null(HostConfigurationSchema.CheckVrl("x", ".log = \"audit\"\nif .log == \"x\" { .a = 1 }"));
+            Assert.Null(HostConfigurationSchema.CheckVrl("x", "exists(.log)"));
+            Assert.Null(HostConfigurationSchema.CheckVrl("x", ".m = parse_regex!(.message, r'error log: (\\d+)')"));
+
+            // Any spelling of a call: `!`, spaces, line breaks and comments before the parenthesis.
+            foreach (var call in new[] { "log(.message)", "log!(.message)", "log ! (.message)", "log\n(.message)", "log # a comment\n(.message)", ".a = assert_eq!(1, 1)" })
+                Assert.True(HostConfigurationSchema.CheckVrl("x", call) is { } refused && refused.Contains("is not allowed"), call);
+
+            Assert.EndsWith("the VRL function log is not allowed", HostConfigurationSchema.CheckVrl("x", "log ! (.message)"));
+
+            // The helper's pattern does not tell a literal from code: a denied name followed by '(' in a string or a regex is
+            // refused on both sides alike.
+            Assert.NotNull(HostConfigurationSchema.CheckVrl("x", ".m = parse_regex!(.message, r'error log (\\d+)')"));
         }
 
         [Fact]
@@ -574,20 +779,20 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.DoesNotContain("wr\"iter", HostConfigurationSchema.Check(With(value: "wr\"iter")));
         }
 
-        /// <summary>The deny-list is the helper's, word for word, once the helper's source is in this repository.</summary>
-        [Fact]
+        /// <summary>
+        /// The deny-list and the call pattern are the helper's, word for word, once the helper's source is in this
+        /// repository (skipped, and shown as skipped, until part L2 of #2040 is merged; the list was copied from it).
+        /// </summary>
+        [HelperSchemaFact]
         public void TheDenyList_IsTheHelpers()
         {
-            var schema = Path.Combine(RepositoryRoot(), "src", "probe-linux", "hsm-linux-probe-logs", "src", "schema.rs");
-
-            if (!File.Exists(schema))
-                return; // Part L2 of #2040 is not merged yet; the list was copied from it (see HostConfigurationSchema).
-
-            var text = File.ReadAllText(schema);
+            var text = File.ReadAllText(HelperSchemaFactAttribute.SchemaPath);
             var list = Regex.Match(text, @"DENIED_VRL_FUNCTIONS: &\[&str\] = &\[(?<items>[^\]]*)\]");
 
             Assert.True(list.Success, "DENIED_VRL_FUNCTIONS not found in schema.rs");
             Assert.Equal(Regex.Matches(list.Groups["items"].Value, "\"([a-z_]+)\"").Select(m => m.Groups[1].Value), HostConfigurationSchema.DeniedVrlFunctions);
+            Assert.Contains($"let gap = r\"{HostConfigurationSchema.VrlGap}\";", text);
+            Assert.Contains("r\"\\b({})\\b{gap}!?{gap}\\(\"", text);
         }
 
 

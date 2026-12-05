@@ -14,21 +14,22 @@ namespace HSMServer.Core.ProductLogs.Host
     /// level), the same component id, input, pattern, header, URI and secret rules, and the same VRL deny-list.
     ///
     /// Only the host's own policy (<c>/etc/hsm-linux-probe/logs-policy.json</c>: the sink hosts, the folders a file source
-    /// may read, the minimum retention) cannot be checked here; the retention is checked against the policy's default
-    /// minimum, one day.
-    ///
-    /// One difference, until the helper takes it: a remap may carry <c>dropOnAbort</c>, <c>dropOnError</c> and
-    /// <c>rerouteDropped</c>. The masking stage needs them (a line its masking fails on goes to the masking-failed marker,
-    /// never on with its raw text); the L2 schema does not have them yet.
+    /// may read, the journal units and container name prefixes it allows, the minimum retention) cannot be checked here;
+    /// the retention is checked against the policy's default minimum, one day, and a container filter against what any
+    /// policy refuses (not a container name, or only hex digits, which would also match container ids).
     /// </summary>
     public static partial class HostConfigurationSchema
     {
         /// <summary>
         /// VRL functions no host configuration may call: they reach the network, the environment, secrets, files or
-        /// Vector's own internals. The list of <c>schema::DENIED_VRL_FUNCTIONS</c> (VRL as bundled with Vector 0.63).
+        /// Vector's own internals, or write event contents to Vector's own log (<c>log</c>, <c>assert</c>, <c>assert_eq</c>).
+        /// The list of <c>schema::DENIED_VRL_FUNCTIONS</c> (VRL as bundled with Vector 0.63), in its order.
         /// </summary>
         public static readonly IReadOnlyList<string> DeniedVrlFunctions =
         [
+            "log",
+            "assert",
+            "assert_eq",
             "http_request",
             "dns_lookup",
             "reverse_dns",
@@ -83,7 +84,17 @@ namespace HSMServer.Core.ProductLogs.Host
         [GeneratedRegex("^[A-Za-z0-9_.-]{1,128}$")]
         private static partial Regex SecretKeyRegex();
 
-        private static readonly Regex DeniedVrlRegex = new($@"\b({string.Join("|", DeniedVrlFunctions)})\b", RegexOptions.CultureInvariant);
+        // A container name or name prefix, as Docker allows it (policy::valid_container_prefix).
+        [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
+        private static partial Regex ContainerPrefixRegex();
+
+        // A call of a denied function (schema::denied_vrl): its name, then `(`, with an optional `!` and any spaces, line
+        // breaks or comments between (VRL's lexer skips them). A field or a string of the same name (`.log`, "log") is not a
+        // call; a string or regex literal that has the name followed by `(` is refused, as the helper refuses it.
+        internal const string VrlGap =@"(?:\s|#[^\n]*(?:\n|$))*";
+
+        private static readonly Regex DeniedVrlRegex =
+            new($@"\b({string.Join("|", DeniedVrlFunctions)})\b{VrlGap}!?{VrlGap}\(", RegexOptions.CultureInvariant);
 
 
         /// <summary>A reference to a secret of the store backend, as an http sink's auth holds it.</summary>
@@ -204,7 +215,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 return $"{what}: SECRET[ is allowed in auth only";
 
             if (DeniedVrlRegex.Match(text) is { Success: true } found)
-                return $"{what}: the VRL function {found.Value} is not allowed";
+                return $"{what}: the VRL function {found.Groups[1].Value} is not allowed";
 
             return null;
         }
@@ -260,6 +271,15 @@ namespace HSMServer.Core.ProductLogs.Host
                 case "docker_logs":
                     if (Unknown(source, "type", "includeContainers", "excludeContainers", "includeImages", "includeLabels") is { } unknownDocker)
                         return $"{what}: unknown field '{unknownDocker}'";
+
+                    var containers = Strings(source, "includeContainers");
+
+                    if (containers is not { Count: > 0 })
+                        return $"{what}: includeContainers is empty (every container is not shipped; the host's policy says which may be)";
+
+                    foreach (var filter in containers)
+                        if (CheckContainer(filter) is { } badContainer)
+                            return $"{what}: {badContainer}";
 
                     foreach (var key in new[] { "includeContainers", "excludeContainers", "includeImages", "includeLabels" })
                         foreach (var filter in Strings(source, key) ?? [])
@@ -342,11 +362,14 @@ namespace HSMServer.Core.ProductLogs.Host
 
             var match = UriRegex().Match(uri);
 
+            // A uri with '@' is not quoted: it may hold a login.
+            var shown = uri.Contains('@') ? "with '@'" : $"'{uri}'";
+
             if (!match.Success || match.Groups["scheme"].Value != "https")
-                return $"{what}: uri '{uri}' is not https://<host>[:port][/path]";
+                return $"{what}: uri {shown} is not https://<host>[:port][/path]";
 
             if (match.Groups["port"].Success && (!ushort.TryParse(match.Groups["port"].Value, out var port) || port == 0))
-                return $"{what}: uri '{uri}': bad port";
+                return $"{what}: uri {shown}: bad port";
 
             if (sink["auth"] is not JsonObject auth)
                 return $"{what}: no auth";
@@ -433,16 +456,44 @@ namespace HSMServer.Core.ProductLogs.Host
             return null;
         }
 
-        // An absolute pattern with no '.', '..' or empty part (is_plain_absolute), not ending with '/'.
+        /// <summary>
+        /// A <c>docker_logs</c> include filter as every host policy checks it (<c>policy::check_container</c> without the
+        /// policy's own prefixes): a container name, with a character a container id (hex) cannot have. Null when it passes.
+        /// </summary>
+        public static string CheckContainer(string filter)
+        {
+            if (filter is null || !ContainerPrefixRegex().IsMatch(filter))
+                return $"container filter '{filter}' is not a container name";
+
+            if (filter.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+                return $"container filter '{filter}' could also match container ids";
+
+            return null;
+        }
+
+        /// <summary>
+        /// A path part the helper refuses in a pattern (<c>schema::check_pattern</c>): empty, <c>.</c>, <c>..</c>, or starting
+        /// with <c>.</c> and having a wildcard (the glob Vector uses would match it against <c>.</c> and <c>..</c>).
+        /// </summary>
+        public static bool IsRefusedPatternPart(string part) =>
+            part is "" or "." or ".." || part.StartsWith('.') && part.IndexOfAny(['*', '?', '[', '{']) >= 0;
+
+        // An absolute pattern with no '.', '..' or empty part (is_plain_absolute), not ending with '/', and no part starting
+        // with '.' that has a wildcard.
         private static string CheckPattern(string what, string pattern)
         {
             if (Plain(what, pattern, 4096) is { } bad)
                 return bad;
 
-            var plainAbsolute = pattern.StartsWith('/') && !pattern.Contains("//", StringComparison.Ordinal) && !pattern.EndsWith('/') &&
-                                pattern[1..].Split('/').All(part => part is not ("." or ".." or ""));
+            var plainAbsolute = pattern.StartsWith('/') && !pattern.EndsWith('/') && pattern[1..].Split('/').All(part => part is not ("." or ".." or ""));
 
-            return plainAbsolute || pattern == "/" ? null : $"{what} '{pattern}' is not an absolute pattern without '.' or '..'";
+            if (!plainAbsolute)
+                return $"{what} '{pattern}' is not an absolute pattern without '.' or '..'";
+
+            if (pattern.Split('/').Any(part => part.StartsWith('.') && part.IndexOfAny(['*', '?', '[', '{']) >= 0))
+                return $"{what} '{pattern}': a part starting with '.' may not have a wildcard (it would match '..')";
+
+            return null;
         }
 
         // A one-line text: printable ASCII, no SECRET[, no template.

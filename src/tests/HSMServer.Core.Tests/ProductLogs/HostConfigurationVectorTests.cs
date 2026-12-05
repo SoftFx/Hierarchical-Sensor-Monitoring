@@ -25,8 +25,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [VectorFact]
         public void TheConfigurationOfAProductWithoutAType_ValidatesInVector()
         {
-            var composition = HostConfigurationComposer.Compose(HostConfigurationComposerTests.UntypedInput(), HostConfigurationComposerTests.Store(),
-                HostConfigurationComposerTests.Secrets());
+            var composition = HostConfigurationComposerTests.Compose(HostConfigurationComposerTests.UntypedInput());
 
             Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
 
@@ -48,26 +47,47 @@ namespace HSMServer.Core.Tests.ProductLogs
             }, configuration);
         }
 
+        // A store with its own name field and stream fields: both cuts keep the stream fields, and the name moves after them.
+        [VectorFact]
+        public void ACutLine_KeepsTheStoresNameAndStreamFields()
+        {
+            var composition = HostConfigurationComposerTests.Compose(store: HostConfigurationComposerTests.StoreWithItsOwnFields("service", "env", "deploy-zone"));
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+
+            var wide = Wide();
+            wide["env"] = "prod";
+            wide["deploy-zone"] = "eu-1";
+            wide["file"] = "/var/log/hsm/api/main/a.log";
+
+            string[] named = [".service == \"gateway-eu\"", "!exists(.product)", ".env == \"prod\"", ".\"deploy-zone\" == \"eu-1\""];
+
+            var whole = Whole(composition.Configuration);
+            whole["tests"] = new JsonArray(
+                Test("a line over 240 KiB keeps the name and the stream fields", "stamp-root",
+                    new JsonObject { ["message"] = new string('x', 300_000), ["file"] = "/var/log/hsm/api/main/a.log", ["env"] = "prod", ["deploy-zone"] = "eu-1", ["extra"] = "y" },
+                    $"{HostConfigurationComposer.RouterId}.short", [.. named, ".truncated == true", "!exists(.extra)"]),
+                Test("a line with more than 900 fields keeps the name and the stream fields", "stamp-root",
+                    wide, $"{HostConfigurationComposer.RouterId}.short", [.. named, ".parse_skipped == \"too_many_fields\"", "!exists(.f1)"]),
+                Test("an uncut line gets the name too", "stamp-root",
+                    new JsonObject { ["message"] = "x", ["file"] = "/var/log/hsm/api/main/a.log", ["env"] = "prod", ["deploy-zone"] = "eu-1" },
+                    $"{HostConfigurationComposer.RouterId}.short", named));
+
+            Run(folder =>
+            {
+                File.WriteAllText(Path.Combine(folder, "vector.json"), whole.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                return "test /w/vector.json";
+            }, composition.Configuration);
+        }
+
         [VectorFact]
         public void TheComposedConfiguration_StampsRoutesAndGuardsLines()
         {
             var configuration = Composed();
-            var whole = Base();
-
-            foreach (var file in configuration.Files)
-                foreach (var (section, table) in Render(file.Spec))
-                {
-                    whole[section] ??= new JsonObject();
-
-                    foreach (var (id, component) in table!.AsObject())
-                        whole[section]![id] = component!.DeepClone();
-                }
+            var whole = Whole(configuration);
 
             var huge = new string('x', 300_000);
-            var wide = new JsonObject { ["message"] = "wide" };
-
-            for (var i = 0; i < 950; i++)
-                wide[$"f{i}"] = "v";
+            var wide = Wide();
 
             whole["tests"] = new JsonArray(
                 Test("a line under the conventional root", "stamp-root",
@@ -91,9 +111,10 @@ namespace HSMServer.Core.Tests.ProductLogs
                 Test("a class route goes to its class", "stamp-root",
                     new JsonObject { ["message"] = "x", ["file"] = "/var/log/hsm/audit/trail/a.log" },
                     $"{HostConfigurationComposer.RouterId}.long", ".application == \"audit\""),
-                Test("container output goes to the containers sink of its class", "stamp-containers",
-                    new JsonObject { ["message"] = "x", ["container_name"] = "/web-1", ["stream"] = "stderr" },
-                    $"{HostConfigurationComposer.RouterId}.short_containers", ".application == \"web-1\"", ".log == \"stderr\""),
+                Test("container output is masked and goes to the containers sink of its class", "stamp-containers",
+                    new JsonObject { ["message"] = "8=FIX.4.4|554=hunter2|58=x", ["container_name"] = "/gateway-web-1", ["stream"] = "stderr" },
+                    $"{HostConfigurationComposer.ContainersRouterId}.short", ".application == \"gateway-web-1\"", ".log == \"stderr\"",
+                    "!contains(string!(.message), \"hunter2\")"),
                 Test("a rule cannot change whose line it is", "stamp-srv-logs",
                     new JsonObject { ["message"] = "{\"product\": \"other\", \"host\": \"forged\", \"level\": \"info\"}" },
                     $"{HostConfigurationComposer.RouterId}.short", ".product == \"gateway-eu\"", ".level == \"info\"", ".host != \"forged\""),
@@ -115,11 +136,39 @@ namespace HSMServer.Core.Tests.ProductLogs
 
         private static HostConfiguration Composed()
         {
-            var composition = HostConfigurationComposer.Compose(HostConfigurationComposerTests.Input(), HostConfigurationComposerTests.Store(), HostConfigurationComposerTests.Secrets());
+            var composition = HostConfigurationComposerTests.Compose();
 
             Assert.Equal(HostCompositionOutcome.Composed, composition.Outcome);
 
             return composition.Configuration;
+        }
+
+        // Every file's components in one Vector configuration, for `vector test`.
+        private static JsonObject Whole(HostConfiguration configuration)
+        {
+            var whole = Base();
+
+            foreach (var file in configuration.Files)
+                foreach (var (section, table) in Render(file.Spec))
+                {
+                    whole[section] ??= new JsonObject();
+
+                    foreach (var (id, component) in table!.AsObject())
+                        whole[section]![id] = component!.DeepClone();
+                }
+
+            return whole;
+        }
+
+        // A line with more fields than the store takes.
+        private static JsonObject Wide()
+        {
+            var wide = new JsonObject { ["message"] = "wide" };
+
+            for (var i = 0; i < 950; i++)
+                wide[$"f{i}"] = "v";
+
+            return wide;
         }
 
         private static JsonObject Base() => new()

@@ -2,10 +2,15 @@ using HSMCommon.Model;
 using HSMServer.Core.Cache;
 using HSMServer.Core.LogStore;
 using HSMServer.Core.Model;
+using NLog;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 
 namespace HSMServer.Core.ProductLogs.Host
 {
@@ -72,27 +77,45 @@ namespace HSMServer.Core.ProductLogs.Host
         public const string ReportConfiguration = ReportFolder + "/Configuration";
         public const string ReportSources = ReportFolder + "/Sources/";
 
+        // The secret (in the store's secret folder) that keeps the version key across restarts; Caddy loads only logs-* files.
+        public const string VersionKeySecret = "host-configuration-version-key";
+
+        public const string CompositionFailed = "The host configuration could not be composed (the server log has the error); the agents keep the one they have.";
+
+        private static readonly Logger _logger = LogManager.GetCurrentClassLogger();
+
         private readonly ProductLogsService _logs;
         private readonly ITreeValuesCache _cache;
         private readonly LogStoreOptions _store;
         private readonly ILogStoreSecrets _secrets;
         private readonly TimeProvider _time;
+        private readonly byte[] _versionKey;
 
         private readonly ConcurrentDictionary<Guid, (HostComposition Composition, long At)> _compositions = new();
+        private readonly ConcurrentDictionary<Guid, object> _composing = new();
         private readonly ConcurrentDictionary<Guid, HostConfigurationDelivery> _deliveries = new();
 
+        // Bumped by every invalidation, under _invalidation: a composition that started before one is not cached.
+        private readonly object _invalidation = new();
+        private long _generation;
 
-        public HostLogConfigurationService(ProductLogsService logs, ITreeValuesCache cache, LogStoreOptions store, ILogStoreSecrets secrets, TimeProvider time = null)
+
+        /// <param name="versionKey">The key of the version's hash (<see cref="HostConfigurationComposer.Compose"/>), at least
+        /// 16 bytes; null: a random key for this process (every version changes once after a restart).</param>
+        public HostLogConfigurationService(ProductLogsService logs, ITreeValuesCache cache, LogStoreOptions store, ILogStoreSecrets secrets, TimeProvider time = null,
+            byte[] versionKey = null)
         {
             _logs = logs ?? throw new ArgumentNullException(nameof(logs));
             _cache = cache ?? throw new ArgumentNullException(nameof(cache));
             _store = store ?? LogStoreOptions.Off;
             _secrets = secrets ?? throw new ArgumentNullException(nameof(secrets));
             _time = time ?? TimeProvider.System;
+            _versionKey = versionKey is { Length: >= 16 } ? versionKey : RandomNumberGenerator.GetBytes(32);
 
             _logs.RulesChanged += InvalidateAll;
             _logs.SourcesChanged += Invalidate;
             _cache.ChangeProductEvent += ProductChanged;
+            _cache.ChangeAccessKeyEvent += AccessKeyChanged;
         }
 
         public void Dispose()
@@ -100,23 +123,70 @@ namespace HSMServer.Core.ProductLogs.Host
             _logs.RulesChanged -= InvalidateAll;
             _logs.SourcesChanged -= Invalidate;
             _cache.ChangeProductEvent -= ProductChanged;
+            _cache.ChangeAccessKeyEvent -= AccessKeyChanged;
+        }
+
+        /// <summary>
+        /// The version key kept in the folder (<see cref="VersionKeySecret"/>, created with a random value when missing), so a
+        /// restart does not change every version; null when it cannot be created or read.
+        /// </summary>
+        public static byte[] ReadOrCreateVersionKey(LogStoreSecretFolder folder)
+        {
+            ArgumentNullException.ThrowIfNull(folder);
+
+            try
+            {
+                folder.EnsureGenerated(VersionKeySecret);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.Warn($"Product logs: the version key could not be created in {folder.Folder} ({ex.Message}); the host configuration versions change after a restart.");
+            }
+
+            return folder.TryRead(VersionKeySecret, out var value) && Encoding.UTF8.GetBytes(value) is { Length: >= 16 } key ? key : null;
         }
 
 
-        /// <summary>The product's host configuration now (from the short-lived cache).</summary>
+        /// <summary>
+        /// The product's host configuration now (from the short-lived cache). Composed once at a time per product; a failure
+        /// is a refusal (<see cref="CompositionFailed"/>), cached like any answer, so a data answer never fails because of it.
+        /// </summary>
         public HostComposition Get(Guid productId)
         {
-            var now = _time.GetTimestamp();
+            if (Fresh(productId) is { } cached)
+                return cached;
 
-            if (_compositions.TryGetValue(productId, out var cached) && _time.GetElapsedTime(cached.At, now) < MaxAge)
-                return cached.Composition;
+            lock (_composing.GetOrAdd(productId, _ => new object()))
+            {
+                // Composed by another caller while this one waited.
+                if (Fresh(productId) is { } composed)
+                    return composed;
 
-            var composition = Compose(productId);
+                var now = _time.GetTimestamp();
+                var generation = Interlocked.Read(ref _generation);
+                HostComposition composition;
 
-            _compositions[productId] = (composition, now);
+                try
+                {
+                    composition = Compose(productId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, $"Product logs: the host configuration of the product {productId} could not be composed.");
+                    composition = HostComposition.Refuse(CompositionFailed);
+                }
 
-            return composition;
+                // A rule, source or product change that came while composing may not be in it: it is not cached.
+                lock (_invalidation)
+                    if (_generation == generation)
+                        _compositions[productId] = (composition, now);
+
+                return composition;
+            }
         }
+
+        private HostComposition Fresh(Guid productId) =>
+            _compositions.TryGetValue(productId, out var cached) && _time.GetElapsedTime(cached.At, _time.GetTimestamp()) < MaxAge ? cached.Composition : null;
 
         /// <summary>
         /// The argument of the <see cref="Directive"/> for an agent with this key: the current version, <see cref="NoConfiguration"/>,
@@ -246,7 +316,7 @@ namespace HSMServer.Core.ProductLogs.Host
             return input.Outcome switch
             {
                 ProductLogsOutcome.Ok when input.Value is null => HostComposition.Nothing("The product's logs are not in use: it has no product type, log name or source of its own."),
-                ProductLogsOutcome.Ok => HostConfigurationComposer.Compose(input.Value, _store, _secrets),
+                ProductLogsOutcome.Ok => HostConfigurationComposer.Compose(input.Value, _store, _secrets, _versionKey),
                 ProductLogsOutcome.NotFound => HostComposition.Nothing("The product is unknown."),
                 _ => HostComposition.Refuse(input.Message),
             };
@@ -258,10 +328,42 @@ namespace HSMServer.Core.ProductLogs.Host
         private static string HostOf(string path, string suffix) =>
             path == suffix ? string.Empty : path[..^(suffix.Length + 1)];
 
-        private void InvalidateAll() => _compositions.Clear();
+        private void InvalidateAll()
+        {
+            lock (_invalidation)
+            {
+                _generation++;
+                _compositions.Clear();
+            }
+        }
 
-        private void Invalidate(Guid productId) => _compositions.TryRemove(productId, out _);
+        private void Invalidate(Guid productId)
+        {
+            lock (_invalidation)
+            {
+                _generation++;
+                _compositions.TryRemove(productId, out _);
+            }
+        }
 
-        private void ProductChanged(ProductModel product, ActionType action) => Invalidate(product.Id);
+        private void ProductChanged(ProductModel product, ActionType action)
+        {
+            Invalidate(product.Id);
+
+            if (action == ActionType.Delete)
+            {
+                _composing.TryRemove(product.Id, out _);
+
+                foreach (var delivery in _deliveries.Values.Where(d => d.ProductId == product.Id))
+                    _deliveries.TryRemove(delivery.KeyId, out _);
+            }
+        }
+
+        // A deleted key's last fetch is not kept.
+        private void AccessKeyChanged(AccessKeyModel key, ActionType action)
+        {
+            if (action == ActionType.Delete)
+                _deliveries.TryRemove(key.Id, out _);
+        }
     }
 }
