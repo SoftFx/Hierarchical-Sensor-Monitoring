@@ -248,8 +248,12 @@ namespace HSMServer.Core.ProductLogs
                             errors.Add($"{key}.include", "A folder source needs at least one file mask.");
                     }
 
-                    CheckMasks(source.Include, $"{key}.include", errors);
-                    CheckMasks(source.Exclude, $"{key}.exclude", errors);
+                    // The conventional root is read by Linux and Windows agents alike, so its masks must name one file in one
+                    // way on Windows too; a folder under a Windows path is read only by Windows agents.
+                    var windows = isConvention || Host.WindowsPaths.LooksLikeWindows(source.Path);
+
+                    CheckMasks(source.Include, $"{key}.include", errors, windows);
+                    CheckMasks(source.Exclude, $"{key}.exclude", errors, windows);
 
                     if (source.FingerprintLines is < 1 or > 100)
                         errors.Add($"{key}.fingerprintLines", "Between 1 and 100 lines.");
@@ -264,11 +268,17 @@ namespace HSMServer.Core.ProductLogs
 
                     CheckTexts(source.Channels, $"{key}.channels", 256, errors);
 
+                    // Names, as Vector's source takes them: no pattern, nothing that could leave the name.
+                    if (source.Channels?.FirstOrDefault(c => c is not null && Host.HostConfigurationSchema.CheckChannel(c) is not null) is { } badChannel)
+                        errors.Add($"{key}.channels", $"'{badChannel}' is not a channel name: 1 to {Host.HostConfigurationSchema.MaxChannelLength} letters, digits, spaces, " +
+                                                      "'.', '_', '-' or '/', starting and ending with no space; no wildcard.");
+
                     if (source.Channels is not null && source.Channels.Distinct(StringComparer.OrdinalIgnoreCase).Count() != source.Channels.Count)
                         errors.Add($"{key}.channels", "A channel is listed twice.");
 
-                    if (source.EventFilter is not null && (source.EventFilter.Length > MaxTextLength || HasControl(source.EventFilter, allowLineBreaks: true)))
-                        errors.Add($"{key}.eventFilter", $"At most {MaxTextLength} characters, no control characters.");
+                    // Plain XPath over the source's own channels; an XML query (<QueryList>) names channels of its own.
+                    if (source.EventFilter is not null && Host.HostConfigurationSchema.CheckEventQuery(source.EventFilter) is { } badQuery)
+                        errors.Add($"{key}.eventFilter", char.ToUpperInvariant(badQuery[0]) + badQuery[1..] + ".");
 
                     CheckNoSecretReference([source.EventFilter], $"{key}.eventFilter", errors);
                     break;
@@ -791,7 +801,15 @@ namespace HSMServer.Core.ProductLogs
 
             CheckNoSecretReference([path], key, errors);
 
-            var absolute = path.StartsWith('/') || path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' && path[2] is '\\' or '/';
+            if (Host.WindowsPaths.LooksLikeWindows(path))
+            {
+                if (Host.WindowsPaths.CheckFolder(path) is { } problem)
+                    errors.Add(key, $"A Windows folder: {problem}.");
+
+                return;
+            }
+
+            var absolute = path.StartsWith('/');
 
             if (!absolute)
                 errors.Add(key, "An absolute path (/var/log/app or C:\\Logs\\App).");
@@ -801,13 +819,15 @@ namespace HSMServer.Core.ProductLogs
                 errors.Add(key, "The path must not contain '.' or '..' parts.");
         }
 
-        private static void CheckMasks(IReadOnlyList<string> masks, string key, Errors errors)
+        private static void CheckMasks(IReadOnlyList<string> masks, string key, Errors errors, bool windows)
         {
             if (masks is null)
                 return;
 
             if (masks.Count > MaxListItems)
                 errors.Add(key, $"At most {MaxListItems} masks.");
+            else if (windows && masks.FirstOrDefault(m => m is not null && Host.WindowsPaths.CheckMask(m) is not null) is { } badMask)
+                errors.Add(key, $"The mask '{badMask}' on Windows: {Host.WindowsPaths.CheckMask(badMask)}.");
             else if (masks.Any(m => string.IsNullOrEmpty(m) || m.Length > 256 || HasControl(m) || m.StartsWith('/') || m.Contains(':') ||
                                     m.Split('/', '\\').Any(Host.HostConfigurationSchema.IsRefusedPatternPart)))
                 errors.Add(key, "Masks relative to the folder (*.log, Archives/*.txt), up to 256 characters: no absolute path, no empty, '.' or '..' part, " +

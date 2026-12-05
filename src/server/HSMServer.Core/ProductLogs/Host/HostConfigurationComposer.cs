@@ -17,9 +17,15 @@ namespace HSMServer.Core.ProductLogs.Host
 
 
     /// <summary>
-    /// Composes the host configuration of a product's Linux agents (#2038, step 3 of epic #2034, ADR-0026): the structure
-    /// the agent's root helper renders Vector's files from (<see cref="HostConfiguration"/>). A pure function of its input,
-    /// the store setting and the write logins: the same input gives the same configuration and version.
+    /// Composes the host configuration of a product's agents of one platform (#2038, step 3 of epic #2034, ADR-0026; the
+    /// platform split is #2040 part W2): the structure the agent renders Vector's files from (<see cref="HostConfiguration"/>).
+    /// A pure function of its input, the platform, the store setting and the write logins: the same input gives the same
+    /// configuration and version.
+    ///
+    /// The platforms differ in their sources only (<see cref="HostPlatform"/>): a Linux agent reads folders under absolute
+    /// paths, the system journal and containers; a Windows agent reads folders under a root it resolves (<c>convention</c>
+    /// or a drive-letter path) with masks relative to it, and Windows Event Log channels. The secrets, the sinks and
+    /// <c>pipeline.json</c> are built the same way for both; a source of the other platform is skipped with its reason.
     ///
     /// One file per log source (<c>source-&lt;key&gt;.json</c>: the source and the remap that stamps the fields that say whose
     /// line it is) and one shared <c>pipeline.json</c> with two chains that never meet, one for the file and journal sources
@@ -32,6 +38,10 @@ namespace HSMServer.Core.ProductLogs.Host
     public static partial class HostConfigurationComposer
     {
         public const string ConventionalRoot = "/var/log/hsm";
+
+        // A Windows agent's conventional root (%ProgramData%\HSM\logs) as the configuration names it: the agent knows
+        // where it is, so the server never writes a Windows root literal for it.
+        public const string ConventionRootReference = "convention";
         public const string PipelineFile = "pipeline.json";
         // The file sources' chain and the containers' (see Pipeline).
         public const string IdPrefix = "logs_";
@@ -63,6 +73,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
         // The convention root's include when none is set: <root>/<application>/<log>/<file>.
         private const string ConventionInclude = "*/*/*";
+        private const string WindowsConventionInclude = @"*\*\*";
 
         // What a cut event keeps besides its message (point 9).
         private static readonly string[] KeptFields =
@@ -90,7 +101,8 @@ namespace HSMServer.Core.ProductLogs.Host
         /// the write logins as a keyed hash (HMAC-SHA256), so the version an agent posts to its sensors (seen by the
         /// product's viewers) says nothing about a password.
         /// </summary>
-        public static HostComposition Compose(HostLogInput input, LogStoreOptions store, ILogStoreSecrets secrets, byte[] versionKey)
+        public static HostComposition Compose(HostLogInput input, LogStoreOptions store, ILogStoreSecrets secrets, byte[] versionKey,
+            HostPlatform platform = HostPlatform.Linux)
         {
             ArgumentNullException.ThrowIfNull(input);
             ArgumentNullException.ThrowIfNull(store);
@@ -152,9 +164,11 @@ namespace HSMServer.Core.ProductLogs.Host
                 var stampId = $"stamp-{key}";
                 var fileName = $"source-{key}.json";
 
-                var (spec, skipped) = SourceFile(input, type, source, componentId, stampId, classes, retention, defaultClass);
+                var (spec, skipped) = platform == HostPlatform.Windows
+                    ? WindowsSourceFile(input, type, source, componentId, stampId, classes, retention, defaultClass)
+                    : SourceFile(input, type, source, componentId, stampId, classes, retention, defaultClass);
 
-                skipped ??= HostConfigurationSchema.CheckSpec(spec);
+                skipped ??= HostConfigurationSchema.CheckSpec(spec, platform);
 
                 entries.Add(new HostSourceEntry(source.Id, source.Kind, effective.FromProductType, componentId, fileName, skipped));
 
@@ -166,7 +180,7 @@ namespace HSMServer.Core.ProductLogs.Host
             }
 
             if (stamps.Count == 0)
-                return new HostComposition(HostCompositionOutcome.NothingToSend, null, "No log source of the product can be read by a Linux agent.", entries);
+                return new HostComposition(HostCompositionOutcome.NothingToSend, null, $"No log source of the product can be read by a {PlatformName(platform)} agent.", entries);
 
             JsonObject pipeline;
 
@@ -180,7 +194,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 return HostComposition.Refuse($"The rules cannot be generated: {ex.Message}", entries);
             }
 
-            if (HostConfigurationSchema.CheckSpec(pipeline) is { } pipelineProblem)
+            if (HostConfigurationSchema.CheckSpec(pipeline, platform) is { } pipelineProblem)
                 return HostComposition.Refuse($"The generated {PipelineFile} would be refused by the agent: {pipelineProblem}", entries);
 
             files.Insert(0, new HostConfigurationFile(PipelineFile, Hash(pipeline.ToJsonString()), pipeline));
@@ -191,7 +205,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
             var configuration = new HostConfiguration { Version = version, Files = files, Secrets = secretValues };
 
-            if (HostConfigurationSchema.Check(configuration) is { } configurationProblem)
+            if (HostConfigurationSchema.Check(configuration, platform) is { } configurationProblem)
                 return HostComposition.Refuse($"The host configuration would be refused by the agent: {configurationProblem}", entries);
 
             return new HostComposition(HostCompositionOutcome.Composed, configuration, null, entries);
@@ -252,7 +266,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     var folder = convention ? ConventionalRoot : source.Path;
 
                     if (folder is null || !folder.StartsWith('/'))
-                        return (null, "A Windows folder: read by Windows agents (not composed yet, part W2 of step 5).");
+                        return (null, "A Windows folder: read by Windows agents.");
 
                     var include = source.Include is { Count: > 0 } masks ? masks : convention ? [ConventionInclude] : [];
                     var classOfSource = convention ? null : LogClassRoutes.ClassOf(type, source.Application ?? "*", source.Log ?? "*", defaultClass);
@@ -293,17 +307,91 @@ namespace HSMServer.Core.ProductLogs.Host
                     break;
 
                 case LogSourceKind.WindowsEventLog:
-                    return (null, "Windows Event Log: read by Windows agents (not composed yet, part W2 of step 5).");
+                    return (null, "Windows Event Log: read by Windows agents.");
 
                 default:
                     return (null, $"Unknown source kind {source.Kind}.");
             }
 
+            return WithStamp(input, source, componentId, stampId, definition, HostPlatform.Linux);
+        }
+
+        // A Windows agent's source: a folder under a root it resolves (the conventional root as `convention`, so no Windows
+        // root literal is written; another folder as its drive-letter path) with masks relative to it, or Event Log channels.
+        private static (JsonObject Spec, string Skipped) WindowsSourceFile(HostLogInput input, LogProductType type, LogSource source, string componentId,
+            string stampId, IReadOnlyList<string> classes, IReadOnlyDictionary<string, TimeSpan> retention, string defaultClass)
+        {
+            JsonObject definition;
+
+            switch (source.Kind)
+            {
+                case LogSourceKind.Folder:
+                    if (source.FingerprintLines is not null || source.SkipHeaderLines is not null)
+                        return (null, "Fingerprint settings (more lines, a header to skip) are not supported by the Windows agent yet.");
+
+                    var convention = source.Id == LogSource.ConventionRootId;
+
+                    if (!convention && (source.Path is null || !WindowsPaths.LooksLikeWindows(source.Path)))
+                        return (null, "A Linux folder: read by Linux agents.");
+
+                    var include = source.Include is { Count: > 0 } masks ? masks : convention ? [WindowsConventionInclude] : [];
+
+                    // The stamp takes the application and the log from the two parts before the file name, so a mask of the
+                    // conventional root names exactly <application>\<log>\<file>.
+                    if (convention && include.Any(m => m.Split('\\', '/') is var parts && (parts.Length != 3 || parts.Contains("**"))))
+                        return (null, "A mask of the conventional root on Windows names <application>\\<log>\\<file> (three parts, no '**'): " +
+                                      "the Windows agent takes the application and the log from the last parts of the path.");
+
+                    var classOfSource = convention ? null : LogClassRoutes.ClassOf(type, source.Application ?? "*", source.Log ?? "*", defaultClass);
+                    var keep = classOfSource is null ? classes.Max(c => retention[c]) : retention[classOfSource];
+
+                    definition = new JsonObject
+                    {
+                        ["type"] = "file",
+                        ["root"] = convention ? ConventionRootReference : source.Path,
+                        ["include"] = new JsonArray([.. include.Select(m => (JsonNode)WindowsMask(m))]),
+                        ["exclude"] = new JsonArray([.. (source.Exclude ?? []).Select(m => (JsonNode)WindowsMask(m))]),
+                        ["maxLineBytes"] = MaxLineBytes,
+                        ["retentionSecs"] = (long)Math.Ceiling(keep.TotalSeconds),
+                        ["deleteOutsideRoot"] = source.DeleteUploaded,
+                    };
+                    break;
+
+                case LogSourceKind.WindowsEventLog:
+                    // Only new events on the first subscription (owner decision 8 of W2): the agent renders
+                    // read_existing_events false, Vector's default.
+                    definition = new JsonObject
+                    {
+                        ["type"] = "windows_event_log",
+                        ["channels"] = new JsonArray([.. (source.Channels ?? []).Select(c => (JsonNode)c)]),
+                    };
+
+                    if (source.EventFilter is not null)
+                        definition["eventQuery"] = source.EventFilter;
+                    break;
+
+                case LogSourceKind.Journal:
+                    return (null, "The system journal: read by Linux agents; a Windows host has none.");
+
+                case LogSourceKind.Containers:
+                    return (null, "Containers: read by Linux agents; there are no containers on Windows agents.");
+
+                default:
+                    return (null, $"Unknown source kind {source.Kind}.");
+            }
+
+            return WithStamp(input, source, componentId, stampId, definition, HostPlatform.Windows);
+        }
+
+        // The source and the remap that stamps its lines, as one file's spec.
+        private static (JsonObject Spec, string Skipped) WithStamp(HostLogInput input, LogSource source, string componentId, string stampId, JsonObject definition,
+            HostPlatform platform)
+        {
             string stamp;
 
             try
             {
-                stamp = Stamp(input, source);
+                stamp = Stamp(input, source, platform);
             }
             catch (ArgumentException ex)
             {
@@ -329,7 +417,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
         // The fields that say whose line it is (ADR-0026 point 9), set on every line of the source before the rules; the
         // masking stage snapshots them and the parsing stage sets them again after the rules.
-        private static string Stamp(HostLogInput input, LogSource source)
+        private static string Stamp(HostLogInput input, LogSource source, HostPlatform platform)
         {
             var vrl = new StringBuilder();
 
@@ -337,8 +425,20 @@ namespace HSMServer.Core.ProductLogs.Host
             vrl.AppendLine(input.ProductType is null ? "del(.product_type)" : $".product_type = {LogVrlGenerator.Str(input.ProductType)}");
             vrl.AppendLine(".host = get_hostname() ?? (string(.host) ?? \"\")");
 
+            // A Windows file's lines end with CR LF and Vector splits on LF: the CR goes before the masking, which runs next.
+            if (platform == HostPlatform.Windows && source.Kind == LogSourceKind.Folder)
+                vrl.AppendLine($"if is_string(.message) {{ .message = replace(string!(.message), {LogVrlGenerator.Regex("\\r$")}, \"\") }}");
+
             switch (source.Kind)
             {
+                case LogSourceKind.Folder when source.Id == LogSource.ConventionRootId && platform == HostPlatform.Windows:
+                    // <root>\<application>\<log>\<file>, the root resolved by the agent: the two parts before the file name,
+                    // with either separator.
+                    vrl.AppendLine($"hsm_p = split(string(.file) ?? \"\", {LogVrlGenerator.Regex(@"[\\/]")})");
+                    vrl.AppendLine(source.Application is null ? ".application = string(hsm_p[-3]) ?? \"\"" : $".application = {LogVrlGenerator.Str(source.Application)}");
+                    vrl.AppendLine(source.Log is null ? ".log = string(hsm_p[-2]) ?? \"\"" : $".log = {LogVrlGenerator.Str(source.Log)}");
+                    break;
+
                 case LogSourceKind.Folder when source.Id == LogSource.ConventionRootId:
                     // <root>/<application>/<log>/<file>
                     vrl.AppendLine($"hsm_m = parse_regex(string(.file) ?? \"\", {LogVrlGenerator.Regex("^" + Regex.Escape(ConventionalRoot) + "/(?P<application>[^/]+)/(?P<log>[^/]+)/")}) ?? {{}}");
@@ -651,6 +751,11 @@ namespace HSMServer.Core.ProductLogs.Host
         }
 
         private static string Under(string folder, string mask) => $"{folder.TrimEnd('/')}/{mask.Replace('\\', '/')}";
+
+        // A Windows mask with the native separator.
+        private static string WindowsMask(string mask) => mask.Replace('/', '\\');
+
+        private static string PlatformName(HostPlatform platform) => platform == HostPlatform.Windows ? "Windows" : "Linux";
 
         private static void AddList(JsonObject definition, string name, IReadOnlyList<string> values)
         {

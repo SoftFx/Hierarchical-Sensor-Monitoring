@@ -150,6 +150,163 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(accepted, !errors.ToDictionary().ContainsKey("sources[0].includeNames"));
         }
 
+        // === Windows paths, masks and Event Log sources (#2040, part W2) ===
+
+        // A Windows folder names one folder in one way: a drive-letter path, nothing Windows rewrites or reads as a stream,
+        // a device or another spelling of a long name.
+        [Theory]
+        [InlineData(@"\\server\share\logs")]          // UNC
+        [InlineData(@"\\?\C:\Logs")]                 // a device path
+        [InlineData(@"\\.\C:\Logs")]                 // a device path
+        [InlineData(@"C:Logs")]                      // relative to the drive's current folder
+        [InlineData(@"C:\Logs\App:stream")]          // an alternate data stream
+        [InlineData(@"C:\Logs\App.")]                // a trailing dot
+        [InlineData(@"C:\Logs\App \x")]              // a trailing space
+        [InlineData(@"C:\PROGRA~3\HSM")]             // an 8.3 short name
+        [InlineData(@"C:\Logs\CON")]                 // a device name
+        [InlineData(@"C:\Logs\nul.txt")]             // a device name with an extension
+        [InlineData(@"C:\Logs\COM1")]
+        [InlineData(@"C:\Logs\LPT9\x")]
+        [InlineData(@"C:\Logs\..\Windows")]
+        [InlineData(@"C:\Logs\*")]
+        [InlineData(@"C:\Logs\a|b")]
+        [InlineData(@"C:\Logs\\App")]                // an empty part
+        public void AWindowsFolderThatIsNotOneFolderInOneWay_IsRefused(string path)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = path, Include = ["*.log"] }],
+                ofType: false, errors);
+
+            Assert.True(errors.ToDictionary().ContainsKey("sources[0].path"), $"{path}: {errors}");
+        }
+
+        [Theory]
+        [InlineData(@"C:\Logs\App")]
+        [InlineData(@"C:\Logs\App\")]
+        [InlineData(@"d:/logs/app")]
+        [InlineData(@"C:\Program Files\App\logs")]
+        [InlineData(@"C:\Logs\console")]
+        [InlineData(@"C:\Logs\App~x")]
+        public void AWindowsFolder_IsAccepted(string path)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = path, Include = ["*.log"] }],
+                ofType: false, errors);
+
+            Assert.False(errors.Any, $"{path}: {errors}");
+        }
+
+        // The masks of a Windows folder, and of the conventional root (read by Windows agents too).
+        [Theory]
+        [InlineData(@"app.log:secret")]              // an alternate data stream
+        [InlineData(@"*.")]                          // a trailing dot
+        [InlineData(@"logs \*.log")]                 // a trailing space
+        [InlineData(@"LOGFIL~1.TXT")]                // an 8.3 short name
+        [InlineData(@"CON.log")]                     // a device name
+        [InlineData(@"aux")]
+        [InlineData(@"..\*.log")]
+        [InlineData(@"a<b.log")]
+        public void AWindowsMaskThatIsNotOneFileInOneWay_IsRefused(string mask)
+        {
+            foreach (var source in new[]
+                     {
+                         new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = @"C:\Logs", Include = [mask] },
+                         new LogSource { Id = LogSource.ConventionRootId, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention, Include = [mask] },
+                         new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = @"C:\Logs", Include = ["*.log"], Exclude = [mask] },
+                     })
+            {
+                var errors = new ProductLogsValidator.Errors();
+
+                ProductLogsValidator.NormalizeSources([source], ofType: false, errors);
+
+                Assert.True(errors.ToDictionary().Keys.Any(k => k is "sources[0].include" or "sources[0].exclude"), $"{mask} in {source.Id ?? source.Path}: {errors}");
+            }
+        }
+
+        // A Linux folder keeps the Linux rules only: a name that Windows would refuse is a plain Linux name.
+        [Theory]
+        [InlineData("app.")]
+        [InlineData("con.log")]
+        [InlineData("log~1.txt")]
+        public void AMaskOfALinuxFolder_IsNotCheckedAsAWindowsOne(string mask)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var/log/app", Include = [mask] }],
+                ofType: false, errors);
+
+            Assert.False(errors.Any, errors.ToString());
+        }
+
+        // An event filter is plain XPath over the source's own channels: an XML QueryList names channels of its own.
+        [Theory]
+        [InlineData("<QueryList><Query Id=\"0\"><Select Path=\"Security\">*</Select></Query></QueryList>")]
+        [InlineData("  <QueryList/>")]
+        [InlineData("*[System[Level=1]")]           // unbalanced: Vector refuses it
+        [InlineData("*[System[(Level=1]]")]
+        [InlineData("*[System[Level=1]]\n")]         // a line break
+        [InlineData("*[EventData[Data='javascript:x']]")]
+        [InlineData(" ")]
+        public void AnEventFilterThatIsNotPlainXPath_IsRefused(string filter)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Application = "w", Log = "e", Channels = ["Application"], EventFilter = filter }],
+                ofType: false, errors);
+
+            Assert.True(errors.ToDictionary().ContainsKey("sources[0].eventFilter"), $"{filter}: {errors}");
+        }
+
+        [Fact]
+        public void AnEventFilterLongerThanVectorTakes_IsRefused()
+        {
+            var errors = new ProductLogsValidator.Errors();
+            var filter = "*[System[" + string.Join(" or ", Enumerable.Repeat("EventID=1000", 400)) + "]]";
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Application = "w", Log = "e", Channels = ["Application"], EventFilter = filter }],
+                ofType: false, errors);
+
+            Assert.True(filter.Length > 4096);
+            Assert.True(errors.ToDictionary().ContainsKey("sources[0].eventFilter"), errors.ToString());
+        }
+
+        [Theory]
+        [InlineData("*[System[Level<=3]]")]
+        [InlineData("*[System[(Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= 86400000]]]")]
+        [InlineData("*[EventData[Data[@Name='TargetUserName']='Привет']]")]
+        public void APlainXPathFilter_IsAccepted(string filter)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Application = "w", Log = "e", Channels = ["Application"], EventFilter = filter }],
+                ofType: false, errors);
+
+            Assert.False(errors.Any, errors.ToString());
+        }
+
+        [Theory]
+        [InlineData("Microsoft-*", false)]                       // a pattern: Vector refuses it
+        [InlineData("App?", false)]
+        [InlineData("Sys[tem]", false)]
+        [InlineData("App\"lication", false)]
+        [InlineData("<Application>", false)]
+        [InlineData(" Application", false)]
+        [InlineData("Application ", false)]
+        [InlineData("Application", true)]
+        [InlineData("Microsoft-Windows-PowerShell/Operational", true)]
+        [InlineData("Windows PowerShell", true)]
+        public void AnEventLogChannel_IsAName(string channel, bool accepted)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Application = "w", Log = "e", Channels = [channel] }],
+                ofType: false, errors);
+
+            Assert.Equal(accepted, !errors.ToDictionary().ContainsKey("sources[0].channels"));
+        }
+
         [Fact]
         public void TheGenerator_RefusesASecretReference_InAStringAndInARegex()
         {

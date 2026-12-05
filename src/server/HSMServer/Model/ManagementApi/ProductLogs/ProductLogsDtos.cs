@@ -378,13 +378,28 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
 
     /// <summary>
-    /// The host configuration of the product's agents (#2038) and what the agents do with it: its state and version, the
-    /// files with their versions, what became of each source, the keys that fetched it, and what each host reports. The
-    /// write logins are not shown.
+    /// The host configuration of the product's agents (#2038) and what the agents do with it: for each platform its state
+    /// and version, the files with their versions and what became of each source; the keys that fetched it, and what each
+    /// host reports. The write logins are not shown.
     /// </summary>
     public sealed record ProductLogHostsDto
     {
         public Guid ProductId { get; init; }
+
+        // linux, then windows (#2040, part W2).
+        public IReadOnlyList<ProductLogHostPlatformDto> Platforms { get; init; } = [];
+
+        // Since the server started.
+        public IReadOnlyList<ProductLogHostDeliveryDto> Deliveries { get; init; } = [];
+
+        public IReadOnlyList<ProductLogHostStateDto> Hosts { get; init; } = [];
+    }
+
+    /// <summary>The host configuration of one platform.</summary>
+    public sealed record ProductLogHostPlatformDto
+    {
+        // linux or windows.
+        public string Platform { get; init; }
 
         // composed, storeOff, nothingToSend or refused.
         public string State { get; init; }
@@ -397,11 +412,6 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public IReadOnlyList<ProductLogHostFileDto> Files { get; init; } = [];
 
         public IReadOnlyList<ProductLogHostSourceDto> Sources { get; init; } = [];
-
-        // Since the server started.
-        public IReadOnlyList<ProductLogHostDeliveryDto> Deliveries { get; init; } = [];
-
-        public IReadOnlyList<ProductLogHostStateDto> Hosts { get; init; } = [];
     }
 
     public sealed record ProductLogHostFileDto
@@ -431,6 +441,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     {
         public string KeyName { get; init; }
 
+        // The platform whose configuration the key fetched.
+        public string Platform { get; init; }
+
         public string Version { get; init; }
 
         public DateTime At { get; init; }
@@ -443,11 +456,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // The path of the agent's sensors under the product.
         public string Host { get; init; }
 
+        // The platform whose configuration has the reported version; null when none has it.
+        public string Platform { get; init; }
+
         public string Version { get; init; }
 
         public bool Applied { get; init; }
 
-        // The version is the one the server composes now.
+        // The version is the one the server composes now for the host's platform.
         public bool Current { get; init; }
 
         public string Problem { get; init; }

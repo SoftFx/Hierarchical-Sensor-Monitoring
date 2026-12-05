@@ -228,7 +228,7 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         [Fact]
-        public async Task TheHostConfiguration_IsShownWithItsFilesAndSources_AndWithoutTheWriteLogins()
+        public async Task TheHostConfiguration_IsShownPerPlatform_WithItsFilesAndSources_AndWithoutTheWriteLogins()
         {
             var product = await AddProductAsync();
             Assert.Equal(200, StatusOf(Controller().AddLogName(product.Id, new AddLogNameRequestDto { Name = $"legacy-{Guid.NewGuid():N}"[..20] })));
@@ -240,17 +240,25 @@ namespace HSMServer.Core.Tests.Controllers
 
             Assert.Equal(200, StatusOf(result));
             var dto = Assert.IsType<ProductLogHostsDto>(BodyOf(result));
-            Assert.True(dto.State == "composed", dto.Reason);
-            Assert.Equal(hosts.Get(product.Id).Version, dto.Version);
-            Assert.Contains(dto.Files, f => f.Name == "pipeline.json");
-            Assert.Contains(dto.Sources, s => s.SourceId == LogSource.ConventionRootId && s.Kind == "folder" && s.File == "source-root.json");
+            Assert.Equal(["linux", "windows"], dto.Platforms.Select(p => p.Platform));
+
+            foreach (var (platform, shown) in new[] { HostPlatform.Linux, HostPlatform.Windows }.Zip(dto.Platforms))
+            {
+                Assert.True(shown.State == "composed", shown.Reason);
+                Assert.Equal(hosts.Get(product.Id, platform).Version, shown.Version);
+                Assert.Contains(shown.Files, f => f.Name == "pipeline.json");
+                Assert.Contains(shown.Sources, s => s.SourceId == LogSource.ConventionRootId && s.Kind == "folder" && s.File == "source-root.json");
+            }
+
+            // Each platform has its own configuration: the containers convention is no Windows source.
+            Assert.NotEqual(dto.Platforms[0].Version, dto.Platforms[1].Version);
             Assert.Empty(dto.Hosts);
 
             var json = System.Text.Json.JsonSerializer.Serialize(dto);
             Assert.All(secrets.Values.Values, password => Assert.DoesNotContain(password, json));
 
             Assert.Equal(404, StatusOf(Controller(hosts: hosts).GetProductLogHosts(Guid.NewGuid())));
-            Assert.Equal("storeOff", Assert.IsType<ProductLogHostsDto>(BodyOf(Controller().GetProductLogHosts(product.Id))).State);
+            Assert.All(Assert.IsType<ProductLogHostsDto>(BodyOf(Controller().GetProductLogHosts(product.Id))).Platforms, p => Assert.Equal("storeOff", p.State));
         }
 
         [Fact]
@@ -451,7 +459,7 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.False(scope.ServiceProvider.GetRequiredService<ILogStoreNameSource>().IsConfigured);
             Assert.IsType<UnconfiguredLogStore>(scope.ServiceProvider.GetRequiredService<ILogStoreSettings>());
             Assert.NotNull(scope.ServiceProvider.GetRequiredService<ProductLogsAdministrationService>());
-            Assert.Null(scope.ServiceProvider.GetRequiredService<HostLogConfigurationService>().DirectiveFor(new AccessKeyModel(OwnerId, Guid.NewGuid())));
+            Assert.Null(scope.ServiceProvider.GetRequiredService<HostLogConfigurationService>().DirectiveFor(new AccessKeyModel(OwnerId, Guid.NewGuid()), HostPlatform.Linux));
             Assert.NotNull(ActivatorUtilities.CreateInstance<ProductLogsApiController>(scope.ServiceProvider));
             Assert.NotNull(ActivatorUtilities.CreateInstance<ProductLogsMcpTools>(scope.ServiceProvider));
             Assert.NotNull(ActivatorUtilities.CreateInstance<ProductLogsStoreNamesService>(scope.ServiceProvider));

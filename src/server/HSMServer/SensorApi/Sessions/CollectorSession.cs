@@ -150,6 +150,10 @@ namespace HSMServer.SensorApi.Sessions
 
         public string AgentVersion { get; }
 
+        // The X-Agent-Platform the agent stated on the upgrade (#2040, part W2): picks the host log
+        // configuration its directive names. Null when it stated none (linux).
+        public string AgentPlatform { get; }
+
         public DateTime ConnectedAtUtc { get; }
 
         // A table connection (#1845) carries blocks only, a file connection (#1884) the pieces of large
@@ -243,7 +247,7 @@ namespace HSMServer.SensorApi.Sessions
 
 
         public CollectorSession(WebSocket socket, PublicApiRequestInfo caller, string collectorKind, string collectorVersion, string agentVersion, DateTime utcNow,
-            Guid? pairedSessionId = null, SessionKind kind = SessionKind.Session)
+            Guid? pairedSessionId = null, SessionKind kind = SessionKind.Session, string agentPlatform = null)
         {
             _socket = socket;
             Kind = pairedSessionId is null ? SessionKind.Session : kind == SessionKind.Session ? SessionKind.Table : kind;
@@ -256,6 +260,7 @@ namespace HSMServer.SensorApi.Sessions
             CollectorKind = collectorKind;
             CollectorVersion = collectorVersion;
             AgentVersion = agentVersion;
+            AgentPlatform = agentPlatform;
             ConnectedAtUtc = utcNow;
 
             _lastFrameTicks = utcNow.Ticks;
