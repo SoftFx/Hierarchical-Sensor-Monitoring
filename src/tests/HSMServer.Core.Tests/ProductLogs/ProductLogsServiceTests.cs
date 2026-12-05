@@ -620,6 +620,52 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Contains("rules", result.Errors.Keys);
         }
 
+        private static LogTypeRules LookupOf(int length) => new()
+        {
+            ParsingRules =
+            [
+                Rule(new LogRuleStep
+                {
+                    Kind = LogRuleStepKind.Set, Field = "looked", Source = "message",
+                    Table = Enumerable.Range(0, ProductLogsValidator.MaxTableEntries).ToDictionary(i => "k" + i, i => new string('v', length)),
+                }),
+            ],
+        };
+
+        [Fact]
+        public void SetTypeRules_ThatMakeTheHostRulesLargerThanTheCap_AreRefused()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+
+            var result = service.SetTypeRules("gateway", LookupOf(300), null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("rules", result.Errors.Keys);
+            Assert.Empty(service.GetProductType("gateway").Value.ParsingRules);
+        }
+
+        [Fact]
+        public void SetGlobalMasking_ThatMakesTheHostRulesOfATypeLargerThanTheCap_IsRefused()
+        {
+            var service = CreateService();
+            CreateType(service, "gateway");
+
+            Assert.True(service.SetTypeRules("gateway", LookupOf(150), null, Admin).Success);
+
+            var masking = Enumerable.Range(0, 10).Select(r => new LogMaskingRule
+            {
+                Kind = LogMaskingKind.JsonKeys,
+                Keys = [.. Enumerable.Range(0, ProductLogsValidator.MaxListItems).Select(k => $"key{r}x{k}" + new string('k', 50))],
+            }).ToList();
+
+            var result = service.SetGlobalMasking(masking, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
+            Assert.Contains("gateway", string.Join(" ", result.Errors["maskingRules"]));
+            Assert.Empty(service.GetGlobalMasking().Rules);
+        }
+
         [Fact]
         public void SetTypeRules_ThatTheDatabaseRefuses_ChangeNothing()
         {

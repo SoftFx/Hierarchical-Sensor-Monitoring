@@ -2,6 +2,7 @@ using HSMServer.Core.ProductLogs.Vrl;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace HSMServer.Core.ProductLogs
@@ -32,6 +33,9 @@ namespace HSMServer.Core.ProductLogs
         public const int MaxHostRegexes = 64;
         public const int MaxHostPatternCharacters = 16 * 1024;
         public const int MaxHostUnicodeWeight = 256;
+
+        // The transforms of one host's rules, as JSON in its configuration: the host and the agent carry them on every change.
+        public const int MaxHostRulesBytes = 256 * 1024;
 
 
         /// <summary>
@@ -646,7 +650,8 @@ namespace HSMServer.Core.ProductLogs
         /// <summary>
         /// The budget of the rules one host runs, the masking rules of all types and (at most) one product type: every
         /// regular expression in them is compiled by Vector on every host of the type. Checked on every save that changes
-        /// one of them (<see cref="MaxHostRegexes"/>, <see cref="MaxHostPatternCharacters"/>, <see cref="MaxHostUnicodeWeight"/>).
+        /// one of them (<see cref="MaxHostRegexes"/>, <see cref="MaxHostPatternCharacters"/>, <see cref="MaxHostUnicodeWeight"/>),
+        /// and the size of the transforms they make (<see cref="MaxHostRulesBytes"/>).
         /// </summary>
         public static void CheckHostRules(LogRuleSet rules, string key, Errors errors)
         {
@@ -672,6 +677,23 @@ namespace HSMServer.Core.ProductLogs
             if (weight > MaxHostUnicodeWeight)
                 errors.Add(key, $"{host} would compile {weight} copies of Unicode classes (\\w, \\d, \\s, \\p{{..}}, '.', a negated class) in all; " +
                                 $"at most {MaxHostUnicodeWeight}: use ASCII classes ([A-Za-z0-9_]) or (?-u).");
+
+            // The transforms themselves, as the host configuration carries them (checked last: the generation needs
+            // rules that pass the other checks).
+            if (patterns.Count > MaxHostRegexes || characters > MaxHostPatternCharacters || weight > MaxHostUnicodeWeight)
+                return;
+
+            try
+            {
+                var size = Encoding.UTF8.GetByteCount(LogVrlGenerator.ToTransforms(LogVrlGenerator.All(rules, "in")).ToJsonString());
+
+                if (size > MaxHostRulesBytes)
+                    errors.Add(key, $"{host} would get transforms of {size / 1024} KiB; at most {MaxHostRulesBytes / 1024} KiB (lookup tables and JSON keys weigh most).");
+            }
+            catch (ArgumentException ex)
+            {
+                errors.Add(key, $"{host} would get rules that cannot be generated: {ex.Message}");
+            }
         }
 
         private static void CheckRuleId(string id, string key, HashSet<string> ids, Errors errors)
