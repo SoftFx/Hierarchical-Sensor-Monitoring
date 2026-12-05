@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using HSMServer.Authentication;
 using HSMServer.Model.ManagementApi;
 using HSMServer.Model.ManagementApi.Alerts;
@@ -286,6 +288,37 @@ namespace HSMServer.Controllers
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult SetLogProductTypeRules(string name, [FromBody] SetLogProductTypeRulesRequestDto request) =>
             _service.SetProductTypeRules(name, request, User).ToActionResult();
+
+        /// <summary>The log-based sensors of a product type (#2041), with their revision. Administrators only.</summary>
+        [HttpGet("logProductTypes/{name}/sensors")]
+        [ProducesResponseType(typeof(LogTypeSensorsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status503ServiceUnavailable)]
+        public IActionResult GetLogProductTypeSensors(string name) => _service.GetProductTypeSensors(name, User).ToActionResult();
+
+        /// <summary>
+        /// Replaces the log-based sensors of a product type as a whole (at most 20): each a statistic (count, sum, min, max,
+        /// avg, rate) of the lines a LogsQL filter selects (no pipe, no _time filter), over a window that ends at every
+        /// period boundary, posted per stream under .logs/&lt;application&gt;/&lt;log&gt;/&lt;name&gt; or per product under
+        /// .logs/&lt;name&gt;. The store runs each query once before the save: a query it refuses answers 422. Saving
+        /// changes no host configuration. Pass expectedRevision to refuse a change made over a newer one (409).
+        /// Administrators only.
+        /// </summary>
+        [HttpPut("logProductTypes/{name}/sensors")]
+        [ProducesResponseType(typeof(LogTypeSensorsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public async Task<IActionResult> SetLogProductTypeSensors(string name, [FromBody] SetLogProductTypeSensorsRequestDto request,
+            CancellationToken token) =>
+            (await _service.SetProductTypeSensorsAsync(name, request, User, token)).ToActionResult();
 
 
         /// <summary>The log tenant of a folder's products (AccountID:ProjectID). Administrators only.</summary>

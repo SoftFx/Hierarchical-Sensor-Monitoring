@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -770,6 +770,16 @@ namespace HSMDatabase.DatabaseWorkCore
         public void PutFolderLogTenant(FolderLogTenantEntity entity) => _environmentDatabase.PutFolderLogTenant(entity);
 
         public void RemoveFolderLogTenant(Guid folderId) => _environmentDatabase.RemoveFolderLogTenant(folderId);
+
+        public ProductLogsRows<LogTypeSensorsEntity> GetAllLogTypeSensors() => _environmentDatabase.ReadAllLogTypeSensors();
+
+        public void PutLogTypeSensors(LogTypeSensorsEntity entity) => _environmentDatabase.PutLogTypeSensors(entity);
+
+        public void RemoveLogTypeSensors(string typeName) => _environmentDatabase.RemoveLogTypeSensors(typeName);
+
+        public LogSensorStateEntity GetLogSensorState() => _environmentDatabase.ReadLogSensorState();
+
+        public void PutLogSensorState(LogSensorStateEntity entity) => _environmentDatabase.PutLogSensorState(entity);
 
         #endregion
 

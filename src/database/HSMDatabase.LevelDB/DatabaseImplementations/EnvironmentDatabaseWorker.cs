@@ -1,4 +1,4 @@
-﻿using HSMCommon.TaskResult;
+using HSMCommon.TaskResult;
 using HSMDatabase.AccessManager;
 using HSMDatabase.AccessManager.DatabaseEntities;
 using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
@@ -1467,6 +1467,35 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
         }
 
         public void RemoveFolderLogTenant(Guid folderId) => _database.DeleteSynced(Encoding.UTF8.GetBytes(FolderLogTenantPrefix + folderId));
+
+        // The sensors from logs (#2041): "LogTypeSensors_<type name>" per product type and the one "LogSensorState_" row.
+        private const string LogTypeSensorsPrefix = "LogTypeSensors_";
+        private static readonly byte[] LogSensorStateKey = "LogSensorState_"u8.ToArray();
+
+        public ProductLogsRows<LogTypeSensorsEntity> ReadAllLogTypeSensors() =>
+            ReadRows<LogTypeSensorsEntity>(LogTypeSensorsPrefix, (key, row) => !string.IsNullOrEmpty(row.TypeName) && row.TypeName == key);
+
+        public void PutLogTypeSensors(LogTypeSensorsEntity entity)
+        {
+            ArgumentNullException.ThrowIfNull(entity);
+
+            if (string.IsNullOrEmpty(entity.TypeName))
+                throw new ArgumentException("The log-based sensors need the name of their product type.", nameof(entity));
+
+            _database.PutSynced(Encoding.UTF8.GetBytes(LogTypeSensorsPrefix + entity.TypeName), JsonSerializer.SerializeToUtf8Bytes(entity));
+        }
+
+        public void RemoveLogTypeSensors(string typeName) => _database.DeleteSynced(Encoding.UTF8.GetBytes(LogTypeSensorsPrefix + typeName));
+
+        public LogSensorStateEntity ReadLogSensorState() =>
+            _database.TryRead(LogSensorStateKey, out var value) ? JsonSerializer.Deserialize<LogSensorStateEntity>(value) : null;
+
+        public void PutLogSensorState(LogSensorStateEntity entity)
+        {
+            ArgumentNullException.ThrowIfNull(entity);
+
+            _database.PutSynced(LogSensorStateKey, JsonSerializer.SerializeToUtf8Bytes(entity));
+        }
 
 
         // keyMatches: whether a parsed row is the row of its key (the key without the prefix); a row that is not is

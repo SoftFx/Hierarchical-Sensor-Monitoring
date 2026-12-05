@@ -424,6 +424,136 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
 
+        // === Log-based sensors of a type (#2041) ===
+
+        [Fact]
+        public async Task TypeSensors_AreSetAndGivenWithStringKinds_JournaledUnderTheType_AndTheTypeRevisionStays()
+        {
+            var (_, type) = await WorldAsync();
+            var typeRevision = _model.GetProductType(type).Value.Revision;
+
+            Assert.Equal(0, Assert.IsType<LogTypeSensorsDto>(BodyOf(Controller().GetLogProductTypeSensors(type))).Revision);
+
+            var set = await Controller().SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto
+            {
+                Sensors =
+                [
+                    CountSensor("Errors"),
+                    new LogSensorDefinitionDto
+                    {
+                        Name = "Order latency",
+                        Filter = "msg:\"order filled\"",
+                        Stat = "AVG",
+                        Field = "latency_ms",
+                        Group = "product",
+                        PeriodMinutes = 5,
+                        WindowMinutes = 15,
+                        Unit = "milliseconds",
+                        Alert = new LogSensorAlertDto { Operation = ">=", Target = 250 },
+                    },
+                ],
+                ExpectedRevision = 0,
+            }, default);
+
+            Assert.Equal(200, StatusOf(set));
+            var dto = Assert.IsType<LogTypeSensorsDto>(BodyOf(set));
+            Assert.Equal(1, dto.Revision);
+            Assert.Equal(["sensor-1", "sensor-2"], dto.Sensors.Select(s => s.Id));
+            Assert.Equal(("count", "stream", 5, (string)null), (dto.Sensors[0].Stat, dto.Sensors[0].Group, dto.Sensors[0].WindowMinutes, dto.Sensors[0].Field));
+            Assert.Equal(("avg", "product", 15, "Milliseconds"), (dto.Sensors[1].Stat, dto.Sensors[1].Group, dto.Sensors[1].WindowMinutes, dto.Sensors[1].Unit));
+            Assert.Equal((">=", 250d), (dto.Sensors[1].Alert.Operation, dto.Sensors[1].Alert.Target));
+
+            Assert.Equal(System.Text.Json.JsonSerializer.Serialize(dto),
+                System.Text.Json.JsonSerializer.Serialize(Assert.IsType<LogTypeSensorsDto>(BodyOf(Controller().GetLogProductTypeSensors(type)))));
+            Assert.Equal(typeRevision, _model.GetProductType(type).Value.Revision);
+
+            var record = Assert.Single(_records);
+            Assert.Equal($"product type {type}", record.Path);
+            Assert.Contains("Log-based sensors", record.PropertyName);
+            Assert.Contains("Order latency", record.NewValue);
+
+            // The same set again changes nothing; a stale revision is refused.
+            Assert.Equal(1, Assert.IsType<LogTypeSensorsDto>(BodyOf(await Controller().SetLogProductTypeSensors(type,
+                new SetLogProductTypeSensorsRequestDto { Sensors = dto.Sensors }, default))).Revision);
+            Assert.Single(_records);
+
+            var stale = await Controller().SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto { Sensors = [], ExpectedRevision = 0 }, default);
+            Assert.Equal(409, StatusOf(stale));
+            Assert.Equal(2, _model.GetTypeSensors(type).Value.Definitions.Count);
+
+            // Empty removes them.
+            Assert.Empty(Assert.IsType<LogTypeSensorsDto>(BodyOf(await Controller().SetLogProductTypeSensors(type,
+                new SetLogProductTypeSensorsRequestDto { Sensors = [], ExpectedRevision = 1 }, default))).Sensors);
+        }
+
+        [Fact]
+        public async Task TypeSensorsThatDoNotCheck_Are422_UnderTheKeyOfTheirItem_AndNothingIsSaved()
+        {
+            var (_, type) = await WorldAsync();
+
+            async Task<ManagementApiErrorDto> RefusedAsync(params LogSensorDefinitionDto[] sensors)
+            {
+                var result = await Controller().SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto { Sensors = sensors }, default);
+                Assert.Equal(422, StatusOf(result));
+                return ErrorOf(result);
+            }
+
+            Assert.Contains("sensors[1].stat", (await RefusedAsync(CountSensor("A"), CountSensor("B") with { Stat = "median" })).Details.Keys);
+            Assert.Contains("sensors[0].group", (await RefusedAsync(CountSensor("A") with { Group = "host" })).Details.Keys);
+            Assert.Contains("sensors[0].unit", (await RefusedAsync(CountSensor("A") with { Unit = "furlongs" })).Details.Keys);
+            Assert.Contains("sensors[0].alert.operation", (await RefusedAsync(CountSensor("A") with { Alert = new LogSensorAlertDto { Operation = "~" } })).Details.Keys);
+            Assert.Contains("sensors[0].filter", (await RefusedAsync(CountSensor("A", "error | stats count()"))).Details.Keys);
+            Assert.Contains("sensors[0].filter", (await RefusedAsync(CountSensor("A", "_time:5m error"))).Details.Keys);
+            Assert.Contains("sensors[1].name", (await RefusedAsync(CountSensor("Errors"), CountSensor("errors"))).Details.Keys);
+            Assert.Contains("sensors[0].name", (await RefusedAsync(CountSensor("Lines"))).Details.Keys);
+            Assert.Contains("sensors[0].field", (await RefusedAsync(CountSensor("A") with { Stat = "sum" })).Details.Keys);
+
+            Assert.Equal(404, StatusOf(await Controller().SetLogProductTypeSensors(UniqueType(), new SetLogProductTypeSensorsRequestDto { Sensors = [] }, default)));
+            Assert.Equal(404, StatusOf(Controller().GetLogProductTypeSensors(UniqueType())));
+
+            Assert.Equal(0, _model.GetTypeSensors(type).Value.Revision);
+            Assert.Empty(_records);
+        }
+
+        [Fact]
+        public async Task AQueryTheStoreRefuses_Is422UnderItsFilter_AndAStoreThatCannotBeAsked_DoesNotBlockTheSave()
+        {
+            var (_, type) = await WorldAsync();
+            var queries = new List<string>();
+            var request = new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors", "level:error"), CountSensor("Slow", "latency:>500")] };
+
+            var refused = await Controller(dryRun: DryRun(LogStoreCallStatus.Refused, queries)).SetLogProductTypeSensors(type, request, default);
+
+            Assert.Equal(422, StatusOf(refused));
+            Assert.Equal(["sensors[0].filter", "sensors[1].filter"], ErrorOf(refused).Details.Keys.Order());
+            Assert.Contains("cannot parse", string.Join(" ", (string[])ErrorOf(refused).Details["sensors[0].filter"]));
+            Assert.Equal(0, _model.GetTypeSensors(type).Value.Revision);
+            Assert.Equal(2, queries.Count);
+            Assert.All(queries, q => Assert.StartsWith("_time:[", q));
+            Assert.Contains("(level:error)", queries[0]);
+
+            Assert.Equal(200, StatusOf(await Controller(dryRun: DryRun(LogStoreCallStatus.Unreachable)).SetLogProductTypeSensors(type, request, default)));
+            Assert.Equal(200, StatusOf(await Controller(dryRun: DryRun(LogStoreCallStatus.Busy)).SetLogProductTypeSensors(type,
+                request with { Sensors = [CountSensor("Errors")] }, default)));
+            Assert.Equal(200, StatusOf(await Controller(dryRun: DryRun(LogStoreCallStatus.Ok)).SetLogProductTypeSensors(type, request, default)));
+            Assert.Equal(3, _model.GetTypeSensors(type).Value.Revision);
+        }
+
+        [Fact]
+        public async Task TheTypeSensorsMcpTools_RenderTheSameService()
+        {
+            var (_, type) = await WorldAsync();
+            var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
+
+            var set = await tools.SetLogProductTypeSensors(type, [CountSensor("Errors")], expectedRevision: 0);
+            Assert.Equal("Errors", Assert.Single(set.Sensors).Name);
+            Assert.Equal(1, tools.GetLogProductTypeSensors(type).Revision);
+
+            await Assert.ThrowsAsync<McpException>(() => tools.SetLogProductTypeSensors(type, [CountSensor("Errors")], expectedRevision: 0));
+            await Assert.ThrowsAsync<McpException>(() => tools.SetLogProductTypeSensors(type, [CountSensor("Lines")]));
+        }
+
+
         // === The registrations ===
 
         // The surface resolves from the server's own registrations, with no log store configured: the model, the
@@ -583,6 +713,7 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.GetLogProductTypes), false, c => c.GetLogProductTypes()),
             new(nameof(ProductLogsApiController.GetLogProductType), false, c => c.GetLogProductType(type)),
             new(nameof(ProductLogsApiController.GetFolderLogTenant), false, c => c.GetFolderLogTenant(_folderId)),
+            new(nameof(ProductLogsApiController.GetLogProductTypeSensors), false, c => c.GetLogProductTypeSensors(type)),
 
             new(nameof(ProductLogsApiController.SetProductLogType), true, c => c.SetProductLogType(product, new SetProductLogTypeRequestDto { ProductType = type })),
             new(nameof(ProductLogsApiController.AddLogName), true, c => c.AddLogName(product, new AddLogNameRequestDto { Name = $"legacy_{Guid.NewGuid():N}" })),
@@ -596,6 +727,10 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.SetLogProductTypeSources), true, c => c.SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [] })),
             new(nameof(ProductLogsApiController.SetLogProductTypeRules), true, c => c.SetLogProductTypeRules(type, new SetLogProductTypeRulesRequestDto())),
             new(nameof(ProductLogsApiController.SetFolderLogTenant), true, c => c.SetFolderLogTenant(_folderId, new SetFolderLogTenantRequestDto { Tenant = "3:7" })),
+            new(nameof(ProductLogsApiController.SetLogProductTypeSensors), true, c => c.SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto
+            {
+                Sensors = [CountSensor("Errors")],
+            }, default).GetAwaiter().GetResult()),
         ];
 
         private async Task<(ProductModel Product, string Type)> WorldAsync()
@@ -613,6 +748,7 @@ namespace HSMServer.Core.Tests.Controllers
         private string Snapshot(Guid product, string type) => string.Join("|",
             _model.GetProduct(product).Value.Model.Revision,
             _model.GetProductType(type) is { Success: true } found ? found.Value.Revision.ToString() : "none",
+            _model.GetTypeSensors(type) is { Success: true } sensors ? sensors.Value.Revision.ToString() : "none",
             _model.GetProductTypes().Count,
             _model.GetGlobalMasking().Revision,
             _model.GetFolderTenant(_folderId)?.ToString() ?? "default",
@@ -626,16 +762,40 @@ namespace HSMServer.Core.Tests.Controllers
                 .Returns(write ? ApiTokenAuthorization.Allowed : ApiTokenAuthorization.Forbidden);
         }
 
-        private ProductLogsAdministrationService Service(ProductLogsService model = null, HostLogConfigurationService hosts = null)
+        private ProductLogsAdministrationService Service(ProductLogsService model = null, HostLogConfigurationService hosts = null,
+            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null)
         {
             var store = new UnconfiguredLogStore();
 
             return new ProductLogsAdministrationService(model ?? _model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object,
-                hosts ?? _hosts);
+                hosts ?? _hosts, dryRun);
         }
 
-        private ProductLogsApiController Controller(ProductLogsService model = null, HostLogConfigurationService hosts = null) =>
-            new(Service(model, hosts)) { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } } };
+        private ProductLogsApiController Controller(ProductLogsService model = null, HostLogConfigurationService hosts = null,
+            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null) =>
+            new(Service(model, hosts, dryRun)) { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } } };
+
+        private static LogSensorDefinitionDto CountSensor(string name, string filter = "level:error") => new()
+        {
+            Name = name,
+            Filter = filter,
+            Stat = "count",
+            PeriodMinutes = 5,
+        };
+
+        // A dry run over a store whose query endpoint answers every query with the given status.
+        private static HSMServer.Core.LogSensors.LogSensorDryRun DryRun(LogStoreCallStatus status, List<string> queries = null)
+        {
+            var client = new Mock<ILogStoreClient>();
+            client.Setup(c => c.QueryAsync(It.IsAny<LogStoreTarget>(), It.IsAny<string>(), It.IsAny<LogStoreScope>(), It.IsAny<int>(),
+                                           It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+                  .Callback<LogStoreTarget, string, LogStoreScope, int, TimeSpan, CancellationToken>((_, query, _, _, _, _) => queries?.Add(query))
+                  .ReturnsAsync(status == LogStoreCallStatus.Ok
+                      ? LogStoreResult<LogStoreRows>.Ok(new LogStoreRows([], false))
+                      : LogStoreResult<LogStoreRows>.Fail(status, "cannot parse `query` arg: unexpected token"));
+
+            return new HSMServer.Core.LogSensors.LogSensorDryRun(BundledOptions(), client.Object);
+        }
 
         private static IHttpContextAccessor HttpOf(ClaimsPrincipal caller) =>
             new HttpContextAccessor { HttpContext = new DefaultHttpContext { User = caller } };

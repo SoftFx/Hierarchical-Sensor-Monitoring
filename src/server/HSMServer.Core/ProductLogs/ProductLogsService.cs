@@ -2,6 +2,7 @@ using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
 using HSMServer.Core.Cache;
 using HSMServer.Core.DataLayer;
 using HSMServer.Core.Journal;
+using HSMServer.Core.LogSensors;
 using HSMServer.Core.Model;
 using HSMServer.Core.ProductLogs.Vrl;
 using HSMServer.Core.TableOfChanges;
@@ -99,6 +100,8 @@ namespace HSMServer.Core.ProductLogs
 
         public static string FolderTenantRowKey(Guid folderId) => "FolderLogTenant_" + folderId;
 
+        public static string TypeSensorsRowKey(string name) => "LogTypeSensors_" + name;
+
         private static string UnreadableMessage(string key) =>
             $"The stored row {key} cannot be read: it is kept as it is, and not replaced or removed until an administrator has repaired or removed it in the database.";
 
@@ -118,6 +121,9 @@ namespace HSMServer.Core.ProductLogs
         private readonly Dictionary<Guid, ProductLogs> _products = [];
         private readonly Dictionary<string, LogProductType> _types = new(StringComparer.Ordinal);
         private readonly Dictionary<Guid, LogTenant> _folderTenants = [];
+
+        // The log-based sensors of each type that has any (#2041), from their own rows.
+        private readonly Dictionary<string, LogTypeSensors> _typeSensors = new(StringComparer.Ordinal);
 
         // The name and the folder of every root product as this service last saw them: a rename and a folder move are
         // told apart from other updates by them.
@@ -538,6 +544,20 @@ namespace HSMServer.Core.ProductLogs
                 Journal(TypeEntityId(name), null, $"product type {name}", initiator, [new("Product type", name, "")]);
                 RulesChanged?.Invoke();
 
+                // Its log-based sensors go with it: a type created again under the name starts without them. A row that
+                // cannot be read is left as it is.
+                if (_typeSensors.Remove(name, out var sensors) && sensors.Definitions.Count > 0)
+                {
+                    try
+                    {
+                        _database.RemoveLogTypeSensors(name);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Error(ex, $"The log-based sensors of the deleted product type {name} could not be removed: they come back with a type of that name");
+                    }
+                }
+
                 return ProductLogsResult<LogProductType>.Ok(current);
             }
         }
@@ -819,6 +839,132 @@ namespace HSMServer.Core.ProductLogs
         }
 
 
+        // === Log-based sensors of product types (#2041) ===
+
+        /// <summary>
+        /// The log-based sensors of a type (revision 0 and none while it has none). NotFound for an unknown type; a conflict
+        /// naming the row while the type's row or its sensors' row cannot be read.
+        /// </summary>
+        public ProductLogsResult<LogTypeSensors> GetTypeSensors(string name)
+        {
+            lock (_lock)
+            {
+                if (UnreadableTypeSensors<LogTypeSensors>(name) is { } unreadable)
+                    return unreadable;
+
+                if (name is null || !_types.ContainsKey(name))
+                    return ProductLogsResult<LogTypeSensors>.NotFound();
+
+                return ProductLogsResult<LogTypeSensors>.Ok(_typeSensors.GetValueOrDefault(name) ?? LogTypeSensors.Empty(name));
+            }
+        }
+
+        /// <summary>
+        /// Replaces the log-based sensors of a type as a whole (owner decision 3): checked here (shapes, filter, names, at
+        /// most 20), ids given where missing, written to the type's own sensors row and journaled. The type's row and its
+        /// revision are not touched, so no host configuration changes. Pass expectedRevision (of the sensors) to refuse a
+        /// change made over a newer one. The store's own check of the filters (the dry run) is the caller's, before this.
+        /// </summary>
+        public ProductLogsResult<LogTypeSensors> SetTypeSensors(string name, IReadOnlyList<LogSensorDefinition> definitions, long? expectedRevision,
+            InitiatorInfo initiator)
+        {
+            var errors = new ProductLogsValidator.Errors();
+            var normalized = LogSensorValidator.Normalize(definitions ?? [], errors);
+
+            if (errors.Any)
+                return ProductLogsResult<LogTypeSensors>.Invalid(errors.ToDictionary());
+
+            lock (_lock)
+            {
+                if (UnreadableTypeSensors<LogTypeSensors>(name) is { } unreadable)
+                    return unreadable;
+
+                if (name is null || !_types.ContainsKey(name))
+                    return ProductLogsResult<LogTypeSensors>.NotFound();
+
+                var current = _typeSensors.GetValueOrDefault(name) ?? LogTypeSensors.Empty(name);
+
+                if (expectedRevision is { } expected && expected != current.Revision)
+                    return ProductLogsResult<LogTypeSensors>.Conflict(
+                        $"The log-based sensors of the product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read them again.");
+
+                var changes = new List<JournalAppender.Change>();
+                AddRuleChange(changes, "Log-based sensors", current.Definitions, normalized);
+
+                if (changes.Count == 0)
+                    return ProductLogsResult<LogTypeSensors>.Ok(current);
+
+                var next = new LogTypeSensors(name, normalized, current.Revision + 1);
+
+                try
+                {
+                    _database.PutLogTypeSensors(LogSensorEntityMapper.ToEntity(next));
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, $"The log-based sensors of the product type {name} could not be saved");
+                    return ProductLogsResult<LogTypeSensors>.Conflict("The log-based sensors could not be saved: the database refused the change.");
+                }
+
+                _typeSensors[name] = next;
+                Journal(TypeEntityId(name), null, $"product type {name}", initiator, changes);
+
+                return ProductLogsResult<LogTypeSensors>.Ok(next);
+            }
+        }
+
+        // Under the lock: the conflict of a type whose row or sensors' row cannot be read, null otherwise.
+        private ProductLogsResult<T> UnreadableTypeSensors<T>(string name)
+        {
+            if (name is null)
+                return null;
+
+            foreach (var key in new[] { TypeRowKey(name), TypeSensorsRowKey(name) })
+                if (_unreadableRows.Contains(key))
+                    return ProductLogsResult<T>.Conflict(UnreadableMessage(key));
+
+            return null;
+        }
+
+        /// <summary>
+        /// What the sensors from logs run on at a tick (#2041), read under one lock: every root product whose logs are in use
+        /// with its log names (each with its tenant), the log-based sensors of every type, the masking rules of all types
+        /// and of every type (the credentials check reads their keys, tags and replacements), and the types whose sensors'
+        /// row cannot be read (none of their sensors runs).
+        /// </summary>
+        public LogSensorInputs GetLogSensorInputs()
+        {
+            lock (_lock)
+            {
+                var products = new List<LogSensorProduct>();
+
+                foreach (var product in _cache.GetProducts().Where(p => p.IsRoot))
+                {
+                    if (!_products.TryGetValue(product.Id, out var model) || !model.HasLogs || model.OrphanedAt is not null)
+                        continue;
+
+                    var tenant = TenantOf(product);
+                    var names = new List<(string Name, LogTenant Tenant)> { (product.DisplayName, tenant) };
+
+                    foreach (var entry in model.Names)
+                    {
+                        var name = (entry.Name, entry.Tenant ?? tenant);
+
+                        if (!names.Contains(name))
+                            names.Add(name);
+                    }
+
+                    products.Add(new LogSensorProduct(product.Id, product.DisplayName, model.ProductType, names));
+                }
+
+                var masking = _globalMasking.Concat(_types.Values.OrderBy(t => t.Name, StringComparer.Ordinal).SelectMany(t => t.MaskingRules)).ToList();
+                var unreadable = _types.Keys.Where(t => _unreadableRows.Contains(TypeSensorsRowKey(t))).Order(StringComparer.Ordinal).ToList();
+
+                return new LogSensorInputs(products, new Dictionary<string, LogTypeSensors>(_typeSensors, StringComparer.Ordinal), masking, unreadable);
+            }
+        }
+
+
         // === What the generation and the agents read ===
 
         public LogRuleSet GetRuleSet()
@@ -896,9 +1042,14 @@ namespace HSMServer.Core.ProductLogs
             var products = _database.GetAllProductLogs();
             var types = _database.GetAllLogProductTypes();
             var tenants = _database.GetAllFolderLogTenants();
+            var typeSensors = _database.GetAllLogTypeSensors();
 
-            foreach (var key in products.UnreadableKeys.Concat(types.UnreadableKeys).Concat(tenants.UnreadableKeys))
+            foreach (var key in products.UnreadableKeys.Concat(types.UnreadableKeys).Concat(tenants.UnreadableKeys).Concat(typeSensors.UnreadableKeys))
                 _unreadableRows.Add(key);
+
+            foreach (var row in typeSensors.Rows)
+                if (TryParseRow(TypeSensorsRowKey(row.TypeName), () => LogSensorEntityMapper.FromEntity(row), out var sensors))
+                    _typeSensors[row.TypeName] = sensors;
 
             // A row that reads but does not parse is unreadable like one that does not read: kept, never written over.
             foreach (var row in types.Rows)

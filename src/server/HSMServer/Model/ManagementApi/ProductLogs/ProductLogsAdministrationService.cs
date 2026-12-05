@@ -2,7 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Claims;
+using System.Threading;
+using System.Threading.Tasks;
 using HSMServer.Authentication;
+using HSMServer.Core.LogSensors;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Core.ProductLogs.Vrl;
@@ -32,13 +35,15 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         private readonly IApiTokenAuthorizationService _authorization;
         private readonly IUserManager _users;
         private readonly HostLogConfigurationService _hosts;
+        private readonly LogSensorDryRun _dryRun;
 
 
         public ProductLogsAdministrationService(ProductLogsService model, ProductLogsStoreNames storeNames, ILogStoreSettings store,
             ILogStoreNameSource storeSource, IFolderManager folders, IApiTokenAuthorizationService authorization, IUserManager users,
-            HostLogConfigurationService hosts = null)
+            HostLogConfigurationService hosts = null, LogSensorDryRun dryRun = null)
         {
             _hosts = hosts;
+            _dryRun = dryRun;
             _model = model;
             _storeNames = storeNames;
             _store = store;
@@ -191,6 +196,54 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
                 return ToWrite(_model.SetTypeRules(name, rules, request.ExpectedRevision, initiator), TypeDto);
             });
+
+
+        // === Log-based sensors of a product type (#2041) ===
+
+        public ManagementReadResult<LogTypeSensorsDto> GetProductTypeSensors(string name, ClaimsPrincipal caller) =>
+            Read(caller, () => ToRead(_model.GetTypeSensors(name), LogSensorsDtoMapper.ToDto));
+
+        /// <summary>
+        /// Replaces the log-based sensors of a type: the shapes are checked, then the store runs each query once (a query
+        /// it refuses is a 422 under sensors[i].filter; a store that cannot be asked does not block the save), then the
+        /// model saves them under the expected revision.
+        /// </summary>
+        public async Task<PolicyWriteResult<LogTypeSensorsDto>> SetProductTypeSensorsAsync(string name, SetLogProductTypeSensorsRequestDto request,
+            ClaimsPrincipal caller, CancellationToken token)
+        {
+            if (_authorization.AuthorizeServerSettingsWrite(caller) != ApiTokenAuthorization.Allowed)
+                return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
+
+            var errors = new ProductLogsDtoMapper.Errors();
+            var definitions = LogSensorsDtoMapper.ToModel(request?.Sensors, errors);
+
+            if (errors.Any)
+                return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
+
+            // The checks of the model first (they are cheap and the store needs a valid filter), so the store is asked
+            // only about sensors that would be saved; the model checks them again under its lock.
+            var shape = new ProductLogsValidator.Errors();
+            var normalized = LogSensorValidator.Normalize(definitions, shape);
+
+            if (shape.Any)
+                return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Invalid, shape.ToDictionary());
+
+            var current = _model.GetTypeSensors(name);
+
+            if (!current.Success)
+                return Fail<LogTypeSensorsDto, LogTypeSensors>(current);
+
+            if (_dryRun is not null && normalized.Count > 0)
+            {
+                var refused = await _dryRun.CheckAsync(normalized, token);
+
+                if (refused.Count > 0)
+                    return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Invalid, refused);
+            }
+
+            return ToWrite(_model.SetTypeSensors(name, normalized, request?.ExpectedRevision, ChangeSetRecorder.InitiatorOf(caller, _users)),
+                LogSensorsDtoMapper.ToDto);
+        }
 
 
         // === The masking rules of all types ===

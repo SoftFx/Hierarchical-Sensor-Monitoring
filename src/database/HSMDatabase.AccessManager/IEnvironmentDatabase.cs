@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using HSMCommon.TaskResult;
 using HSMDatabase.AccessManager.DatabaseEntities;
@@ -121,6 +121,13 @@ namespace HSMDatabase.AccessManager
         ProductLogsRows<FolderLogTenantEntity> ReadAllFolderLogTenants();
         void PutFolderLogTenant(FolderLogTenantEntity entity);
         void RemoveFolderLogTenant(Guid folderId);
+
+        ProductLogsRows<LogTypeSensorsEntity> ReadAllLogTypeSensors();
+        void PutLogTypeSensors(LogTypeSensorsEntity entity);
+        void RemoveLogTypeSensors(string typeName);
+
+        LogSensorStateEntity ReadLogSensorState();
+        void PutLogSensorState(LogSensorStateEntity entity);
 
         #endregion
 
