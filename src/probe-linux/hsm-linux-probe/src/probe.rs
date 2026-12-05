@@ -61,6 +61,12 @@ pub fn run(config: &Config, logger: Arc<Logger>) -> Result<(), Box<dyn std::erro
         std::path::Path::new(probe_only::top_disk_io::SNAPSHOT),
         &logger,
     ));
+    probe_only_sources.extend(probe_only::product_logs::register(
+        &collector,
+        &config.product_logs,
+        std::path::Path::new(probe_only::product_logs::STATUS),
+        &logger,
+    ));
 
     logger.info(format!(
         "starting: collector {} -> {}:{} (sensors under {})",
