@@ -385,5 +385,88 @@ namespace HSMServer.Core.Tests.LogStore
 
             Assert.Equal(LogStoreCallStatus.BadStatus, result.Status);
         }
+    
+
+        // === The streams (#2042) ===
+
+        [Fact]
+        public async Task Streams_ReadsEveryStreamOfTheTenant_WithItsFieldsAndLines()
+        {
+            var (client, handler) = Client(_ => Json(
+                """{"values":[{"value":"{application=\"web\",host=\"h1\",log=\"access\",product=\"billing\"}","hits":12},{"value":"{application=\"\",log=\"x\"}","hits":1}]}"""));
+            var from = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+
+            var result = await client.GetStreamsAsync(Target(read: Reader), from, from.AddDays(7), 10, CancellationToken.None);
+
+            Assert.True(result.IsOk);
+            Assert.False(result.Value.Truncated);
+            Assert.Equal(2, result.Value.Streams.Count);
+            Assert.Equal(12, result.Value.Streams[0].Hits);
+            Assert.Equal(new Dictionary<string, string> { ["application"] = "web", ["host"] = "h1", ["log"] = "access", ["product"] = "billing" },
+                         result.Value.Streams[0].Fields);
+            Assert.Equal("", result.Value.Streams[1].Fields["application"]);
+
+            var request = Assert.Single(handler.Requests);
+            Assert.Equal("/vl/select/logsql/streams", request.RequestUri.AbsolutePath);
+            Assert.Equal("*", Query(request, "query"));
+            Assert.Equal("1796083200", Query(request, "start"));
+            Assert.Equal("1796688000", Query(request, "end"));
+            Assert.Equal("10", Query(request, "limit"));
+            Assert.Equal("7", Assert.Single(request.Headers.GetValues("AccountID")));
+            Assert.Equal("Basic", request.Headers.Authorization.Scheme);
+        }
+
+        [Fact]
+        public async Task Streams_AsManyAsTheLimit_AreTruncated()
+        {
+            var (client, _) = Client(_ => Json("""{"values":[{"value":"{a=\"1\"}","hits":1},{"value":"{a=\"2\"}","hits":1}]}"""));
+
+            var result = await client.GetStreamsAsync(Target(), DateTime.UtcNow.AddHours(-1), DateTime.UtcNow, 2, CancellationToken.None);
+
+            Assert.True(result.Value.Truncated);
+        }
+
+        [Fact]
+        public async Task Streams_ThatAreNoStreams_AreInvalidResponse()
+        {
+            var (client, _) = Client(_ => Json("""{"values":[{"value":"not a stream","hits":1}]}"""));
+
+            var result = await client.GetStreamsAsync(Target(), DateTime.UtcNow.AddHours(-1), DateTime.UtcNow, 10, CancellationToken.None);
+
+            Assert.Equal(LogStoreCallStatus.InvalidResponse, result.Status);
+        }
+
+        [Theory]
+        [InlineData("{}", new string[0])]
+        [InlineData("{a=\"x\"}", new[] { "a", "x" })]
+        [InlineData("{a=\"x,y=\\\"z\\\"}\",b=\"\"}", new[] { "a", "x,y=\"z\"}", "b", "" })]
+        [InlineData("{a=\"\\u041f\\x41\\101\\n\\t\\\\\"}", new[] { "a", "\u041fAA\n\t\\" })]
+        [InlineData("{a=\"\\U0001F600\"}", new[] { "a", "\U0001F600" })]
+        [InlineData("{a=\"Привет\"}", new[] { "a", "Привет" })]
+        public void TryParseStream_ReadsGoQuotedValues(string text, string[] pairs)
+        {
+            Assert.True(VictoriaLogsClient.TryParseStream(text, out var fields));
+
+            var expected = new Dictionary<string, string>();
+
+            for (var i = 0; i < pairs.Length; i += 2)
+                expected[pairs[i]] = pairs[i + 1];
+
+            Assert.Equal(expected, fields);
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("a=\"x\"")]
+        [InlineData("{a=x}")]
+        [InlineData("{a=\"x}")]
+        [InlineData("{a=\"x\"b=\"y\"}")]
+        [InlineData("{=\"x\"}")]
+        [InlineData("{a=\"\\q\"}")]
+        [InlineData("{a=\"\\uD800\"}")]
+        public void TryParseStream_RefusesWhatIsNoStream(string text)
+        {
+            Assert.False(VictoriaLogsClient.TryParseStream(text, out _));
+        }
     }
 }

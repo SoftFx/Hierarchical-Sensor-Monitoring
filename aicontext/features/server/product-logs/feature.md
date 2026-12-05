@@ -66,6 +66,7 @@ All under `api/v1`, `ProductLogsApiController`, administrators only on every act
 | `GET logs/names?orphaned=` | `list_log_names` | Every log name with its product; `orphaned` for deleted products |
 | `DELETE logs/names/orphaned/{productId}` | `release_orphaned_log_names` | `{productId, released}` |
 | `GET logs/storeNames` | `list_store_log_names` | The last hourly listing: `{isConfigured, listedAt, names[{tenant, name, lines, productId}]}` |
+| `GET logs/catalog` | `get_log_catalog` | Not this surface: the log catalog (#2042) is read by every viewer of a product, not only administrators; see `aicontext/features/server/log-catalog/feature.md` |
 | `GET` / `PUT logs/maskingRules` | `get_log_masking_rules` / `set_log_masking_rules` | The masking rules of all types, with a revision |
 | `GET` / `POST logProductTypes` | `list_log_product_types` / `create_log_product_type` | 201 with Location |
 | `GET` / `PATCH` / `DELETE logProductTypes/{name}` | `get_log_product_type` / `update_log_product_type` / `delete_log_product_type` | PATCH changes the description; DELETE 204, 409 while a product has the type |
@@ -81,6 +82,7 @@ All under `api/v1`, `ProductLogsApiController`, administrators only on every act
 | `src/server/HSMServer.Core/ProductLogs/ProductLogsModel.cs` | The model: `ProductLogs`, `LogNameEntry`, `LogSource`, `LogProductType`, rules, `LogTenant` |
 | `src/server/HSMServer.Core/ProductLogs/ProductLogsService.cs` | The one write path: names, sources, types, rules, masking of all types, folder tenants, rename/move/delete following, store-name attaching, journal, `GetRuleSet` |
 | `src/server/HSMServer.Core/ProductLogs/ProductLogsValidator.cs` | The static checks: names, globs, limits, stamped and reserved fields |
+| `src/server/HSMServer.Core/ProductLogs/LogClassRoutes.cs` | The class of an application and log (the type's routes, then its default class, then the store's) and the glob match; shared by the host configuration and the log catalog (#2042) |
 | `src/server/HSMServer.Core/ProductLogs/Vrl/LogVrlGenerator.cs` | Rules to Vector transforms (remap and route), revision, `LogVrlOptions` |
 | `src/server/HSMServer.Core/ProductLogs/ILogStore.cs` | The store seams `ILogStoreSettings`, `ILogStoreNameSource`; `UnconfiguredLogStore` |
 | `src/server/HSMServer.Core/Cache/TreeValuesCache.cs` | The shared namespace of product names and log names |
@@ -139,7 +141,7 @@ No page yet (step 8). Changes are in the Journal under the kind `productLogs`; t
 ## Dependencies
 
 - Depends on: the cache (`TreeValuesCache`: root products, the name namespace, rename/move/delete events), the configuration database, the journal, the management API's authorization.
-- Used by: step 3 (host configuration composition and delivery), step 4 (read gate: the log names of a reader's products), step 6 (sensors from logs), step 7 (log catalog), step 8 (administration page).
+- Used by: step 3 (host configuration composition and delivery), step 4 (read gate: the log names of a reader's products), step 6 (sensors from logs), step 7 (log catalog: `aicontext/features/server/log-catalog/feature.md`, which reads the names, sources, types and class routes through `GetProduct` and `GetProductType`), step 8 (administration page).
 
 ## Tests
 

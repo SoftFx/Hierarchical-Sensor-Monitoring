@@ -101,6 +101,15 @@ namespace HSMServer.Core.ProductLogs
         private static partial Regex NamedGroupRegex();
 
 
+        /// <summary>
+        /// The named groups of a regular expression in both spellings Rust accepts, <c>(?P&lt;name&gt;...)</c> and
+        /// <c>(?&lt;name&gt;...)</c>: the fields a regex parse step adds to a line. In the order they appear, each once.
+        /// </summary>
+        public static IReadOnlyList<string> NamedGroupsOf(string pattern) =>
+            pattern is null
+                ? []
+                : [.. NamedGroupRegex().Matches(pattern).Select(m => m.Groups[1].Value).Where(g => FieldNameRegex().IsMatch(g)).Distinct(StringComparer.Ordinal)];
+
         /// <summary>A log name: not empty, no surrounding spaces, no control characters, at most 200 characters.</summary>
         public static string CheckLogName(string name)
         {

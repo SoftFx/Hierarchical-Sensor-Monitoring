@@ -421,6 +421,7 @@ namespace HSMServer.Core.Tests.Swagger
             // write that did not land, or a write to a stored row that cannot be read (409); a
             // body the rules refuse is the field-keyed 422. The host rules and a product type
             // are refused (503) while a row they come from cannot be read.
+            [(typeof(LogCatalogApiController), nameof(LogCatalogApiController.GetLogCatalog))] = [400, 401, 403, 404, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogs))] = [401, 403, 404, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetProductLogType))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.AddLogName))] = [400, 401, 403, 404, 409, 422, 500],

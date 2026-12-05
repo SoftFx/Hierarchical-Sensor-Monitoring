@@ -23,6 +23,11 @@ namespace HSMServer.Core.LogStore
         // The store's counters of lines it answered 200 for and then dropped (/metrics of the class's instance: one
         // per instance, not per tenant). An existing store's proxy must let the read login reach /metrics.
         Task<LogStoreResult<LogStoreDropCounters>> GetDropCountersAsync(LogStoreTarget target, CancellationToken token);
+
+        // The streams of the tenant's lines between from and to, each with its stream fields and line count, at most limit
+        // of them (VictoriaLogs /select/logsql/streams over every line). The observed stream inventory (#2042) reads them.
+        Task<LogStoreResult<LogStoreStreams>> GetStreamsAsync(LogStoreTarget target, DateTime fromUtc, DateTime toUtc, int limit,
+                                                              CancellationToken token);
     }
 
 
@@ -105,6 +110,14 @@ namespace HSMServer.Core.LogStore
 
     // Truncated: the store returned as many values as were asked for, so there may be more.
     public sealed record LogStoreFieldValues(IReadOnlyList<LogStoreFieldValue> Values, bool Truncated);
+
+
+    // One stream: its stream fields by name, and how many lines it has in the window.
+    public sealed record LogStoreStream(IReadOnlyDictionary<string, string> Fields, long Hits);
+
+
+    // Truncated: the store returned as many streams as were asked for, so there may be more.
+    public sealed record LogStoreStreams(IReadOnlyList<LogStoreStream> Streams, bool Truncated);
 
 
     // vl_rows_dropped_total by reason (too_big_timestamp, too_small_timestamp, too_many_fields, debug, ...) and

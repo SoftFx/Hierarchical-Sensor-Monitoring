@@ -255,7 +255,7 @@ namespace HSMServer.Core.ProductLogs.Host
                         return (null, "A Windows folder: read by Windows agents (not composed yet, part W2 of step 5).");
 
                     var include = source.Include is { Count: > 0 } masks ? masks : convention ? [ConventionInclude] : [];
-                    var classOfSource = convention ? null : ClassOf(type, source.Application ?? "*", source.Log ?? "*", defaultClass);
+                    var classOfSource = convention ? null : LogClassRoutes.ClassOf(type, source.Application ?? "*", source.Log ?? "*", defaultClass);
 
                     // The convention root holds every application and log: a file stays as long as the longest class keeps lines.
                     var keep = classOfSource is null ? classes.Max(c => retention[c]) : retention[classOfSource];
@@ -657,13 +657,6 @@ namespace HSMServer.Core.ProductLogs.Host
             if (values is { Count: > 0 })
                 definition[name] = new JsonArray([.. values.Select(v => (JsonNode)v)]);
         }
-
-        // The class of an application and log: the type's first matching route, else the default class.
-        private static string ClassOf(LogProductType type, string application, string log, string defaultClass) =>
-            type?.ClassRoutes.FirstOrDefault(r => GlobMatches(r.Application, application) && GlobMatches(r.Log, log))?.Class ?? defaultClass;
-
-        private static bool GlobMatches(string glob, string value) =>
-            glob == "*" || Regex.IsMatch(value, "^" + Regex.Escape(glob).Replace("\\*", ".*").Replace("\\?", ".") + "$");
 
         internal static string Hash(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..16].ToLowerInvariant();
     }

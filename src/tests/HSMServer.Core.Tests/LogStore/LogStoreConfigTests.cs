@@ -409,5 +409,118 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Empty(again.Resolve(Domain));
             Assert.False(again.Options.IsOn);
         }
+
+
+        // === The addresses readers query (#2042) ===
+
+        [Fact]
+        public void Existing_QueryUrlAndUiUrl_AreTheClassesOwn_AndQueryFallsBackToTheReadUrl_NeverTheWriteUrl()
+        {
+            var config = Bind("""
+                { "LogStore": { "Mode": "Existing", "Existing": { "Classes": [
+                  { "Name": "short", "WriteUrl": "https://w.example.com", "ReadUrl": "http://vl-internal:9428",
+                    "QueryUrl": "https://logs.example.com/vl", "UiUrl": "https://logs.example.com/vl/select/vmui", "Tenants": [ { } ] },
+                  { "Name": "mid", "WriteUrl": "https://w2.example.com", "ReadUrl": "https://r2.example.com", "Tenants": [ { } ] },
+                  { "Name": "long", "WriteUrl": "https://w3.example.com", "Tenants": [ { } ] } ] } } }
+                """);
+
+            Assert.Empty(config.Resolve(Domain));
+
+            var shortClass = config.Options.Find("short", 0, 0);
+            Assert.Equal(new Uri("http://vl-internal:9428"), shortClass.ReadUri);
+            Assert.Equal(new Uri("https://logs.example.com/vl"), shortClass.QueryUri);
+            Assert.Equal(new Uri("https://logs.example.com/vl/select/vmui"), shortClass.UiUri);
+
+            Assert.Equal(new Uri("https://r2.example.com"), config.Options.Find("mid", 0, 0).QueryUri);
+            Assert.Null(config.Options.Find("mid", 0, 0).UiUri);
+
+            // Only WriteUrl: HSM reads there, but it is never published.
+            Assert.Equal(new Uri("https://w3.example.com"), config.Options.Find("long", 0, 0).ReadUri);
+            Assert.Null(config.Options.Find("long", 0, 0).QueryUri);
+        }
+
+        /// <summary>
+        /// From the settings to what the log catalog publishes (#2042): QueryUrl wins, else ReadUrl; a class with only
+        /// WriteUrl publishes no address, because its ingest address would reach every viewer of a product.
+        /// </summary>
+        [Fact]
+        public void TheCatalogAddress_IsQueryUrlElseReadUrl_NeverTheWriteUrl()
+        {
+            var config = Bind("""
+                { "LogStore": { "Mode": "Existing", "Existing": { "Classes": [
+                  { "Name": "short", "WriteUrl": "https://w1.example.com", "ReadUrl": "https://r1.example.com", "QueryUrl": "https://q1.example.com", "Tenants": [ { } ] },
+                  { "Name": "mid", "WriteUrl": "https://w2.example.com", "ReadUrl": "https://r2.example.com", "Tenants": [ { } ] },
+                  { "Name": "long", "WriteUrl": "https://w3.example.com", "Tenants": [ { } ] } ] } } }
+                """);
+
+            Assert.Empty(config.Resolve(Domain));
+            var addresses = new StoreQueryAddresses(config.Options);
+
+            Assert.Equal("https://q1.example.com", addresses.Of(config.Options.Find("short", 0, 0)).Url);
+            Assert.Equal("https://r2.example.com", addresses.Of(config.Options.Find("mid", 0, 0)).Url);
+
+            var writeOnly = addresses.Of(config.Options.Find("long", 0, 0));
+            Assert.Equal(("store", null, StoreQueryAddresses.NoReadAddressUnavailable), (writeOnly.Via, writeOnly.Url, writeOnly.Unavailable));
+        }
+
+        [Theory]
+        [InlineData("QueryUrl", "ftp://a")]
+        [InlineData("QueryUrl", "https://a?x=1")]
+        [InlineData("QueryUrl", "relative/path")]
+        [InlineData("UiUrl", "ftp://a")]
+        [InlineData("UiUrl", "https://a#vmui")]
+        public void Existing_QueryUrlAndUiUrl_AreCheckedLikeReadUrl(string key, string value)
+        {
+            var config = Bind($"{{ \"LogStore\": {{ \"Mode\": \"Existing\", \"Existing\": {{ \"Classes\": [ {{ \"Name\": \"short\", \"WriteUrl\": \"https://a\", \"{key}\": \"{value}\", \"Tenants\": [ {{ }} ] }} ] }} }} }}");
+
+            var errors = config.Resolve(Domain);
+
+            Assert.Contains(errors, e => e.Contains($"{key} must be an absolute http(s) address", StringComparison.Ordinal));
+            Assert.False(config.Options.IsOn);
+        }
+
+        [Theory]
+        [InlineData("QueryUrl")]
+        [InlineData("UiUrl")]
+        public void Existing_AQueryOrUiAddressWithALogin_IsRefused_WithoutQuotingIt(string key)
+        {
+            var config = Bind($"{{ \"LogStore\": {{ \"Mode\": \"Existing\", \"Existing\": {{ \"Classes\": [ {{ \"Name\": \"short\", \"WriteUrl\": \"https://a\", \"{key}\": \"https://u:s3cret@b\", \"Tenants\": [ {{ }} ] }} ] }} }} }}");
+
+            var errors = config.Resolve(Domain);
+
+            Assert.Contains(errors, e => e.Contains("user part, not shown", StringComparison.Ordinal));
+            Assert.DoesNotContain(errors, e => e.Contains("s3cret", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public void Resave_KeepsQueryUrlAndUiUrl()
+        {
+            var first = Bind("""
+                { "LogStore": { "Mode": "Existing", "Existing": { "Classes": [
+                  { "Name": "short", "WriteUrl": "https://w.example.com", "QueryUrl": "https://q.example.com", "UiUrl": "https://ui.example.com",
+                    "Tenants": [ { } ] } ] } } }
+                """);
+            first.Resolve(Domain);
+
+            var once = Resave(first);
+            var second = Bind(once);
+
+            Assert.Empty(second.Resolve(Domain));
+            Assert.Equal(once, Resave(second));
+            Assert.Contains("\"QueryUrl\":\"https://q.example.com\"", once);
+            Assert.Contains("\"UiUrl\":\"https://ui.example.com\"", once);
+            Assert.Equal(new Uri("https://q.example.com"), second.Options.Find("short", 0, 0).QueryUri);
+            Assert.Equal(new Uri("https://ui.example.com"), second.Options.Find("short", 0, 0).UiUri);
+        }
+
+        [Fact]
+        public void Bundled_HasNoQueryOrUiAddress()
+        {
+            var config = Bind("""{ "LogStore": { "Mode": "Bundled" } }""");
+
+            Assert.Empty(config.Resolve(Domain, BundledMode));
+            Assert.All(config.Options.Targets, t => Assert.Null(t.QueryUri));
+            Assert.All(config.Options.Targets, t => Assert.Null(t.UiUri));
+        }
     }
 }

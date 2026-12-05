@@ -209,6 +209,14 @@ namespace HSMServer.ServerConfiguration
                 var readUri = string.IsNullOrWhiteSpace(storageClass.ReadUrl)
                     ? writeUri
                     : ToUri(storageClass.ReadUrl, $"{at}.{nameof(ExistingLogStoreClassConfig.ReadUrl)}", errors);
+                // Published to every viewer of a product (the log catalog): only an address set to be read at, never
+                // the write address HSM's own reads fall back to.
+                var queryUri = string.IsNullOrWhiteSpace(storageClass.QueryUrl)
+                    ? string.IsNullOrWhiteSpace(storageClass.ReadUrl) ? null : readUri
+                    : ToUri(storageClass.QueryUrl, $"{at}.{nameof(ExistingLogStoreClassConfig.QueryUrl)}", errors);
+                var uiUri = string.IsNullOrWhiteSpace(storageClass.UiUrl)
+                    ? null
+                    : ToUri(storageClass.UiUrl, $"{at}.{nameof(ExistingLogStoreClassConfig.UiUrl)}", errors);
 
                 CheckField(storageClass.NameField, $"{at}.{nameof(ExistingLogStoreClassConfig.NameField)}", errors);
 
@@ -248,6 +256,8 @@ namespace HSMServer.ServerConfiguration
                         NameField = storageClass.NameField,
                         ReadUri = readUri,
                         Read = tenantRead,
+                        QueryUri = queryUri,
+                        UiUri = uiUri,
                         IsBundled = false,
                         Retention = retention,
                     });
@@ -442,6 +452,14 @@ namespace HSMServer.ServerConfiguration
 
         // The address HSM reads from; empty: WriteUrl.
         public string ReadUrl { get; set; } = string.Empty;
+
+        // The address people and AI agents query the store at, under its own access (the log catalog shows it to every
+        // viewer of a product, #2042); empty: ReadUrl; neither set: none, never WriteUrl (the class cannot be queried
+        // from the catalog). Set it when HSM reads through an address others cannot reach.
+        public string QueryUrl { get; set; } = string.Empty;
+
+        // The store's web UI (vmui), for links; empty: none.
+        public string UiUrl { get; set; } = string.Empty;
 
         // The field the lines of this store carry the log name in (ADR-0026, point 1).
         public string NameField { get; set; } = LogStoreOptions.BundledNameField;
