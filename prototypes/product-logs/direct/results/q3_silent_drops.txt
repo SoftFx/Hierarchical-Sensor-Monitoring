@@ -1,0 +1,92 @@
+
+=== A: file source, default max_line_bytes (102400), no guard
+label                  line bytes rows  msg len  markers / time
+La-00-small                    15    1       14  {} _time=2026-12-05T00:22:57.573728351Z
+La-01-90k                   90011    1    90010  {} _time=2026-12-05T00:22:57.573746008Z
+La-02-150k                 150012    0
+La-03-small2                   35    1       34  {} _time=2026-12-05T00:22:57.574314545Z
+-- checkpoint vs size
+file                                            size    ckpt w
+/var/log/app/q3a/main/app.log                 240073 [240073] 
+-- Vector log
+2026-12-05T00:22:57.574129Z ERROR source{component_kind="source" component_id=src_q3a component_type=file}:file_server: vector::internal_events::file::source: Found line that exceeds max_line_bytes; discarding. truncated_bytes=b"La-02-150k bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+-- Vector metrics of the source
+vector_component_discarded_events_total{component_id="src_q3a",component_kind="source",component_type="file",host="host-a",intentional="true"} 1 1796430185460
+vector_component_errors_total{component_id="src_q3a",component_kind="source",component_type="file",error_code="reading_line_from_file",error_type="condition_failed",host="host-a",stage="receiving"} 1 1796430185460
+vector_component_received_bytes_total{component_id="src_q3a",component_kind="source",component_type="file",host="host-a",protocol="file"} 90058 1796430185460
+vector_component_received_event_bytes_total{component_id="src_q3a",component_kind="source",component_type="file",host="host-a"} 90463 1796430185460
+vector_component_received_events_total{component_id="src_q3a",component_kind="source",component_type="file",host="host-a"} 3 1796430185460
+vector_component_sent_event_bytes_total{component_id="src_q3a",component_kind="source",component_type="file",host="host-a",output="_default"} 90468 1796430185460
+vector_component_sent_events_total{component_id="src_q3a",component_kind="source",component_type="file",host="host-a",output="_default"} 3 1796430185460
+
+=== B: max_line_bytes 4 MiB, NO guard
+label                  line bytes rows  msg len  markers / time
+Lb-00-small                    50    1       14  {} _time=2026-12-05T00:23:17.9609Z
+Lb-01-200k                 200047    1   200011  {} _time=2026-12-05T00:23:18.1618Z
+Lb-02-300k                 300047    0
+Lb-03-ctrl60k               60050    0
+Lb-04-1M                  1000045    0
+Lb-05-5M                  5000045    0
+Lb-06-old40d                   63    0
+Lb-07-future3d                 67    0
+Lb-08-small2                   62    1       26  {} _time=2026-12-05T00:23:19.5728Z
+Lb-09-small                    34    1       14  {} _time=2026-12-05T00:23:20.305283414Z
+Lb-10-1100fields            14322    0
+Lb-11-big300k              300047    0
+Lb-12-small2                   46    1       26  {} _time=2026-12-05T00:23:20.375131558Z
+-- checkpoint vs size (ckpt == size: Vector counts every line as delivered)
+file                                            size    ckpt w
+/var/log/app/q3/nlog/app-b.log               6560476 [6560476]
+/var/log/app/q3/json/app-b.log                314449 [314449] 
+-- store drop counters before: vl_rows_dropped_total{reason="debug"} 0 vl_rows_dropped_total{reason="too_many_fields"} 0 vl_too_long_lines_skipped_total 0 vl_rows_dropped_total{reason="too_big_timestamp"} 0 vl_rows_dropped_total{reason="too_small_timestamp"} 0 
+-- store drop counters after:
+vl_rows_dropped_total{reason="debug"} 0
+vl_rows_dropped_total{reason="too_many_fields"} 1
+vl_too_long_lines_skipped_total 4
+vl_rows_dropped_total{reason="too_big_timestamp"} 1
+vl_rows_dropped_total{reason="too_small_timestamp"} 1
+-- store log (warnings)
+2026-12-05T00:23:19.363Z	warn	VictoriaLogs/app/vlinsert/insertutil/line_reader.go:108	remoteAddr="192.168.80.4:41088, X-Forwarded-For: 192.168.80.5", requestURI="/insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timest
+2026-12-05T00:23:19.366Z	warn	VictoriaLogs/app/vlinsert/insertutil/line_reader.go:108	remoteAddr="192.168.80.4:41088, X-Forwarded-For: 192.168.80.5", requestURI="/insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timest
+2026-12-05T00:23:19.366Z	warn	VictoriaLogs/app/vlinsert/insertutil/line_reader.go:108	remoteAddr="192.168.80.4:41088, X-Forwarded-For: 192.168.80.5", requestURI="/insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timest
+2026-12-05T00:23:20.368Z	warn	VictoriaLogs/app/vlinsert/insertutil/common_params.go:263	dropping log line with 1108 fields; it exceeds -insert.maxFieldsPerLine=1000; {"application":"q3","file":"/var/log/app/q3/json/app-b.log","host":"host-a","log":"json","_msg
+2026-12-05T00:23:20.368Z	warn	VictoriaLogs/app/vlinsert/insertutil/line_reader.go:108	remoteAddr="192.168.80.4:41088, X-Forwarded-For: 192.168.80.5", requestURI="/insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timest
+2026-12-05T00:23:20.369Z	warn	VictoriaLogs/lib/logstorage/storage.go:1184	skipping log entry with too small timestamp=2026-10-26T00:23:19.1722Z; it must be bigger than 2026-11-05T00:00:00Z according to the configured -retentionPeriod=30d. See https://docs.vict
+2026-12-05T00:23:20.369Z	warn	VictoriaLogs/lib/logstorage/storage.go:1194	skipping log entry with too big timestamp=2026-12-08T00:23:19.3724Z; it must be smaller than 2026-12-07T00:00:00Z according to the configured -futureRetention=2d; see https://docs.victor
+-- Vector log
+-- Vector source metrics
+
+=== C: max_line_bytes 4 MiB, WITH guard
+label                  line bytes rows  msg len  markers / time
+Lc-00-small                    50    1       14  {} _time=2026-12-05T00:23:46.8881Z
+Lc-01-200k                 200047    1   200011  {} _time=2026-12-05T00:23:47.0888Z
+Lc-02-300k                 300047    1    32768  {'truncated': 'true', 'original_bytes': '300239'} _time=2026-12-05T00:23:47.2894Z
+Lc-03-ctrl60k               60050    1    32768  {'truncated': 'true', 'original_bytes': '360242'} _time=2026-12-05T00:23:47.4903Z
+Lc-04-1M                  1000045    1    32768  {'truncated': 'true', 'original_bytes': '1000234'} _time=2026-12-05T00:23:47.692Z
+Lc-05-5M                  5000045    0
+Lc-06-old40d                   63    1       27  {'time_adjusted': 'true', 'original_time': '2026-10-26T00:23:48.102200+00:00'} _time=2026-12-05T00:23:48.309048802Z
+Lc-07-future3d                 67    1       31  {'time_adjusted': 'true', 'original_time': '2026-12-08T00:23:48.303200+00:00'} _time=2026-12-05T00:23:48.309057051Z
+Lc-08-small2                   62    1       26  {} _time=2026-12-05T00:23:48.5041Z
+Lc-09-small                    34    1       14  {} _time=2026-12-05T00:23:49.087565306Z
+Lc-10-1100fields            14322    1    14321  {'parse_skipped': 'too_many_fields'} _time=2026-12-05T00:23:49.087574976Z
+Lc-11-big300k              300047    0
+Lc-12-small2                   46    1       26  {} _time=2026-12-05T00:23:49.387401264Z
+-- checkpoint vs size (ckpt == size: Vector counts every line as delivered)
+file                                            size    ckpt w
+/var/log/app/q3/nlog/app-c.log               6560476 [6560476]
+/var/log/app/q3/json/app-c.log                314449 [314449] 
+-- store drop counters before: vl_rows_dropped_total{reason="debug"} 0 vl_rows_dropped_total{reason="too_many_fields"} 0 vl_too_long_lines_skipped_total 0 vl_rows_dropped_total{reason="too_big_timestamp"} 0 vl_rows_dropped_total{reason="too_small_timestamp"} 0 
+-- store drop counters after:
+vl_rows_dropped_total{reason="debug"} 0
+vl_rows_dropped_total{reason="too_many_fields"} 0
+vl_too_long_lines_skipped_total 0
+vl_rows_dropped_total{reason="too_big_timestamp"} 0
+vl_rows_dropped_total{reason="too_small_timestamp"} 0
+-- store log (warnings)
+-- Vector log
+-- Vector source metrics
+
+-- note (added after the run): Lc-11-big300k is stored. The guard turned its fields into message text
+   cut to 32768 characters; the label sits after the two 150 KB fields, so the label search above misses it.
+   Query "truncated:true" right after part C gave:
+   {"file":"/var/log/app/q3/json/app-c.log","original_bytes":"300220"} plus the three nlog rows (300239, 360242, 1000234).

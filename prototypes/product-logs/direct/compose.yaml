@@ -1,0 +1,55 @@
+# Product logs, direct delivery prototype: a host's Vector posts straight to the log store's proxy.
+# Run from this folder: docker compose -p pl-direct up -d
+name: pl-direct
+
+services:
+  # The log store (one storage class). Retention 30 days so the timestamp guard can be shown.
+  vl:
+    image: victoriametrics/victoria-logs:v1.55.0
+    command:
+      - -storageDataPath=/vl
+      - -retentionPeriod=30d
+      - -futureRetention=2d
+      - -inmemoryDataFlushInterval=1s
+    volumes:
+      - vl-data:/vl
+
+  # The store's own reverse proxy: basic auth per host login, tenant forced from the login.
+  caddy:
+    image: caddy:2.11.4-alpine
+    volumes:
+      - ./caddy:/etc/caddy:ro
+    depends_on: [vl]
+
+  # The host's Vector. Config dir is a named volume (inotify does not fire on Windows bind mounts);
+  # tools/cfg.sh copies files from ./vector into it.
+  vector:
+    image: timberio/vector:0.63.0-debian
+    hostname: host-a
+    command: ["--config-dir", "/etc/vector/conf.d", "--watch-config"]
+    environment:
+      VECTOR_INTERNAL_LOG_RATE_LIMIT: "1"
+    volumes:
+      - host-conf:/etc/vector/conf.d
+      - host-logs:/var/log/app
+      - host-data:/var/lib/vector
+    depends_on: [caddy]
+
+  # Stands in for the application (writes lines + a ledger) and for the checks (reads Vector's
+  # checkpoints, queries the store directly as an administrator).
+  tools:
+    image: python:3-slim
+    command: ["sleep", "infinity"]
+    volumes:
+      - .:/work:ro
+      - host-conf:/etc/vector/conf.d
+      - host-logs:/var/log/app
+      - host-data:/var/lib/vector:ro
+      - tools-data:/ledger
+
+volumes:
+  vl-data:
+  host-conf:
+  host-logs:
+  host-data:
+  tools-data:

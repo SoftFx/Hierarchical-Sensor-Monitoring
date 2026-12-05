@@ -1,0 +1,25 @@
+
+=== variant base rate 1000/s for 120s
+loadgen: wrote 119998 lines in 120.0s = 1000 lines/s, avg line 1009 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 3.7/4.5/5.0 %, mem avg/max 96/101 MiB; cgroup cpu avg 3.8 %; store cpu 2.0 %; rows in store 119998 of 119998; lag bytes 0; unmasked rows 119998
+
+=== variant rules rate 5000/s for 120s
+loadgen: wrote 599974 lines in 120.0s = 5000 lines/s, avg line 1012 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 11.5/12.8/14.7 %, mem avg/max 111/121 MiB; cgroup cpu avg 11.7 %; store cpu 5.5 %; rows in store 599974 of 599974; lag bytes 0; unmasked rows 0
+
+=== variant base rate 20000/s for 120s
+loadgen: wrote 2399899 lines in 120.0s = 19998 lines/s, avg line 1015 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 19.5/21.6/48.8 %, mem avg/max 119/147 MiB; cgroup cpu avg 19.1 %; store cpu 18.5 %; rows in store 2399899 of 2399899; lag bytes 0; unmasked rows 2399899
+
+=== variant guard rate 20000/s for 120s
+loadgen: wrote 2399795 lines in 120.0s = 19998 lines/s, avg line 1015 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 40.3/46.9/84.5 %, mem avg/max 126/149 MiB; cgroup cpu avg 40.0 %; store cpu 20.8 %; rows in store 2399795 of 2399795; lag bytes 0; unmasked rows 0
+variant   rate   written  cpu_avg  cpu_p95  cpu_max   mem_avg   mem_max rss_peak  delivered  lag_bytes   vl_cpu masked_ok
+base     1000    119998      3.8      4.5      5.0        96       101      148     119998          0      2.0 n/a(leaks=119998)
+rules    5000    599974     11.7     12.8     14.7       111       121      170     599974          0      5.5 yes
+base    20000   2399899     19.1     21.6     48.8       119       147      199    2399899          0     18.5 n/a(leaks=2399899)
+guard   20000   2399795     40.0     46.9     84.5       126       149      201    2399795          0     20.8 yes

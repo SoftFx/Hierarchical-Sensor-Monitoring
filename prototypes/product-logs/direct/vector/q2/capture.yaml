@@ -1,0 +1,33 @@
+# Q2: what the files sink actually sends (headers): the same sink settings, pointed at a recorder.
+sources:
+  src_cap:
+    type: file
+    include: [/var/log/app/q2-capture/main/*.log]
+    read_from: beginning
+sinks:
+  cap:
+    type: http
+    inputs: [src_cap]
+    uri: http://tools:8099/insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp
+    method: post
+    auth:
+      strategy: basic
+      user: host-a
+      password: test-pw-host-a
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    compression: zstd
+    acknowledgements:
+      enabled: true
+    buffer:
+      type: memory
+      max_events: 1000
+      when_full: block
+    batch:
+      max_bytes: 1000000
+      max_events: 1000
+      timeout_secs: 1
+    retry_strategy:
+      type: all

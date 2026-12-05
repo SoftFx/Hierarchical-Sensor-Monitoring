@@ -1,0 +1,16 @@
+# Q3 part A: the file source with its default max_line_bytes (102400), no rules, no guard.
+sources:
+  src_q3a:
+    type: file
+    include: [/var/log/app/q3a/main/*.log]
+    read_from: beginning
+transforms:
+  out_q3a:
+    type: remap
+    inputs: [src_q3a]
+    source: |
+      del(.source_type)
+      .product = "alpha"
+      .product_type = "type-x"
+      .application = "q3a"
+      .log = "main"

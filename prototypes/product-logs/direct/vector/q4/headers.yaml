@@ -1,0 +1,55 @@
+# Q4: the same stream settings sent as headers (VL-Stream-Fields, VL-Msg-Field, VL-Time-Field)
+# instead of query args, by a second host login (host-b), plus tenant headers the host tries to set.
+sources:
+  src_q4h:
+    type: file
+    include: [/var/log/app/sep/q4h/*/*.log]   # outside src_app's */*/*.log
+    read_from: beginning
+transforms:
+  hdr_q4h:
+    type: remap
+    inputs: [src_q4h]
+    source: |
+      del(.source_type)
+      .product = "beta"
+      .product_type = "type-y"
+      m, err = parse_regex(to_string(.file) ?? "", r'^/var/log/app/sep/(?P<application>[^/]+)/(?P<log>[^/]+)/')
+      if err == null {
+        .application = m.application
+        .log = m.log
+      }
+      .host = "host-b"
+sinks:
+  store_hdr:
+    type: http
+    inputs: [hdr_q4h]
+    uri: http://caddy/insert/jsonline
+    method: post
+    auth:
+      strategy: basic
+      user: host-b
+      password: test-pw-host-b
+    request:
+      headers:
+        VL-Stream-Fields: product,application,log,host
+        VL-Msg-Field: message
+        VL-Time-Field: timestamp
+        AccountID: "99"
+        ProjectID: "7"
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    compression: zstd
+    acknowledgements:
+      enabled: true
+    buffer:
+      type: memory
+      max_events: 1000
+      when_full: block
+    batch:
+      max_bytes: 1000000
+      max_events: 1000
+      timeout_secs: 1
+    retry_strategy:
+      type: all

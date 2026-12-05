@@ -1,0 +1,18 @@
+# Q2: a rule that leaves an unparseable time in the time field (as a parse rule that keeps the time
+# text when its format does not match would). No guard.
+sources:
+  src_q2bt:
+    type: file
+    include: [/var/log/app/sep/q2-badtime/main/*.log]   # outside src_app's */*/*.log
+    read_from: beginning
+transforms:
+  out_q2bt:
+    type: remap
+    inputs: [src_q2bt]
+    source: |
+      del(.source_type)
+      .product = "alpha"
+      .product_type = "type-x"
+      .application = "q2-badtime"
+      .log = "main"
+      if contains(string!(.message), "BADTIME") { .timestamp = "05/12/2026 10:00" }

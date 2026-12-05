@@ -1,0 +1,33 @@
+{
+	persist_config off
+	auto_https off
+}
+
+# The log store's own reverse proxy. A host authenticates with its write login (basic auth);
+# the proxy forces the tenant from the login and replaces every tenant value the host sent.
+# Test logins only: host-a / test-pw-host-a, host-b / test-pw-host-b (bcrypt below).
+# Variants: Caddyfile.rotated (host-a's password changed: the host now sends a wrong one),
+# Caddyfile.force (the proxy also forces the field "host" from the login).
+:80 {
+	@insert path /insert/jsonline
+	handle @insert {
+		route {
+			basic_auth {
+				host-a $2a$14$1itsBKmbA5Jdt8UH6W98QOe.S2RjKOwFeFnXkLODc2UPvkol6KyF.
+				host-b $2a$14$P5RaIkJKgzaSJPfCfUfQ9ODTlDJACKxOU9X5ClLKwamsxDT2oOtja
+			}
+			map {http.auth.user.id} {vl_account} {vl_project} {
+				host-a 11 0
+				host-b 12 0
+				default 4294967295 0
+			}
+			# Tenant: always the login's (request_header replaces every value the host sent).
+			request_header AccountID {vl_account}
+			request_header ProjectID {vl_project}
+			reverse_proxy vl:9428
+		}
+	}
+	handle {
+		respond "not routed" 404
+	}
+}

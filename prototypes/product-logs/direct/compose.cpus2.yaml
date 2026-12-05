@@ -1,0 +1,5 @@
+# Override for the Q5 follow-up: the host's Vector sees 2 CPUs (cpuset 0-1) instead of all 24.
+# COMPOSE_PATH_SEPARATOR=";" COMPOSE_FILE="compose.yaml;compose.cpus2.yaml" Q5_TAG=_cpus2 bash scripts/q5_load.sh ...
+services:
+  vector:
+    cpuset: "0-1"

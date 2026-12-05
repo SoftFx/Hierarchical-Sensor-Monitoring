@@ -1,0 +1,32 @@
+{
+	persist_config off
+	auto_https off
+}
+
+# As Caddyfile, with a request body limit of 64 KB in the proxy (as an existing proxy may have,
+# e.g. a default client body limit): a larger request gets 413.
+:80 {
+	@insert path /insert/jsonline
+	handle @insert {
+		route {
+			basic_auth {
+				host-a $2a$14$1itsBKmbA5Jdt8UH6W98QOe.S2RjKOwFeFnXkLODc2UPvkol6KyF.
+				host-b $2a$14$P5RaIkJKgzaSJPfCfUfQ9ODTlDJACKxOU9X5ClLKwamsxDT2oOtja
+			}
+			map {http.auth.user.id} {vl_account} {vl_project} {
+				host-a 11 0
+				host-b 12 0
+				default 4294967295 0
+			}
+			request_header AccountID {vl_account}
+			request_header ProjectID {vl_project}
+			request_body {
+				max_size 64KB
+			}
+			reverse_proxy vl:9428
+		}
+	}
+	handle {
+		respond "not routed" 404
+	}
+}

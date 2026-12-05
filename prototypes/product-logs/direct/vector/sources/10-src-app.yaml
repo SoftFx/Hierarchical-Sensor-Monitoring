@@ -1,0 +1,21 @@
+# One log source as the generated host config would write it: files under the conventional root,
+# fields product / product_type / application / log, nothing else.
+sources:
+  src_app:
+    type: file
+    include:
+      - /var/log/app/*/*/*.log
+    read_from: beginning
+transforms:
+  out_app:
+    type: remap
+    inputs: [src_app]
+    source: |
+      del(.source_type)
+      .product = "alpha"
+      .product_type = "type-x"
+      m, err = parse_regex(to_string(.file) ?? "", r'^/var/log/app/(?P<application>[^/]+)/(?P<log>[^/]+)/')
+      if err == null {
+        .application = m.application
+        .log = m.log
+      }

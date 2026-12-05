@@ -1,0 +1,79 @@
+vector 0.63.0 (x86_64-unknown-linux-gnu 62db166 2026-11-30 17:46:15.711340771)
+
+=== host: 24 CPUs, 5.15.167.4-microsoft-standard-WSL2
+/ledger/q6/conf1: 4 files, 4472 bytes
+
+=== validate, 1 source(s), 10 runs
+runs 10  exit codes [0]  wall s: min 0.097 median 0.099 max 0.117  cpu s per run (user+sys) 0.106  peak RSS of the largest run 213.9 MiB
+  last output: √ Loaded ["/ledger/q6/conf1"] | √ Transforms configuration | √ Sinks configuration | ----------------------------- | Validated
+/ledger/q6/conf20: 23 files, 29378 bytes
+
+=== validate, 20 source(s), 10 runs
+runs 10  exit codes [0]  wall s: min 0.120 median 0.124 max 0.132  cpu s per run (user+sys) 0.130  peak RSS of the largest run 214.4 MiB
+  last output: √ Loaded ["/ledger/q6/conf20"] | √ Transforms configuration | √ Sinks configuration | ------------------------------ | Validated
+/ledger/q6/conf60: 63 files, 81558 bytes
+
+=== validate, 60 source(s), 10 runs
+runs 10  exit codes [0]  wall s: min 0.174 median 0.185 max 0.192  cpu s per run (user+sys) 0.186  peak RSS of the largest run 228.4 MiB
+  last output: √ Loaded ["/ledger/q6/conf60"] | √ Transforms configuration | √ Sinks configuration | ------------------------------ | Validated
+
+=== validate, 20 sources, base + staging as two --config-dir (as the agent would run it), 10 runs
+runs 10  exit codes [0]  wall s: min 0.135 median 0.152 max 0.155  cpu s per run (user+sys) 0.148  peak RSS of the largest run 214.7 MiB
+  last output: √ Loaded ["/ledger/q6/base20", "/ledger/q6/stage20"] | √ Transforms configuration | √ Sinks configuration | ---------------------------------------------------- | Validated
+
+=== validate, 20 sources, one source with a VRL error
+runs 3  exit codes [78]  wall s: min 0.133 median 0.135 max 0.167  cpu s per run (user+sys) 0.149  peak RSS of the largest run 206.9 MiB
+  last output: = learn more about error code 105 at https://errors.vrl.dev/105 | = see language documentation at https://vrl.dev | = try your code in the VRL REPL, learn more at https://vrl.dev/examples |  |  | √ Sinks configuration
+
+=== validate WITH environment checks (healthchecks, data dir), 20 sources, 3 runs
+runs 3  exit codes [78]  wall s: min 0.132 median 0.133 max 0.134  cpu s per run (user+sys) 0.136  peak RSS of the largest run 208.1 MiB
+  last output: √ Loaded ["/ledger/q6/conf20"] | √ Transforms configuration | √ Sinks configuration | x Could not create subdirectory "validate_tmp" inside of data dir "/var/lib/vector": Read-only file system (os error 30)
+/ledger/q6/test1: 5 files, 5477 bytes
+
+=== vector test, 1 source(s) with 2 sample-line tests each, 5 runs
+runs 5  exit codes [0]  wall s: min 0.138 median 0.143 max 0.170  cpu s per run (user+sys) 0.151  peak RSS of the largest run 228.9 MiB
+  last output: Running tests | test fix00 masks FIX credentials and splits the layout ... passed | test fix00 keeps a line that is not in the layout ... passed
+/ledger/q6/test20: 24 files, 48255 bytes
+
+=== vector test, 20 source(s) with 2 sample-line tests each, 5 runs
+runs 5  exit codes [0]  wall s: min 0.281 median 0.290 max 0.325  cpu s per run (user+sys) 0.310  peak RSS of the largest run 319.4 MiB
+  last output: test json17 masks JSON credential keys and parses ... passed | test json17 keeps a line that is not JSON ... passed | test fix18 masks FIX credentials and splits the layout ... passed | test fix18 keeps a line that is not in the layout ... passed | test json19 masks JSON credential keys and parses ... passed | test json19 keeps a line that is not JSON ... passed
+/ledger/q6/test60: 64 files, 138175 bytes
+
+=== vector test, 60 source(s) with 2 sample-line tests each, 5 runs
+runs 5  exit codes [0]  wall s: min 0.968 median 1.003 max 1.030  cpu s per run (user+sys) 1.034  peak RSS of the largest run 537.4 MiB
+  last output: test json57 masks JSON credential keys and parses ... passed | test json57 keeps a line that is not JSON ... passed | test fix58 masks FIX credentials and splits the layout ... passed | test fix58 keeps a line that is not in the layout ... passed | test json59 masks JSON credential keys and parses ... passed | test json59 keeps a line that is not JSON ... passed
+Running tests
+test fix00 masks FIX credentials and splits the layout ... passed
+test fix00 keeps a line that is not in the layout ... passed
+/ledger/q6/testfail: 24 files, 48679 bytes
+
+=== vector test, 20 sources, plus one test the rules fail (a tag that is not masked)
+test fix18 keeps a line that is not in the layout ... passed
+test json19 masks JSON credential keys and parses ... passed
+test json19 keeps a line that is not JSON ... passed
+test a rule that leaks (expected to fail) ... failed
+
+failures:
+
+test a rule that leaks (expected to fail):
+
+check[0] for transforms ["rules_fix00"] failed conditions:
+
+  condition[0]: source execution failed: 
+error[E000]: function call error for "assert" at (0:81): tag 96 is not masked
+  ┌─ :1:1
+  │
+1 │ assert!(!contains(string!(.message), "rawpass"), message: "tag 96 is not masked")
+  │ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ tag 96 is not masked
+  │
+  = tag 96 is not masked
+  = see language documentation at https://vrl.dev
+  = try your code in the VRL REPL, learn more at https://vrl.dev/examples
+
+
+output payloads from ["rules_fix00"] (events encoded as JSON):
+  {"application":"app00","level":"INFO","log":"fix","logger":"Gw","message":"OUT 8=FIX.4.4|96=rawpass|10=001|","product":"alpha","product_type":"type-x","thread":"7","timestamp":"2026-12-05T10:00:00.123400Z"}
+exit code 78
+runs 3  exit codes [78]  wall s: min 0.294 median 0.298 max 0.341  cpu s per run (user+sys) 0.327  peak RSS of the largest run 321.1 MiB
+  last output: = see language documentation at https://vrl.dev | = try your code in the VRL REPL, learn more at https://vrl.dev/examples |  |  | output payloads from ["rules_fix00"] (events encoded as JSON): | {"application":"app00","level":"INFO","log":"fix","logger":"Gw","message":"OUT 8=FIX.4.4|96=rawpass|10=001|","product":"alpha","product_type":"type-x","thread":"7","timestamp":"2026-12-05T10:00:00.123400Z"}

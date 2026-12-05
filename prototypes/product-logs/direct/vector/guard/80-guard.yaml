@@ -1,0 +1,44 @@
+# Host-side guard, last step before the store sink of one storage class. It keeps every line
+# storable, so the store never answers 200 and then drops it:
+#  - time: a line whose time is missing, not a timestamp, older than the class's retention minus a
+#    day, or more than a day ahead gets the read time; its own time is kept in original_time.
+#    (Store: retention 30d, futureRetention 2d; the window here is 29d back, 1d ahead.)
+#  - size: an event whose JSON is over 240 KiB (store: -insert.maxLineSizeBytes 256 KiB) keeps the
+#    base fields only; everything else becomes message text cut to 32768 characters (at most
+#    6 bytes each once JSON-escaped: 192 KiB), marked truncated=true, original_bytes=<size>.
+transforms:
+  out_guard:
+    type: remap
+    inputs: ["rules_*"]
+    source: |
+      now_s = to_unix_timestamp(now())
+      ts, err = timestamp(.timestamp)
+      if err != null {
+        .original_time = .timestamp
+        .timestamp = now()
+        .time_adjusted = true
+      } else {
+        t = to_unix_timestamp(ts)
+        if t < now_s - 29 * 86400 || t > now_s + 86400 {
+          .original_time = format_timestamp!(ts, "%+")
+          .timestamp = now()
+          .time_adjusted = true
+        }
+      }
+      # Every event is measured: a cheaper pre-check on .message alone missed a parsed JSON line
+      # whose size was in other fields (results/q3_silent_drops_first.txt, Lc-11-big300k).
+      n = length(encode_json(.))
+      if n > 245760 {
+        base = {"timestamp": .timestamp, "host": .host, "file": .file, "product": .product,
+                "product_type": .product_type, "application": .application, "log": .log}
+        rest = .
+        del(rest.timestamp)
+        del(rest.host)
+        del(rest.file)
+        del(rest.product)
+        del(rest.product_type)
+        del(rest.application)
+        del(rest.log)
+        text = if length(keys(rest)) == 1 && is_string(rest.message) { string!(rest.message) } else { encode_json(rest) }
+        . = merge(base, {"message": truncate(text, 32768), "truncated": true, "original_bytes": n})
+      }

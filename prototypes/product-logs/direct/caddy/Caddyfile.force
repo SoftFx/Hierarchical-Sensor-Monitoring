@@ -1,0 +1,32 @@
+{
+	persist_config off
+	auto_https off
+}
+
+# As Caddyfile, and the proxy also forces the field "host" from the login through VictoriaLogs'
+# extra fields (they override a field of the same name in the body). The query arg extra_fields
+# would win over the header, so it is removed first.
+:80 {
+	@insert path /insert/jsonline
+	handle @insert {
+		route {
+			basic_auth {
+				host-a $2a$14$1itsBKmbA5Jdt8UH6W98QOe.S2RjKOwFeFnXkLODc2UPvkol6KyF.
+				host-b $2a$14$P5RaIkJKgzaSJPfCfUfQ9ODTlDJACKxOU9X5ClLKwamsxDT2oOtja
+			}
+			map {http.auth.user.id} {vl_account} {vl_project} {vl_host} {
+				host-a 11 0 host-a
+				host-b 12 0 host-b
+				default 4294967295 0 unknown
+			}
+			request_header AccountID {vl_account}
+			request_header ProjectID {vl_project}
+			uri query -extra_fields
+			request_header VL-Extra-Fields host={vl_host}
+			reverse_proxy vl:9428
+		}
+	}
+	handle {
+		respond "not routed" 404
+	}
+}

@@ -1,0 +1,33 @@
+# As 90-sink-store.yaml, but the host's password is wrong (an old or mistyped one). Same file name
+# when installed, so Vector reloads the sink in place.
+sinks:
+  store_files:
+    type: http
+    inputs: ["out_*"]
+    uri: http://caddy/insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp
+    method: post
+    auth:
+      strategy: basic
+      user: host-a
+      password: wrong-pw
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    compression: zstd
+    acknowledgements:
+      enabled: true
+    buffer:
+      type: memory
+      max_events: 1000
+      when_full: block
+    batch:
+      max_bytes: 1000000
+      max_events: 1000
+      timeout_secs: 1
+    retry_strategy:
+      type: all
+    request:
+      timeout_secs: 30
+      retry_initial_backoff_secs: 1
+      retry_max_duration_secs: 10

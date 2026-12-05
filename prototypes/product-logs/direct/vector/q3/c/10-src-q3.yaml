@@ -1,0 +1,50 @@
+# Q3 part C: as part B (max_line_bytes 4 MiB), WITH the guard (../../guard/80-guard.yaml) after the
+# rules, and the JSON rule keeps a line with more than 500 fields as text.
+sources:
+  src_q3nlog:
+    type: file
+    include: [/var/log/app/q3/nlog/*.log]
+    read_from: beginning
+    max_line_bytes: 4194304
+  src_q3json:
+    type: file
+    include: [/var/log/app/q3/json/*.log]
+    read_from: beginning
+    max_line_bytes: 4194304
+transforms:
+  rules_q3nlog:
+    type: remap
+    inputs: [src_q3nlog]
+    source: |
+      del(.source_type)
+      .product = "alpha"
+      .product_type = "type-x"
+      .application = "q3"
+      .log = "nlog"
+      p, err = parse_regex(string!(.message), r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{4})\|(?P<thread>[^|]*)\|(?P<level>[A-Za-z]+)\|(?P<logger>[^|]*)\|(?P<msg>(?s).*)$')
+      if err == null {
+        t, terr = parse_timestamp(p.time, "%Y-%m-%d %H:%M:%S%.f")
+        if terr == null { .timestamp = t }
+        .thread = p.thread
+        .level = p.level
+        .logger = p.logger
+        .message = p.msg
+      }
+  rules_q3json:
+    type: remap
+    inputs: [src_q3json]
+    source: |
+      del(.source_type)
+      .product = "alpha"
+      .product_type = "type-x"
+      .application = "q3"
+      .log = "json"
+      p, err = parse_json(string!(.message))
+      if err == null && is_object(p) && length(flatten(object!(p))) > 500 {
+        .parse_skipped = "too_many_fields"
+      } else if err == null && is_object(p) {
+        p = object!(p)
+        if exists(p.msg) { .message = p.msg }
+        del(p.msg)
+        . = merge(., p)
+      }

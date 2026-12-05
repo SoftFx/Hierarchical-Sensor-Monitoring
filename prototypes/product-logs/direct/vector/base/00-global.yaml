@@ -1,0 +1,11 @@
+# Base host configuration (written once): data dir and Vector's own metrics.
+data_dir: /var/lib/vector
+sources:
+  vector_metrics:
+    type: internal_metrics
+    scrape_interval_secs: 2
+sinks:
+  vector_prom:
+    type: prometheus_exporter
+    inputs: [vector_metrics]
+    address: 0.0.0.0:9598

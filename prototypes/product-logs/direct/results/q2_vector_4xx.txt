@@ -1,0 +1,68 @@
+
+=== 2.0 what the sink sends (recorded by a stub)
+POST /insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp
+  content-type: application/x-ndjson
+  content-encoding: zstd
+  authorization: Basic <redacted>
+  accept-encoding: zstd,gzip,deflate,br
+  user-agent: Vector/0.63.0 (x86_64-unknown-linux-gnu 62db166 2026-11-30 17:46:15.711340771)
+  host: tools:8099
+  content-length: 161
+  body bytes: 161, first bytes: b'(\xb5/\xfd\x00X\xc5\x04'
+
+=== 2.1 one line with an unparseable time field, alone in its request, then good lines (no guard)
+-- 20 s later
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/sep/q2-badtime/main/app.log          75    None       6      0     0       6     0
+      7 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Retrying after response. reason=Retry all strategy: Bad Request retry_attempt=N
+      5 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] is being suppressed to avoid flooding.
+      4 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] has been suppressed 1 times.
+      1 ERROR sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Sustained request failures. retry_attempt=N
+-- other sources of the same sink are blocked too: 3 lines to another file
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q2-other/main/app.log                39    None       3      0     0       3     0
+-- fix the rule: guard added (config reload, no restart)
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/sep/q2-badtime/main/app.log          75    None       6      0     0       6     0
+/var/log/app/q2-other/main/app.log                39    None       3      0     0       3     0
+-- Vector restarted
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/sep/q2-badtime/main/app.log          75    [75]       6      6     6       0     0
+/var/log/app/q2-other/main/app.log                39    [39]       3      3     3       0     0
+{"_time":"2026-12-05T00:19:01.376528749Z","_msg":"BADTIME line 0","time_adjusted":"true","original_time":"05/12/2026 10:00"}
+
+=== 2.2 the unparseable time line inside a request with good lines (no guard)
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/sep/q2-badtime/main/mixed.log        42    [42]       3      2     2       1     0
+vl_http_errors_total{path="/insert/jsonline"} 21
+
+=== 2.3 proxy body limit 64 KB (413) with batch.max_bytes 1 MB
+{"level":"info","ts":1796429969.7155554,"msg":"adapted config to JSON","adapter":"caddyfile"}
+-- 15 s later
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q2-413/main/app.log              300300    None     300    654   109     191   545
+-- store log: requests cut by the proxy mid-body (lines before the cut were kept)
+      1 2026-12-05T00:19:31.726Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:79	jsonline: cannot read line #109 in /jsonline request: remoteAddr="192.168.80.4:43800, X-Forwarded-For: 192.168.80.5", requestURI="/insert/js
+      1 2026-12-05T00:19:32.253Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:79	jsonline: cannot read line #109 in /jsonline request: remoteAddr="192.168.80.4:39584, X-Forwarded-For: 192.168.80.5", requestURI="/insert/js
+      1 2026-12-05T00:19:33.907Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:79	jsonline: cannot read line #109 in /jsonline request: remoteAddr="192.168.80.4:39586, X-Forwarded-For: 192.168.80.5", requestURI="/insert/js
+      1 2026-12-05T00:19:36.777Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:79	jsonline: cannot read line #109 in /jsonline request: remoteAddr="192.168.80.4:39598, X-Forwarded-For: 192.168.80.5", requestURI="/insert/js
+-- rows per line text (first 5 lines)
+{"_msg":"big line 0 b9b85b478eaef5a0528e984c8b7c48d6ca4bbd6d68a31e93dc5c095d5995
+{"_msg":"big line 1 0f14105ab87d835c67bc6a44796bc14dcd0a3a944660274836b5a0ea7573
+{"_msg":"big line 2 89dab21727aa78a087a0ea1be1760522c9973797acfe3f385c8f94b38221
+{"_msg":"big line 3 75fd17fc912d9c0fc879d22cb65e1b69f598125da8f1ebe4fa2f265224b9
+{"_msg":"big line 4 5b6f111376d973c16574f6f7c758c58f22d297f6defa379eacb2534711b0
+      4 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Retrying after response. reason=Retry all strategy: Payload Too Large retry_attempt=N
+      2 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] is being suppressed to avoid flooding.
+      1 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] has been suppressed 1 times.
+-- host fix: batch.max_bytes 60000 (config reload, no restart)
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q2-413/main/app.log              300300    None     300   1199   109     191  1090
+-- Vector restarted
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q2-413/main/app.log              300300 [300300]     300   1608   300       0  1308
+
+=== 2.4 one event bigger than batch.max_bytes (60000): a 90 KB line
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q2-bigevent/main/app.log          90028 [90028]       3      3     3       0     0
+{"level":"info","ts":1796430049.7654395,"msg":"adapted config to JSON","adapter":"caddyfile"}

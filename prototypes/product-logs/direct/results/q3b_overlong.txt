@@ -1,0 +1,32 @@
+config q3/a/10-src-q3a.yaml, long line 150000 bytes, line before it 0 bytes: rows stored 2 (of 3 lines)
+2026-12-05T00:26:43.101517Z ERROR source{component_kind="source" component_id=src_q3a component_type=file}:file_server: vector::internal_events::file::source: Found line that exceeds max_line_bytes; d
+vector_component_discarded_events_total{component_id="src_q3a",component_kind="source",component_type="file",host="host-a",intentional="true"} 1 1796430410989
+vector_component_errors_total{component_id="src_q3a",component_kind="source",component_type="file",error_code="reading_line_from_file",error_type="condition_failed",host="host-a",stage="receiving"} 1 1796430410989
+config q3/a/10-src-q3a.yaml, long line 300000 bytes, line before it 0 bytes: rows stored 2 (of 3 lines)
+2026-12-05T00:27:04.101027Z ERROR source{component_kind="source" component_id=src_q3a component_type=file}:file_server: vector::internal_events::file::source: Found line that exceeds max_line_bytes; d
+vector_component_discarded_events_total{component_id="src_q3a",component_kind="source",component_type="file",host="host-a",intentional="true"} 1 1796430431986
+vector_component_errors_total{component_id="src_q3a",component_kind="source",component_type="file",error_code="reading_line_from_file",error_type="condition_failed",host="host-a",stage="receiving"} 1 1796430431986
+config q3/a/10-src-q3a.yaml, long line 5000000 bytes, line before it 0 bytes: rows stored 2 (of 3 lines)
+2026-12-05T00:27:24.490130Z ERROR source{component_kind="source" component_id=src_q3a component_type=file}:file_server: vector::internal_events::file::source: Found line that exceeds max_line_bytes; d
+vector_component_discarded_events_total{component_id="src_q3a",component_kind="source",component_type="file",host="host-a",intentional="true"} 1 1796430452357
+vector_component_errors_total{component_id="src_q3a",component_kind="source",component_type="file",error_code="reading_line_from_file",error_type="condition_failed",host="host-a",stage="receiving"} 1 1796430452357
+config q3/b/10-src-q3.yaml, long line 5000000 bytes, line before it 0 bytes: rows stored 2 (of 3 lines)
+2026-12-05T00:27:44.448744Z ERROR source{component_kind="source" component_id=src_q3nlog component_type=file}:file_server: vector::internal_events::file::source: Found line that exceeds max_line_bytes
+vector_component_discarded_events_total{component_id="src_q3nlog",component_kind="source",component_type="file",host="host-a",intentional="true"} 1 1796430472301
+vector_component_errors_total{component_id="src_q3nlog",component_kind="source",component_type="file",error_code="reading_line_from_file",error_type="condition_failed",host="host-a",stage="receiving"} 1 1796430472301
+config q3/b/10-src-q3.yaml, long line 9000000 bytes, line before it 0 bytes: rows stored 2 (of 3 lines)
+2026-12-05T00:28:05.773266Z ERROR source{component_kind="source" component_id=src_q3nlog component_type=file}:file_server: vector::internal_events::file::source: Found line that exceeds max_line_bytes
+vector_component_discarded_events_total{component_id="src_q3nlog",component_kind="source",component_type="file",host="host-a",intentional="true"} 1 1796430493701
+vector_component_errors_total{component_id="src_q3nlog",component_kind="source",component_type="file",error_code="reading_line_from_file",error_type="condition_failed",host="host-a",stage="receiving"} 1 1796430493701
+config q3/b/10-src-q3.yaml, long line 5000000 bytes, line before it 1000000 bytes: rows stored 2 (of 4 lines)
+2026-12-05T00:28:28.101235Z ERROR source{component_kind="source" component_id=src_q3nlog component_type=file}:file_server: vector::internal_events::file::source: Found line that exceeds max_line_bytes
+vector_component_discarded_events_total{component_id="src_q3nlog",component_kind="source",component_type="file",host="host-a",intentional="true"} 1 1796430515944
+vector_component_errors_total{component_id="src_q3nlog",component_kind="source",component_type="file",error_code="reading_line_from_file",error_type="condition_failed",host="host-a",stage="receiving"} 1 1796430515944
+config q3/b/10-src-q3.yaml, long line 5000000 bytes, line before it 300000 bytes: rows stored 2 (of 4 lines)
+2026-12-05T00:28:50.929260Z ERROR source{component_kind="source" component_id=src_q3nlog component_type=file}:file_server: vector::internal_events::file::source: Found line that exceeds max_line_bytes
+vector_component_discarded_events_total{component_id="src_q3nlog",component_kind="source",component_type="file",host="host-a",intentional="true"} 1 1796430538786
+vector_component_errors_total{component_id="src_q3nlog",component_kind="source",component_type="file",error_code="reading_line_from_file",error_type="condition_failed",host="host-a",stage="receiving"} 1 1796430538786
+config q3/b/10-src-q3.yaml, long line 9000000 bytes, line before it 1000000 bytes: rows stored 2 (of 4 lines)
+2026-12-05T00:29:11.890690Z ERROR source{component_kind="source" component_id=src_q3nlog component_type=file}:file_server: vector::internal_events::file::source: Found line that exceeds max_line_bytes
+vector_component_discarded_events_total{component_id="src_q3nlog",component_kind="source",component_type="file",host="host-a",intentional="true"} 1 1796430559823
+vector_component_errors_total{component_id="src_q3nlog",component_kind="source",component_type="file",error_code="reading_line_from_file",error_type="condition_failed",host="host-a",stage="receiving"} 1 1796430559823

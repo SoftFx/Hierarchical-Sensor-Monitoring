@@ -1,0 +1,5 @@
+variant   rate   written  cpu_avg  cpu_p95  cpu_max   mem_avg   mem_max rss_peak  delivered  lag_bytes   vl_cpu masked_ok
+base     1000    119998      3.8      4.5      5.0        96       101      148     119998          0      2.0 n/a(leaks=119998)
+rules    5000    599974     11.7     12.8     14.7       111       121      170     599974          0      5.5 yes
+base    20000   2399899     19.1     21.6     48.8       119       147      199    2399899          0     18.5 n/a(leaks=2399899)
+guard   20000   2399795     40.0     46.9     84.5       126       149      201    2399795          0     20.8 yes

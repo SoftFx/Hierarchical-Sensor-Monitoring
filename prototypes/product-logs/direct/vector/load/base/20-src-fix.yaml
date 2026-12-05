@@ -1,0 +1,16 @@
+# Load test, variant "base": a log source of an NLog-layout text log; fields only, no rules.
+sources:
+  src_fix:
+    type: file
+    include: [/var/log/app/load/fix/*.log]
+    read_from: beginning
+transforms:
+  out_fix:
+    type: remap
+    inputs: [src_fix]
+    source: |
+      del(.source_type)
+      .product = "alpha"
+      .product_type = "type-x"
+      .application = "load"
+      .log = "fix"

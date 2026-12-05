@@ -1,0 +1,72 @@
+
+=== 4.1 streams from query args (host-a) and from headers (host-b, which also sends AccountID 99 / ProjectID 7)
+-- tenant 11:0 streams
+{"values":[{"value":"{application=\"q4\",host=\"host-a\",log=\"audit\",product=\"alpha\"}","hits":5},{"value":"{application=\"q4\",host=\"host-a\",log=\"main\",product=\"alpha\"}","hits":5}]}
+-- tenant 11:7 streams
+{"values":[]}
+-- tenant 12:0 streams
+{"values":[{"value":"{application=\"q4h\",host=\"host-b\",log=\"main\",product=\"beta\"}","hits":5}]}
+-- tenant 12:7 streams
+{"values":[]}
+-- tenant 99:0 streams
+{"values":[]}
+-- tenant 99:7 streams
+{"values":[]}
+-- stream ids and field names of one row per file (tenant 11 and 12)
+{"_stream_id":"0000000b000000004a9e2f1c5af8eca589a9a3ddbb4faea5","_stream":"{application=\"q4\",host=\"host-a\",log=\"main\",product=\"alpha\"}","file":"/var/log/app/q4/main/app.log"}
+{"_stream_id":"0000000b000000003409991918a2c067cfcaee451cb5aa02","_stream":"{application=\"q4\",host=\"host-a\",log=\"audit\",product=\"alpha\"}","file":"/var/log/app/q4/audit/app.log"}
+{"_stream_id":"0000000c00000000f79db6399a42cacd5a844f7cb1aa6cb6","_stream":"{application=\"q4h\",host=\"host-b\",log=\"main\",product=\"beta\"}","file":"/var/log/app/sep/q4h/main/app.log"}
+
+{"_msg":"q4audit line 0","_stream":"{application=\"q4\",host=\"host-a\",log=\"audit\",product=\"alpha\"}","_stream_id":"0000000b000000003409991918a2c067cfcaee451cb5aa02","_time":"2026-12-05T00:31:30.599109301Z","application":"q4","file":"/var/log/app/q4/audit/app.log","host":"host-a","log":"audit","product":"alpha","product_type":"type-x"}
+
+=== 4.2 stability: Vector restarted, 5 more lines; then the source rewritten (other field order, one more field), 5 more
+{"_stream_id":"0000000b000000003409991918a2c067cfcaee451cb5aa02","_stream":"{application=\"q4\",host=\"host-a\",log=\"audit\",product=\"alpha\"}","rows":"5"}
+{"_stream_id":"0000000b000000004a9e2f1c5af8eca589a9a3ddbb4faea5","_stream":"{application=\"q4\",host=\"host-a\",log=\"main\",product=\"alpha\"}","rows":"10"}
+{"_stream_id":"0000000b000000004a9e2f1c5af8eca589a9a3ddbb4faea5","_stream":"{application=\"q4\",host=\"host-a\",log=\"main\",product=\"alpha\"}","rows":"10"}
+{"_stream_id":"0000000b000000003409991918a2c067cfcaee451cb5aa02","_stream":"{application=\"q4\",host=\"host-a\",log=\"audit\",product=\"alpha\"}","rows":"5"}
+
+=== 4.3 tenant through the proxy: default Caddyfile (tenant forced, host field not forced)
+a-plain                          status 200
+a-tenant-headers-99-7            status 200
+a-tenant-query-args              status 200
+a-tenant-header-twice            status 200
+b-plain                          status 200
+a-claims-host-b                  status 200
+a-extra-fields-query-host-b      status 200
+a-extra-fields-header-host-b     status 200
+-- where each line was stored (tenant, host field, stream)
+a-plain                          ['11:0 host=host-a {application="q4t",host="host-a",log="main",product="alpha"}']
+a-tenant-headers-99-7            ['11:0 host=host-a {application="q4t",host="host-a",log="main",product="alpha"}']
+a-tenant-query-args              ['11:0 host=host-a {application="q4t",host="host-a",log="main",product="alpha"}']
+a-tenant-header-twice            ['11:0 host=host-a {application="q4t",host="host-a",log="main",product="alpha"}']
+b-plain                          ['12:0 host=host-b {application="q4t",host="host-b",log="main",product="alpha"}']
+a-claims-host-b                  ['11:0 host=host-b {application="q4t",host="host-b",log="main",product="alpha"}']
+a-extra-fields-query-host-b      ['11:0 host=host-b {application="q4t",host="host-b",log="main",product="alpha"}']
+a-extra-fields-header-host-b     ['11:0 host=host-b {application="q4t",host="host-b",log="main",product="alpha"}']
+
+=== 4.4 Caddyfile.force: the proxy also forces host=<login> via VL-Extra-Fields, query extra_fields removed
+{"level":"info","ts":1796430734.5101619,"msg":"adapted config to JSON","adapter":"caddyfile"}
+a-plain                          status 200
+a-tenant-headers-99-7            status 200
+a-tenant-query-args              status 200
+a-tenant-header-twice            status 200
+b-plain                          status 200
+a-claims-host-b                  status 200
+a-extra-fields-query-host-b      status 200
+a-extra-fields-header-host-b     status 200
+-- where each line was stored (tenant, host field, stream)
+a-plain                          ['11:0 host=host-a {application="q4t",host="host-a",log="main",product="alpha"}']
+a-tenant-headers-99-7            ['11:0 host=host-a {application="q4t",host="host-a",log="main",product="alpha"}']
+a-tenant-query-args              ['11:0 host=host-a {application="q4t",host="host-a",log="main",product="alpha"}']
+a-tenant-header-twice            ['11:0 host=host-a {application="q4t",host="host-a",log="main",product="alpha"}']
+b-plain                          ['12:0 host=host-b {application="q4t",host="host-b",log="main",product="alpha"}']
+a-claims-host-b                  ['11:0 host=host-a {application="q4t",host="host-a",log="main",product="alpha"}']
+a-extra-fields-query-host-b      ['11:0 host=host-a {application="q4t",host="host-a",log="main",product="alpha"}']
+a-extra-fields-header-host-b     ['11:0 host=host-a {application="q4t",host="host-a",log="main",product="alpha"}']
+{"level":"info","ts":1796430739.3499908,"msg":"adapted config to JSON","adapter":"caddyfile"}
+-- follow-up a minute later (the 8 s wait after the source rewrite was too short): streams in tenant 11
+{"_stream_id":"0000000b000000004a9e2f1c5af8eca589a9a3ddbb4faea5","_stream":"{application=\"q4\",host=\"host-a\",log=\"main\",product=\"alpha\"}","rows":"10"}
+{"_stream_id":"0000000b000000004a9e2f1c5af8eca589a9a3ddbb4faea5","_stream":"{application=\"q4\",host=\"host-a\",log=\"main\",product=\"alpha\"}","config_version":"2","rows":"5"}
+{"_stream_id":"0000000b00000000c96895285854d114d87798492ac73f96","_stream":"{application=\"q4t\",host=\"host-a\",log=\"main\",product=\"alpha\"}","rows":"11"}
+{"_stream_id":"0000000b000000004c25133068ae0c2a8f55554ae07cbb1a","_stream":"{application=\"q4t\",host=\"host-b\",log=\"main\",product=\"alpha\"}","rows":"3"}
+{"_stream_id":"0000000b000000003409991918a2c067cfcaee451cb5aa02","_stream":"{application=\"q4\",host=\"host-a\",log=\"audit\",product=\"alpha\"}","rows":"5"}

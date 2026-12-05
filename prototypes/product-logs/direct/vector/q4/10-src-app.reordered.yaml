@@ -1,0 +1,22 @@
+# Q4: the same log source as sources/10-src-app.yaml, rewritten by a later config version: fields set
+# in another order and one more ordinary field. Installed under the name 10-src-app.yaml.
+sources:
+  src_app:
+    type: file
+    include:
+      - /var/log/app/*/*/*.log
+    read_from: beginning
+transforms:
+  out_app:
+    type: remap
+    inputs: [src_app]
+    source: |
+      m, err = parse_regex(to_string(.file) ?? "", r'^/var/log/app/(?P<application>[^/]+)/(?P<log>[^/]+)/')
+      if err == null {
+        .log = m.log
+        .application = m.application
+      }
+      .config_version = 2
+      .product_type = "type-x"
+      .product = "alpha"
+      del(.source_type)

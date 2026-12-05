@@ -1,0 +1,16 @@
+# Load test, variant "base": a log source of a JSON-lines log; fields only, no rules.
+sources:
+  src_json:
+    type: file
+    include: [/var/log/app/load/json/*.log]
+    read_from: beginning
+transforms:
+  out_json:
+    type: remap
+    inputs: [src_json]
+    source: |
+      del(.source_type)
+      .product = "alpha"
+      .product_type = "type-x"
+      .application = "load"
+      .log = "json"

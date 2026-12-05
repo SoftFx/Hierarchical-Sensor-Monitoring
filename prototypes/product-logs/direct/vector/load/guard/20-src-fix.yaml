@@ -1,0 +1,29 @@
+# Load test, variant "guard" (rules, then ../../guard/80-guard.yaml): an NLog-layout text log whose messages carry FIX-protocol messages.
+# Rules of the shape hosts use today: mask FIX password tags, split the NLog layout.
+sources:
+  src_fix:
+    type: file
+    include: [/var/log/app/load/fix/*.log]
+    read_from: beginning
+transforms:
+  rules_fix:
+    type: remap
+    inputs: [src_fix]
+    source: |
+      del(.source_type)
+      .product = "alpha"
+      .product_type = "type-x"
+      .application = "load"
+      .log = "fix"
+      # Mask: FIX tags 554 (Password), 925 (NewPassword), 553 (Username), 1 (Account) in '|'-separated messages.
+      .message = replace(string!(.message), r'(^|\|)(554|925|553|1)=[^|]*', "$1$2=***")
+      # Parse: yyyy-MM-dd HH:mm:ss.ffff|thread|LEVEL|logger|message
+      p, err = parse_regex(.message, r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{4})\|(?P<thread>[^|]*)\|(?P<level>[A-Za-z]+)\|(?P<logger>[^|]*)\|(?P<msg>(?s).*)$')
+      if err == null {
+        t, terr = parse_timestamp(p.time, "%Y-%m-%d %H:%M:%S%.f")
+        if terr == null { .timestamp = t }
+        .thread = p.thread
+        .level = p.level
+        .logger = p.logger
+        .message = p.msg
+      }

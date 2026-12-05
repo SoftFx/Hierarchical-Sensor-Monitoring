@@ -1,0 +1,29 @@
+{
+	persist_config off
+	auto_https off
+}
+
+# As Caddyfile, but host-a's password was rotated at the store (rotated-pw-host-a):
+# the host still sends test-pw-host-a and gets 401.
+:80 {
+	@insert path /insert/jsonline
+	handle @insert {
+		route {
+			basic_auth {
+				host-a $2a$14$IvMXMU4yG6/1/SysGe4w2u9.8FS.eYWVFqmuUxTh0UZE25Mn5QaX2
+				host-b $2a$14$P5RaIkJKgzaSJPfCfUfQ9ODTlDJACKxOU9X5ClLKwamsxDT2oOtja
+			}
+			map {http.auth.user.id} {vl_account} {vl_project} {
+				host-a 11 0
+				host-b 12 0
+				default 4294967295 0
+			}
+			request_header AccountID {vl_account}
+			request_header ProjectID {vl_project}
+			reverse_proxy vl:9428
+		}
+	}
+	handle {
+		respond "not routed" 404
+	}
+}

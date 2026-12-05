@@ -1,0 +1,34 @@
+# Load test, variant "guard" (rules, then ../../guard/80-guard.yaml): a JSON-lines log. Rules of the shape hosts use today: mask credential
+# keys at any depth (on the text, before parsing), then parse the line into fields.
+sources:
+  src_json:
+    type: file
+    include: [/var/log/app/load/json/*.log]
+    read_from: beginning
+transforms:
+  rules_json:
+    type: remap
+    inputs: [src_json]
+    source: |
+      del(.source_type)
+      .product = "alpha"
+      .product_type = "type-x"
+      .application = "load"
+      .log = "json"
+      # Mask: values of password / secret / token / apiKey / api_key / signature keys, any depth.
+      .message = replace(string!(.message), r'(?i)("(?:password|secret|token|apiKey|api_key|signature)"\s*:\s*)"(?:[^"\\]|\\.)*"', "$1\"***\"")
+      # Parse: the JSON line into fields; its time and text become timestamp and message.
+      # A line with more than 500 fields (nested ones counted) stays text: the store drops a line
+      # with more than 1000 fields after flattening, with 200.
+      p, err = parse_json(.message)
+      if err == null && is_object(p) && length(flatten(object!(p))) > 500 {
+        .parse_skipped = "too_many_fields"
+      } else if err == null && is_object(p) {
+        p = object!(p)
+        t, terr = parse_timestamp(p.ts, "%+")
+        if terr == null { .timestamp = t }
+        if exists(p.msg) { .message = p.msg }
+        del(p.ts)
+        del(p.msg)
+        . = merge(., p)
+      }

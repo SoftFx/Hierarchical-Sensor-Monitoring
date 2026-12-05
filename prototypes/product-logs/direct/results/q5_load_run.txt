@@ -1,0 +1,55 @@
+
+=== variant base rate 1000/s for 120s
+loadgen: wrote 119996 lines in 120.0s = 1000 lines/s, avg line 1009 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 6.1/8.1/11.9 %, mem avg/max 267/281 MiB; cgroup cpu avg 6.3 %; store cpu 2.1 %; rows in store 119996 of 119996; lag bytes 0; unmasked rows 119996
+
+=== variant rules rate 1000/s for 120s
+loadgen: wrote 119999 lines in 120.0s = 1000 lines/s, avg line 1009 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 7.2/8.8/12.4 %, mem avg/max 280/294 MiB; cgroup cpu avg 7.4 %; store cpu 2.2 %; rows in store 119999 of 119999; lag bytes 0; unmasked rows 0
+
+=== variant guard rate 1000/s for 120s
+loadgen: wrote 119999 lines in 120.0s = 1000 lines/s, avg line 1009 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 8.7/10.6/12.1 %, mem avg/max 281/294 MiB; cgroup cpu avg 9.0 %; store cpu 2.0 %; rows in store 119999 of 119999; lag bytes 0; unmasked rows 0
+
+=== variant base rate 5000/s for 120s
+loadgen: wrote 599978 lines in 120.0s = 5000 lines/s, avg line 1012 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 10.9/11.7/13.3 %, mem avg/max 297/308 MiB; cgroup cpu avg 11.1 %; store cpu 6.0 %; rows in store 599978 of 599978; lag bytes 0; unmasked rows 599978
+
+=== variant rules rate 5000/s for 120s
+loadgen: wrote 599985 lines in 120.0s = 5000 lines/s, avg line 1012 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 16.6/19.4/22.4 %, mem avg/max 329/346 MiB; cgroup cpu avg 16.8 %; store cpu 6.2 %; rows in store 599985 of 599985; lag bytes 0; unmasked rows 0
+
+=== variant guard rate 5000/s for 120s
+loadgen: wrote 599952 lines in 120.0s = 5000 lines/s, avg line 1012 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 19.0/21.6/25.3 %, mem avg/max 319/331 MiB; cgroup cpu avg 19.3 %; store cpu 7.4 %; rows in store 599952 of 599952; lag bytes 0; unmasked rows 0
+
+=== variant base rate 20000/s for 120s
+loadgen: wrote 2399890 lines in 120.0s = 19998 lines/s, avg line 1015 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 31.1/36.2/64.0 %, mem avg/max 597/616 MiB; cgroup cpu avg 31.4 %; store cpu 19.7 %; rows in store 2399890 of 2399890; lag bytes 0; unmasked rows 2399890
+
+=== variant rules rate 20000/s for 120s
+loadgen: wrote 2399860 lines in 120.0s = 19998 lines/s, avg line 1015 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 51.3/57.8/69.1 %, mem avg/max 489/507 MiB; cgroup cpu avg 51.6 %; store cpu 22.4 %; rows in store 2399860 of 2399860; lag bytes 0; unmasked rows 0
+
+=== variant guard rate 20000/s for 120s
+loadgen: wrote 2399949 lines in 120.0s = 19998 lines/s, avg line 1015 bytes
+-- delivery after 10 s: checkpoint vs size
+-- summary: docker stats cpu avg/p95/max 58.4/61.5/80.2 %, mem avg/max 515/536 MiB; cgroup cpu avg 58.8 %; store cpu 21.2 %; rows in store 2399949 of 2399949; lag bytes 0; unmasked rows 0
+variant   rate   written  cpu_avg  cpu_p95  cpu_max   mem_avg   mem_max rss_peak  delivered  lag_bytes   vl_cpu masked_ok
+base     1000    119996      6.3      8.1     11.9       267       281      301     119996          0      2.1 n/a(leaks=119996)
+rules    1000    119999      7.4      8.8     12.4       280       294      308     119999          0      2.2 yes
+guard    1000    119999      9.0     10.6     12.1       281       294      307     119999          0      2.0 yes
+base     5000    599978     11.1     11.7     13.3       297       308      331     599978          0      6.0 n/a(leaks=599978)
+rules    5000    599985     16.8     19.4     22.4       329       346      358     599985          0      6.2 yes
+guard    5000    599952     19.3     21.6     25.3       319       331      349     599952          0      7.4 yes
+base    20000   2399890     31.4     36.2     64.0       597       616      634    2399890          0     19.7 n/a(leaks=2399890)
+rules   20000   2399860     51.6     57.8     69.1       489       507      519    2399860          0     22.4 yes
+guard   20000   2399949     58.8     61.5     80.2       515       536      534    2399949          0     21.2 yes

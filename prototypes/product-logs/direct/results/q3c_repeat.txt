@@ -1,0 +1,17 @@
+label                  line bytes rows  msg len  markers / time
+Lc-00-small                    50    1       14  {} _time=2026-12-05T00:29:45.2562Z
+Lc-01-200k                 200047    1   200011  {} _time=2026-12-05T00:29:45.4585Z
+Lc-02-300k                 300047    1    32768  {'truncated': 'true', 'original_bytes': '300239'} _time=2026-12-05T00:29:45.6615Z
+Lc-03-ctrl60k               60050    1    32768  {'truncated': 'true', 'original_bytes': '360242'} _time=2026-12-05T00:29:45.8636Z
+Lc-04-1M                  1000045    1    32768  {'truncated': 'true', 'original_bytes': '1000237'} _time=2026-12-05T00:29:46.0652Z
+Lc-05-5M                  5000045    0
+Lc-06-old40d                   63    1       27  {'time_adjusted': 'true', 'original_time': '2026-10-26T00:29:46.478500+00:00'} _time=2026-12-05T00:29:46.700132604Z
+Lc-07-future3d                 67    1       31  {'time_adjusted': 'true', 'original_time': '2026-12-08T00:29:46.680700+00:00'} _time=2026-12-05T00:29:46.700140771Z
+Lc-08-small2                   62    1       26  {} _time=2026-12-05T00:29:46.8821Z
+Lc-09-small                    34    1       14  {} _time=2026-12-05T00:29:47.941038293Z
+Lc-10-1100fields            14322    1    14321  {'parse_skipped': 'too_many_fields'} _time=2026-12-05T00:29:47.941048829Z
+Lc-11-big300k              300047    0
+Lc-12-small2                   46    1       26  {} _time=2026-12-05T00:29:47.942629716Z
+-- Vector log lines about long lines (whole log)
+-- Vector source metrics: received / discarded / errors
+vector_component_received_events_total{component_id="src_q3nlog",component_kind="source",component_type="file",host="host-a"} 8 1796430599776

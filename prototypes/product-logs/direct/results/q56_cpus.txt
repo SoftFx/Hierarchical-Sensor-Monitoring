@@ -1,0 +1,14 @@
+
+=== validate, 20 sources, container limited to 2 CPUs (cpuset 0-1), 10 runs
+runs 10  exit codes [0]  wall s: min 0.115 median 0.127 max 0.129  cpu s per run (user+sys) 0.121  peak RSS of the largest run 97.6 MiB
+  last output: √ Loaded ["/ledger/q6/conf20"] | √ Transforms configuration | √ Sinks configuration | ------------------------------ | Validated
+
+=== vector test, 20 sources, container limited to 2 CPUs, 5 runs
+runs 5  exit codes [0]  wall s: min 0.261 median 0.268 max 0.275  cpu s per run (user+sys) 0.268  peak RSS of the largest run 138.3 MiB
+  last output: test json17 masks JSON credential keys and parses ... passed | test json17 keeps a line that is not JSON ... passed | test fix18 masks FIX credentials and splits the layout ... passed | test fix18 keeps a line that is not in the layout ... passed | test json19 masks JSON credential keys and parses ... passed | test json19 keeps a line that is not JSON ... passed
+
+=== idle Vector with the 20-source config (no log lines), cpuset all, RSS after 20 s
+VmHWM: 578164 kB VmRSS: 517520 kB Threads: 46 
+
+=== idle Vector with the 20-source config (no log lines), cpuset 0-1, RSS after 20 s
+VmHWM: 158968 kB VmRSS: 155700 kB Threads: 24 

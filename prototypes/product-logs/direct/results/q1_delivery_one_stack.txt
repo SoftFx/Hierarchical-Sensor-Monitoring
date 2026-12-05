@@ -1,0 +1,129 @@
+
+=== case vl_stop (2026-12-04T23:53:40Z)
+-- healthy, 20 lines written
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-vl_stop/main/app.log             310   [310]      20     20    20       0     0
+-- failure for 15s, 30 more lines written
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-vl_stop/main/app.log             790   [310]      50  (store not reachable for the check)
+-- Vector restarted during the failure
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-vl_stop/main/app.log             790   [310]      50  (store not reachable for the check)
+-- 10 more lines written during the failure
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-vl_stop/main/app.log             950   [310]      60  (store not reachable for the check)
+-- failure off, 25 s later
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-vl_stop/main/app.log             950   [950]      60     60    60       0     0
+-- Vector log during the case: distinct warnings/errors (count, text without time/ids)
+     11 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Retrying after response. reason=Retry all strategy: Bad Gateway retry_attempt=N
+
+=== case proxy_down (2026-12-04T23:55:12Z)
+-- healthy, 20 lines written
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-proxy_down/main/app.log          370   [370]      20     20    20       0     0
+-- failure for 15s, 30 more lines written
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-proxy_down/main/app.log          940   [370]      50     20    20      30     0
+-- Vector restarted during the failure
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-proxy_down/main/app.log          940   [370]      50     20    20      30     0
+-- 10 more lines written during the failure
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-proxy_down/main/app.log         1130   [370]      60     20    20      40     0
+-- failure off, 25 s later
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-proxy_down/main/app.log         1130  [1130]      60     60    60       0     0
+-- Vector log during the case: distinct warnings/errors (count, text without time/ids)
+      7 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}:http: vector::internal_events::http_client: HTTP error. error=HTTP request failed: client error (Connect) error_type="request_failed" stage="processing"
+      7 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Retrying after error. error=HTTP request failed: client error (Connect) retry_attempt=N
+
+=== case pw_store (2026-12-04T23:56:32Z)
+-- healthy, 20 lines written
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_store/main/app.log            330   [330]      20     20    20       0     0
+{"level":"info","ts":1796428599.7016635,"msg":"adapted config to JSON","adapter":"caddyfile"}
+-- failure for 15s, 30 more lines written
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_store/main/app.log            840   [330]      50     20    20      30     0
+-- Vector restarted during the failure
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_store/main/app.log            840   [330]      50     20    20      30     0
+-- 10 more lines written during the failure
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_store/main/app.log           1010   [330]      60     20    20      40     0
+{"level":"info","ts":1796428646.399142,"msg":"adapted config to JSON","adapter":"caddyfile"}
+-- failure off, 25 s later
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_store/main/app.log           1010  [1010]      60     60    60       0     0
+-- Vector log during the case: distinct warnings/errors (count, text without time/ids)
+     13 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Retrying after response. reason=Retry all strategy: Unauthorized retry_attempt=N
+      2 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] is being suppressed to avoid flooding.
+      2 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] has been suppressed 1 times.
+
+=== case pw_host (2026-12-04T23:57:52Z)
+-- healthy, 20 lines written
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_host/main/app.log             310   [310]      20     20    20       0     0
+-- failure for 15s, 30 more lines written
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_host/main/app.log             790   [310]      50     20    20      30     0
+-- Vector restarted during the failure
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_host/main/app.log             790   [310]      50     20    20      30     0
+-- 10 more lines written during the failure
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_host/main/app.log             950   [310]      60     20    20      40     0
+-- failure off, 25 s later
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_host/main/app.log             950   [310]      60     20    20      40     0
+-- Vector log during the case: distinct warnings/errors (count, text without time/ids)
+     18 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Retrying after response. reason=Retry all strategy: Unauthorized retry_attempt=N
+      4 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] is being suppressed to avoid flooding.
+      3 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] has been suppressed 1 times.
+      1 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] has been suppressed 2 times.
+      1 ERROR sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Sustained request failures. retry_attempt=N
+
+=== case pw_host_reload (2026-12-04T23:59:11Z)
+-- healthy, 20 lines written
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_host_reload/main/app.log      450    None      20      0     0      20     0
+-- failure for 15s, 30 more lines written
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_host_reload/main/app.log     1140    None      50      0     0      50     0
+-- 10 more lines written during the failure
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_host_reload/main/app.log     1370    None      60      0     0      60     0
+-- failure off, 25 s later
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-pw_host_reload/main/app.log     1370    None      60      0     0      60     0
+-- Vector log during the case: distinct warnings/errors (count, text without time/ids)
+      9 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Retrying after response. reason=Retry all strategy: Unauthorized retry_attempt=N
+      2 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] is being suppressed to avoid flooding.
+      2 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] has been suppressed 1 times.
+      1 ERROR sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Sustained request failures. retry_attempt=N
+
+=== case vl_hang (2026-12-05T00:00:11Z)
+-- healthy, 20 lines written
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-vl_hang/main/app.log             310    None      20      0     0      20     0
+-- failure for 45s, 30 more lines written
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-vl_hang/main/app.log             790    None      50  (store not reachable for the check)
+-- Vector restarted during the failure
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-vl_hang/main/app.log             790    None      50  (store not reachable for the check)
+-- 10 more lines written during the failure
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-vl_hang/main/app.log             950    None      60  (store not reachable for the check)
+-- failure off, 25 s later
+file                                            size    ckpt written stored  uniq missing  dups
+/var/log/app/q1-vl_hang/main/app.log             950   [950]      60     60    60       0     0
+-- Vector log during the case: distinct warnings/errors (count, text without time/ids)
+     12 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Retrying after response. reason=Retry all strategy: Unauthorized retry_attempt=N
+      1 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] is being suppressed to avoid flooding.
+      1 WARN sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Internal log [Retrying after response.] has been suppressed 1 times.
+      1 ERROR sink{component_kind="sink" component_id=store_files component_type=http}:request{request_id=N}: vector::sinks::util::retries: Sustained request failures. retry_attempt=N
+-- Vector's reload state (a changed sink waits for its retrying request)
+scripts/q1_delivery.sh: line 60: syntax error near unexpected token `;;'
+scripts/q1_delivery.sh: line 60: `    echo "-- Vector restarted after the fix"; check 11 $F ;;'

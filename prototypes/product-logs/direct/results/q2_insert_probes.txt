@@ -1,0 +1,138 @@
+  # probe                                                status  answer
+  0 valid, 3 lines                                          200  
+  1 1 invalid JSON line among 2 valid                       200  
+  2 only line is invalid JSON                               400  cannot process jsonline request; error: cannot parse JSON: cannot parse object: cannot find opening '"" for ob
+  3 all 3 lines invalid JSON                                400  cannot process jsonline request; error: cannot parse JSON: cannot parse object: cannot find opening '"" for ob
+  4 top-level array line alone                              400  cannot process jsonline request; error: value doesn't contain object; it contains array; line contents: "[1,2,
+  5 top-level string line alone                             400  cannot process jsonline request; error: value doesn't contain object; it contains string; line contents: "\"ju
+  6 empty body                                              200  
+  7 body of newlines only                                   200  
+  8 line over 256 KiB alone                                 200  
+  9 line over 256 KiB among 2 valid                         200  
+ 10 unparseable time field, line alone                      400  cannot process jsonline request; error: cannot parse timestamp from field "timestamp": cannot parse unix times
+ 11 unparseable time field among 2 valid                    200  
+ 12 time 'YYYY-MM-DD HH:MM:SS.ffff' (space, no zone)        200  
+ 13 time 'YYYY-MM-DDTHH:MM:SS' (no zone)                    200  
+ 14 time RFC3339 with +03:00 offset                         200  
+ 15 time unix seconds (number)                              200  
+ 16 time unix milliseconds (string)                         200  
+ 17 time 40 days old (retention 30d)                        200  
+ 18 time 3 days ahead (futureRetention 2d)                  200  
+ 19 1100 top-level fields                                   200  
+ 20 1100 fields in a nested object                          200  
+ 21 field name of 200 bytes                                 200  
+ 22 value with invalid UTF-8 bytes                          200  
+ 23 _stream_fields with '=' in a name                       400  cannot parse stream field names from the _stream_fields query arg or from VL-Stream-Fields header: the "a=b" c
+ 24 _stream_fields naming a missing field                   200  
+ 25 _msg_field missing from the line                        200  
+ 26 extra_fields without '='                                400  invalid extra_field format: "oops"; must be in the form "field=value"
+ 27 debug=1                                                 200  
+ 28 debug=maybe                                             400  cannot parse debug="maybe": strconv.ParseBool: parsing "maybe": invalid syntax
+ 29 Content-Type application/x-www-form-urlencoded          200  
+ 30 Content-Type multipart/form-data (no boundary)          200  
+ 31 Content-Type text/plain                                 200  
+ 32 Content-Type application/json                           200  
+ 33 no Content-Type                                         200  
+ 34 Content-Encoding gzip, valid                            200  
+ 35 Content-Encoding gzip, body not gzip                    400  cannot decode jsonline request: gzip: invalid header
+ 36 Content-Encoding gzip, cut after 2 of 3 lines           400  cannot decode jsonline request: EOF
+ 37 Content-Encoding br (unsupported)                       400  cannot decode jsonline request: unsupported contentType: br
+ 38 AccountID 'abc'                                         400  cannot parse "abc" as uint32: strconv.ParseUint: parsing "abc": invalid syntax
+ 39 AccountID 4294967296 (over uint32)                      400  cannot parse "4294967296" as uint32: strconv.ParseUint: parsing "4294967296": value out of range
+ 40 GET instead of POST                                     405  
+ 41 64 MiB request of valid 1 KB lines                      200  
+ 42 Content-Encoding zstd, valid                            200  
+ 43 Content-Encoding zstd, body not zstd                    200  
+
+-- rows kept per probe (tenant 1000+#)
+  0 valid, 3 lines                                       sent-valid      3 kept 3
+  1 1 invalid JSON line among 2 valid                    sent-valid      2 kept 2
+  2 only line is invalid JSON                            sent-valid      0 kept 0
+  3 all 3 lines invalid JSON                             sent-valid      0 kept 0
+  4 top-level array line alone                           sent-valid      0 kept 0
+  5 top-level string line alone                          sent-valid      0 kept 0
+  6 empty body                                           sent-valid      0 kept 0
+  7 body of newlines only                                sent-valid      0 kept 0
+  8 line over 256 KiB alone                              sent-valid      0 kept 0
+  9 line over 256 KiB among 2 valid                      sent-valid      2 kept 2
+ 10 unparseable time field, line alone                   sent-valid      0 kept 0
+ 11 unparseable time field among 2 valid                 sent-valid      2 kept 2
+ 12 time 'YYYY-MM-DD HH:MM:SS.ffff' (space, no zone)     sent-valid      1 kept 1
+ 13 time 'YYYY-MM-DDTHH:MM:SS' (no zone)                 sent-valid      1 kept 1
+ 14 time RFC3339 with +03:00 offset                      sent-valid      1 kept 1
+ 15 time unix seconds (number)                           sent-valid      1 kept 1
+ 16 time unix milliseconds (string)                      sent-valid      1 kept 1
+ 17 time 40 days old (retention 30d)                     sent-valid      0 kept 0
+ 18 time 3 days ahead (futureRetention 2d)               sent-valid      0 kept 0
+ 19 1100 top-level fields                                sent-valid      0 kept 0
+ 20 1100 fields in a nested object                       sent-valid      0 kept 0
+ 21 field name of 200 bytes                              sent-valid      0 kept 1
+ 22 value with invalid UTF-8 bytes                       sent-valid      1 kept 1
+ 23 _stream_fields with '=' in a name                    sent-valid      0 kept 0
+ 24 _stream_fields naming a missing field                sent-valid      1 kept 1
+ 25 _msg_field missing from the line                     sent-valid      1 kept 1
+ 26 extra_fields without '='                             sent-valid      0 kept 0
+ 27 debug=1                                              sent-valid      0 kept 0
+ 28 debug=maybe                                          sent-valid      0 kept 0
+ 29 Content-Type application/x-www-form-urlencoded       sent-valid      0 kept 0
+ 30 Content-Type multipart/form-data (no boundary)       sent-valid      0 kept 2
+ 31 Content-Type text/plain                              sent-valid      2 kept 2
+ 32 Content-Type application/json                        sent-valid      2 kept 2
+ 33 no Content-Type                                      sent-valid      2 kept 0
+ 34 Content-Encoding gzip, valid                         sent-valid      2 kept 2
+ 35 Content-Encoding gzip, body not gzip                 sent-valid      0 kept 0
+ 36 Content-Encoding gzip, cut after 2 of 3 lines        sent-valid      2 kept 0
+ 37 Content-Encoding br (unsupported)                    sent-valid      0 kept 0
+ 38 AccountID 'abc'                                      sent-valid      0 kept 0
+ 39 AccountID 4294967296 (over uint32)                   sent-valid      0 kept 0
+ 40 GET instead of POST                                  sent-valid      0 kept 0
+ 41 64 MiB request of valid 1 KB lines                   sent-valid  62000 kept 62000
+ 42 Content-Encoding zstd, valid                         sent-valid      2 kept 2
+ 43 Content-Encoding zstd, body not zstd                 sent-valid      0 kept 0
+
+-- store drop counters, delta over the probes
+   vl_http_errors_total{path="/insert/jsonline"} +10
+   vl_rows_dropped_total{reason="debug"} +1
+   vl_rows_dropped_total{reason="too_big_timestamp"} +1
+   vl_rows_dropped_total{reason="too_many_fields"} +2
+   vl_rows_dropped_total{reason="too_small_timestamp"} +1
+   vl_too_long_lines_skipped_total +2
+
+-- through the proxy
+    no credentials                                       401  
+    wrong password                                       401  
+    good login, path /insert/elasticsearch/_bulk         404
+    good login, 3 lines                                  200  
+-- follow-up (tools/probe_ctype.py): no Content-Type header at all
+Content-Type None                                 status 200
+Content-Type application/x-ndjson                 status 200
+Content-Type application/x-www-form-urlencoded    status 200
+Content-Type None                                 kept {"n":"2"}
+Content-Type application/x-ndjson                 kept {"n":"2"}
+Content-Type application/x-www-form-urlencoded    kept {"n":"0"}
+-- store log warnings during the probes
+2026-12-05T00:13:27.021Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:79	jsonline: cannot read line #1 in /jsonline request: cannot parse JSON: cannot parse object: cannot find opening '"" for object key; unparsed tail: "bad"; line c
+2026-12-05T00:13:27.021Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:79	jsonline: cannot read line #2 in /jsonline request: cannot parse JSON: cannot parse object: cannot find opening '"" for object key; unparsed tail: "bad"; line c
+2026-12-05T00:13:27.021Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:61	remoteAddr: "192.168.80.2:45656"; requestURI: /insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp; cannot proc
+2026-12-05T00:13:27.072Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:79	jsonline: cannot read line #0 in /jsonline request: value doesn't contain object; it contains array; line contents: "[1,2,3]"
+2026-12-05T00:13:27.072Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:61	remoteAddr: "192.168.80.2:45658"; requestURI: /insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp; cannot proc
+2026-12-05T00:13:27.123Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:79	jsonline: cannot read line #0 in /jsonline request: value doesn't contain object; it contains string; line contents: "\"just a string\""
+2026-12-05T00:13:27.123Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:61	remoteAddr: "192.168.80.2:45664"; requestURI: /insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp; cannot proc
+2026-12-05T00:13:27.277Z	warn	VictoriaLogs/app/vlinsert/insertutil/line_reader.go:108	remoteAddr="192.168.80.2:45680", requestURI="/insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp": the l
+2026-12-05T00:13:27.328Z	warn	VictoriaLogs/app/vlinsert/insertutil/line_reader.go:108	remoteAddr="192.168.80.2:45690", requestURI="/insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp": the l
+2026-12-05T00:13:27.379Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:79	jsonline: cannot read line #0 in /jsonline request: cannot parse timestamp from field "timestamp": cannot parse unix timestamp "yesterday"; line contents: "{\"t
+2026-12-05T00:13:27.379Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:61	remoteAddr: "192.168.80.2:45700"; requestURI: /insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp; cannot proc
+2026-12-05T00:13:27.430Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:79	jsonline: cannot read line #1 in /jsonline request: cannot parse timestamp from field "timestamp": cannot parse unix timestamp "yesterday"; line contents: "{\"t
+2026-12-05T00:13:27.739Z	warn	VictoriaLogs/lib/logstorage/storage.go:1184	skipping log entry with too small timestamp=2026-10-26T00:13:26Z; it must be bigger than 2026-11-05T00:00:00Z according to the configured -retentionPeriod=30d. See ht
+2026-12-05T00:13:27.790Z	warn	VictoriaLogs/lib/logstorage/storage.go:1194	skipping log entry with too big timestamp=2026-12-08T00:13:26Z; it must be smaller than 2026-12-07T00:00:00Z according to the configured -futureRetention=2d; see http
+2026-12-05T00:13:27.842Z	warn	VictoriaLogs/app/vlinsert/insertutil/common_params.go:263	dropping log line with 1106 fields; it exceeds -insert.maxFieldsPerLine=1000; {"_msg":"probe line 1","product":"alpha","application":"probe","log":"main
+2026-12-05T00:13:27.893Z	warn	VictoriaLogs/app/vlinsert/insertutil/common_params.go:263	dropping log line with 1106 fields; it exceeds -insert.maxFieldsPerLine=1000; {"_msg":"probe line 1","product":"alpha","application":"probe","log":"main
+2026-12-05T00:13:28.047Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:33	remoteAddr: "192.168.80.2:45832"; requestURI: /insert/jsonline?_stream_fields=a=b&_msg_field=message&_time_field=timestamp; cannot parse stream field names from
+2026-12-05T00:13:28.201Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:33	remoteAddr: "192.168.80.2:45858"; requestURI: /insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp&extra_fields
+2026-12-05T00:13:28.303Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:33	remoteAddr: "192.168.80.2:45876"; requestURI: /insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp&debug=maybe;
+2026-12-05T00:13:28.662Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:51	remoteAddr: "192.168.80.2:45952"; requestURI: /insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp; cannot deco
+2026-12-05T00:13:28.713Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:51	remoteAddr: "192.168.80.2:45958"; requestURI: /insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp; cannot deco
+2026-12-05T00:13:28.764Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:51	remoteAddr: "192.168.80.2:45966"; requestURI: /insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp; cannot deco
+2026-12-05T00:13:28.815Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:33	remoteAddr: "192.168.80.2:45972"; requestURI: /insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp; cannot pars
+2026-12-05T00:13:28.867Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:33	remoteAddr: "192.168.80.2:45974"; requestURI: /insert/jsonline?_stream_fields=product,application,log,host&_msg_field=message&_time_field=timestamp; cannot pars
+2026-12-05T00:13:29.166Z	warn	VictoriaLogs/app/vlinsert/jsonline/jsonline.go:79	jsonline: cannot read line #0 in /jsonline request: remoteAddr="192.168.80.2:46016", requestURI="/insert/jsonline?_stream_fields=product,application,log,host&_m
