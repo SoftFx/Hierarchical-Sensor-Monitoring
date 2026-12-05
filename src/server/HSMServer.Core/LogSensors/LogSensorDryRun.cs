@@ -60,7 +60,7 @@ namespace HSMServer.Core.LogSensors
         /// <summary>The refused queries and the sensors not checked; both empty when every query was accepted.</summary>
         public Task<LogSensorDryRunResult> CheckAsync(IReadOnlyList<LogSensorDefinition> definitions, CancellationToken token) =>
             RunAsync(definitions, d => d.Name, (target, d, from, to) => LogSensorQueries.Definition(target.NameField, d, from, to),
-                     i => $"sensors[{i}].filter", "The log store refused the query of this sensor: ", "log-based sensor", token);
+                     i => $"sensors[{i}].filter", "The log store refused the query of this sensor: ", "log-based sensor", "Sensors from logs", token);
 
         /// <summary>
         /// The same check of the saved queries of a type (#2043), under the same scope, window, parallel limit and deadline:
@@ -69,7 +69,7 @@ namespace HSMServer.Core.LogSensors
         /// </summary>
         public Task<LogSensorDryRunResult> CheckQueriesAsync(IReadOnlyList<HSMServer.Core.ProductLogs.LogSavedQuery> queries, CancellationToken token) =>
             RunAsync(queries, q => q.Name, (_, q, _, _) => SavedQueryProbe(q.Query),
-                     i => $"queries[{i}].query", "The log store refused this query: ", "saved query", token);
+                     i => $"queries[{i}].query", "The log store refused this query: ", "saved query", "Product logs", token);
 
         /// <summary>
         /// A saved query as the check sends it: as written, then <c>| limit 1</c> on a line of its own (a comment on the
@@ -80,7 +80,7 @@ namespace HSMServer.Core.LogSensors
 
         private async Task<LogSensorDryRunResult> RunAsync<T>(IReadOnlyList<T> items, Func<T, string> nameOf,
             Func<LogStoreTarget, T, DateTime, DateTime, string> queryOf, Func<int, string> keyOf, string refusedPrefix, string what,
-            CancellationToken token) where T : class
+            string logPrefix, CancellationToken token) where T : class
         {
             if (!_options.IsOn || _client is null || _options.Targets.Count == 0 || items is null)
                 return new LogSensorDryRunResult(new Dictionary<string, string[]>(), []);
@@ -116,7 +116,7 @@ namespace HSMServer.Core.LogSensors
                         else if (answer.IsOk)
                             answered[i] = null;
                         else
-                            _logger.Warn($"Product logs: the {what} '{nameOf(item)}' could not be checked ({answer.Status}: {answer.Message}); it is saved unchecked");
+                            _logger.Warn($"{logPrefix}: the {what} '{nameOf(item)}' could not be checked ({answer.Status}: {answer.Message}); it is saved unchecked");
                     }
                     finally
                     {
@@ -127,7 +127,7 @@ namespace HSMServer.Core.LogSensors
                 {
                     // Never thrown out of a check: one past the deadline is not awaited.
                     if (ex is not OperationCanceledException)
-                        _logger.Warn(ex, $"Product logs: the check of the {what} '{nameOf(item)}' failed; it is saved unchecked");
+                        _logger.Warn(ex, $"{logPrefix}: the check of the {what} '{nameOf(item)}' failed; it is saved unchecked");
                 }
             }
 
@@ -162,7 +162,7 @@ namespace HSMServer.Core.LogSensors
             }
 
             if (!all.IsCompleted)
-                _logger.Warn($"Product logs: the store did not answer the check of {notChecked.Count} {what}s within {Deadline.TotalSeconds:0} s; they are saved unchecked");
+                _logger.Warn($"{logPrefix}: the store did not answer the check of {notChecked.Count} {what}s within {Deadline.TotalSeconds:0} s; they are saved unchecked");
 
             return new LogSensorDryRunResult(refused, notChecked);
         }
