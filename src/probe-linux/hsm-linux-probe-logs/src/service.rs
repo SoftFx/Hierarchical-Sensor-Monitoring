@@ -48,17 +48,6 @@ impl Systemd {
             .map_err(|error| format!("cannot run systemctl: {error}"))
     }
 
-    /// Vector's main process (`MainPID`), the owner its metrics listener must have.
-    pub fn main_pid(&self) -> Result<u32, String> {
-        let output = self.systemctl(&["show", "--property=MainPID", "--value"])?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        match text.trim().parse::<u32>() {
-            Ok(0) => Err(format!("{} has no main process", self.unit)),
-            Ok(pid) if output.status.success() => Ok(pid),
-            _ => Err(format!("systemctl show {}: {}", self.unit, output.status)),
-        }
-    }
-
     fn run(&self, args: &[&str]) -> Result<(), String> {
         let output = self.systemctl(args)?;
         if output.status.success() {

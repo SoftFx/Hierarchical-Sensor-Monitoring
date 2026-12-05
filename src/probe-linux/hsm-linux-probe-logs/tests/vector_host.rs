@@ -3,8 +3,9 @@
 //! deletion rule over the read positions that Vector writes while it delivers to a receiver
 //! (points 11 to 13), and the findings of the security review of #2040: a spec outside the schema
 //! never reaches `vector validate` (an `exec` secret backend it would run is the proof), what
-//! validate echoes is not passed on, the metrics listener must be Vector's, and a folder swapped
-//! for a link during a delete sends nothing elsewhere.
+//! validate echoes is not passed on, metrics reach the helper over its unix socket whoever holds
+//! Vector's old metrics port, and a folder swapped for a link during a delete sends nothing
+//! elsewhere.
 //!
 //! `#[ignore]`d because they need the binary: `packaging/build-deb.sh` runs them with
 //! `HSM_VECTOR_BIN` set to the Vector it packages and the `insecure-test-sinks` feature (the
@@ -19,8 +20,6 @@ use std::fs::{self, OpenOptions};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,7 +31,7 @@ use hsm_linux_probe_logs::deletion::{Deleter, Kept, JOURNAL_FILE};
 use hsm_linux_probe_logs::files::Survey;
 use hsm_linux_probe_logs::fingerprint::{fingerprint_file, Fingerprint, FingerprintSettings};
 use hsm_linux_probe_logs::host_config::{ConfigFile, HostConfiguration, Secrets};
-use hsm_linux_probe_logs::metrics::{HttpMetrics, MetricsSource};
+use hsm_linux_probe_logs::metrics::{MetricsSource, SocketMetrics};
 use hsm_linux_probe_logs::policy::Policy;
 use hsm_linux_probe_logs::schema;
 use hsm_linux_probe_logs::service::VectorService;
@@ -90,8 +89,6 @@ struct ChildVector {
     config_dir: PathBuf,
     log: PathBuf,
     child: Option<Child>,
-    /// Its pid while it runs (0 otherwise): the owner its metrics listener must have.
-    pid: Arc<AtomicU32>,
 }
 
 impl ChildVector {
@@ -101,7 +98,6 @@ impl ChildVector {
             config_dir,
             log,
             child: None,
-            pid: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -128,7 +124,6 @@ impl ChildVector {
             }
             let _ = child.wait();
         }
-        self.pid.store(0, Ordering::SeqCst);
     }
 }
 
@@ -166,7 +161,6 @@ impl VectorService for ChildVector {
             .stderr(log)
             .spawn()
             .map_err(|error| error.to_string())?;
-        self.pid.store(child.id(), Ordering::SeqCst);
         self.child = Some(child);
         Ok(())
     }
@@ -239,7 +233,7 @@ struct Host {
     dir: PathBuf,
     logs: PathBuf,
     policy: Policy,
-    applier: Applier<VectorValidate, ChildVector, HttpMetrics>,
+    applier: Applier<VectorValidate, ChildVector, SocketMetrics>,
 }
 
 impl Host {
@@ -247,27 +241,20 @@ impl Host {
         let dir = scratch(name);
         let logs = dir.join("logs");
         fs::create_dir_all(logs.join("app")).unwrap();
-        let metrics_address = format!("127.0.0.1:{}", free_port());
         let state_dir = dir.join("hsm-vector");
         let layout = Layout {
             state_dir: state_dir.clone(),
             vector_bin: vector_bin(),
-            metrics_address: metrics_address.clone(),
             vector_user: None,
         };
         let service = ChildVector::new(layout.config_dir(), dir.join("vector.log"));
-        let pid = Arc::clone(&service.pid);
+        fs::create_dir_all(&state_dir).unwrap();
+        // Vector runs as the test here, so any peer is read.
+        let metrics = SocketMetrics::listen(&layout.metrics_socket(), None, None).unwrap();
         let applier = Applier {
             validator: validator(),
             service,
-            metrics: HttpMetrics {
-                address: metrics_address,
-                timeout_secs: 2,
-                owner: Some(Box::new(move || match pid.load(Ordering::SeqCst) {
-                    0 => Err("Vector is not running".into()),
-                    pid => Ok(pid),
-                })),
-            },
+            metrics,
             layout,
             timeouts: Timeouts {
                 reload: reload_timeout,
@@ -280,6 +267,8 @@ impl Host {
             read_roots: vec![dir.clone()],
             deletion_roots: vec![dir.clone()],
             min_retention_secs: DAY.as_secs(),
+            journald_units: vec!["nginx.service".into()],
+            containers: vec!["app-".into()],
         };
         Host {
             dir,
@@ -689,32 +678,40 @@ fn a_reload_stuck_behind_a_retrying_sink_is_followed_by_a_restart() {
     assert!(report.complete());
 }
 
-/// F7: a listener on Vector's metrics port that is not Vector's is never scraped.
+/// Re-review: anyone holding the loopback port Vector served its metrics on used to make every
+/// change unconfirmed and rolled back. Vector no longer listens on any port: with the old port
+/// taken first, a start and a reload are still confirmed over the helper's unix socket.
 #[test]
 #[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
-fn a_squatted_metrics_port_is_not_trusted() {
-    let mut host = Host::new("squat", Duration::from_secs(10));
-    // Someone else holds the port before Vector starts: Vector cannot bind it, and the helper does
-    // not take the squatter's answer for Vector's. (The squatter binds first and the port is taken
-    // from it, so no parallel test can take the port in between.)
-    let squatter = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = squatter.local_addr().unwrap().to_string();
-    host.applier.layout.metrics_address.clone_from(&address);
-    host.applier.metrics.address = address;
-    let nobody = format!("http://127.0.0.1:{}/", free_port());
-    let configuration = host.configuration("v1", vec![("app.json", host.app_spec(&nobody))]);
-    host.applier.timeouts.start = Duration::from_secs(5);
-    let report = host.apply(&configuration);
+fn a_squatted_metrics_port_changes_nothing() {
+    let mut host = Host::new("squat", Duration::from_secs(30));
+    // The old port when it is free here; whoever holds it otherwise is a squatter too.
+    let _squatter = TcpListener::bind("127.0.0.1:59598").ok();
+    let receiver = Receiver::start(&host.dir);
+    let first = host.configuration("v1", vec![("app.json", host.app_spec(&receiver.uri()))]);
+    let report = host.apply(&first);
+    assert_eq!(report.vector, VectorOutcome::Started, "{}", host.log());
+    assert!(report.complete(), "{report:#?}");
+    let base = fs::read_to_string(host.applier.layout.config_dir().join("00-base.json")).unwrap();
     assert!(
-        matches!(report.vector, VectorOutcome::Failed { .. }),
-        "{report:#?}"
+        !base.contains("prometheus_exporter") && !base.contains("127.0.0.1:"),
+        "{base}"
     );
-    let error = host.applier.metrics.scrape().unwrap_err();
-    assert!(
-        error.contains("not Vector's") || error.contains("not running"),
-        "{error}"
-    );
-    drop(squatter);
+    let before = host
+        .applier
+        .metrics
+        .scrape()
+        .expect("metrics over the socket");
+
+    let mut second = first.clone();
+    second.version = "v2".into();
+    second.files[0].version = "v2".into();
+    second.files[0].spec["sources"]["app"]["include"] =
+        json!([format!("{}/*.txt", host.logs.join("app").display())]);
+    let report = host.apply(&second);
+    assert_eq!(report.vector, VectorOutcome::Reloaded, "{}", host.log());
+    assert!(report.complete(), "{report:#?}");
+    assert!(host.applier.metrics.scrape().unwrap().reloaded_total > before.reloaded_total);
 }
 
 #[test]
@@ -784,7 +781,7 @@ fn a_delivered_file_is_deleted_and_nothing_else() {
     }
     let topology = host.applier.topology_in_effect().unwrap();
     let sources = topology.file_sources();
-    let survey = Survey::take(&sources);
+    let survey = Survey::take(&sources, &host.policy.read_roots);
     assert!(survey.doubts.is_empty(), "{:?}", survey.doubts);
     // F6: between the rename and the unlink the folder becomes a link to another folder that has
     // a file of the hidden name. The helper works in the folder it opened.

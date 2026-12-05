@@ -8,7 +8,7 @@
 //!    anything runs, and a file in effect that a narrowed policy no longer allows stops Vector and
 //!    is removed;
 //! 1. the helper writes its own base file (`00-base.json`: the data directory, the API off,
-//!    internal metrics on a loopback `prometheus_exporter` on a non-default port, and the `file`
+//!    internal metrics through a `socket` sink to the helper's unix socket, and the `file`
 //!    secret backend) and the log store's logins into a staging folder that only root writes;
 //! 2. every changed or new file is tried there on top of the set in effect, and every removed file
 //!    is tried away, each with `vector validate --no-environment --resolve-secrets` (without
@@ -53,8 +53,6 @@ pub struct Layout {
     pub state_dir: PathBuf,
     /// The Vector binary, for `vector validate`.
     pub vector_bin: PathBuf,
-    /// `127.0.0.1:<port>` of the metrics exporter.
-    pub metrics_address: String,
     /// Vector's own user (uid, gid), when it is not the helper's: the folders and files the
     /// helper writes are then root's with Vector's group reading them, and the data directory is
     /// Vector's. `None` in the tests, where Vector runs as the test.
@@ -78,6 +76,10 @@ impl Layout {
     pub fn applied_file(&self) -> PathBuf {
         self.state_dir.join("applied.json")
     }
+    /// The helper listens here; Vector sends its metrics to it (`crate::metrics`).
+    pub fn metrics_socket(&self) -> PathBuf {
+        self.state_dir.join("metrics.sock")
+    }
     fn staging_set(&self) -> PathBuf {
         self.staging_dir().join("set")
     }
@@ -96,13 +98,33 @@ pub fn base_file(layout: &Layout, secrets_file: &Path) -> String {
             "store": {"type": "file", "path": secrets_file}
         },
         "sources": {
-            "hsm_internal_metrics": {"type": "internal_metrics"}
+            "hsm_internal_metrics": {
+                "type": "internal_metrics",
+                "scrape_interval_secs": crate::metrics::SCRAPE_INTERVAL_SECS
+            }
+        },
+        "transforms": {
+            "hsm_metric_series": {
+                "type": "filter",
+                "inputs": ["hsm_internal_metrics"],
+                "condition": format!(
+                    "includes({}, .name)",
+                    serde_json::to_string(crate::metrics::SENT_SERIES).unwrap_or_default()
+                )
+            }
         },
         "sinks": {
+            // To the helper's socket: no TCP port another user could take first. Dropped, not
+            // queued, while the helper does not listen.
             "hsm_metrics": {
-                "type": "prometheus_exporter",
-                "inputs": ["hsm_internal_metrics"],
-                "address": layout.metrics_address
+                "type": "socket",
+                "inputs": ["hsm_metric_series"],
+                "mode": "unix",
+                "path": layout.metrics_socket(),
+                "encoding": {"codec": "json"},
+                "framing": {"method": "newline_delimited"},
+                "healthcheck": {"enabled": false},
+                "buffer": {"type": "memory", "max_events": 1000, "when_full": "drop_newest"}
             }
         }
     });
@@ -792,6 +814,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
                 VectorOutcome::Unchanged
             }
         } else if !was_active {
+            self.metrics.forget();
             self.service.enable_and_start()?;
             match self.wait_up() {
                 Ok(()) => VectorOutcome::Started,
@@ -808,6 +831,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
                 // Vector keeps running what it had: put the files back to match it.
                 Reload::Refused(reason) => Some((reason, false)),
                 Reload::Unconfirmed(reason) => {
+                    self.metrics.forget();
                     self.service.restart()?;
                     match self.wait_up() {
                         Ok(()) => {
@@ -839,6 +863,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
                     state.version.clone_from(&applied.version);
                     save_state(&state)?;
                     if down {
+                        self.metrics.forget();
                         self.service.restart()?;
                         let _ = self.wait_up();
                     } else if secrets_written {

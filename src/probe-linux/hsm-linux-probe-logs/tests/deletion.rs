@@ -157,7 +157,7 @@ impl Host {
         let text = self.config.to_string();
         let topology = Topology::from_files([("app.json", text.as_str())]).unwrap();
         let sources = topology.file_sources();
-        let survey = Survey::take(&sources);
+        let survey = Survey::take(&sources, std::slice::from_ref(&self.dir));
         between();
         self.deleter()
             .run(&sources, &self.policies, &survey, SystemTime::now(), hook)
@@ -526,7 +526,7 @@ fn a_doubt_of_the_survey_keeps_everything() {
     let text = host.config.to_string();
     let topology = Topology::from_files([("app.json", text.as_str())]).unwrap();
     let sources = topology.file_sources();
-    let survey = Survey::take(&sources);
+    let survey = Survey::take(&sources, std::slice::from_ref(&host.dir));
     let report = host
         .deleter()
         .run(&sources, &host.policies, &survey, SystemTime::now(), None);

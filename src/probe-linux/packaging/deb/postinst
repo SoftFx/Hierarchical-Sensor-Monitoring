@@ -68,16 +68,18 @@ case "$1" in
         chown root:hsm-vector /var/lib/hsm-vector
         chmod 0750 /var/lib/hsm-vector
         # The host's limits on product logs: seeded once (the defaults: no log store host, read
-        # under /var/log, delete under /var/log/hsm), the operator's afterwards. Root's, 0644.
+        # and delete under /var/log/hsm, no journal unit, no container), the operator's
+        # afterwards. Root's, 0644.
         if [ ! -e /etc/hsm-linux-probe/logs-policy.json ]; then
             install -d -m 0755 /etc/hsm-linux-probe
             install -m 0644 /usr/share/hsm-linux-probe/logs-policy.example.json \
                 /etc/hsm-linux-probe/logs-policy.json
         fi
-        # The helper may write only under the policy's deletion folders: a drop-in made from it.
-        # A policy that does not parse leaves the old drop-in (the helper then applies nothing).
-        /usr/bin/hsm-linux-probe-logs --write-unit-drop-in \
-            /etc/systemd/system/hsm-linux-probe-logs.service.d/policy.conf ||
+        # Two drop-ins made from it: the helper may write only under the policy's deletion
+        # folders, and Vector sees only its read folders (plus the journal and the Docker socket
+        # where the policy allows them). A policy that does not parse leaves the old drop-ins (the
+        # helper then applies nothing; without any, Vector sees no log folder).
+        /usr/bin/hsm-linux-probe-logs --write-unit-drop-ins ||
             echo "hsm-linux-probe: /etc/hsm-linux-probe/logs-policy.json is not valid; the product logs helper will apply nothing" >&2
         # Container logs: the Docker socket for Vector only where the operator left the agent's
         # Docker access in place (the probe's drop-in is there). Same rule as the probe's: on a

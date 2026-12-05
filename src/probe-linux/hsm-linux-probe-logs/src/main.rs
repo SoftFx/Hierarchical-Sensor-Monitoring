@@ -7,14 +7,19 @@
 //!
 //! ```text
 //! hsm-linux-probe-logs [--host-configuration <path>] [--policy <path>] [--status <path>]
-//!                      [--state-dir <path>] [--vector <path>] [--metrics-address <ip:port>]
-//!                      [--once]
-//! hsm-linux-probe-logs [--policy <path>] --write-unit-drop-in <path>
+//!                      [--state-dir <path>] [--vector <path>] [--unit-folder <path>] [--once]
+//! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --write-unit-drop-ins
 //! ```
 //!
-//! `--write-unit-drop-in` writes the helper unit's `ReadWritePaths=` for the policy's deletion
-//! roots (the package's postinst runs it; run it again, then `systemctl daemon-reload`, after
-//! editing the policy) and exits.
+//! `--write-unit-drop-ins` writes the two drop-ins made from the policy under the unit folder
+//! (`/etc/systemd/system`): the helper unit's `ReadWritePaths=` for the deletion roots and the
+//! folders Vector's unit sees (read roots, the journal, the Docker socket). The package's postinst
+//! runs it; after editing the policy run it again, then `systemctl daemon-reload` and
+//! `systemctl try-restart hsm-linux-probe-logs hsm-vector`. Until then every pass reports the
+//! drop-ins as out of date.
+//!
+//! Vector sends its internal metrics to the helper over a unix socket in the state folder
+//! (`metrics.sock`, group hsm-vector, 0660), the only way the helper confirms a reload.
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
@@ -40,7 +45,7 @@ mod linux {
         restore_from_journal, Deleter, CONVENTIONAL_ROOT, JOURNAL_FILE,
     };
     use hsm_linux_probe_logs::helper::{Helper, Settings};
-    use hsm_linux_probe_logs::metrics::{HttpMetrics, DEFAULT_ADDRESS};
+    use hsm_linux_probe_logs::metrics::SocketMetrics;
     use hsm_linux_probe_logs::policy::{self, Policy};
     use hsm_linux_probe_logs::service::Systemd;
     use hsm_linux_probe_logs::status::{write_atomic, Status, DEFAULT_PATH};
@@ -68,9 +73,9 @@ mod linux {
         status: PathBuf,
         state_dir: PathBuf,
         vector: PathBuf,
-        metrics_address: String,
+        unit_folder: PathBuf,
         once: bool,
-        write_unit_drop_in: Option<PathBuf>,
+        write_unit_drop_ins: bool,
     }
 
     fn parse_args() -> Result<Args, String> {
@@ -80,9 +85,9 @@ mod linux {
             status: PathBuf::from(DEFAULT_PATH),
             state_dir: PathBuf::from(DEFAULT_STATE_DIR),
             vector: PathBuf::from(DEFAULT_VECTOR),
-            metrics_address: DEFAULT_ADDRESS.to_string(),
+            unit_folder: PathBuf::from(policy::DEFAULT_UNIT_FOLDER),
             once: false,
-            write_unit_drop_in: None,
+            write_unit_drop_ins: false,
         };
         let mut list = std::env::args().skip(1);
         while let Some(arg) = list.next() {
@@ -92,15 +97,9 @@ mod linux {
                 "--status" => args.status = value(&arg)?.into(),
                 "--state-dir" => args.state_dir = value(&arg)?.into(),
                 "--vector" => args.vector = value(&arg)?.into(),
-                "--metrics-address" => {
-                    let address = value(&arg)?;
-                    if !address.starts_with("127.0.0.1:") {
-                        return Err("--metrics-address must be on 127.0.0.1".into());
-                    }
-                    args.metrics_address = address;
-                }
+                "--unit-folder" => args.unit_folder = value(&arg)?.into(),
                 "--policy" => args.policy = value(&arg)?.into(),
-                "--write-unit-drop-in" => args.write_unit_drop_in = Some(value(&arg)?.into()),
+                "--write-unit-drop-ins" => args.write_unit_drop_ins = true,
                 "--once" => args.once = true,
                 "--version" => {
                     println!("hsm-linux-probe-logs {}", env!("CARGO_PKG_VERSION"));
@@ -126,8 +125,9 @@ mod linux {
         }
     }
 
-    /// `--write-unit-drop-in`: the helper unit's writable deletion roots, from the policy.
-    fn write_unit_drop_in(policy_path: &std::path::Path, path: &std::path::Path) -> ExitCode {
+    /// `--write-unit-drop-ins`: the helper unit's writable deletion roots and the folders Vector's
+    /// unit sees, from the policy.
+    fn write_unit_drop_ins(policy_path: &std::path::Path, folder: &std::path::Path) -> ExitCode {
         let policy = match Policy::read_from(policy_path) {
             Ok(policy) => policy,
             Err(error) => {
@@ -135,19 +135,21 @@ mod linux {
                 return ExitCode::FAILURE;
             }
         };
-        if let Some(folder) = path.parent() {
-            let _ = std::fs::create_dir_all(folder);
-        }
-        match write_atomic(path, &policy.unit_drop_in()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
+        let mut code = ExitCode::SUCCESS;
+        for (name, text) in policy.unit_drop_ins() {
+            let path = folder.join(name);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(error) = write_atomic(&path, &text) {
                 eprintln!(
                     "hsm-linux-probe-logs: cannot write {}: {error}",
                     path.display()
                 );
-                ExitCode::FAILURE
+                code = ExitCode::FAILURE;
             }
         }
+        code
     }
 
     fn monotonic_ns() -> u64 {
@@ -175,8 +177,8 @@ mod linux {
             );
             return ExitCode::from(2);
         }
-        if let Some(path) = &args.write_unit_drop_in {
-            return write_unit_drop_in(&args.policy, path);
+        if args.write_unit_drop_ins {
+            return write_unit_drop_ins(&args.policy, &args.unit_folder);
         }
         let Some(vector_user) = user_of(VECTOR_USER) else {
             eprintln!(
@@ -195,8 +197,25 @@ mod linux {
         let layout = Layout {
             state_dir: args.state_dir.clone(),
             vector_bin: args.vector.clone(),
-            metrics_address: args.metrics_address.clone(),
             vector_user: Some(vector_user),
+        };
+        // Vector's metrics come over a socket in the state folder (root:hsm-vector 0750), from
+        // Vector's user only: no port anyone could take first.
+        let metrics_socket = layout.metrics_socket();
+        let metrics = match std::fs::create_dir_all(&args.state_dir)
+            .map_err(|error| format!("cannot create {}: {error}", args.state_dir.display()))
+        {
+            Ok(()) => {
+                SocketMetrics::listen(&metrics_socket, Some(vector_user.1), Some(vector_user.0))
+            }
+            Err(error) => Err(error),
+        };
+        let metrics = match metrics {
+            Ok(metrics) => metrics,
+            Err(error) => {
+                eprintln!("hsm-linux-probe-logs: {error}");
+                return ExitCode::FAILURE;
+            }
         };
         let applier = Applier {
             validator: VectorValidate {
@@ -205,17 +224,14 @@ mod linux {
                 timeout: VectorValidate::DEFAULT_TIMEOUT,
             },
             service: Systemd::default(),
-            metrics: HttpMetrics {
-                address: layout.metrics_address.clone(),
-                timeout_secs: 5,
-                owner: Some(Box::new(|| Systemd::default().main_pid())),
-            },
+            metrics,
             layout,
             timeouts: Timeouts::default(),
         };
         let settings = Settings {
             host_configuration: args.host_configuration.clone(),
             policy: args.policy.clone(),
+            unit_folder: Some(args.unit_folder.clone()),
             owners,
             deletion_period: Duration::from_secs(300),
             retry_period: Duration::from_secs(300),
@@ -237,7 +253,7 @@ mod linux {
             args.status.display(),
             args.policy.display(),
             args.state_dir.display(),
-            args.metrics_address,
+            metrics_socket.display(),
         );
         match &start_policy {
             Ok(policy) => {

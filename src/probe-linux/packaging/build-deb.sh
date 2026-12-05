@@ -37,7 +37,7 @@
 #   /usr/share/doc/hsm-linux-probe/vector/          (its LICENSE, NOTICE, LICENSE-3rdparty.csv, licenses/)
 #   /lib/systemd/system/hsm-vector.service          (installed disabled; the logs helper starts it)
 # postinst creates the hsm-probe and hsm-vector system users/groups, /var/lib/hsm-vector
-# (root:hsm-vector 0750), the logs policy and the logs helper's policy.conf drop-in, and reloads systemd; a fresh install does NOT
+# (root:hsm-vector 0750), the logs policy and the policy.conf drop-ins of the logs helper and of Vector, and reloads systemd; a fresh install does NOT
 # enable or start the unit, an upgrade restarts it if it was running (prerm leaves a /run marker);
 # prerm disables it on remove; postrm purges state/logs.
 #

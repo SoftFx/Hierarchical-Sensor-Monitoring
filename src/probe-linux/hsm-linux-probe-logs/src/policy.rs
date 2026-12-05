@@ -7,10 +7,16 @@
 //! * `sinkHosts` — the only hosts an `http` sink may post to (exact names, compared without case);
 //!   none by default, so nothing is shipped until the operator (or the server bundle's
 //!   `install.sh`) names the log store;
-//! * `readRoots` — the folders a `file` source may read under (default `/var/log`);
+//! * `readRoots` — the folders a `file` source may read under (default `/var/log/hsm`); also the
+//!   only log folders Vector's unit sees at all ([`Policy::vector_drop_in`]), so a link planted
+//!   under them to a file elsewhere leads nowhere;
 //! * `deletionRoots` — the folders delivered files may be deleted under (default `/var/log/hsm`);
 //!   a source deletes outside `/var/log/hsm` only when it also says `deleteOutsideRoot`;
-//! * `minRetentionSecs` — no source keeps a delivered file for less (default one day).
+//! * `minRetentionSecs` — no source keeps a delivered file for less (default one day);
+//! * `journaldUnits` — the journal units a `journald` source may read: glob patterns over the unit
+//!   name (`app-*.service`); none by default, so no journal is shipped;
+//! * `containers` — container name prefixes a `docker_logs` source may read (Vector matches its
+//!   container filters as prefixes too); none by default, so `docker_logs` is refused.
 //!
 //! A missing file means the defaults. A file that is not a regular root-owned file, is writable by
 //! anyone but root, or does not parse is an error, and the helper then applies nothing and deletes
@@ -19,7 +25,7 @@
 //! Every sink is checked by [`Policy::check_sink`], the one place a server signature over the
 //! configuration would also be checked, if the owner chooses signatures over this list.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -40,10 +46,14 @@ pub struct Policy {
     pub deletion_roots: Vec<PathBuf>,
     #[serde(default = "default_min_retention_secs")]
     pub min_retention_secs: u64,
+    #[serde(default)]
+    pub journald_units: Vec<String>,
+    #[serde(default)]
+    pub containers: Vec<String>,
 }
 
 fn default_read_roots() -> Vec<PathBuf> {
-    vec![PathBuf::from("/var/log")]
+    vec![PathBuf::from(CONVENTIONAL_ROOT)]
 }
 
 fn default_deletion_roots() -> Vec<PathBuf> {
@@ -61,17 +71,45 @@ impl Default for Policy {
             read_roots: default_read_roots(),
             deletion_roots: default_deletion_roots(),
             min_retention_secs: default_min_retention_secs(),
+            journald_units: Vec::new(),
+            containers: Vec::new(),
         }
     }
 }
 
-/// `path` is absolute and has no `.`, `..` or empty component.
+/// A container name or name prefix: what Docker allows in a name.
+fn valid_container_prefix(prefix: &str) -> bool {
+    (1..=128).contains(&prefix.len())
+        && prefix
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+/// A unit name pattern: unit name characters plus the glob's `*`, `?`, `[`, `]`.
+fn valid_unit_pattern(pattern: &str) -> bool {
+    (1..=256).contains(&pattern.len())
+        && pattern
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":_.@-*?[]".contains(&b))
+}
+
+/// `path` is absolute and has no `.`, `..` or empty component. Checked on the text:
+/// `Path::components` drops an interior `.` silently.
 pub fn is_plain_absolute(path: &Path) -> bool {
-    path.is_absolute()
-        && path
-            .components()
-            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
-        && !path.as_os_str().to_string_lossy().contains("//")
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    let Some(rest) = text.strip_prefix('/') else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// `path` is `root` or below it, component by component (not as text).
@@ -98,21 +136,91 @@ impl Policy {
             ("deletionRoots", &self.deletion_roots),
         ] {
             for root in roots {
-                // A deletion root becomes a ReadWritePaths= entry of the unit: a space, quote,
-                // backslash or `%` there would make it another path or a specifier.
+                // Roots become ReadWritePaths= and BindReadOnlyPaths= entries of the units: a
+                // space, quote, backslash, `%` or `:` there would make it another path, a
+                // specifier or a bind destination.
                 let printable = root.to_str().is_some_and(|text| {
                     text.bytes()
-                        .all(|b| b.is_ascii_graphic() && !b"\"'\\%".contains(&b))
+                        .all(|b| b.is_ascii_graphic() && !b"\"'\\%:".contains(&b))
                 });
                 if !is_plain_absolute(root) || root == Path::new("/") || !printable {
                     return Err(format!(
-                        "{what}: '{}' is not an absolute folder below / (printable ASCII, no space, quote, '\\' or '%')",
+                        "{what}: '{}' is not an absolute folder below / (printable ASCII, no space, quote, '\\', '%' or ':')",
                         root.display()
                     ));
                 }
             }
         }
+        for pattern in &self.journald_units {
+            if !valid_unit_pattern(pattern) {
+                return Err(format!(
+                    "journaldUnits: '{pattern}' is not a unit name pattern"
+                ));
+            }
+            #[cfg(feature = "helper")]
+            glob::Pattern::new(pattern)
+                .map_err(|error| format!("journaldUnits: '{pattern}': {error}"))?;
+        }
+        for prefix in &self.containers {
+            if !valid_container_prefix(prefix) {
+                return Err(format!(
+                    "containers: '{prefix}' is not a container name prefix"
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// A `journald` source may read `unit` (as Vector reads it: `.service` added to a name
+    /// without a dot) only when a `journaldUnits` pattern matches it.
+    #[cfg(feature = "helper")]
+    pub fn check_journald_unit(&self, unit: &str) -> Result<(), String> {
+        let unit = if unit.contains('.') {
+            unit.to_string()
+        } else {
+            format!("{unit}.service")
+        };
+        let allowed = self
+            .journald_units
+            .iter()
+            .any(|pattern| glob::Pattern::new(pattern).is_ok_and(|pattern| pattern.matches(&unit)));
+        if allowed {
+            Ok(())
+        } else {
+            Err(format!(
+                "journal unit '{unit}' is not in journaldUnits of {DEFAULT_PATH}"
+            ))
+        }
+    }
+
+    /// A `docker_logs` include filter. Vector includes a container whose name or id starts with
+    /// it, so it must start with a `containers` prefix and contain a character a container id
+    /// (hex) cannot, or it would also take every container whose id starts with it.
+    pub fn check_container(&self, filter: &str) -> Result<(), String> {
+        if !valid_container_prefix(filter) {
+            return Err(format!(
+                "container filter '{filter}' is not a container name"
+            ));
+        }
+        if filter
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(format!(
+                "container filter '{filter}' could also match container ids"
+            ));
+        }
+        if self
+            .containers
+            .iter()
+            .any(|prefix| filter.starts_with(prefix.as_str()))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "container filter '{filter}' is not under containers of {DEFAULT_PATH}"
+            ))
+        }
     }
 
     /// Read it from `path`: a missing file is the defaults; anything else must be a regular file
@@ -187,12 +295,41 @@ impl Policy {
             .map(PathBuf::as_path)
     }
 
-    /// `ReadWritePaths=` of the helper's unit for the deletion roots (a drop-in written from this
-    /// file by `hsm-linux-probe-logs --write-unit-drop-in`): the unit is read-only everywhere
-    /// else.
+    /// The systemd drop-ins made from this file, as (path under the systemd unit folder, text);
+    /// `hsm-linux-probe-logs --write-unit-drop-ins` writes them and the helper reports them when
+    /// they no longer match the policy.
+    pub fn unit_drop_ins(&self) -> [(&'static str, String); 2] {
+        [
+            (HELPER_DROP_IN, self.unit_drop_in()),
+            (VECTOR_DROP_IN, self.vector_drop_in()),
+        ]
+    }
+
+    /// The drop-ins under `folder` that do not hold what this policy makes (missing or edited
+    /// after it), as one problem each: until they are written again the units still run with the
+    /// folders of the old policy.
+    pub fn stale_drop_ins(&self, folder: &Path) -> Vec<String> {
+        self.unit_drop_ins()
+            .into_iter()
+            .filter_map(|(name, text)| {
+                let path = folder.join(name);
+                let current = std::fs::read_to_string(&path).ok();
+                (current.as_deref() != Some(text.as_str())).then(|| {
+                    format!(
+                        "{} does not match {DEFAULT_PATH}: run `hsm-linux-probe-logs --write-unit-drop-ins`, \
+                         `systemctl daemon-reload` and `systemctl try-restart hsm-linux-probe-logs hsm-vector`",
+                        path.display()
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// `ReadWritePaths=` of the helper's unit for the deletion roots: the unit is read-only
+    /// everywhere else.
     pub fn unit_drop_in(&self) -> String {
         let mut text = String::from(
-            "# Written by hsm-linux-probe-logs --write-unit-drop-in from /etc/hsm-linux-probe/logs-policy.json\n\
+            "# Written by hsm-linux-probe-logs --write-unit-drop-ins from /etc/hsm-linux-probe/logs-policy.json\n\
              # (deletionRoots). Run it again and `systemctl daemon-reload` after editing that file.\n\
              [Service]\n",
         );
@@ -202,7 +339,43 @@ impl Policy {
         }
         text
     }
+
+    /// What Vector's unit sees of the host besides the fixed paths of the unit itself: the unit
+    /// starts from an empty read-only root (`TemporaryFileSystem=/:ro`), and this drop-in binds the
+    /// read roots, the journal only when `journaldUnits` names a unit and the Docker socket only
+    /// when `containers` names a prefix. A link under a read root then resolves inside that view:
+    /// one to `/root/x` or `/etc/shadow` finds nothing.
+    pub fn vector_drop_in(&self) -> String {
+        let mut text = String::from(
+            "# Written by hsm-linux-probe-logs --write-unit-drop-ins from /etc/hsm-linux-probe/logs-policy.json\n\
+             # (readRoots, journaldUnits, containers): the host folders Vector sees. Run it again,\n\
+             # `systemctl daemon-reload` and `systemctl try-restart hsm-vector` after editing that file.\n\
+             [Service]\n",
+        );
+        for root in &self.read_roots {
+            // '-': a root that does not exist yet does not stop the unit.
+            text.push_str(&format!("BindReadOnlyPaths=-{}\n", root.display()));
+        }
+        if !self.journald_units.is_empty() {
+            // journalctl finds the journal of this machine by its id.
+            text.push_str(
+                "BindReadOnlyPaths=-/var/log/journal -/run/log/journal -/etc/machine-id\n",
+            );
+        }
+        if !self.containers.is_empty() {
+            // Connecting to it also needs the docker group (docker-access.sh's docker.conf).
+            text.push_str("BindPaths=-/var/run/docker.sock\n");
+        }
+        text
+    }
 }
+
+/// The helper unit's drop-in, under the systemd unit folder.
+pub const HELPER_DROP_IN: &str = "hsm-linux-probe-logs.service.d/policy.conf";
+/// Vector's unit's drop-in, under the systemd unit folder.
+pub const VECTOR_DROP_IN: &str = "hsm-vector.service.d/policy.conf";
+/// Where the package keeps both.
+pub const DEFAULT_UNIT_FOLDER: &str = "/etc/systemd/system";
 
 fn valid_host(host: &str) -> bool {
     (1..=253).contains(&host.len())
@@ -281,6 +454,51 @@ mod tests {
             .contains("ReadWritePaths=-/srv/app/logs\n"));
     }
 
+    /// Vector's unit sees the read roots, and the journal and the Docker socket only when the
+    /// policy allows a unit or a container.
+    #[test]
+    fn vectors_view_of_the_host_follows_the_policy() {
+        let defaults = Policy::default().vector_drop_in();
+        assert!(defaults.contains("[Service]\nBindReadOnlyPaths=-/var/log/hsm\n"));
+        assert!(!defaults.contains("/var/log/journal"));
+        assert!(!defaults.contains("docker.sock"));
+        assert_eq!(defaults.matches("Paths=").count(), 1);
+        let policy = Policy::parse(
+            r#"{"readRoots": ["/var/log/hsm", "/srv/app/logs"], "journaldUnits": ["nginx.service"], "containers": ["app-"]}"#,
+        )
+        .unwrap();
+        let text = policy.vector_drop_in();
+        assert!(text.contains("BindReadOnlyPaths=-/srv/app/logs\n"));
+        assert!(text
+            .contains("BindReadOnlyPaths=-/var/log/journal -/run/log/journal -/etc/machine-id\n"));
+        assert!(text.contains("BindPaths=-/var/run/docker.sock\n"));
+        let [(helper, _), (vector, vector_text)] = policy.unit_drop_ins();
+        assert_eq!(helper, "hsm-linux-probe-logs.service.d/policy.conf");
+        assert_eq!(vector, "hsm-vector.service.d/policy.conf");
+        assert_eq!(vector_text, text);
+    }
+
+    /// Drop-ins written from another policy, or not written at all, are reported.
+    #[test]
+    fn drop_ins_that_do_not_match_the_policy_are_reported() {
+        let folder =
+            std::env::temp_dir().join(format!("hsm-policy-drop-ins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let policy = Policy::default();
+        assert_eq!(policy.stale_drop_ins(&folder).len(), 2);
+        for (name, text) in policy.unit_drop_ins() {
+            let path = folder.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        assert!(policy.stale_drop_ins(&folder).is_empty());
+        let wider = Policy::parse(r#"{"readRoots": ["/var/log/hsm", "/srv/logs"]}"#).unwrap();
+        let stale = wider.stale_drop_ins(&folder);
+        assert_eq!(stale.len(), 1);
+        assert!(stale[0].contains("hsm-vector.service.d/policy.conf"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// The file the package seeds is the defaults, written out.
     #[test]
     fn the_packaged_example_is_the_defaults() {
@@ -293,6 +511,13 @@ mod tests {
         for text in [
             r#"{"deletionRoots": ["var/log"]}"#,
             r#"{"deletionRoots": ["/var/log/../etc"]}"#,
+            r#"{"deletionRoots": ["/var/log/./hsm"]}"#,
+            r#"{"readRoots": ["/var/log/hsm/."]}"#,
+            r#"{"readRoots": ["/var/log:/etc"]}"#,
+            r#"{"journaldUnits": ["ssh service"]}"#,
+            r#"{"journaldUnits": ["app-[.service"]}"#,
+            r#"{"containers": ["-app"]}"#,
+            r#"{"containers": ["app/x"]}"#,
             r#"{"readRoots": ["/"]}"#,
             r#"{"sinkHosts": ["a b"]}"#,
             r#"{"sinkHosts": ["user@host"]}"#,

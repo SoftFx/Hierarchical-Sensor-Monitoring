@@ -119,8 +119,12 @@ grep -qE '"format": *"hsm-linux-probe-logs-status"' "$LOGS/status.json" ||
     fail "the logs helper wrote no status: $(cat "$LOGS/status.json" 2>&1)"
 grep -qE '"running": *false' "$LOGS/status.json" ||
     fail "the status says Vector runs without a configuration: $(cat "$LOGS/status.json")"
-if hsm-linux-probe-logs --metrics-address 0.0.0.0:59598 --once 2>/dev/null; then
-    fail "the logs helper accepted a metrics address off loopback"
+# Vector's metrics come over the helper's unix socket (root:hsm-vector 0660), not a TCP port.
+[[ "$(stat -c '%F %U:%G %a' "$LOGS/state/metrics.sock")" == "socket root:hsm-vector 660" ]] ||
+    fail "the metrics socket is $(stat -c '%F %U:%G %a' "$LOGS/state/metrics.sock" 2>&1), expected a socket root:hsm-vector 660"
+# Drop-ins that match the policy are not reported (postinst wrote them).
+if grep -q "does not match" "$LOGS/status.json"; then
+    fail "the logs helper reports the packaged drop-ins as stale: $(cat "$LOGS/status.json")"
 fi
 # A policy anyone but root may write is not trusted: the helper then applies nothing.
 install -m 0666 /etc/hsm-linux-probe/logs-policy.json "$LOGS/open-policy.json"
@@ -129,9 +133,10 @@ hsm-linux-probe-logs --once --policy "$LOGS/open-policy.json" --host-configurati
     fail "the logs helper failed on an open policy: $(cat "$LOGS/stderr.log")"
 grep -q "writable by root only" "$LOGS/status.json" ||
     fail "the logs helper took a policy others may write: $(cat "$LOGS/status.json")"
-if hsm-linux-probe-logs --policy "$LOGS/open-policy.json" --write-unit-drop-in "$LOGS/policy.conf" 2>/dev/null; then
-    fail "the logs helper wrote a unit drop-in from a policy others may write"
+if hsm-linux-probe-logs --policy "$LOGS/open-policy.json" --unit-folder "$LOGS/units" --write-unit-drop-ins 2>/dev/null; then
+    fail "the logs helper wrote unit drop-ins from a policy others may write"
 fi
+[[ ! -e "$LOGS/units" ]] || fail "the logs helper wrote drop-ins from a policy others may write"
 
 echo "==> the bundled Vector (#2040)"
 PIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/vector/vector.pin"
@@ -146,7 +151,7 @@ if ldd "$VECTOR" 2>&1 | grep -q '=>'; then
     fail "the bundled Vector loads shared libraries: $(ldd "$VECTOR" 2>&1)"
 fi
 COMPONENTS="$("$VECTOR" list)"
-for component in file docker_logs journald internal_metrics remap route http prometheus_exporter blackhole; do
+for component in file docker_logs journald internal_metrics remap route filter http socket blackhole; do
     grep -qx -- "- $component" <<<"$COMPONENTS" || fail "the bundled Vector has no component '$component'"
 done
 # A configuration of the standard host configuration's shape (owner, 2026-12-05: HSM only configures
@@ -154,7 +159,7 @@ done
 # one http sink per storage class and pipeline, NDJSON with zstd to the class's VictoriaLogs
 # JSON-lines endpoint, the store's write login from the file secret backend, tenant headers per
 # sink. Files acknowledged with a memory buffer and every refusal retried, containers on a disk
-# buffer (ADR-0026 point 7), metrics on loopback only. JSON, as the agent writes it; the agent
+# buffer (ADR-0026 point 7), metrics to the helper's unix socket. JSON, as the agent writes it; the agent
 # validates every file the same way before it moves it into place.
 VCONF="$(mktemp -d)"
 cat >"$VCONF/00-base.json" <<EOF
@@ -207,7 +212,9 @@ cat >"$VCONF/00-base.json" <<EOF
                                 "auth": { "strategy": "basic", "user": "SECRET[store.short_user]", "password": "SECRET[store.short_password]" },
                                 "request": { "headers": { "AccountID": "0", "ProjectID": "0" } },
                                 "buffer": { "type": "disk", "max_size": 268435488, "when_full": "block" } },
-    "metrics": { "type": "prometheus_exporter", "inputs": ["vector_metrics"], "address": "127.0.0.1:59598" }
+    "metrics": { "type": "socket", "inputs": ["vector_metrics"], "mode": "unix", "path": "$VCONF/metrics.sock",
+                 "encoding": { "codec": "json" }, "framing": { "method": "newline_delimited" },
+                 "healthcheck": { "enabled": false } }
   }
 }
 EOF
@@ -256,6 +263,12 @@ cmp /usr/share/hsm-linux-probe/logs-policy.example.json /etc/hsm-linux-probe/log
     fail "the logs policy is $(stat -c '%U %a' /etc/hsm-linux-probe/logs-policy.json), expected root 644"
 grep -qx 'ReadWritePaths=-/var/log/hsm' /etc/systemd/system/hsm-linux-probe-logs.service.d/policy.conf ||
     fail "the logs helper's policy drop-in is missing or wrong: $(cat /etc/systemd/system/hsm-linux-probe-logs.service.d/policy.conf 2>&1)"
+# Vector's view of the host from the default policy: /var/log/hsm only, no journal, no Docker socket.
+VDROP=/etc/systemd/system/hsm-vector.service.d/policy.conf
+[[ "$(grep -E '^Bind' "$VDROP" 2>&1)" == "BindReadOnlyPaths=-/var/log/hsm" ]] ||
+    fail "Vector's policy drop-in is missing or wrong: $(cat "$VDROP" 2>&1)"
+grep -qx 'TemporaryFileSystem=/:ro' /lib/systemd/system/hsm-vector.service ||
+    fail "hsm-vector.service does not start from an empty root"
 
 echo "==> run against an unreachable server, then SIGTERM"
 WORK="$(mktemp -d)"

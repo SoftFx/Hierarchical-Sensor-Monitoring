@@ -23,6 +23,10 @@
 #   sudo /usr/lib/hsm-linux-probe/docker-access.sh install && sudo systemctl restart hsm-linux-probe
 #   sudo /usr/lib/hsm-linux-probe/docker-access.sh install hsm-vector && sudo systemctl restart hsm-vector
 #
+# For Vector the group is only half of it: its unit sees the socket at all only where the product
+# logs policy (/etc/hsm-linux-probe/logs-policy.json) names container prefixes in "containers"
+# (hsm-vector.service.d/policy.conf, `hsm-linux-probe-logs --write-unit-drop-ins`).
+#
 # The caller reloads systemd; this script only writes or removes the file.
 set -eu
 

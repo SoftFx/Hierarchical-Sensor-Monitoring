@@ -5,18 +5,26 @@
 //! default match options, then `exclude` with `Pattern::matches`), fingerprinted with the
 //! source's own settings ([`crate::fingerprint`]) and matched with Vector's read positions
 //! ([`crate::checkpoints`]).
+//!
+//! The helper runs as root, and the matched names are in folders other users write. A file is
+//! surveyed only where Vector's unit sees it too: its real path (links and linked folders
+//! resolved) must be under a read root of the policy, as Vector's view of the host is only those
+//! folders (`Policy::vector_drop_in`). It is opened at that real path without following a link
+//! and without blocking (a FIFO swapped in is not waited on), the open file must be a regular file
+//! with the device and inode the name had, and its fingerprint and unread complete lines are read
+//! from that open file only.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use glob::{MatchOptions, Pattern};
 
 use crate::checkpoints::CheckpointIndex;
-use crate::fingerprint::{fingerprint_file, Fingerprint};
+use crate::fingerprint::{fingerprint_reader, Fingerprint};
 use crate::topology::FileSource;
 use crate::writers::FileId;
 
@@ -38,6 +46,11 @@ pub struct SurveyedFile {
     pub links: u64,
     /// The fingerprint with the source's settings, or why it could not be computed.
     pub fingerprint: Result<Fingerprint, String>,
+    /// The end of the last complete line past Vector's read position in this source (the read
+    /// position itself when no newline follows it), read from the same open file as the
+    /// fingerprint; `None` when the file has no fingerprint, Vector has read all of it, or it
+    /// could not be read (then it counts whole).
+    pub complete_end: Option<u64>,
 }
 
 /// What a pass found.
@@ -54,8 +67,9 @@ pub struct Survey {
 }
 
 impl Survey {
-    /// Survey every file source.
-    pub fn take(sources: &[FileSource]) -> Survey {
+    /// Survey every file source, seeing only files whose real path is under `read_roots` (the
+    /// policy's: all Vector's unit sees).
+    pub fn take(sources: &[FileSource], read_roots: &[PathBuf]) -> Survey {
         let mut survey = Survey::default();
         let mut data_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for source in sources {
@@ -67,7 +81,6 @@ impl Survey {
                     .doubts
                     .push(format!("source '{}' has no data_dir", source.id)),
             }
-            survey.add_source(source);
         }
         // Every source's checkpoint folder, including ones of sources no longer configured: a
         // stale position of a removed source still makes a fingerprint "read in several sources".
@@ -76,6 +89,14 @@ impl Survey {
                 Ok(index) => survey.index.merge(index),
                 Err(error) => survey.doubts.push(error.to_string()),
             }
+        }
+        // A root that is itself a link is bound into Vector's view by what it leads to.
+        let roots: Vec<PathBuf> = read_roots
+            .iter()
+            .filter_map(|root| fs::canonicalize(root).ok())
+            .collect();
+        for source in sources {
+            survey.add_source(source, &roots);
         }
         let mut seen: HashSet<(FileId, u64)> = HashSet::new();
         for file in &survey.files {
@@ -88,7 +109,7 @@ impl Survey {
         survey
     }
 
-    fn add_source(&mut self, source: &FileSource) {
+    fn add_source(&mut self, source: &FileSource, roots: &[PathBuf]) {
         let options = MatchOptions::default();
         let excludes: Vec<Pattern> = match source
             .exclude
@@ -128,7 +149,7 @@ impl Survey {
                 if excludes.iter().any(|pattern| pattern.matches(&text)) {
                     continue;
                 }
-                match survey_file(&path, source) {
+                match survey_file(&path, source, roots, &self.index) {
                     Ok(Some(file)) => self.files.push(file),
                     Ok(None) => {}
                     Err(error) => self.doubts.push(error),
@@ -159,22 +180,12 @@ impl Survey {
             let Ok(Fingerprint::Checksum(checksum)) = file.fingerprint else {
                 continue;
             };
-            let position = self
-                .index
-                .positions(checksum)
-                .iter()
-                .filter(|entry| entry.source == file.source)
-                .map(|entry| entry.position)
-                .max()
-                .unwrap_or(0);
+            let position = read_position(&self.index, checksum, &file.source);
             if position >= file.size {
                 continue;
             }
-            let end = match complete_lines_end(&file.path, position, file.size) {
-                Ok(end) => end,
-                // Unreadable now: counted whole, so a stuck file is never hidden.
-                Err(_) => file.size,
-            };
+            // Unreadable at the survey: counted whole, so a stuck file is never hidden.
+            let end = file.complete_end.unwrap_or(file.size);
             if end > position {
                 out.push(Undelivered {
                     id: file.id,
@@ -197,33 +208,94 @@ pub struct Undelivered {
     pub end: u64,
 }
 
-fn survey_file(path: &Path, source: &FileSource) -> Result<Option<SurveyedFile>, String> {
-    let link = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        // Gone between the listing and the stat (rotated away): not this pass's business.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+/// Vector's read position of a fingerprint in one source (none yet is 0).
+fn read_position(index: &CheckpointIndex, checksum: u64, source: &str) -> u64 {
+    index
+        .positions(checksum)
+        .iter()
+        .filter(|entry| entry.source == source)
+        .map(|entry| entry.position)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Gone between the listing and the look (rotated away): not this pass's business.
+fn gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+}
+
+/// Open the regular file `path` names, as described in the module: `Ok(None)` when it is not a
+/// regular file, is gone, or is outside `roots` (Vector cannot see it either); an error when the
+/// name changed between the look and the open.
+pub fn open_surveyed(
+    path: &Path,
+    roots: &[PathBuf],
+) -> Result<Option<(File, Metadata, bool)>, String> {
+    let symlink = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.file_type().is_symlink(),
+        Err(error) if gone(&error) => return Ok(None),
         Err(error) => return Err(format!("cannot stat {}: {error}", path.display())),
     };
-    let symlink = link.file_type().is_symlink();
-    let metadata = if symlink {
-        match fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("cannot stat {}: {error}", path.display())),
-        }
-    } else {
-        link
+    let real = match fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(error) if gone(&error) => return Ok(None),
+        Err(error) => return Err(format!("cannot resolve {}: {error}", path.display())),
     };
-    if !metadata.is_file() {
+    if !roots.iter().any(|root| real.starts_with(root)) {
         return Ok(None);
     }
-    let fingerprint = fingerprint_file(path, &source.fingerprint)
+    let looked = match fs::symlink_metadata(&real) {
+        Ok(metadata) => metadata,
+        Err(error) if gone(&error) => return Ok(None),
+        Err(error) => return Err(format!("cannot stat {}: {error}", real.display())),
+    };
+    if !looked.is_file() {
+        return Ok(None);
+    }
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&real)
+    {
+        Ok(file) => file,
+        Err(error) if gone(&error) => return Ok(None),
+        Err(error) => return Err(format!("cannot open {}: {error}", real.display())),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot stat {}: {error}", real.display()))?;
+    if !metadata.is_file() || (metadata.dev(), metadata.ino()) != (looked.dev(), looked.ino()) {
+        return Err(format!("{} changed while it was opened", path.display()));
+    }
+    Ok(Some((file, metadata, symlink)))
+}
+
+fn survey_file(
+    path: &Path,
+    source: &FileSource,
+    roots: &[PathBuf],
+    index: &CheckpointIndex,
+) -> Result<Option<SurveyedFile>, String> {
+    let Some((file, metadata, symlink)) = open_surveyed(path, roots)? else {
+        return Ok(None);
+    };
+    let size = metadata.size();
+    let fingerprint = fingerprint_reader(&file, &source.fingerprint)
         .map_err(|error| format!("cannot fingerprint {}: {error}", path.display()));
+    let complete_end = match fingerprint {
+        Ok(Fingerprint::Checksum(checksum)) => {
+            let position = read_position(index, checksum, &source.id);
+            (position < size)
+                .then(|| complete_lines_end(&file, position, size).ok())
+                .flatten()
+        }
+        _ => None,
+    };
     Ok(Some(SurveyedFile {
         path: path.to_path_buf(),
         source: source.id.clone(),
         id: (metadata.dev(), metadata.ino()),
-        size: metadata.size(),
+        size,
         modified: metadata
             .modified()
             .map_err(|error| format!("{}: no modification time: {error}", path.display()))?,
@@ -231,13 +303,15 @@ fn survey_file(path: &Path, source: &FileSource) -> Result<Option<SurveyedFile>,
         symlink,
         links: metadata.nlink(),
         fingerprint,
+        complete_end,
     }))
 }
 
-/// The offset just past the last `\n` in `[from, size)`, or `from` when there is none.
-pub fn complete_lines_end(path: &Path, from: u64, size: u64) -> io::Result<u64> {
+/// The offset just past the last `\n` in `[from, size)` of an open file, or `from` when there is
+/// none.
+pub fn complete_lines_end(file: &File, from: u64, size: u64) -> io::Result<u64> {
     const CHUNK: u64 = 64 * 1024;
-    let mut file = File::open(path)?;
+    let mut file = file;
     let mut end = size;
     let mut buffer = vec![0u8; CHUNK as usize];
     while end > from {
@@ -309,21 +383,179 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("f.log");
         fs::write(&path, b"one\ntwo\npartial").unwrap();
-        assert_eq!(complete_lines_end(&path, 0, 15).unwrap(), 8);
-        assert_eq!(complete_lines_end(&path, 8, 15).unwrap(), 8);
-        assert_eq!(complete_lines_end(&path, 0, 4).unwrap(), 4);
+        let file = File::open(&path).unwrap();
+        assert_eq!(complete_lines_end(&file, 0, 15).unwrap(), 8);
+        assert_eq!(complete_lines_end(&file, 8, 15).unwrap(), 8);
+        assert_eq!(complete_lines_end(&file, 0, 4).unwrap(), 4);
         let mut long = vec![b'y'; 150_000];
         long.push(b'\n');
         long.extend_from_slice(&[b'z'; 100_000]);
         fs::write(&path, &long).unwrap();
+        let file = File::open(&path).unwrap();
         assert_eq!(
-            complete_lines_end(&path, 0, long.len() as u64).unwrap(),
+            complete_lines_end(&file, 0, long.len() as u64).unwrap(),
             150_001
         );
         assert_eq!(
-            complete_lines_end(&path, 150_001, long.len() as u64).unwrap(),
+            complete_lines_end(&file, 150_001, long.len() as u64).unwrap(),
             150_001
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hsm-files-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn source(include: &Path) -> FileSource {
+        FileSource {
+            id: "app".into(),
+            include: vec![include.to_string_lossy().into_owned()],
+            exclude: Vec::new(),
+            fingerprint: crate::fingerprint::FingerprintSettings::default(),
+            data_dir: None,
+            deletion_blockers: Vec::new(),
+        }
+    }
+
+    fn mkfifo(path: &Path) {
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo reads a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+    }
+
+    /// Re-review: a link (or a linked folder) under the read roots to a file elsewhere is not
+    /// read by the root helper, as Vector's unit cannot see it either; a link that stays inside
+    /// the roots, and a root that is itself a link, are read.
+    #[test]
+    fn only_files_whose_real_path_is_under_a_read_root_are_surveyed() {
+        let dir = scratch("roots");
+        let root = dir.join("logs");
+        let app = root.join("app");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"root only\n").unwrap();
+        fs::write(app.join("plain.log"), b"plain line\n").unwrap();
+        fs::write(root.join("inside.txt"), b"inside line\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), app.join("evil.log")).unwrap();
+        std::os::unix::fs::symlink(root.join("inside.txt"), app.join("near.log")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        fs::write(outside.join("deep.log"), b"via a linked folder\n").unwrap();
+
+        let names = |survey: &Survey| {
+            let mut names: Vec<String> = survey
+                .files
+                .iter()
+                .map(|file| {
+                    file.path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        let sources = [source(&app.join("*.log")), source(&root.join("*/*.log"))];
+        let survey = Survey::take(&sources, std::slice::from_ref(&root));
+        assert_eq!(
+            names(&survey),
+            vec!["near.log", "near.log", "plain.log", "plain.log"]
+        );
+        assert!(survey
+            .files
+            .iter()
+            .any(|file| file.symlink && file.path.ends_with("near.log")));
+
+        // The root named through a link of its own.
+        let root_link = dir.join("logs-link");
+        std::os::unix::fs::symlink(&root, &root_link).unwrap();
+        let survey = Survey::take(&[source(&root_link.join("app/*.log"))], &[root_link]);
+        assert_eq!(names(&survey), vec!["near.log", "plain.log"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Re-review: a FIFO under a matched name, even one swapped in for a regular file between
+    /// the look and the open, never blocks the survey and is never read.
+    #[test]
+    fn a_fifo_under_a_matched_name_is_never_waited_on() {
+        let dir = scratch("fifo");
+        let regular = dir.join("r.tmp");
+        let fifo = dir.join("f.tmp");
+        fs::write(&regular, b"regular line one that is long enough\n").unwrap();
+        mkfifo(&fifo);
+        fs::copy(&regular, dir.join("plain.log")).unwrap();
+        let fifo_name = dir.join("still.log");
+        mkfifo(&fifo_name);
+        let roots = vec![dir.clone()];
+        assert!(open_surveyed(&fifo_name, &roots).unwrap().is_none());
+
+        // The swap of the review (fifo.sh), raced against the survey.
+        let race = dir.join("race.log");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let swapper = {
+            let (dir, stop) = (dir.clone(), std::sync::Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let swap = dir.join("swap.tmp");
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    for from in ["r.tmp", "f.tmp"] {
+                        let _ = fs::remove_file(&swap);
+                        let _ = fs::hard_link(dir.join(from), &swap);
+                        let _ = fs::rename(&swap, dir.join("race.log"));
+                    }
+                }
+            })
+        };
+        let (done, finished) = std::sync::mpsc::channel();
+        let surveyor = {
+            let (race, roots) = (race.clone(), roots.clone());
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let mut opened = 0;
+                while started.elapsed() < std::time::Duration::from_secs(2) {
+                    if let Ok(Some((_, metadata, _))) = open_surveyed(&race, &roots) {
+                        assert!(metadata.is_file());
+                        opened += 1;
+                    }
+                }
+                let survey = Survey::take(&[source(&dir.join("*.log"))], &roots);
+                done.send((opened, survey.files.len())).unwrap();
+            })
+        };
+        let result = finished.recv_timeout(std::time::Duration::from_secs(30));
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        swapper.join().unwrap();
+        let (opened, _) = result.expect("the survey blocked on a FIFO");
+        surveyor.join().unwrap();
+        assert!(opened > 0);
+        let _ = fs::remove_dir_all(race.parent().unwrap());
+    }
+
+    /// Only a regular file is opened; a folder or a device under a matched name is not.
+    #[test]
+    fn only_a_regular_file_under_the_roots_is_opened() {
+        let dir = scratch("changed");
+        let path = dir.join("a.log");
+        fs::write(&path, b"line\n").unwrap();
+        let roots = vec![dir.clone()];
+        let (file, metadata, symlink) = open_surveyed(&path, &roots).unwrap().unwrap();
+        assert!(metadata.is_file() && !symlink);
+        drop(file);
+        // A directory and a device under a matched name are not files to survey.
+        fs::create_dir(dir.join("d.log")).unwrap();
+        assert!(open_surveyed(&dir.join("d.log"), &roots).unwrap().is_none());
+        std::os::unix::fs::symlink("/dev/null", dir.join("null.log")).unwrap();
+        assert!(open_surveyed(&dir.join("null.log"), &roots)
+            .unwrap()
+            .is_none());
+        assert!(open_surveyed(&dir.join("gone.log"), &roots)
+            .unwrap()
+            .is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -349,10 +349,15 @@ binary in the same crate, `hsm-linux-probe-logs` (feature `helper`, on by defaul
 the crate with `default-features = false` and uses only `status`), runs as root under
 `hsm-linux-probe-logs.service` (installed disabled; no `User=`, since `User=root` with
 `NoNewPrivileges=yes` makes systemd drop `CAP_SETUID`; bounding set `CAP_DAC_READ_SEARCH
-CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_PTRACE CAP_CHOWN CAP_SETUID CAP_SETGID CAP_KILL`, loopback-only
-network, `ProtectSystem=strict` + `ReadWritePaths=/var/lib/hsm-vector` + the policy's deletion roots
+CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_PTRACE CAP_CHOWN CAP_SETUID CAP_SETGID CAP_KILL`, `AF_UNIX`
+only and no IP, `ProtectSystem=strict` + `ReadWritePaths=/var/lib/hsm-vector` + the policy's deletion roots
 from the `policy.conf` drop-in, `SystemCallFilter=@system-service ~ptrace process_vm_readv
-process_vm_writev` with `EPERM`, `MemoryMax=512M`). Why a separate root helper: the probe has no
+process_vm_writev` with `EPERM`, `MemoryMax=512M`). `CAP_SYS_PTRACE` is needed: the kernel gates
+another user's `/proc/<pid>/fd` links and `fdinfo` on ptrace access, which `CAP_DAC_READ_SEARCH`
+does not give (checked under systemd: `EACCES` without it). The sandbox limits the helper's own
+mistakes, not a helper under an attacker's control: uid 0 with `AF_UNIX` can still ask systemd over
+D-Bus for anything, and `CAP_SYS_PTRACE` can write `/proc/<pid>/mem` with `ptrace()` filtered; the
+helper's defence is its input (a structured handover under a root-owned policy). Why a separate root helper: the probe has no
 capability and `MemoryMax=64M` (`vector validate` needs 100–230 MiB), cannot write
 `/var/lib/hsm-vector`, manage units, read other processes' `/proc/<pid>/fd` or delete other users'
 files; `hsm-linux-probe-io` has no network and runs no child. Input:
@@ -400,19 +405,31 @@ works on deletion folders through descriptors.
 
 Rules: ids `^[a-z0-9][a-z0-9_-]{0,63}$`, not `hsm_*`/`hsm-*` (the base file's; a duplicate across
 files is left to `vector validate` of the whole set), at most 256 components a file; `inputs` name components or `<route>.<output>`
-(no wildcards; other files' components allowed); file patterns plain absolute (no `.`, `..`, `//`),
-each under a policy `readRoots` entry up to its first wildcard; `journald` needs at least one unit
-(the whole journal is never shipped); `auth` is `basic {user, password}` or `bearer {token}`, each
+(no wildcards; other files' components allowed); file patterns (include and exclude) plain
+absolute (no `.`, `..`, `//`), and no part that starts with `.` and has a wildcard (`.*`, `.?`,
+`.[..]`, `.{a,.}`): the `glob` crate Vector uses matches such a part against `.` and `..`, so
+`/var/log/hsm/.*/.*/.*/etc/x` climbed out of the read root (re-review, 2026-12-05); each under a
+policy `readRoots` entry up to its first wildcard; `journald` needs at least one unit (the whole
+journal is never shipped) and every `includeUnits` entry must match a policy `journaldUnits` pattern
+(as Vector reads it: `.service` added to a name without a dot); `docker_logs` needs at least one
+`includeContainers` entry (every container is never shipped), each a container name starting with
+a policy `containers` prefix and not all hex (Vector matches the filter as a prefix of names and of
+ids); `auth` is `basic {user, password}` or `bearer {token}`, each
 exactly `SECRET[store.<key>]`; `SECRET[` and `{{` appear nowhere else; headers are 1–64 of
 `[A-Za-z0-9-]` and not `Host`, `Authorization`, `Proxy-Authorization`, `Connection`,
 `Content-Length/Type/Encoding`, `Transfer-Encoding`; the URI is `https://host[:port][/path?query]`
 with no user part, and its host must pass `Policy::check_sink`; every VRL text (remap source, route
 and filter conditions) is at most 64 KiB, has no control characters but line breaks and tabs, and
-calls none of `http_request`, `dns_lookup`, `reverse_dns`, `get_env_var`, `get_secret`,
-`set_secret`, `remove_secret`, `validate_json_schema`, `parse_proto`, `encode_proto`, `parse_etld`,
-`parse_groks`, `find_enrichment_table_records`, `get_enrichment_table_record`, `get_vector_metric`,
-`find_vector_metrics`, `aggregate_vector_metrics` (whole-word regex over the text; the VRL 0.63
-functions that reach the network, the environment, secrets, files or Vector's internals). The
+calls none of `log`, `assert`, `assert_eq`, `http_request`, `dns_lookup`, `reverse_dns`,
+`get_env_var`, `get_secret`, `set_secret`, `remove_secret`, `validate_json_schema`, `parse_proto`,
+`encode_proto`, `parse_etld`, `parse_groks`, `find_enrichment_table_records`,
+`get_enrichment_table_record`, `get_vector_metric`, `find_vector_metrics`,
+`aggregate_vector_metrics` (a regex over the call form — the name, an optional `!`, `(`, with
+spaces or comments between — so a `.log` field or a comment passes; the VRL 0.63 functions that
+reach the network, the environment, secrets, files or Vector's internals, and those that write
+event contents to Vector's own log, i.e. the journal: `log()` copied events there in the
+re-review). Not closed: the error message of a failing fallible call (`parse_json!(.message)`)
+can still quote part of an event into Vector's log. The
 helper renders the rest: file sources `read_from: beginning` (Vector's default checksum
 fingerprint); http sinks
 `method: post`, `encoding.codec: json`, `framing: newline_delimited`, request timeout 60 s, batch
@@ -423,15 +440,23 @@ or `disk` 1 GiB, both `when_full: block` (ADR-0026 point 7). Nothing else can be
 `enrichment_tables`, `schema`, `provider` or `tests`.
 
 *The local policy (`policy`; `/etc/hsm-linux-probe/logs-policy.json`, root 0644, seeded by postinst
-from `packaging/logs-policy.example.json`).* `{sinkHosts: [], readRoots: ["/var/log"],
-deletionRoots: ["/var/log/hsm"], minRetentionSecs: 86400}` are the defaults (also for a missing
-file). The configuration can only narrow it: a sink host not listed, a pattern outside `readRoots`
-or a retention below `minRetentionSecs` refuses the file; deletion needs the file under a
-`deletionRoots` entry, and outside `/var/log/hsm` also the source's `deleteOutsideRoot`. Roots are
-plain absolute printable ASCII without space, quote, `\` or `%` (they become `ReadWritePaths=`). A
-policy that is not a regular root-owned file writable by root only, or does not parse, makes the
-helper apply and delete nothing. `--write-unit-drop-in <path>` writes the unit's `ReadWritePaths=-`
-lines for the deletion roots. **Open owner decision:** sink hosts from this file or from a server
+from `packaging/logs-policy.example.json`).* `{sinkHosts: [], readRoots: ["/var/log/hsm"],
+deletionRoots: ["/var/log/hsm"], minRetentionSecs: 86400, journaldUnits: [], containers: []}` are
+the defaults (also for a missing file): nothing is shipped, no journal unit and no container may
+be read. `journaldUnits` are glob patterns over unit names (`app-*.service`; unit name characters
+plus `*?[]`), `containers` are container name prefixes (`[A-Za-z0-9_.-]`, first alphanumeric). The
+configuration can only narrow it: a sink host not listed, a pattern outside `readRoots`, a journal
+unit or container filter the policy does not cover, or a retention below `minRetentionSecs` refuses
+the file; deletion needs the file under a `deletionRoots` entry, and outside `/var/log/hsm` also
+the source's `deleteOutsideRoot`. Roots are plain absolute (checked on the text: an interior `.` is
+refused too) printable ASCII without space, quote, `\`, `%` or `:` (they become `ReadWritePaths=` and
+`BindReadOnlyPaths=`). A policy that is not a regular root-owned file writable by root only, or does
+not parse, makes the helper apply and delete nothing. `--write-unit-drop-ins` (postinst runs it)
+writes two drop-ins under `/etc/systemd/system` (`--unit-folder`): `hsm-linux-probe-logs.service.d/
+policy.conf` (`ReadWritePaths=-` per deletion root) and `hsm-vector.service.d/policy.conf` (Vector's
+view of the host, below). After editing the policy: run it again, `systemctl daemon-reload`,
+`systemctl try-restart hsm-linux-probe-logs hsm-vector`; until then every pass reports a drop-in
+that differs from what the policy makes ("… does not match …"). **Open owner decision:** sink hosts from this file or from a server
 signature over the configuration. `Policy::check_sink(host)` is the single check every sink passes;
 a signature check would hold the server's public key in the policy and verify a detached signature
 over each file's `spec` (or the whole configuration) in `HostConfiguration::check` before
@@ -451,9 +476,15 @@ Modules:
   `/var/lib/hsm-vector/secrets.json` `root:hsm-vector` 0640 atomically; the data folder is created
   for `hsm-vector` 0700 and never changed afterwards (Vector's unit has `StateDirectory=
   hsm-vector/data`). `00-base.json` = data dir, `file` secret backend `store`, API off,
-  `internal_metrics` → `prometheus_exporter` on `127.0.0.1:59598` (Vector 0.63 has no unix-socket
-  exporter, so `metrics` first checks that every LISTEN socket on the port in `/proc/net/tcp{,6}` is
-  among `/proc/<MainPID>/fd` of `hsm-vector.service`; a squatter is never scraped). Checkpoint
+  `internal_metrics` (every 2 s) → a `filter` keeping the six series the helper reads → a `socket`
+  sink in unix mode (JSON lines, healthcheck off, memory buffer of 1000 dropping the newest) to the
+  helper's `/var/lib/hsm-vector/metrics.sock`. The helper listens there (`metrics::SocketMetrics`):
+  it replaces only a socket at that path, makes it `root:hsm-vector` 0660 in a folder only root
+  writes, reads only connections whose `SO_PEERCRED` uid is `hsm-vector`'s (at most 4, lines up to
+  64 KiB), keeps the latest value per series from the newest connection, and counts a reading as
+  current while a line came within 10 s; before a start or restart it forgets what it had. No TCP
+  port: the re-review showed anyone binding the old `127.0.0.1:59598` first made every change
+  unconfirmed and rolled back. Checkpoint
   files in Vector's (now Vector-owned) data folder are read `O_NOFOLLOW|O_NONBLOCK`, regular files
   of at most 64 MiB. Vector is started (first files), stopped (none) or its reload confirmed from
   `vector_reloaded_total` vs `vector_component_errors_total{error_code=config_load|reload}`; changed
@@ -483,7 +514,12 @@ Modules:
   the rename's own ctime after it; ctime catches a same-length rewrite with mtime restored and is
   never an age), unlink or rename back. Outside `/var/log/hsm` only with `deleteOutsideRoot` and a
   policy root. Symlinks, hard
-  links, gzip, unknown settings and any survey doubt keep the files. Every 5 min.
+  links, gzip, unknown settings and any survey doubt keep the files. Every 5 min. The survey
+  (`files`) sees a matched name only when its real path (links and linked folders resolved) is
+  under a policy read root, as Vector does; it opens that path `O_NOFOLLOW|O_NONBLOCK` (a FIFO
+  swapped in is never waited on), requires a regular file with the device and inode it looked at
+  (otherwise a doubt), and reads the fingerprint and the end of the unread complete lines from that
+  one descriptor.
 - `status` — `/run/hsm-linux-probe-logs/status.json` every 30 s: Vector running (active + metrics
   answer), errors (component errors + `vector_http_client_errors_total` + responses ≥ 400; retries
   are not component errors), discarded events, lag (bytes of complete unread lines, age of the oldest
@@ -499,12 +535,28 @@ Modules:
   it runs), `StateDirectory=hsm-vector/data`: it cannot ask systemd over D-Bus to manage units
   (non-root, no polkit grant) or write its configuration; the Docker socket only through
   `hsm-vector.service.d/docker.conf` (`docker-access.sh install hsm-vector`, by postinst on a fresh
-  install or an upgrade from before 0.16.0, only where the probe's own `docker.conf` is there). A
+  install or an upgrade from before 0.16.0, only where the probe's own `docker.conf` is there; the
+  docker group is root-equivalent). *What Vector sees* (re-review, 2026-12-05: with
+  `CAP_DAC_READ_SEARCH`, a link `ln -s /root/x /var/log/hsm/app/evil.log` by a local user owning a
+  log folder, or a linked folder matched by a wildcard, shipped root-only files): the unit starts
+  from `TemporaryFileSystem=/:ro` and binds read-only `/usr`, `/lib`, `/lib64`, `/bin`, `/sbin`,
+  `/etc/ssl/certs`, `resolv.conf`, `nsswitch.conf`, `hosts`, `localtime`, `ld.so.cache`, `passwd`,
+  `group`, `/var/lib/hsm-vector` (configuration, logins, the metrics socket), and read-write only
+  `/var/lib/hsm-vector/data`; `/proc` (`ProtectProc=invisible`), `/dev` (`PrivateDevices`) and a
+  private `/tmp` as before. `hsm-vector.service.d/policy.conf` adds `BindReadOnlyPaths=-<root>` per
+  read root, `/var/log/journal`, `/run/log/journal` and `/etc/machine-id` only when `journaldUnits`
+  is not empty, and `BindPaths=-/var/run/docker.sock` only when `containers` is not empty. A link
+  then resolves inside that view and finds nothing (`/root`, `/etc/shadow`, `/etc/ssl/private`,
+  `/etc/hsm-linux-probe`, `/var/lib/hsm-linux-probe`, `/home` are absent). `ProtectSystem=` and
+  `ProtectHome=` are off: with `ProtectSystem=strict`, systemd 257 ignored `TemporaryFileSystem=/`.
+  Without the policy drop-in Vector sees no log folder (fail closed). A link from one read root to
+  another, or within one, still works. A
   stuck reload ignores SIGTERM, so the restart ends with systemd's SIGKILL after
   `TimeoutStopSec=75s`. Packaging: helper binary and unit in the .deb, `/var/lib/hsm-vector`
-  `root:hsm-vector` 0750 on every configure, the policy seeded once, `policy.conf` drop-in written
-  from it, upgrade markers; remove deletes `applied.json`, `staging/`, the handover folder, the
-  helper's status and both drop-ins (`deleting.json` stays until purge); purge deletes the policy.
+  `root:hsm-vector` 0750 on every configure, the policy seeded once, both `policy.conf` drop-ins
+  written from it, upgrade markers; remove deletes `applied.json`, `staging/`, `metrics.sock`, the
+  handover folder, the helper's status and the drop-ins (`deleting.json` stays until purge); purge
+  deletes the policy.
   The release helper refuses to run if built with the test-only feature `insecure-test-sinks`
   (plain HTTP to 127.0.0.1 for the tests' receiver). Tests: `tests/deletion.rs` (each condition
   alone, a writer opening during the check, a line appended during it, a reopen after the rename,
@@ -514,22 +566,30 @@ Modules:
   `#[ignore]`, run by `build-deb.sh` with `--features insecure-test-sinks`: every schema component
   accepted by real Vector, refusals quote nothing, an `exec` secret backend that does run when given
   to validate directly (positive control) never runs from a spec (marker file absent), start, folder
-  reload, SIGHUP reload of rotated logins, stop, stuck reload → restart, a squatted metrics port is
-  not trusted, a delivered file deleted and nothing else even with its folder swapped for a link).
+  reload, SIGHUP reload of rotated logins, stop, stuck reload → restart, a start and a reload
+  confirmed with `127.0.0.1:59598` held by someone else, a delivered file deleted and nothing else
+  even with its folder swapped for a link), `src/files.rs` (links and linked folders out of the read
+  roots are not surveyed, a FIFO swapped under a matched name never blocks the survey).
   A systemd-as-PID-1 run of the package (by hand, not CI) confirmed Vector's uid, capabilities and
   docker group, that it reads a root 0600 file and the journal, that `hsm-vector` gets "Access
   denied" stopping a unit, the helper's write sandbox and seccomp, and that the folder and deletion
-  tests pass under the helper's syscall filter.
+  tests pass under the helper's syscall filter. The re-review's scenarios were run the same way
+  against an HTTPS log store counting arrivals: links to `/root` (file and folder) and a `..` glob
+  written straight into Vector's folder (a schema hole) delivered 0 events, a normal file, the
+  allowed journal unit and the allowed container were delivered, an other unit and an other
+  container were not, the review's handover (`.*` parts, `log()`, `ssh.service`) was refused,
+  changes applied with the old port squatted, and the FIFO swap did not stop the helper.
 Its test `tests/bundled_vector.rs` (`#[ignore]`, needs `HSM_VECTOR_BIN`) runs the real binary over
 files covering every fingerprint rule and requires every checkpoint to be one the agent predicts,
 at the file's size; `build-deb.sh` runs it against the binary it packages (ADR-0026 point 13).
 `smoke-deb.sh` checks the binary's version against the pin, that it is static, its components
-(`file`, `docker_logs`, `journald`, `remap`, `route`, `http`, `internal_metrics`,
-`prometheus_exporter`), that `vector validate --no-environment` accepts a configuration of the
+(`file`, `docker_logs`, `journald`, `remap`, `route`, `filter`, `http`, `internal_metrics`,
+`socket`), that `vector validate --no-environment` accepts a configuration of the
 standard shape (masking, fields, class routing, one `http` sink per storage class straight to the
 log store with the login from the `file` secret backend, files acknowledged with a memory buffer and
-`retry_strategy: all`, containers on a disk buffer, metrics on loopback) and refuses a broken one,
-`systemd-analyze verify` of the unit, that it is not enabled, and remove/purge.
+`retry_strategy: all`, containers on a disk buffer, metrics to a unix socket) and refuses a broken
+one, `systemd-analyze verify` of the units, that they are not enabled, the metrics socket's owner and
+mode, both drop-ins from the default policy (Vector: `/var/log/hsm` only), and remove/purge.
 
 Linux is the only supported target. The initiative is
 [`docs/initiatives/linux-docker-probe.md`](../../../../docs/initiatives/linux-docker-probe.md).

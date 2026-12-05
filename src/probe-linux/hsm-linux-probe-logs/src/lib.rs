@@ -24,7 +24,7 @@
 //! * `apply` — base file, staging, `vector validate`, the move into place, the reload check and
 //!   the restart when a reload does not complete (point 15);
 //! * `service` and `metrics` — `hsm-vector.service` through systemd, and Vector's internal
-//!   metrics on loopback;
+//!   metrics over a unix socket only Vector's user may connect to;
 //! * [`status`] — what the helper reports to the probe, which posts it as sensors;
 //! * `helper` — one pass of the helper (`src/main.rs` runs it every 30 s).
 //!

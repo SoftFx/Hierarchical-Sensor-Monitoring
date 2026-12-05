@@ -194,7 +194,6 @@ impl Host {
             layout: Layout {
                 state_dir: dir.join("hsm-vector"),
                 vector_bin: PathBuf::from("/nonexistent/vector"),
-                metrics_address: "127.0.0.1:59598".into(),
                 vector_user,
             },
             validator: FakeValidator {
@@ -214,7 +213,10 @@ impl Host {
             world,
             validations,
             seen,
-            policy: Policy::parse(r#"{"sinkHosts": ["logs.example.com"]}"#).unwrap(),
+            policy: Policy::parse(
+                r#"{"sinkHosts": ["logs.example.com"], "journaldUnits": ["nginx.service"]}"#,
+            )
+            .unwrap(),
             applier,
         }
     }
@@ -339,8 +341,17 @@ fn the_first_configuration_starts_vector_with_its_files_logins_and_base() {
     let base: Value = serde_json::from_str(&host.config("00-base.json").unwrap()).unwrap();
     assert_eq!(base["data_dir"], json!(layout.data_dir()));
     assert_eq!(base["api"]["enabled"], false);
-    assert_eq!(base["sinks"]["hsm_metrics"]["type"], "prometheus_exporter");
-    assert_eq!(base["sinks"]["hsm_metrics"]["address"], "127.0.0.1:59598");
+    // Metrics go to the helper's unix socket, never to a TCP port.
+    assert_eq!(base["sinks"]["hsm_metrics"]["type"], "socket");
+    assert_eq!(base["sinks"]["hsm_metrics"]["mode"], "unix");
+    assert_eq!(
+        base["sinks"]["hsm_metrics"]["path"],
+        json!(layout.metrics_socket())
+    );
+    assert_eq!(
+        base["sinks"]["hsm_metrics"]["inputs"],
+        json!(["hsm_metric_series"])
+    );
     assert_eq!(base["secret"]["store"]["type"], "file");
     assert_eq!(
         base["secret"]["store"]["path"],
@@ -473,7 +484,10 @@ fn a_file_the_narrowed_policy_no_longer_allows_stops_vector_and_goes() {
         ],
     );
     assert!(host.apply(&first).complete());
-    host.policy = Policy::parse(r#"{"sinkHosts": ["store.example.org"]}"#).unwrap();
+    host.policy = Policy::parse(
+        r#"{"sinkHosts": ["store.example.org"], "journaldUnits": ["nginx.service"]}"#,
+    )
+    .unwrap();
     let report = host.apply(&first);
     assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
     assert_eq!(host.calls(), vec!["stop", "start"]);

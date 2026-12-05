@@ -1,6 +1,13 @@
-//! Vector's internal metrics, from the `prometheus_exporter` the base file binds to loopback
-//! (ADR-0026 point 15). The HTTP request and the Prometheus text format are both handled by
-//! libraries (`minreq`, `prometheus-parse`).
+//! Vector's internal metrics (ADR-0026 point 15), sent by Vector to the helper over a unix socket.
+//!
+//! The base file routes `internal_metrics` through a filter (only the series below) into a `socket`
+//! sink in unix mode, JSON lines (`{"name", "namespace", "tags", "counter"|"gauge": {"value"}}`),
+//! connected to `/var/lib/hsm-vector/metrics.sock`. The helper creates that socket and listens on
+//! it ([`SocketMetrics`]); only root can create a file in that folder and only root and Vector's
+//! group can reach it, and a connection whose peer is not Vector's user is closed unread. Before,
+//! Vector served the metrics on a loopback TCP port, which any local user could take first (the
+//! second security review: every later change then went unconfirmed and was rolled back); Vector's
+//! `prometheus_exporter` has no unix-socket mode.
 //!
 //! What the helper reads:
 //!
@@ -13,21 +20,27 @@
 //! * every `vector_component_discarded_events_total` — the discarded events sensor;
 //! * `vector_uptime_seconds` — a Vector that restarted.
 //!
-//! A counter that Vector has not incremented yet is not exported at all; it reads as 0.
-//!
-//! Any local user can listen on a loopback port that is free, and Vector's `prometheus_exporter`
-//! listens on TCP only (its `address` is a socket address; there is no unix socket). So before it
-//! trusts an answer the helper checks that every listening socket on the port belongs to Vector's
-//! main process ([`check_listener_owner`]: the socket inodes of `/proc/net/tcp` and `tcp6` against
-//! the descriptors of `/proc/<MainPID>/fd`). A squatter that took the port while Vector was down
-//! then gets no request at all.
+//! A counter that Vector has not incremented yet is not sent at all; it reads as 0. A reading is
+//! the latest value of every series of the current connection, and only while that connection
+//! has sent something within [`SocketMetrics::fresh`]; a connection that ends (Vector stopped)
+//! leaves no reading behind.
 
-use prometheus_parse::{Scrape, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
-/// The default port of the exporter, kept free for a Vector installed by other means.
-pub const VECTOR_DEFAULT_PORT: u16 = 9598;
-/// Where the helper's Vector serves its metrics.
-pub const DEFAULT_ADDRESS: &str = "127.0.0.1:59598";
+use serde::Deserialize;
+
+/// How often Vector sends its metrics (the base file's `scrape_interval_secs`).
+pub const SCRAPE_INTERVAL_SECS: u64 = 2;
+/// The series the base file lets through to the helper (Vector's names, without `vector_`).
+pub const SENT_SERIES: &[&str] = &[
+    "reloaded_total",
+    "component_errors_total",
+    "http_client_errors_total",
+    "http_client_responses_total",
+    "component_discarded_events_total",
+    "uptime_seconds",
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VectorMetrics {
@@ -42,192 +55,375 @@ pub struct VectorMetrics {
 /// Read them.
 pub trait MetricsSource {
     fn scrape(&self) -> Result<VectorMetrics, String>;
+    /// Vector is about to be (re)started: what the old one sent is not a reading of the new one.
+    fn forget(&self) {}
 }
 
-/// The pid that must own the metrics listener (Vector's main process), when there is one.
-pub type OwnerPid = Box<dyn Fn() -> Result<u32, String> + Send>;
-
-/// `GET http://<address>/metrics`, after the listener is checked to be `owner`'s.
-pub struct HttpMetrics {
-    pub address: String,
-    pub timeout_secs: u64,
-    /// `None` only where nothing else can listen (none in production).
-    pub owner: Option<OwnerPid>,
-}
-
-/// Every socket listening on TCP `port` (IPv4 or IPv6, any address) belongs to process `pid`,
-/// and there is at least one.
-#[cfg(target_os = "linux")]
-pub fn check_listener_owner(
-    proc_root: &std::path::Path,
-    port: u16,
-    pid: u32,
-) -> Result<(), String> {
-    let mut inodes = std::collections::BTreeSet::new();
-    for table in ["net/tcp", "net/tcp6"] {
-        let path = proc_root.join(table);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if table == "net/tcp6" && error.kind() == std::io::ErrorKind::NotFound => {
-                continue
-            }
-            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
-        };
-        // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode ...
-        for line in text.lines().skip(1) {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let (Some(local), Some(state), Some(inode)) =
-                (fields.get(1), fields.get(3), fields.get(9))
-            else {
-                continue;
-            };
-            let listening_on_port = *state == "0A"
-                && local
-                    .rsplit_once(':')
-                    .and_then(|(_, hex)| u16::from_str_radix(hex, 16).ok())
-                    == Some(port);
-            if listening_on_port {
-                inodes.insert(inode.to_string());
-            }
-        }
-    }
-    if inodes.is_empty() {
-        return Err(format!("nothing listens on port {port}"));
-    }
-    let fd_dir = proc_root.join(pid.to_string()).join("fd");
-    let mut owned = std::collections::BTreeSet::new();
-    for entry in std::fs::read_dir(&fd_dir)
-        .map_err(|error| format!("cannot list {}: {error}", fd_dir.display()))?
-        .flatten()
-    {
-        if let Ok(target) = std::fs::read_link(entry.path()) {
-            if let Some(inode) = target
-                .to_str()
-                .and_then(|target| target.strip_prefix("socket:["))
-                .and_then(|rest| rest.strip_suffix(']'))
-            {
-                owned.insert(inode.to_string());
-            }
-        }
-    }
-    if inodes.is_subset(&owned) {
-        Ok(())
-    } else {
-        Err(format!(
-            "a socket listening on port {port} is not Vector's (pid {pid}): not scraped"
-        ))
-    }
-}
-
-impl MetricsSource for HttpMetrics {
-    fn scrape(&self) -> Result<VectorMetrics, String> {
-        if let Some(owner) = &self.owner {
-            let pid = owner()?;
-            let port = self
-                .address
-                .rsplit_once(':')
-                .and_then(|(_, port)| port.parse::<u16>().ok())
-                .ok_or_else(|| format!("{}: no port", self.address))?;
-            #[cfg(target_os = "linux")]
-            check_listener_owner(std::path::Path::new("/proc"), port, pid)?;
-            #[cfg(not(target_os = "linux"))]
-            let _ = (pid, port);
-        }
-        let url = format!("http://{}/metrics", self.address);
-        let response = minreq::get(&url)
-            .with_timeout(self.timeout_secs)
-            .send()
-            .map_err(|error| format!("{url}: {error}"))?;
-        if response.status_code != 200 {
-            return Err(format!("{url}: HTTP {}", response.status_code));
-        }
-        let text = response
-            .as_str()
-            .map_err(|error| format!("{url}: {error}"))?;
-        parse(text)
-    }
-}
-
-fn number(value: &Value) -> Option<f64> {
-    match value {
-        Value::Counter(n) | Value::Gauge(n) | Value::Untyped(n) => Some(*n),
-        _ => None,
-    }
-}
-
-/// Parse the exposition text.
-pub fn parse(text: &str) -> Result<VectorMetrics, String> {
-    let scrape = Scrape::parse(text.lines().map(|line| Ok(line.to_owned())))
-        .map_err(|error| format!("not Prometheus text: {error}"))?;
-    let mut metrics = VectorMetrics::default();
-    for sample in &scrape.samples {
-        let Some(value) = number(&sample.value) else {
-            continue;
-        };
-        match sample.metric.as_str() {
-            "vector_reloaded_total" => metrics.reloaded_total += value,
+impl VectorMetrics {
+    /// Add one sample of series `name` (with the `vector_` prefix) and its labels.
+    fn add(&mut self, name: &str, label: impl Fn(&str) -> Option<String>, value: f64) {
+        match name {
+            "vector_reloaded_total" => self.reloaded_total += value,
             "vector_component_errors_total" => {
-                metrics.errors_total += value;
+                self.errors_total += value;
                 if matches!(
-                    sample.labels.get("error_code"),
+                    label("error_code").as_deref(),
                     Some("config_load" | "reload" | "recovery")
                 ) {
-                    metrics.reload_errors_total += value;
+                    self.reload_errors_total += value;
                 }
             }
             // A request that failed (no connection, a timeout) or that the store refused: the
             // sink retries it, and Vector counts it here, not in component_errors_total.
-            "vector_http_client_errors_total" => metrics.errors_total += value,
+            "vector_http_client_errors_total" => self.errors_total += value,
             "vector_http_client_responses_total" => {
-                if sample
-                    .labels
-                    .get("status")
+                if label("status")
                     .and_then(|status| status.parse::<u16>().ok())
                     .is_some_and(|status| status >= 400)
                 {
-                    metrics.errors_total += value;
+                    self.errors_total += value;
                 }
             }
-            "vector_component_discarded_events_total" => {
-                metrics.discarded_events_total += value;
-            }
+            "vector_component_discarded_events_total" => self.discarded_events_total += value,
             "vector_uptime_seconds" => {
-                metrics.uptime_seconds = Some(metrics.uptime_seconds.unwrap_or(0.0).max(value));
+                self.uptime_seconds = Some(self.uptime_seconds.unwrap_or(0.0).max(value));
             }
             _ => {}
         }
     }
-    Ok(metrics)
+}
+
+/// One metric event as Vector's `json` codec writes it.
+#[derive(Debug, Deserialize)]
+struct Event {
+    name: String,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
+    #[serde(default)]
+    counter: Option<Sample>,
+    #[serde(default)]
+    gauge: Option<Sample>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Sample {
+    value: f64,
+}
+
+/// The series of the current connection, by name and tags.
+#[derive(Default)]
+struct State {
+    /// The connection whose lines count; lines of any other are ignored.
+    current: u64,
+    /// The last connection accepted.
+    accepted: u64,
+    series: HashMap<String, (String, BTreeMap<String, String>, f64)>,
+    last: Option<Instant>,
+}
+
+impl State {
+    /// Take one line of connection `connection`. Not a metric event: ignored.
+    fn take(&mut self, connection: u64, line: &[u8], now: Instant) {
+        if connection != self.current {
+            return;
+        }
+        let Ok(event) = serde_json::from_slice::<Event>(line) else {
+            return;
+        };
+        let Some(value) = event.counter.or(event.gauge).map(|sample| sample.value) else {
+            return;
+        };
+        let name = match &event.namespace {
+            Some(namespace) => format!("{namespace}_{}", event.name),
+            None => event.name.clone(),
+        };
+        let key = format!("{name}{:?}", event.tags);
+        self.series.insert(key, (name, event.tags, value));
+        self.last = Some(now);
+    }
+
+    fn reading(&self, fresh: Duration, now: Instant) -> Result<VectorMetrics, String> {
+        match self.last {
+            Some(last) if now.duration_since(last) <= fresh => {}
+            Some(last) => {
+                return Err(format!(
+                    "Vector has sent no metrics for {} s",
+                    now.duration_since(last).as_secs()
+                ))
+            }
+            None => return Err("Vector has sent no metrics".into()),
+        }
+        let mut metrics = VectorMetrics::default();
+        for (name, tags, value) in self.series.values() {
+            metrics.add(name, |key| tags.get(key).cloned(), *value);
+        }
+        Ok(metrics)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use socket::SocketMetrics;
+
+#[cfg(target_os = "linux")]
+mod socket {
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{MetricsSource, State, VectorMetrics, SCRAPE_INTERVAL_SECS};
+
+    /// The longest line read; a longer one closes the connection.
+    const MAX_LINE: u64 = 64 * 1024;
+    /// Connections read at once (Vector keeps one).
+    const MAX_CONNECTIONS: usize = 4;
+
+    /// The helper's end of the metrics socket: a listener thread that keeps the latest value of
+    /// every series Vector sends.
+    pub struct SocketMetrics {
+        pub path: PathBuf,
+        /// A reading is current while the connection sent something within this.
+        pub fresh: Duration,
+        state: Arc<Mutex<State>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    /// The uid of the process at the other end of a unix socket.
+    fn peer_uid(stream: &UnixStream) -> Option<u32> {
+        let mut credentials = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: SO_PEERCRED fills a ucred of the length given.
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut credentials as *mut libc::ucred).cast(),
+                &mut length,
+            )
+        };
+        (result == 0).then_some(credentials.uid)
+    }
+
+    impl SocketMetrics {
+        /// Listen on `path`, replacing a socket left there (the folder is root's: nobody else can
+        /// have put anything there). `group`: the socket's group (Vector's), mode 0660; without
+        /// it 0600. `peer`: the only uid whose connection is read (Vector's user); `None` reads
+        /// any (the tests, where Vector runs as the test).
+        pub fn listen(path: &Path, group: Option<u32>, peer: Option<u32>) -> Result<Self, String> {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_socket() => {
+                    std::fs::remove_file(path)
+                        .map_err(|error| format!("cannot remove {}: {error}", path.display()))?;
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "{} is there and is not a socket: not replaced",
+                        path.display()
+                    ))
+                }
+                Err(_) => {}
+            }
+            let listener = UnixListener::bind(path)
+                .map_err(|error| format!("cannot listen on {}: {error}", path.display()))?;
+            if let Some(group) = group {
+                std::os::unix::fs::chown(path, None, Some(group))
+                    .map_err(|error| format!("cannot chown {}: {error}", path.display()))?;
+            }
+            let mode = if group.is_some() { 0o660 } else { 0o600 };
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .map_err(|error| format!("cannot chmod {}: {error}", path.display()))?;
+            let state = Arc::new(Mutex::new(State::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let readers = Arc::new(AtomicUsize::new(0));
+            {
+                let state = Arc::clone(&state);
+                let stop = Arc::clone(&stop);
+                thread::Builder::new()
+                    .name("metrics-listener".into())
+                    .spawn(move || {
+                        for stream in listener.incoming() {
+                            if stop.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let Ok(stream) = stream else {
+                                // Out of descriptors, say: do not spin.
+                                thread::sleep(Duration::from_millis(100));
+                                continue;
+                            };
+                            if peer.is_some() && peer_uid(&stream) != peer {
+                                continue;
+                            }
+                            if readers.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                                continue;
+                            }
+                            let connection = {
+                                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                                state.accepted += 1;
+                                state.current = state.accepted;
+                                state.series.clear();
+                                state.last = None;
+                                state.current
+                            };
+                            readers.fetch_add(1, Ordering::SeqCst);
+                            let reader_state = Arc::clone(&state);
+                            let reader_count = Arc::clone(&readers);
+                            let spawned = thread::Builder::new()
+                                .name("metrics-reader".into())
+                                .spawn(move || {
+                                    read_connection(stream, connection, &reader_state);
+                                    reader_count.fetch_sub(1, Ordering::SeqCst);
+                                });
+                            if spawned.is_err() {
+                                // The stream went with the closure: closed, not read.
+                                readers.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                    })
+                    .map_err(|error| format!("cannot start the metrics listener: {error}"))?;
+            }
+            Ok(SocketMetrics {
+                path: path.to_path_buf(),
+                fresh: Duration::from_secs(5 * SCRAPE_INTERVAL_SECS),
+                state,
+                stop,
+            })
+        }
+    }
+
+    /// Read lines until the connection ends; then, if it is still the current one, no reading
+    /// is left.
+    fn read_connection(stream: UnixStream, connection: u64, state: &Mutex<State>) {
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if line.last() != Some(&b'\n') => break,
+                Ok(_) => {
+                    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.take(connection, &line, Instant::now());
+                }
+            }
+        }
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.current == connection {
+            state.series.clear();
+            state.last = None;
+        }
+    }
+
+    impl MetricsSource for SocketMetrics {
+        fn scrape(&self) -> Result<VectorMetrics, String> {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.reading(self.fresh, Instant::now())
+        }
+
+        fn forget(&self) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Lines of the connection open now (the old Vector's) no longer count.
+            state.current = u64::MAX;
+            state.series.clear();
+            state.last = None;
+        }
+    }
+
+    impl Drop for SocketMetrics {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // Wake the listener so it sees the flag.
+            let _ = UnixStream::connect(&self.path);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn line(name: &str, tags: &str, kind: &str, value: f64) -> Vec<u8> {
+        format!(r#"{{"name":"{name}","namespace":"vector","tags":{tags},"timestamp":"2026-12-05T07:30:28Z","kind":"absolute","{kind}":{{"value":{value}}}}}"#).into_bytes()
+    }
+
+    /// The latest value of each series counts once, as Vector 0.63's json codec writes them.
     #[test]
     fn the_counters_the_helper_needs_are_summed() {
-        let text = "\
-# HELP vector_reloaded_total reloaded_total
-# TYPE vector_reloaded_total counter
-vector_reloaded_total{host=\"h\"} 2 1764900000000
-# TYPE vector_component_errors_total counter
-vector_component_errors_total{error_code=\"config_load\",error_type=\"configuration_failed\",host=\"h\",stage=\"processing\"} 1 1764900000000
-vector_component_errors_total{component_id=\"class_short\",component_kind=\"sink\",error_type=\"request_failed\",host=\"h\",stage=\"sending\"} 5 1764900000000
-# TYPE vector_component_discarded_events_total counter
-vector_component_discarded_events_total{component_id=\"app\",host=\"h\",intentional=\"false\"} 3 1764900000000
-# TYPE vector_uptime_seconds gauge
-vector_uptime_seconds{host=\"h\"} 42.5 1764900000000
-# TYPE vector_other gauge
-vector_other 7
-# TYPE vector_http_client_errors_total counter
-vector_http_client_errors_total{component_id=\"class_short\",error_kind=\"HTTP request failed: client error (Connect)\",host=\"h\"} 4 1764900000000
-# TYPE vector_http_client_responses_total counter
-vector_http_client_responses_total{component_id=\"class_short\",host=\"h\",status=\"200\"} 100 1764900000000
-vector_http_client_responses_total{component_id=\"class_short\",host=\"h\",status=\"401\"} 2 1764900000000
-vector_http_client_responses_total{component_id=\"class_short\",host=\"h\",status=\"502\"} 3 1764900000000
-";
+        let now = Instant::now();
+        let mut state = State {
+            current: 1,
+            accepted: 1,
+            ..State::default()
+        };
+        for (name, tags, kind, value) in [
+            ("reloaded_total", r#"{"host":"h"}"#, "counter", 1.0),
+            ("reloaded_total", r#"{"host":"h"}"#, "counter", 2.0),
+            (
+                "component_errors_total",
+                r#"{"error_code":"config_load","host":"h"}"#,
+                "counter",
+                1.0,
+            ),
+            (
+                "component_errors_total",
+                r#"{"component_id":"class_short","error_type":"request_failed"}"#,
+                "counter",
+                5.0,
+            ),
+            (
+                "component_discarded_events_total",
+                r#"{"component_id":"app"}"#,
+                "counter",
+                3.0,
+            ),
+            ("uptime_seconds", r#"{"host":"h"}"#, "gauge", 42.5),
+            ("other", r#"{}"#, "gauge", 7.0),
+            (
+                "http_client_errors_total",
+                r#"{"component_id":"class_short"}"#,
+                "counter",
+                4.0,
+            ),
+            (
+                "http_client_responses_total",
+                r#"{"status":"200"}"#,
+                "counter",
+                100.0,
+            ),
+            (
+                "http_client_responses_total",
+                r#"{"status":"401"}"#,
+                "counter",
+                2.0,
+            ),
+            (
+                "http_client_responses_total",
+                r#"{"status":"502"}"#,
+                "counter",
+                3.0,
+            ),
+        ] {
+            state.take(1, &line(name, tags, kind, value), now);
+        }
+        state.take(1, b"not json\n", now);
+        state.take(
+            2,
+            &line("reloaded_total", r#"{"host":"x"}"#, "counter", 9.0),
+            now,
+        );
         assert_eq!(
-            parse(text).unwrap(),
+            state.reading(Duration::from_secs(10), now).unwrap(),
             VectorMetrics {
                 reloaded_total: 2.0,
                 reload_errors_total: 1.0,
@@ -236,35 +432,74 @@ vector_http_client_responses_total{component_id=\"class_short\",host=\"h\",statu
                 uptime_seconds: Some(42.5),
             }
         );
-        assert_eq!(parse("").unwrap(), VectorMetrics::default());
+        assert!(state
+            .reading(Duration::from_secs(10), now + Duration::from_secs(11))
+            .unwrap_err()
+            .contains("no metrics for 11 s"));
+        assert!(State::default()
+            .reading(Duration::from_secs(10), now)
+            .is_err());
     }
 
-    /// A listener of this process passes for this process and for no other; a squatter's
-    /// listener is never sent a request.
+    /// Vector's lines arrive over the socket; a connection from a user that is not Vector's is
+    /// never read; after `forget` the old connection no longer counts, and when a connection ends
+    /// nothing is left of it. No TCP port is involved, so nothing can be squatted.
     #[cfg(target_os = "linux")]
     #[test]
-    fn only_the_owners_listener_is_scraped() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let proc_root = std::path::Path::new("/proc");
-        check_listener_owner(proc_root, port, std::process::id()).unwrap();
-        let error = check_listener_owner(proc_root, port, 1).unwrap_err();
-        assert!(error.contains("not Vector's"), "{error}");
-        let squatted = HttpMetrics {
-            address: format!("127.0.0.1:{port}"),
-            timeout_secs: 1,
-            owner: Some(Box::new(|| Ok(1))),
+    fn metrics_come_over_the_socket_from_vectors_user_only() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let dir = std::env::temp_dir().join(format!("hsm-metrics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wait = |metrics: &SocketMetrics, ok: bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while metrics.scrape().is_ok() != ok && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            metrics.scrape()
         };
-        assert!(squatted.scrape().unwrap_err().contains("not Vector's"));
-        drop(listener);
-        assert!(check_listener_owner(proc_root, port, std::process::id())
-            .unwrap_err()
-            .contains("nothing listens"));
-    }
+        // SAFETY: getuid has no failure mode.
+        let me = unsafe { libc::getuid() };
+        let path = dir.join("metrics.sock");
+        // A stale socket is replaced.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let metrics = SocketMetrics::listen(&path, None, Some(me)).unwrap();
+        assert!(metrics.scrape().is_err());
+        let mut vector = UnixStream::connect(&path).unwrap();
+        let mut sent = line("reloaded_total", r#"{"host":"h"}"#, "counter", 3.0);
+        sent.push(b'\n');
+        vector.write_all(&sent).unwrap();
+        assert_eq!(wait(&metrics, true).unwrap().reloaded_total, 3.0);
+        metrics.forget();
+        assert!(metrics.scrape().is_err());
+        vector.write_all(&sent).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            metrics.scrape().is_err(),
+            "the old connection counted after forget"
+        );
+        let mut restarted = UnixStream::connect(&path).unwrap();
+        restarted.write_all(&sent).unwrap();
+        assert_eq!(wait(&metrics, true).unwrap().reloaded_total, 3.0);
+        drop(restarted);
+        assert!(
+            wait(&metrics, false).is_err(),
+            "a closed connection left a reading"
+        );
+        drop(metrics);
 
-    #[test]
-    fn the_metrics_port_is_not_vectors_default() {
-        assert!(!DEFAULT_ADDRESS.ends_with(&format!(":{VECTOR_DEFAULT_PORT}")));
-        assert!(DEFAULT_ADDRESS.starts_with("127.0.0.1:"));
+        // Only Vector's user is read.
+        let strict = SocketMetrics::listen(&path, None, Some(me.wrapping_add(1))).unwrap();
+        let mut other = UnixStream::connect(&path).unwrap();
+        let _ = other.write_all(&sent);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(strict.scrape().is_err(), "another user's metrics were read");
+        drop(strict);
+        // Something that is not a socket is never replaced.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"x").unwrap();
+        assert!(SocketMetrics::listen(&path, None, None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

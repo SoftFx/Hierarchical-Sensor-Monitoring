@@ -22,11 +22,18 @@
 # the local policy does not allow before `vector validate` ever sees it. It reads the file only
 # when it is a regular file owned by root or hsm-probe with no group or other access.
 # POLICY. /etc/hsm-linux-probe/logs-policy.json (root, 0644; the package seeds it): the log store
-# hosts Vector may post to, the folders it may read and the folders where delivered files may be
-# deleted. The server's configuration can only narrow it. The deletion folders are also the only
-# places this unit may write: postinst turns them into hsm-linux-probe-logs.service.d/policy.conf
-# (`hsm-linux-probe-logs --write-unit-drop-in`); after editing the policy run that again and
-# `systemctl daemon-reload`.
+# hosts Vector may post to, the folders it may read, the journal units and container name
+# prefixes it may read, and the folders where delivered files may be deleted. The server's
+# configuration can only narrow it. postinst turns it into two drop-ins
+# (`hsm-linux-probe-logs --write-unit-drop-ins`): hsm-linux-probe-logs.service.d/policy.conf,
+# the deletion folders as the only places this unit may write, and hsm-vector.service.d/policy.conf,
+# the only log folders (and the journal, the Docker socket) Vector's unit sees. After editing the
+# policy run that again, `systemctl daemon-reload` and
+# `systemctl try-restart hsm-linux-probe-logs hsm-vector`; until then the helper reports the
+# drop-ins as out of date.
+# METRICS. Vector sends its internal metrics to /var/lib/hsm-vector/metrics.sock (this unit's unix
+# socket, root:hsm-vector 0660; only connections from hsm-vector's uid are read): how a reload is
+# confirmed. No TCP port, so no local user can take it first.
 # OUTPUT. /run/hsm-linux-probe-logs/status.json (root:hsm-probe 0640): Vector's state, the
 # undelivered lag, the applied version and the state of each source; the probe posts it as the
 # `Product logs/...` sensors.
@@ -60,9 +67,10 @@ RuntimeDirectoryMode=0750
 UMask=0027
 
 # CAP_DAC_READ_SEARCH: read every log file and Vector's data directory. CAP_SYS_PTRACE: the
-# /proc/<pid>/fd and fdinfo of other users' processes (the write-mode check, and the owner of the
-# metrics listener); the ptrace() call itself is filtered out below. CAP_DAC_OVERRIDE and
-# CAP_FOWNER: rename and unlink a delivered file in another user's folder or a sticky one.
+# /proc/<pid>/fd links and fdinfo of other users' processes (the write-mode check of the deletion
+# rule); the kernel gates both on ptrace access, which CAP_DAC_READ_SEARCH does not give (tried:
+# without CAP_SYS_PTRACE, uid 0 gets EACCES on another user's fd links and fdinfo). CAP_DAC_OVERRIDE
+# and CAP_FOWNER: rename and unlink a delivered file in another user's folder or a sticky one.
 # CAP_CHOWN: give Vector's group its configuration and Vector its data folder. CAP_SETUID and
 # CAP_SETGID: run `vector validate` as hsm-vector. CAP_KILL: end a validate that ran too long.
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_PTRACE CAP_CHOWN CAP_SETUID CAP_SETGID CAP_KILL
@@ -71,9 +79,13 @@ NoNewPrivileges=yes
 ProtectProc=default
 
 # --- Hardening ----------------------------------------------------------------------------------
+# What this does and does not do. The helper is root-equivalent and the settings below limit the
+# damage of its own mistakes, not of a helper under an attacker's control: as uid 0 with AF_UNIX it
+# can still ask systemd over D-Bus to start or change any unit, and CAP_SYS_PTRACE lets it write
+# another process's memory through /proc/<pid>/mem even with the ptrace() call filtered out. Its
+# defence is its input: a structured handover it renders itself under a root-owned policy.
 # Read-only everywhere but /var/lib/hsm-vector (the package creates it), its RuntimeDirectory= and
-# the deletion folders of the policy (ReadWritePaths= in the policy.conf drop-in postinst writes):
-# a helper made to misbehave can write nowhere else.
+# the deletion folders of the policy (ReadWritePaths= in the policy.conf drop-in postinst writes).
 ProtectSystem=strict
 ReadWritePaths=/var/lib/hsm-vector
 ProtectHome=read-only
@@ -95,10 +107,10 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~ptrace process_vm_readv process_vm_writev
 SystemCallErrorNumber=EPERM
-# systemctl talks to systemd over a unix socket; Vector's metrics are read on 127.0.0.1 only.
-RestrictAddressFamilies=AF_UNIX AF_INET
+# systemctl talks to systemd, and Vector to the helper, over unix sockets; `vector validate
+# --no-environment` runs no health check. No IP at all.
+RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
-IPAddressAllow=localhost
 # `vector validate` runs as a child (up to ~230 MiB on a large configuration).
 MemoryMax=512M
 CPUQuota=50%

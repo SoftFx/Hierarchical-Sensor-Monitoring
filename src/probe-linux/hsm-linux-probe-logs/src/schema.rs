@@ -40,9 +40,14 @@ use crate::policy::{is_plain_absolute, Policy};
 /// VRL functions a rule may not call: they reach the network (`http_request`, `dns_lookup`,
 /// `reverse_dns`), read the environment (`get_env_var`), read or change secrets (`get_secret`,
 /// `set_secret`, `remove_secret`), read files named by an argument (`validate_json_schema`,
-/// `parse_proto`, `encode_proto`, `parse_etld`, `parse_groks`), read enrichment tables, or read
-/// Vector's own metrics. From the function list of VRL as bundled with Vector 0.63.
+/// `parse_proto`, `encode_proto`, `parse_etld`, `parse_groks`), read enrichment tables, read
+/// Vector's own metrics, or write event contents to Vector's own log, i.e. the journal (`log`, and
+/// the messages of `assert` and `assert_eq`). From the function list of VRL as bundled with Vector
+/// 0.63.
 pub const DENIED_VRL_FUNCTIONS: &[&str] = &[
+    "log",
+    "assert",
+    "assert_eq",
     "http_request",
     "dns_lookup",
     "reverse_dns",
@@ -251,10 +256,18 @@ fn secret_reference() -> &'static Regex {
     regex(&CELL, r"^SECRET\[store\.[A-Za-z0-9_.-]{1,128}\]$")
 }
 
+/// A call of a denied function: its name, then `(`, with an optional `!` and any spaces, line
+/// breaks or comments between (VRL's lexer skips them). A field or a string of the same name
+/// (`.log`, `"log"`) is not a call.
 fn denied_vrl() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(&format!(r"\b({})\b", DENIED_VRL_FUNCTIONS.join("|"))).expect("a valid pattern")
+        let gap = r"(?:\s|#[^\n]*(?:\n|$))*";
+        Regex::new(&format!(
+            r"\b({})\b{gap}!?{gap}\(",
+            DENIED_VRL_FUNCTIONS.join("|")
+        ))
+        .expect("a valid pattern")
     })
 }
 
@@ -313,10 +326,10 @@ pub fn check_vrl(what: &str, text: &str) -> Result<(), String> {
     if text.contains("SECRET[") {
         return Err(format!("{what}: SECRET[ is allowed in auth only"));
     }
-    if let Some(found) = denied_vrl().find(text) {
+    if let Some(found) = denied_vrl().captures(text) {
         return Err(format!(
             "{what}: the VRL function {} is not allowed",
-            found.as_str()
+            &found[1]
         ));
     }
     Ok(())
@@ -352,12 +365,22 @@ fn check_inputs(what: &str, inputs: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// An absolute pattern with no `.`, `..` or empty part.
+/// An absolute pattern with no `.`, `..` or empty part, and no part the glob could match against
+/// `.` or `..`: the glob Vector uses (the `glob` crate) adds both to the candidates of a part
+/// that starts with a literal dot, so `/var/log/hsm/.*/.*/.*/etc/x` reads `/etc/x`.
 fn check_pattern(what: &str, pattern: &str) -> Result<(), String> {
     plain(what, pattern, 4096)?;
     if !is_plain_absolute(Path::new(pattern)) || pattern.ends_with('/') {
         return Err(format!(
             "{what} '{pattern}' is not an absolute pattern without '.' or '..'"
+        ));
+    }
+    if pattern
+        .split('/')
+        .any(|part| part.starts_with('.') && part.contains(['*', '?', '[', '{']))
+    {
+        return Err(format!(
+            "{what} '{pattern}': a part starting with '.' may not have a wildcard (it would match '..')"
         ));
     }
     Ok(())
@@ -478,8 +501,24 @@ impl FileSpec {
                             return Err(format!("{what}: '{unit}' is not a unit name"));
                         }
                     }
+                    for unit in &journald.include_units {
+                        policy
+                            .check_journald_unit(unit)
+                            .map_err(|error| format!("{what}: {error}"))?;
+                    }
                 }
                 SourceSpec::DockerLogs(docker) => {
+                    if docker.include_containers.is_empty() {
+                        return Err(format!(
+                            "{what}: includeContainers is empty (every container is not shipped; containers of {} says which may be)",
+                            crate::policy::DEFAULT_PATH
+                        ));
+                    }
+                    for filter in &docker.include_containers {
+                        policy
+                            .check_container(filter)
+                            .map_err(|error| format!("{what}: {error}"))?;
+                    }
                     for filter in docker
                         .include_containers
                         .iter()
@@ -704,12 +743,37 @@ pub fn check_rendered(text: &str, policy: &Policy) -> Result<(), String> {
                     .flatten()
                 {
                     let pattern = pattern.as_str().ok_or("an include that is not text")?;
+                    check_pattern(&format!("source '{id}': include"), pattern)?;
                     policy
                         .check_read(Path::new(pattern_folder(pattern)))
                         .map_err(|error| format!("source '{id}': {error}"))?;
                 }
             }
-            Some("journald" | "docker_logs") => {}
+            Some(kind @ ("journald" | "docker_logs")) => {
+                let key = if kind == "journald" {
+                    "include_units"
+                } else {
+                    "include_containers"
+                };
+                let names: Vec<&str> = source
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if names.is_empty() {
+                    return Err(format!("source '{id}': no {key}"));
+                }
+                for name in names {
+                    if kind == "journald" {
+                        policy.check_journald_unit(name)
+                    } else {
+                        policy.check_container(name)
+                    }
+                    .map_err(|error| format!("source '{id}': {error}"))?;
+                }
+            }
             other => return Err(format!("source '{id}': type {other:?} is not allowed")),
         }
     }
@@ -740,7 +804,11 @@ mod tests {
     use super::*;
 
     fn policy() -> Policy {
-        Policy::parse(r#"{"sinkHosts": ["logs.example.com"]}"#).unwrap()
+        Policy::parse(
+            r#"{"sinkHosts": ["logs.example.com"], "journaldUnits": ["nginx.service", "app-*.service"],
+                "containers": ["app-"]}"#,
+        )
+        .unwrap()
     }
 
     fn standard() -> Value {
@@ -1065,6 +1133,100 @@ mod tests {
                 "console http sink",
                 Box::new(|v| v["sinks"]["class_short"]["type"] = json!("socket")),
             ),
+            // The glob Vector uses matches `.` and `..` for a part that starts with a literal dot
+            // and has a wildcard: `/var/log/hsm/.*/.*/.*/etc/x` reads /etc (review 2, item 1).
+            (
+                "dot-star parts",
+                Box::new(|v| {
+                    v["sources"]["app"]["include"] =
+                        json!(["/var/log/hsm/.*/.*/.*/etc/topsecret.txt"])
+                }),
+            ),
+            (
+                "dot-question part",
+                Box::new(|v| v["sources"]["app"]["include"] = json!(["/var/log/hsm/app/.?/x.log"])),
+            ),
+            (
+                "dot-class part",
+                Box::new(|v| {
+                    v["sources"]["app"]["include"] = json!(["/var/log/hsm/app/.[.a]/x.log"])
+                }),
+            ),
+            (
+                "dot-brace part",
+                Box::new(|v| v["sources"]["app"]["include"] = json!(["/var/log/hsm/.{a,.}/x.log"])),
+            ),
+            (
+                "dot-star last part",
+                Box::new(|v| v["sources"]["app"]["include"] = json!(["/var/log/hsm/app/.*"])),
+            ),
+            (
+                "dot-star exclude",
+                Box::new(|v| v["sources"]["app"]["exclude"] = json!(["/var/log/hsm/.*/x.log"])),
+            ),
+            (
+                "dot-dot part",
+                Box::new(|v| v["sources"]["app"]["include"] = json!(["/var/log/hsm/../../etc/x"])),
+            ),
+            (
+                "dot part",
+                Box::new(|v| v["sources"]["app"]["include"] = json!(["/var/log/hsm/./x.log"])),
+            ),
+            // Journal units and containers only as the policy allows (review 2, item 3).
+            (
+                "journald unit outside the policy",
+                Box::new(|v| v["sources"]["web"]["includeUnits"] = json!(["ssh.service"])),
+            ),
+            (
+                "journald unit without suffix outside the policy",
+                Box::new(|v| v["sources"]["web"]["includeUnits"] = json!(["ssh"])),
+            ),
+            (
+                "journald session scope",
+                Box::new(|v| v["sources"]["web"]["includeUnits"] = json!(["session-1.scope"])),
+            ),
+            (
+                "journald unit with a wildcard",
+                Box::new(|v| v["sources"]["web"]["includeUnits"] = json!(["app-*.service"])),
+            ),
+            (
+                "all containers",
+                Box::new(|v| v["sources"]["ctr"]["includeContainers"] = json!([])),
+            ),
+            (
+                "container outside the policy",
+                Box::new(|v| v["sources"]["ctr"]["includeContainers"] = json!(["db-"])),
+            ),
+            (
+                "container prefix wider than the policy",
+                Box::new(|v| v["sources"]["ctr"]["includeContainers"] = json!(["app"])),
+            ),
+            (
+                "container filter that also matches container ids",
+                Box::new(|v| v["sources"]["ctr"]["includeContainers"] = json!(["app-", "abc123"])),
+            ),
+            // VRL that writes event contents elsewhere (review 2, item 5).
+            (
+                "log",
+                Box::new(|v| {
+                    v["transforms"]["mask_app"]["source"] =
+                        json!("log(\"LEAKED: \" + string!(.message), level: \"error\")")
+                }),
+            ),
+            (
+                "assert",
+                Box::new(|v| {
+                    v["transforms"]["mask_app"]["source"] =
+                        json!("assert!(false, string!(.message))")
+                }),
+            ),
+            (
+                "assert_eq",
+                Box::new(|v| {
+                    v["transforms"]["keep"]["condition"] =
+                        json!("assert_eq!(.message, 1, message: string!(.message))")
+                }),
+            ),
         ];
         for (name, change) in cases {
             let mut spec = standard();
@@ -1078,12 +1240,73 @@ mod tests {
         assert!(render(&json!({}), &policy()).is_err());
     }
 
+    /// What the policy allows passes: a literal hidden file name, units its patterns cover (Vector
+    /// adds `.service` to a name without a dot), containers under its prefixes.
+    #[test]
+    fn the_policy_allows_journal_units_and_containers_it_names() {
+        let mut spec = standard();
+        spec["sources"]["app"]["include"] = json!(["/var/log/hsm/app/.hidden.log"]);
+        spec["sources"]["web"]["includeUnits"] = json!(["nginx", "app-web.service"]);
+        spec["sources"]["ctr"]["includeContainers"] = json!(["app-web", "app-"]);
+        spec["sources"]["ctr"]["excludeContainers"] = json!(["anything"]);
+        render(&spec, &policy()).unwrap();
+        // The defaults allow neither.
+        let defaults = Policy::parse(r#"{"sinkHosts": ["logs.example.com"]}"#).unwrap();
+        let mut no_containers = standard();
+        no_containers["sources"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ctr");
+        no_containers["sinks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("class_containers");
+        let error = render(&no_containers, &defaults).unwrap_err();
+        assert!(error.contains("journaldUnits"), "{error}");
+        let mut no_journal = standard();
+        no_journal["sources"].as_object_mut().unwrap().remove("web");
+        no_journal["transforms"]
+            .as_object_mut()
+            .unwrap()
+            .remove("keep");
+        no_journal["sinks"]["class_short"]["inputs"] = json!(["route_app.short"]);
+        let error = render(&no_journal, &defaults).unwrap_err();
+        assert!(error.contains("containers of"), "{error}");
+    }
+
+    #[test]
+    fn a_narrowed_policy_refuses_journal_units_and_containers_in_effect() {
+        let text = render(&standard(), &policy()).unwrap();
+        for narrowed in [
+            r#"{"sinkHosts": ["logs.example.com"], "containers": ["app-"]}"#,
+            r#"{"sinkHosts": ["logs.example.com"], "journaldUnits": ["nginx.service"]}"#,
+            r#"{"sinkHosts": ["logs.example.com"], "journaldUnits": ["nginx.service"], "containers": ["app-web"]}"#,
+        ] {
+            let narrowed = Policy::parse(narrowed).unwrap();
+            assert!(check_rendered(&text, &narrowed).is_err(), "{narrowed:?}");
+        }
+    }
+
     #[test]
     fn a_word_that_contains_a_denied_name_is_not_a_call() {
         check_vrl("x", ".my_http_request_count = 1").unwrap();
         check_vrl("x", ".x = \"dns_lookup_done\"").unwrap();
         assert!(check_vrl("x", ".x = dns_lookup (\"a\")").is_err());
-        assert!(check_vrl("x", "# get_env_var\n.").is_err());
+        // A name that is not called: a field, a string, a comment.
+        check_vrl("x", "# get_env_var\n.").unwrap();
+        check_vrl("x", ".log = \"audit\"\nif .log == \"x\" { .a = 1 }").unwrap();
+        check_vrl("x", "exists(.log)").unwrap();
+        // Any spelling of a call: `!`, spaces, line breaks and comments before the parenthesis.
+        for call in [
+            "log(.message)",
+            "log!(.message)",
+            "log ! (.message)",
+            "log\n(.message)",
+            "log # a comment\n(.message)",
+            ".a = assert_eq!(1, 1)",
+        ] {
+            assert!(check_vrl("x", call).is_err(), "{call}");
+        }
     }
 
     #[test]

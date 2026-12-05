@@ -30,7 +30,19 @@
 # also passed to the journalctl it runs); the bounding set holds nothing else, so it cannot change
 # ownership, load modules or trace processes. The Docker socket only where the operator allowed
 # the agent Docker access: docker-access.sh then writes a SupplementaryGroups=docker drop-in for
-# this unit too (hsm-vector.service.d/docker.conf).
+# this unit too (hsm-vector.service.d/docker.conf). The docker group is root-equivalent (whoever
+# writes to the socket can start a privileged container), so a Vector with it is as trusted as
+# root; the socket is in its view only where the policy names container prefixes (below).
+#
+# WHAT IT SEES. CAP_DAC_READ_SEARCH reads any file Vector can reach, so what it can reach is cut
+# down to what it needs: the unit starts from an empty read-only root (TemporaryFileSystem=/:ro)
+# and binds in only the paths below, and the drop-in hsm-vector.service.d/policy.conf, written by
+# `hsm-linux-probe-logs --write-unit-drop-ins` from /etc/hsm-linux-probe/logs-policy.json, binds
+# the policy's readRoots, the journal (only when journaldUnits names a unit) and the Docker socket
+# (only when containers names a prefix). A link a local user plants under a log folder, to
+# /root/... or /etc/shadow, or a folder link matched by a wildcard, then resolves inside this view
+# and finds nothing; /etc/ssl/private, /etc/hsm-linux-probe, /var/lib/hsm-linux-probe and /home
+# are not there at all. Without the policy drop-in Vector sees no log folder.
 
 [Unit]
 Description=HSM log shipper (Vector, managed by the HSM Linux probe)
@@ -69,10 +81,19 @@ UMask=0077
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 AmbientCapabilities=CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
-# Read-only everywhere but StateDirectory=. Log folders under /home are read too (where the
-# policy's readRoots allow them).
-ProtectSystem=strict
-ProtectHome=read-only
+# The view of the host (see WHAT IT SEES above). ProtectSystem= and ProtectHome= stay off: with
+# them systemd 257 ignores TemporaryFileSystem=/, and the empty root is stricter than both.
+TemporaryFileSystem=/:ro
+# Programs and libraries (Vector is static; journalctl is not).
+BindReadOnlyPaths=/usr -/lib -/lib64 -/bin -/sbin
+# CA certificates (not /etc/ssl: /etc/ssl/private stays out), name resolution, time zone, users.
+BindReadOnlyPaths=-/etc/ssl/certs -/etc/resolv.conf -/etc/nsswitch.conf -/etc/hosts -/etc/localtime -/etc/ld.so.cache -/etc/passwd -/etc/group
+# Its configuration and logins (read-only; the folder is root:hsm-vector 0750), the helper's
+# metrics socket, and its own data folder, the one place it writes.
+BindReadOnlyPaths=/var/lib/hsm-vector
+BindPaths=/var/lib/hsm-vector/data
+ProtectSystem=no
+ProtectHome=no
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -86,8 +107,8 @@ RestrictSUIDSGID=yes
 RestrictRealtime=yes
 RestrictNamespaces=yes
 LockPersonality=yes
-# Outbound HTTPS to the log store, the Docker socket, journalctl's pipe, the metrics listener on
-# loopback. (No MemoryDenyWriteExecute and no SystemCallFilter yet: neither has been run against
+# Outbound HTTPS to the log store, the Docker socket, journalctl's pipe, the helper's metrics
+# socket. (No MemoryDenyWriteExecute and no SystemCallFilter yet: neither has been run against
 # Vector; the field run of #2040 decides.)
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native

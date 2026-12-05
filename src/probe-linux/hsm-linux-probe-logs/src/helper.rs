@@ -29,6 +29,9 @@ pub struct Settings {
     pub policy: PathBuf,
     /// Who may own it: root and the probe's user.
     pub owners: Vec<u32>,
+    /// The systemd unit folder holding the drop-ins made from the policy
+    /// ([`Policy::unit_drop_ins`]), reported when they no longer match it; `None` checks nothing.
+    pub unit_folder: Option<PathBuf>,
     /// How often the deletion rule runs.
     pub deletion_period: Duration,
     /// How often a configuration that was not fully applied is tried again.
@@ -131,6 +134,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                 None
             }
         };
+        if let (Some(policy), Some(folder)) = (&policy, &self.settings.unit_folder) {
+            status.problems.extend(policy.stale_drop_ins(folder));
+        }
 
         // 1. The configuration.
         match (
@@ -185,7 +191,12 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                 Vec::new()
             }
         };
-        let survey = Survey::take(&sources);
+        // Without a good policy no root is known: nothing is surveyed.
+        let read_roots = policy
+            .as_ref()
+            .map(|policy| policy.read_roots.clone())
+            .unwrap_or_default();
+        let survey = Survey::take(&sources, &read_roots);
         status.lag = self.lag.update(&survey.undelivered(), mono);
 
         // 3. Deletion, when due.
