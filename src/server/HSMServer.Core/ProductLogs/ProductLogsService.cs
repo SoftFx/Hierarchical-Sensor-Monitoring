@@ -108,7 +108,7 @@ namespace HSMServer.Core.ProductLogs
         /// <summary>Raised after a change of what the transforms are generated from (types, rules, masking of all types).</summary>
         public event Action RulesChanged;
 
-        /// <summary>Raised after a change of what an agent of the product reads (step 5 sends it the new configuration).</summary>
+        /// <summary>Raised after a change of what an agent of the product reads (step 3 sends it a new host configuration).</summary>
         public event Action<Guid> SourcesChanged;
 
 

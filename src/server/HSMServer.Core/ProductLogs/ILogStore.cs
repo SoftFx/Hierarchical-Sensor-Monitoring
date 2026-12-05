@@ -65,7 +65,7 @@ namespace HSMServer.Core.ProductLogs
 
 
     /// <summary>
-    /// What the server sends the agent of a product (step 5, #2040): every source in effect for the product, with the
+    /// What the host configuration of a product's agents is composed from (step 3): every source in effect for the product, with the
     /// minimum age before the agent may delete an uploaded file of it (the retention of its log's storage class), and the
     /// ages for the files under the conventional root, by application and log. The revision changes with any of it.
     /// </summary>

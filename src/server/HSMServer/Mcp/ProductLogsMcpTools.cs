@@ -1,0 +1,205 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Security.Claims;
+using HSMServer.Model.ManagementApi.ProductLogs;
+using Microsoft.AspNetCore.Http;
+using ModelContextProtocol.Server;
+
+namespace HSMServer.Mcp
+{
+    /// <summary>
+    /// The product-logs tools of the MCP surface (#2037): a thin rendering of
+    /// <see cref="ProductLogsAdministrationService"/>, the engine the REST controller runs. Administrators only.
+    /// </summary>
+    // HSM configures Vector on the hosts from what these tools set; no log line passes through HSM. Every change is
+    // journaled (kind productLogs). Expected failures surface as tool errors for the agent to correct.
+    [McpServerToolType]
+    public sealed class ProductLogsMcpTools
+    {
+        private const string Admin = " ADMIN tokens only.";
+
+        private readonly ProductLogsAdministrationService _service;
+        private readonly IHttpContextAccessor _http;
+
+
+        public ProductLogsMcpTools(ProductLogsAdministrationService service, IHttpContextAccessor http)
+        {
+            _service = service;
+            _http = http;
+        }
+
+
+        // === A product ===
+
+        [McpServerTool(Name = "get_product_logs", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Gets the log model of a root product: its product type, its log names (its own name first: lines whose name field holds one of them belong to it) and its log sources, own and in effect." + Admin)]
+        public ProductLogsDto GetProductLogs([Description("Root product id.")] Guid productId) =>
+            McpToolErrors.Unwrap(_service.GetProduct(productId, User));
+
+        [McpServerTool(Name = "set_product_log_type", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Sets the product type of a root product: its hosts then read the type's sources and run its masking, parsing and class rules. Empty: no type." + Admin)]
+        public ProductLogsDto SetProductLogType(
+            [Description("Root product id.")] Guid productId,
+            [Description("Product type name (from list_log_product_types); empty for none.")] string productType = null) =>
+            McpToolWriteErrors.Unwrap(_service.SetProductType(productId, new SetProductLogTypeRequestDto { ProductType = productType }, User));
+
+        [McpServerTool(Name = "add_product_log_name", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Adds a log name to a root product: lines stored under that name belong to it (for example the name its logs were stored under before HSM). A name belongs to one product only; a name another product holds is refused." + Admin)]
+        public ProductLogsDto AddProductLogName(
+            [Description("Root product id.")] Guid productId,
+            [Description("The log name.")] string name,
+            [Description("The tenant the lines are in, 'AccountID:ProjectID'; omitted: the tenant of the product's folder.")] string tenant = null) =>
+            McpToolWriteErrors.Unwrap(_service.AddLogName(productId, new AddLogNameRequestDto { Name = name, Tenant = tenant }, User));
+
+        [McpServerTool(Name = "remove_product_log_name", ReadOnly = false, Idempotent = false, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Removes a log name of a root product (in every tenant when no tenant is given). The product's own name cannot be removed." + Admin)]
+        public ProductLogsDto RemoveProductLogName(
+            [Description("Root product id.")] Guid productId,
+            [Description("The log name.")] string name,
+            [Description("Only the entry of this tenant, 'AccountID:ProjectID'.")] string tenant = null) =>
+            McpToolWriteErrors.Unwrap(_service.RemoveLogName(productId, name, tenant, User));
+
+        [McpServerTool(Name = "set_product_log_sources", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Replaces the log sources of a root product: folders (path, include and exclude masks, deleteUploaded), Windows Event Log channels, journal units, containers. Kinds: 'folder', 'windowsEventLog', 'journal', 'containers'. A source with id 'convention:root' or 'convention:containers' changes or switches off a conventional source. A Windows Event Log channel may be in one source only." + Admin)]
+        public ProductLogsDto SetProductLogSources(
+            [Description("The product's own sources, replacing the current ones.")] LogSourceDto[] sources,
+            [Description("Root product id.")] Guid productId,
+            [Description("Ids of the product type's sources this product does not read.")] string[] disabledTypeSourceIds = null) =>
+            McpToolWriteErrors.Unwrap(_service.SetProductSources(productId,
+                new SetProductLogSourcesRequestDto { Sources = sources, DisabledTypeSourceIds = disabledTypeSourceIds }, User));
+
+        [McpServerTool(Name = "get_product_log_host_rules", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Gets the Vector transforms the product's rules make for its hosts (masking first, then parsing, then the class routes) and their revision: what each host configuration of the product carries." + Admin)]
+        public ProductLogHostRulesDto GetProductLogHostRules([Description("Root product id.")] Guid productId) =>
+            McpToolErrors.Unwrap(_service.GetHostRules(productId, User));
+
+
+        // === Names of all products ===
+
+        [McpServerTool(Name = "list_log_names", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Lists every log name and the product it belongs to, including the names deleted products left (orphaned: reserved until released)." + Admin)]
+        public McpLogNamesResult ListLogNames([Description("Only the names deleted products left.")] bool orphaned = false) =>
+            new() { Names = McpToolErrors.Unwrap(_service.GetLogNames(orphaned, User)) };
+
+        [McpServerTool(Name = "release_orphaned_log_names", ReadOnly = false, Idempotent = false, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Releases the log names a deleted product left, so another product may take them." + Admin)]
+        public ReleasedLogNamesDto ReleaseOrphanedLogNames([Description("Id of the deleted product (from list_log_names with orphaned).")] Guid productId) =>
+            McpToolWriteErrors.Unwrap(_service.ReleaseOrphanedNames(productId, User));
+
+        [McpServerTool(Name = "list_store_log_names", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Lists the values of the name field the last hourly listing of the log store found, each with the product it belongs to; attach one that belongs to none with add_product_log_name. Empty while no store is configured." + Admin)]
+        public StoreLogNamesDto ListStoreLogNames() => McpToolErrors.Unwrap(_service.GetStoreNames(User));
+
+
+        // === Masking rules of all types ===
+
+        [McpServerTool(Name = "get_log_masking_rules", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Gets the masking rules of all product types: they run first on every host, before anything leaves it." + Admin)]
+        public LogMaskingRulesDto GetLogMaskingRules() => McpToolErrors.Unwrap(_service.GetMaskingRules(User));
+
+        [McpServerTool(Name = "set_log_masking_rules", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Replaces the masking rules of all product types. Kinds: 'fixTags' (tags: FIX tag numbers whose values are masked), 'jsonKeys' (keys: JSON keys whose string values are masked), 'regex' (pattern and replacement, groups as ${1})." + Admin)]
+        public LogMaskingRulesDto SetLogMaskingRules([Description("The rules, replacing the current ones.")] LogMaskingRuleDto[] rules) =>
+            McpToolWriteErrors.Unwrap(_service.SetMaskingRules(new SetLogMaskingRulesRequestDto { Rules = rules }, User));
+
+
+        // === Product types ===
+
+        [McpServerTool(Name = "list_log_product_types", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Lists the product types with their sources, rules and products." + Admin)]
+        public McpLogProductTypesResult ListLogProductTypes() => new() { Types = McpToolErrors.Unwrap(_service.GetProductTypes(User)) };
+
+        [McpServerTool(Name = "get_log_product_type", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Gets a product type with its sources, rules and products." + Admin)]
+        public LogProductTypeDto GetLogProductType([Description("Product type name.")] string name) =>
+            McpToolErrors.Unwrap(_service.GetProductType(name, User));
+
+        [McpServerTool(Name = "create_log_product_type", ReadOnly = false, Idempotent = false, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Creates a product type: it names the log format of its products and carries their shared sources and rules." + Admin)]
+        public LogProductTypeDto CreateLogProductType(
+            [Description("Name: lower-case letters, digits, '-' and '_', up to 64.")] string name,
+            [Description("What the products of the type are.")] string description = null) =>
+            McpToolWriteErrors.Unwrap(_service.CreateProductType(new CreateLogProductTypeRequestDto { Name = name, Description = description }, User));
+
+        [McpServerTool(Name = "update_log_product_type", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Changes the description of a product type." + Admin)]
+        public LogProductTypeDto UpdateLogProductType(
+            [Description("Product type name.")] string name,
+            [Description("The new description.")] string description) =>
+            McpToolWriteErrors.Unwrap(_service.UpdateProductType(name, new UpdateLogProductTypeRequestDto { Description = description }, User));
+
+        [McpServerTool(Name = "delete_log_product_type", ReadOnly = false, Idempotent = false, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Deletes a product type no product has." + Admin)]
+        public McpLogProductTypeDeleted DeleteLogProductType([Description("Product type name.")] string name)
+        {
+            McpToolWriteErrors.Unwrap(_service.DeleteProductType(name, User));
+
+            return new McpLogProductTypeDeleted { Name = name };
+        }
+
+        [McpServerTool(Name = "set_log_product_type_sources", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Replaces the log sources every product of the type reads (shapes as in set_product_log_sources)." + Admin)]
+        public LogProductTypeDto SetLogProductTypeSources(
+            [Description("Product type name.")] string name,
+            [Description("The type's sources, replacing the current ones.")] LogSourceDto[] sources) =>
+            McpToolWriteErrors.Unwrap(_service.SetProductTypeSources(name, new SetLogProductTypeSourcesRequestDto { Sources = sources }, User));
+
+        [McpServerTool(Name = "set_log_product_type_rules", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Replaces the rules of a product type as a whole. Masking rules as in set_log_masking_rules. A parsing rule has application and log globs (* and ?) and steps: 'parse' (parser 'regex' with named groups, 'json', 'logfmt', 'keyValue'), 'set' (field to value, or from source, or through a table), 'rename' (source to field), 'convert' (field to 'upper', 'lower', 'integer', 'float', 'boolean'), 'timestamp' (source parsed with format into the time), 'drop' (field one of values: the line is not kept). Class routes pick the storage class per application and log; defaultClass for the rest. No rule may write product, product_type, host, application, log, message or another reserved field. A refused set leaves the previous one in force; pass expectedRevision to refuse a change made over a newer set." + Admin)]
+        public LogProductTypeDto SetLogProductTypeRules(
+            [Description("Product type name.")] string name,
+            [Description("Parsing rules.")] LogParsingRuleDto[] parsingRules = null,
+            [Description("Masking rules of this type.")] LogMaskingRuleDto[] maskingRules = null,
+            [Description("Class routes, first match wins.")] LogClassRouteDto[] classRoutes = null,
+            [Description("The storage class of lines no route picks.")] string defaultClass = null,
+            [Description("The revision the rules were read at (from get_log_product_type).")] long? expectedRevision = null) =>
+            McpToolWriteErrors.Unwrap(_service.SetProductTypeRules(name, new SetLogProductTypeRulesRequestDto
+            {
+                ParsingRules = parsingRules,
+                MaskingRules = maskingRules,
+                ClassRoutes = classRoutes,
+                DefaultClass = defaultClass,
+                ExpectedRevision = expectedRevision,
+            }, User));
+
+
+        // === Folder tenants ===
+
+        [McpServerTool(Name = "get_folder_log_tenant", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Gets the log store tenant ('AccountID:ProjectID') of a folder's products." + Admin)]
+        public FolderLogTenantDto GetFolderLogTenant([Description("Folder id.")] Guid folderId) =>
+            McpToolErrors.Unwrap(_service.GetFolderTenant(folderId, User));
+
+        [McpServerTool(Name = "set_folder_log_tenant", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Sets the log store tenant of a folder's products; empty: the shared default. Refused once a product of the folder has logs in use: stored lines cannot move to another tenant." + Admin)]
+        public FolderLogTenantDto SetFolderLogTenant(
+            [Description("Folder id.")] Guid folderId,
+            [Description("'AccountID:ProjectID', or empty for the shared default.")] string tenant = null) =>
+            McpToolWriteErrors.Unwrap(_service.SetFolderTenant(folderId, new SetFolderLogTenantRequestDto { Tenant = tenant }, User));
+
+
+        private ClaimsPrincipal User => McpToolContext.UserOf(_http);
+    }
+
+
+    [Description("The log names and the products they belong to.")]
+    public sealed record McpLogNamesResult
+    {
+        public IReadOnlyList<LogNameListItemDto> Names { get; init; }
+    }
+
+
+    [Description("The product types.")]
+    public sealed record McpLogProductTypesResult
+    {
+        public IReadOnlyList<LogProductTypeDto> Types { get; init; }
+    }
+
+
+    [Description("The product type was deleted.")]
+    public sealed record McpLogProductTypeDeleted
+    {
+        public string Name { get; init; }
+    }
+}

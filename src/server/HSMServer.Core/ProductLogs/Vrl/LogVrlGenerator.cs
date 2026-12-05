@@ -68,7 +68,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
     /// data path, it only writes the configuration the agent delivers. A pure function: the input is passed in, each stage
     /// names its output, and nothing here assumes the ids of the sources or sinks around it.
     ///
-    /// The host configuration runs: the source of a log (step 5, #2040), which stamps the fields that say whose line it
+    /// The host configuration (composed in step 3) runs: the source of a log, which stamps the fields that say whose line it
     /// is (<see cref="ProductLogsValidator.StampedFields"/>); then the stages here, each taking the previous one's output:
     /// masking (snapshot of the stamped fields, then the masking rules of all types and of the line's type), parsing (the
     /// parsing rules of the line's type, then the stamped fields set again from the snapshot), class routes (the storage
