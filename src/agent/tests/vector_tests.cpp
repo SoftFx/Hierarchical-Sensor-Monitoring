@@ -16,6 +16,7 @@
 #include "agent/vector_checkpoints.hpp"
 #include "agent/vector_fingerprint.hpp"
 #include "agent/vector_service.hpp"
+#include "agent/vector_acl.hpp"
 #include "agent/vector_state_acl.hpp"
 
 #include <nlohmann/json.hpp>
@@ -524,6 +525,7 @@ namespace
             state = {};
             state.exists = exists;
             state.running = exists && running;
+            state.current_state = !exists ? 0u : running ? vec::service_state::kRunning : vec::service_state::kStopped;
             state.start_type = start_type;
             state.command_line = exists ? spec.command_line : L"";
             return true;
@@ -654,6 +656,7 @@ namespace
         fs::path bundle;
         FakeScm scm;
         std::vector<fs::path> protected_dirs;
+        std::vector<fs::path> released_dirs;
         std::string refuse_state; // the protect callback refuses the state dir with this reason
         std::unique_ptr<vec::VectorHost> host;
         std::vector<std::string> log;
@@ -672,6 +675,10 @@ namespace
                     return true;
                 e = refuse_state;
                 return false;
+            }, [this](const fs::path& p, std::vector<std::string>& notes, std::string&) {
+                released_dirs.push_back(p);
+                notes.push_back("released");
+                return true;
             } });
         }
         ~Rig()
@@ -733,6 +740,24 @@ namespace
         Check(spec.restart_delays.size() == 3 && spec.restart_delays[0].count() == 5000 && spec.restart_delays[2].count() == 60000,
               "restart on failure: 5 s, 5 s, 60 s");
         Check(spec.reset_period == std::chrono::hours(24), "failure count resets after a day");
+        // Owner decision 2 (2026-12-05), amending ADR-0026 point 18: not LocalSystem.
+        Check(spec.account == L"NT SERVICE\\HsmVector", "the virtual account NT SERVICE\\HsmVector");
+        Check(spec.required_privileges == std::vector<std::wstring>{ L"SeChangeNotifyPrivilege" },
+              "SeChangeNotifyPrivilege is its only privilege");
+        Check(spec.sid_type == vec::ServiceSidType::Unrestricted, "an unrestricted service SID");
+        vec::VectorLayout smoke = layout;
+        smoke.service_name = L"HsmVectorSmoke";
+        smoke.sid_type = vec::ServiceSidType::Restricted;
+        const vec::ServiceSpec other = vec::MakeVectorServiceSpec(smoke);
+        Check(other.name == L"HsmVectorSmoke" && other.account == L"NT SERVICE\\HsmVectorSmoke" &&
+                  other.sid_type == vec::ServiceSidType::Restricted,
+              "the smoke's service: its own name, account and SID type");
+        Check(layout.SharedDir() == fs::path(L"C:\\ProgramData\\HSM\\vector\\shared") &&
+                  layout.MetricsDir() == fs::path(L"C:\\ProgramData\\HSM\\vector\\metrics") &&
+                  layout.HandoverFile() == fs::path(L"C:\\ProgramData\\HSM\\vector\\handover\\host-configuration.json") &&
+                  layout.ProductLogsRoot() == fs::path(L"C:\\ProgramData\\HSM\\logs") &&
+                  layout.PolicyFile() == fs::path(L"C:\\ProgramData\\HSM\\logs-policy.json"),
+              "the product logs layout");
         Check(layout.DataDir() == fs::path(L"C:\\ProgramData\\HSM\\vector\\data"), "data dir");
         const vec::VectorLayout real = vec::DefaultVectorLayout(L"C:\\Program Files\\HSM Agent\\hsm-agent.exe");
         Check(real.install_dir == fs::path(L"C:\\Program Files\\HSM Agent\\vector"), "install dir beside the agent exe");
@@ -822,6 +847,30 @@ namespace
         Check(rig.scm.start_type == vec::StartType::Automatic, "start type kept");
         Check(rig.scm.failure_actions, "failure actions back");
         Check(!rig.scm.record, "the record is gone");
+    }
+
+    // An HsmVector the W1 agent registered as LocalSystem: the update brings it to the virtual account
+    // (Reconfigure) while it is stopped, after the state directory got its grants.
+    void UpdateConvertsALocalSystemVector()
+    {
+        Rig rig;
+        WriteFile(rig.layout.Executable(), "old vector");
+        rig.Registered(true, vec::StartType::Manual);
+        rig.scm.spec.account = L"LocalSystem";
+        rig.scm.spec.required_privileges.clear();
+        bool granted_before_reconfigure = false;
+        std::string error;
+        rig.scm.on_stop = [&] { granted_before_reconfigure = !rig.protected_dirs.empty(); };
+        const bool ok = rig.Install(&rig.bundle, error);
+        Check(ok, "update: " + error);
+        Check(Joined(rig.scm.calls) == kSuspend + ",stop,reconfigure,start-type=manual,start,clear-record",
+              "suspended, stopped, reconfigured, started again: " + Joined(rig.scm.calls));
+        Check(!granted_before_reconfigure, "the state directory is prepared after the stop");
+        Check(rig.protected_dirs == std::vector<fs::path>{ rig.layout.state_dir }, "and before the reconfigure");
+        Check(rig.scm.spec.account == L"NT SERVICE\\HsmVector", "now the virtual account");
+        Check(rig.scm.spec.required_privileges == std::vector<std::wstring>{ L"SeChangeNotifyPrivilege" },
+              "with its one privilege");
+        Check(rig.scm.running, "running again, as it was");
     }
 
     void UpdateOfAStoppedServiceDoesNotStartIt()
@@ -1037,6 +1086,13 @@ namespace
         Check(ok, "install: " + error);
         WriteFile(rig.layout.ConfigDir() / "00-base.json", "{}");
         WriteFile(rig.layout.DataDir() / "files" / "checkpoints.json", "positions");
+        WriteFile(rig.layout.SharedDir() / "secrets.json", "{\"login\": \"secret\"}");
+        WriteFile(rig.layout.StagingDir() / "secrets.json", "{\"login\": \"secret\"}");
+        WriteFile(rig.layout.HandoverFile(), "{}");
+        WriteFile(rig.layout.MetricsDir() / "metrics-2026120500.json", "{}");
+        WriteFile(rig.layout.AppliedFile(), "{}");
+        WriteFile(rig.layout.ProductLogsRoot() / "app" / "app.log", "a line");
+        WriteFile(rig.layout.PolicyFile(), "{}");
         // What an update killed half-way leaves beside the installed folder.
         const fs::path old_copy = fs::path(rig.layout.install_dir) += L".old";
         const fs::path staging = fs::path(rig.layout.install_dir) += L".new";
@@ -1053,7 +1109,14 @@ namespace
         Check(!fs::exists(rig.layout.install_dir), "binary and licences gone");
         Check(!fs::exists(old_copy) && !fs::exists(staging), "the .old and .new folders gone");
         Check(!fs::exists(rig.layout.ConfigDir()), "configuration gone");
+        Check(!fs::exists(rig.layout.SharedDir()) && !fs::exists(rig.layout.StagingDir()) && !fs::exists(rig.layout.HandoverDir()),
+              "the logins and every copy of them gone");
+        Check(!fs::exists(rig.layout.MetricsDir()) && !fs::exists(rig.layout.AppliedFile()), "metrics and applied.json gone");
         Check(ReadFile(rig.layout.DataDir() / "files" / "checkpoints.json") == "positions", "data kept");
+        Check(ReadFile(rig.layout.ProductLogsRoot() / "app" / "app.log") == "a line" && fs::exists(rig.layout.PolicyFile()),
+              "the applications' logs and the policy kept");
+        Check(rig.released_dirs == std::vector<fs::path>{ rig.layout.state_dir }, "Vector's grants taken back");
+        Check(std::find(rig.log.begin(), rig.log.end(), "released") != rig.log.end(), "what the release says is logged");
 
         rig.scm.calls.clear();
         ok = rig.Uninstall(error);
@@ -1626,28 +1689,71 @@ namespace
             Check(OnlyInherited(Sddl(file)), when + ": a file in it too: " + Sddl(file));
         };
 
+        // The folders Vector has no access to (the ones it has get their own DACLs: vector_acl_tests).
         Check(vec::HardenVectorState(state, as.how, error), "setup: fresh: " + error);
-        created_later_inherit("fresh", "config");
+        created_later_inherit("fresh", "staging");
 
         Check(vec::HardenVectorState(state, as.how, error), "setup: in place: " + error);
-        Check(OnlyInherited(Sddl(state / "config")), "in place: config keeps inherited ACEs: " + Sddl(state / "config"));
-        Check(Contains(Sddl(state / "config"), "D:AI(") && Contains(Sddl(state / "config" / "sub"), "D:AI("),
-              "in place: a folder secured inside hands its ACEs down too: " + Sddl(state / "config" / "sub"));
-        Check(Contains(Sddl(state / "config" / "sub" / "file.json"), "D:AI(") &&
-                  OnlyInherited(Sddl(state / "config" / "sub" / "file.json")),
-              "in place: a file secured inside: " + Sddl(state / "config" / "sub" / "file.json"));
-        created_later_inherit("in place", "data");
+        Check(OnlyInherited(Sddl(state / "staging")), "in place: staging keeps inherited ACEs: " + Sddl(state / "staging"));
+        Check(Contains(Sddl(state / "staging"), "D:AI(") && Contains(Sddl(state / "staging" / "sub"), "D:AI("),
+              "in place: a folder secured inside hands its ACEs down too: " + Sddl(state / "staging" / "sub"));
+        Check(Contains(Sddl(state / "staging" / "sub" / "file.json"), "D:AI(") &&
+                  OnlyInherited(Sddl(state / "staging" / "sub" / "file.json")),
+              "in place: a file secured inside: " + Sddl(state / "staging" / "sub" / "file.json"));
+        created_later_inherit("in place", "handover");
 
-        Check(Icacls(state / "data", L"*S-1-5-32-545:(AD)"), "setup: Users may add to data");
+        Check(Icacls(state / "handover", L"*S-1-5-32-545:(AD)"), "setup: Users may add to handover");
         Check(vec::HardenVectorState(state, as.how, error), "setup: rebuilt: " + error);
-        Check(OnlyInherited(Sddl(state / "data")), "rebuilt: data has inherited ACEs only: " + Sddl(state / "data"));
+        Check(OnlyInherited(Sddl(state / "handover")), "rebuilt: handover has inherited ACEs only: " + Sddl(state / "handover"));
         created_later_inherit("rebuilt", "later");
         std::error_code ec;
         fs::remove_all(base, ec);
     }
 
+    // SDDL as Windows prints it back (aliases for well-known SIDs and file rights).
+    std::string Normalize(const std::string& sddl)
+    {
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(fs::path(sddl).c_str(), SDDL_REVISION_1, &sd, nullptr))
+            return "bad SDDL " + sddl;
+        LPWSTR text = nullptr;
+        std::string out = "?";
+        if (ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &text, nullptr))
+        {
+            out = fs::path(text).u8string();
+            LocalFree(text);
+        }
+        LocalFree(sd);
+        return out;
+    }
+
+    // Make `sid` the owner of `path` (elevated: SeRestorePrivilege lets an administrator name any owner;
+    // icacls refuses a service SID that resolves to no account).
+    bool SetOwnerSid(const fs::path& path, const std::string& sid)
+    {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+            return false;
+        TOKEN_PRIVILEGES privileges{};
+        privileges.PrivilegeCount = 1;
+        privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        const bool enabled = LookupPrivilegeValueW(nullptr, L"SeRestorePrivilege", &privileges.Privileges[0].Luid) &&
+                             AdjustTokenPrivileges(token, FALSE, &privileges, 0, nullptr, nullptr) &&
+                             GetLastError() == ERROR_SUCCESS;
+        CloseHandle(token);
+        PSID owner = nullptr;
+        if (!enabled || !ConvertStringSidToSidW(fs::path(sid).c_str(), &owner))
+            return false;
+        const bool ok = SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, owner,
+                            nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+        LocalFree(owner);
+        return ok;
+    }
+
     // Elevated only (the CI runner): owner Administrators and the protected DACL on HSM and vector,
-    // inherited SYSTEM + Administrators only on everything inside, explicit ACEs gone.
+    // each folder Vector uses with its own grant to NT SERVICE\HsmVector, everything else inherited
+    // SYSTEM + Administrators only, explicit ACEs gone; what HsmVector owns is accepted in data only.
     void StateIsHardened()
     {
         if (!IsElevated())
@@ -1656,15 +1762,25 @@ namespace
             g_skipped = true;
             return;
         }
+        vec::AclPrincipals who;
+        who.vector = vec::ServiceSidString(vec::kServiceName);
+        Check(!who.vector.empty(), "setup: the SID of NT SERVICE\\HsmVector");
+        const auto folder = [&](vec::StateZone zone) { return Normalize(vec::ZoneFolderSddl(zone, who)); };
+        const auto entry = [&](vec::StateZone zone, bool is_dir) { return Normalize(vec::ZoneEntrySddl(zone, who, is_dir)); };
+        const std::string top = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+        Check(Normalize(vec::StateRootSddl(who)) == top, "the builder's root: " + Normalize(vec::StateRootSddl(who)));
+
         const fs::path base = ScratchDir("state-harden");
-        // A missing root and state directory are created with their final security.
+        // A missing root and state directory are created with their final security, and so is every
+        // folder the agent and Vector use.
         const fs::path fresh = base / "fresh" / "HSM" / "vector";
         fs::create_directories(fresh.parent_path().parent_path());
         std::string error;
         Check(vec::HardenVectorState(fresh, error), "fresh: " + error);
-        const std::string top = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
         Check(Sddl(fresh.parent_path()) == top, "HSM: " + Sddl(fresh.parent_path()));
         Check(Sddl(fresh) == top, "vector: " + Sddl(fresh));
+        for (const auto& name : vec::StateFolders())
+            Check(Sddl(fresh / name) == folder(vec::ZoneOf(name)), "fresh " + fs::path(name).u8string() + ": " + Sddl(fresh / name));
 
         // A state directory an administrator wrote into, with an explicit Everyone read ACE: secured in
         // place.
@@ -1673,33 +1789,52 @@ namespace
         Check(vec::HardenVectorState(state, error), "setup: " + error);
         WriteFile(state / "config" / "00-base.json", "{}");
         WriteFile(state / "data" / "files_a" / "checkpoints.json", "{}");
-        const std::string dir = "O:BAD:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)";
-        const std::string file = "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)";
-        // What is created after the hardening (the install's config and data, Vector's files) inherits.
-        Check(Sddl(state / "config") == dir, "config created after it: " + Sddl(state / "config"));
-        Check(Sddl(state / "data" / "files_a" / "checkpoints.json") == file,
-              "a file created after it: " + Sddl(state / "data" / "files_a" / "checkpoints.json"));
+        WriteFile(state / "applied.json", "{}");
+        // What is created after the hardening (the agent's files, Vector's) inherits its folder's ACEs.
+        Check(Sddl(state / "config" / "00-base.json") == entry(vec::StateZone::Read, false),
+              "a file created in config after it: " + Sddl(state / "config" / "00-base.json"));
+        Check(Sddl(state / "data" / "files_a" / "checkpoints.json") == entry(vec::StateZone::Write, false),
+              "a file created in data after it: " + Sddl(state / "data" / "files_a" / "checkpoints.json"));
+        Check(Sddl(state / "applied.json") == entry(vec::StateZone::Private, false),
+              "applied.json: nothing for Vector: " + Sddl(state / "applied.json"));
         const fs::path opened = state / "data" / "files_a" / "checkpoints.json";
         Check(_wsystem((L"icacls \"" + opened.wstring() + L"\" /grant *S-1-1-0:R >nul").c_str()) == 0,
               "setup: an explicit Everyone ACE");
         Check(Contains(Sddl(opened), ";;;WD)"), "setup: the ACE is there: " + Sddl(opened));
+        // Vector creates its files in data as NT SERVICE\HsmVector: their owner is accepted there.
+        Check(SetOwnerSid(opened, who.vector), "setup: a file HsmVector owns in data");
         Check(vec::HardenVectorState(state, error), "existing: " + error);
         Check(Sddl(state.parent_path()) == top, "HSM: " + Sddl(state.parent_path()));
         Check(Sddl(state) == top, "vector: " + Sddl(state));
-        Check(Sddl(state / "config") == dir, "config: " + Sddl(state / "config"));
-        Check(Sddl(state / "data" / "files_a") == dir, "data\\files_a: " + Sddl(state / "data" / "files_a"));
-        Check(Sddl(state / "config" / "00-base.json") == file, "00-base.json: " + Sddl(state / "config" / "00-base.json"));
-        Check(Sddl(opened) == file, "the explicit ACE is gone: " + Sddl(opened));
+        Check(Sddl(state / "config") == folder(vec::StateZone::Read), "config: " + Sddl(state / "config"));
+        Check(Sddl(state / "data") == folder(vec::StateZone::Write), "data: " + Sddl(state / "data"));
+        Check(Sddl(state / "data" / "files_a") == entry(vec::StateZone::Write, true), "data\\files_a: " + Sddl(state / "data" / "files_a"));
+        Check(Sddl(state / "config" / "00-base.json") == entry(vec::StateZone::Read, false), "00-base.json: " + Sddl(state / "config" / "00-base.json"));
+        Check(Sddl(opened) == entry(vec::StateZone::Write, false), "the explicit ACE is gone, the owner is Administrators: " + Sddl(opened));
         Check(ReadFile(state / "config" / "00-base.json") == "{}", "content an administrator wrote is kept");
+
+        // Anywhere else, an entry HsmVector owns was not written by the agent: refused.
+        const fs::path planted = state / "staging" / "set.json";
+        WriteFile(planted, "{}");
+        Check(SetOwnerSid(planted, who.vector), "setup: a file HsmVector owns in staging");
+        Check(!vec::HardenVectorState(state, error) && Contains(error, "staging") && Contains(error, "owned by"),
+              "HsmVector's file in staging is refused: " + error);
+        fs::remove(planted);
 
         // Users may add to config, as the default %ProgramData% DACL lets them: rebuilt, then secured.
         Check(_wsystem((L"icacls \"" + (state / "config").wstring() + L"\" /grant *S-1-5-32-545:(AD,WD) >nul").c_str()) == 0,
               "setup: Users may add to config");
         Check(vec::HardenVectorState(state, error), "rebuilt: " + error);
         Check(Sddl(state) == top, "vector after the rebuild: " + Sddl(state));
-        Check(Sddl(state / "config") == dir, "config after the rebuild: " + Sddl(state / "config"));
-        Check(Sddl(state / "config" / "00-base.json") == file, "00-base.json after the rebuild");
+        Check(Sddl(state / "config") == folder(vec::StateZone::Read), "config after the rebuild: " + Sddl(state / "config"));
+        Check(Sddl(state / "config" / "00-base.json") == entry(vec::StateZone::Read, false), "00-base.json after the rebuild");
         Check(ReadFile(state / "config" / "00-base.json") == "{}", "and its content");
+
+        // The uninstall takes the grants back: no ACE for HsmVector is left in what stays.
+        std::vector<std::string> notes;
+        Check(vec::ReleaseVectorState(state, vec::kServiceName, notes, error), "released: " + error);
+        Check(!Contains(Sddl(state / "data"), who.vector) && !Contains(Sddl(opened), who.vector),
+              "data without HsmVector: " + Sddl(state / "data") + " " + Sddl(opened));
         std::error_code ec;
         fs::remove_all(base, ec);
     }
@@ -1977,6 +2112,7 @@ namespace
             { "vector_service_fresh_install_registers_without_starting", FreshInstallRegistersWithoutStarting },
             { "vector_service_update_stops_replaces_and_restarts", UpdateStopsReplacesAndRestarts },
             { "vector_service_update_of_stopped_service_does_not_start_it", UpdateOfAStoppedServiceDoesNotStartIt },
+            { "vector_service_update_converts_a_localsystem_vector", UpdateConvertsALocalSystemVector },
             { "vector_service_failed_stop_replaces_nothing", FailedStopReplacesNothing },
             { "vector_service_failed_update_starts_vector_again", FailedUpdateStartsVectorAgain },
             { "vector_service_bundle_without_vector", BundleWithoutVectorIsANoOpOrAnError },

@@ -24,7 +24,7 @@ if(CMAKE_HOST_WIN32 AND NOT DEFINED VCPKG_TARGET_TRIPLET)
     set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "vcpkg triplet for the self-contained agent build")
 endif()
 
-project(HsmAgent VERSION 0.7.0 LANGUAGES CXX)
+project(HsmAgent VERSION 0.7.1 LANGUAGES CXX)
 
 if(MSVC)
     # Static CRT (/MT) to match the static triplet — the exe must run on a clean machine with no VC++
@@ -74,8 +74,13 @@ if(WIN32)
         src/logs/vector_checkpoints.cpp
         src/service/vector_service.cpp
         src/service/vector_service_win.cpp
-        src/service/vector_state_acl.cpp)
-    target_include_directories(hsm_agent_vector PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        src/service/vector_state_acl.cpp
+        src/service/vector_acl.cpp
+        src/service/vector_logs_host.cpp)
+    # The C ABI of the shared product logs layer (#2040 W2): its header only, for the SCM callbacks
+    # (vector_logs_host.cpp). The static library itself is linked in step 5.
+    target_include_directories(hsm_agent_vector PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../probe-linux/hsm-agent-logs-ffi/include)
     target_compile_features(hsm_agent_vector PUBLIC cxx_std_17)
     target_link_libraries(hsm_agent_vector PUBLIC advapi32 hsm_agent_paths PRIVATE nlohmann_json::nlohmann_json)
     hsm_agent_set_warnings(hsm_agent_vector)
@@ -163,6 +168,7 @@ if(HSM_AGENT_BUILD_TESTS)
                 vector_service_fresh_install_registers_without_starting
                 vector_service_update_stops_replaces_and_restarts
                 vector_service_update_of_stopped_service_does_not_start_it
+                vector_service_update_converts_a_localsystem_vector
                 vector_service_failed_stop_replaces_nothing
                 vector_service_failed_update_starts_vector_again
                 vector_service_bundle_without_vector
@@ -193,6 +199,30 @@ if(HSM_AGENT_BUILD_TESTS)
             add_test(NAME ${name} COMMAND hsm_agent_vector_tests ${name})
             set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
+        # Product logs, part W2 step 4 (#2040): Vector's account, the ACLs under %ProgramData%\HSM and the
+        # SCM callbacks of the shared Rust layer. Unelevated: this process's account stands in for
+        # Administrators; the elevated runs are vector_state_is_hardened and tests/product_logs_smoke.ps1.
+        add_executable(hsm_agent_vector_acl_tests tests/vector_acl_tests.cpp)
+        target_link_libraries(hsm_agent_vector_acl_tests PRIVATE hsm_agent_vector)
+        hsm_agent_set_warnings(hsm_agent_vector_acl_tests)
+        foreach(name IN ITEMS
+                vector_acl_sddl_is_exactly_the_documented_aces
+                vector_acl_zone_of_names_the_folders
+                vector_acl_service_sid_is_the_virtual_accounts
+                vector_acl_policy_example_is_the_windows_defaults
+                vector_acl_logs_root_lets_accounts_create_only_their_own_folders
+                vector_zones_get_their_own_grants
+                vector_logs_root_is_secured_and_released
+                vector_policy_file_is_written_once_with_its_security
+                vector_policy_prepare_needs_elevation
+                vector_logs_host_queries_the_service
+                vector_logs_host_starts_and_waits_until_it_runs
+                vector_logs_host_stops_restarts_and_sets_the_start_type
+                vector_logs_host_never_overruns_or_throws)
+            add_test(NAME ${name} COMMAND hsm_agent_vector_acl_tests ${name})
+            set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+
         set(_hsm_vector_env "HSM_VECTOR_BIN=${HSM_VECTOR_BIN}")
         if(HSM_VECTOR_REQUIRED)
             list(APPEND _hsm_vector_env "HSM_VECTOR_REQUIRED=1")

@@ -4,8 +4,9 @@
 /// @brief Makes `%ProgramData%\HSM\vector`, the state directory of the agent's Vector (#2040), the
 /// agent's own before anything is written there. Windows-only.
 ///
-/// The directory will hold the configuration Vector runs as LocalSystem (a configuration can run
-/// commands) and the log store's write logins, and any user may create folders in %ProgramData%. So:
+/// The directory holds the configuration Vector runs (a configuration can run commands; Vector runs as
+/// `NT SERVICE\HsmVector`, the agent that writes it as LocalSystem) and the log store's write logins,
+/// and any user may create folders in %ProgramData%. So:
 ///
 ///   - `%ProgramData%\HSM` and `HSM\vector` are created, when missing, with their final security
 ///     (owner Administrators, a protected DACL of SYSTEM + Administrators full control): there is no
@@ -26,8 +27,13 @@
 ///         left (entries a user added since) stays in `vector.untrusted[.N]`;
 ///       - a folder that lets others delete, rename or change security, or a file that lets them write
 ///         its content, is refused: a rebuild could not trust what it would move.
-///   - Then `HSM` and `vector` get the owner and protected DACL above, and every entry inside `vector`
-///     the owner Administrators and only the ACEs it inherits from it (explicit ACEs go).
+///   - Then `HSM` and `vector` get the owner and protected DACL above; the folders Vector uses get
+///     their own protected DACLs (vector_acl.hpp: `config` and `shared` readable by HsmVector, `data`
+///     and `metrics` modifiable by it, `staging`, `handover` and `applied.json` nothing for it), the
+///     missing ones are created with them; every other entry gets the owner Administrators and only
+///     the ACEs it inherits (explicit ACEs go).
+///   - In `data` and `metrics` an entry HsmVector owns (Vector created it) and HsmVector's ACE are
+///     expected; anywhere else they are judged like anyone else's.
 ///   - An entry that disappears while the tree is walked (Vector, or anyone, deleting or renaming it,
 ///     including a delete still pending) is skipped; any other failure to open one is an error.
 ///
@@ -56,10 +62,43 @@ namespace hsm::agent::vector
         bool apply = true;
         /// Called before each entry inside the state directory is opened (a unit-test seam).
         std::function<void(const std::filesystem::path& path)> before_open;
+        /// The service whose virtual account (`NT SERVICE\<name>`) Vector runs as.
+        std::wstring vector_service = L"HsmVector";
+        /// Its SID, a PSID; null: the one of `vector_service`. The unit tests pass one of their own.
+        void* vector_sid = nullptr;
+        /// true: the folders Vector uses get its grants, the missing ones created. false (the
+        /// uninstall): its grants are taken back and what it owns in `data` given to the owner above.
+        bool grant_vector = true;
     };
 
     /// Harden `state_dir` and its parent as described above. Returns false, with the reason, when the
     /// directory must not be used.
     bool HardenVectorState(const std::filesystem::path& state_dir, std::string& error);
     bool HardenVectorState(const std::filesystem::path& state_dir, const StateHardening& how, std::string& error);
+
+    /// `HSM\logs`, the conventional root of product logs (vector_acl.hpp, `LogsRootSddl`): created with
+    /// its security when missing, else its own DACL and owner set again (nothing below it is touched).
+    /// A reparse point, a file or a folder owned by anyone but the granted principals is refused. With
+    /// `how.grant_vector` false (the uninstall) a missing folder is not created, and the inherited copies
+    /// of HsmVector's ACE are removed from what is below, through handles that follow no link; an entry
+    /// that cannot be changed is named in `log` and left as it is.
+    bool SecureProductLogsRoot(const std::filesystem::path& logs_dir, const StateHardening& how,
+                               std::vector<std::string>& log, std::string& error);
+
+    /// `HSM\logs-policy.json`: written with `content` and its security (vector_acl.hpp, `PolicyFileSddl`)
+    /// when missing; an existing one keeps its content and gets the owner and DACL again. A reparse
+    /// point, a folder, a file with more than one name or one owned by anyone but the granted
+    /// principals is refused.
+    bool WritePolicyFile(const std::filesystem::path& path, const std::string& content, const StateHardening& how,
+                         std::string& error);
+
+    /// What `--install` does under `%ProgramData%\HSM` before HsmVector is registered or updated:
+    /// `HardenVectorState(state_dir)` with the grants of `NT SERVICE\<service>`, `HSM\logs` and the
+    /// policy file (`WindowsPolicyExample` of the folder above `HSM`, when there is none).
+    bool PrepareVectorState(const std::filesystem::path& state_dir, const std::wstring& service, std::string& error);
+
+    /// What `--uninstall` does once HsmVector is deleted: the grants of `NT SERVICE\<service>` taken
+    /// back from what is left of the state directory (`data`) and from `HSM\logs`. Nothing is created.
+    bool ReleaseVectorState(const std::filesystem::path& state_dir, const std::wstring& service,
+                            std::vector<std::string>& log, std::string& error);
 } // namespace hsm::agent::vector
