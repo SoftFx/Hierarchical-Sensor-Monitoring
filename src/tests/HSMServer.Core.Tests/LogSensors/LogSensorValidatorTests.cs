@@ -53,6 +53,41 @@ namespace HSMServer.Core.Tests.LogSensors
         public void AFilter_WithAPipeOrATimeFilterOutsideQuotes_IsRefused(string filter, string reason) =>
             Assert.Contains(reason, LogSensorValidator.CheckFilter(filter));
 
+        // The server puts the filter in parentheses after the window (_time:[S,E) (<filter>)): a filter that closes more than
+        // it opened, or a comment ('#' to the end of the line, which can hide a parenthesis), would end the parentheses
+        // early and OR lines outside the window in. Checked against VictoriaLogs v1.55.0: '#' outside quotes starts a
+        // comment even inside a word; "..." and '...' take backslash escapes, `...` none.
+        [Theory]
+        [InlineData("level:error) OR * OR (level:error")]
+        [InlineData("a) OR (b")]
+        [InlineData("level:error)OR(*")]
+        [InlineData("(a")]
+        [InlineData("a)")]
+        [InlineData("n:range[1, 2] ) OR * OR (x")]
+        [InlineData("n:range[1, 2")]
+        [InlineData("level:error # comment")]
+        [InlineData("level:x#y")]
+        [InlineData("level:error #(\n) OR * OR (level:error")]
+        [InlineData("level:\"x\\\")y\") OR (z")]
+        [InlineData("level:'x\\')y') OR (z")]
+        public void AFilter_ThatCouldLeaveItsParentheses_IsRefused(string filter) =>
+            Assert.NotNull(LogSensorValidator.CheckFilter(filter));
+
+        [Theory]
+        [InlineData("level:\"x)y\"")]
+        [InlineData("level:'x)y'")]
+        [InlineData("level:`x)y`")]
+        [InlineData("level:\"x\\\")y\"")]
+        [InlineData("level:'x\\')y'")]
+        [InlineData("level:`x\\` (a)")]
+        [InlineData("_msg:\"a)b # c\"")]
+        [InlineData("level:in(error,info)")]
+        [InlineData("n:range[1, 5) (a)")]
+        [InlineData("n:RANGE(1, 5] OR n:len_range(1, 2)")]
+        [InlineData("(a OR b) (c OR (d e))")]
+        public void AFilter_WithParenthesesOrHashesOnlyInQuotes_OrBalanced_IsAccepted(string filter) =>
+            Assert.Null(LogSensorValidator.CheckFilter(filter));
+
         [Fact]
         public void AFilter_OfMoreThan4KB_IsRefused()
         {

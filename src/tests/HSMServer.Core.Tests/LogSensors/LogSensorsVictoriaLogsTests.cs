@@ -304,6 +304,35 @@ namespace HSMServer.Core.Tests.LogSensors
             Assert.Empty(await QueryAsync(LogSensorQueries.Definition("product", none, Base, Base + Five), name));
         }
 
+        // A filter that closes the parentheses the server puts it in (the validator refuses it; here it reaches the scheduler
+        // as if a stored row held it) cannot count lines outside the window: the store bounds the query by the window's
+        // start and end as well.
+        [VictoriaLogsFact]
+        public async Task AFilterThatEscapesItsParentheses_StillCountsOnlyTheWindow()
+        {
+            var product = Guid.NewGuid();
+            var name = Unique("escape");
+            await store.WriteAsync(Tenant,
+            [
+                VictoriaLogsContainer.Line(name, "app", "main", Base + TimeSpan.FromMinutes(1), "in the window", ("level", "error")),
+                VictoriaLogsContainer.Line(name, "app", "main", Base - TimeSpan.FromMinutes(30), "before", ("level", "info")),
+                VictoriaLogsContainer.Line(name, "app", "main", Base - TimeSpan.FromMinutes(40), "before", ("level", "info")),
+            ]);
+
+            var escape = Definition("Escape", group: LogSensorGroup.Product) with { Filter = "level:error) OR * OR (level:error" };
+            Assert.NotNull(LogSensorValidator.CheckFilter(escape.Filter));
+
+            var values = new RecordingValues();
+            var scheduler = new LogSensorScheduler(new LogStoreOptions { Mode = LogStoreMode.Existing, Targets = [store.Target()] }, store.Client(), null,
+                () => Inputs([Product(product, name, "gateway")], ("gateway", [escape])), values, null, null, () => Base + TimeSpan.FromMinutes(7.5));
+
+            await scheduler.TickAsync();
+            await scheduler.WhenPosted();
+
+            Assert.Equal(0, scheduler.TakeCounters().FailedQueries);
+            Assert.Equal(1, values.Int(product, ".logs/Escape"));
+        }
+
         [VictoriaLogsFact]
         public async Task AQueryTheStoreCannotParse_IsRefused_AndAScopeOf12KbIsAccepted()
         {

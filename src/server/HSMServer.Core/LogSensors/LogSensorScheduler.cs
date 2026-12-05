@@ -286,7 +286,8 @@ namespace HSMServer.Core.LogSensors
 
                 foreach (var scope in scopes)
                 {
-                    var answer = await QueryAsync(job, query, scope, all, perClass, started, token);
+                    // The store bounds the query to the window too, whatever the filter says.
+                    var answer = await QueryAsync(job, query, scope with { Start = window.From, End = window.To }, all, perClass, started, token);
 
                     if (answer is null)
                         return;

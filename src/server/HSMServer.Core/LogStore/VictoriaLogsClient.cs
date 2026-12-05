@@ -159,6 +159,12 @@ namespace HSMServer.Core.LogStore
             if (!string.IsNullOrEmpty(scope?.ExtraStreamFilters))
                 form.Add(new("extra_stream_filters", scope.ExtraStreamFilters));
 
+            if (scope?.Start is DateTime start)
+                form.Add(new("start", FormatTime(start)));
+
+            if (scope?.End is DateTime end)
+                form.Add(new("end", FormatTime(end)));
+
             var answer = await SendAsync(target, target.Read, path, timeout, token, new FormUrlEncodedContent(form));
 
             if (!answer.IsOk)
@@ -628,6 +634,10 @@ namespace HSMServer.Core.LogStore
 
         private static string Unix(DateTime utc) =>
             new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc)).ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+
+        // RFC 3339 in UTC, to the tick; trailing zeros of the fraction (and its dot) are dropped.
+        private static string FormatTime(DateTime utc) =>
+            DateTime.SpecifyKind(utc, DateTimeKind.Utc).ToString("yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", CultureInfo.InvariantCulture);
 
         private static string Excerpt(byte[] body)
         {

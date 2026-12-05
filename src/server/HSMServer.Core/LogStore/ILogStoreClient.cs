@@ -138,6 +138,12 @@ namespace HSMServer.Core.LogStore
     public sealed record LogStoreScope(string ExtraFilters, string ExtraStreamFilters)
     {
         public static LogStoreScope None { get; } = new(null, null);
+
+        // The time range the store limits the query to (its start and end arguments), whatever the query's text says: a
+        // guard beside the query's own _time filter. Null: none.
+        public DateTime? Start { get; init; }
+
+        public DateTime? End { get; init; }
     }
 
 

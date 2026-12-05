@@ -150,8 +150,13 @@ namespace HSMServer.Core.LogSensors
         }
 
         /// <summary>
-        /// A LogsQL filter as a definition carries it: null or empty (every line), at most 4 KB, no pipe and no time filter
-        /// outside a quoted string ("...", '...' or `...`), quotes closed.
+        /// A LogsQL filter as a definition carries it: null or empty (every line), at most 4 KB, no pipe, no time filter and no
+        /// comment outside a quoted string ("...", '...' or `...`), quotes closed, parentheses that never close more than
+        /// they opened and are all closed at the end. The server puts the filter in parentheses after the window
+        /// (<c>_time:[S,E) (filter)</c>): a filter that closed them early, or a comment ('#' to the end of the line, which
+        /// hides what follows it, a parenthesis included), could OR lines outside the window in. As VictoriaLogs reads it
+        /// (checked on v1.55.0): "..." and '...' take backslash escapes, `...` none; '#' outside quotes starts a comment
+        /// even inside a word; a backslash outside quotes escapes nothing.
         /// </summary>
         public static string CheckFilter(string filter)
         {
@@ -201,7 +206,50 @@ namespace HSMServer.Core.LogSensors
             if (TimeFilterRegex().IsMatch(text))
                 return "No _time filter: the server sets the window from the period and the window.";
 
-            return null;
+            if (text.Contains('#'))
+                return "No comment: '#' outside quotes starts one. Quote a value that holds '#'.";
+
+            return CheckParentheses(text);
+        }
+
+        // The parentheses outside quotes: never more closed than opened, all closed at the end. The bounds of a range filter
+        // (range[1, 5), range(1, 5]) are one unit: they may pair a bracket with a parenthesis.
+        private static string CheckParentheses(string text)
+        {
+            var depth = 0;
+
+            for (var i = 0; i < text.Length; i++)
+            {
+                var c = text[i];
+
+                if (c is '(' or '[' && IsRangeBounds(text, i))
+                {
+                    var end = text.IndexOfAny([')', ']'], i + 1);
+
+                    if (end < 0)
+                        return "A range filter is not closed.";
+
+                    i = end;
+                    continue;
+                }
+
+                if (c == '(')
+                    depth++;
+                else if (c == ')' && --depth < 0)
+                    return "A ')' outside quotes closes more than was opened: the filter must stay inside its own parentheses.";
+            }
+
+            return depth == 0 ? null : "A '(' outside quotes is not closed.";
+        }
+
+        // "range" as a word right before the bracket.
+        private static bool IsRangeBounds(string text, int bracket)
+        {
+            const string range = "range";
+            var start = bracket - range.Length;
+
+            return start >= 0 && string.Compare(text, start, range, 0, range.Length, StringComparison.OrdinalIgnoreCase) == 0 &&
+                   (start == 0 || !(char.IsLetterOrDigit(text[start - 1]) || text[start - 1] is '_' or '.' or '-'));
         }
     }
 }

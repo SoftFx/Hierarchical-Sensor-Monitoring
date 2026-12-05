@@ -520,6 +520,29 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Equal($"reader:{Password}", Encoding.UTF8.GetString(Convert.FromBase64String(request.Headers.Authorization.Parameter)));
         }
 
+        // The window as the query's start and end too (#2041): the store bounds the query by them whatever its text says.
+        [Fact]
+        public async Task Query_WithAWindow_SendsItsStartAndEnd()
+        {
+            string start = null, end = null;
+            var (client, _) = Client(request =>
+            {
+                start = Form(request, "start");
+                end = Form(request, "end");
+                return Json("");
+            });
+
+            var scope = new LogStoreScope(null, "{product in (\"billing\")}")
+            {
+                Start = new DateTime(2026, 12, 5, 10, 0, 0, DateTimeKind.Utc),
+                End = new DateTime(2026, 12, 5, 10, 5, 0, DateTimeKind.Utc),
+            };
+
+            Assert.True((await client.QueryAsync(Target(), "*", scope, 10, TimeSpan.FromSeconds(5), CancellationToken.None)).IsOk);
+            Assert.Equal("2026-12-05T10:00:00Z", start);
+            Assert.Equal("2026-12-05T10:05:00Z", end);
+        }
+
         [Fact]
         public async Task Query_WithoutAScope_SendsNoExtraFilters()
         {

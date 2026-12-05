@@ -59,7 +59,8 @@ namespace HSMServer.Core.LogSensors
 
                 try
                 {
-                    answer = await _client.QueryAsync(target, LogSensorQueries.Definition(target.NameField, definition, from, to), scope, 1, Timeout, token);
+                    answer = await _client.QueryAsync(target, LogSensorQueries.Definition(target.NameField, definition, from, to),
+                                                       scope with { Start = from, End = to }, 1, Timeout, token);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
                 {
