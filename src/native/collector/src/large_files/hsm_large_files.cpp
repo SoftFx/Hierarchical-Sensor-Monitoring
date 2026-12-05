@@ -2737,6 +2737,8 @@ namespace hsm::collector::large_files
             {
             }
         }
+#else
+        (void)begun_only;
 #endif
     }
 
