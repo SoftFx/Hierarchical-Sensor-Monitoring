@@ -345,7 +345,7 @@ with `lines`, `ignored_header_bytes`, `max_line_bytes`, the two-byte gzip check;
 "1" only, `u64` checksums parsed exactly; any other format is an error, so nothing is deleted).
 Its test `tests/bundled_vector.rs` (`#[ignore]`, needs `HSM_VECTOR_BIN`) runs the real binary over
 files covering every fingerprint rule and requires every checkpoint to be one the agent predicts,
-at the file's size; `build-deb.sh` runs it against the binary it packages (ADR-0026 point 11).
+at the file's size; `build-deb.sh` runs it against the binary it packages (ADR-0026 point 13).
 `smoke-deb.sh` checks the binary's version against the pin, that it is static, its components
 (`file`, `docker_logs`, `journald`, `remap`, `route`, `http`, `internal_metrics`,
 `prometheus_exporter`), that `vector validate --no-environment` accepts a configuration of the

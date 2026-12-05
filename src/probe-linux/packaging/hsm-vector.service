@@ -1,4 +1,4 @@
-# systemd unit for the Vector the HSM Linux probe ships (product logs, #2040; ADR-0026 point 17).
+# systemd unit for the Vector the HSM Linux probe ships (product logs, #2040; ADR-0026 point 18).
 #
 # The .deb built by packaging/build-deb.sh installs it as /lib/systemd/system/hsm-vector.service,
 # DISABLED: Vector runs only while the HSM server says it takes this product's logs, and the agent
@@ -10,7 +10,7 @@
 #                   src/vector/vector.pin; licences in /usr/share/doc/hsm-linux-probe/vector/)
 #   configuration   /var/lib/hsm-vector/config/  written by the agent only, one file per log source,
 #                   each validated before it is moved in (Vector does not start while an invalid
-#                   file is there, ADR-0026 point 13); no environment interpolation (point 14)
+#                   file is there, ADR-0026 point 15); no environment interpolation (point 16)
 #   data            /var/lib/hsm-vector/data/    read positions and the container buffer: kept across
 #                   Vector and agent upgrades, removed only by purge (point 17)
 #   secrets         /var/lib/hsm-vector/secrets.json  the log store's write logins the server gives the

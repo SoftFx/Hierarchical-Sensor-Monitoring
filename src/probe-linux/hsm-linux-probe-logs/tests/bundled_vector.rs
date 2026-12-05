@@ -1,4 +1,4 @@
-//! ADR-0026 point 11: the agent's fingerprint and checkpoint reader against the Vector it ships.
+//! ADR-0026 point 13: the agent's fingerprint and checkpoint reader against the Vector it ships.
 //!
 //! Runs the real Vector binary named by `HSM_VECTOR_BIN` over a set of files that covers every
 //! fingerprint rule ([`hsm_linux_probe_logs::fingerprint`]): plain and CRLF lines, two files with

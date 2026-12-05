@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetch the Vector release pinned in src/vector/vector.pin (the Linux musl build), check it against
-# the pinned SHA-256 and unpack it (product logs, #2040; ADR-0026 point 11).
+# the pinned SHA-256 and unpack it (product logs, #2040; ADR-0026 point 13).
 #
 #   bash packaging/fetch-vector.sh <work-dir>
 #

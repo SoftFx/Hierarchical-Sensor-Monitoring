@@ -1,4 +1,4 @@
-# The Vector release both HSM agents ship (product logs, ADR-0026 point 11, #2040).
+# The Vector release both HSM agents ship (product logs, ADR-0026 point 13, #2040).
 #
 # One pin for both agents. The agents read Vector's internal checkpoint file and recompute its file
 # fingerprint to decide which log files may be deleted, so they are tested against exactly this

@@ -46,7 +46,7 @@ Throw-away prototype, not for merge. A host Vector posts newline-delimited JSON 
 - The file source **discards**, not truncates, a line over `max_line_bytes`. Usually it logs and counts it; once it did so silently (a 5 MB line, a 4 MiB limit, after many preceding lines). So `max_line_bytes` is kept high (4 MiB) and a guard transform cuts the line.
 - Without a guard, 4 of 13 test lines were lost while the checkpoint said they were delivered.
 - **The guard** (`vector/guard/80-guard.yaml`), the last transform before the sink, after the rules:
-  - time: a line whose time is missing, does not parse, is more than 29 days old or more than 1 day ahead (store: retention 30 days, `futureRetention` 2 days) gets the time it was read, with `time_adjusted=true` and its own time in `original_time`;
+  - time: a line whose time is missing, does not parse, is more than 29 days old or more than 1 day ahead (store: retention 30 days, `futureRetention` 2 days) gets the time it was read, with `time_adjusted=true` and its own time in `original_time` (ADR-0026 point 9 later moved the back edge to half the class's retention, because a line can wait in retry during an outage; this run used 29 days);
   - size: every event is measured as `length(encode_json(.))`. Above 245 760 bytes (240 KiB) it keeps the base fields, and the rest becomes `message` cut to 32 768 characters, with `truncated=true` and `original_bytes`. Measuring `message` alone missed a parsed line whose size was in other fields;
   - a JSON parse that would give more than 500 fields keeps the line as text (`parse_skipped`), below the store's 1000.
 - With the guard every drop counter of the store stayed at 0.

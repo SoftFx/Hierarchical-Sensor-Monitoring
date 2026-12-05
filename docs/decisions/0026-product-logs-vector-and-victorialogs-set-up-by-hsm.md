@@ -109,7 +109,7 @@ Versions tested: Vector 0.63.0, VictoriaLogs v1.55.0, Caddy 2.11.4.
 ### The store
 
 24. **Two forms of the store.**
-    - **Bundled:** a VictoriaLogs instance per storage class in the HSM compose deployment. Hosts write through HSM's Caddy, which admits only the JSON-lines insert endpoint of each class and checks the class's write login itself. This is the only case where log bytes pass the HSM machine: they pass its Caddy and the store, never the app process.
+    - **Bundled:** a VictoriaLogs instance per storage class in the HSM compose deployment. Hosts write through HSM's Caddy, which admits only the JSON-lines insert endpoint of each class and checks the write login itself. There is one write login per class and tenant, and the route forces the tenant of the login; the agent receives the logins of its folder's tenant only, so a host cannot write into another folder's tenant. This is the only case where log bytes pass the HSM machine: they pass its Caddy and the store, never the app process.
     - **Existing:** any address. Its proxy, logins and tenants stay as they are; HSM is given a write login per class (and tenant where needed) and a read login.
 25. **Retention is per instance and needs a restart**, as planned; a day can also be dropped at runtime by detaching its partition. A storage class stays a deployment setting.
 26. **Backup** uses VictoriaLogs partition snapshots: they were consistent (a row written after the snapshot was absent; all 1 M rows restored) and took under a second.
