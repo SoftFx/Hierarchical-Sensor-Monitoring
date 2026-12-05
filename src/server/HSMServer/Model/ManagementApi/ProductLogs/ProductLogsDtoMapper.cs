@@ -202,6 +202,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 {
                     Id = dto.Id,
                     Kind = kind,
+                    // The wire's origin is answered, not read (LogSourceDto.Origin): an entry with a convention id changes or
+                    // switches off that conventional source, every other one is an administrator's. Collector sources
+                    // are not written through this surface.
+                    Origin = LogSource.IsConventionId(dto.Id) ? LogSourceOrigin.Convention : LogSourceOrigin.Administrator,
                     Enabled = dto.Enabled ?? true,
                     Application = dto.Application,
                     Log = dto.Log,

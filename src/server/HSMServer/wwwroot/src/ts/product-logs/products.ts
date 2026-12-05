@@ -12,6 +12,12 @@ type FieldDef = [field: string, label: string, type: FieldType];
 
 const SourceKinds = ['folder', 'windowsEventLog', 'journal', 'containers'];
 
+// The conventional sources a product reads without listing them; a listed entry with the id changes or switches one off.
+const ConventionSources = new Map<string, string>([
+    ['convention:root', 'folder'],
+    ['convention:containers', 'containers'],
+]);
+
 const CommonFields: FieldDef[] = [
     ['application', 'Application', 'text'],
     ['log', 'Log', 'text'],
@@ -427,6 +433,10 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
             kind.appendChild(option);
         }
 
+        // A conventional source keeps its kind, and the conventional root has no path: the agent knows it.
+        const convention = !!source.id && ConventionSources.has(source.id);
+        kind.disabled = convention;
+
         kind.addEventListener('change', () => {
             for (const [field] of KindFields[source.kind] ?? [])
                 source[field] = null;
@@ -458,8 +468,12 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
 
         const grid = el('div', { className: 'row g-2' });
 
-        for (const def of [...CommonFields, ...(KindFields[source.kind] ?? [])])
+        for (const def of [...CommonFields, ...(KindFields[source.kind] ?? [])]) {
+            if (convention && def[0] === 'path')
+                continue;
+
             grid.appendChild(fieldEditor(source, def, `${key}.${def[0]}`, index));
+        }
 
         append(card, header, grid);
 
@@ -601,7 +615,16 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
     });
 
     byId('plAddSource').addEventListener('click', () => {
-        state.draft.push({ kind: byId<HTMLSelectElement>('plNewSourceKind').value, enabled: true });
+        const value = byId<HTMLSelectElement>('plNewSourceKind').value;
+
+        // A conventional source is listed once, switched off: that is what listing it is for most of the time.
+        if (ConventionSources.has(value)) {
+            if (!state.draft.some(source => source.id === value))
+                state.draft.push({ id: value, kind: ConventionSources.get(value), enabled: false });
+        }
+        else
+            state.draft.push({ kind: value, enabled: true });
+
         setDirty(true);
         renderSources();
     });

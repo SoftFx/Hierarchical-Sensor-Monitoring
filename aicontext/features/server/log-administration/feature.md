@@ -21,7 +21,7 @@ Step 8.3 added the page itself: one page with six tabs (Products, Names, Product
 - **Product type**: a select of the types; setting one drops an unsaved sources draft after a confirmation, since the type decides which type sources exist.
 - **Tenant of the folder**: the folder's own tenant, or empty for the shared default. A product in no folder has nothing to set.
 - **Log names**: the product's names with tenant, origin and who added them. A name is added with an optional tenant (empty: the folder's) and removed by its row; the product's own name has no remove button.
-- **Own sources**: edited as a list, one card per source with the fields of its kind (lists one per line). **Sources of the product type**: a checkbox per source of the type; unchecked ids are sent as `disabledTypeSourceIds`, and an id the type no longer has stays listed until it is unchecked. Both go in one `SetProductSources` with `expectedRevision` and `expectedTypeRevision`, the revisions the draft was read at.
+- **Own sources**: edited as a list, one card per source with the fields of its kind (lists one per line). The kind select also offers the conventional root and all containers: either is listed once, switched off, with its kind fixed and (for the root) no path; enabling it again or narrowing its masks or names changes the conventional source instead. **Sources of the product type**: a checkbox per source of the type; unchecked ids are sent as `disabledTypeSourceIds`, and an id the type no longer has stays listed until it is unchecked. Both go in one `SetProductSources` with `expectedRevision` and `expectedTypeRevision`, the revisions the draft was read at.
   - A 409 shows "Changed by someone else" with the server's message and a Reload button; the draft stays on the page until the administrator reloads.
   - A names write made on the page while the draft is dirty moves the draft's base revision on only when the write's answer is exactly one revision later (only the page's own change happened). Any other change keeps the old base, so the save answers 409 rather than overwrite it.
 - **Effective sources**: what the hosts read (own, the type's, the conventional ones).
@@ -123,5 +123,5 @@ The matrix is in `tests.md` next to this file. In `src/tests/HSMServer.Core.Test
 
 - The Product types, Store, Hosts and Deletion tabs are placeholders: rules preview, saved queries, volumes, hosts across products and deletion by filter are later steps.
 - `GetProducts` (the picker) has no REST route or MCP tool.
-- The sources editor does not offer the conventional sources (`convention:root`, `convention:containers`): `ProductLogsDtoMapper.ToModel` does not derive their `origin`, so a listed convention entry is refused with `sources[i].origin` on every surface. Effective sources show them as `convention`.
+
 - A product's revision covers its whole log model, so a sources draft is refused after a change of the product's names or type too. The page then reads the product again.

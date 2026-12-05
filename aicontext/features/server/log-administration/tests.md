@@ -25,10 +25,11 @@ Over the real log model, cache and configuration database, with a cookie `User` 
 ## REST twin (`Controllers/ProductLogsApiControllerTests.cs`)
 
 - `GetProducts` is in the service's operations table: it takes the seam, a cookie administrator reads it, a cookie viewer is refused.
+- A product's sources listing `convention:root` (switched off) and `convention:containers` (with names) are saved with the origin `convention`, and an entry with another id that claims `convention` on the wire is an administrator's; the effective sources carry the listed conventional ones; the MCP twin maps the same. A type's sources listing `convention:root` are refused under `sources[0].id` only.
 
 ## Playwright (`src/tests/Autotests/product_logs/`)
 
 - `admin_page_access.spec.ts`: an administrator opens the page from Configuration; a placeholder tab says "coming" and moves `?tab=`; `?tab=names` opens Names; a POST without the token is 400; a viewer has no menu item, gets 401 for the page and for `Products`.
-- `names_sources.spec.ts` (serial, one product): the product page's "Administer logs" deep-links the product; a name `<img src=x onerror=alert(1)>…` shows as text on both tabs with no `img` element and no alert, its product link opens the Products tab, and it is removed; a folder source without a mask gets `is-invalid` on its mask field, then saves and appears in the effective sources; a draft saved after another write gets "Changed by someone else", keeps the typed value, and Reload drops it.
+- `names_sources.spec.ts` (serial, one product): the product page's "Administer logs" deep-links the product; a name `<img src=x onerror=alert(1)>…` shows as text on both tabs with no `img` element and no alert, its product link opens the Products tab, and it is removed; a folder source without a mask gets `is-invalid` on its mask field, then saves and appears in the effective sources; a draft saved after another write gets "Changed by someone else", keeps the typed value, and Reload drops it; the conventional root added from the kind select is saved switched off and shows so in the effective sources.
 
 Run against a local server: see `aicontext/architecture/testing.md` (E2E).

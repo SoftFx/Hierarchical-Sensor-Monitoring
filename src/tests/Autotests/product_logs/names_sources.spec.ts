@@ -139,4 +139,20 @@ test.describe('Product logs page: names and sources', () => {
     await expect(page.locator('#plSourcesConflict')).toBeHidden();
     await expect(page.locator('#plSource0_log')).toHaveCount(0);
   });
+
+  test('The conventional root is switched off from the kind select', async ({ adminPage: page }) => {
+    await openProduct(page);
+
+    await page.locator('#plNewSourceKind').selectOption('convention:root');
+    await page.locator('#plAddSource').click();
+    await expect(page.locator('#plSources')).toContainText('id convention:root');
+    await expect(page.locator('#plSource0_path')).toHaveCount(0);
+
+    await page.locator('#plSourcesSave').click();
+    await expect(page.locator('#plSourcesDirty')).toBeHidden();
+
+    const root = page.locator('#plEffective tr').filter({ hasText: 'convention:root' });
+    await expect(root).toHaveCount(1);
+    await expect(root.locator('td').last()).toHaveText('no');
+  });
 });
