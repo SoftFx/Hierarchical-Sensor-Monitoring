@@ -1,3 +1,4 @@
+using ColPack.Batches;
 using HSMDatabase.AccessManager.TableBlocks;
 using HSMSensorDataObjects.HistoryRequests;
 using HSMServer.Core.Cache;

@@ -1,3 +1,4 @@
+using ColPack.Batches;
 using HSMTableBlocks;
 using System;
 using System.Buffers;

@@ -1,3 +1,4 @@
+using ColPack.Batches;
 using HSMCommon.TaskResult;
 using HSMDatabase.AccessManager.TableBlocks;
 using HSMServer.Core.Cache;

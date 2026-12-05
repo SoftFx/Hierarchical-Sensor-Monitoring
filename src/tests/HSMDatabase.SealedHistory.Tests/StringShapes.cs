@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text;
-using HSMDatabase.SealedHistory.Format;
 
 namespace HSMDatabase.SealedHistory.Tests
 {
@@ -11,6 +10,11 @@ namespace HSMDatabase.SealedHistory.Tests
     /// </summary>
     internal static class StringShapes
     {
+        // The caps of ColPack's template coder (StringTemplate, internal there) that the shapes probe at and around.
+        private const int MaxLeadingZeros = 64;
+        private const int MaxFractionDigits = 64;
+        private const int MaxSlotsPerTemplate = 255;
+
         private static readonly string[] Words = ["queue", "load", "temp", "id", "", " ", "x", "Ошибка", "東京", "\U0001F600", "a-b", "v", "-", ".", "--", "+"];
 
         private static readonly string[] Corners =
@@ -77,7 +81,7 @@ namespace HSMDatabase.SealedHistory.Tests
         /// <summary>Runs with Z at and around its cap.</summary>
         private static string Zeros(Random random)
         {
-            int zeros = StringTemplate.MaxLeadingZeros + random.Next(-2, 3);
+            int zeros = MaxLeadingZeros + random.Next(-2, 3);
             return new string('0', zeros + 1) + (random.Next(2) == 0 ? "" : random.Next(1, 100).ToString(CultureInfo.InvariantCulture)) +
                    (random.Next(2) == 0 ? "" : "." + random.Next(100).ToString(CultureInfo.InvariantCulture));
         }
@@ -85,7 +89,7 @@ namespace HSMDatabase.SealedHistory.Tests
         /// <summary>Fractions with F at and around its cap, and around 18 significant digits.</summary>
         private static string Fraction(Random random)
         {
-            int f = random.Next(2) == 0 ? StringTemplate.MaxFractionDigits + random.Next(-2, 3) : random.Next(15, 21);
+            int f = random.Next(2) == 0 ? MaxFractionDigits + random.Next(-2, 3) : random.Next(15, 21);
             var fraction = new StringBuilder();
             for (int k = 0; k < f; k++)
                 fraction.Append((char)('0' + (k < f / 2 && random.Next(2) == 0 ? 0 : random.Next(10))));
@@ -95,7 +99,7 @@ namespace HSMDatabase.SealedHistory.Tests
         /// <summary>A string with more runs than a template may have slots.</summary>
         private static string Many(Random random)
         {
-            int runs = StringTemplate.MaxSlotsPerTemplate + random.Next(-2, 4);
+            int runs = MaxSlotsPerTemplate + random.Next(-2, 4);
             return string.Join(",", Enumerable.Range(0, runs).Select(k => random.Next(2) == 0 ? k.ToString(CultureInfo.InvariantCulture) : "-" + k));
         }
 

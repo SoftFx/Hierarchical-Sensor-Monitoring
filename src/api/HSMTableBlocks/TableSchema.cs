@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO.Hashing;
 using System.Text;
+using ColPack.Batches;
 
 namespace HSMTableBlocks
 {

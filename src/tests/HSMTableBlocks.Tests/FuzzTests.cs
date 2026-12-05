@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using ColPack.Batches;
 using HSMTableBlocks;
 using Xunit;
 using Xunit.Abstractions;
