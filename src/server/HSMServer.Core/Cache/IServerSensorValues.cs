@@ -11,7 +11,7 @@ namespace HSMServer.Core.Cache
     /// A value the server derives itself for a sensor of a user's product (#1847), with what the sensor is created with when
     /// its path is free: its description, its unit, and the name the journal gives the server's action.
     /// </summary>
-    public sealed record ServerSensorValue(SensorValueBase Value, string Description, Unit Unit, string Initiator)
+    public sealed record ServerSensorValue(SensorValueBase Value, string Description, Unit? Unit, string Initiator)
     {
         /// <summary>What the sensor is created with beyond its description and unit; null: nothing (#2041).</summary>
         public ServerSensorDefaults Defaults { get; init; }

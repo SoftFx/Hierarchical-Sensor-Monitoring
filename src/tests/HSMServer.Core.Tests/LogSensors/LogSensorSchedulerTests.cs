@@ -1,0 +1,390 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
+using HSMSensorDataObjects.SensorValueRequests;
+using HSMServer.Core.Cache;
+using HSMServer.Core.LogSensors;
+using HSMServer.Core.LogStore;
+using Xunit;
+using static HSMServer.Core.Tests.LogSensors.LogSensorTestData;
+
+namespace HSMServer.Core.Tests.LogSensors
+{
+    /// <summary>
+    /// The scheduler of the sensors from logs (#2041) over a fake store, clock and products' queues: the windows it asks
+    /// for, the cursors it keeps and a restart catches up from, the backoff of a class and tenant and of a refused job, the
+    /// busy store asked again, the limits of concurrency and of the tick's budget, and what it posts.
+    /// </summary>
+    public sealed class LogSensorSchedulerTests
+    {
+        // 10:07:30: the latest settled 5-minute window ends at 10:05, the latest 15-minute one at 10:00.
+        private static readonly DateTime T0 = new(2026, 12, 5, 10, 7, 30, DateTimeKind.Utc);
+
+        private readonly Guid _gateway = Guid.NewGuid();
+        private readonly FakeStore _client = new();
+        private readonly FakeValues _values = new();
+        private readonly MemoryState _stateStore = new();
+        private DateTime _now = T0;
+
+
+        private LogSensorScheduler Scheduler(LogStoreOptions store = null, LogSensorInputs inputs = null, LogSensorOptions options = null) =>
+            new(store ?? Store(Target(ui: "https://logs.example.com/vmui")), _client, null,
+                () => inputs ?? Inputs([Product(_gateway, "gw", "gateway")]), _values, _stateStore, options, () => _now);
+
+        private static string StreamsJob => LogSensorPlanner.StreamsKey("standard", Tenant);
+
+
+        [Fact]
+        public async Task TheFirstTick_ReadsTheLatestSettledWindows_HalfOpen_ScopedToTheProductsNames()
+        {
+            var scheduler = Scheduler();
+
+            await scheduler.TickAsync();
+
+            var streams = Assert.Single(_client.Calls, c => c.Query.Contains("count() lines, max(_time) last"));
+            Assert.StartsWith("_time:[2026-12-05T10:00:00Z,2026-12-05T10:05:00Z)", streams.Query);
+            Assert.Equal("{product in (\"gw\")}", streams.Scope.ExtraStreamFilters);
+
+            var credentials = Assert.Single(_client.Calls, c => c.Query.Contains("extract_regexp"));
+            Assert.StartsWith("_time:[2026-12-05T09:00:00Z,2026-12-05T10:00:00Z)", credentials.Query);
+
+            Assert.Equal(T0.Date.AddHours(10).AddMinutes(5), scheduler.CursorOf(StreamsJob));
+            Assert.NotNull(_stateStore.Entity);
+        }
+
+        [Fact]
+        public async Task Values_ArePostedToTheirProducts_AndTheDiagnosticOnlyWhenItChanges()
+        {
+            _client.Answer = (query, _) => query.Contains("max(_time) last")
+                ? Rows(StreamRow("gw", "gateway", "main", 7, "2026-12-05T10:04:00Z"))
+                : Rows();
+            var scheduler = Scheduler();
+
+            await scheduler.TickAsync();
+            await scheduler.WhenPosted();
+
+            var paths = _values.Posted(_gateway).Select(v => v.Value.Path).ToList();
+            Assert.Contains(".logs/gateway/main/Lines", paths);
+            Assert.Contains(".logs/gateway/main/Last line", paths);
+            Assert.Contains(".logs/Log sensors", paths);
+            Assert.True(((BoolSensorValue)_values.Posted(_gateway).Single(v => v.Value.Path == ".logs/Log sensors").Value).Value);
+
+            _values.Clear();
+            _now += TimeSpan.FromMinutes(5);
+            await scheduler.TickAsync();
+            await scheduler.WhenPosted();
+
+            Assert.DoesNotContain(_values.Posted(_gateway), v => v.Value.Path == ".logs/Log sensors");
+            Assert.Contains(_values.Posted(_gateway), v => v.Value.Path == ".logs/gateway/main/Last line");
+        }
+
+        [Fact]
+        public async Task ARestart_CatchesUpItsDowntime_FromTheSavedCursors_OldestFirst_AFewWindowsPerTick()
+        {
+            await Scheduler().TickAsync();
+            _client.Calls.Clear();
+
+            // Down for an hour; a new scheduler over the same saved state.
+            _now += TimeSpan.FromHours(1);
+            var restarted = Scheduler();
+            await restarted.TickAsync();
+
+            var ends = _client.Calls.Where(c => c.Query.Contains("max(_time) last")).Select(c => c.Query[..49]).ToList();
+            Assert.Equal(
+                [
+                    "_time:[2026-12-05T10:05:00Z,2026-12-05T10:10:00Z)",
+                    "_time:[2026-12-05T10:10:00Z,2026-12-05T10:15:00Z)",
+                    "_time:[2026-12-05T10:15:00Z,2026-12-05T10:20:00Z)",
+                    "_time:[2026-12-05T10:20:00Z,2026-12-05T10:25:00Z)",
+                ], ends);
+            Assert.Equal(T0.Date.AddHours(10).AddMinutes(25), restarted.CursorOf(StreamsJob));
+
+            _client.Calls.Clear();
+            await restarted.TickAsync();
+            Assert.Equal("_time:[2026-12-05T10:25:00Z,2026-12-05T10:30:00Z)", _client.Calls.First(c => c.Query.Contains("max(_time) last")).Query[..49]);
+        }
+
+        [Fact]
+        public async Task WindowsBeyondTheHorizon_AreSkipped_AndCounted()
+        {
+            await Scheduler().TickAsync();
+
+            _now += TimeSpan.FromHours(3);
+            var restarted = Scheduler(options: LogSensorOptions.Default with { CatchUpHorizon = TimeSpan.FromHours(1) });
+            await restarted.TickAsync();
+
+            var counters = restarted.TakeCounters();
+            Assert.True(counters.SkippedWindows > 0);
+            Assert.Equal(0, restarted.TakeCounters().SkippedWindows);
+        }
+
+        [Fact]
+        public async Task AClassAndTenantThatCannotBeRead_BacksOff_From30SecondsUpTo15Minutes()
+        {
+            _client.Answer = (_, _) => LogStoreResult<LogStoreRows>.Fail(LogStoreCallStatus.Unreachable, "connection refused");
+            var scheduler = Scheduler();
+
+            await scheduler.TickAsync();
+            Assert.Single(_client.Calls);
+            Assert.Equal(1, scheduler.TakeCounters().FailedQueries);
+
+            _now += TimeSpan.FromSeconds(20);
+            await scheduler.TickAsync();
+            Assert.Single(_client.Calls);
+
+            _now += TimeSpan.FromSeconds(15);
+            await scheduler.TickAsync();
+            Assert.Equal(2, _client.Calls.Count);
+
+            // The second failure waits a minute.
+            _now += TimeSpan.FromSeconds(45);
+            await scheduler.TickAsync();
+            Assert.Equal(2, _client.Calls.Count);
+
+            var status = Assert.Single(scheduler.Targets());
+            Assert.Contains("connection refused", status.LastError);
+            Assert.Equal(_now.AddSeconds(15), status.NextAttempt);
+
+            // It answers again: the cursor did not move while it was away, so the windows are read now.
+            _client.Answer = null;
+            _now += TimeSpan.FromMinutes(1);
+            await scheduler.TickAsync();
+            Assert.Null(Assert.Single(scheduler.Targets()).LastError);
+            Assert.Equal(T0.Date.AddHours(10).AddMinutes(5), scheduler.CursorOf(StreamsJob));
+        }
+
+        [Theory]
+        [InlineData(LogStoreCallStatus.MissingSecret)]
+        [InlineData(LogStoreCallStatus.Unauthorized)]
+        public async Task AMissingOrRefusedLogin_WaitsTheLongestBackoffAtOnce(LogStoreCallStatus status)
+        {
+            _client.Answer = (_, _) => LogStoreResult<LogStoreRows>.Fail(status, "login");
+            var scheduler = Scheduler();
+
+            await scheduler.TickAsync();
+
+            Assert.Equal(_now + TimeSpan.FromMinutes(15), Assert.Single(scheduler.Targets()).NextAttempt);
+        }
+
+        [Fact]
+        public async Task ABusyStore_IsAskedAgainAtTheNextTick_WithoutBackoff()
+        {
+            _client.Answer = (_, _) => LogStoreResult<LogStoreRows>.Fail(LogStoreCallStatus.Busy, "429");
+            var scheduler = Scheduler();
+
+            await scheduler.TickAsync();
+            var first = _client.Calls.Count;
+
+            _now += TimeSpan.FromSeconds(1);
+            await scheduler.TickAsync();
+
+            Assert.True(_client.Calls.Count > first);
+            Assert.Null(scheduler.CursorOf(StreamsJob));
+        }
+
+        [Fact]
+        public async Task ARefusedQuery_BacksOffOnlyItsJob()
+        {
+            var inputs = Inputs([Product(_gateway, "gw", "gateway")], ("gateway", [Definition("Broken")]));
+            _client.Answer = (query, _) => query.Contains("(level:error)")
+                ? LogStoreResult<LogStoreRows>.Fail(LogStoreCallStatus.Refused, "cannot parse")
+                : Rows();
+            var scheduler = Scheduler(inputs: inputs);
+
+            await scheduler.TickAsync();
+            Assert.Contains(_client.Calls, c => c.Query.Contains("max(_time) last"));
+            Assert.Null(Assert.Single(scheduler.Targets()).LastError);
+
+            // Within its 30 s the job is not asked again; the class and tenant are not held back by it.
+            _client.Calls.Clear();
+            _now += TimeSpan.FromSeconds(20);
+            await scheduler.TickAsync();
+            Assert.DoesNotContain(_client.Calls, c => c.Query.Contains("(level:error)"));
+
+            _now += TimeSpan.FromSeconds(15);
+            await scheduler.TickAsync();
+            Assert.Contains(_client.Calls, c => c.Query.Contains("(level:error)"));
+            Assert.Null(scheduler.CursorOf(LogSensorPlanner.DefinitionKey("standard", Tenant, "gateway", "broken")));
+
+            await scheduler.WhenPosted();
+            var diagnostic = _values.Posted(_gateway).Last(v => v.Value.Path == ".logs/Log sensors");
+            Assert.False(((BoolSensorValue)diagnostic.Value).Value);
+            Assert.Contains("Broken", diagnostic.Value.Comment);
+        }
+
+        [Fact]
+        public async Task AtMostTwoQueriesRunAtATime_AndOnePerClass()
+        {
+            var store = Store(Target("short"), Target("standard"), Target("long"));
+            var inputs = Inputs([Product(_gateway, "gw", "gateway")], ("gateway", [Definition("A"), Definition("B")]));
+            _client.Delay = TimeSpan.FromMilliseconds(30);
+
+            await Scheduler(store, inputs).TickAsync();
+
+            Assert.Equal(12, _client.Calls.Count);
+            Assert.Equal(2, _client.MaxInFlight);
+            Assert.Equal(1, _client.MaxInFlightPerClass);
+        }
+
+        [Fact]
+        public async Task NoQueryStarts_AfterTheTicksBudget()
+        {
+            _client.Answer = (_, _) =>
+            {
+                _now += TimeSpan.FromSeconds(30);
+                return Rows();
+            };
+
+            await Scheduler(inputs: Inputs([Product(_gateway, "gw", "gateway")], ("gateway", [Definition("A"), Definition("B"), Definition("C")]))).TickAsync();
+
+            // Five jobs; the second query starts at 30 s, the third would at 60 s: past the 50-s budget.
+            Assert.Equal(2, _client.Calls.Count);
+        }
+
+        [Fact]
+        public async Task ValuesTheProductsQueueDidNotAdd_AreCounted_AndTheCursorStillMoves()
+        {
+            _client.Answer = (query, _) => query.Contains("max(_time) last") ? Rows(StreamRow("gw", "gateway", "main", 7, "2026-12-05T10:04:00Z")) : Rows();
+            _values.Refuse = path => path.EndsWith("/Lines") ? "The path holds a Double sensor" : null;
+            var scheduler = Scheduler();
+
+            await scheduler.TickAsync();
+            await scheduler.WhenPosted();
+
+            Assert.Equal(1, scheduler.TakeCounters().ValuesNotPosted);
+            Assert.Equal(T0.Date.AddHours(10).AddMinutes(5), scheduler.CursorOf(StreamsJob));
+        }
+
+        [Fact]
+        public async Task ATickThatThrows_IsLogged_AndTheNextGoesOn()
+        {
+            var calls = 0;
+            var scheduler = new LogSensorScheduler(Store(), _client, null, () => ++calls == 1 ? throw new InvalidOperationException("model") : Inputs([Product(_gateway, "gw")]),
+                _values, _stateStore, null, () => _now);
+
+            await scheduler.TickAsync();
+            await scheduler.TickAsync();
+
+            Assert.NotEmpty(_client.Calls);
+        }
+
+        [Fact]
+        public async Task TheStreamsAndCursors_SurviveARestart()
+        {
+            _client.Answer = (query, _) => query.Contains("max(_time) last") ? Rows(StreamRow("gw", "gateway", "main", 7, "2026-12-05T10:04:00Z")) : Rows();
+            await Scheduler().TickAsync();
+
+            var restarted = Scheduler();
+            var stream = Assert.Single(restarted.StreamsOf(_gateway));
+
+            Assert.Equal(("gateway", "main", "standard", "0:0"), (stream.Application, stream.Log, stream.Class, stream.Tenant));
+            Assert.Equal(new DateTime(2026, 12, 5, 10, 4, 0, DateTimeKind.Utc), stream.LastLine);
+        }
+
+
+        private static LogStoreResult<LogStoreRows> Rows(params IReadOnlyDictionary<string, string>[] rows) =>
+            LogStoreResult<LogStoreRows>.Ok(new LogStoreRows(rows, false));
+
+
+        private sealed record Call(string Class, string Query, LogStoreScope Scope);
+
+
+        private sealed class FakeStore : ILogStoreClient
+        {
+            private readonly ConcurrentDictionary<string, int> _perClass = new();
+            private int _inFlight;
+
+            public List<Call> Calls { get; } = [];
+
+            public Func<string, LogStoreScope, LogStoreResult<LogStoreRows>> Answer { get; set; }
+
+            public TimeSpan Delay { get; set; }
+
+            public int MaxInFlight { get; private set; }
+
+            public int MaxInFlightPerClass { get; private set; }
+
+
+            public async Task<LogStoreResult<LogStoreRows>> QueryAsync(LogStoreTarget target, string query, LogStoreScope scope, int maxRows, TimeSpan timeout,
+                CancellationToken token)
+            {
+                lock (Calls)
+                {
+                    Calls.Add(new Call(target.ClassName, query, scope));
+                    MaxInFlight = Math.Max(MaxInFlight, ++_inFlight);
+                    MaxInFlightPerClass = Math.Max(MaxInFlightPerClass, _perClass.AddOrUpdate(target.ClassName, 1, (_, n) => n + 1));
+                }
+
+                try
+                {
+                    if (Delay > TimeSpan.Zero)
+                        await Task.Delay(Delay, token);
+
+                    return Answer?.Invoke(query, scope) ?? Rows();
+                }
+                finally
+                {
+                    lock (Calls)
+                    {
+                        _inFlight--;
+                        _perClass.AddOrUpdate(target.ClassName, 0, (_, n) => n - 1);
+                    }
+                }
+            }
+
+            public Task<LogStoreResult<LogStoreHealth>> GetHealthAsync(LogStoreTarget target, CancellationToken token) => throw new NotSupportedException();
+
+            public Task<LogStoreResult<LogStoreFieldValues>> GetFieldValuesAsync(LogStoreTarget target, string field, DateTime fromUtc, DateTime toUtc, int limit,
+                CancellationToken token) => throw new NotSupportedException();
+
+            public Task<LogStoreResult<LogStoreStreams>> GetStreamsAsync(LogStoreTarget target, DateTime fromUtc, DateTime toUtc, int limit, CancellationToken token) =>
+                throw new NotSupportedException();
+
+            public Task<LogStoreResult<LogStoreDropCounters>> GetDropCountersAsync(LogStoreTarget target, CancellationToken token) =>
+                throw new NotSupportedException();
+        }
+
+
+        private sealed class FakeValues : IServerSensorValues
+        {
+            private readonly ConcurrentQueue<(Guid Product, ServerSensorValue Value)> _posted = new();
+
+            public Func<string, string> Refuse { get; set; }
+
+            public IReadOnlyList<ServerSensorValue> Posted(Guid product) => [.. _posted.Where(p => p.Product == product).Select(p => p.Value)];
+
+            public void Clear() => _posted.Clear();
+
+            public Task<Dictionary<string, string>> AddServerValuesAsync(Guid productId, IReadOnlyList<ServerSensorValue> values, CancellationToken token = default)
+            {
+                var answer = new Dictionary<string, string>();
+
+                foreach (var value in values)
+                {
+                    if (Refuse?.Invoke(value.Value.Path) is { } reason)
+                        answer[value.Value.Path] = reason;
+                    else
+                        _posted.Enqueue((productId, value));
+                }
+
+                return Task.FromResult(answer);
+            }
+        }
+
+
+        private sealed class MemoryState : ILogSensorStateStore
+        {
+            public LogSensorStateEntity Entity { get; private set; }
+
+            // Through JSON, as the database keeps it.
+            public LogSensorStateEntity Read() =>
+                Entity is null ? null : System.Text.Json.JsonSerializer.Deserialize<LogSensorStateEntity>(System.Text.Json.JsonSerializer.Serialize(Entity));
+
+            public void Write(LogSensorStateEntity entity) => Entity = entity;
+        }
+    }
+}
