@@ -365,13 +365,29 @@ namespace HSMServer.Core.ProductLogs.Host
 
             var transforms = new JsonObject();
 
+            // A stage with nothing to do (no type has parsing rules) has an empty program, which the agent refuses: it is
+            // left out, and what read from it reads from its inputs.
+            var skipped = new Dictionary<string, JsonArray>(StringComparer.Ordinal);
+
             foreach (var component in masking.Components.Concat(parsing.Components).Concat(routes.Components))
-                transforms[component.Id] = RemapSpec(component.Definition);
+            {
+                var spec = RemapSpec(component.Definition);
+                var inputs = Rewire((JsonArray)spec["inputs"], skipped);
+
+                if (string.IsNullOrWhiteSpace((string)spec["source"]))
+                {
+                    skipped[component.Id] = inputs;
+                    continue;
+                }
+
+                spec["inputs"] = inputs;
+                transforms[component.Id] = spec;
+            }
 
             transforms[GuardId] = new JsonObject
             {
                 ["type"] = "remap",
-                ["inputs"] = new JsonArray(routes.OutputId),
+                ["inputs"] = Rewire(new JsonArray(routes.OutputId), skipped),
                 ["source"] = Guard(classes, targets, retention),
             };
 
@@ -403,6 +419,19 @@ namespace HSMServer.Core.ProductLogs.Host
             };
 
             return new JsonObject { ["transforms"] = transforms, ["sinks"] = sinks };
+        }
+
+        // The inputs with each left-out stage replaced by the inputs it had, in order and without repeats.
+        private static JsonArray Rewire(JsonArray inputs, IReadOnlyDictionary<string, JsonArray> skipped)
+        {
+            var ids = new List<string>();
+
+            foreach (var id in inputs.Select(i => (string)i))
+                foreach (var resolved in skipped.TryGetValue(id, out var replaced) ? replaced.Select(r => (string)r) : [id])
+                    if (!ids.Contains(resolved))
+                        ids.Add(resolved);
+
+            return new JsonArray([.. ids.Select(id => (JsonNode)id)]);
         }
 
         // A generated remap as the schema holds it; Vector's defaults (drop_on_abort true, drop_on_error and

@@ -19,10 +19,22 @@ namespace HSMServer.Core.Tests.ProductLogs
     public sealed class HostConfigurationVectorTests
     {
         [VectorFact]
-        public void TheComposedConfiguration_ValidatesInVector()
-        {
-            var configuration = Composed();
+        public void TheComposedConfiguration_ValidatesInVector() => Validate(Composed());
 
+        // No type and no parsing rules: the parse stage is left out, the rest still connects.
+        [VectorFact]
+        public void TheConfigurationOfAProductWithoutAType_ValidatesInVector()
+        {
+            var composition = HostConfigurationComposer.Compose(HostConfigurationComposerTests.UntypedInput(), HostConfigurationComposerTests.Store(),
+                HostConfigurationComposerTests.Secrets());
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+
+            Validate(composition.Configuration);
+        }
+
+        private static void Validate(HostConfiguration configuration)
+        {
             Run(folder =>
             {
                 var names = configuration.Files.Select(f => f.Name).ToList();

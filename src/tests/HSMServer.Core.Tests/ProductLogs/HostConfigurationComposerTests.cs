@@ -137,6 +137,27 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(5, files.Count);
         }
 
+        // A product with a log name but no type: global masking only, no parsing rules, the store's default class.
+        internal static HostLogInput UntypedInput() =>
+            Input() with { ProductType = null, Rules = new LogRuleSet(Input().Rules.GlobalMasking, []) };
+
+        [Fact]
+        public void AProductWithoutAType_LeavesTheEmptyParseStageOut_AndTheHelperChecksPass()
+        {
+            var composition = Compose(UntypedInput());
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+
+            var transforms = composition.Configuration.Files.Single(f => f.Name == HostConfigurationComposer.PipelineFile).Spec["transforms"]!.AsObject();
+
+            Assert.DoesNotContain("logs_parse", transforms.Select(t => t.Key));
+            Assert.All(transforms, t => Assert.False(t.Value!["type"]!.GetValue<string>() == "remap" && string.IsNullOrWhiteSpace((string)t.Value["source"]), t.Key));
+            Assert.All(transforms.SelectMany(t => t.Value!["inputs"]!.AsArray()), input => Assert.NotEqual("logs_parse", (string)input));
+            Assert.Equal(["logs_mask", "logs_mask_failed"], transforms["logs_restamp"]!["inputs"]!.AsArray().Select(i => (string)i));
+            Assert.Equal(["short"], composition.Configuration.Secrets.Keys.Where(k => k.EndsWith("_user")).Select(k => k[..^5]));
+        }
+
         [Fact]
         public void EachSourceIsReported_WithWhatBecameOfIt()
         {
