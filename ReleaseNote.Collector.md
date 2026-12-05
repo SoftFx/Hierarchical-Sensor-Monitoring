@@ -1,9 +1,10 @@
 # HSM DataCollector 5.0.0-preview
 
-Prerelease for testing. New since 4.2.0-preview: the .NET build of the package targets .NET 8 instead of .NET 6 (#1975). No API or behaviour changes.
+Prerelease for testing. New since 4.2.0-preview: the .NET build of the package targets .NET 8 instead of .NET 6 (#1975), and the table block library bundled in it takes its column types from the ColPack package (ADR-0027). No behaviour changes.
 
 ## Breaking changes
 * The package ships **`net8.0`** and **`net472`** builds; the `net6.0` build is gone (.NET 6 has been out of support since November 2024). Apps on .NET 8, 9, 10 and later use the `net8.0` build; apps on .NET Framework 4.7.2 and later keep the `net472` build. An app on .NET 6 or 7 is not supported by 5.0.0 (NuGet would hand it the .NET Framework build with warning NU1701): move it to .NET 8 or later, or stay on 4.x.
+* `HSMTableBlocks.TableColumnType` and `HSMTableBlocks.TableNullMap`, public in the bundled `HSMTableBlocks.dll` though not part of the collector's API, moved to the new dependency **`ColPack`** (Apache-2.0, pure managed): the same names, values and bit order in the namespace `ColPack.Batches`. Code that named them changes its `using`; the collector's own API (`TableColumn`) is unchanged.
 
 # HSM DataCollector 4.2.0-preview
 
