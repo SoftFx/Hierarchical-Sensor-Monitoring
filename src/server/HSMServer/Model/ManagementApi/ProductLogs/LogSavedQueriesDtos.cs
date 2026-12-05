@@ -56,8 +56,69 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     }
 
 
+    /// <summary>
+    /// The saved queries of a product's type as the product's readers get them in the log catalog, for the admin page
+    /// (#2043): each with the query to run on each store of the product.
+    /// </summary>
+    public sealed record ProductQueryLinksDto
+    {
+        public System.Guid ProductId { get; init; }
+
+        // Null: the product has no type, and so no saved queries.
+        public string ProductType { get; init; }
+
+        public IReadOnlyList<ProductQueryLinksItemDto> Queries { get; init; } = [];
+
+        // The stored rows the answer comes from that cannot be read (the type's, its saved queries'): the answer is partial.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public IReadOnlyList<string> UnreadableRows { get; init; }
+    }
+
+
+    public sealed record ProductQueryLinksItemDto
+    {
+        public string Id { get; init; }
+
+        public string Name { get; init; }
+
+        // One per store of the product, in the catalog's order.
+        public IReadOnlyList<ProductQueryLinkDto> Links { get; init; } = [];
+    }
+
+
+    public sealed record ProductQueryLinkDto
+    {
+        public string Class { get; init; }
+
+        public string Tenant { get; init; }
+
+        // The query to run on this store: limited to the product (scope "product") or as written ("type").
+        public string Query { get; init; }
+
+        // "product" or "type" (LogCatalogQueryLinkDto.Scope).
+        public string Scope { get; init; }
+
+        // vmui of the bundled store with the query, as a path on HSM's own origin (/logs/<class>/select/vmui/#/?query=..),
+        // over the last hour; null for any other store.
+        public string Path { get; init; }
+    }
+
+
     internal static class LogSavedQueriesDtoMapper
     {
+        // The catalog's link with its vmui address made a path on HSM's own origin, the way the product pages link vmui: the
+        // page opens it through the read gate at the address the administrator is on.
+        public static ProductQueryLinkDto ToPageLink(LogCatalog.LogCatalogQueryLinkDto link) => new()
+        {
+            Class = link.Class,
+            Tenant = link.Tenant,
+            Query = link.Query,
+            Scope = link.Scope,
+            Path = link.Url is not null && !string.IsNullOrEmpty(link.Query) && HSMServer.Core.ProductLogs.LogTenant.TryParse(link.Tenant, out var tenant)
+                ? HSMServer.LogStore.LogsUiLinks.Build(link.Class, link.Query, tenant, null, LogCatalog.LogCatalogBuilder.LinkRange)
+                : null,
+        };
+
         public static LogTypeQueriesDto ToDto(LogTypeQueries queries) => new()
         {
             ProductType = queries.TypeName,

@@ -211,7 +211,7 @@ namespace HSMServer.Core.Tests.Views
                     ProductType = Markup,
                     LogsInUse = true,
                 },
-            ], [Markup]);
+            ], [Markup], typeName: Markup, section: "sensors");
 
             var html = await Render("~/Views/ProductLogs/Index.cshtml", model);
 
@@ -228,6 +228,14 @@ namespace HSMServer.Core.Tests.Views
             using var document = System.Text.Json.JsonDocument.Parse(json);
             Assert.Equal(Markup + "</script><script>alert(2)</script>", document.RootElement.GetProperty("products")[0].GetProperty("productName").GetString());
             Assert.Equal("names", document.RootElement.GetProperty("tab").GetString());
+
+            // The type to open on the Product types tab (step 8.4) is in the block the same way.
+            Assert.Equal(Markup, document.RootElement.GetProperty("typeName").GetString());
+            Assert.Equal("sensors", document.RootElement.GetProperty("section").GetString());
+
+            // The types tab is markup of the view only: its data arrives from the JSON actions.
+            Assert.Contains("id=\"pl-pane-types\"", html);
+            Assert.DoesNotContain("coming in a later step", html[html.IndexOf("id=\"pl-pane-types\"", StringComparison.Ordinal)..html.IndexOf("id=\"pl-pane-store\"", StringComparison.Ordinal)]);
         }
 
         [Fact]

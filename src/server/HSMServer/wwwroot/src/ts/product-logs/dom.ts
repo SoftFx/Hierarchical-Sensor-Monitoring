@@ -61,6 +61,19 @@ export function link(path: string, query: Record<string, string>, text: string, 
     return el('a', { className, text, attrs: { href: path + (parts.length > 0 ? '?' + parts.join('&') : '') } });
 }
 
+// A link to vmui behind HSM's read gate, as the server answered it: a path on this origin under /logs/ only (the server
+// builds it with the query encoded). Anything else is not linked: null.
+export function logsUiLink(path: string | null | undefined, text: string): HTMLAnchorElement | null {
+    if (!path || !isLogsUiPath(path))
+        return null;
+
+    return el('a', { text, attrs: { href: path, target: '_blank', rel: 'noopener noreferrer' } });
+}
+
+export function isLogsUiPath(path: string): boolean {
+    return isRelativePath(path) && path.startsWith('/logs/') && !/[\u0000-\u001f\\]/.test(path);
+}
+
 export function byId<T extends HTMLElement = HTMLElement>(id: string): T {
     const node = document.getElementById(id);
 
@@ -68,6 +81,54 @@ export function byId<T extends HTMLElement = HTMLElement>(id: string): T {
         throw new Error(`The page has no element '${id}'.`);
 
     return node as T;
+}
+
+type Lockable = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLButtonElement | HTMLFieldSetElement;
+
+const Locked = 'data-pl-locked';
+
+// An editor's write is in flight: its fields and buttons are disabled until `work` is done, because the answer replaces
+// the draft and anything typed meanwhile would be lost; a second click cannot send it twice either. When applying the
+// answer waits on anything, `work` covers the applying too. Only what this call disabled is enabled again, and a control
+// the page enables or disables meanwhile goes through setEnabled, so the state it wanted is the one left after the lock.
+export async function whileSaving<T>(scope: HTMLElement | HTMLElement[], work: () => Promise<T>): Promise<T> {
+    const scopes = Array.isArray(scope) ? scope : [scope];
+    const controls = scopes
+        .flatMap(node => Array.from(node.querySelectorAll<Lockable>('input, textarea, select, button, fieldset')))
+        .filter(control => !control.disabled);
+
+    for (const control of controls) {
+        control.disabled = true;
+        control.setAttribute(Locked, '');
+    }
+
+    for (const node of scopes)
+        node.setAttribute('aria-busy', 'true');
+
+    try {
+        return await work();
+    }
+    finally {
+        for (const control of scopes.flatMap(node => Array.from(node.querySelectorAll<Lockable>(`[${Locked}]`)))) {
+            control.disabled = false;
+            control.removeAttribute(Locked);
+        }
+
+        for (const node of scopes)
+            node.removeAttribute('aria-busy');
+    }
+}
+
+// Enables or disables a control the page keeps (not one rendered afresh). Under a whileSaving lock it stays disabled, and
+// the lock's end leaves it as asked here.
+export function setEnabled(control: Lockable, enabled: boolean): void {
+    if (control.hasAttribute(Locked) || (control.disabled && enabled && control.closest('[aria-busy="true"]'))) {
+        control.toggleAttribute(Locked, enabled);
+        control.disabled = true;
+        return;
+    }
+
+    control.disabled = !enabled;
 }
 
 export function setText(node: Node, text: string | null | undefined): void {

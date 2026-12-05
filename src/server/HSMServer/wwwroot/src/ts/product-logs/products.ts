@@ -4,51 +4,10 @@
 
 import * as api from './api';
 import { ApiFail, FolderTenant, LogSource, PageData, ProductHosts, ProductListItem, ProductLogs, ProductType } from './api';
-import { append, button, byId, cell, clear, el, noteRow, setText, show, time } from './dom';
-import { clearErrors, reportFailure, showBanner, unreadableText } from './errors';
-
-type FieldType = 'text' | 'list' | 'int' | 'bool';
-type FieldDef = [field: string, label: string, type: FieldType];
-
-const SourceKinds = ['folder', 'windowsEventLog', 'journal', 'containers'];
-
-// The conventional sources a product reads without listing them; a listed entry with the id changes or switches one off.
-const ConventionSources = new Map<string, string>([
-    ['convention:root', 'folder'],
-    ['convention:containers', 'containers'],
-]);
-
-const CommonFields: FieldDef[] = [
-    ['application', 'Application', 'text'],
-    ['log', 'Log', 'text'],
-];
-
-// The kind-specific members of a source (LogSourceDto); the others stay null for the kind.
-const KindFields: Record<string, FieldDef[]> = {
-    folder: [
-        ['path', 'Path', 'text'],
-        ['include', 'File masks, one per line', 'list'],
-        ['exclude', 'Exclusions, one per line', 'list'],
-        ['fingerprintLines', 'Fingerprint lines', 'int'],
-        ['skipHeaderLines', 'Skip header lines', 'int'],
-        ['deleteUploaded', 'Delete uploaded files', 'bool'],
-    ],
-    windowsEventLog: [
-        ['channels', 'Channels, one per line', 'list'],
-        ['eventFilter', 'Event filter', 'text'],
-    ],
-    journal: [
-        ['units', 'Units, one per line', 'list'],
-    ],
-    containers: [
-        ['includeNames', 'Container names, one per line', 'list'],
-        ['excludeNames', 'Excluded names, one per line', 'list'],
-        ['includeImages', 'Images, one per line', 'list'],
-        ['excludeImages', 'Excluded images, one per line', 'list'],
-        ['includeLabels', 'Labels, one per line', 'list'],
-        ['excludeLabels', 'Excluded labels, one per line', 'list'],
-    ],
-};
+import { button, byId, cell, clear, el, noteRow, setEnabled, setText, show, time, whileSaving } from './dom';
+import { clearErrors, reportFailure, showBanner, showSummary, unreadableText } from './errors';
+import { hasLocalErrors } from './fields';
+import { describe, newSource, renderSourceList, sourcesForWrite } from './sources';
 
 
 interface State {
@@ -71,6 +30,11 @@ export interface ProductsTab {
     select(productId: string): void;
     refreshList(): Promise<void>;
     onListChanged(listener: () => void): void;
+    // A write made on another tab changed this product (a name attached on the Names tab): read it again when it is the
+    // one open, keeping a dirty sources draft, whose base follows only when that write was the only change since.
+    reloadIfSelected(productId: string): Promise<void>;
+    // The product types changed on the Product types tab.
+    setTypes(names: string[]): void;
 }
 
 
@@ -184,8 +148,9 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         await loadProduct(false);
     }
 
-    // keepDraft: the sources draft survives (a write of the names, which do not touch the sources).
-    async function loadProduct(keepDraft: boolean): Promise<void> {
+    // keepDraft: the sources draft survives (a write of the names, which do not touch the sources). ownWrite: the read
+    // follows a write this page made (see setProduct).
+    async function loadProduct(keepDraft: boolean, ownWrite = false): Promise<void> {
         const id = state.selected;
         const token = selection;
 
@@ -203,7 +168,7 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
             return failGlobal(result);
         }
 
-        if (!await setProduct(result.data, token, keepDraft))
+        if (!await setProduct(result.data, token, keepDraft, ownWrite))
             return;
 
         void loadTenant();
@@ -308,23 +273,27 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         if (state.dirty && !window.confirm('Setting the type drops the unsaved changes of the sources. Go on?'))
             return;
 
+        const productId = state.product.productId;
         const value = byId<HTMLSelectElement>('plProductType').value;
         const token = selection;
-        const result = await api.post<ProductLogs>('SetProductType', { productId: state.product.productId }, { productType: value || null });
 
-        void refreshList();
+        await whileSaving([typeCard, sourcesCard], async () => {
+            const result = await api.post<ProductLogs>('SetProductType', { productId }, { productType: value || null });
 
-        if (token !== selection)
-            return;
+            void refreshList();
 
-        if (api.failed(result))
-            return reportFailure(typeCard, result, summary);
+            if (token !== selection)
+                return;
 
-        clearErrors(typeCard, summary);
-        state.dirty = false;
+            if (api.failed(result))
+                return reportFailure(typeCard, result, summary);
 
-        if (await setProduct(result.data, token, false))
-            void loadHosts();
+            clearErrors(typeCard, summary);
+            setDirty(false);
+
+            if (await setProduct(result.data, token, false))
+                void loadHosts();
+        });
     });
 
 
@@ -339,14 +308,14 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         input.value = '';
 
         if (!folderId) {
-            input.disabled = true;
-            saveButton.disabled = true;
+            setEnabled(input, false);
+            setEnabled(saveButton, false);
             setText(note, `The product is in no folder: its lines go to ${state.product?.tenant ?? 'the default tenant'}.`);
             return;
         }
 
-        input.disabled = false;
-        saveButton.disabled = false;
+        setEnabled(input, true);
+        setEnabled(saveButton, true);
 
         const token = selection;
         const result = await api.get<FolderTenant>('FolderTenant', { folderId });
@@ -374,16 +343,19 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
 
         const tenant = byId<HTMLInputElement>('plFolderTenant').value.trim();
         const token = selection;
-        const result = await api.post<FolderTenant>('SetFolderTenant', { folderId }, { tenant: tenant || null });
 
-        if (token !== selection)
-            return;
+        await whileSaving(typeCard, async () => {
+            const result = await api.post<FolderTenant>('SetFolderTenant', { folderId }, { tenant: tenant || null });
 
-        if (api.failed(result))
-            return reportFailure(typeCard, result, summary);
+            if (token !== selection)
+                return;
 
-        clearErrors(typeCard, summary);
-        await loadProduct(true);
+            if (api.failed(result))
+                return reportFailure(typeCard, result, summary);
+
+            clearErrors(typeCard, summary);
+            await loadProduct(true);
+        });
     });
 
 
@@ -442,8 +414,9 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         const nameInput = byId<HTMLInputElement>('plNewName');
         const tenantInput = byId<HTMLInputElement>('plNewNameTenant');
         const token = selection;
-        const result = await api.post<ProductLogs>('AddLogName', { productId: state.product.productId },
-            { name: nameInput.value.trim(), tenant: tenantInput.value.trim() || null });
+        const productId = state.product.productId;
+        const result = await whileSaving(namesCard, () => api.post<ProductLogs>('AddLogName', { productId },
+            { name: nameInput.value.trim(), tenant: tenantInput.value.trim() || null }));
 
         void refreshList();
 
@@ -468,120 +441,13 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
     }
 
     function renderSources(): void {
-        const list = byId('plSources');
-
-        clear(list);
-
-        if (state.draft.length === 0)
-            list.appendChild(el('p', { className: 'text-muted small', text: 'No own sources.' }));
-
-        state.draft.forEach((source, index) => list.appendChild(sourceEditor(source, index)));
+        renderSourceList(byId('plSources'), state.draft, {
+            idPrefix: 'plSource',
+            onChange: () => setDirty(true),
+            rerender: renderSources,
+        }, 'No own sources.');
 
         renderTypeSources();
-    }
-
-    function sourceEditor(source: LogSource, index: number): HTMLElement {
-        const key = `sources[${index}]`;
-        const card = el('div', { className: 'border rounded p-2 mb-2', attrs: { 'data-error-key': key } });
-
-        const kind = el('select', { className: 'form-select form-select-sm w-auto', attrs: { 'data-error-key': `${key}.kind`, 'aria-label': 'Kind' } });
-
-        for (const name of SourceKinds) {
-            const option = el('option', { text: name, attrs: { value: name } });
-            option.selected = name === source.kind;
-            kind.appendChild(option);
-        }
-
-        // A conventional source keeps its kind, and the conventional root has no path: the agent knows it.
-        const convention = !!source.id && ConventionSources.has(source.id);
-        kind.disabled = convention;
-
-        kind.addEventListener('change', () => {
-            for (const [field] of KindFields[source.kind] ?? [])
-                source[field] = null;
-
-            source.kind = kind.value;
-            source.deleteUploaded = null;
-            setDirty(true);
-            renderSources();
-        });
-
-        const enabled = el('input', { className: 'form-check-input', attrs: { type: 'checkbox', id: `plSourceEnabled${index}` } });
-        enabled.checked = source.enabled !== false;
-        enabled.addEventListener('change', () => {
-            source.enabled = enabled.checked;
-            setDirty(true);
-        });
-
-        const header = el('div', { className: 'd-flex align-items-center gap-2 mb-2' },
-            kind,
-            el('span', { className: 'small text-muted text-break', text: source.id ? `id ${source.id}` : 'new source' }),
-            el('div', { className: 'form-check ms-auto mb-0' },
-                enabled,
-                el('label', { className: 'form-check-label small', text: 'Enabled', attrs: { for: `plSourceEnabled${index}` } })),
-            button('Remove', 'btn btn-sm btn-outline-danger', () => {
-                state.draft.splice(index, 1);
-                setDirty(true);
-                renderSources();
-            }));
-
-        const grid = el('div', { className: 'row g-2' });
-
-        for (const def of [...CommonFields, ...(KindFields[source.kind] ?? [])]) {
-            if (convention && def[0] === 'path')
-                continue;
-
-            grid.appendChild(fieldEditor(source, def, `${key}.${def[0]}`, index));
-        }
-
-        append(card, header, grid);
-
-        return card;
-    }
-
-    function fieldEditor(source: LogSource, [field, label, type]: FieldDef, errorKey: string, index: number): HTMLElement {
-        const id = `plSource${index}_${field}`;
-        const column = el('div', { className: type === 'list' ? 'col-md-6' : 'col-md-4' });
-        const value = source[field];
-
-        if (type === 'bool') {
-            const input = el('input', { className: 'form-check-input', attrs: { type: 'checkbox', id, 'data-error-key': errorKey } });
-            input.checked = value === true;
-            input.addEventListener('change', () => {
-                source[field] = input.checked;
-                setDirty(true);
-            });
-
-            column.appendChild(el('div', { className: 'form-check mt-4' }, input, el('label', { className: 'form-check-label small', text: label, attrs: { for: id } })));
-            return column;
-        }
-
-        column.appendChild(el('label', { className: 'form-label small mb-0', text: label, attrs: { for: id } }));
-
-        if (type === 'list') {
-            const area = el('textarea', { className: 'form-control form-control-sm', attrs: { id, rows: '2', 'data-error-key': errorKey } });
-            area.value = Array.isArray(value) ? value.map(v => String(v)).join('\n') : '';
-            area.addEventListener('input', () => {
-                const lines = area.value.split('\n').map(line => line.trim()).filter(line => line.length > 0);
-                source[field] = lines.length > 0 ? lines : null;
-                setDirty(true);
-            });
-
-            column.appendChild(area);
-            return column;
-        }
-
-        const input = el('input', { className: 'form-control form-control-sm', attrs: { id, type: type === 'int' ? 'number' : 'text', 'data-error-key': errorKey, autocomplete: 'off' } });
-        input.value = value === null || value === undefined ? '' : String(value);
-        input.addEventListener('input', () => {
-            const text = input.value.trim();
-
-            source[field] = text === '' ? null : type === 'int' ? Number.parseInt(text, 10) : input.value;
-            setDirty(true);
-        });
-
-        column.appendChild(input);
-        return column;
     }
 
     function renderTypeSources(): void {
@@ -636,60 +502,58 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         if (!state.product)
             return;
 
-        const sources = state.draft.map(source => {
-            const copy: LogSource = { ...source };
-            delete copy.origin;
-            return copy;
-        });
+        if (hasLocalErrors(sourcesCard))
+            return showSummary(summary, 'Correct the marked fields first: they are not in the draft.', []);
 
+        const productId = state.product.productId;
+        const sources = sourcesForWrite(state.draft);
         const token = selection;
-        const result = await api.post<ProductLogs>('SetProductSources', { productId: state.product.productId }, {
-            sources,
-            disabledTypeSourceIds: [...state.disabled],
-            expectedRevision: state.baseRevision,
-            expectedTypeRevision: state.baseTypeRevision,
-        });
 
-        if (token !== selection) {
-            void refreshList();
-            return;
-        }
+        // The answer replaces the draft once setProduct has read the type: the lock lasts until then.
+        await whileSaving([typeCard, sourcesCard], async () => {
+            const result = await api.post<ProductLogs>('SetProductSources', { productId }, {
+                sources,
+                disabledTypeSourceIds: [...state.disabled],
+                expectedRevision: state.baseRevision,
+                expectedTypeRevision: state.baseTypeRevision,
+            });
 
-        if (api.failed(result)) {
-            if (result.status === 409) {
-                clearErrors(sourcesCard, summary);
-                setText(byId('plSourcesConflictText'), `Changed by someone else: ${result.message} Your draft is kept below.`);
-                show(byId('plSourcesConflict'), true);
+            if (token !== selection) {
+                void refreshList();
                 return;
             }
 
-            return reportFailure(sourcesCard, result, summary);
-        }
+            if (api.failed(result)) {
+                if (result.status === 409) {
+                    clearErrors(sourcesCard, summary);
+                    setText(byId('plSourcesConflictText'), `Changed by someone else: ${result.message} Your draft is kept below.`);
+                    show(byId('plSourcesConflict'), true);
+                    return;
+                }
 
-        clearErrors(sourcesCard, summary);
-        state.dirty = false;
-        void refreshList();
+                return reportFailure(sourcesCard, result, summary);
+            }
 
-        if (await setProduct(result.data, token, false))
-            void loadHosts();
+            clearErrors(sourcesCard, summary);
+            setDirty(false);
+            void refreshList();
+
+            if (await setProduct(result.data, token, false))
+                void loadHosts();
+        });
     });
 
     byId('plSourcesReload').addEventListener('click', async () => {
-        state.dirty = false;
+        setDirty(false);
         clearErrors(sourcesCard, summary);
         await loadProduct(false);
     });
 
     byId('plAddSource').addEventListener('click', () => {
-        const value = byId<HTMLSelectElement>('plNewSourceKind').value;
+        const source = newSource(state.draft, byId<HTMLSelectElement>('plNewSourceKind').value);
 
-        // A conventional source is listed once, switched off: that is what listing it is for most of the time.
-        if (ConventionSources.has(value)) {
-            if (!state.draft.some(source => source.id === value))
-                state.draft.push({ id: value, kind: ConventionSources.get(value), enabled: false });
-        }
-        else
-            state.draft.push({ kind: value, enabled: true });
+        if (source)
+            state.draft.push(source);
 
         setDirty(true);
         renderSources();
@@ -807,24 +671,14 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         },
         refreshList,
         onListChanged: listener => listeners.push(listener),
+        reloadIfSelected: async (productId: string) => {
+            if (productId === state.selected)
+                await loadProduct(true, true);
+        },
+        setTypes: (names: string[]) => {
+            state.types = [...names];
+            renderType();
+        },
     };
 }
 
-
-// What a source reads, in one line of text.
-export function describe(source: LogSource): string {
-    const list = (field: string) => Array.isArray(source[field]) ? (source[field] as unknown[]).map(v => String(v)).join(', ') : '';
-
-    switch (source.kind) {
-        case 'folder':
-            return [source.path ?? (source.id === 'convention:root' ? 'the conventional root' : ''), list('include')].filter(Boolean).join(' ');
-        case 'windowsEventLog':
-            return list('channels');
-        case 'journal':
-            return list('units');
-        case 'containers':
-            return list('includeNames') || 'all containers';
-        default:
-            return '';
-    }
-}
