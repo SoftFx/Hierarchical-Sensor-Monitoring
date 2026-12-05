@@ -77,26 +77,38 @@ fn check(result: libc::c_int) -> io::Result<()> {
 impl Folder {
     /// Open `folder`, which must be `root` or below it (both plain absolute paths).
     pub fn open_beneath(root: &Path, folder: &Path) -> Result<Folder, String> {
+        Self::try_open_beneath(root, folder).map_err(|error| {
+            format!(
+                "cannot open {} beneath {} without links: {error}",
+                folder.display(),
+                root.display()
+            )
+        })
+    }
+
+    /// [`Folder::open_beneath`] with the system's error: `ELOOP` (or `EXDEV`, `ENOTDIR`) for a
+    /// link on the way, `ENOENT` for a name that is gone.
+    pub fn try_open_beneath(root: &Path, folder: &Path) -> io::Result<Folder> {
+        let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidInput, what);
         if !is_plain_absolute(root) || !is_plain_absolute(folder) {
-            return Err(format!(
+            return Err(invalid(format!(
                 "{} or {} is not a plain absolute path",
                 root.display(),
                 folder.display()
-            ));
+            )));
         }
         let Ok(below) = folder.strip_prefix(root) else {
-            return Err(format!(
+            return Err(invalid(format!(
                 "{} is not below {}",
                 folder.display(),
                 root.display()
-            ));
+            )));
         };
         let root_fd = openat2(
             libc::AT_FDCWD,
             root,
             libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
-        )
-        .map_err(|error| format!("cannot open {} without links: {error}", root.display()))?;
+        )?;
         let fd = if below.as_os_str().is_empty() {
             root_fd
         } else {
@@ -104,19 +116,15 @@ impl Folder {
                 root_fd.as_raw_fd(),
                 below,
                 libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
-            )
-            .map_err(|error| {
-                format!(
-                    "cannot open {} beneath {} without links: {error}",
-                    folder.display(),
-                    root.display()
-                )
-            })?
+            )?
         };
-        let real = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
-            .map_err(|error| format!("cannot read the name of {}: {error}", folder.display()))?;
+        let real = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
         if real != folder {
-            return Err(format!("{} opened as {}", folder.display(), real.display()));
+            return Err(io::Error::other(format!(
+                "{} opened as {}",
+                folder.display(),
+                real.display()
+            )));
         }
         Ok(Folder {
             fd,
@@ -149,6 +157,29 @@ impl Folder {
         check(unsafe {
             libc::renameat2(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_NOREPLACE)
         })
+    }
+
+    /// Open a name in the folder for reading, without following a link and without blocking (a
+    /// FIFO is not waited on), not as a controlling terminal.
+    pub fn open_read(&self, name: &OsStr) -> io::Result<fs::File> {
+        let name = check_name(name)?;
+        // SAFETY: a valid descriptor and a NUL-terminated name.
+        let fd = unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_NOCTTY
+                    | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the kernel just returned this descriptor; nothing else owns it.
+        Ok(fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
     /// `unlinkat` of a file in the folder.

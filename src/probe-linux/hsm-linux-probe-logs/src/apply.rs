@@ -70,8 +70,14 @@ impl Layout {
     pub fn data_dir(&self) -> PathBuf {
         self.state_dir.join("data")
     }
+    /// What Vector's unit sees of the helper's state besides its configuration: the logins and
+    /// the metrics socket. The rest of the state folder (staging, `applied.json`, the deletion
+    /// journal) is not in its view.
+    pub fn shared_dir(&self) -> PathBuf {
+        self.state_dir.join("shared")
+    }
     pub fn secrets_file(&self) -> PathBuf {
-        self.state_dir.join("secrets.json")
+        self.shared_dir().join("secrets.json")
     }
     /// What was applied, with the version of each file.
     pub fn applied_file(&self) -> PathBuf {
@@ -79,7 +85,13 @@ impl Layout {
     }
     /// The helper listens here; Vector sends its metrics to it (`crate::metrics`).
     pub fn metrics_socket(&self) -> PathBuf {
-        self.state_dir.join("metrics.sock")
+        self.shared_dir().join("metrics.sock")
+    }
+    /// The state folder and the folder shared with Vector, root's with Vector's group reading
+    /// them: before the helper listens on the metrics socket.
+    pub fn prepare_shared(&self) -> Result<(), String> {
+        own_dir(&self.state_dir, self.group())?;
+        own_dir(&self.shared_dir(), self.group())
     }
     fn staging_set(&self) -> PathBuf {
         self.staging_dir().join("set")
@@ -567,6 +579,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
         let group = layout.group();
         for dir in [
             layout.state_dir.clone(),
+            layout.shared_dir(),
             layout.config_dir(),
             layout.staging_dir(),
             layout.staging_set(),
@@ -747,8 +760,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
                     break;
                 }
             }
-            // The files Vector refused that no other refused file reads from are the cause;
-            // the ones reading from them are tried again without them.
+            // The files Vector refused that read from no other refused file are the cause; the
+            // ones reading from a refused file are tried again without it.
             let failed: Vec<(&String, &str)> = pending
                 .iter()
                 .filter_map(|name| {

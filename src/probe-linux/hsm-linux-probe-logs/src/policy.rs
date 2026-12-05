@@ -8,10 +8,13 @@
 //!   none by default, so nothing is shipped until the operator (or the server bundle's
 //!   `install.sh`) names the log store;
 //! * `readRoots` — the folders a `file` source may read under (default `/var/log/hsm`); also the
-//!   only log folders Vector's unit sees at all ([`Policy::vector_drop_in`]), so a link planted
-//!   under them to a file elsewhere leads nowhere;
+//!   only log folders Vector's unit sees at all ([`Policy::vector_drop_in`]), bound from the read
+//!   view ([`ViewKind`]: root mounts each one there before the unit starts, only when no other user
+//!   can replace it, `nosymfollow`), so no link under them is followed at all;
 //! * `deletionRoots` — the folders delivered files may be deleted under (default `/var/log/hsm`);
-//!   a source deletes outside `/var/log/hsm` only when it also says `deleteOutsideRoot`;
+//!   a source deletes outside `/var/log/hsm` only when it also says `deleteOutsideRoot`; the only
+//!   folders the helper's unit may write in ([`Policy::unit_drop_in`], `BindPaths=` from the delete
+//!   view, never `ReadWritePaths=`, which follows a link put in a root's place);
 //! * `minRetentionSecs` — no source keeps a delivered file for less (default one day);
 //! * `journaldUnits` — the journal units a `journald` source may read: glob patterns over the unit
 //!   name (`app-*.service`); none by default, so no journal is shipped;
@@ -136,7 +139,7 @@ impl Policy {
             ("deletionRoots", &self.deletion_roots),
         ] {
             for root in roots {
-                // Roots become ReadWritePaths= and BindReadOnlyPaths= entries of the units: a
+                // Roots become BindPaths= and BindReadOnlyPaths= entries of the units: a
                 // space, quote, backslash, `%` or `:` there would make it another path, a
                 // specifier or a bind destination.
                 let printable = root.to_str().is_some_and(|text| {
@@ -325,26 +328,56 @@ impl Policy {
             .collect()
     }
 
-    /// `ReadWritePaths=` of the helper's unit for the deletion roots: the unit is read-only
-    /// everywhere else.
+    /// The roots of a view that are not under another one of it (the outer one already holds
+    /// them), each once.
+    pub fn outermost(roots: &[PathBuf]) -> Vec<&Path> {
+        let mut out: Vec<&Path> = Vec::new();
+        for root in roots {
+            let covered = roots
+                .iter()
+                .any(|other| other != root && is_under(root, other));
+            if !covered && !out.contains(&root.as_path()) {
+                out.push(root);
+            }
+        }
+        out
+    }
+
+    /// The roots of a view: the read roots for Vector's, the deletion roots for the helper's.
+    pub fn view_roots(&self, kind: ViewKind) -> Vec<&Path> {
+        match kind {
+            ViewKind::Read => Self::outermost(&self.read_roots),
+            ViewKind::Delete => Self::outermost(&self.deletion_roots),
+        }
+    }
+
+    /// The helper unit's deletion roots: each bound read-write from its view
+    /// (`hsm-linux-probe-logs --prepare-view delete`, run as root before the unit starts), the
+    /// unit being read-only everywhere else. A root the view does not hold (a link, or a parent
+    /// another user may change) stays read-only.
     pub fn unit_drop_in(&self) -> String {
         let mut text = String::from(
             "# Written by hsm-linux-probe-logs --write-unit-drop-ins from /etc/hsm-linux-probe/logs-policy.json\n\
              # (deletionRoots). Run it again and `systemctl daemon-reload` after editing that file.\n\
              [Service]\n",
         );
-        for root in &self.deletion_roots {
-            // '-': a root that does not exist yet does not stop the unit.
-            text.push_str(&format!("ReadWritePaths=-{}\n", root.display()));
+        for root in self.view_roots(ViewKind::Delete) {
+            // '-': a root the view does not hold does not stop the unit.
+            text.push_str(&format!(
+                "BindPaths=-{}:{}\n",
+                ViewKind::Delete.path_of(root).display(),
+                root.display()
+            ));
         }
         text
     }
 
     /// What Vector's unit sees of the host besides the fixed paths of the unit itself: the unit
     /// starts from an empty read-only root (`TemporaryFileSystem=/:ro`), and this drop-in binds the
-    /// read roots, the journal only when `journaldUnits` names a unit and the Docker socket only
-    /// when `containers` names a prefix. A link under a read root then resolves inside that view:
-    /// one to `/root/x` or `/etc/shadow` finds nothing.
+    /// read roots from their view (`hsm-linux-probe-logs --prepare-view read`, run as root before
+    /// Vector starts: binds that follow no link, of roots no other user can replace), the journal
+    /// only when `journaldUnits` names a unit and the Docker socket only when `containers` names a
+    /// prefix. A link under a read root is not followed at all.
     pub fn vector_drop_in(&self) -> String {
         let mut text = String::from(
             "# Written by hsm-linux-probe-logs --write-unit-drop-ins from /etc/hsm-linux-probe/logs-policy.json\n\
@@ -352,9 +385,13 @@ impl Policy {
              # `systemctl daemon-reload` and `systemctl try-restart hsm-vector` after editing that file.\n\
              [Service]\n",
         );
-        for root in &self.read_roots {
-            // '-': a root that does not exist yet does not stop the unit.
-            text.push_str(&format!("BindReadOnlyPaths=-{}\n", root.display()));
+        for root in self.view_roots(ViewKind::Read) {
+            // '-': a root the view does not hold does not stop the unit.
+            text.push_str(&format!(
+                "BindReadOnlyPaths=-{}:{}\n",
+                ViewKind::Read.path_of(root).display(),
+                root.display()
+            ));
         }
         if !self.journald_units.is_empty() {
             // journalctl finds the journal of this machine by its id.
@@ -367,6 +404,47 @@ impl Policy {
             text.push_str("BindPaths=-/var/run/docker.sock\n");
         }
         text
+    }
+}
+
+/// Where root prepares the folders the units bind (`crate::view`): binds of the policy's roots
+/// that follow no link, made only of roots no other user can replace.
+pub const VIEW_DIR: &str = "/run/hsm-linux-probe-view";
+
+/// Which roots a view holds, and for which unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewKind {
+    /// The read roots, read-only, for Vector's unit.
+    Read,
+    /// The deletion roots, writable, for the helper's unit.
+    Delete,
+}
+
+impl ViewKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ViewKind::Read => "read",
+            ViewKind::Delete => "delete",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<ViewKind> {
+        match text {
+            "read" => Some(ViewKind::Read),
+            "delete" => Some(ViewKind::Delete),
+            _ => None,
+        }
+    }
+
+    /// The view's folder under [`VIEW_DIR`].
+    pub fn dir(self) -> PathBuf {
+        Path::new(VIEW_DIR).join(self.name())
+    }
+
+    /// Where the view holds `root`: its path below the view's folder.
+    pub fn path_of(self, root: &Path) -> PathBuf {
+        let below = root.strip_prefix("/").unwrap_or(root);
+        self.dir().join(below)
     }
 }
 
@@ -449,26 +527,41 @@ mod tests {
             policy.deletion_root_of(Path::new("/srv/app/logs/x/a.log")),
             Some(Path::new("/srv/app/logs"))
         );
-        assert!(policy
-            .unit_drop_in()
-            .contains("ReadWritePaths=-/srv/app/logs\n"));
+        // Writable only through the view root prepares, never the path itself (a link there
+        // would make its target writable).
+        let helper = policy.unit_drop_in();
+        assert!(helper
+            .contains("BindPaths=-/run/hsm-linux-probe-view/delete/srv/app/logs:/srv/app/logs\n"));
+        assert!(!helper.contains("ReadWritePaths"));
     }
 
-    /// Vector's unit sees the read roots, and the journal and the Docker socket only when the
-    /// policy allows a unit or a container.
+    /// Vector's unit sees the read roots from their view, and the journal and the Docker socket
+    /// only when the policy allows a unit or a container.
     #[test]
     fn vectors_view_of_the_host_follows_the_policy() {
         let defaults = Policy::default().vector_drop_in();
-        assert!(defaults.contains("[Service]\nBindReadOnlyPaths=-/var/log/hsm\n"));
+        assert!(defaults.contains(
+            "[Service]\nBindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/log/hsm:/var/log/hsm\n"
+        ));
         assert!(!defaults.contains("/var/log/journal"));
         assert!(!defaults.contains("docker.sock"));
         assert_eq!(defaults.matches("Paths=").count(), 1);
         let policy = Policy::parse(
-            r#"{"readRoots": ["/var/log/hsm", "/srv/app/logs"], "journaldUnits": ["nginx.service"], "containers": ["app-"]}"#,
+            r#"{"readRoots": ["/var/log/hsm", "/srv/app/logs", "/var/log/hsm/app", "/srv/app/logs"],
+                "journaldUnits": ["nginx.service"], "containers": ["app-"]}"#,
         )
         .unwrap();
         let text = policy.vector_drop_in();
-        assert!(text.contains("BindReadOnlyPaths=-/srv/app/logs\n"));
+        assert!(text.contains(
+            "BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/srv/app/logs:/srv/app/logs\n"
+        ));
+        // A root inside another and a repeated one are bound once, by the outer one.
+        assert_eq!(
+            text.matches("BindReadOnlyPaths=-/run/").count(),
+            2,
+            "{text}"
+        );
+        assert!(!text.contains("/var/log/hsm/app"));
         assert!(text
             .contains("BindReadOnlyPaths=-/var/log/journal -/run/log/journal -/etc/machine-id\n"));
         assert!(text.contains("BindPaths=-/var/run/docker.sock\n"));
@@ -522,7 +615,7 @@ mod tests {
             r#"{"sinkHosts": ["a b"]}"#,
             r#"{"sinkHosts": ["user@host"]}"#,
             r#"{"unknown": 1}"#,
-            // A deletion root becomes a ReadWritePaths= line: no second path, quote or specifier.
+            // A root becomes a BindPaths= line: no second path, quote, specifier or destination.
             r#"{"deletionRoots": ["/var/log/hsm /etc"]}"#,
             r#"{"deletionRoots": ["/var/log/\"x\""]}"#,
             r#"{"deletionRoots": ["/var/log/%h"]}"#,

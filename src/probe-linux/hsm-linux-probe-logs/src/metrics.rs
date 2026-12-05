@@ -2,7 +2,7 @@
 //!
 //! The base file routes `internal_metrics` through a filter (only the series below) into a `socket`
 //! sink in unix mode, JSON lines (`{"name", "namespace", "tags", "counter"|"gauge": {"value"}}`),
-//! connected to `/var/lib/hsm-vector/metrics.sock`. The helper creates that socket and listens on
+//! connected to `/var/lib/hsm-vector/shared/metrics.sock`. The helper creates that socket and listens on
 //! it ([`SocketMetrics`]); only root can create a file in that folder and only root and Vector's
 //! group can reach it, and a connection whose peer is not Vector's user is closed unread. Before,
 //! Vector served the metrics on a loopback TCP port, which any local user could take first (the
@@ -488,18 +488,46 @@ mod tests {
             "a closed connection left a reading"
         );
         drop(metrics);
-
-        // Only Vector's user is read.
-        let strict = SocketMetrics::listen(&path, None, Some(me.wrapping_add(1))).unwrap();
-        let mut other = UnixStream::connect(&path).unwrap();
-        let _ = other.write_all(&sent);
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(strict.scrape().is_err(), "another user's metrics were read");
-        drop(strict);
         // Something that is not a socket is never replaced.
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, b"x").unwrap();
         assert!(SocketMetrics::listen(&path, None, None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Third review, finding 6: a listener for Vector's uid never reads a peer of another uid,
+    /// however long it writes (the same lines from Vector's uid are read: the test above).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_users_metrics_are_never_read() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let dir = std::env::temp_dir().join(format!("hsm-metrics-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: getuid has no failure mode.
+        let me = unsafe { libc::getuid() };
+        let vectors_uid = me.wrapping_add(1);
+        let path = dir.join("metrics.sock");
+        let metrics = SocketMetrics::listen(&path, None, Some(vectors_uid)).unwrap();
+        let mut sent = line("reloaded_total", r#"{"host":"h"}"#, "counter", 3.0);
+        sent.push(b'\n');
+        let mut other = UnixStream::connect(&path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            // The listener may close the connection: later writes then fail, which is fine.
+            let _ = other.write_all(&sent);
+            assert!(
+                metrics.scrape().is_err(),
+                "another user's metrics were read"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            metrics.scrape().is_err(),
+            "another user's metrics were read"
+        );
+        drop(metrics);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

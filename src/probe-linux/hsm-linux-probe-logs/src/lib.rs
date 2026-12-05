@@ -25,6 +25,8 @@
 //! * `secrets` — the log store's write logins in Vector's `file` secret backend;
 //! * `apply` — base file, staging, `vector validate`, the move into place, the reload check and
 //!   the restart when a reload does not complete (point 15);
+//! * `view` — the folders root binds for the two units before they start: roots no other user can
+//!   replace, bound so that no link under them is followed;
 //! * `service` and `metrics` — `hsm-vector.service` through systemd, and Vector's internal
 //!   metrics over a unix socket only Vector's user may connect to;
 //! * [`status`] — what the helper reports to the probe, which posts it as sensors;
@@ -60,5 +62,7 @@ pub mod metrics;
 pub mod secrets;
 #[cfg(target_os = "linux")]
 pub mod service;
+#[cfg(all(target_os = "linux", feature = "helper"))]
+pub mod view;
 #[cfg(target_os = "linux")]
 pub mod writers;

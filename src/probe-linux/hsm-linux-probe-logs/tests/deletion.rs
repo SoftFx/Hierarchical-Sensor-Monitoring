@@ -462,7 +462,8 @@ fn host_journal(app: &Path) -> PathBuf {
     app.parent().unwrap().parent().unwrap().join(JOURNAL_FILE)
 }
 
-/// A folder that is a link when the delete starts is never opened: the file is kept.
+/// A folder that is a link is never surveyed (Vector's view does not follow it) and never
+/// deleted in.
 #[test]
 fn a_folder_that_is_a_link_is_never_deleted_in() {
     let mut host = Host::new();
@@ -478,10 +479,8 @@ fn a_folder_that_is_a_link_is_never_deleted_in() {
     );
     host.delivered(&file);
     let report = host.run();
-    assert!(
-        matches!(kept(&report, &file), Some(Kept::Error { .. })),
-        "{report:#?}"
-    );
+    assert_eq!(kept(&report, &file), None, "{report:#?}");
+    assert!(report.deleted.is_empty(), "{report:#?}");
     assert!(real.join("old.log").exists());
 }
 
@@ -496,7 +495,8 @@ fn links_are_never_deleted() {
     fs::hard_link(&hard, host.dir.join("second-name")).unwrap();
     host.delivered(&hard);
     let report = host.run();
-    assert_eq!(kept(&report, &link), Some(Kept::Symlink));
+    // A link is not even surveyed: Vector's view does not follow it.
+    assert_eq!(kept(&report, &link), None, "{report:#?}");
     assert_eq!(kept(&report, &hard), Some(Kept::HardLinked));
     assert!(target.exists() && hard.exists());
 }

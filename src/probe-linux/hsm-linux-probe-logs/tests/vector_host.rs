@@ -248,7 +248,7 @@ impl Host {
             vector_user: None,
         };
         let service = ChildVector::new(layout.config_dir(), dir.join("vector.log"));
-        fs::create_dir_all(&state_dir).unwrap();
+        layout.prepare_shared().unwrap();
         // Vector runs as the test here, so any peer is read.
         let metrics = SocketMetrics::listen(&layout.metrics_socket(), None, None).unwrap();
         let applier = Applier {

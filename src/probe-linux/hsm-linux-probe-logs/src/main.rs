@@ -9,17 +9,24 @@
 //! hsm-linux-probe-logs [--host-configuration <path>] [--policy <path>] [--status <path>]
 //!                      [--state-dir <path>] [--vector <path>] [--unit-folder <path>] [--once]
 //! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --write-unit-drop-ins
+//! hsm-linux-probe-logs [--policy <path>] --prepare-view read|delete
+//! hsm-linux-probe-logs --clear-view read|delete
 //! ```
 //!
 //! `--write-unit-drop-ins` writes the two drop-ins made from the policy under the unit folder
-//! (`/etc/systemd/system`): the helper unit's `ReadWritePaths=` for the deletion roots and the
-//! folders Vector's unit sees (read roots, the journal, the Docker socket). The package's postinst
-//! runs it; after editing the policy run it again, then `systemctl daemon-reload` and
-//! `systemctl try-restart hsm-linux-probe-logs hsm-vector`. Until then every pass reports the
-//! drop-ins as out of date.
+//! (`/etc/systemd/system`): the helper unit's writable deletion roots and the folders Vector's
+//! unit sees (read roots, the journal, the Docker socket), both bound from the views root prepares.
+//! The package's postinst runs it; after editing the policy run it again, then `systemctl
+//! daemon-reload` and `systemctl try-restart hsm-linux-probe-logs hsm-vector`. Until then every
+//! pass reports the drop-ins as out of date.
 //!
-//! Vector sends its internal metrics to the helper over a unix socket in the state folder
-//! (`metrics.sock`, group hsm-vector, 0660), the only way the helper confirms a reload.
+//! `--prepare-view` and `--clear-view` are the `ExecStart=` and `ExecStop=` of
+//! `hsm-vector-view.service` and `hsm-linux-probe-logs-view.service`, which each unit requires: the
+//! binds of the policy's roots under `/run/hsm-linux-probe-view` (`hsm_linux_probe_logs::view`).
+//!
+//! Vector sends its internal metrics to the helper over a unix socket in the folder it shares with
+//! Vector (`shared/metrics.sock`, group hsm-vector, 0660), the only way the helper confirms a
+//! reload.
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
@@ -46,9 +53,10 @@ mod linux {
     };
     use hsm_linux_probe_logs::helper::{Helper, Settings};
     use hsm_linux_probe_logs::metrics::SocketMetrics;
-    use hsm_linux_probe_logs::policy::{self, Policy};
+    use hsm_linux_probe_logs::policy::{self, Policy, ViewKind};
     use hsm_linux_probe_logs::service::Systemd;
     use hsm_linux_probe_logs::status::{write_atomic, Status, DEFAULT_PATH};
+    use hsm_linux_probe_logs::view;
 
     const DEFAULT_HOST_CONFIGURATION: &str =
         "/var/lib/hsm-linux-probe/product-logs/host-configuration.json";
@@ -56,8 +64,12 @@ mod linux {
     const DEFAULT_VECTOR: &str = "/usr/lib/hsm-linux-probe/vector/vector";
     /// The probe's user, which writes the host configuration.
     const PROBE_USER: &str = "hsm-probe";
-    /// Vector's own user (the package creates it); `vector validate` runs as it too.
+    /// Vector's own user (the package creates it).
     const VECTOR_USER: &str = "hsm-vector";
+    /// The user `vector validate` runs as (the package creates it, in Vector's group so that it
+    /// reads the staged files): not Vector's uid, so Vector can never reach the validate process
+    /// (`/proc/<pid>/root` of a process of its own uid would show the helper's view of the host).
+    const VALIDATE_USER: &str = "hsm-vector-validate";
     const PASS: Duration = Duration::from_secs(30);
     const TICK: Duration = Duration::from_millis(500);
 
@@ -76,6 +88,8 @@ mod linux {
         unit_folder: PathBuf,
         once: bool,
         write_unit_drop_ins: bool,
+        prepare_view: Option<ViewKind>,
+        clear_view: Option<ViewKind>,
     }
 
     fn parse_args() -> Result<Args, String> {
@@ -88,11 +102,23 @@ mod linux {
             unit_folder: PathBuf::from(policy::DEFAULT_UNIT_FOLDER),
             once: false,
             write_unit_drop_ins: false,
+            prepare_view: None,
+            clear_view: None,
         };
         let mut list = std::env::args().skip(1);
         while let Some(arg) = list.next() {
             let mut value = |name: &str| list.next().ok_or(format!("{name} needs a value"));
             match arg.as_str() {
+                "--prepare-view" | "--clear-view" => {
+                    let kind = value(&arg)?;
+                    let kind = ViewKind::parse(&kind)
+                        .ok_or(format!("{arg}: '{kind}' is not read or delete"))?;
+                    if arg == "--prepare-view" {
+                        args.prepare_view = Some(kind);
+                    } else {
+                        args.clear_view = Some(kind);
+                    }
+                }
                 "--host-configuration" => args.host_configuration = value(&arg)?.into(),
                 "--status" => args.status = value(&arg)?.into(),
                 "--state-dir" => args.state_dir = value(&arg)?.into(),
@@ -135,6 +161,11 @@ mod linux {
                 return ExitCode::FAILURE;
             }
         };
+        // Written whatever the roots are like (the drop-ins follow the policy alone); a root
+        // another user could replace is reported, and its view leaves it out at every start.
+        for problem in view::root_problems(&policy) {
+            eprintln!("hsm-linux-probe-logs: {problem}");
+        }
         let mut code = ExitCode::SUCCESS;
         for (name, text) in policy.unit_drop_ins() {
             let path = folder.join(name);
@@ -150,6 +181,38 @@ mod linux {
             }
         }
         code
+    }
+
+    /// `--prepare-view`: the binds of the policy's roots for one unit, before it starts. A root
+    /// left out is reported and the unit starts without it; only a view folder that cannot be
+    /// made fails (the unit then does not start).
+    fn prepare_view(policy_path: &std::path::Path, kind: ViewKind) -> ExitCode {
+        let policy = match Policy::read_from(policy_path) {
+            Ok(policy) => policy,
+            Err(error) => {
+                // No good policy: an empty view, so the unit sees no root at all.
+                eprintln!(
+                    "hsm-linux-probe-logs: {error}; the {} view is empty",
+                    kind.name()
+                );
+                for note in view::clear(view::default_dir(), kind) {
+                    eprintln!("hsm-linux-probe-logs: {note}");
+                }
+                return ExitCode::SUCCESS;
+            }
+        };
+        match view::prepare(view::default_dir(), kind, &policy) {
+            Ok(notes) => {
+                for note in notes {
+                    eprintln!("hsm-linux-probe-logs: {} view: {note}", kind.name());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("hsm-linux-probe-logs: {} view: {error}", kind.name());
+                ExitCode::FAILURE
+            }
+        }
     }
 
     fn monotonic_ns() -> u64 {
@@ -180,12 +243,27 @@ mod linux {
         if args.write_unit_drop_ins {
             return write_unit_drop_ins(&args.policy, &args.unit_folder);
         }
-        let Some(vector_user) = user_of(VECTOR_USER) else {
+        if let Some(kind) = args.prepare_view {
+            return prepare_view(&args.policy, kind);
+        }
+        if let Some(kind) = args.clear_view {
+            for note in view::clear(view::default_dir(), kind) {
+                eprintln!("hsm-linux-probe-logs: {} view: {note}", kind.name());
+            }
+            return ExitCode::SUCCESS;
+        }
+        let (Some(vector_user), Some(validate_user)) =
+            (user_of(VECTOR_USER), user_of(VALIDATE_USER))
+        else {
             eprintln!(
-                "hsm-linux-probe-logs: user {VECTOR_USER} does not exist (the package creates it)"
+                "hsm-linux-probe-logs: user {VECTOR_USER} or {VALIDATE_USER} does not exist (the package creates them)"
             );
             return ExitCode::from(2);
         };
+        if validate_user.0 == vector_user.0 {
+            eprintln!("hsm-linux-probe-logs: {VALIDATE_USER} must not have {VECTOR_USER}'s uid");
+            return ExitCode::from(2);
+        }
         // SAFETY: the handler only stores to an atomic.
         let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         unsafe {
@@ -199,12 +277,10 @@ mod linux {
             vector_bin: args.vector.clone(),
             vector_user: Some(vector_user),
         };
-        // Vector's metrics come over a socket in the state folder (root:hsm-vector 0750), from
-        // Vector's user only: no port anyone could take first.
+        // Vector's metrics come over a socket in the folder shared with Vector (root:hsm-vector
+        // 0750), from Vector's user only: no port anyone could take first.
         let metrics_socket = layout.metrics_socket();
-        let metrics = match std::fs::create_dir_all(&args.state_dir)
-            .map_err(|error| format!("cannot create {}: {error}", args.state_dir.display()))
-        {
+        let metrics = match layout.prepare_shared() {
             Ok(()) => {
                 SocketMetrics::listen(&metrics_socket, Some(vector_user.1), Some(vector_user.0))
             }
@@ -220,7 +296,8 @@ mod linux {
         let applier = Applier {
             validator: VectorValidate {
                 binary: layout.vector_bin.clone(),
-                run_as: Some(vector_user),
+                // Its own uid, Vector's group (the staged files are root:hsm-vector 0640).
+                run_as: Some((validate_user.0, vector_user.1)),
                 timeout: VectorValidate::DEFAULT_TIMEOUT,
             },
             service: Systemd::default(),

@@ -69,7 +69,6 @@ pub enum Kept {
     },
     /// The policy's `max_line_bytes` differs from the configuration's.
     LineLimitMismatch,
-    Symlink,
     HardLinked,
     OutsideRoot,
     /// Shorter than its fingerprint (Vector has not read it either).
@@ -532,9 +531,6 @@ impl Deleter {
         }
         if u64::try_from(source.max_line_bytes()).ok() != Some(policy.max_line_bytes) {
             return Err(Kept::LineLimitMismatch);
-        }
-        if file.symlink {
-            return Err(Kept::Symlink);
         }
         if file.links != 1 {
             return Err(Kept::HardLinked);

@@ -12,8 +12,8 @@ use crate::deletion::{Deleter, Kept, PassReport};
 use crate::files::{Survey, Undelivered};
 use crate::host_config::{HostConfiguration, SourcePolicy};
 use crate::metrics::MetricsSource;
-use crate::policy::Policy;
-use crate::service::VectorService;
+use crate::policy::{Policy, HELPER_DROP_IN, VECTOR_DROP_IN};
+use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
 use crate::status::{
     ConfigurationStatus, LagStatus, SourceState, SourceStatus, Status, VectorStatus,
 };
@@ -136,6 +136,18 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         };
         if let (Some(policy), Some(folder)) = (&policy, &self.settings.unit_folder) {
             status.problems.extend(policy.stale_drop_ins(folder));
+            // What the units run with: their views are made from the policy when they start.
+            for (unit, drop_in) in [(HELPER_UNIT, HELPER_DROP_IN), (VECTOR_UNIT, VECTOR_DROP_IN)] {
+                match self.applier.service.unit_state(unit) {
+                    Ok(Some(state)) => status
+                        .problems
+                        .extend(state.stale(unit, &[&folder.join(drop_in), &self.settings.policy])),
+                    Ok(None) => {}
+                    Err(error) => status.problems.push(error),
+                }
+            }
+            // Roots another user could replace are left out of the views.
+            status.problems.extend(crate::view::root_problems(policy));
         }
 
         // 1. The configuration.

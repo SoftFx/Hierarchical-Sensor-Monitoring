@@ -61,12 +61,24 @@ case "$1" in
             useradd --system --gid hsm-vector --no-create-home --home-dir /nonexistent \
                 --shell /usr/sbin/nologin --comment "HSM log shipper (Vector)" hsm-vector
         fi
+        # `vector validate`, which the helper runs on every file before it goes in: in Vector's
+        # group (it reads the logins), under a uid of its own, so the running Vector can never
+        # reach it through /proc (it runs in the helper's view of the whole host).
+        if ! getent passwd hsm-vector-validate >/dev/null; then
+            useradd --system --gid hsm-vector --no-create-home --home-dir /nonexistent \
+                --shell /usr/sbin/nologin --comment "HSM log shipper (Vector validate)" \
+                hsm-vector-validate
+        fi
         # Vector's state folder: the helper's (configuration, logins, deletion journal), which
         # Vector's group reads; Vector writes only its data/ subfolder (its unit's StateDirectory=).
         # Owner and mode are set on every configure: 0.15.0 left it root 0700.
         install -d -m 0750 -o root -g hsm-vector /var/lib/hsm-vector
         chown root:hsm-vector /var/lib/hsm-vector
         chmod 0750 /var/lib/hsm-vector
+        # Where trial builds of 0.16.0 kept the logins and the metrics socket: both now live in
+        # shared/ (the only part of this folder besides config/ and data/ in Vector's view), which
+        # the helper makes and fills.
+        rm -f /var/lib/hsm-vector/secrets.json /var/lib/hsm-vector/metrics.sock
         # The host's limits on product logs: seeded once (the defaults: no log store host, read
         # and delete under /var/log/hsm, no journal unit, no container), the operator's
         # afterwards. Root's, 0644.
@@ -77,8 +89,10 @@ case "$1" in
         fi
         # Two drop-ins made from it: the helper may write only under the policy's deletion
         # folders, and Vector sees only its read folders (plus the journal and the Docker socket
-        # where the policy allows them). A policy that does not parse leaves the old drop-ins (the
-        # helper then applies nothing; without any, Vector sees no log folder).
+        # where the policy allows them), both bound from the views each unit's view unit
+        # (hsm-vector-view, hsm-linux-probe-logs-view) prepares. A root another user could
+        # replace is named here and left out. A policy that does not parse leaves the old
+        # drop-ins (the helper then applies nothing; without any, Vector sees no log folder).
         /usr/bin/hsm-linux-probe-logs --write-unit-drop-ins ||
             echo "hsm-linux-probe: /etc/hsm-linux-probe/logs-policy.json is not valid; the product logs helper will apply nothing" >&2
         # Container logs: the Docker socket for Vector only where the operator left the agent's

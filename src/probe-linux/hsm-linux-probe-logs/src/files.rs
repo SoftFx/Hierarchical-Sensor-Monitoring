@@ -7,17 +7,18 @@
 //! ([`crate::checkpoints`]).
 //!
 //! The helper runs as root, and the matched names are in folders other users write. A file is
-//! surveyed only where Vector's unit sees it too: its real path (links and linked folders
-//! resolved) must be under a read root of the policy, as Vector's view of the host is only those
-//! folders (`Policy::vector_drop_in`). It is opened at that real path without following a link
-//! and without blocking (a FIFO swapped in is not waited on), the open file must be a regular file
-//! with the device and inode the name had, and its fingerprint and unread complete lines are read
-//! from that open file only.
+//! surveyed only where Vector's unit sees it too: under a read root of the policy, reached without
+//! any link, as Vector's view binds only those folders and follows no link in them
+//! (`crate::view`). Its folder is opened beneath the root with `openat2(RESOLVE_BENEATH |
+//! RESOLVE_NO_SYMLINKS)` ([`Folder`]), the file in it without following a link and without
+//! blocking (a FIFO swapped in is not waited on); the open file must be a regular file with the
+//! device and inode the name had, and its fingerprint and unread complete lines are read from that
+//! open file only.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{self, File, Metadata};
+use std::fs::{File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -25,6 +26,7 @@ use glob::{MatchOptions, Pattern};
 
 use crate::checkpoints::CheckpointIndex;
 use crate::fingerprint::{fingerprint_reader, Fingerprint};
+use crate::folder::Folder;
 use crate::topology::FileSource;
 use crate::writers::FileId;
 
@@ -41,8 +43,6 @@ pub struct SurveyedFile {
     /// the one time a writer cannot set back: a rewrite in place to the same length with the
     /// modification time restored still moves it.
     pub changed: (i64, i64),
-    /// The name is a symbolic link (Vector follows it; the agent never deletes through one).
-    pub symlink: bool,
     pub links: u64,
     /// The fingerprint with the source's settings, or why it could not be computed.
     pub fingerprint: Result<Fingerprint, String>,
@@ -90,13 +90,8 @@ impl Survey {
                 Err(error) => survey.doubts.push(error.to_string()),
             }
         }
-        // A root that is itself a link is bound into Vector's view by what it leads to.
-        let roots: Vec<PathBuf> = read_roots
-            .iter()
-            .filter_map(|root| fs::canonicalize(root).ok())
-            .collect();
         for source in sources {
-            survey.add_source(source, &roots);
+            survey.add_source(source, read_roots);
         }
         let mut seen: HashSet<(FileId, u64)> = HashSet::new();
         for file in &survey.files {
@@ -224,50 +219,51 @@ fn gone(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
 }
 
+/// A link met on the way (`ELOOP`, or `ENOTDIR` for a link where a folder was expected): Vector's
+/// view does not follow it either.
+fn linked(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ELOOP | libc::ENOTDIR | libc::EXDEV)
+    )
+}
+
 /// Open the regular file `path` names, as described in the module: `Ok(None)` when it is not a
-/// regular file, is gone, or is outside `roots` (Vector cannot see it either); an error when the
-/// name changed between the look and the open.
-pub fn open_surveyed(
-    path: &Path,
-    roots: &[PathBuf],
-) -> Result<Option<(File, Metadata, bool)>, String> {
-    let symlink = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata.file_type().is_symlink(),
+/// regular file, is gone, is outside `roots`, or is reached through a link (Vector cannot see it
+/// either); an error when the name changed between the look and the open.
+pub fn open_surveyed(path: &Path, roots: &[PathBuf]) -> Result<Option<(File, Metadata)>, String> {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(None);
+    };
+    let Some(root) = roots.iter().find(|root| folder.starts_with(root)) else {
+        return Ok(None);
+    };
+    // The root without a link in its path, the folder beneath it without one either.
+    let folder = match Folder::try_open_beneath(root, folder) {
+        Ok(folder) => folder,
+        Err(error) if gone(&error) || linked(&error) => return Ok(None),
+        Err(error) => return Err(format!("cannot open {}: {error}", folder.display())),
+    };
+    let looked = match folder.stat(name) {
+        Ok(stat) => stat,
         Err(error) if gone(&error) => return Ok(None),
         Err(error) => return Err(format!("cannot stat {}: {error}", path.display())),
     };
-    let real = match fs::canonicalize(path) {
-        Ok(real) => real,
-        Err(error) if gone(&error) => return Ok(None),
-        Err(error) => return Err(format!("cannot resolve {}: {error}", path.display())),
-    };
-    if !roots.iter().any(|root| real.starts_with(root)) {
+    if looked.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Ok(None);
     }
-    let looked = match fs::symlink_metadata(&real) {
-        Ok(metadata) => metadata,
-        Err(error) if gone(&error) => return Ok(None),
-        Err(error) => return Err(format!("cannot stat {}: {error}", real.display())),
-    };
-    if !looked.is_file() {
-        return Ok(None);
-    }
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&real)
-    {
+    let file = match folder.open_read(name) {
         Ok(file) => file,
-        Err(error) if gone(&error) => return Ok(None),
-        Err(error) => return Err(format!("cannot open {}: {error}", real.display())),
+        Err(error) if gone(&error) || linked(&error) => return Ok(None),
+        Err(error) => return Err(format!("cannot open {}: {error}", path.display())),
     };
     let metadata = file
         .metadata()
-        .map_err(|error| format!("cannot stat {}: {error}", real.display()))?;
-    if !metadata.is_file() || (metadata.dev(), metadata.ino()) != (looked.dev(), looked.ino()) {
+        .map_err(|error| format!("cannot stat {}: {error}", path.display()))?;
+    if !metadata.is_file() || (metadata.dev(), metadata.ino()) != (looked.st_dev, looked.st_ino) {
         return Err(format!("{} changed while it was opened", path.display()));
     }
-    Ok(Some((file, metadata, symlink)))
+    Ok(Some((file, metadata)))
 }
 
 fn survey_file(
@@ -276,7 +272,7 @@ fn survey_file(
     roots: &[PathBuf],
     index: &CheckpointIndex,
 ) -> Result<Option<SurveyedFile>, String> {
-    let Some((file, metadata, symlink)) = open_surveyed(path, roots)? else {
+    let Some((file, metadata)) = open_surveyed(path, roots)? else {
         return Ok(None);
     };
     let size = metadata.size();
@@ -300,7 +296,6 @@ fn survey_file(
             .modified()
             .map_err(|error| format!("{}: no modification time: {error}", path.display()))?,
         changed: (metadata.ctime(), metadata.ctime_nsec()),
-        symlink,
         links: metadata.nlink(),
         fingerprint,
         complete_end,
@@ -360,6 +355,7 @@ pub fn has_line_of_at_least<R: Read>(reader: R, size: u64, limit: u64) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn a_line_at_the_limit_counts_as_too_long() {
@@ -427,11 +423,11 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
     }
 
-    /// Re-review: a link (or a linked folder) under the read roots to a file elsewhere is not
-    /// read by the root helper, as Vector's unit cannot see it either; a link that stays inside
-    /// the roots, and a root that is itself a link, are read.
+    /// Third review: Vector's view follows no link under a read root, so the survey follows none
+    /// either: not a file link, not a folder link anywhere in the path (even one that stays inside
+    /// the roots), not a root that is itself a link.
     #[test]
-    fn only_files_whose_real_path_is_under_a_read_root_are_surveyed() {
+    fn only_files_reached_without_a_link_under_a_read_root_are_surveyed() {
         let dir = scratch("roots");
         let root = dir.join("logs");
         let app = root.join("app");
@@ -461,22 +457,33 @@ mod tests {
             names.sort();
             names
         };
+        // A folder link in the middle of the path that stays inside the root.
+        std::os::unix::fs::symlink(&app, root.join("alias")).unwrap();
         let sources = [source(&app.join("*.log")), source(&root.join("*/*.log"))];
         let survey = Survey::take(&sources, std::slice::from_ref(&root));
-        assert_eq!(
-            names(&survey),
-            vec!["near.log", "near.log", "plain.log", "plain.log"]
+        assert_eq!(names(&survey), vec!["plain.log", "plain.log"]);
+        // No doubt but the fixture's missing data_dir: a link is passed over, not an error.
+        assert!(
+            survey
+                .doubts
+                .iter()
+                .all(|doubt| doubt.ends_with("has no data_dir")),
+            "{:?}",
+            survey.doubts
         );
-        assert!(survey
-            .files
-            .iter()
-            .any(|file| file.symlink && file.path.ends_with("near.log")));
+        let roots = vec![root.clone()];
+        assert!(open_surveyed(&root.join("alias/plain.log"), &roots)
+            .unwrap()
+            .is_none());
+        assert!(open_surveyed(&app.join("plain.log"), &roots)
+            .unwrap()
+            .is_some());
 
         // The root named through a link of its own.
         let root_link = dir.join("logs-link");
         std::os::unix::fs::symlink(&root, &root_link).unwrap();
         let survey = Survey::take(&[source(&root_link.join("app/*.log"))], &[root_link]);
-        assert_eq!(names(&survey), vec!["near.log", "plain.log"]);
+        assert!(names(&survey).is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -518,7 +525,7 @@ mod tests {
                 let started = std::time::Instant::now();
                 let mut opened = 0;
                 while started.elapsed() < std::time::Duration::from_secs(2) {
-                    if let Ok(Some((_, metadata, _))) = open_surveyed(&race, &roots) {
+                    if let Ok(Some((_, metadata))) = open_surveyed(&race, &roots) {
                         assert!(metadata.is_file());
                         opened += 1;
                     }
@@ -543,8 +550,8 @@ mod tests {
         let path = dir.join("a.log");
         fs::write(&path, b"line\n").unwrap();
         let roots = vec![dir.clone()];
-        let (file, metadata, symlink) = open_surveyed(&path, &roots).unwrap().unwrap();
-        assert!(metadata.is_file() && !symlink);
+        let (file, metadata) = open_surveyed(&path, &roots).unwrap().unwrap();
+        assert!(metadata.is_file());
         drop(file);
         // A directory and a device under a matched name are not files to survey.
         fs::create_dir(dir.join("d.log")).unwrap();

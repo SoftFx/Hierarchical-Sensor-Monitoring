@@ -4,10 +4,12 @@
 # WHY IT EXISTS. Everything the agent does to the host's Vector needs root, and the probe
 # (hsm-linux-probe.service: user hsm-probe, no capabilities, MemoryMax=64M) must stay without it:
 #   * writing /var/lib/hsm-vector (root:hsm-vector 0750): the configuration directory, the write
-#     logins (secrets.json, 0640), the record of the last good configuration and the journal of
-#     files being deleted (deleting.json);
+#     logins (shared/secrets.json, 0640), the record of the last good configuration and the journal
+#     of files being deleted (deleting.json);
 #   * `vector validate` of every file before it goes in (100-230 MiB, a child of this unit, run as
-#     hsm-vector with a 60 s limit);
+#     hsm-vector-validate, group hsm-vector, with a 60 s limit: a user of its own, so Vector, which
+#     sees this unit's whole read-only host through /proc/<pid>/root of a process of its own uid,
+#     has no such process to reach; it also runs in a PID namespace of its own, PrivatePIDs=);
 #   * starting, reloading, restarting and stopping hsm-vector.service (systemctl);
 #   * deleting delivered log files (ADR-0026 point 12): reading Vector's read positions and every
 #     log file, the /proc/<pid>/fd and fdinfo of every process (the write-mode check), and renaming
@@ -30,9 +32,18 @@
 # the only log folders (and the journal, the Docker socket) Vector's unit sees. After editing the
 # policy run that again, `systemctl daemon-reload` and
 # `systemctl try-restart hsm-linux-probe-logs hsm-vector`; until then the helper reports the
-# drop-ins as out of date.
-# METRICS. Vector sends its internal metrics to /var/lib/hsm-vector/metrics.sock (this unit's unix
-# socket, root:hsm-vector 0660; only connections from hsm-vector's uid are read): how a reload is
+# drop-ins, and a unit started before the policy or its drop-in changed, as out of date.
+# A ROOT IS USED ONLY WHERE NO OTHER USER CAN REPLACE IT: no link anywhere in its path, and every
+# folder above it root's and not writable by group or others (a sticky one aside). Before each
+# start root binds every such root of the unit under /run/hsm-linux-probe-view (`--prepare-view`,
+# from hsm-vector-view.service for Vector's read roots and hsm-linux-probe-logs-view.service for
+# this unit's deletion roots: units of their own, required by and part of each unit, because a
+# unit's own commands, '+' ones included, run inside its sandbox), from the folder it checked,
+# nosymfollow;
+# the drop-ins bind the units' roots from there. A root that fails the check is left out, and the
+# helper reports it every pass.
+# METRICS. Vector sends its internal metrics to /var/lib/hsm-vector/shared/metrics.sock (this unit's
+# unix socket, root:hsm-vector 0660; only connections from hsm-vector's uid are read): how a reload is
 # confirmed. No TCP port, so no local user can take it first.
 # OUTPUT. /run/hsm-linux-probe-logs/status.json (root:hsm-probe 0640): Vector's state, the
 # undelivered lag, the applied version and the state of each source; the probe posts it as the
@@ -46,7 +57,9 @@
 [Unit]
 Description=HSM Linux probe: product logs (configures Vector, deletes delivered files; root helper)
 Documentation=https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/blob/master/src/probe-linux/README.md
-After=local-fs.target
+After=local-fs.target hsm-linux-probe-logs-view.service
+# The deletion roots it binds writable; made again whenever this unit starts.
+Requires=hsm-linux-probe-logs-view.service
 
 [Service]
 Type=simple
@@ -60,7 +73,7 @@ RestartPreventExitStatus=2
 TimeoutStopSec=180s
 
 # Root (the default: no User=, since User=root together with NoNewPrivileges=yes makes systemd drop
-# CAP_SETUID, which running `vector validate` as hsm-vector needs).
+# CAP_SETUID, which running `vector validate` as hsm-vector-validate needs).
 Group=hsm-probe
 RuntimeDirectory=hsm-linux-probe-logs
 RuntimeDirectoryMode=0750
@@ -72,7 +85,7 @@ UMask=0027
 # without CAP_SYS_PTRACE, uid 0 gets EACCES on another user's fd links and fdinfo). CAP_DAC_OVERRIDE
 # and CAP_FOWNER: rename and unlink a delivered file in another user's folder or a sticky one.
 # CAP_CHOWN: give Vector's group its configuration and Vector its data folder. CAP_SETUID and
-# CAP_SETGID: run `vector validate` as hsm-vector. CAP_KILL: end a validate that ran too long.
+# CAP_SETGID: run `vector validate` as hsm-vector-validate. CAP_KILL: end a validate that ran too long.
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_PTRACE CAP_CHOWN CAP_SETUID CAP_SETGID CAP_KILL
 NoNewPrivileges=yes
 # It must see every pid.
@@ -85,7 +98,8 @@ ProtectProc=default
 # another process's memory through /proc/<pid>/mem even with the ptrace() call filtered out. Its
 # defence is its input: a structured handover it renders itself under a root-owned policy.
 # Read-only everywhere but /var/lib/hsm-vector (the package creates it), its RuntimeDirectory= and
-# the deletion folders of the policy (ReadWritePaths= in the policy.conf drop-in postinst writes).
+# the deletion folders of the policy (BindPaths= from their view, in the policy.conf drop-in
+# postinst writes: not ReadWritePaths=, which follows a link someone put in a root's place).
 ProtectSystem=strict
 ReadWritePaths=/var/lib/hsm-vector
 ProtectHome=read-only

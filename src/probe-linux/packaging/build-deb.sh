@@ -36,8 +36,12 @@
 #                                                    checked by fetch-vector.sh)
 #   /usr/share/doc/hsm-linux-probe/vector/          (its LICENSE, NOTICE, LICENSE-3rdparty.csv, licenses/)
 #   /lib/systemd/system/hsm-vector.service          (installed disabled; the logs helper starts it)
-# postinst creates the hsm-probe and hsm-vector system users/groups, /var/lib/hsm-vector
-# (root:hsm-vector 0750), the logs policy and the policy.conf drop-ins of the logs helper and of Vector, and reloads systemd; a fresh install does NOT
+#   /lib/systemd/system/hsm-vector-view.service, hsm-linux-probe-logs-view.service
+#                                                    (static: the folders each unit binds its log
+#                                                    roots from, made by root before it starts)
+# postinst creates the hsm-probe, hsm-vector and hsm-vector-validate (group hsm-vector) system
+# users/groups, /var/lib/hsm-vector (root:hsm-vector 0750), the logs policy and the policy.conf
+# drop-ins of the logs helper and of Vector, and reloads systemd; a fresh install does NOT
 # enable or start the unit, an upgrade restarts it if it was running (prerm leaves a /run marker);
 # prerm disables it on remove; postrm purges state/logs.
 #
@@ -152,7 +156,7 @@ strip --strip-unneeded "$ROOT/usr/bin/hsm-linux-probe-io"
 install -m 0755 "$LOGS_HELPER" "$ROOT/usr/bin/hsm-linux-probe-logs"
 strip --strip-unneeded "$ROOT/usr/bin/hsm-linux-probe-logs"
 install -m 0644 "$PACKAGING_DIR/hsm-linux-probe.service" "$PACKAGING_DIR/hsm-linux-probe-io.service" \
-    "$PACKAGING_DIR/hsm-linux-probe-logs.service" "$PACKAGING_DIR/hsm-vector.service" "$ROOT/lib/systemd/system/"
+    "$PACKAGING_DIR/hsm-linux-probe-logs.service" "$PACKAGING_DIR/hsm-vector.service"     "$PACKAGING_DIR/hsm-linux-probe-logs-view.service" "$PACKAGING_DIR/hsm-vector-view.service"     "$ROOT/lib/systemd/system/"
 # Vector as released (not stripped: the MPL-2.0 obligations are simplest for the unmodified
 # executable), with every licence and notice file of its archive.
 install -m 0755 "$VECTOR" "$ROOT/usr/lib/hsm-linux-probe/vector/vector"

@@ -34,4 +34,13 @@ if [ -d /run/systemd/system ]; then
             ;;
     esac
 fi
+# The folders root bound for the two units (/run/hsm-linux-probe-view): their view units take
+# them away when they stop, this covers a stop that did not run that (no systemd, a unit that never stopped).
+# While the binary is still here: postrm only removes the folders left empty.
+case "$1" in
+    remove|deconfigure)
+        /usr/bin/hsm-linux-probe-logs --clear-view read >/dev/null 2>&1 || true
+        /usr/bin/hsm-linux-probe-logs --clear-view delete >/dev/null 2>&1 || true
+        ;;
+esac
 exit 0

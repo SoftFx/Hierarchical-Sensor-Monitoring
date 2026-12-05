@@ -16,9 +16,9 @@
 #   data            /var/lib/hsm-vector/data/    Vector's own (StateDirectory= below, hsm-vector 0700):
 #                   read positions and the container buffer, kept across Vector and agent upgrades,
 #                   removed only by purge (point 18)
-#   secrets         /var/lib/hsm-vector/secrets.json  the log store's write logins the server gives the
-#                   agent, for Vector's `file` secret backend (root:hsm-vector 0640; never in a
-#                   configuration file)
+#   secrets         /var/lib/hsm-vector/shared/secrets.json  the log store's write logins the server
+#                   gives the agent, for Vector's `file` secret backend (root:hsm-vector 0640; never
+#                   in a configuration file); shared/ also holds the helper's metrics socket
 #
 # Vector posts straight to the log store of each storage class (owner, 2026-12-05): HSM configures
 # it and is not in the data path. The HSM access key never reaches Vector.
@@ -39,16 +39,23 @@
 # and binds in only the paths below, and the drop-in hsm-vector.service.d/policy.conf, written by
 # `hsm-linux-probe-logs --write-unit-drop-ins` from /etc/hsm-linux-probe/logs-policy.json, binds
 # the policy's readRoots, the journal (only when journaldUnits names a unit) and the Docker socket
-# (only when containers names a prefix). A link a local user plants under a log folder, to
-# /root/... or /etc/shadow, or a folder link matched by a wildcard, then resolves inside this view
-# and finds nothing; /etc/ssl/private, /etc/hsm-linux-probe, /var/lib/hsm-linux-probe and /home
-# are not there at all. Without the policy drop-in Vector sees no log folder.
+# (only when containers names a prefix). The read roots come from their view, which root prepares
+# before every start (hsm-vector-view.service, `--prepare-view read`, under /run/hsm-linux-probe-view):
+# only roots no other user can replace (no link in the path, every folder above root's), bound
+# from the folder that was checked, nosymfollow. So no link under a log folder is followed at all:
+# not one a local user plants (to /root/..., /etc/shadow, /proc/<pid>/root/..., the raw journal or
+# Vector's own logins), and not an application's own either. /etc/ssl/private, /etc/hsm-linux-probe,
+# /var/lib/hsm-linux-probe, /home and the helper's staging folder are not there at all. Its own
+# PID namespace (PrivatePIDs=): no process outside the unit is in its /proc. Without the policy
+# drop-in Vector sees no log folder.
 
 [Unit]
 Description=HSM log shipper (Vector, managed by the HSM Linux probe)
 Documentation=https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/blob/master/src/probe-linux/README.md
-After=network-online.target docker.service
+After=network-online.target docker.service hsm-vector-view.service
 Wants=network-online.target
+# The read roots it binds (WHAT IT SEES above); made again whenever this unit starts.
+Requires=hsm-vector-view.service
 # Nothing to run until the agent has written the base configuration.
 ConditionPathExists=/var/lib/hsm-vector/config/00-base.json
 
@@ -88,10 +95,14 @@ TemporaryFileSystem=/:ro
 BindReadOnlyPaths=/usr -/lib -/lib64 -/bin -/sbin
 # CA certificates (not /etc/ssl: /etc/ssl/private stays out), name resolution, time zone, users.
 BindReadOnlyPaths=-/etc/ssl/certs -/etc/resolv.conf -/etc/nsswitch.conf -/etc/hosts -/etc/localtime -/etc/ld.so.cache -/etc/passwd -/etc/group
-# Its configuration and logins (read-only; the folder is root:hsm-vector 0750), the helper's
-# metrics socket, and its own data folder, the one place it writes.
-BindReadOnlyPaths=/var/lib/hsm-vector
+# Its configuration, and its logins and the helper's metrics socket (read-only; both folders are
+# root:hsm-vector 0750), and its own data folder, the one place it writes. Not the rest of the
+# helper's state (staging, applied.json, deleting.json).
+BindReadOnlyPaths=/var/lib/hsm-vector/config /var/lib/hsm-vector/shared
 BindPaths=/var/lib/hsm-vector/data
+# Only its own processes in its /proc (systemd 257): it can reach no other process's
+# /proc/<pid>/root, not even one of its own uid.
+PrivatePIDs=yes
 ProtectSystem=no
 ProtectHome=no
 PrivateTmp=yes
