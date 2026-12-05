@@ -83,20 +83,29 @@ namespace HSMServer.Core.Tests.LogStore
             _node.Post("short", Healthy(), Metrics(Counters(3, tooLong: 1)));
             Assert.Equal((4, SensorStatus.Ok, "too_small_timestamp: 3, too long lines: 1"), Last<int>("short", LogStoreSensors.DroppedName));
 
-            // A restarted store counts from 0 again.
+            // A restarted store counts from 0 again: no drop yet is no error, a drop since its restart is one even when the
+            // count is below the last one.
             _node.Post("short", Healthy(), Metrics(Counters(0)));
             Assert.Equal(SensorStatus.Ok, Last<int>("short", LogStoreSensors.DroppedName).Status);
+
+            _node.Post("short", Healthy(), Metrics(Counters(5)));
+            _node.Post("short", Healthy(), Metrics(Counters(1)));
+            Assert.Equal((1, SensorStatus.Error, "too_small_timestamp: 1"), Last<int>("short", LogStoreSensors.DroppedName));
 
             var alert = Assert.Single(_options[$"{LogStoreSensors.NodeName}/short/{LogStoreSensors.DroppedName}"].Alerts);
             Assert.NotNull(alert);
         }
 
+        // The first sample after the server started is the baseline: its drops may be older than the start (raised then,
+        // if the server ran), so they are shown, not raised again; the next growth is.
         [Fact]
-        public void TheFirstSampleAfterTheStart_IsAnError_WhenTheStoreHasDroppedLines()
+        public void TheFirstSampleAfterTheStart_IsTheBaseline_ShownButNotAnError()
         {
             _node.Post("long", Healthy(), Metrics(Counters(2)));
+            Assert.Equal((2, SensorStatus.Ok, "too_small_timestamp: 2"), Last<int>("long", LogStoreSensors.DroppedName));
 
-            Assert.Equal((2, SensorStatus.Error, "too_small_timestamp: 2"), Last<int>("long", LogStoreSensors.DroppedName));
+            _node.Post("long", Healthy(), Metrics(Counters(3)));
+            Assert.Equal((3, SensorStatus.Error, "too_small_timestamp: 3"), Last<int>("long", LogStoreSensors.DroppedName));
         }
 
         [Fact]

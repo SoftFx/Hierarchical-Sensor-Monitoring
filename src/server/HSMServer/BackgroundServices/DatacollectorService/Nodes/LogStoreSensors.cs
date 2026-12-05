@@ -44,8 +44,8 @@ namespace HSMServer.BackgroundServices
         /// <summary>
         /// One sample of a class: its health, and its /metrics (null when the health already failed). Available is Error
         /// while the instance does not answer, its drop counters cannot be read (drops would be silent), or its storage is
-        /// read-only. Dropped lines is Error, with an alert, in the sample in which the counters grew; the first sample
-        /// after the server started is Error when they are above 0.
+        /// read-only. Dropped lines is Error, with an alert, in the sample in which the counters grew (or, after the store
+        /// restarted, are below the last sample but above 0); the first sample after the server started is the baseline, Ok.
         /// </summary>
         internal void Post(string storageClass, LogStoreResult<LogStoreHealth> health, LogStoreResult<LogStoreDropCounters> metrics)
         {
@@ -66,8 +66,10 @@ namespace HSMServer.BackgroundServices
                 if (counters is not { Found: true })
                     return;
 
+                // The first sample is the baseline. A count below the last one is a restarted store, which counts from 0:
+                // what it counts now was dropped since.
                 var total = counters.Total;
-                var grown = total > (sensors.PostedDropped ?? 0);
+                var grown = sensors.PostedDropped is { } posted && (total > posted || total < posted && total > 0);
 
                 sensors.PostedDropped = total;
                 sensors.Dropped.AddValue((int)Math.Min(total, int.MaxValue), grown ? SensorStatus.Error : SensorStatus.Ok, DropComment(counters));
