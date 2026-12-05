@@ -2697,9 +2697,9 @@ namespace hsm::collector::large_files
                         ++it;
                         continue;
                     }
+                    routed.push_back(*it);
                     impl_->routed_bytes_ -= (*it)->content ? static_cast<std::int64_t>((*it)->content->size()) : 0;
                     impl_->file_not_before_.erase((*it)->id);
-                    routed.push_back(*it);
                     it = impl_->routed_.erase(it);
                 }
                 if (impl_->routed_.empty())
