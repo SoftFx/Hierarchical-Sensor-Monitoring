@@ -471,11 +471,13 @@ namespace HSMServer.Core.ProductLogs.Vrl
             return (plain, escaped, residual, safe, key, hex);
         }
 
-        // The event's root as merge's first argument. A source that declares no schema for its events (Vector's
-        // windows_event_log) leaves `.` typed `any` downstream, and `merge(., x)` is then fallible (E103); a source that
-        // does (file) types it as an object, where a fallback such as `object(.) ?? {}` is refused (E651). `object!(.)`
-        // is accepted in both, and an event's root is always an object, so it never aborts.
-        private const string EventRoot = "object!(.)";
+        // The event's root wherever a function takes it. A source that declares no schema for its events (Vector's
+        // windows_event_log) can leave `.` typed `any` downstream, and a call that needs an object is then fallible
+        // (`merge(., x)`: E103; `flatten(.)` as an argument: E630). Where such a source joins file sources the type
+        // Vector infers varies from run to run, so a set passes `vector validate` only some of the time. A source that
+        // declares one (file) types it as an object, where a fallback such as `object(.) ?? {}` is refused (E651).
+        // `object!(.)` is accepted in both, and an event's root is always an object, so it never aborts.
+        internal const string EventRoot = "object!(.)";
 
         private static void AppendStep(StringBuilder vrl, LogRuleStep step, string ruleId, IReadOnlyList<string> maskedKeys, RuleScope scope,
             string indent, LogVrlOptions options)
