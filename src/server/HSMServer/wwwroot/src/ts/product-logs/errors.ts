@@ -5,10 +5,18 @@
 import { ApiFail } from './api';
 import { clear, el, setText, show } from './dom';
 
-export function clearErrors(scope: HTMLElement, summary?: HTMLElement | null): void {
-    scope.querySelectorAll('.is-invalid').forEach(node => node.classList.remove('is-invalid'));
-    scope.querySelectorAll<HTMLElement>('[data-error-for]').forEach(node => setText(node, ''));
-    scope.querySelectorAll('[data-error-generated]').forEach(node => node.remove());
+// One element, or several when the fields of one write are in more than one place (a type's rules and its masking).
+export type Scope = HTMLElement | HTMLElement[];
+
+function all<T extends Element = HTMLElement>(scope: Scope, selector: string): T[] {
+    return (Array.isArray(scope) ? scope : [scope]).flatMap(node => Array.from(node.querySelectorAll<T>(selector) as NodeListOf<T>));
+}
+
+export function clearErrors(scope: Scope, summary?: HTMLElement | null): void {
+    // A mark the page set itself (a number field holding what is not a number, fields.ts) stays until the field is fixed.
+    all(scope, '.is-invalid:not([data-local-invalid])').forEach(node => node.classList.remove('is-invalid'));
+    all(scope, '[data-error-for]').forEach(node => setText(node, ''));
+    all(scope, '[data-error-generated]').forEach(node => node.remove());
 
     if (summary) {
         clear(summary);
@@ -17,12 +25,12 @@ export function clearErrors(scope: HTMLElement, summary?: HTMLElement | null): v
 }
 
 // The keys are compared as strings, never put into a selector: a key can carry any character.
-export function showErrors(scope: HTMLElement, details: Record<string, string[]>, summary: HTMLElement | null, message?: string): string[] {
+export function showErrors(scope: Scope, details: Record<string, string[]>, summary: HTMLElement | null, message?: string): string[] {
     clearErrors(scope, summary);
 
     const unmatched: string[] = [];
-    const fields = Array.from(scope.querySelectorAll<HTMLElement>('[data-error-key]'));
-    const feedbacks = Array.from(scope.querySelectorAll<HTMLElement>('[data-error-for]'));
+    const fields = all(scope, '[data-error-key]');
+    const feedbacks = all(scope, '[data-error-for]');
 
     for (const [key, messages] of Object.entries(details)) {
         const text = messages.join(' ');
@@ -50,7 +58,7 @@ export function showErrors(scope: HTMLElement, details: Record<string, string[]>
 }
 
 // Any failure of an action in a scope: field errors where they belong, everything else in the summary.
-export function reportFailure(scope: HTMLElement, failure: ApiFail, summary: HTMLElement | null): void {
+export function reportFailure(scope: Scope, failure: ApiFail, summary: HTMLElement | null): void {
     if (Object.keys(failure.details).length > 0 && (failure.status === 400 || failure.status === 422))
         showErrors(scope, failure.details, summary, failure.message);
     else {

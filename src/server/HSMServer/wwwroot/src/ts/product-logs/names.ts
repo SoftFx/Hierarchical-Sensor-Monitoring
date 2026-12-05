@@ -115,6 +115,7 @@ export function initNames(products: ProductsTab, openProduct: (productId: string
             return reportFailure(scope, result, summary);
 
         await load();
+        void products.reloadIfSelected(productId);
     }
 
     function renderStore(): void {
@@ -173,6 +174,9 @@ export function initNames(products: ProductsTab, openProduct: (productId: string
 
         await load();
         void products.refreshList();
+
+        // The product open on the Products tab shows the name too, and its draft is not made stale by this page's own write.
+        void products.reloadIfSelected(productId);
     }
 
     // A relative link that deep-links the product; a plain click opens it on this page without a reload.
