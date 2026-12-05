@@ -1,12 +1,19 @@
 #include "agent/vector_checkpoints.hpp"
 
+#include "agent/vector_fingerprint.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <fstream>
-#include <iterator>
-#include <sstream>
 #include <system_error>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 namespace hsm::agent::logs
 {
@@ -143,20 +150,13 @@ namespace hsm::agent::logs
             }
             return true; // nothing read by this source yet
         }
-        std::ifstream file(path, std::ios::binary);
-        if (!file)
-        {
-            error = "cannot read " + path.u8string();
+        // Shared read, write and delete: Vector renames checkpoints.new.json over this file about once
+        // a second, and an agent handle without FILE_SHARE_DELETE would make that rename fail.
+        SharedReadFile file;
+        std::string content;
+        if (!file.Open(path, error) || !file.ReadAll(content, error))
             return false;
-        }
-        std::ostringstream content;
-        content << file.rdbuf();
-        if (file.bad())
-        {
-            error = "cannot read " + path.u8string();
-            return false;
-        }
-        return ParseCheckpoints(content.str(), path, out, error);
+        return ParseCheckpoints(content, path, out, error);
     }
 
     bool CheckpointIndex::Read(const std::filesystem::path& data_dir, CheckpointIndex& out, std::string& error)
@@ -185,10 +185,15 @@ namespace hsm::agent::logs
         {
             if (ec)
                 break;
-            const bool is_dir = it->is_directory(ec);
+            // The entry itself, not what a junction or symlink points at (Rust's DirEntry::file_type).
+            // MSVC reports a junction as file_type::junction, not directory; the attribute check
+            // also catches any other reparse point.
+            const auto status = it->symlink_status(ec);
             if (ec)
                 break;
-            if (is_dir)
+            const DWORD attributes = GetFileAttributesW(it->path().c_str());
+            const bool reparse = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if (status.type() == std::filesystem::file_type::directory && !reparse)
                 dirs.push_back(it->path());
         }
         if (ec)

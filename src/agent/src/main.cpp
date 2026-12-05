@@ -26,9 +26,9 @@ namespace hsm { namespace agent { const char* BuildTimestamp(); } }
 #include "agent/file_logger.hpp"
 #include "agent/logging.hpp"
 #include "agent/paths.hpp"
-#include "agent/dir_acl.hpp"
 #include "agent/service_install.hpp"
 #include "agent/vector_service.hpp"
+#include "agent/vector_state_acl.hpp"
 #include "agent/windows_service.hpp"
 
 #include <atomic>
@@ -80,23 +80,13 @@ namespace
                      "  --version      print version and exit\n";
     }
 
-    bool IsReparsePoint(const std::filesystem::path& path)
-    {
-        const DWORD attributes = GetFileAttributesW(path.c_str());
-        return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-    }
-
-    // %ProgramData%\HSM\vector will hold the log store's write logins: the same protected DACL as the
-    // agent's data dir. A non-admin may pre-create %ProgramData%\HSM as a junction, so the parent is
-    // refused as well as the folder itself (ApplyAgentDirectoryDacl checks only the folder).
+    // %ProgramData%\HSM\vector will hold the configuration Vector runs as LocalSystem and the log
+    // store's write logins; any user may create folders in %ProgramData%. HardenVectorState creates or
+    // takes over %ProgramData%\HSM and the state dir, refusing reparse points and anything a non-admin
+    // owns (vector_state_acl.hpp).
     bool ProtectVectorDirectory(const std::filesystem::path& path, std::string& error)
     {
-        if (IsReparsePoint(path.parent_path()))
-        {
-            error = path.parent_path().u8string() + " is a junction or symbolic link; remove it and install again";
-            return false;
-        }
-        return hsm::agent::ApplyAgentDirectoryDacl(path.wstring(), error);
+        return hsm::agent::vector::HardenVectorState(path, error);
     }
 
     // The agent's Vector (#2040), after the agent's own service step. A failure is reported and makes

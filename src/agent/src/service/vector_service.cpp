@@ -4,6 +4,8 @@
 
 #include "agent/vector_service.hpp"
 
+#include <algorithm>
+#include <cwctype>
 #include <system_error>
 
 namespace hsm::agent::vector
@@ -14,8 +16,16 @@ namespace hsm::agent::vector
     {
         std::string Utf8(const fs::path& path) { return path.u8string(); }
 
+        bool Exists(const fs::path& path)
+        {
+            std::error_code ec;
+            return fs::exists(fs::symlink_status(path, ec));
+        }
+
         // Copy `source` into a fresh sibling of `target`, then swap it in, so a failed copy leaves the
-        // previous Vector in place rather than a half-written folder.
+        // previous Vector in place rather than a half-written folder. `<target>.old` is the only copy
+        // of the previous Vector while the swap runs: it is deleted only once `target` is in place,
+        // and a swap interrupted earlier (target missing, `.old` present) is undone first.
         bool ReplaceFolder(const fs::path& source, const fs::path& target, std::string& error)
         {
             std::error_code ec;
@@ -24,8 +34,19 @@ namespace hsm::agent::vector
             fs::path previous = target;
             previous += L".old";
 
+            if (!Exists(target) && Exists(previous))
+            {
+                fs::rename(previous, target, ec);
+                if (ec)
+                {
+                    error = "the previous Vector is in " + Utf8(previous) + " and cannot be moved back to " +
+                            Utf8(target) + ": " + ec.message();
+                    return false;
+                }
+            }
             fs::remove_all(staging, ec);
-            fs::remove_all(previous, ec);
+            if (Exists(target))
+                fs::remove_all(previous, ec); // a leftover of an earlier successful swap
             ec.clear();
 
             fs::create_directories(staging, ec);
@@ -38,7 +59,7 @@ namespace hsm::agent::vector
                 return false;
             }
 
-            const bool had_target = fs::exists(target, ec);
+            const bool had_target = Exists(target);
             if (had_target)
             {
                 fs::rename(target, previous, ec);
@@ -53,29 +74,30 @@ namespace hsm::agent::vector
             if (ec)
             {
                 error = "cannot move " + Utf8(staging) + " to " + Utf8(target) + ": " + ec.message();
-                std::error_code restore;
                 if (had_target)
+                {
+                    std::error_code restore;
                     fs::rename(previous, target, restore);
+                    if (restore)
+                        error += "; moving the previous Vector back failed too (" + restore.message() +
+                                 "): it is in " + Utf8(previous);
+                }
                 return false;
             }
-            fs::remove_all(previous, ec); // best effort: a leftover .old folder is harmless
+            fs::remove_all(previous, ec); // best effort: a leftover .old folder is harmless now
             return true;
         }
 
         bool EnsureStateDirectories(VectorHost& host, const VectorLayout& layout, std::vector<std::string>& log,
                                     std::string& error)
         {
-            std::error_code ec;
-            fs::create_directories(layout.state_dir, ec);
-            if (ec)
-            {
-                error = "cannot create " + Utf8(layout.state_dir) + ": " + ec.message();
-                return false;
-            }
-            // Protect before the subfolders exist, so they inherit the protected DACL.
+            // The production callback creates the state directory itself, refusing anything a
+            // non-admin could have planted on the way (vector_state_acl.hpp); the subfolders created
+            // after it inherit its protected DACL.
             if (host.protect_directory && !host.protect_directory(layout.state_dir, error))
                 return false;
-            for (const fs::path& dir : { layout.ConfigDir(), layout.DataDir() })
+            std::error_code ec;
+            for (const fs::path& dir : { layout.state_dir, layout.ConfigDir(), layout.DataDir() })
             {
                 fs::create_directories(dir, ec);
                 if (ec)
@@ -93,12 +115,50 @@ namespace hsm::agent::vector
             std::error_code ec;
             return fs::exists(a, ec) && fs::exists(b, ec) && fs::equivalent(a, b, ec) && !ec;
         }
+
+        bool EqualsIgnoreCase(const std::wstring& a, const wchar_t* b)
+        {
+            const std::wstring other(b);
+            return a.size() == other.size() &&
+                   std::equal(a.begin(), a.end(), other.begin(),
+                       [](wchar_t x, wchar_t y) { return std::towlower(x) == std::towlower(y); });
+        }
+
+        const char* StartTypeName(StartType type)
+        {
+            switch (type)
+            {
+            case StartType::Automatic: return "automatic";
+            case StartType::Disabled: return "disabled";
+            case StartType::Manual:
+            default: return "manual";
+            }
+        }
     } // namespace
 
     std::wstring VectorCommandLine(const VectorLayout& layout)
     {
         return L"\"" + layout.Executable().wstring() + L"\" --config-dir \"" + layout.ConfigDir().wstring() +
                L"\" --watch-config --threads 2";
+    }
+
+    std::optional<fs::path> VectorFolderFromCommandLine(const std::wstring& command_line)
+    {
+        if (command_line.size() < 2 || command_line[0] != L'"')
+            return std::nullopt;
+        const std::size_t close = command_line.find(L'"', 1);
+        if (close == std::wstring::npos)
+            return std::nullopt;
+        const fs::path exe(command_line.substr(1, close - 1));
+        if (!exe.is_absolute() || !EqualsIgnoreCase(exe.filename().wstring(), L"vector.exe"))
+            return std::nullopt;
+        const fs::path bin = exe.parent_path();
+        if (!EqualsIgnoreCase(bin.filename().wstring(), L"bin"))
+            return std::nullopt;
+        const fs::path folder = bin.parent_path();
+        if (!EqualsIgnoreCase(folder.filename().wstring(), L"vector") || folder == folder.root_path())
+            return std::nullopt;
+        return folder;
     }
 
     ServiceSpec MakeVectorServiceSpec(const VectorLayout& layout)
@@ -134,49 +194,83 @@ namespace hsm::agent::vector
         ServiceState state;
         if (!host.scm.Query(kServiceName, state, error))
             return false;
+        const ServiceSpec spec = MakeVectorServiceSpec(layout);
 
-        const bool restart = copy && state.running;
-        if (restart)
+        if (!state.exists)
         {
-            if (!host.scm.Stop(kServiceName, host.stop_timeout, error))
+            if (copy)
+            {
+                if (!ReplaceFolder(*source, layout.install_dir, error))
+                    return false;
+                log.push_back("Vector copied to " + Utf8(layout.install_dir));
+            }
+            if (!EnsureStateDirectories(host, layout, log, error))
                 return false;
-            log.push_back("stopped HsmVector to replace its binary");
+            if (!host.scm.Create(spec, error))
+                return false;
+            log.push_back("service HsmVector registered (manual start, not started)");
+            return true;
         }
 
-        // A step that fails after the stop must not leave a shipping Vector stopped: start whatever
-        // binary is in place again (the previous one when the swap failed) and report both.
-        const auto fail_after_stop = [&]() {
-            std::string start_error;
-            if (restart && !host.scm.Start(kServiceName, start_error))
-                error += "; starting HsmVector again failed too: " + start_error;
+        // An update of the binary. A Vector stopping after its drain may exit non-zero, which the SCM
+        // counts as a failure and answers with a restart of whatever binary is in place, in the middle
+        // of the swap; an automatic-start service could also be started by anyone. So the service is
+        // disabled and its failure actions cleared first, and both are put back at the end.
+        const bool suspend = copy;
+        const bool was_running = state.running;
+        const StartType saved_start = state.start_type;
+        bool suspended = false;
+
+        // A step that fails after the suspension must not leave Vector disabled or, if it was shipping,
+        // stopped: restore the failure actions, the start type and the running state (the previous
+        // binary is still in place when the swap failed) and report every failure.
+        const auto fail = [&]() {
+            if (!suspended)
+                return false;
+            std::string restore_error;
+            if (!host.scm.Reconfigure(spec, restore_error))
+                error += "; restoring the HsmVector settings failed too: " + restore_error;
+            restore_error.clear();
+            if (!host.scm.SetStartType(kServiceName, saved_start, restore_error))
+                error += "; restoring the HsmVector start type (" + std::string(StartTypeName(saved_start)) +
+                         ") failed too: " + restore_error;
+            restore_error.clear();
+            if (was_running && !host.scm.Start(kServiceName, restore_error))
+                error += "; starting HsmVector again failed too: " + restore_error;
             return false;
         };
 
-        if (copy)
+        if (suspend)
         {
+            if (!host.scm.SetStartType(kServiceName, StartType::Disabled, error))
+                return false;
+            suspended = true;
+            if (!host.scm.ClearFailureActions(kServiceName, error))
+                return fail();
+            if (was_running)
+            {
+                if (!host.scm.Stop(kServiceName, host.stop_timeout, error))
+                    return fail();
+                log.push_back("stopped HsmVector to replace its binary");
+            }
             if (!ReplaceFolder(*source, layout.install_dir, error))
-                return fail_after_stop();
+                return fail();
             log.push_back("Vector copied to " + Utf8(layout.install_dir));
         }
 
         if (!EnsureStateDirectories(host, layout, log, error))
-            return fail_after_stop();
-
-        const ServiceSpec spec = MakeVectorServiceSpec(layout);
-        if (state.exists)
+            return fail();
+        if (!host.scm.Reconfigure(spec, error))
+            return fail();
+        if (suspend)
         {
-            if (!host.scm.Reconfigure(spec, error))
-                return fail_after_stop();
-            log.push_back("service HsmVector updated (start type kept)");
+            if (!host.scm.SetStartType(kServiceName, saved_start, error))
+                return fail();
+            suspended = false;
         }
-        else
-        {
-            if (!host.scm.Create(spec, error))
-                return false;
-            log.push_back("service HsmVector registered (manual start, not started)");
-        }
+        log.push_back(std::string("service HsmVector updated (start type ") + StartTypeName(saved_start) + " kept)");
 
-        if (restart)
+        if (suspend && was_running)
         {
             if (!host.scm.Start(kServiceName, error))
                 return false;
@@ -191,8 +285,10 @@ namespace hsm::agent::vector
         ServiceState state;
         if (!host.scm.Query(kServiceName, state, error))
             return false;
+        std::optional<fs::path> installed;
         if (state.exists)
         {
+            installed = VectorFolderFromCommandLine(state.command_line);
             if (state.running && !host.scm.Stop(kServiceName, host.stop_timeout, error))
                 return false;
             if (!host.scm.Delete(kServiceName, error))
@@ -202,7 +298,10 @@ namespace hsm::agent::vector
 
         std::error_code ec;
         bool removed = false;
-        for (const fs::path& dir : { layout.install_dir, layout.ConfigDir() })
+        std::vector<fs::path> dirs{ layout.ConfigDir() };
+        if (installed)
+            dirs.push_back(*installed);
+        for (const fs::path& dir : dirs)
         {
             removed = fs::remove_all(dir, ec) > 0 || removed;
             if (ec)
@@ -213,6 +312,10 @@ namespace hsm::agent::vector
         }
         if (removed)
             log.push_back("Vector removed; its data " + Utf8(layout.DataDir()) + " is kept");
+        // The folder beside this exe is deleted only as the one the service ran from: run from an agent
+        // bundle, it is the bundle's own copy.
+        if (Exists(layout.install_dir) && !(installed && SameFolder(*installed, layout.install_dir)))
+            log.push_back("left " + Utf8(layout.install_dir) + ": HsmVector did not run from it");
         return true;
     }
 } // namespace hsm::agent::vector

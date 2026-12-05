@@ -21,6 +21,13 @@
 
 namespace hsm::agent::vector
 {
+    static_assert(access::kQueryConfig == SERVICE_QUERY_CONFIG);
+    static_assert(access::kChangeConfig == SERVICE_CHANGE_CONFIG);
+    static_assert(access::kQueryStatus == SERVICE_QUERY_STATUS);
+    static_assert(access::kStart == SERVICE_START);
+    static_assert(access::kStop == SERVICE_STOP);
+    static_assert(access::kDelete == DELETE);
+
     namespace
     {
         std::string Win32Error(const char* context, DWORD code)
@@ -42,6 +49,21 @@ namespace hsm::agent::vector
             }
         };
 
+        struct KernelHandle
+        {
+            HANDLE h = nullptr;
+            KernelHandle() = default;
+            KernelHandle(const KernelHandle&) = delete;
+            KernelHandle& operator=(const KernelHandle&) = delete;
+            ~KernelHandle() { Reset(nullptr); }
+            void Reset(HANDLE next)
+            {
+                if (h != nullptr)
+                    CloseHandle(h);
+                h = next;
+            }
+        };
+
         DWORD ToWin32(StartType type)
         {
             switch (type)
@@ -53,35 +75,72 @@ namespace hsm::agent::vector
             }
         }
 
+        StartType FromWin32(DWORD type)
+        {
+            switch (type)
+            {
+            case SERVICE_AUTO_START:
+            case SERVICE_BOOT_START:
+            case SERVICE_SYSTEM_START: return StartType::Automatic;
+            case SERVICE_DISABLED: return StartType::Disabled;
+            default: return StartType::Manual;
+            }
+        }
+
+        // Open `name` with `rights`; `missing_ok` turns ERROR_SERVICE_DOES_NOT_EXIST into an empty
+        // handle and success.
+        bool OpenVectorService(const std::wstring& name, DWORD rights, ScHandle& scm, ScHandle& service,
+                               std::string& error, bool missing_ok = false)
+        {
+            scm.handle = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+            if (scm.handle == nullptr)
+            {
+                error = Win32Error("opening the service control manager", GetLastError());
+                return false;
+            }
+            service.handle = OpenServiceW(scm.handle, name.c_str(), rights);
+            if (service.handle == nullptr)
+            {
+                const DWORD code = GetLastError();
+                if (missing_ok && code == ERROR_SERVICE_DOES_NOT_EXIST)
+                    return true;
+                error = Win32Error("opening the HsmVector service", code);
+                return false;
+            }
+            return true;
+        }
+
         class WindowsServiceManager final : public ServiceManager
         {
         public:
             bool Query(const std::wstring& name, ServiceState& state, std::string& error) override
             {
                 state = {};
-                ScHandle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
-                if (scm.handle == nullptr)
-                {
-                    error = Win32Error("opening the service control manager", GetLastError());
+                ScHandle scm;
+                ScHandle service;
+                if (!OpenVectorService(name, operation_access::kQuery, scm, service, error, /*missing_ok=*/true))
                     return false;
-                }
-                ScHandle service(OpenServiceW(scm.handle, name.c_str(), SERVICE_QUERY_STATUS));
                 if (service.handle == nullptr)
-                {
-                    const DWORD code = GetLastError();
-                    if (code == ERROR_SERVICE_DOES_NOT_EXIST)
-                        return true;
-                    error = Win32Error("opening the HsmVector service", code);
-                    return false;
-                }
+                    return true;
                 SERVICE_STATUS status{};
                 if (!QueryServiceStatus(service.handle, &status))
                 {
                     error = Win32Error("querying the HsmVector service", GetLastError());
                     return false;
                 }
+                DWORD needed = 0;
+                QueryServiceConfigW(service.handle, nullptr, 0, &needed);
+                std::vector<unsigned char> buffer(needed > 0 ? needed : sizeof(QUERY_SERVICE_CONFIGW));
+                auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
+                if (!QueryServiceConfigW(service.handle, config, static_cast<DWORD>(buffer.size()), &needed))
+                {
+                    error = Win32Error("reading the configuration of the HsmVector service", GetLastError());
+                    return false;
+                }
                 state.exists = true;
                 state.running = status.dwCurrentState != SERVICE_STOPPED;
+                state.start_type = FromWin32(config->dwStartType);
+                state.command_line = config->lpBinaryPathName != nullptr ? config->lpBinaryPathName : L"";
                 return true;
             }
 
@@ -107,18 +166,12 @@ namespace hsm::agent::vector
 
             bool Reconfigure(const ServiceSpec& spec, std::string& error) override
             {
-                ScHandle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
-                if (scm.handle == nullptr)
-                {
-                    error = Win32Error("opening the service control manager", GetLastError());
+                // SERVICE_START as well as SERVICE_CHANGE_CONFIG: failure actions that restart the
+                // service need it (ChangeServiceConfig2W fails with ERROR_ACCESS_DENIED otherwise).
+                ScHandle scm;
+                ScHandle service;
+                if (!OpenVectorService(spec.name, operation_access::kReconfigure, scm, service, error))
                     return false;
-                }
-                ScHandle service(OpenServiceW(scm.handle, spec.name.c_str(), SERVICE_CHANGE_CONFIG));
-                if (service.handle == nullptr)
-                {
-                    error = Win32Error("opening the HsmVector service", GetLastError());
-                    return false;
-                }
                 // SERVICE_NO_CHANGE keeps the start type the later parts of #2040 set. The account
                 // goes back to LocalSystem (".\LocalSystem" with no password).
                 if (!ChangeServiceConfigW(service.handle, SERVICE_WIN32_OWN_PROCESS, SERVICE_NO_CHANGE,
@@ -131,73 +184,102 @@ namespace hsm::agent::vector
                 return ApplyExtras(service.handle, spec, error);
             }
 
+            bool SetStartType(const std::wstring& name, StartType type, std::string& error) override
+            {
+                ScHandle scm;
+                ScHandle service;
+                if (!OpenVectorService(name, operation_access::kSetStartType, scm, service, error))
+                    return false;
+                if (!ChangeServiceConfigW(service.handle, SERVICE_NO_CHANGE, ToWin32(type), SERVICE_NO_CHANGE,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr))
+                {
+                    error = Win32Error("setting the start type of the HsmVector service", GetLastError());
+                    return false;
+                }
+                return true;
+            }
+
+            bool ClearFailureActions(const std::wstring& name, std::string& error) override
+            {
+                ScHandle scm;
+                ScHandle service;
+                if (!OpenVectorService(name, operation_access::kClearFailureActions, scm, service, error))
+                    return false;
+                // cActions = 0 with a non-null lpsaActions deletes the actions (a null one would keep
+                // them); no restart action, so SERVICE_CHANGE_CONFIG suffices.
+                SC_ACTION none{ SC_ACTION_NONE, 0 };
+                SERVICE_FAILURE_ACTIONSW failure{};
+                failure.dwResetPeriod = 0;
+                failure.cActions = 0;
+                failure.lpsaActions = &none;
+                if (!ChangeServiceConfig2W(service.handle, SERVICE_CONFIG_FAILURE_ACTIONS, &failure))
+                {
+                    error = Win32Error("clearing the failure actions of the HsmVector service", GetLastError());
+                    return false;
+                }
+                return true;
+            }
+
             bool Stop(const std::wstring& name, std::chrono::milliseconds timeout, std::string& error) override
             {
-                ScHandle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
-                if (scm.handle == nullptr)
-                {
-                    error = Win32Error("opening the service control manager", GetLastError());
+                ScHandle scm;
+                ScHandle service;
+                if (!OpenVectorService(name, operation_access::kStop, scm, service, error))
                     return false;
-                }
-                ScHandle service(OpenServiceW(scm.handle, name.c_str(), SERVICE_STOP | SERVICE_QUERY_STATUS));
-                if (service.handle == nullptr)
-                {
-                    error = Win32Error("opening the HsmVector service", GetLastError());
-                    return false;
-                }
                 // The SCM reports STOPPED as soon as the service says so, while vector.exe may still be
                 // exiting and its image still mapped; the caller replaces or deletes that file next. So
-                // the process is opened before the stop and awaited after it.
-                SERVICE_STATUS_PROCESS before{};
-                DWORD needed = 0;
-                HANDLE process = nullptr;
-                if (QueryServiceStatusEx(service.handle, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&before),
-                        sizeof(before), &needed) && before.dwProcessId != 0)
-                    process = OpenProcess(SYNCHRONIZE, FALSE, before.dwProcessId);
-                struct ProcessHandle
-                {
-                    HANDLE h;
-                    ~ProcessHandle()
-                    {
-                        if (h != nullptr)
-                            CloseHandle(h);
-                    }
-                } process_guard{ process };
-
-                SERVICE_STATUS status{};
-                if (!ControlService(service.handle, SERVICE_CONTROL_STOP, &status))
-                {
-                    const DWORD code = GetLastError();
-                    if (code != ERROR_SERVICE_NOT_ACTIVE)
-                    {
-                        error = Win32Error("stopping the HsmVector service", code);
-                        return false;
-                    }
-                }
+                // every process the service runs in is opened while it runs and awaited after the stop.
+                // A pending state (a start or stop in progress, a restart by the failure actions) is
+                // waited for; a stop request is sent only to a service that can take it.
                 const auto deadline = std::chrono::steady_clock::now() + timeout;
+                const auto seconds = std::to_string(timeout.count() / 1000);
+                KernelHandle process;
+                DWORD process_id = 0;
                 for (;;)
                 {
-                    if (!QueryServiceStatus(service.handle, &status))
+                    SERVICE_STATUS_PROCESS status{};
+                    DWORD needed = 0;
+                    if (!QueryServiceStatusEx(service.handle, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&status),
+                            sizeof(status), &needed))
                     {
                         error = Win32Error("querying the HsmVector service", GetLastError());
                         return false;
                     }
+                    if (status.dwProcessId != 0 && status.dwProcessId != process_id)
+                    {
+                        process_id = status.dwProcessId;
+                        process.Reset(OpenProcess(SYNCHRONIZE, FALSE, process_id));
+                    }
                     if (status.dwCurrentState == SERVICE_STOPPED)
                     {
-                        if (process == nullptr)
+                        if (process.h == nullptr)
                             return true;
                         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
                             deadline - std::chrono::steady_clock::now());
                         const DWORD wait = left.count() > 0 ? static_cast<DWORD>(left.count()) : 0;
-                        if (WaitForSingleObject(process, wait) == WAIT_OBJECT_0)
+                        if (WaitForSingleObject(process.h, wait) == WAIT_OBJECT_0)
                             return true;
-                        error = "the HsmVector process did not exit within " + std::to_string(timeout.count() / 1000) + " s";
+                        error = "the HsmVector process did not exit within " + seconds + " s";
                         return false;
+                    }
+                    if (status.dwCurrentState == SERVICE_RUNNING || status.dwCurrentState == SERVICE_PAUSED)
+                    {
+                        SERVICE_STATUS ignored{};
+                        if (!ControlService(service.handle, SERVICE_CONTROL_STOP, &ignored))
+                        {
+                            const DWORD code = GetLastError();
+                            // Not accepting controls yet (still starting) or already stopping: wait.
+                            if (code != ERROR_SERVICE_NOT_ACTIVE && code != ERROR_SERVICE_CANNOT_ACCEPT_CTRL &&
+                                code != ERROR_SERVICE_REQUEST_TIMEOUT)
+                            {
+                                error = Win32Error("stopping the HsmVector service", code);
+                                return false;
+                            }
+                        }
                     }
                     if (std::chrono::steady_clock::now() >= deadline)
                     {
-                        error = "the HsmVector service did not stop within " +
-                                std::to_string(timeout.count() / 1000) + " s";
+                        error = "the HsmVector service did not stop within " + seconds + " s";
                         return false;
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -206,18 +288,10 @@ namespace hsm::agent::vector
 
             bool Start(const std::wstring& name, std::string& error) override
             {
-                ScHandle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
-                if (scm.handle == nullptr)
-                {
-                    error = Win32Error("opening the service control manager", GetLastError());
+                ScHandle scm;
+                ScHandle service;
+                if (!OpenVectorService(name, operation_access::kStart, scm, service, error))
                     return false;
-                }
-                ScHandle service(OpenServiceW(scm.handle, name.c_str(), SERVICE_START));
-                if (service.handle == nullptr)
-                {
-                    error = Win32Error("opening the HsmVector service", GetLastError());
-                    return false;
-                }
                 if (!StartServiceW(service.handle, 0, nullptr))
                 {
                     const DWORD code = GetLastError();
@@ -232,21 +306,12 @@ namespace hsm::agent::vector
 
             bool Delete(const std::wstring& name, std::string& error) override
             {
-                ScHandle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
-                if (scm.handle == nullptr)
-                {
-                    error = Win32Error("opening the service control manager", GetLastError());
+                ScHandle scm;
+                ScHandle service;
+                if (!OpenVectorService(name, operation_access::kDelete, scm, service, error, /*missing_ok=*/true))
                     return false;
-                }
-                ScHandle service(OpenServiceW(scm.handle, name.c_str(), DELETE));
                 if (service.handle == nullptr)
-                {
-                    const DWORD code = GetLastError();
-                    if (code == ERROR_SERVICE_DOES_NOT_EXIST)
-                        return true;
-                    error = Win32Error("opening the HsmVector service", code);
-                    return false;
-                }
+                    return true;
                 if (!DeleteService(service.handle))
                 {
                     const DWORD code = GetLastError();

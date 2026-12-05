@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 
 namespace hsm::agent::logs
@@ -82,7 +83,48 @@ namespace hsm::agent::logs
     /// are ignored.
     Fingerprint FingerprintBytes(const void* prefix, std::size_t size, const FingerprintSettings& settings);
 
-    /// The fingerprint of the file at `path`, reading at most `BytesNeeded()` bytes of it. Returns
+    /// A file opened for reading that shares read, write AND delete (Windows): while the agent holds
+    /// it, a writer keeps writing, a logger renames or deletes it at rotation, and Vector renames
+    /// `checkpoints.new.json` over `checkpoints.json`. `std::ifstream` does not share delete.
+    class SharedReadFile
+    {
+    public:
+        SharedReadFile() = default;
+        SharedReadFile(const SharedReadFile&) = delete;
+        SharedReadFile& operator=(const SharedReadFile&) = delete;
+        ~SharedReadFile();
+
+        /// Returns false and fills `error` when the file cannot be opened.
+        bool Open(const std::filesystem::path& path, std::string& error);
+        /// The Windows `HANDLE`, or null when not open.
+        void* Handle() const { return handle_; }
+        /// Reads the whole file from offset 0.
+        bool ReadAll(std::string& out, std::string& error);
+
+    private:
+        void* handle_ = nullptr;
+        std::string name_;
+    };
+
+    /// Reads up to `size` bytes at `offset` into `buffer`; `got` < `size` only at the end of the file.
+    /// Returns false (with `error`) on a read error.
+    using ReadAt = std::function<bool(std::uint64_t offset, void* buffer, std::size_t size, std::size_t& got,
+                                      std::string& error)>;
+
+    /// The fingerprint of the content `read` yields from the start of a file. It reads in small
+    /// chunks and stops as soon as the fingerprint is decided (the `lines`-th newline inside the
+    /// window, the gzip magic, the end of the file), never past `BytesNeeded()`: a file is not read
+    /// 4 MiB deep on every pass just because `max_line_bytes` is that large.
+    bool FingerprintStream(const ReadAt& read, const FingerprintSettings& settings, Fingerprint& out,
+                           std::string& error);
+
+    /// The fingerprint of the open file `handle` (a Windows `HANDLE` with read access), read from
+    /// offset 0 whatever its file position. The deletion rule (ADR-0026 point 12) fingerprints a file
+    /// through the very handle it then deletes it with.
+    bool FingerprintHandle(void* handle, const FingerprintSettings& settings, Fingerprint& out, std::string& error);
+
+    /// The fingerprint of the file at `path`. The file is opened sharing read, write AND delete, so
+    /// the agent never blocks a writer, a rename-based log rotation or Vector's own rename. Returns
     /// false and fills `error` when the file cannot be opened or read; `out` is then unchanged.
     bool FingerprintFile(const std::filesystem::path& path, const FingerprintSettings& settings,
                          Fingerprint& out, std::string& error);

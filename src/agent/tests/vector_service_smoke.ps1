@@ -7,12 +7,14 @@
 #
 # Checks, in order:
 #   1. --install --vector-from: Vector copied beside the exe, HsmVector registered as LocalSystem, manual
-#      start, `--config-dir ... --watch-config --threads 2`, restart on failure, NOT started; the state
-#      dir %ProgramData%\HSM\vector is SYSTEM + Administrators only.
+#      start, `--config-dir ... --watch-config --threads 2`, restart on failure, NOT started;
+#      %ProgramData%\HSM, the state dir %ProgramData%\HSM\vector and its config and data dirs are owned
+#      by Administrators and SYSTEM + Administrators only (a protected DACL on the first two).
 #   2. With a minimal configuration in the config dir, the service starts and stays running: the
 #      official zip runs as a service under our registration (ADR-0026 point 18, "not yet run").
 #   3. --install --vector-from again (an agent upgrade): the running service is stopped, the binary
-#      replaced and the service running again; the data dir keeps what Vector wrote.
+#      replaced and the service running again with its start type and failure actions; the data dir
+#      keeps what Vector wrote, the state dir is still secured (what was written there included).
 #   4. --uninstall: no HsmVector, no Vector beside the exe, no config dir; the data dir stays.
 param(
     [Parameter(Mandatory = $true)] [string] $Exe,
@@ -67,12 +69,27 @@ if ((Get-FileHash (Join-Path $installed 'bin\vector.exe')).Hash -ne (Get-FileHas
     throw "the installed vector.exe is not the fetched one"
 }
 
-$wide = 'BUILTIN\\Users|\bEveryone\b|Authenticated Users|S-1-5-32-545(?!\d)|S-1-1-0(?!\d)|S-1-5-11(?!\d)'
-$acl = (icacls $state | Out-String)
-Write-Host $acl
-if ($acl -match $wide) { throw "$state grants a wide principal ($($Matches[0])); the store logins will live there" }
-if ($acl -match '\(I\)') { throw "$state still inherits ACEs" }
 if (-not (Test-Path $config) -or -not (Test-Path $data)) { throw "config and data dirs were not created" }
+
+# Owner Administrators and SYSTEM + Administrators only: on %ProgramData%\HSM and the state dir a
+# protected DACL, inside it only what they hand down. Vector runs the configuration as LocalSystem.
+$wide = 'BUILTIN\\Users|\bEveryone\b|Authenticated Users|CREATOR OWNER|S-1-5-32-545(?!\d)|S-1-1-0(?!\d)|S-1-5-11(?!\d)|S-1-3-0(?!\d)'
+function Assert-AdminOnly([string] $path, [bool] $protected) {
+    $owner = (Get-Acl -LiteralPath $path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($owner -ne 'S-1-5-32-544') { throw "$path is owned by $owner, not BUILTIN\Administrators" }
+    $acl = (icacls $path | Out-String)
+    Write-Host $acl
+    if ($acl -match $wide) { throw "$path grants a wide principal ($($Matches[0])); the store logins will live there" }
+    if ($protected -and $acl -match '\(I\)') { throw "$path still inherits ACEs" }
+    if (-not $protected -and $acl -notmatch '\(I\)') { throw "$path does not inherit the state dir's ACEs" }
+}
+function Assert-StateSecured() {
+    Assert-AdminOnly (Split-Path -Parent $state) $true
+    Assert-AdminOnly $state $true
+    Assert-AdminOnly $config $false
+    Assert-AdminOnly $data $false
+}
+Assert-StateSecured
 
 # --- 2. start under our registration --------------------------------------------------------------
 $base = @{
@@ -95,6 +112,13 @@ Set-Content -Path $marker -Value 'kept across the update and the uninstall'
 Invoke-Agent @('--install', '--vector-from', $Vector)
 Wait-State 'Running'
 if (-not (Test-Path $marker)) { throw "the update lost the data dir" }
+# The update disables the service and clears its failure actions for the swap; both come back.
+$qc = (sc.exe qc $service | Out-String)
+if ($qc -notmatch 'DEMAND_START') { throw "the update did not restore the start type of ${service}: $qc" }
+$qfailure = (sc.exe qfailure $service | Out-String)
+if (($qfailure -split 'RESTART').Count - 1 -lt 3) { throw "the update did not restore the failure actions of ${service}: $qfailure" }
+Assert-StateSecured
+Assert-AdminOnly $marker $false
 
 # --- 4. uninstall ---------------------------------------------------------------------------------
 Invoke-Agent @('--uninstall')

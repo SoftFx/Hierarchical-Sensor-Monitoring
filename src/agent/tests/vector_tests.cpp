@@ -15,6 +15,7 @@
 #include "agent/vector_checkpoints.hpp"
 #include "agent/vector_fingerprint.hpp"
 #include "agent/vector_service.hpp"
+#include "agent/vector_state_acl.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -25,6 +26,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+#include <aclapi.h>
+#include <sddl.h>
 
 #include <algorithm>
 #include <chrono>
@@ -190,6 +194,127 @@ namespace
         CheckFp(Fp(std::string("\x1f\x8b\x08\x00\n", 5)), Fingerprint::Compressed(), "gzip magic");
     }
 
+    // A reader over `content` that records how many bytes were asked for.
+    struct CountingReader
+    {
+        std::string content;
+        std::size_t requested = 0;
+
+        ReadAt Fn()
+        {
+            return [this](std::uint64_t offset, void* buffer, std::size_t size, std::size_t& got, std::string&) {
+                requested += size;
+                const std::size_t start = offset < content.size() ? static_cast<std::size_t>(offset) : content.size();
+                got = (std::min)(size, content.size() - start);
+                std::memcpy(buffer, content.data() + start, got);
+                return true;
+            };
+        }
+    };
+
+    void StreamStopsOnceDecided()
+    {
+        FingerprintSettings big;
+        big.max_line_bytes = 4 * 1024 * 1024;
+        std::string tail(8 * 1024 * 1024, 'y');
+
+        CountingReader first{ "first line\n" + tail };
+        Fingerprint fp;
+        std::string error;
+        Check(FingerprintStream(first.Fn(), big, fp, error), error);
+        CheckFp(fp, Fingerprint::Checksum(Crc("first line\n")), "first line found");
+        Check(first.requested <= 64 * 1024, "stops at the first newline, read " + std::to_string(first.requested) + " bytes");
+
+        FingerprintSettings two = big;
+        two.lines = 2;
+        CountingReader second{ "one\n" + std::string(100 * 1024, 'z') + "\n" + tail };
+        Check(FingerprintStream(second.Fn(), two, fp, error), error);
+        CheckFp(fp, Fingerprint::Checksum(Crc("one\n" + std::string(100 * 1024, 'z') + "\n")), "lines: 2 across chunks");
+        Check(second.requested <= 200 * 1024, "stops at the second newline, read " + std::to_string(second.requested) + " bytes");
+
+        CountingReader gzip{ std::string("\x1f\x8b", 2) + tail };
+        Check(FingerprintStream(gzip.Fn(), big, fp, error), error);
+        CheckFp(fp, Fingerprint::Compressed(), "gzip");
+        Check(gzip.requested <= 64 * 1024, "gzip decided on the first chunk");
+
+        // No newline: the whole window is read, never more.
+        CountingReader none{ std::string(9 * 1024 * 1024, 'n') };
+        Check(FingerprintStream(none.Fn(), big, fp, error), error);
+        CheckFp(fp, Fingerprint::Checksum(Crc(std::string(4 * 1024 * 1024, 'n'))), "full window");
+        Check(none.requested == big.BytesNeeded(), "read exactly the window: " + std::to_string(none.requested));
+
+        // The same answers as FingerprintBytes over every fingerprint case, read in small chunks.
+        for (const std::string& content : { std::string("x"), std::string("ab"), std::string("HEADERfirst\nsecond\n"),
+                                            std::string("a\r\nb\r\n"), std::string("no newline") })
+        {
+            for (const auto& settings : { Settings(1, 0, kDefaultMaxLineBytes), Settings(2, 0, 8), Settings(1, 6, 4) })
+            {
+                CountingReader reader{ content };
+                Check(FingerprintStream(reader.Fn(), settings, fp, error), error);
+                CheckFp(fp, Fp(content, settings), "stream = bytes for '" + content + "'");
+            }
+        }
+    }
+
+    // Rust's std::fs::rename on Windows, which Vector's checkpointer uses: FileRenameInfoEx with
+    // POSIX semantics, replacing the target. It replaces a file that others hold open only when every
+    // such handle shares delete. Returns the Win32 error, ERROR_SUCCESS on success.
+    DWORD PosixRenameReplacing(const fs::path& from, const fs::path& to)
+    {
+        const HANDLE file = CreateFileW(from.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+            return GetLastError();
+        const std::wstring target = to.wstring();
+        std::vector<BYTE> buffer(sizeof(FILE_RENAME_INFO) + target.size() * sizeof(wchar_t));
+        auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+        info->Flags = 0x1 /*FILE_RENAME_FLAG_REPLACE_IF_EXISTS*/ | 0x2 /*FILE_RENAME_FLAG_POSIX_SEMANTICS*/;
+        info->RootDirectory = nullptr;
+        info->FileNameLength = static_cast<DWORD>(target.size() * sizeof(wchar_t));
+        std::memcpy(info->FileName, target.c_str(), target.size() * sizeof(wchar_t));
+        const BOOL ok = SetFileInformationByHandle(file, static_cast<FILE_INFO_BY_HANDLE_CLASS>(22) /*FileRenameInfoEx*/,
+                                                   info, static_cast<DWORD>(buffer.size()));
+        const DWORD code = ok ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(file);
+        return code;
+    }
+
+    void OpenFileDoesNotBlockRenameOrDelete()
+    {
+        const fs::path dir = ScratchDir("share");
+        WriteFile(dir / "app.log", "first line\nsecond\n");
+        {
+            SharedReadFile file;
+            std::string error;
+            Check(file.Open(dir / "app.log", error), "open: " + error);
+            // What a logger does at rotation and what Vector does with checkpoints.new.json.
+            const BOOL moved = MoveFileExW((dir / "app.log").c_str(), (dir / "app.1.log").c_str(), 0);
+            const DWORD move_error = moved ? 0 : GetLastError();
+            Check(moved != FALSE, "a rename succeeds while the agent reads the file (error " + std::to_string(move_error) + ")");
+            Fingerprint fp;
+            Check(FingerprintHandle(file.Handle(), {}, fp, error), "fingerprint through the handle: " + error);
+            CheckFp(fp, Fingerprint::Checksum(Crc("first line\n")), "the handle still reads the original file");
+            const BOOL deleted = DeleteFileW((dir / (moved ? "app.1.log" : "app.log")).c_str());
+            const DWORD delete_error = deleted ? 0 : GetLastError();
+            Check(deleted != FALSE, "a delete succeeds while the agent reads the file (error " + std::to_string(delete_error) + ")");
+        }
+        // Vector's own pattern on the checkpoint file: write a new copy, rename it over the old one.
+        WriteFile(dir / "checkpoints.json", "old");
+        {
+            SharedReadFile file;
+            std::string error;
+            Check(file.Open(dir / "checkpoints.json", error), "open checkpoints: " + error);
+            WriteFile(dir / "checkpoints.new.json", "new");
+            const DWORD renamed = PosixRenameReplacing(dir / "checkpoints.new.json", dir / "checkpoints.json");
+            Check(renamed == ERROR_SUCCESS,
+                  "Vector's rename over checkpoints.json succeeds while the agent reads it (error " + std::to_string(renamed) + ")");
+            std::string content;
+            Check(file.ReadAll(content, error) && content == "old", "the open handle reads the copy it opened");
+        }
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+
     void FileReadsNoMoreThanNeeded()
     {
         const auto shrt = Settings(1, 2, 8);
@@ -323,6 +448,36 @@ namespace
         Check(!error.empty(), "with a reason");
     }
 
+    // A directory junction needs no privilege (unlike a symlink), so this runs unelevated.
+    bool MakeJunction(const fs::path& link, const fs::path& target)
+    {
+        const std::wstring command = L"mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >nul";
+        const DWORD attributes = _wsystem(command.c_str()) == 0 ? GetFileAttributesW(link.c_str()) : INVALID_FILE_ATTRIBUTES;
+        return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+
+    void IndexSkipsJunctions()
+    {
+        const fs::path root = ScratchDir("ckpt-junction");
+        const fs::path data = root / "data";
+        const fs::path elsewhere = root / "elsewhere";
+        WriteFile(data / "files_a" / kCheckpointFileName,
+                  R"({"version":"1","checkpoints":[{"fingerprint":{"first_lines_checksum":7},"position":70}]})");
+        WriteFile(elsewhere / kCheckpointFileName,
+                  R"({"version":"1","checkpoints":[{"fingerprint":{"first_lines_checksum":9},"position":90}]})");
+        Check(MakeJunction(data / "files_linked", elsewhere), "setup: a junction in the data dir");
+
+        CheckpointIndex index;
+        std::string error;
+        const bool ok = CheckpointIndex::Read(data, index, error);
+        RemoveDirectoryW((data / "files_linked").c_str());
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        Check(ok, "read: " + error);
+        Check(index.Sources() == std::vector<std::string>{ "files_a" }, "the junction is not a source");
+        Check(index.Positions(9).empty(), "nothing is read through the junction");
+    }
+
     void MissingDirectoryOrFileIsEmpty()
     {
         const fs::path missing = fs::temp_directory_path() / "hsm-vector-ckpt-does-not-exist";
@@ -343,17 +498,25 @@ namespace
         bool exists = false;
         bool running = false;
         vec::StartType start_type = vec::StartType::Manual;
+        bool failure_actions = false; // restart actions set
         vec::ServiceSpec spec;
         std::vector<std::string> calls;
         std::string fail_on; // a call name that fails
         std::function<void()> on_stop; // runs inside Stop, e.g. to check the binary is not yet replaced
 
+        // What Windows documents each call to need on the service handle; a missing right fails the
+        // call with ERROR_ACCESS_DENIED, as the real SCM does.
         bool Query(const std::wstring&, vec::ServiceState& state, std::string& error) override
         {
             calls.push_back("query");
+            if (!Granted(vec::operation_access::kQuery, vec::access::kQueryStatus | vec::access::kQueryConfig, error))
+                return false;
             if (fail_on == "query") { error = "query failed"; return false; }
+            state = {};
             state.exists = exists;
-            state.running = running;
+            state.running = exists && running;
+            state.start_type = start_type;
+            state.command_line = exists ? spec.command_line : L"";
             return true;
         }
         bool Create(const vec::ServiceSpec& s, std::string& error) override
@@ -363,18 +526,45 @@ namespace
             exists = true;
             spec = s;
             start_type = s.start_type;
+            failure_actions = !s.restart_delays.empty();
             return true;
         }
         bool Reconfigure(const vec::ServiceSpec& s, std::string& error) override
         {
             calls.push_back("reconfigure");
+            // ChangeServiceConfigW needs SERVICE_CHANGE_CONFIG; failure actions with SC_ACTION_RESTART
+            // need SERVICE_START as well.
+            const std::uint32_t needed = vec::access::kChangeConfig | (s.restart_delays.empty() ? 0u : vec::access::kStart);
+            if (!Granted(vec::operation_access::kReconfigure, needed, error))
+                return false;
             if (fail_on == "reconfigure") { error = "reconfigure failed"; return false; }
             spec = s; // the start type stays: Reconfigure keeps it
+            failure_actions = !s.restart_delays.empty();
+            return true;
+        }
+        bool SetStartType(const std::wstring&, vec::StartType type, std::string& error) override
+        {
+            calls.push_back(std::string("start-type=") + Name(type));
+            if (!Granted(vec::operation_access::kSetStartType, vec::access::kChangeConfig, error))
+                return false;
+            if (fail_on == "start-type") { error = "start-type failed"; return false; }
+            start_type = type;
+            return true;
+        }
+        bool ClearFailureActions(const std::wstring&, std::string& error) override
+        {
+            calls.push_back("clear-actions");
+            if (!Granted(vec::operation_access::kClearFailureActions, vec::access::kChangeConfig, error))
+                return false;
+            if (fail_on == "clear-actions") { error = "clear-actions failed"; return false; }
+            failure_actions = false;
             return true;
         }
         bool Stop(const std::wstring&, std::chrono::milliseconds, std::string& error) override
         {
             calls.push_back("stop");
+            if (!Granted(vec::operation_access::kStop, vec::access::kStop | vec::access::kQueryStatus, error))
+                return false;
             if (on_stop) on_stop();
             if (fail_on == "stop") { error = "stop failed"; return false; }
             running = false;
@@ -383,17 +573,41 @@ namespace
         bool Start(const std::wstring&, std::string& error) override
         {
             calls.push_back("start");
+            if (!Granted(vec::operation_access::kStart, vec::access::kStart, error))
+                return false;
             if (fail_on == "start") { error = "start failed"; return false; }
+            if (start_type == vec::StartType::Disabled) { error = "the service is disabled (1058)"; return false; }
             running = true;
             return true;
         }
         bool Delete(const std::wstring&, std::string& error) override
         {
             calls.push_back("delete");
+            if (!Granted(vec::operation_access::kDelete, vec::access::kDelete, error))
+                return false;
             if (fail_on == "delete") { error = "delete failed"; return false; }
             exists = false;
             running = false;
             return true;
+        }
+
+        static const char* Name(vec::StartType type)
+        {
+            switch (type)
+            {
+            case vec::StartType::Automatic: return "automatic";
+            case vec::StartType::Disabled: return "disabled";
+            default: return "manual";
+            }
+        }
+
+    private:
+        static bool Granted(std::uint32_t opened_with, std::uint32_t needed, std::string& error)
+        {
+            if ((opened_with & needed) == needed)
+                return true;
+            error = "access denied (5)";
+            return false;
         }
     };
 
@@ -405,6 +619,7 @@ namespace
         FakeScm scm;
         std::vector<fs::path> protected_dirs;
         std::unique_ptr<vec::VectorHost> host;
+        std::vector<std::string> log;
 
         Rig()
         {
@@ -424,14 +639,23 @@ namespace
             std::error_code ec;
             fs::remove_all(root, ec);
         }
+        // An HsmVector registered for the installed folder, as an earlier install left it.
+        void Registered(bool is_running, vec::StartType type)
+        {
+            scm.exists = true;
+            scm.running = is_running;
+            scm.start_type = type;
+            scm.spec = vec::MakeVectorServiceSpec(layout);
+            scm.failure_actions = true;
+        }
         bool Install(const fs::path* source, std::string& error)
         {
-            std::vector<std::string> log;
+            log.clear();
             return vec::InstallVector(*host, layout, source, log, error);
         }
         bool Uninstall(std::string& error)
         {
-            std::vector<std::string> log;
+            log.clear();
             return vec::UninstallVector(*host, layout, log, error);
         }
     };
@@ -442,6 +666,11 @@ namespace
         for (const auto& c : calls)
             out += (out.empty() ? "" : ",") + c;
         return out;
+    }
+
+    bool StartsWith(const std::string& text, const std::string& prefix)
+    {
+        return text.compare(0, prefix.size(), prefix) == 0;
     }
 
     void ServiceSpecIsTheAgentsOwn()
@@ -463,6 +692,23 @@ namespace
         const vec::VectorLayout real = vec::DefaultVectorLayout(L"C:\\Program Files\\HSM Agent\\hsm-agent.exe");
         Check(real.install_dir == fs::path(L"C:\\Program Files\\HSM Agent\\vector"), "install dir beside the agent exe");
         Check(real.state_dir.filename() == L"vector" && real.state_dir.parent_path().filename() == L"HSM", "state dir under %ProgramData%\\HSM");
+    }
+
+    // ChangeServiceConfig2W with SC_ACTION_RESTART needs SERVICE_START on the handle: a Reconfigure
+    // opened with SERVICE_CHANGE_CONFIG alone fails every update with ERROR_ACCESS_DENIED.
+    void ReconfigureOpensWithTheRightsItsFailureActionsNeed()
+    {
+        Check((vec::operation_access::kReconfigure & vec::access::kStart) != 0, "Reconfigure opens with SERVICE_START");
+        Check((vec::operation_access::kReconfigure & vec::access::kChangeConfig) != 0, "Reconfigure opens with SERVICE_CHANGE_CONFIG");
+        Check((vec::operation_access::kQuery & vec::access::kQueryConfig) != 0, "Query reads the configuration");
+
+        Rig rig;
+        WriteFile(rig.layout.Executable(), "installed vector");
+        rig.Registered(false, vec::StartType::Manual);
+        rig.scm.failure_actions = false;
+        std::string error;
+        Check(rig.Install(nullptr, error), "re-register: " + error);
+        Check(rig.scm.failure_actions, "the restart actions are set");
     }
 
     void FreshInstallRegistersWithoutStarting()
@@ -487,60 +733,100 @@ namespace
         WriteFile(rig.layout.install_dir / "stale.txt", "from the old release");
         WriteFile(rig.layout.DataDir() / "files" / "checkpoints.json", "positions");
         WriteFile(rig.layout.ConfigDir() / "00-base.json", "{}");
-        rig.scm.exists = true;
-        rig.scm.running = true;
-        rig.scm.start_type = vec::StartType::Automatic; // a later part enabled it
+        rig.Registered(true, vec::StartType::Automatic); // a later part enabled it
         bool replaced_before_stop = false;
-        rig.scm.on_stop = [&] { replaced_before_stop = ReadFile(rig.layout.Executable()) != "old vector"; };
+        bool restartable_during_stop = true;
+        rig.scm.on_stop = [&] {
+            replaced_before_stop = ReadFile(rig.layout.Executable()) != "old vector";
+            restartable_during_stop = rig.scm.start_type != vec::StartType::Disabled || rig.scm.failure_actions;
+        };
 
         std::string error;
         Check(rig.Install(&rig.bundle, error), "update: " + error);
-        Check(Joined(rig.scm.calls) == "query,stop,reconfigure,start", "stop, reconfigure, start: " + Joined(rig.scm.calls));
+        Check(Joined(rig.scm.calls) ==
+                  "query,start-type=disabled,clear-actions,stop,reconfigure,start-type=automatic,start",
+              "disable, stop, swap, reconfigure, restore, start: " + Joined(rig.scm.calls));
         Check(!replaced_before_stop, "the binary is replaced only after the stop");
+        Check(!restartable_during_stop, "during the stop and swap the SCM can start nothing: disabled, no failure actions");
         Check(ReadFile(rig.layout.Executable()) == "new vector", "binary replaced");
         Check(!fs::exists(rig.layout.install_dir / "stale.txt"), "files of the old release are gone");
         Check(ReadFile(rig.layout.DataDir() / "files" / "checkpoints.json") == "positions", "data dir kept");
         Check(ReadFile(rig.layout.ConfigDir() / "00-base.json") == "{}", "configuration kept");
         Check(rig.scm.running, "running again");
         Check(rig.scm.start_type == vec::StartType::Automatic, "start type kept");
+        Check(rig.scm.failure_actions, "failure actions back");
     }
 
     void UpdateOfAStoppedServiceDoesNotStartIt()
     {
         Rig rig;
         WriteFile(rig.layout.Executable(), "old vector");
-        rig.scm.exists = true;
+        rig.Registered(false, vec::StartType::Manual);
         std::string error;
         Check(rig.Install(&rig.bundle, error), "update: " + error);
-        Check(Joined(rig.scm.calls) == "query,reconfigure", "no stop, no start: " + Joined(rig.scm.calls));
+        Check(Joined(rig.scm.calls) == "query,start-type=disabled,clear-actions,reconfigure,start-type=manual",
+              "no stop, no start: " + Joined(rig.scm.calls));
         Check(!rig.scm.running, "still stopped");
+        Check(rig.scm.start_type == vec::StartType::Manual && rig.scm.failure_actions, "settings restored");
     }
 
     void FailedStopReplacesNothing()
     {
         Rig rig;
         WriteFile(rig.layout.Executable(), "old vector");
-        rig.scm.exists = true;
-        rig.scm.running = true;
+        rig.Registered(true, vec::StartType::Automatic);
         rig.scm.fail_on = "stop";
         std::string error;
         Check(!rig.Install(&rig.bundle, error), "a failed stop fails the install");
         Check(error == "stop failed", "with the SCM's reason: " + error);
         Check(ReadFile(rig.layout.Executable()) == "old vector", "the running binary is untouched");
+        Check(Joined(rig.scm.calls) ==
+                  "query,start-type=disabled,clear-actions,stop,reconfigure,start-type=automatic,start",
+              "settings restored before the start: " + Joined(rig.scm.calls));
+        Check(rig.scm.start_type == vec::StartType::Automatic && rig.scm.failure_actions && rig.scm.running,
+              "start type, failure actions and the running state restored");
     }
 
     void FailedUpdateStartsVectorAgain()
     {
         Rig rig;
         WriteFile(rig.layout.Executable(), "old vector");
-        rig.scm.exists = true;
-        rig.scm.running = true;
+        rig.Registered(true, vec::StartType::Automatic);
         rig.scm.fail_on = "reconfigure";
         std::string error;
         Check(!rig.Install(&rig.bundle, error), "a failed reconfigure fails the update");
-        Check(error == "reconfigure failed", "with the SCM's reason: " + error);
-        Check(Joined(rig.scm.calls) == "query,stop,reconfigure,start", "Vector is started again: " + Joined(rig.scm.calls));
+        Check(StartsWith(error, "reconfigure failed; restoring the HsmVector settings failed too: reconfigure failed"),
+              "with the SCM's reason and the failed restore: " + error);
+        Check(Joined(rig.scm.calls) ==
+                  "query,start-type=disabled,clear-actions,stop,reconfigure,reconfigure,start-type=automatic,start",
+              "Vector is enabled and started again: " + Joined(rig.scm.calls));
         Check(rig.scm.running, "shipping goes on");
+        Check(rig.scm.start_type == vec::StartType::Automatic, "not left disabled");
+    }
+
+    // A swap interrupted after the installed folder was moved aside leaves `vector.old` as the only
+    // copy; the next install must not delete it, and a failed copy must leave it back in place.
+    void InterruptedSwapKeepsThePreviousVector()
+    {
+        Rig rig;
+        fs::path previous = rig.layout.install_dir;
+        previous += L".old";
+        WriteFile(previous / "bin" / "vector.exe", "old vector");
+        // The copy fails: a bundle file is open without sharing.
+        const HANDLE locked = CreateFileW((rig.bundle / "LICENSE.txt").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                          FILE_ATTRIBUTE_NORMAL, nullptr);
+        Check(locked != INVALID_HANDLE_VALUE, "lock a bundle file");
+        std::string error;
+        const bool ok = rig.Install(&rig.bundle, error);
+        if (locked != INVALID_HANDLE_VALUE)
+            CloseHandle(locked);
+        Check(!ok, "the copy fails");
+        Check(ReadFile(rig.layout.Executable()) == "old vector", "the previous Vector is back in place: " + error);
+        Check(rig.scm.calls == std::vector<std::string>{ "query" }, "no service registered for a failed copy: " + Joined(rig.scm.calls));
+
+        Check(rig.Install(&rig.bundle, error), "the next install: " + error);
+        Check(ReadFile(rig.layout.Executable()) == "new vector", "then replaced");
+        Check(!fs::exists(previous), "and only then the .old folder goes");
     }
 
     void BundleWithoutVectorIsANoOpOrAnError()
@@ -590,6 +876,250 @@ namespace
         rig.scm.calls.clear();
         Check(rig.Uninstall(error), "a second uninstall is fine: " + error);
         Check(Joined(rig.scm.calls) == "query", "nothing to delete: " + Joined(rig.scm.calls));
+    }
+
+    // `--uninstall` run from an agent bundle has the bundle's own vector folder beside its exe: the
+    // folder deleted is the one the service ran from, never that copy.
+    void UninstallDeletesTheFolderTheServiceRanFrom()
+    {
+        Rig rig;
+        std::string error;
+        Check(rig.Install(&rig.bundle, error), "install: " + error);
+
+        vec::VectorLayout from_bundle = rig.layout;
+        from_bundle.install_dir = rig.bundle;
+        std::vector<std::string> log;
+        Check(vec::UninstallVector(*rig.host, from_bundle, log, error), "uninstall from the bundle: " + error);
+        Check(!fs::exists(rig.layout.install_dir), "the installed Vector is gone");
+        Check(ReadFile(rig.bundle / "bin" / "vector.exe") == "new vector", "the bundle's copy is kept");
+
+        // With no service registered nothing tells which folder is installed: none is deleted.
+        log.clear();
+        Check(vec::UninstallVector(*rig.host, from_bundle, log, error), "again: " + error);
+        Check(fs::exists(rig.bundle / "bin" / "vector.exe"), "still kept");
+    }
+
+    void VectorFolderComesFromTheServiceCommandLine()
+    {
+        const auto folder = vec::VectorFolderFromCommandLine(
+            L"\"C:\\Program Files\\HSM Agent\\vector\\bin\\vector.exe\" --config-dir \"C:\\ProgramData\\HSM\\vector\\config\"");
+        Check(folder && *folder == fs::path(L"C:\\Program Files\\HSM Agent\\vector"), "the folder of the quoted exe");
+        Check(vec::VectorFolderFromCommandLine(L"\"C:\\Program Files\\HSM Agent\\VECTOR\\Bin\\Vector.EXE\"").has_value(),
+              "case does not matter");
+        Check(!vec::VectorFolderFromCommandLine(L"C:\\vector\\bin\\vector.exe --x").has_value(), "unquoted: refused");
+        Check(!vec::VectorFolderFromCommandLine(L"\"C:\\Program Files\\Vector\\bin\\other.exe\"").has_value(), "another exe: refused");
+        Check(!vec::VectorFolderFromCommandLine(L"\"C:\\Windows\\bin\\vector.exe\"").has_value(), "not in a vector folder: refused");
+        Check(!vec::VectorFolderFromCommandLine(L"\"vector\\bin\\vector.exe\"").has_value(), "relative: refused");
+        Check(!vec::VectorFolderFromCommandLine(L"").has_value(), "empty: refused");
+    }
+
+    // --- The protected state directory -----------------------------------------------------------
+
+    bool IsElevated()
+    {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+            return false;
+        TOKEN_ELEVATION elevation{};
+        DWORD size = 0;
+        const bool ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) != 0;
+        CloseHandle(token);
+        return ok && elevation.TokenIsElevated != 0;
+    }
+
+    std::vector<BYTE> CurrentUserSid()
+    {
+        HANDLE token = nullptr;
+        std::vector<BYTE> sid;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+            return sid;
+        DWORD size = 0;
+        GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+        std::vector<BYTE> buffer(size);
+        if (GetTokenInformation(token, TokenUser, buffer.data(), size, &size))
+        {
+            const PSID user = reinterpret_cast<TOKEN_USER*>(buffer.data())->User.Sid;
+            sid.resize(GetLengthSid(user));
+            CopySid(static_cast<DWORD>(sid.size()), sid.data(), user);
+        }
+        CloseHandle(token);
+        return sid;
+    }
+
+    // Owner and DACL of `path` (the entry itself) as SDDL, e.g. "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".
+    std::string Sddl(const fs::path& path)
+    {
+        const HANDLE handle = CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                          nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+            return "cannot open (" + std::to_string(GetLastError()) + ")";
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        const DWORD got = GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                          nullptr, nullptr, nullptr, nullptr, &sd);
+        CloseHandle(handle);
+        if (got != ERROR_SUCCESS)
+            return "cannot read (" + std::to_string(got) + ")";
+        LPWSTR text = nullptr;
+        std::string out = "?";
+        if (ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &text, nullptr))
+        {
+            out = fs::path(text).u8string();
+            LocalFree(text);
+        }
+        LocalFree(sd);
+        return out;
+    }
+
+    bool Contains(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+
+    // Checks only, every owner trusted: the reparse checks run unelevated.
+    vec::StateHardening ChecksOnly()
+    {
+        vec::StateHardening how;
+        how.apply = false;
+        how.trusted_owner = [](const fs::path&, void*) { return true; };
+        return how;
+    }
+
+    // %ProgramData%\HSM created by a user before the install: that user could have planted the
+    // configuration Vector runs as LocalSystem. Refused, and nothing is created inside it.
+    void StateRefusesARootOwnedByAnotherAccount()
+    {
+        const fs::path base = ScratchDir("state-owner");
+        const fs::path root = base / "HSM";
+        fs::create_directories(root);
+        // Unelevated the owner is this user already; elevated it is Administrators, so hand it over.
+        std::vector<BYTE> user = CurrentUserSid();
+        Check(!user.empty(), "setup: the user's SID");
+        if (IsElevated() && !user.empty())
+            Check(SetNamedSecurityInfoW(const_cast<LPWSTR>(root.c_str()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                      user.data(), nullptr, nullptr, nullptr) == ERROR_SUCCESS,
+                  "setup: the user owns the root");
+
+        std::string error;
+        const bool ok = vec::HardenVectorState(root / "vector", error);
+        Check(!ok, "a root owned by a user is refused");
+        Check(Contains(error, root.u8string()) && Contains(error, "owned by"), "the error names it and its owner: " + error);
+        Check(!fs::exists(root / "vector"), "nothing is created inside it");
+        std::error_code ec;
+        fs::remove_all(base, ec);
+    }
+
+    void StateRefusesReparsePointsAtEveryLevel()
+    {
+        const fs::path base = ScratchDir("state-reparse");
+        const fs::path elsewhere = base / "elsewhere";
+        WriteFile(elsewhere / "keep.txt", "not ours");
+        const vec::StateHardening how = ChecksOnly();
+
+        struct Case
+        {
+            std::string name;
+            fs::path link; // relative to <case>\HSM
+        };
+        const std::vector<Case> cases = {
+            { "root", "" },
+            { "state", "vector" },
+            { "config", "vector/config" },
+            { "deep", "vector/data/files_a/nested" },
+        };
+        for (const auto& c : cases)
+        {
+            const fs::path root = base / c.name / "HSM";
+            const fs::path link = fs::path(c.link.empty() ? root : root / c.link).make_preferred();
+            fs::create_directories(link.parent_path());
+            if (c.link != "vector" && !c.link.empty())
+                fs::create_directories(root / "vector" / "data");
+            Check(MakeJunction(link, elsewhere), "setup: a junction at " + c.name);
+            std::string error;
+            Check(!vec::HardenVectorState(root / "vector", how, error), "a junction at " + c.name + " is refused");
+            Check(Contains(error, link.u8string()) && Contains(error, "junction"), "the error names it: " + error);
+            Check(ReadFile(elsewhere / "keep.txt") == "not ours", "the target is untouched");
+            Check(fs::directory_iterator(elsewhere) != fs::directory_iterator() &&
+                      std::distance(fs::directory_iterator(elsewhere), fs::directory_iterator()) == 1,
+                  "nothing is created in the target (" + c.name + ")");
+            RemoveDirectoryW(link.c_str()); // the junction itself, not its target
+        }
+        std::error_code ec;
+        fs::remove_all(base, ec);
+    }
+
+    void StateRefusesAnEntryOwnedByAnotherAccount()
+    {
+        const fs::path base = ScratchDir("state-planted");
+        const fs::path state = base / "HSM" / "vector";
+        const fs::path planted = state / "config" / "10-planted.json";
+        WriteFile(state / "config" / "00-base.json", "{}");
+        WriteFile(planted, R"({"sources":{"x":{"type":"exec"}}})");
+        WriteFile(state / "data" / "files_a" / "checkpoints.json", "{}");
+
+        vec::StateHardening how = ChecksOnly();
+        std::vector<fs::path> seen;
+        how.trusted_owner = [&](const fs::path& path, void*) {
+            seen.push_back(path);
+            return path != planted;
+        };
+        std::string error;
+        Check(!vec::HardenVectorState(state, how, error), "an entry owned by another account is refused");
+        Check(Contains(error, planted.u8string()) && Contains(error, "owned by"), "the error names it: " + error);
+        Check(std::find(seen.begin(), seen.end(), state.parent_path()) != seen.end() &&
+                  std::find(seen.begin(), seen.end(), state) != seen.end(),
+              "the root and the state directory are checked too");
+
+        // The same tree with every owner trusted passes, every entry checked.
+        seen.clear();
+        how.trusted_owner = [&](const fs::path& path, void*) {
+            seen.push_back(path);
+            return true;
+        };
+        Check(vec::HardenVectorState(state, how, error), "trusted content passes: " + error);
+        Check(std::find(seen.begin(), seen.end(), state / "data" / "files_a" / "checkpoints.json") != seen.end(),
+              "entries deep inside are checked");
+        std::error_code ec;
+        fs::remove_all(base, ec);
+    }
+
+    // Elevated only (the CI runner): owner Administrators and the protected DACL on HSM and vector,
+    // inherited SYSTEM + Administrators only on everything inside, explicit ACEs gone.
+    void StateIsHardened()
+    {
+        if (!IsElevated())
+        {
+            std::cout << "  needs an elevated process: skipped\n";
+            g_skipped = true;
+            return;
+        }
+        const fs::path base = ScratchDir("state-harden");
+        // A missing root and state directory are created with their final security.
+        const fs::path fresh = base / "fresh" / "HSM" / "vector";
+        fs::create_directories(fresh.parent_path().parent_path());
+        std::string error;
+        Check(vec::HardenVectorState(fresh, error), "fresh: " + error);
+        const std::string top = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+        Check(Sddl(fresh.parent_path()) == top, "HSM: " + Sddl(fresh.parent_path()));
+        Check(Sddl(fresh) == top, "vector: " + Sddl(fresh));
+
+        // A pre-existing state directory an administrator wrote into, with an explicit Everyone ACE.
+        const fs::path state = base / "existing" / "HSM" / "vector";
+        WriteFile(state / "config" / "00-base.json", "{}");
+        WriteFile(state / "data" / "files_a" / "checkpoints.json", "{}");
+        const fs::path opened = state / "data" / "files_a" / "checkpoints.json";
+        Check(_wsystem((L"icacls \"" + opened.wstring() + L"\" /grant *S-1-1-0:F >nul").c_str()) == 0,
+              "setup: an explicit Everyone ACE");
+        Check(Contains(Sddl(opened), ";;;WD)"), "setup: the ACE is there: " + Sddl(opened));
+        Check(vec::HardenVectorState(state, error), "existing: " + error);
+        Check(Sddl(state.parent_path()) == top, "HSM: " + Sddl(state.parent_path()));
+        Check(Sddl(state) == top, "vector: " + Sddl(state));
+        const std::string dir = "O:BAD:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)";
+        const std::string file = "O:BAD:(A;ID;FA;;;SY)(A;ID;FA;;;BA)";
+        Check(Sddl(state / "config") == dir, "config: " + Sddl(state / "config"));
+        Check(Sddl(state / "data" / "files_a") == dir, "data\\files_a: " + Sddl(state / "data" / "files_a"));
+        Check(Sddl(state / "config" / "00-base.json") == file, "00-base.json: " + Sddl(state / "config" / "00-base.json"));
+        Check(Sddl(opened) == file, "the explicit ACE is gone: " + Sddl(opened));
+        Check(ReadFile(state / "config" / "00-base.json") == "{}", "content an administrator wrote is kept");
+        std::error_code ec;
+        fs::remove_all(base, ec);
     }
 
     // --- The real pinned Vector -------------------------------------------------------------------
@@ -851,6 +1381,9 @@ namespace
             { "vector_fingerprint_long_first_line_cut_at_max_line_bytes", LongFirstLineCutAtMaxLineBytes },
             { "vector_fingerprint_gzip_is_compressed", GzipIsCompressed },
             { "vector_fingerprint_file_reads_no_more_than_needed", FileReadsNoMoreThanNeeded },
+            { "vector_fingerprint_stream_stops_once_decided", StreamStopsOnceDecided },
+            { "vector_fingerprint_open_file_does_not_block_rename_or_delete", OpenFileDoesNotBlockRenameOrDelete },
+            { "vector_checkpoints_index_skips_junctions", IndexSkipsJunctions },
             { "vector_checkpoints_vector_own_sample_parses", VectorOwnSampleParses },
             { "vector_checkpoints_checksum_above_2_53_is_exact", ChecksumAboveTwoTo53IsExact },
             { "vector_checkpoints_another_version_is_refused", AnotherVersionIsRefused },
@@ -867,6 +1400,14 @@ namespace
             { "vector_service_bundle_without_vector", BundleWithoutVectorIsANoOpOrAnError },
             { "vector_service_reinstall_registers_installed_vector", ReinstallWithoutSourceRegistersTheInstalledVector },
             { "vector_service_uninstall_removes_all_but_data", UninstallRemovesAllButData },
+            { "vector_service_reconfigure_opens_with_the_rights_it_needs", ReconfigureOpensWithTheRightsItsFailureActionsNeed },
+            { "vector_service_interrupted_swap_keeps_the_previous_vector", InterruptedSwapKeepsThePreviousVector },
+            { "vector_service_uninstall_deletes_the_folder_the_service_ran_from", UninstallDeletesTheFolderTheServiceRanFrom },
+            { "vector_service_folder_comes_from_the_service_command_line", VectorFolderComesFromTheServiceCommandLine },
+            { "vector_state_refuses_a_root_owned_by_another_account", StateRefusesARootOwnedByAnotherAccount },
+            { "vector_state_refuses_reparse_points_at_every_level", StateRefusesReparsePointsAtEveryLevel },
+            { "vector_state_refuses_an_entry_owned_by_another_account", StateRefusesAnEntryOwnedByAnotherAccount },
+            { "vector_state_is_hardened", StateIsHardened },
             { "vector_bundled_checkpoints_match_the_agent", AgentReadsTheCheckpointsOfTheBundledVector },
         };
         return tests;

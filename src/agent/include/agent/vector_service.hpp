@@ -13,8 +13,10 @@
 ///   data            %ProgramData%\HSM\vector\data\       read positions and buffers: kept across Vector
 ///                   and agent updates and across an uninstall (the agent has no purge mode)
 ///
-/// `%ProgramData%\HSM\vector` gets the agent's protected SYSTEM + Administrators DACL: the store's
-/// write logins will live there.
+/// `%ProgramData%\HSM` and `%ProgramData%\HSM\vector` are made the agent's own (owner Administrators,
+/// a protected SYSTEM + Administrators DACL, reparse points and entries a non-admin owns refused) by
+/// `HardenVectorState` (vector_state_acl.hpp): Vector runs the configuration there as LocalSystem, and
+/// the store's write logins will live there.
 ///
 /// The service `HsmVector` runs `vector.exe --config-dir <config> --watch-config --threads 2` as
 /// LocalSystem and restarts on failure. It is registered with manual (demand) start and is NOT
@@ -27,9 +29,11 @@
 /// real SCM path is exercised by the CI service smoke (`agent-windows-build.yml`).
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -61,6 +65,12 @@ namespace hsm::agent::vector
     /// --threads 2`. Never `--dangerously-allow-env-var-interpolation` (ADR-0026 point 16).
     std::wstring VectorCommandLine(const VectorLayout& layout);
 
+    /// The Vector folder (`...\vector`) of a registered service command line that starts with the
+    /// quoted `...\vector\bin\vector.exe`; nothing for any other command line. The uninstall deletes
+    /// the folder the service actually runs from, never a bundle's copy beside the exe that runs
+    /// `--uninstall`.
+    std::optional<std::filesystem::path> VectorFolderFromCommandLine(const std::wstring& command_line);
+
     enum class StartType
     {
         Automatic,
@@ -90,9 +100,38 @@ namespace hsm::agent::vector
     struct ServiceState
     {
         bool exists = false;
-        /// Anything but SERVICE_STOPPED.
+        /// Anything but SERVICE_STOPPED (a pending state included).
         bool running = false;
+        StartType start_type = StartType::Manual;
+        /// The registered command line (`lpBinaryPathName`).
+        std::wstring command_line;
     };
+
+    /// Service access rights, with the values of winsvc.h (`vector_service_win.cpp` asserts that).
+    namespace access
+    {
+        inline constexpr std::uint32_t kQueryConfig = 0x0001;
+        inline constexpr std::uint32_t kChangeConfig = 0x0002;
+        inline constexpr std::uint32_t kQueryStatus = 0x0004;
+        inline constexpr std::uint32_t kStart = 0x0010;
+        inline constexpr std::uint32_t kStop = 0x0020;
+        inline constexpr std::uint32_t kDelete = 0x00010000;
+    } // namespace access
+
+    /// The access the real SCM opens `HsmVector` with for each `ServiceManager` operation. The fake SCM
+    /// of the unit tests checks every call against what Windows documents the call to need (for
+    /// instance `SERVICE_START` for failure actions that restart the service), so a missing right
+    /// fails a unit test rather than every update in the field.
+    namespace operation_access
+    {
+        inline constexpr std::uint32_t kQuery = access::kQueryStatus | access::kQueryConfig;
+        inline constexpr std::uint32_t kReconfigure = access::kChangeConfig | access::kStart;
+        inline constexpr std::uint32_t kSetStartType = access::kChangeConfig;
+        inline constexpr std::uint32_t kClearFailureActions = access::kChangeConfig;
+        inline constexpr std::uint32_t kStop = access::kStop | access::kQueryStatus;
+        inline constexpr std::uint32_t kStart = access::kStart;
+        inline constexpr std::uint32_t kDelete = access::kDelete;
+    } // namespace operation_access
 
     /// The SCM operations the lifecycle needs. Every call returns false and fills `error` on failure.
     class ServiceManager
@@ -102,9 +141,14 @@ namespace hsm::agent::vector
         virtual bool Query(const std::wstring& name, ServiceState& state, std::string& error) = 0;
         /// Create the service (LocalSystem, own process) with every setting of `spec`.
         virtual bool Create(const ServiceSpec& spec, std::string& error) = 0;
-        /// Bring an existing service to `spec`, keeping its start type.
+        /// Bring an existing service to `spec` (command line, account, description, failure
+        /// actions), keeping its start type.
         virtual bool Reconfigure(const ServiceSpec& spec, std::string& error) = 0;
-        /// Ask a running service to stop and wait until it has stopped or `timeout` has passed.
+        virtual bool SetStartType(const std::wstring& name, StartType type, std::string& error) = 0;
+        /// No failure actions: the SCM restarts nothing until `Reconfigure` sets them again.
+        virtual bool ClearFailureActions(const std::wstring& name, std::string& error) = 0;
+        /// Stop the service and wait until it has stopped and its process has exited, or `timeout`
+        /// has passed. A service in a pending state is waited for, not refused.
         virtual bool Stop(const std::wstring& name, std::chrono::milliseconds timeout, std::string& error) = 0;
         virtual bool Start(const std::wstring& name, std::string& error) = 0;
         virtual bool Delete(const std::wstring& name, std::string& error) = 0;
@@ -117,8 +161,8 @@ namespace hsm::agent::vector
     struct VectorHost
     {
         ServiceManager& scm;
-        /// Applies the protected SYSTEM + Administrators DACL to a directory (the agent's
-        /// `ApplyAgentDirectoryDacl` in production).
+        /// Makes the state directory the agent's own: `HardenVectorState` (vector_state_acl.hpp) in
+        /// production. Returns false, with the reason, when it must not be used.
         std::function<bool(const std::filesystem::path&, std::string&)> protect_directory;
         /// How long a stop may take. Vector drains for up to 60 s on a stop request.
         std::chrono::milliseconds stop_timeout{ 75000 };
@@ -126,11 +170,15 @@ namespace hsm::agent::vector
 
     /// Install or update the agent's Vector.
     ///
-    /// With `source` (the `vector` folder of an agent bundle, which must hold bin\vector.exe): a
-    /// running `HsmVector` is stopped, the folder's files replace those in `layout.install_dir`, the
-    /// service is registered (or brought to the spec, keeping its start type) and started again if
-    /// it was running. Without `source` the service is registered for a Vector already in
-    /// `layout.install_dir`; with neither, nothing is done (an agent bundle without Vector).
+    /// With `source` (the `vector` folder of an agent bundle, which must hold bin\vector.exe) and an
+    /// existing `HsmVector`: the service is first disabled and its failure actions cleared, so the SCM
+    /// cannot start it again in the middle of the swap (a Vector that exits non-zero after its drain
+    /// counts as a failure); then a running service is stopped, the folder's files replace those in
+    /// `layout.install_dir`, the spec and the previous start type are restored and the service is
+    /// started again if it was running. A step that fails after the service was disabled restores
+    /// what it can (failure actions, start type, the running state) and reports every failure.
+    /// Without `source` the service is registered for a Vector already in `layout.install_dir`; with
+    /// neither, nothing is done (an agent bundle without Vector).
     ///
     /// Always creates the configuration and data directories under the protected state directory;
     /// never removes anything from it. Lines describing each step are appended to `log`. Returns
@@ -138,9 +186,11 @@ namespace hsm::agent::vector
     bool InstallVector(VectorHost& host, const VectorLayout& layout, const std::filesystem::path* source,
                        std::vector<std::string>& log, std::string& error);
 
-    /// Remove the agent's Vector: stop and delete `HsmVector`, delete `layout.install_dir` and the
-    /// configuration directory. The data directory stays (read positions: a reinstall does not send
-    /// every file still on the host again). Idempotent.
+    /// Remove the agent's Vector: stop and delete `HsmVector`, delete the Vector folder the service
+    /// was registered with (`VectorFolderFromCommandLine`) and the configuration directory. With no
+    /// service registered no Vector folder is deleted: `layout.install_dir` may be a bundle's copy.
+    /// The data directory stays (read positions: a reinstall does not send every file still on the
+    /// host again). Idempotent.
     bool UninstallVector(VectorHost& host, const VectorLayout& layout, std::vector<std::string>& log,
                          std::string& error);
 } // namespace hsm::agent::vector

@@ -2,9 +2,16 @@
 
 #include <algorithm>
 #include <array>
-#include <fstream>
 #include <limits>
 #include <vector>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 namespace hsm::agent::logs
 {
@@ -88,36 +95,144 @@ namespace hsm::agent::logs
         return Fingerprint::TooShort();
     }
 
-    bool FingerprintFile(const std::filesystem::path& path, const FingerprintSettings& settings,
-                         Fingerprint& out, std::string& error)
+    namespace
     {
-        std::ifstream file(path, std::ios::binary);
-        if (!file)
-        {
-            error = "cannot open " + path.u8string();
-            return false;
-        }
+        constexpr std::size_t kChunk = 8 * 1024;
+    } // namespace
 
+    bool FingerprintStream(const ReadAt& read, const FingerprintSettings& settings, Fingerprint& out,
+                           std::string& error)
+    {
         const std::size_t needed = settings.BytesNeeded();
-        std::vector<char> prefix;
-        std::array<char, 64 * 1024> chunk{};
+        const std::size_t lines = settings.lines == 0 ? 1 : settings.lines;
+        // The window is [ignored_header_bytes, BytesNeeded()); only newlines in it count.
+        std::vector<unsigned char> prefix;
+        std::size_t scanned = settings.ignored_header_bytes;
+        std::size_t newlines = 0;
         while (prefix.size() < needed)
         {
-            const std::size_t want = (std::min)(chunk.size(), needed - prefix.size());
-            file.read(chunk.data(), static_cast<std::streamsize>(want));
-            const std::streamsize got = file.gcount();
-            if (got > 0)
-                prefix.insert(prefix.end(), chunk.data(), chunk.data() + got);
-            if (!file)
-            {
-                if (file.eof())
-                    break;
-                error = "cannot read " + path.u8string();
+            const std::size_t want = (std::min)(kChunk, needed - prefix.size());
+            const std::size_t old_size = prefix.size();
+            prefix.resize(old_size + want);
+            std::size_t got = 0;
+            if (!read(old_size, prefix.data() + old_size, want, got, error))
                 return false;
+            prefix.resize(old_size + got);
+            if (got == 0)
+                break; // end of file
+
+            // Decided by the gzip magic.
+            if (prefix.size() >= 2 && prefix[0] == 0x1f && prefix[1] == 0x8b)
+                break;
+            // Decided by the lines-th newline inside the window.
+            const std::size_t scan_to = (std::min)(prefix.size(), needed);
+            bool decided = false;
+            for (; scanned < scan_to; ++scanned)
+            {
+                if (prefix[scanned] == '\n' && ++newlines >= lines)
+                {
+                    decided = true;
+                    break;
+                }
             }
+            if (decided)
+                break;
         }
 
         out = FingerprintBytes(prefix.data(), prefix.size(), settings);
         return true;
+    }
+
+    SharedReadFile::~SharedReadFile()
+    {
+        if (handle_ != nullptr)
+            CloseHandle(static_cast<HANDLE>(handle_));
+    }
+
+    bool SharedReadFile::Open(const std::filesystem::path& path, std::string& error)
+    {
+        if (handle_ != nullptr)
+        {
+            CloseHandle(static_cast<HANDLE>(handle_));
+            handle_ = nullptr;
+        }
+        name_ = path.u8string();
+        const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+        {
+            error = "cannot open " + name_ + " (error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        handle_ = handle;
+        return true;
+    }
+
+    namespace
+    {
+        bool ReadHandleAt(void* handle, const std::string& name, std::uint64_t offset, void* buffer, std::size_t size,
+                          std::size_t& got, std::string& error)
+        {
+            got = 0;
+            auto* bytes = static_cast<unsigned char*>(buffer);
+            while (got < size)
+            {
+                OVERLAPPED at{};
+                const std::uint64_t position = offset + got;
+                at.Offset = static_cast<DWORD>(position & 0xFFFFFFFFu);
+                at.OffsetHigh = static_cast<DWORD>(position >> 32);
+                const DWORD want = static_cast<DWORD>((std::min)(size - got, static_cast<std::size_t>(1u << 30)));
+                DWORD read = 0;
+                if (!ReadFile(static_cast<HANDLE>(handle), bytes + got, want, &read, &at))
+                {
+                    const DWORD code = GetLastError();
+                    if (code == ERROR_HANDLE_EOF)
+                        return true;
+                    error = "cannot read " + name + " (error " + std::to_string(code) + ")";
+                    return false;
+                }
+                if (read == 0)
+                    return true;
+                got += read;
+            }
+            return true;
+        }
+    } // namespace
+
+    bool SharedReadFile::ReadAll(std::string& out, std::string& error)
+    {
+        out.clear();
+        std::array<char, 64 * 1024> chunk{};
+        for (;;)
+        {
+            std::size_t got = 0;
+            if (!ReadHandleAt(handle_, name_, out.size(), chunk.data(), chunk.size(), got, error))
+                return false;
+            out.append(chunk.data(), got);
+            if (got < chunk.size())
+                return true;
+        }
+    }
+
+    bool FingerprintHandle(void* handle, const FingerprintSettings& settings, Fingerprint& out, std::string& error)
+    {
+        const ReadAt read = [handle](std::uint64_t offset, void* buffer, std::size_t size, std::size_t& got, std::string& e) {
+            return ReadHandleAt(handle, "the file", offset, buffer, size, got, e);
+        };
+        return FingerprintStream(read, settings, out, error);
+    }
+
+    bool FingerprintFile(const std::filesystem::path& path, const FingerprintSettings& settings,
+                         Fingerprint& out, std::string& error)
+    {
+        SharedReadFile file;
+        if (!file.Open(path, error))
+            return false;
+        const std::string name = path.u8string();
+        const ReadAt read = [&file, &name](std::uint64_t offset, void* buffer, std::size_t size, std::size_t& got,
+                                           std::string& e) {
+            return ReadHandleAt(file.Handle(), name, offset, buffer, size, got, e);
+        };
+        return FingerprintStream(read, settings, out, error);
     }
 } // namespace hsm::agent::logs

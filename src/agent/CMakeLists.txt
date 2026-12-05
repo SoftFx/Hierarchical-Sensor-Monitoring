@@ -73,7 +73,8 @@ if(WIN32)
         src/logs/vector_fingerprint.cpp
         src/logs/vector_checkpoints.cpp
         src/service/vector_service.cpp
-        src/service/vector_service_win.cpp)
+        src/service/vector_service_win.cpp
+        src/service/vector_state_acl.cpp)
     target_include_directories(hsm_agent_vector PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_features(hsm_agent_vector PUBLIC cxx_std_17)
     target_link_libraries(hsm_agent_vector PUBLIC advapi32 PRIVATE nlohmann_json::nlohmann_json)
@@ -147,6 +148,9 @@ if(HSM_AGENT_BUILD_TESTS)
                 vector_fingerprint_long_first_line_cut_at_max_line_bytes
                 vector_fingerprint_gzip_is_compressed
                 vector_fingerprint_file_reads_no_more_than_needed
+                vector_fingerprint_stream_stops_once_decided
+                vector_fingerprint_open_file_does_not_block_rename_or_delete
+                vector_checkpoints_index_skips_junctions
                 vector_checkpoints_vector_own_sample_parses
                 vector_checkpoints_checksum_above_2_53_is_exact
                 vector_checkpoints_another_version_is_refused
@@ -163,6 +167,14 @@ if(HSM_AGENT_BUILD_TESTS)
                 vector_service_bundle_without_vector
                 vector_service_reinstall_registers_installed_vector
                 vector_service_uninstall_removes_all_but_data
+                vector_service_reconfigure_opens_with_the_rights_it_needs
+                vector_service_interrupted_swap_keeps_the_previous_vector
+                vector_service_uninstall_deletes_the_folder_the_service_ran_from
+                vector_service_folder_comes_from_the_service_command_line
+                vector_state_refuses_a_root_owned_by_another_account
+                vector_state_refuses_reparse_points_at_every_level
+                vector_state_refuses_an_entry_owned_by_another_account
+                vector_state_is_hardened
                 vector_bundled_checkpoints_match_the_agent)
             add_test(NAME ${name} COMMAND hsm_agent_vector_tests ${name})
             set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
