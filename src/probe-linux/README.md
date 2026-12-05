@@ -1157,7 +1157,10 @@ src/probe-linux/
   hsm-linux-probe-logs/ product logs (#2040): Vector's file fingerprint and checkpoint reader, tested
                        against the bundled Vector (tests/bundled_vector.rs); the root helper
                        hsm-linux-probe-logs (configuration apply, deletion, status; tests/apply.rs,
-                       tests/deletion.rs, tests/vector_host.rs against the real Vector)
+                       tests/deletion.rs, tests/vector_host.rs against the real Vector); platform.rs
+                       (Linux or Windows path rules, a runtime value), apply/ (the portable applier;
+                       apply/unix.rs the Linux state folder and vector validate), sensors.rs (the
+                       Product logs sensor table and readings the probe posts)
   packaging/           systemd units (probe, helpers, Vector), config skeleton, maintainer scripts, build-deb.sh,
                        smoke-deb.sh (install smoke), docker-access.sh (Docker socket drop-in),
                        hsm-linux-probe.tmpfiles (log ageing)

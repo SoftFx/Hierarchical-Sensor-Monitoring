@@ -19,6 +19,8 @@
 //!   Vector's JSON itself (a fixed set of components, no Vector configuration from outside);
 //! * `prune` — inputs that name nothing in effect taken out of the set, so one refused source
 //!   does not stop the shared pipeline;
+//! * [`platform`] — the host's path rules (Linux or Windows), a runtime value, so either agent's
+//!   configuration can be checked anywhere;
 //! * [`policy`] — the host's own limits (`/etc/hsm-linux-probe/logs-policy.json`, root's): the
 //!   sink hosts, the folders read and the folders deleted in; the host configuration only narrows
 //!   them;
@@ -30,14 +32,18 @@
 //! * `service` and `metrics` — `hsm-vector.service` through systemd, and Vector's internal
 //!   metrics over a unix socket only Vector's user may connect to;
 //! * [`status`] — what the helper reports to the probe, which posts it as sensors;
+//! * [`sensors`] — those sensors: their table (paths, types, units, alert) and what one status
+//!   means for them, the same for every agent that runs the bundled Vector;
 //! * `helper` — one pass of the helper (`src/main.rs` runs it every 30 s).
 //!
-//! The probe itself uses only [`status`] and builds this crate without the `helper` feature.
+//! The probe itself uses only [`status`] and [`sensors`] and builds this crate without the `helper` feature.
 
 pub mod checkpoints;
 pub mod fingerprint;
 pub mod host_config;
+pub mod platform;
 pub mod policy;
+pub mod sensors;
 pub mod status;
 pub mod topology;
 
@@ -46,7 +52,7 @@ pub mod prune;
 #[cfg(feature = "helper")]
 pub mod schema;
 
-#[cfg(all(target_os = "linux", feature = "helper"))]
+#[cfg(feature = "helper")]
 pub mod apply;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod deletion;
@@ -60,7 +66,6 @@ pub mod helper;
 pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod secrets;
-#[cfg(target_os = "linux")]
 pub mod service;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod view;

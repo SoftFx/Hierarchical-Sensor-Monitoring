@@ -11,6 +11,12 @@
 //! * sources: `file` (absolute include and exclude patterns, no `.` or `..`, under the policy's
 //!   `readRoots`), `journald` (units only, at least one), `docker_logs` (name, image and label
 //!   filters only: the default socket, no TLS);
+//! * a Windows agent's sources instead (#2040, part W2; the policy's [`Platform`] says which,
+//!   [`FileSpec::parse_for`]): `file` with a `root` (`convention`, the agent's
+//!   `%ProgramData%\HSM\logs`, or a drive-letter folder) and masks relative to it, and
+//!   `windows_event_log` (channels the policy's `eventLogChannels` names, a plain XPath
+//!   `eventQuery`); no `journald`, no `docker_logs`. The rules are the server's
+//!   `HostConfigurationSchema` for a Windows agent, rule for rule ([`crate::platform`]);
 //! * transforms: `remap` (inline `source` only), `route`, `filter`; every VRL text is checked
 //!   against [`DENIED_VRL_FUNCTIONS`] (network, environment, secrets, files, Vector's internals);
 //! * sinks: `http` only, to an `https` URI whose host the policy allows ([`Policy::check_sink`]),
@@ -35,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::host_config::SourcePolicy;
+use crate::platform::{self, PathFlavor, Platform};
 use crate::policy::{is_plain_absolute, Policy};
 
 /// VRL functions a rule may not call: they reach the network (`http_request`, `dns_lookup`,
@@ -76,6 +83,9 @@ pub const CONTAINER_BUFFER_BYTES: u64 = 1 << 30;
 pub const MAX_VRL_BYTES: usize = 64 * 1024;
 /// Most components in one file.
 pub const MAX_COMPONENTS: usize = 256;
+/// A Windows `file` source's `root` that names the agent's conventional root
+/// (`%ProgramData%\HSM\logs`), as the server writes it.
+pub const CONVENTION_ROOT: &str = "convention";
 
 /// One file of the host configuration, as the server sends it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,12 +105,18 @@ pub enum SourceSpec {
     File(FileSourceSpec),
     Journald(JournaldSourceSpec),
     DockerLogs(DockerLogsSourceSpec),
+    /// Windows only.
+    WindowsEventLog(WindowsEventLogSourceSpec),
 }
 
 /// A `file` source with what the deletion rule needs (ADR-0026 point 12).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileSourceSpec {
+    /// Windows only: the folder the masks in `include` and `exclude` are relative to,
+    /// [`CONVENTION_ROOT`] or a drive-letter folder. A Linux agent's patterns are absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
     pub include: Vec<String>,
     #[serde(default)]
     pub exclude: Vec<String>,
@@ -135,6 +151,160 @@ pub struct DockerLogsSourceSpec {
     pub include_images: Vec<String>,
     #[serde(default)]
     pub include_labels: Vec<String>,
+}
+
+/// A Windows Event Log source: its channels, and a plain XPath filter over them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowsEventLogSourceSpec {
+    pub channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_query: Option<String>,
+}
+
+/// What a Linux agent takes, exactly as it always did: the serde types each platform parses with,
+/// so that each refuses what is not its own with serde's own message (an unknown field or
+/// variant names the platform's fields and types only).
+mod linux {
+    use super::*;
+
+    #[derive(Deserialize)]
+    #[serde(rename = "FileSpec", rename_all = "camelCase", deny_unknown_fields)]
+    pub(super) struct Spec {
+        #[serde(default)]
+        pub sources: BTreeMap<String, Source>,
+        #[serde(default)]
+        pub transforms: BTreeMap<String, TransformSpec>,
+        #[serde(default)]
+        pub sinks: BTreeMap<String, SinkSpec>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename = "SourceSpec", tag = "type", rename_all = "snake_case")]
+    pub(super) enum Source {
+        File(File),
+        Journald(JournaldSourceSpec),
+        DockerLogs(DockerLogsSourceSpec),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(
+        rename = "FileSourceSpec",
+        rename_all = "camelCase",
+        deny_unknown_fields
+    )]
+    pub(super) struct File {
+        pub include: Vec<String>,
+        #[serde(default)]
+        pub exclude: Vec<String>,
+        pub max_line_bytes: u64,
+        pub retention_secs: u64,
+        #[serde(default)]
+        pub delete_outside_root: bool,
+        #[serde(default)]
+        pub glob_minimum_cooldown_ms: Option<u64>,
+    }
+
+    impl From<Spec> for FileSpec {
+        fn from(spec: Spec) -> FileSpec {
+            let sources = spec
+                .sources
+                .into_iter()
+                .map(|(id, source)| {
+                    let source = match source {
+                        Source::File(file) => SourceSpec::File(FileSourceSpec {
+                            root: None,
+                            include: file.include,
+                            exclude: file.exclude,
+                            max_line_bytes: file.max_line_bytes,
+                            retention_secs: file.retention_secs,
+                            delete_outside_root: file.delete_outside_root,
+                            glob_minimum_cooldown_ms: file.glob_minimum_cooldown_ms,
+                        }),
+                        Source::Journald(journald) => SourceSpec::Journald(journald),
+                        Source::DockerLogs(docker) => SourceSpec::DockerLogs(docker),
+                    };
+                    (id, source)
+                })
+                .collect();
+            FileSpec {
+                sources,
+                transforms: spec.transforms,
+                sinks: spec.sinks,
+            }
+        }
+    }
+}
+
+/// What a Windows agent takes: the server's `HostConfigurationSchema` for a Windows agent.
+mod windows {
+    use super::*;
+
+    #[derive(Deserialize)]
+    #[serde(rename = "FileSpec", rename_all = "camelCase", deny_unknown_fields)]
+    pub(super) struct Spec {
+        #[serde(default)]
+        pub sources: BTreeMap<String, Source>,
+        #[serde(default)]
+        pub transforms: BTreeMap<String, TransformSpec>,
+        #[serde(default)]
+        pub sinks: BTreeMap<String, SinkSpec>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename = "SourceSpec", tag = "type", rename_all = "snake_case")]
+    pub(super) enum Source {
+        File(File),
+        WindowsEventLog(WindowsEventLogSourceSpec),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(
+        rename = "FileSourceSpec",
+        rename_all = "camelCase",
+        deny_unknown_fields
+    )]
+    pub(super) struct File {
+        pub root: String,
+        pub include: Vec<String>,
+        #[serde(default)]
+        pub exclude: Vec<String>,
+        pub max_line_bytes: u64,
+        pub retention_secs: u64,
+        #[serde(default)]
+        pub delete_outside_root: bool,
+        #[serde(default)]
+        pub glob_minimum_cooldown_ms: Option<u64>,
+    }
+
+    impl From<Spec> for FileSpec {
+        fn from(spec: Spec) -> FileSpec {
+            let sources = spec
+                .sources
+                .into_iter()
+                .map(|(id, source)| {
+                    let source = match source {
+                        Source::File(file) => SourceSpec::File(FileSourceSpec {
+                            root: Some(file.root),
+                            include: file.include,
+                            exclude: file.exclude,
+                            max_line_bytes: file.max_line_bytes,
+                            retention_secs: file.retention_secs,
+                            delete_outside_root: file.delete_outside_root,
+                            glob_minimum_cooldown_ms: file.glob_minimum_cooldown_ms,
+                        }),
+                        Source::WindowsEventLog(events) => SourceSpec::WindowsEventLog(events),
+                    };
+                    (id, source)
+                })
+                .collect();
+            FileSpec {
+                sources,
+                transforms: spec.transforms,
+                sinks: spec.sinks,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,13 +567,23 @@ fn check_pattern(what: &str, pattern: &str) -> Result<(), String> {
 
 /// The folder a pattern reads under: the part before its first wildcard, up to its last `/`.
 pub fn pattern_folder(pattern: &str) -> &str {
-    let literal = pattern
-        .find(['*', '?', '[', '{'])
-        .map_or(pattern, |at| &pattern[..at]);
-    match literal.rfind('/') {
-        Some(0) => "/",
-        Some(at) => &literal[..at],
-        None => "",
+    platform::pattern_folder(pattern, PathFlavor::Posix)
+}
+
+/// A pattern Vector reads on a Windows host: a drive-letter folder joined with a mask
+/// ([`platform::check_windows_pattern`]).
+fn check_windows_pattern(what: &str, pattern: &str) -> Result<(), String> {
+    plain(what, pattern, platform::MAX_WINDOWS_PATH + 256 + 1)?;
+    platform::check_windows_pattern(pattern).map_err(|error| format!("{what} '{pattern}': {error}"))
+}
+
+/// The folder a Windows source's masks are relative to: its own, or the agent's conventional
+/// root for [`CONVENTION_ROOT`].
+fn windows_root<'a>(root: &'a str, platform: &'a Platform) -> &'a str {
+    if root == CONVENTION_ROOT {
+        platform.conventional_root.to_str().unwrap_or_default()
+    } else {
+        root
     }
 }
 
@@ -430,10 +610,24 @@ impl FileSpec {
     /// Parse one file's structure. Unknown fields, component types and auth strategies are
     /// refused here (serde's message names them, never a value of the host).
     pub fn parse(value: &Value) -> Result<FileSpec, String> {
+        FileSpec::parse_for(value, PathFlavor::Posix)
+    }
+
+    /// Parse one file's structure as an agent of `flavor` takes it: each platform's own sources
+    /// (see the module).
+    pub fn parse_for(value: &Value, flavor: PathFlavor) -> Result<FileSpec, String> {
         if !value.is_object() {
             return Err("not a JSON object".into());
         }
-        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+        match flavor {
+            PathFlavor::Posix => {
+                serde_json::from_value::<linux::Spec>(value.clone()).map(Into::into)
+            }
+            PathFlavor::Windows => {
+                serde_json::from_value::<windows::Spec>(value.clone()).map(Into::into)
+            }
+        }
+        .map_err(|error| error.to_string())
     }
 
     /// What the deletion rule needs of each `file` source.
@@ -452,8 +646,9 @@ impl FileSpec {
             .collect()
     }
 
-    /// Every rule above and the host's policy.
+    /// Every rule above and the host's policy (whose platform says whose sources are allowed).
     pub fn check(&self, policy: &Policy) -> Result<(), String> {
+        let flavor = policy.platform.flavor;
         let count = self.sources.len() + self.transforms.len() + self.sinks.len();
         if count == 0 || count > MAX_COMPONENTS {
             return Err(format!("{count} components (1 to {MAX_COMPONENTS})"));
@@ -473,6 +668,25 @@ impl FileSpec {
         for (id, source) in &self.sources {
             let what = format!("source '{id}'");
             match source {
+                SourceSpec::File(file) if flavor == PathFlavor::Windows => {
+                    check_windows_file(&what, file, policy)?;
+                }
+                SourceSpec::File(file) if file.root.is_some() => {
+                    return Err(format!(
+                        "{what}: root is a Windows agent's; a Linux agent's patterns are absolute"
+                    ));
+                }
+                SourceSpec::WindowsEventLog(events) if flavor == PathFlavor::Windows => {
+                    check_event_log(&what, events, policy)?;
+                }
+                SourceSpec::WindowsEventLog(_) => {
+                    return Err(format!("{what}: windows_event_log is a Windows agent's"));
+                }
+                SourceSpec::Journald(_) | SourceSpec::DockerLogs(_)
+                    if flavor == PathFlavor::Windows =>
+                {
+                    return Err(format!("{what}: unknown source type for a Windows agent"));
+                }
                 SourceSpec::File(file) => {
                     if file.include.is_empty() || file.include.len() > 64 || file.exclude.len() > 64
                     {
@@ -598,16 +812,35 @@ impl FileSpec {
         Ok(())
     }
 
-    /// Vector's JSON for this file. Only after [`FileSpec::check`].
+    /// Vector's JSON for this file on a Linux host. Only after [`FileSpec::check`].
     pub fn render(&self) -> String {
+        self.render_for(&Platform::linux())
+    }
+
+    /// Vector's JSON for this file on a host of `platform`. Only after [`FileSpec::check`] with a
+    /// policy of that platform: a Windows source's masks become absolute patterns under its root.
+    pub fn render_for(&self, platform: &Platform) -> String {
         let mut sources = Map::new();
         for (id, source) in &self.sources {
             let table = match source {
                 SourceSpec::File(file) => {
+                    let (include, exclude) = match &file.root {
+                        None => (file.include.clone(), file.exclude.clone()),
+                        Some(root) => {
+                            let root = windows_root(root, platform);
+                            let absolute = |masks: &[String]| -> Vec<String> {
+                                masks
+                                    .iter()
+                                    .map(|mask| platform::join(root, mask, PathFlavor::Windows))
+                                    .collect()
+                            };
+                            (absolute(&file.include), absolute(&file.exclude))
+                        }
+                    };
                     let mut table = json!({
                         "type": "file",
-                        "include": file.include,
-                        "exclude": file.exclude,
+                        "include": include,
+                        "exclude": exclude,
                         "max_line_bytes": file.max_line_bytes,
                         "read_from": "beginning",
                     });
@@ -632,6 +865,18 @@ impl FileSpec {
                         if !list.is_empty() {
                             table[key] = json!(list);
                         }
+                    }
+                    table
+                }
+                SourceSpec::WindowsEventLog(events) => {
+                    // Only new events on the first subscription (owner decision 8 of W2).
+                    let mut table = json!({
+                        "type": "windows_event_log",
+                        "channels": events.channels,
+                        "read_existing_events": false,
+                    });
+                    if let Some(query) = &events.event_query {
+                        table["event_query"] = json!(query);
                     }
                     table
                 }
@@ -735,17 +980,101 @@ impl FileSpec {
     }
 }
 
-/// Parse, check and render one file.
+/// A Windows agent's `file` source (the server's `CheckWindowsSource`): a root, masks relative to
+/// it, every folder they read under the policy's `readRoots`.
+fn check_windows_file(what: &str, file: &FileSourceSpec, policy: &Policy) -> Result<(), String> {
+    if file.include.is_empty() || file.include.len() > 64 || file.exclude.len() > 64 {
+        return Err(format!(
+            "{what}: 1 to 64 include and 0 to 64 exclude patterns"
+        ));
+    }
+    let Some(root) = &file.root else {
+        return Err(format!(
+            "{what}: no root (a Windows agent's masks are relative to it)"
+        ));
+    };
+    if root != CONVENTION_ROOT {
+        plain(&format!("{what}: root"), root, platform::MAX_WINDOWS_PATH)?;
+        platform::check_windows_folder(root)
+            .map_err(|error| format!("{what}: root '{root}': {error}"))?;
+    }
+    let root = windows_root(root, &policy.platform);
+    for (include, mask) in file
+        .include
+        .iter()
+        .map(|mask| (true, mask))
+        .chain(file.exclude.iter().map(|mask| (false, mask)))
+    {
+        plain(&format!("{what}: pattern"), mask, 256)?;
+        platform::check_windows_mask(mask)
+            .map_err(|error| format!("{what}: pattern '{mask}': {error}"))?;
+        if include {
+            let pattern = platform::join(root, mask, PathFlavor::Windows);
+            policy
+                .check_read(Path::new(platform::pattern_folder(
+                    &pattern,
+                    PathFlavor::Windows,
+                )))
+                .map_err(|error| format!("{what}: {error}"))?;
+        }
+    }
+    if file.max_line_bytes == 0 || file.max_line_bytes > 1 << 30 {
+        return Err(format!("{what}: maxLineBytes 1 to 1 GiB"));
+    }
+    if file.retention_secs < policy.min_retention_secs {
+        return Err(format!(
+            "{what}: retentionSecs {} is below the policy's minRetentionSecs {}",
+            file.retention_secs, policy.min_retention_secs
+        ));
+    }
+    Ok(())
+}
+
+/// A Windows Event Log source (the server's `CheckWindowsSource`): 1 to 63 channel names, each
+/// once, each one the policy's `eventLogChannels` names, and a plain XPath query.
+fn check_event_log(
+    what: &str,
+    events: &WindowsEventLogSourceSpec,
+    policy: &Policy,
+) -> Result<(), String> {
+    if events.channels.is_empty() || events.channels.len() > platform::MAX_EVENT_LOG_CHANNELS {
+        return Err(format!(
+            "{what}: 1 to {} channels",
+            platform::MAX_EVENT_LOG_CHANNELS
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for channel in &events.channels {
+        platform::check_channel(channel).map_err(|error| format!("{what}: {error}"))?;
+        if !seen.insert(channel.to_ascii_lowercase()) {
+            return Err(format!("{what}: a channel is listed twice"));
+        }
+    }
+    if let Some(query) = &events.event_query {
+        platform::check_event_query(query).map_err(|error| format!("{what}: {error}"))?;
+    }
+    for channel in &events.channels {
+        policy
+            .check_event_log_channel(channel)
+            .map_err(|error| format!("{what}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Parse, check and render one file, for the host of `policy`.
 pub fn render(spec: &Value, policy: &Policy) -> Result<String, String> {
-    let spec = FileSpec::parse(spec)?;
+    let spec = FileSpec::parse_for(spec, policy.platform.flavor)?;
     spec.check(policy)?;
-    Ok(spec.render())
+    Ok(spec.render_for(&policy.platform))
 }
 
 /// A file already in effect still keeps to `policy` (which may have been narrowed since it was
-/// applied): its sinks post to allowed hosts and its `file` sources read under `readRoots`. Only
-/// files this module rendered are in Vector's folder; anything else found there fails.
+/// applied): its sinks post to allowed hosts and its `file` sources read under `readRoots`, its
+/// journal units, containers and Event Log channels are the policy's. Only files this module
+/// rendered are in Vector's folder; anything else found there fails, and so does a source that is
+/// not the host's platform's.
 pub fn check_rendered(text: &str, policy: &Policy) -> Result<(), String> {
+    let flavor = policy.platform.flavor;
     let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let object = value.as_object().ok_or("not a JSON object")?;
     for key in object.keys() {
@@ -764,13 +1093,34 @@ pub fn check_rendered(text: &str, policy: &Policy) -> Result<(), String> {
                     .flatten()
                 {
                     let pattern = pattern.as_str().ok_or("an include that is not text")?;
-                    check_pattern(&format!("source '{id}': include"), pattern)?;
+                    let what = format!("source '{id}': include");
+                    match flavor {
+                        PathFlavor::Posix => check_pattern(&what, pattern)?,
+                        PathFlavor::Windows => check_windows_pattern(&what, pattern)?,
+                    }
                     policy
-                        .check_read(Path::new(pattern_folder(pattern)))
+                        .check_read(Path::new(platform::pattern_folder(pattern, flavor)))
                         .map_err(|error| format!("source '{id}': {error}"))?;
                 }
             }
-            Some(kind @ ("journald" | "docker_logs")) => {
+            Some("windows_event_log") if flavor == PathFlavor::Windows => {
+                let channels: Vec<&str> = source
+                    .get("channels")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if channels.is_empty() {
+                    return Err(format!("source '{id}': no channels"));
+                }
+                for channel in channels {
+                    policy
+                        .check_event_log_channel(channel)
+                        .map_err(|error| format!("source '{id}': {error}"))?;
+                }
+            }
+            Some(kind @ ("journald" | "docker_logs")) if flavor == PathFlavor::Posix => {
                 let key = if kind == "journald" {
                     "include_units"
                 } else {
@@ -1365,6 +1715,278 @@ mod tests {
         assert_eq!(pattern_folder("/var/log*"), "/var");
         assert_eq!(pattern_folder("/var/log/hsm/a.log"), "/var/log/hsm");
         assert_eq!(pattern_folder("/**"), "/");
+    }
+
+    fn windows_policy() -> Policy {
+        Policy::parse_for(
+            r#"{"sinkHosts": ["logs.example.com"], "readRoots": ["C:\\ProgramData\\HSM\\logs", "C:\\Logs\\Gateway"],
+                "eventLogChannels": ["Application", "System"]}"#,
+            Platform::windows(r"C:\ProgramData"),
+        )
+        .unwrap()
+    }
+
+    /// A Windows agent's file: the server's shape for a Windows agent (`root` and masks,
+    /// `windows_event_log`).
+    fn windows_standard() -> Value {
+        json!({
+            "sources": {
+                "root": {
+                    "type": "file", "root": "convention", "include": ["*\\*\\*"], "exclude": [],
+                    "maxLineBytes": 4194304, "retentionSecs": 2592000
+                },
+                "gw": {
+                    "type": "file", "root": "C:\\Logs\\Gateway", "include": ["*.log", "archive\\*.txt"],
+                    "exclude": ["*.gz"], "maxLineBytes": 4194304, "retentionSecs": 2592000,
+                    "deleteOutsideRoot": false
+                },
+                "events": {"type": "windows_event_log", "channels": ["Application", "System"], "eventQuery": "*[System[Level<=3]]"}
+            },
+            "sinks": {
+                "class_short": {
+                    "type": "http",
+                    "inputs": ["root", "gw", "events"],
+                    "uri": "https://logs.example.com/insert/jsonline",
+                    "auth": {"strategy": "basic", "user": "SECRET[store.short_user]", "password": "SECRET[store.short_password]"}
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_windows_file_renders_absolute_patterns_under_its_root() {
+        let windows = windows_policy();
+        let text = render(&windows_standard(), &windows).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            value["sources"]["root"]["include"],
+            json!([r"C:\ProgramData\HSM\logs\*\*\*"])
+        );
+        assert_eq!(
+            value["sources"]["gw"]["include"],
+            json!([r"C:\Logs\Gateway\*.log", r"C:\Logs\Gateway\archive\*.txt"])
+        );
+        assert_eq!(
+            value["sources"]["gw"]["exclude"],
+            json!([r"C:\Logs\Gateway\*.gz"])
+        );
+        assert_eq!(
+            value["sources"]["events"],
+            json!({"type": "windows_event_log", "channels": ["Application", "System"],
+                   "event_query": "*[System[Level<=3]]", "read_existing_events": false})
+        );
+        assert!(value["sources"]["root"].get("root").is_none());
+        check_rendered(&text, &windows).unwrap();
+        // The deletion rule follows the file sources as on Linux.
+        let topology = crate::topology::Topology::from_files([
+            (
+                "00-base.json",
+                r#"{"data_dir": "C:\\ProgramData\\HSM\\vector\\data"}"#,
+            ),
+            ("app.json", text.as_str()),
+        ])
+        .unwrap();
+        let sources = topology.file_sources();
+        assert_eq!(sources.len(), 2);
+        assert!(
+            sources.iter().all(|s| s.deletion_blockers.is_empty()),
+            "{sources:?}"
+        );
+        assert_eq!(
+            FileSpec::parse_for(&windows_standard(), PathFlavor::Windows)
+                .unwrap()
+                .policies()
+                .len(),
+            2
+        );
+        // A narrowed policy refuses what is in effect.
+        for narrowed in [
+            r#"{"sinkHosts": ["logs.example.com"], "readRoots": ["C:\\ProgramData\\HSM\\logs"], "eventLogChannels": ["Application", "System"]}"#,
+            r#"{"sinkHosts": ["logs.example.com"], "readRoots": ["C:\\ProgramData\\HSM\\logs", "C:\\Logs\\Gateway"], "eventLogChannels": ["Application"]}"#,
+        ] {
+            let narrowed =
+                Policy::parse_for(narrowed, Platform::windows(r"C:\ProgramData")).unwrap();
+            assert!(check_rendered(&text, &narrowed).is_err(), "{narrowed:?}");
+        }
+        // Linux refuses a Windows rendering, and the other way round.
+        assert!(check_rendered(&text, &policy()).is_err());
+        let linux = render(&standard(), &policy()).unwrap();
+        assert!(check_rendered(&linux, &windows).is_err());
+    }
+
+    /// Each change makes the Windows standard file one a Windows agent refuses; each mirrors a
+    /// rule of the server's `HostConfigurationSchema` for a Windows agent, or the host's policy.
+    #[test]
+    fn everything_outside_the_windows_schema_is_refused() {
+        let cases: Vec<(&str, Change)> = vec![
+            (
+                "journald",
+                Box::new(|v| {
+                    v["sources"]["j"] = json!({"type": "journald", "includeUnits": ["x.service"]})
+                }),
+            ),
+            (
+                "docker_logs",
+                Box::new(|v| {
+                    v["sources"]["d"] =
+                        json!({"type": "docker_logs", "includeContainers": ["app-"]})
+                }),
+            ),
+            (
+                "no root",
+                Box::new(|v| {
+                    v["sources"]["gw"].as_object_mut().unwrap().remove("root");
+                }),
+            ),
+            (
+                "relative root",
+                Box::new(|v| v["sources"]["gw"]["root"] = json!("Logs\\Gateway")),
+            ),
+            (
+                "posix root",
+                Box::new(|v| v["sources"]["gw"]["root"] = json!("/var/log/gateway")),
+            ),
+            (
+                "UNC root",
+                Box::new(|v| v["sources"]["gw"]["root"] = json!("\\\\server\\share\\logs")),
+            ),
+            (
+                "device root",
+                Box::new(|v| v["sources"]["gw"]["root"] = json!("\\\\?\\C:\\Logs")),
+            ),
+            (
+                "root with a wildcard",
+                Box::new(|v| v["sources"]["gw"]["root"] = json!("C:\\Logs\\*")),
+            ),
+            (
+                "root with a stream",
+                Box::new(|v| v["sources"]["gw"]["root"] = json!("C:\\Logs\\a:b")),
+            ),
+            (
+                "root with a trailing dot",
+                Box::new(|v| v["sources"]["gw"]["root"] = json!("C:\\Logs\\Gateway.")),
+            ),
+            (
+                "short root",
+                Box::new(|v| v["sources"]["gw"]["root"] = json!("C:\\PROGRA~1\\Gateway")),
+            ),
+            (
+                "root outside readRoots",
+                Box::new(|v| v["sources"]["gw"]["root"] = json!("C:\\Windows")),
+            ),
+            (
+                "absolute mask",
+                Box::new(|v| v["sources"]["gw"]["include"] = json!(["C:\\Windows\\*.log"])),
+            ),
+            (
+                "rooted mask",
+                Box::new(|v| v["sources"]["gw"]["include"] = json!(["\\Windows\\*.log"])),
+            ),
+            (
+                "dot-dot mask",
+                Box::new(|v| v["sources"]["gw"]["include"] = json!(["..\\..\\Windows\\*.log"])),
+            ),
+            (
+                "dot-star mask",
+                Box::new(|v| v["sources"]["gw"]["include"] = json!([".*\\.*\\x.log"])),
+            ),
+            (
+                "mask with a stream",
+                Box::new(|v| v["sources"]["gw"]["include"] = json!(["a.log:secret"])),
+            ),
+            (
+                "device mask",
+                Box::new(|v| v["sources"]["gw"]["include"] = json!(["nul.log"])),
+            ),
+            (
+                "bad exclude",
+                Box::new(|v| v["sources"]["gw"]["exclude"] = json!(["..\\x"])),
+            ),
+            (
+                "template mask",
+                Box::new(|v| v["sources"]["gw"]["include"] = json!(["{{ x }}.log"])),
+            ),
+            (
+                "retention below the minimum",
+                Box::new(|v| v["sources"]["gw"]["retentionSecs"] = json!(60)),
+            ),
+            (
+                "file data_dir",
+                Box::new(|v| v["sources"]["gw"]["data_dir"] = json!("C:\\x")),
+            ),
+            (
+                "no channels",
+                Box::new(|v| v["sources"]["events"]["channels"] = json!([])),
+            ),
+            (
+                "channel wildcard",
+                Box::new(|v| v["sources"]["events"]["channels"] = json!(["App*"])),
+            ),
+            (
+                "channel twice",
+                Box::new(|v| v["sources"]["events"]["channels"] = json!(["System", "system"])),
+            ),
+            (
+                "channel outside the policy",
+                Box::new(|v| v["sources"]["events"]["channels"] = json!(["Security"])),
+            ),
+            (
+                "XML query",
+                Box::new(|v| {
+                    v["sources"]["events"]["eventQuery"] = json!("<QueryList><Query Id=\"0\"><Select Path=\"Security\">*</Select></Query></QueryList>")
+                }),
+            ),
+            (
+                "unbalanced query",
+                Box::new(|v| v["sources"]["events"]["eventQuery"] = json!("*[System[Level<=3]")),
+            ),
+            (
+                "script query",
+                Box::new(|v| v["sources"]["events"]["eventQuery"] = json!("*[x='javascript:1']")),
+            ),
+            (
+                "event source option",
+                Box::new(|v| v["sources"]["events"]["readExistingEvents"] = json!(true)),
+            ),
+            (
+                "event source data_dir",
+                Box::new(|v| v["sources"]["events"]["dataDir"] = json!("C:\\x")),
+            ),
+            (
+                "host not allowed",
+                Box::new(|v| v["sinks"]["class_short"]["uri"] = json!("https://evil.example.com/")),
+            ),
+        ];
+        for (name, change) in cases {
+            let mut spec = windows_standard();
+            change(&mut spec);
+            assert!(
+                render(&spec, &windows_policy()).is_err(),
+                "{name}: accepted {spec:#}"
+            );
+        }
+        // A Linux agent refuses a Windows agent's sources, and a Windows one Linux's.
+        assert!(render(&windows_standard(), &policy()).is_err());
+        assert!(render(&standard(), &windows_policy()).is_err());
+        // What the Windows rules allow besides: a drive root, a folder with a trailing separator,
+        // `/` in a mask, no query.
+        let mut spec = windows_standard();
+        spec["sources"]["gw"]["include"] = json!(["archive/*.txt", "app-*.log"]);
+        spec["sources"]["gw"]["root"] = json!("C:\\Logs\\Gateway\\");
+        spec["sources"]["events"]
+            .as_object_mut()
+            .unwrap()
+            .remove("eventQuery");
+        let text = render(&spec, &windows_policy()).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            value["sources"]["gw"]["include"],
+            json!([
+                r"C:\Logs\Gateway\archive/*.txt",
+                r"C:\Logs\Gateway\app-*.log"
+            ])
+        );
+        assert!(value["sources"]["events"].get("event_query").is_none());
     }
 
     #[test]
