@@ -95,7 +95,8 @@ namespace HSMServer.Controllers
         /// <summary>
         /// Replaces the product's own log sources and the ids of its type's sources it does not read. A Windows Event Log
         /// channel may be in one source of the product only. Pass expectedRevision (the revision of the product's log
-        /// model, from GET) to refuse a change made over a newer one (409). Administrators only.
+        /// model, from GET) to refuse a change made over a newer one, and expectedTypeRevision (productTypeRevision, from
+        /// GET) to refuse disabled ids chosen against an older version of the product's type (409). Administrators only.
         /// </summary>
         [HttpPut("products/{productId:guid}/logs/sources")]
         [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]

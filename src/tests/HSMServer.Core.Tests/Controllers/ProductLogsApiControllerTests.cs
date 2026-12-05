@@ -433,6 +433,83 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Empty(_model.GetProduct(product.Id).Value.Model.Sources);
         }
 
+        // The disabled ids name sources of the product's type: a change of the type's sources since the page read the product
+        // would make them switch off a source the administrator never saw, so they carry the type's revision too.
+        [Fact]
+        public async Task TheProductsDisabledTypeSources_AreRefusedAfterTheTypeChanged()
+        {
+            var (product, type) = await WorldAsync();
+            LogSourceDto TypeSource(string id) => new() { Id = id, Kind = "folder", Path = $"C:/logs/{id}", Include = ["*.log"], Application = id, Log = "main" };
+
+            Assert.Equal(200, StatusOf(Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [TypeSource("srv-a")] })));
+            Assert.Equal(200, StatusOf(Controller().SetProductLogType(product.Id, new SetProductLogTypeRequestDto { ProductType = type })));
+
+            var loaded = Assert.IsType<ProductLogsDto>(BodyOf(Controller().GetProductLogs(product.Id)));
+            Assert.Equal(_model.GetProductType(type).Value.Revision, loaded.ProductTypeRevision);
+
+            // Another administrator changes the type's sources meanwhile.
+            Assert.Equal(200, StatusOf(Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [TypeSource("srv-b")] })));
+
+            var stale = Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto
+            {
+                Sources = [],
+                DisabledTypeSourceIds = ["srv-a"],
+                ExpectedRevision = loaded.Revision,
+                ExpectedTypeRevision = loaded.ProductTypeRevision,
+            });
+            Assert.Equal(409, StatusOf(stale));
+            Assert.Equal(StaleRulesError(type), (ErrorOf(stale).Error, ErrorOf(stale).Message.Contains("changed meanwhile")));
+            Assert.Empty(_model.GetProduct(product.Id).Value.Model.DisabledTypeSourceIds);
+            Assert.Equal(loaded.Revision, _model.GetProduct(product.Id).Value.Model.Revision);
+
+            // Read again: both revisions match.
+            var reloaded = Assert.IsType<ProductLogsDto>(BodyOf(Controller().GetProductLogs(product.Id)));
+            Assert.Equal(200, StatusOf(Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto
+            {
+                Sources = [],
+                DisabledTypeSourceIds = ["srv-b"],
+                ExpectedRevision = reloaded.Revision,
+                ExpectedTypeRevision = reloaded.ProductTypeRevision,
+            })));
+            Assert.Equal(["srv-b"], _model.GetProduct(product.Id).Value.Model.DisabledTypeSourceIds);
+
+            // Absent: no check, as before.
+            Assert.Equal(200, StatusOf(Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto { Sources = [], ExpectedTypeRevision = null })));
+        }
+
+        [Fact]
+        public async Task AnExpectedTypeRevision_ForAProductWithoutAType_Is409()
+        {
+            var (product, _) = await WorldAsync();
+            var loaded = Assert.IsType<ProductLogsDto>(BodyOf(Controller().GetProductLogs(product.Id)));
+            Assert.Null(loaded.ProductTypeRevision);
+
+            var refused = Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto { Sources = [], ExpectedTypeRevision = 1 });
+            Assert.Equal(409, StatusOf(refused));
+            Assert.Equal(loaded.Revision, _model.GetProduct(product.Id).Value.Model.Revision);
+
+            Assert.Equal(200, StatusOf(Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto
+            {
+                Sources = [],
+                ExpectedRevision = loaded.Revision,
+                ExpectedTypeRevision = loaded.ProductTypeRevision,
+            })));
+        }
+
+        [Fact]
+        public async Task TheProductSourcesMcpTool_TakesTheExpectedTypeRevision()
+        {
+            var (product, type) = await WorldAsync();
+            var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
+            tools.SetProductLogType(product.Id, type);
+
+            var typeRevision = tools.GetProductLogs(product.Id).ProductTypeRevision;
+            tools.UpdateLogProductType(type, "changed meanwhile");
+
+            Assert.Throws<McpException>(() => tools.SetProductLogSources([], product.Id, expectedTypeRevision: typeRevision));
+            Assert.NotNull(tools.SetProductLogSources([], product.Id, expectedTypeRevision: tools.GetProductLogs(product.Id).ProductTypeRevision));
+        }
+
         [Fact]
         public async Task TheTypesSources_AreRefusedOverANewerRevision()
         {

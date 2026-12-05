@@ -63,17 +63,19 @@ namespace HSMServer.Mcp
             McpToolWriteErrors.Unwrap(_service.RemoveLogName(productId, name, tenant, User));
 
         [McpServerTool(Name = "set_product_log_sources", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("Replaces the log sources of a root product: folders (path, include and exclude masks, deleteUploaded), Windows Event Log channels, journal units, containers. Kinds: 'folder', 'windowsEventLog', 'journal', 'containers'. A source with id 'convention:root' or 'convention:containers' changes or switches off a conventional source. A Windows Event Log channel may be in one source only. Pass expectedRevision (from get_product_logs) to refuse a change made over a newer one." + Admin)]
+        [Description("Replaces the log sources of a root product: folders (path, include and exclude masks, deleteUploaded), Windows Event Log channels, journal units, containers. Kinds: 'folder', 'windowsEventLog', 'journal', 'containers'. A source with id 'convention:root' or 'convention:containers' changes or switches off a conventional source. A Windows Event Log channel may be in one source only. Pass expectedRevision and expectedTypeRevision (revision and productTypeRevision from get_product_logs) to refuse a change made over a newer product or type." + Admin)]
         public ProductLogsDto SetProductLogSources(
             [Description("The product's own sources, replacing the current ones.")] LogSourceDto[] sources,
             [Description("Root product id.")] Guid productId,
             [Description("Ids of the product type's sources this product does not read.")] string[] disabledTypeSourceIds = null,
-            [Description("The revision the product's log model was read at (from get_product_logs).")] long? expectedRevision = null) =>
+            [Description("The revision the product's log model was read at (from get_product_logs).")] long? expectedRevision = null,
+            [Description("The revision of the product's type the disabled ids were chosen at (productTypeRevision from get_product_logs); omit for a product without a type.")] long? expectedTypeRevision = null) =>
             McpToolWriteErrors.Unwrap(_service.SetProductSources(productId, new SetProductLogSourcesRequestDto
             {
                 Sources = sources,
                 DisabledTypeSourceIds = disabledTypeSourceIds,
                 ExpectedRevision = expectedRevision,
+                ExpectedTypeRevision = expectedTypeRevision,
             }, User));
 
         [McpServerTool(Name = "get_product_log_host_rules", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]

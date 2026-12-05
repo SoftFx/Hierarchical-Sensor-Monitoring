@@ -102,7 +102,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 if (errors.Any)
                     return PolicyWriteResult<ProductLogsDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
 
-                return ToWrite(_model.SetProductSources(productId, sources, request?.DisabledTypeSourceIds ?? [], initiator, request?.ExpectedRevision),
+                return ToWrite(_model.SetProductSources(productId, sources, request?.DisabledTypeSourceIds ?? [], initiator, request?.ExpectedRevision,
+                    request?.ExpectedTypeRevision),
                     ProductLogsDtoMapper.ToDto);
             });
 

@@ -22,6 +22,7 @@ Product logs are administered through `ProductLogsAdministrationService` (`aicon
 - **The journal names the person.** Writes through the cookie seam are journaled with the web user's name, the way token writes name the token's owner (`ChangeSetRecorder.InitiatorOf` reads both).
 - **A stale revision changes nothing.** The whole-list writes are a type's rules, sources and log-based sensors, a product's sources, and the masking rules of all types. `ProductLogsService` compares `expectedRevision` with the stored revision under its lock. A difference is the 409 the type's rules already answered ("changed meanwhile … read it again"). Absent means no check.
   - The revisions are those the reads already return. A product's is the revision of its whole log model: a change of its type or names also makes a sources draft stale.
+  - A product's sources also take `expectedTypeRevision`: its `disabledTypeSourceIds` name sources of its type, and a change of the type (its sources, rules or description) advances only the type's revision. `GET products/{id}/logs` returns `productTypeRevision` for the page to echo back. A product without a type refuses any value (409); absent means no check.
 - **The store read never carries an address, a login, a user part or a secret.** `LogStoreDtoMapper` builds the answer field by field from `LogStoreOptions`; a target's addresses and logins have no field to land in. `deletionAvailable` is false until deletion by filter (step 8.7).
 
 ## API / Public Contracts
@@ -30,6 +31,7 @@ Product logs are administered through `ProductLogsAdministrationService` (`aicon
 |---|---|---|
 | `IProductLogsAccess`, `TokenProductLogsAccess`, `CookieAdminAccess` | `src/server/HSMServer/Model/ManagementApi/ProductLogs/ProductLogsAccess.cs` | The seam; the twins are internal, for the page's controller in the same assembly |
 | `expectedRevision?` on `SetProductLogSourcesRequestDto`, `SetLogProductTypeSourcesRequestDto`, `SetLogMaskingRulesRequestDto` | `ProductLogsDtos.cs`; MCP `set_product_log_sources`, `set_log_product_type_sources`, `set_log_masking_rules` | Optional and additive; joins the existing ones on the type's rules and sensors |
+| `expectedTypeRevision?` on `SetProductLogSourcesRequestDto`; `productTypeRevision` on `ProductLogsDto` | `ProductLogsDtos.cs`; MCP `set_product_log_sources`, `get_product_logs` | Optional and additive: the type's revision the disabled ids were chosen against |
 | `GET /api/v1/logs/store`, MCP `get_log_store` | `ProductLogsApiController.GetLogStore`, `ProductLogsMcpTools.GetLogStore`, `LogStoreDtos.cs` | Read rights. `{mode, readPath, defaultClass, classes[{name, retentionDays, maxDisk, nameField, streamFields, tenants[{tenant, streamFields}], deletionAvailable}]}` |
 
 The fields of `logs/store`:
@@ -74,6 +76,7 @@ In `src/tests/HSMServer.Core.Tests/`:
   - A cookie administrator reads and writes every method without the token evaluator, and the journal names him. A cookie non-administrator gets 403 everywhere and nothing changes.
   - The role is read when asked. Without the seam a cookie user is refused.
   - A stale `expectedRevision` on each whole-list write is the rules' 409 and changes nothing; a matching one saves; an absent one is not checked. The MCP twins take it.
+  - A product's disabled type sources saved after its type's sources changed (`expectedTypeRevision`) are the same 409; matching revisions save; an `expectedTypeRevision` for a product without a type is 409. The MCP twin takes it.
   - `logs/store` off, bundled and existing, never with an address, login or secret. Its MCP twin. `AddApplicationServices` gives the service the store's options and read path.
 - `LogStore/LogStoreConfigTests.cs`: the disk cap.
 - `Swagger/ManagementApiSwaggerTests.cs`: the status codes of `logs/store`.
