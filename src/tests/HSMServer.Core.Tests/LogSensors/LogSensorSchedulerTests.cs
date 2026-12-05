@@ -425,6 +425,58 @@ namespace HSMServer.Core.Tests.LogSensors
 
 
         [Fact]
+        public async Task AStateRowOverItsLimit_WithCursorsOfGoneJobs_ForgetsThemOldestFirst_UntilItFits()
+        {
+            // 100 cursors of jobs that no longer exist, all within the catch-up horizon, so only the size limit can drop them.
+            var gone = Enumerable.Range(0, 100).Select(i => (Job: $"gone/{i:000}", End: T0.AddMinutes(-100 + i))).ToList();
+            _stateStore.Write(new LogSensorStateEntity
+            {
+                Cursors = [.. gone.Select(g => new LogSensorCursorEntity { Job = g.Job, EndTicks = g.End.Ticks })],
+            });
+
+            var options = LogSensorOptions.Default with { MaxStateBytes = 1_500 };
+            _client.Answer = (_, _) => Rows();
+            var scheduler = Scheduler(options: options);
+
+            await scheduler.TickAsync();
+
+            var entity = _stateStore.Entity;
+            Assert.True(LogSensorState.Size(entity) <= options.MaxStateBytes, $"{LogSensorState.Size(entity)} bytes");
+
+            // The live jobs keep theirs; of the gone ones, the newest are left.
+            Assert.Contains(entity.Cursors, c => c.Job == StreamsJob);
+            var left = entity.Cursors.Where(c => c.Job.StartsWith("gone/", StringComparison.Ordinal)).Select(c => c.Job).Order(StringComparer.Ordinal).ToList();
+            Assert.InRange(left.Count, 1, gone.Count - 1);
+            Assert.Equal(gone.Select(g => g.Job).TakeLast(left.Count), left);
+
+            // Nothing a live sensor needs was lost, and the row fits.
+            var counters = scheduler.TakeCounters();
+            Assert.Equal((0L, 0L), (counters.StreamsForgotten, counters.StateOverLimit));
+        }
+
+        [Fact]
+        public async Task AStateRowThatLiveCursorsAloneKeepOverItsLimit_IsWrittenWhole_AndReportedAtEverySave()
+        {
+            var options = LogSensorOptions.Default with { MaxStateBytes = 50 };
+            _client.Answer = (_, _) => Rows();
+            var scheduler = Scheduler(options: options);
+
+            await scheduler.TickAsync();
+
+            var entity = _stateStore.Entity;
+            Assert.True(LogSensorState.Size(entity) > options.MaxStateBytes);
+            Assert.Contains(entity.Cursors, c => c.Job == StreamsJob);
+            Assert.Equal(1, scheduler.TakeCounters().StateOverLimit);
+
+            _now += TimeSpan.FromMinutes(5);
+            await scheduler.TickAsync();
+
+            Assert.Equal(T0.Date.AddHours(10).AddMinutes(10), scheduler.CursorOf(StreamsJob));
+            Assert.Equal(1, scheduler.TakeCounters().StateOverLimit);
+        }
+
+
+        [Fact]
         public async Task JobsOf_AProduct_AreTheJobsThatReadItsNames_WithTheirCursorAndLastError()
         {
             var other = Guid.NewGuid();

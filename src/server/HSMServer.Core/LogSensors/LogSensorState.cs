@@ -32,6 +32,13 @@ namespace HSMServer.Core.LogSensors
 
 
     /// <summary>
+    /// The row <see cref="LogSensorState.Fit"/> gives to write: its bytes, whether it is still over the limit (only the
+    /// cursors of live jobs keep it there), and how many streams, product-level postings and cursors of gone jobs it forgot.
+    /// </summary>
+    public sealed record LogSensorFit(LogSensorStateEntity Entity, long Bytes, bool Over, int Streams, int Postings, int Cursors);
+
+
+    /// <summary>
     /// Where the sensors from logs stopped (#2041, owner decision 8), kept in one row of the configuration database so a
     /// restart catches up its downtime: the end of the last window each job posted, the streams of each product, and the
     /// product-level sensors posted every window once created. Not thread-safe: the scheduler guards it.
@@ -108,34 +115,56 @@ namespace HSMServer.Core.LogSensors
         }
 
         /// <summary>
-        /// Keeps the row within <paramref name="maxBytes"/>: forgets the streams seen longest ago, a tenth at a time, then the
-        /// product-level postings, until the row fits; the cursors are kept (without them a restart would post windows
-        /// again). Returns the row to write, and how many streams and postings were forgotten.
+        /// Keeps the row within <paramref name="maxBytes"/> where it can: forgets the streams seen longest ago, a tenth at a
+        /// time, then the product-level postings, then the cursors of jobs that no longer exist (<paramref name="liveJobs"/>;
+        /// null: every job is live), oldest first, a tenth at a time, measuring the row again after each step. The cursors of
+        /// live jobs are never forgotten (without them a restart would post windows again): a row they alone keep over the
+        /// limit is returned whole and <see cref="LogSensorFit.Over"/> says so.
         /// </summary>
-        public LogSensorStateEntity Fit(long maxBytes, out int forgottenStreams, out int forgottenPostings)
+        public LogSensorFit Fit(long maxBytes, IReadOnlySet<string> liveJobs)
         {
-            forgottenStreams = forgottenPostings = 0;
+            int streams = 0, postings = 0, cursors = 0;
             var entity = ToEntity();
+            var size = Size(entity);
 
-            while (Size(entity) > maxBytes && Streams.Count > 0)
+            while (size > maxBytes && Streams.Count > 0)
             {
                 var oldest = Streams.OrderBy(s => s.Value.Seen).Take(Math.Max(1, Streams.Count / 10)).Select(s => s.Key).ToList();
 
                 foreach (var key in oldest)
                     Streams.Remove(key);
 
-                forgottenStreams += oldest.Count;
+                streams += oldest.Count;
                 entity = ToEntity();
+                size = Size(entity);
             }
 
-            if (Size(entity) > maxBytes && ProductPosting.Count > 0)
+            if (size > maxBytes && ProductPosting.Count > 0)
             {
-                forgottenPostings = ProductPosting.Count;
+                postings = ProductPosting.Count;
                 ProductPosting.Clear();
                 entity = ToEntity();
+                size = Size(entity);
             }
 
-            return entity;
+            while (size > maxBytes && liveJobs is not null)
+            {
+                var gone = Cursors.Where(c => !liveJobs.Contains(c.Key)).ToList();
+
+                if (gone.Count == 0)
+                    break;
+
+                foreach (var cursor in gone.OrderBy(c => c.Value).ThenBy(c => c.Key, StringComparer.Ordinal).Take(Math.Max(1, gone.Count / 10)))
+                {
+                    Cursors.Remove(cursor.Key);
+                    cursors++;
+                }
+
+                entity = ToEntity();
+                size = Size(entity);
+            }
+
+            return new LogSensorFit(entity, size, size > maxBytes, streams, postings, cursors);
         }
 
         /// <summary>The bytes of the row as the configuration database stores it.</summary>

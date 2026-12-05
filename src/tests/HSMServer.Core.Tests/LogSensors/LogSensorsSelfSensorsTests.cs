@@ -70,6 +70,16 @@ namespace HSMServer.Core.Tests.LogSensors
         }
 
         [Fact]
+        public void AStateRowOverItsLimitWithLiveCursorsOnly_IsAnErrorOfValuesNotPosted()
+        {
+            _node.Post(new LogSensorCounters(0, 0, 0, TimeSpan.Zero, StateOverLimit: 1), []);
+
+            var value = Last<int>(LogSensorsSelfSensors.ValuesNotPostedName);
+            Assert.Equal((0, SensorStatus.Error), Pair(value));
+            Assert.StartsWith("the state row is over its size limit with only the cursors of live jobs left", value.Comment);
+        }
+
+        [Fact]
         public void TheSensors_AreCreatedOnce_UnderTheLogStoreNode_WithAlertsWhereValuesAreLostOrLate()
         {
             _node.Post(new LogSensorCounters(0, 0, 0, TimeSpan.Zero), []);

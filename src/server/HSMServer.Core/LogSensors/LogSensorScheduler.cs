@@ -22,10 +22,11 @@ namespace HSMServer.Core.LogSensors
 
     /// <summary>
     /// What the scheduler counted since it was last asked (failed queries, windows skipped beyond the catch-up horizon,
-    /// values the products' queues did not add, streams and postings forgotten to keep the state row within its size), and
-    /// how far its slowest job is behind.
+    /// values the products' queues did not add, streams and postings forgotten to keep the state row within its size, saves
+    /// of a state row the cursors of live jobs alone keep over its size), and how far its slowest job is behind.
     /// </summary>
-    public sealed record LogSensorCounters(long FailedQueries, long SkippedWindows, long ValuesNotPosted, TimeSpan Lag, long StreamsForgotten = 0);
+    public sealed record LogSensorCounters(long FailedQueries, long SkippedWindows, long ValuesNotPosted, TimeSpan Lag, long StreamsForgotten = 0,
+        long StateOverLimit = 0);
 
 
     /// <summary>How one class and tenant of the store answered the sensors from logs.</summary>
@@ -77,7 +78,11 @@ namespace HSMServer.Core.LogSensors
 
         private LogSensorState _state;
         private bool _dirty;
-        private long _failedQueries, _skippedWindows, _valuesNotPosted, _streamsForgotten;
+        private long _failedQueries, _skippedWindows, _valuesNotPosted, _streamsForgotten, _stateOverLimit;
+        private bool _overLogged;
+
+        // The jobs of the last tick: a cursor of another job may be forgotten to keep the state row within its size.
+        private HashSet<string> _liveJobs;
         private TimeSpan _lag;
 
 
@@ -122,6 +127,7 @@ namespace HSMServer.Core.LogSensors
 
                     ForgetCursors(jobs, started);
                     ForgetRuntime(inputs, jobs);
+                    _liveJobs = jobs.Select(j => j.Key).ToHashSet(StringComparer.Ordinal);
                     results = new LogSensorResults(_state, _options, inputs.TypeSensors);
                 }
 
@@ -172,8 +178,8 @@ namespace HSMServer.Core.LogSensors
         {
             lock (_lock)
             {
-                var counters = new LogSensorCounters(_failedQueries, _skippedWindows, _valuesNotPosted, _lag, _streamsForgotten);
-                _failedQueries = _skippedWindows = _valuesNotPosted = _streamsForgotten = 0;
+                var counters = new LogSensorCounters(_failedQueries, _skippedWindows, _valuesNotPosted, _lag, _streamsForgotten, _stateOverLimit);
+                _failedQueries = _skippedWindows = _valuesNotPosted = _streamsForgotten = _stateOverLimit = 0;
                 return counters;
             }
         }
@@ -576,14 +582,33 @@ namespace HSMServer.Core.LogSensors
                 if (!_dirty || _stateStore is null)
                     return;
 
-                entity = _state.Fit(_options.MaxStateBytes, out var streams, out var postings);
+                var fit = _state.Fit(_options.MaxStateBytes, _liveJobs);
+                entity = fit.Entity;
                 _dirty = false;
 
-                if (streams + postings > 0)
+                if (fit.Streams + fit.Postings + fit.Cursors > 0)
                 {
-                    _streamsForgotten += streams + postings;
-                    _logger.Error($"Sensors from logs: the state row reached its limit of {_options.MaxStateBytes} bytes; {streams} streams seen longest ago " +
-                                  $"and {postings} product-level postings are forgotten (their sensors are posted again once their lines are seen)");
+                    _streamsForgotten += fit.Streams + fit.Postings;
+                    _logger.Error($"Sensors from logs: the state row reached its limit of {_options.MaxStateBytes} bytes; {fit.Streams} streams seen longest ago, " +
+                                  $"{fit.Postings} product-level postings and {fit.Cursors} cursors of jobs that no longer exist are forgotten (the sensors " +
+                                  "are posted again once their lines are seen)");
+                }
+
+                // Written whole all the same: dropping a live job's cursor would post its windows again after a restart.
+                if (fit.Over)
+                {
+                    _stateOverLimit++;
+
+                    if (!_overLogged)
+                    {
+                        _overLogged = true;
+                        _logger.Error($"Sensors from logs: the state row is {fit.Bytes} bytes, over its limit of {_options.MaxStateBytes}, with only the cursors " +
+                                      $"of the {_state.Cursors.Count} live jobs left; it is written whole (logged once until it fits again)");
+                    }
+                }
+                else
+                {
+                    _overLogged = false;
                 }
             }
 

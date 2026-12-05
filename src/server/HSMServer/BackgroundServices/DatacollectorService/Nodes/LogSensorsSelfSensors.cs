@@ -62,14 +62,14 @@ namespace HSMServer.BackgroundServices
                 _skipped.AddValue(Count(counters.SkippedWindows), counters.SkippedWindows > 0 ? SensorStatus.Error : SensorStatus.Ok,
                     counters.SkippedWindows > 0 ? "windows older than the catch-up horizon were not read: their values are not posted" : string.Empty);
 
-                _notPosted.AddValue(Count(counters.ValuesNotPosted), counters.ValuesNotPosted > 0 || counters.StreamsForgotten > 0 ? SensorStatus.Error : SensorStatus.Ok,
+                _notPosted.AddValue(Count(counters.ValuesNotPosted), counters.ValuesNotPosted > 0 || counters.StreamsForgotten > 0 || counters.StateOverLimit > 0 ? SensorStatus.Error : SensorStatus.Ok,
                     NotPostedComment(counters));
             }
         }
 
         internal static string NotPostedComment(LogSensorCounters counters)
         {
-            var parts = new List<string>(2);
+            var parts = new List<string>(3);
 
             if (counters.ValuesNotPosted > 0)
                 parts.Add("a product's queue did not add them, or its lane was full; the server log names the sensors");
@@ -77,6 +77,10 @@ namespace HSMServer.BackgroundServices
             if (counters.StreamsForgotten > 0)
                 parts.Add($"{counters.StreamsForgotten} streams or postings were forgotten: the state row reached its size limit, " +
                           "their sensors are posted again once their lines are seen");
+
+            if (counters.StateOverLimit > 0)
+                parts.Add("the state row is over its size limit with only the cursors of live jobs left: it is written whole, the server log " +
+                          "gives its size");
 
             return string.Join("; ", parts);
         }
@@ -108,8 +112,8 @@ namespace HSMServer.BackgroundServices
                 "or half the retention of the class): their values are never posted. Error, with an alert, above 0.", LostAlert, Unit.Count));
             _notPosted = _collector.CreateIntSensor($"{NodeName}/{ValuesNotPostedName}", Options(
                 "The values of the sensors from logs that a product's queue did not add in the last tick, or that its lane dropped while " +
-                "full. Error, with an alert, above 0, and also when streams were forgotten because the state row reached its size limit " +
-                "(the comment says how many).", LostAlert, Unit.Count));
+                "full. Error, with an alert, above 0, and also when streams were forgotten because the state row reached its size limit, " +
+                "or when the cursors of live jobs alone keep it over that limit (the comment says which).", LostAlert, Unit.Count));
         }
 
         private static InstantSensorOptions Options(string description, string alert, Unit? unit = null) => new()
