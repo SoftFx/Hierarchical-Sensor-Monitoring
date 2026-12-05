@@ -78,6 +78,10 @@ namespace HSMServer.ServiceExtensions
                         provider.GetRequiredService<IJournalService>(), provider.GetRequiredService<HSMServer.Core.ProductLogs.ILogStoreSettings>()))
                     // The names a reader reads through the read gate (#2039).
                     .AddSingleton<HSMServer.Core.ProductLogs.ILogReadableNames>(provider => provider.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>())
+                    // The links to vmui on product and sensor pages (#2039); none unless the store is bundled.
+                    .AddSingleton(provider => new HSMServer.LogStore.LogsUiLinks(
+                        provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>() ?? HSMServer.Core.LogStore.LogStoreOptions.Off,
+                        provider.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>()))
                     // The host log configuration of the agents (#2038); AddLogStore registers the options and the secret folder.
                     .AddSingleton(HostLogConfiguration)
                     .AddSingleton<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames>()

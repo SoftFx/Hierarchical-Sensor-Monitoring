@@ -18,6 +18,8 @@
 @addTagHelper *, Microsoft.AspNetCore.Mvc.TagHelpers
 @addTagHelper *, HSMServer
 
+@inject HSMServer.LogStore.LogsUiLinks LogsUiLinks
+
 @{
     var user = (User)User;
     bool hasUserRights = Model is FolderInfoViewModel f ? user.IsFolderManager(f.Id) : user.IsManager(Model.RootProductId);
@@ -39,6 +41,14 @@
         updateAction = nameof(HomeController.UpdateSensorInfo);
         getAction = nameof(HomeController.GetSensorInfo);
     }
+
+    // The product's logs in vmui, one link per storage class of the bundled store (#2039); none otherwise.
+    var logLinks = Model switch
+    {
+        SensorInfoViewModel => LogsUiLinks.ForSensor(Model.RootProductId, Model.LastUpdateTime),
+        ProductInfoViewModel => LogsUiLinks.ForProduct(Model.RootProductId),
+        _ => Array.Empty<HSMServer.LogStore.LogsUiLink>(),
+    };
 }
 
 
@@ -101,6 +111,18 @@
 
         <div id='update_@Model.EncodedId' class='d-flex my-1 time-ago-div'>updated @Model.LastUpdateTime.GetTimeAgo()</div>
     </div>
+
+    @if (logLinks.Count > 0)
+    {
+        <div id="logLinks_@Model.EncodedId" class="d-flex align-items-center gap-2 my-1 small">
+            <i class="fa-solid fa-scroll" title="Logs of the product"></i>
+            <span>Logs:</span>
+            @foreach (var link in logLinks)
+            {
+                <a href="@link.Url" target="_blank" rel="noopener" title="Open the @link.Class logs of the product in VictoriaLogs">@link.Class</a>
+            }
+        </div>
+    }
 
     @if (Model is SensorInfoViewModel sensorModel)
     {

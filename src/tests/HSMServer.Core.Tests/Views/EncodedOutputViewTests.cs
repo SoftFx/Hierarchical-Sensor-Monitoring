@@ -212,6 +212,8 @@ namespace HSMServer.Core.Tests.Views
 
                 chats.Setup(c => c.GetValues()).Returns([]);
                 services.AddSingleton(chats.Object);
+                // The vmui links of the sensor and product pages (#2039): none without the bundled log store.
+                services.AddSingleton(new HSMServer.LogStore.LogsUiLinks(HSMServer.Core.LogStore.LogStoreOptions.Off, null));
             });
 
         private NodeShallowModel BuildNode()
