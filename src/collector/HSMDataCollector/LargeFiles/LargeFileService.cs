@@ -411,8 +411,10 @@ namespace HSMDataCollector.LargeFiles
         /// </summary>
         internal void FinishStop(bool stopped, Action released)
         {
+            // A value whose begin was answered after StopUpload (an upload that outlived its stop bound) is dropped and
+            // counted here, not given back: the server may hold its part already.
             if (stopped)
-                GiveBackRouted();
+                ReleaseAllRouted("the collector stopped");
 
             Released(released);
 
