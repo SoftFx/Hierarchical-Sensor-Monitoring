@@ -409,7 +409,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             };
         }
 
-        internal const string TenantMessage ="A tenant is written AccountID:ProjectID, two whole numbers, for example 0:1.";
+        internal const string TenantMessage = "A tenant is written AccountID:ProjectID, two whole numbers, for example 0:1.";
 
 
         private static bool TryParse<T>(Dictionary<T, string> names, string text, out T value) where T : struct
