@@ -1434,6 +1434,7 @@ namespace HSMServer.Core.Tests.Controllers
                 new(nameof(ProductLogsAdministrationService.GetFolderTenant), false, () => service.GetFolderTenant(_folderId, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductTypeSensors), false, () => service.GetProductTypeSensors(type, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductTypeQueries), false, () => service.GetProductTypeQueries(type, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetProductQueryLinks), false, () => service.GetProductQueryLinks(product, caller, access).ToActionResult()),
 
                 new(nameof(ProductLogsAdministrationService.SetProductType), true, () => service.SetProductType(product, new SetProductLogTypeRequestDto { ProductType = type }, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.AddLogName), true, () => service.AddLogName(product, new AddLogNameRequestDto { Name = $"legacy_{Guid.NewGuid():N}" }, caller, access).ToActionResult()),

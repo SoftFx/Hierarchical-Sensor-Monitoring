@@ -1,5 +1,7 @@
 using System;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using HSMServer.Attributes;
 using HSMServer.Authentication;
 using HSMServer.Model.ManagementApi;
@@ -36,7 +38,7 @@ namespace HSMServer.Controllers
 
 
         [HttpGet]
-        public IActionResult Index(string tab = null, Guid? product = null)
+        public IActionResult Index(string tab = null, Guid? product = null, string type = null, string section = null)
         {
             var products = _service.GetProducts(CurrentUser, Access);
 
@@ -48,7 +50,7 @@ namespace HSMServer.Controllers
             if (!types.Success)
                 return types.ToActionResult();
 
-            return View(new ProductLogsPageViewModel(tab, product, products.Value, [.. types.Value.Select(t => t.Name)]));
+            return View(new ProductLogsPageViewModel(tab, product, products.Value, [.. types.Value.Select(t => t.Name)], type, section));
         }
 
 
@@ -77,6 +79,24 @@ namespace HSMServer.Controllers
 
         [HttpGet]
         public IActionResult StoreNames() => _service.GetStoreNames(CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult Store() => _service.GetStore(CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult MaskingRules() => _service.GetMaskingRules(CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult ProductTypeSensors(string name) => _service.GetProductTypeSensors(name, CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult ProductTypeQueries(string name) => _service.GetProductTypeQueries(name, CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult ProductQueryLinks(Guid productId) => _service.GetProductQueryLinks(productId, CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult HostRules(Guid productId) => _service.GetHostRules(productId, CurrentUser, Access).ToActionResult();
 
 
         // === Writes ===
@@ -110,5 +130,48 @@ namespace HSMServer.Controllers
         [ValidateAntiForgeryToken]
         public IActionResult ReleaseOrphanedNames(Guid productId) =>
             _service.ReleaseOrphanedNames(productId, CurrentUser, Access).ToActionResult();
+
+
+        // === Writes of the product types tab (step 8.4) ===
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult CreateProductType([FromBody] CreateLogProductTypeRequestDto request) =>
+            _service.CreateProductType(request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult UpdateProductType(string name, [FromBody] UpdateLogProductTypeRequestDto request) =>
+            _service.UpdateProductType(name, request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult DeleteProductType(string name) =>
+            _service.DeleteProductType(name, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SetProductTypeSources(string name, [FromBody] SetLogProductTypeSourcesRequestDto request) =>
+            _service.SetProductTypeSources(name, request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SetProductTypeRules(string name, [FromBody] SetLogProductTypeRulesRequestDto request) =>
+            _service.SetProductTypeRules(name, request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SetMaskingRules([FromBody] SetLogMaskingRulesRequestDto request) =>
+            _service.SetMaskingRules(request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> SetProductTypeSensors(string name, [FromBody] SetLogProductTypeSensorsRequestDto request, CancellationToken token) =>
+            (await _service.SetProductTypeSensorsAsync(name, request, CurrentUser, token, Access)).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> SetProductTypeQueries(string name, [FromBody] SetLogProductTypeQueriesRequestDto request, CancellationToken token) =>
+            (await _service.SetProductTypeQueriesAsync(name, request, CurrentUser, token, Access)).ToActionResult();
     }
 }

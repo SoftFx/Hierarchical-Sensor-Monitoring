@@ -365,6 +365,47 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 queries => LogSavedQueriesDtoMapper.ToDto(queries) with { Unchecked = notChecked });
         }
 
+        /// <summary>
+        /// The saved queries of a product's type as the log catalog gives them to the product's readers (#2043, the admin
+        /// page): per store of the product, the query limited to the product (scope product) or as written (scope type), and
+        /// where it opens in vmui as a path on HSM's own origin (bundled store only). A page-only read, no REST route or MCP
+        /// tool: readers have the catalog.
+        /// </summary>
+        public ManagementReadResult<ProductQueryLinksDto> GetProductQueryLinks(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () =>
+            {
+                var product = _model.GetProduct(productId);
+
+                if (product.Outcome != ProductLogsOutcome.Ok)
+                    return ToRead(product, _ => (ProductQueryLinksDto)null);
+
+                var view = product.Value;
+
+                if (view.Model.ProductType is not { } typeName)
+                    return ManagementReadResult<ProductQueryLinksDto>.Ok(new ProductQueryLinksDto { ProductId = productId, Queries = [] });
+
+                var type = _model.GetProductType(typeName);
+                var queries = _model.GetTypeQueries(typeName);
+                var queriesUnreadable = _model.IsRowUnreadable(ProductLogsService.TypeQueriesRowKey(typeName));
+                var catalog = LogCatalog.LogCatalogBuilder.Build(view, type.Success ? type.Value : null, !type.Success, _storeOptions, _queryAddresses,
+                    null, queries.Success ? queries.Value : null, queriesUnreadable);
+                var saved = queries.Success && !queriesUnreadable ? queries.Value.Queries : [];
+
+                return ManagementReadResult<ProductQueryLinksDto>.Ok(new ProductQueryLinksDto
+                {
+                    ProductId = productId,
+                    ProductType = typeName,
+                    // The catalog keeps the order of the saved queries, one item each.
+                    Queries = [.. catalog.SavedQueries.Select((query, i) => new ProductQueryLinksItemDto
+                    {
+                        Id = i < saved.Count ? saved[i].Id : null,
+                        Name = query.Name,
+                        Links = [.. query.Links.Select(LogSavedQueriesDtoMapper.ToPageLink)],
+                    })],
+                    UnreadableRows = catalog.UnreadableRows.Count > 0 ? catalog.UnreadableRows : null,
+                });
+            });
+
 
         // === The masking rules of all types ===
 

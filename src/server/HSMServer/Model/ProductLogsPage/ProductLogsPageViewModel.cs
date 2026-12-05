@@ -18,6 +18,9 @@ namespace HSMServer.Model.ProductLogsPage
         // The order of the page's tabs; ids of the tab panes and the values of ?tab=.
         public static readonly IReadOnlyList<string> Tabs = [ProductsTab, "names", "types", "store", "hosts", "deletion"];
 
+        // The sections of a product type on the types tab; the values of ?section=. The first opens by default.
+        public static readonly IReadOnlyList<string> TypeSections = ["rules", "sources", "masking", "sensors", "queries"];
+
         // The page's JSON matches the wire of the actions (camelCase, the DTOs' own JsonIgnore rules). The default encoder
         // escapes <, >, & and quotes, so no value can close the script element it is written into.
         private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -27,13 +30,21 @@ namespace HSMServer.Model.ProductLogsPage
 
         public Guid? ProductId { get; }
 
+        // The product type to open on the types tab: one of the types (compared exactly, as names are), or null.
+        public string TypeName { get; }
+
+        public string Section { get; }
+
         public string InitialJson { get; }
 
 
-        public ProductLogsPageViewModel(string tab, Guid? productId, IReadOnlyList<ProductLogsListItemDto> products, IReadOnlyList<string> productTypes)
+        public ProductLogsPageViewModel(string tab, Guid? productId, IReadOnlyList<ProductLogsListItemDto> products, IReadOnlyList<string> productTypes,
+            string typeName = null, string section = null)
         {
             Tab = Tabs.FirstOrDefault(t => string.Equals(t, tab, StringComparison.OrdinalIgnoreCase)) ?? ProductsTab;
             ProductId = productId is Guid id && products.Any(p => p.ProductId == id) ? id : null;
+            TypeName = typeName is not null && productTypes.Contains(typeName, StringComparer.Ordinal) ? typeName : null;
+            Section = TypeSections.FirstOrDefault(s => string.Equals(s, section, StringComparison.OrdinalIgnoreCase)) ?? TypeSections[0];
 
             InitialJson = JsonSerializer.Serialize(new ProductLogsPageData
             {
@@ -41,6 +52,8 @@ namespace HSMServer.Model.ProductLogsPage
                 ProductId = ProductId,
                 Products = products,
                 ProductTypes = productTypes,
+                TypeName = TypeName,
+                Section = Section,
             }, JsonOptions);
         }
 
@@ -54,6 +67,10 @@ namespace HSMServer.Model.ProductLogsPage
             public IReadOnlyList<ProductLogsListItemDto> Products { get; init; }
 
             public IReadOnlyList<string> ProductTypes { get; init; }
+
+            public string TypeName { get; init; }
+
+            public string Section { get; init; }
         }
     }
 
