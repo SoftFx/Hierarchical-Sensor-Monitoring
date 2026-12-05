@@ -12,10 +12,11 @@
 //!
 //! # Two processes
 //!
-//! Vector runs as root under its own unit (`hsm-vector.service`), and everything that needs root —
-//! writing its configuration, starting and restarting it, reading every log file and `/proc` to
-//! delete delivered files — is done by the root helper `hsm-linux-probe-logs`
-//! (`hsm-linux-probe-logs.service`). The helper replaces its status file every 30 s; this source
+//! Vector runs under its own unit (`hsm-vector.service`) as the system user `hsm-vector`, with
+//! only `CAP_DAC_READ_SEARCH` and a `TemporaryFileSystem=/:ro` view that binds the policy's read
+//! roots read-only; everything that needs root — writing its configuration, starting and
+//! restarting it, reading `/proc` and deleting delivered files — is done by the root helper
+//! `hsm-linux-probe-logs` (`hsm-linux-probe-logs.service`). The helper replaces its status file every 30 s; this source
 //! reads it every minute and posts it. A status that is missing, unreadable or older than three
 //! helper passes is one WARN per outage and nothing is posted, so `Vector running` turns to
 //! Timeout.
