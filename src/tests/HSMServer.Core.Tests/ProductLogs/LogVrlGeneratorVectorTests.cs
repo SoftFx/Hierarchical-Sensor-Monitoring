@@ -123,6 +123,98 @@ namespace HSMServer.Core.Tests.ProductLogs
 
 
         [VectorFact]
+        public void TheLogfmtAndKeyValueParsers_Compile_AndCannotChangeWhoseLineItIs()
+        {
+            var rules = new LogRuleSet([],
+            [
+                new LogProductType { Name = "kv", ParsingRules = [new LogParsingRule { Id = "kv", Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.KeyValue }] }] },
+                new LogProductType { Name = "lf", ParsingRules = [new LogParsingRule { Id = "lf", Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Logfmt }] }] },
+            ]);
+
+            var router = Router();
+
+            RunInVector(rules,
+                Test("logfmt fields join the line; a key that says whose line it is does not",
+                    Line("lf", "svc", "main", "level=warn product=evil user=\"bob smith\""),
+                    LogVrlGenerator.ClassOutput(router, "standard"),
+                    ".level == \"warn\"", ".user == \"bob smith\"", ".product == \"real\"", "!exists(.hsm_rule_failed)"),
+                Test("key-value fields join the line; a key that says whose line it is does not",
+                    Line("kv", "svc", "main", "level=error host=evil n=5"),
+                    LogVrlGenerator.ClassOutput(router, "standard"),
+                    ".level == \"error\"", ".n == \"5\"", ".host == \"h1\"", "!exists(.hsm_rule_failed)"));
+        }
+
+        [VectorFact]
+        public void ARuleSetUsingEveryKindOfRuleAndStep_CompilesAndRuns()
+        {
+            var rules = new LogRuleSet(
+                [new LogMaskingRule { Id = "fix", Kind = LogMaskingKind.FixTags, Tags = [554] }],
+                [
+                    new LogProductType
+                    {
+                        Name = "all",
+                        MaskingRules =
+                        [
+                            new LogMaskingRule { Id = "json", Kind = LogMaskingKind.JsonKeys, Keys = ["apiKey"] },
+                            new LogMaskingRule { Id = "rx", Kind = LogMaskingKind.Regex, Pattern = @"pw=\S+", Replacement = "pw=***" },
+                        ],
+                        ParsingRules =
+                        [
+                            new LogParsingRule
+                            {
+                                Id = "text", Application = "svc",
+                                Steps =
+                                [
+                                    new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = @"^(?P<lvl>[a-z]+) (?P<rest>.*)$" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Logfmt, Source = "rest" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.KeyValue, Source = "rest" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "who", Source = "user" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "level_name", Source = "lvl", Table = new System.Collections.Generic.Dictionary<string, string> { ["info"] = "INFO" }, Value = "OTHER" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "origin", Value = "Fixed" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "who", Field = "account" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Convert, Field = "n", To = "integer" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Convert, Field = "f", To = "float" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Convert, Field = "ok", To = "boolean" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Convert, Field = "lvl", To = "upper" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Convert, Field = "origin", To = "lower" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Timestamp, Source = "when", Format = "%Y-%m-%dT%H:%M:%S" },
+                                    new LogRuleStep { Kind = LogRuleStepKind.Drop, Field = "lvl", Values = ["TRACE"] },
+                                ],
+                            },
+                            new LogParsingRule
+                            {
+                                Id = "json", Application = "jsapp",
+                                Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json }],
+                            },
+                        ],
+                        ClassRoutes = [new LogClassRoute("jsapp", "*", "short")],
+                        DefaultClass = "long",
+                    },
+                ]);
+
+            var errors = new ProductLogsValidator.Errors();
+            ProductLogsValidator.CheckRules(new LogTypeRules { ParsingRules = rules.Types[0].ParsingRules, MaskingRules = rules.Types[0].MaskingRules, ClassRoutes = rules.Types[0].ClassRoutes }, null, errors);
+            ProductLogsValidator.CheckMaskingRules(rules.GlobalMasking, "global", errors);
+            Assert.False(errors.Any, errors.ToString());
+
+            var router = Router();
+
+            RunInVector(rules,
+                Test("every step of the text rule runs",
+                    Line("all", "svc", "main", "info user=bob n=5 f=1.5 ok=true when=2026-01-02T03:04:05 pw=hunter2"),
+                    LogVrlGenerator.ClassOutput(router, "long"),
+                    ".lvl == \"INFO\"", ".level_name == \"INFO\"", ".account == \"bob\"", "!exists(.who)", ".origin == \"fixed\"",
+                    ".n == 5", ".f == 1.5", ".ok == true", ".timestamp == t'2026-01-02T03:04:05Z'",
+                    "!contains(string!(.message), \"hunter2\")", "!exists(.hsm_rule_failed)"),
+                Test("the JSON rule runs and its class route picks the class",
+                    Line("all", "jsapp", "main", """{"apiKey":"k-1","level":"info"}"""),
+                    LogVrlGenerator.ClassOutput(router, "short"),
+                    ".level == \"info\"", ".apiKey == \"***\"", "!exists(.hsm_rule_failed)"),
+                DropTest("the Drop step drops the line", Line("all", "svc", "main", "trace user=bob"),
+                    [.. Classes.Select(c => LogVrlGenerator.ClassOutput(router, c))]));
+        }
+
+        [VectorFact]
         public void ASecretReference_NeverReachesTheHost_AndTextNearOneStaysLiteral()
         {
             // Vector replaces SECRET[backend.key] in the configuration text with the host's secret, string literals
