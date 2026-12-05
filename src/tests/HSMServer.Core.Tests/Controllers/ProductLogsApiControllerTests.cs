@@ -417,6 +417,48 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(["sources[1].kind"], ErrorOf(result).Details.Keys);
         }
 
+        [Fact]
+        public async Task AProductsSourcesListingTheConventionalSources_AreSaved_WithTheConventionOrigin()
+        {
+            // The wire's origin is answered, not read: an entry with a convention id is the convention's (#2043).
+            var product = await AddProductAsync();
+
+            var result = Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto
+            {
+                Sources =
+                [
+                    new LogSourceDto { Id = LogSource.ConventionRootId, Kind = "folder", Enabled = false },
+                    new LogSourceDto { Id = LogSource.ConventionContainersId, Kind = "containers", IncludeNames = ["gateway"] },
+                    new LogSourceDto { Kind = "folder", Origin = "convention", Application = "app", Log = "main", Path = "/var/log/app", Include = ["*.log"] },
+                ],
+            });
+
+            Assert.True(StatusOf(result) == 200, StatusOf(result) == 200 ? null : string.Join("; ", ErrorOf(result).Details?.Select(d => d.Key) ?? []));
+            var dto = Assert.IsType<ProductLogsDto>(BodyOf(result));
+            Assert.Equal(["convention", "convention", "administrator"], dto.Sources.Select(s => s.Origin));
+            Assert.False(dto.Sources[0].Enabled);
+            Assert.Contains(dto.EffectiveSources, e => e.Source.Id == LogSource.ConventionRootId && e.Source.Enabled == false && !e.Implicit);
+            Assert.Contains(dto.EffectiveSources, e => e.Source.Id == LogSource.ConventionContainersId && e.Source.IncludeNames.SequenceEqual(["gateway"]));
+
+            // The MCP twin goes through the same mapping.
+            var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
+            Assert.Equal("convention", tools.SetProductLogSources([new LogSourceDto { Id = LogSource.ConventionRootId, Kind = "folder" }], product.Id).Sources.Single().Origin);
+        }
+
+        [Fact]
+        public async Task ATypesSourcesListingAConventionalSource_AreRefused_UnderTheId()
+        {
+            var (_, type) = await WorldAsync();
+
+            var result = Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto
+            {
+                Sources = [new LogSourceDto { Id = LogSource.ConventionRootId, Kind = "folder" }],
+            });
+
+            Assert.Equal(422, StatusOf(result));
+            Assert.Equal(["sources[0].id"], ErrorOf(result).Details.Keys);
+        }
+
         // === The revision a whole-list write was made against (#2043) ===
 
         [Fact]
@@ -1379,6 +1421,7 @@ namespace HSMServer.Core.Tests.Controllers
             return
             [
                 new(nameof(ProductLogsAdministrationService.GetProduct), false, () => service.GetProduct(product, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetProducts), false, () => service.GetProducts(caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetHostRules), false, () => service.GetHostRules(product, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetHosts), false, () => service.GetHosts(product, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductSensors), false, () => service.GetProductSensors(product, caller, access).ToActionResult()),

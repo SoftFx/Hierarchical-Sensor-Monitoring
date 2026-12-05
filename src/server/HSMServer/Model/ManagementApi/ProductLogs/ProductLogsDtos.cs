@@ -45,6 +45,28 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     }
 
 
+    /// <summary>A root product as the admin page's picker lists it (#2043).</summary>
+    public sealed record ProductLogsListItemDto
+    {
+        public Guid ProductId { get; init; }
+
+        public string ProductName { get; init; }
+
+        // Null: the product is in no folder.
+        public Guid? FolderId { get; init; }
+
+        public string FolderName { get; init; }
+
+        public string ProductType { get; init; }
+
+        // A type, a name beyond its own, or a source.
+        public bool LogsInUse { get; init; }
+
+        // The product's stored row cannot be read: the type and the use shown are not what is stored.
+        public bool Unreadable { get; init; }
+    }
+
+
     public sealed record LogNameDto
     {
         public string Name { get; init; }

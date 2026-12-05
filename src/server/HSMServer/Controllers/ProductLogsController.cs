@@ -1,0 +1,114 @@
+using System;
+using System.Linq;
+using HSMServer.Attributes;
+using HSMServer.Authentication;
+using HSMServer.Model.ManagementApi;
+using HSMServer.Model.ManagementApi.Alerts;
+using HSMServer.Model.ManagementApi.ProductLogs;
+using HSMServer.Model.ProductLogsPage;
+using Microsoft.AspNetCore.Mvc;
+
+namespace HSMServer.Controllers
+{
+    /// <summary>
+    /// The product logs administration page (#2043): one page with tabs (products, names, product types, store, hosts,
+    /// deletion) and the JSON actions it calls. Administrators only, twice: <see cref="AuthorizeIsAdminAttribute"/> here and
+    /// the service's cookie seam (<see cref="CookieAdminAccess"/>), which reads the user's role on every call.
+    /// </summary>
+    // Thin on purpose (rule 4): every action is one call of ProductLogsAdministrationService, the one the REST controller
+    // and the MCP tools call, and answers its envelope the way REST does (ToActionResult), so a 409 or a 422 carries the
+    // same code and keys. The cookie authenticates these actions, so every one that is not a GET checks the antiforgery
+    // token (the RequestVerificationToken header); there are no changing GETs. A test pins both.
+    [AuthorizeIsAdmin]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public sealed class ProductLogsController : BaseController
+    {
+        private readonly ProductLogsAdministrationService _service;
+
+
+        public ProductLogsController(IUserManager userManager, ProductLogsAdministrationService service) : base(userManager)
+        {
+            _service = service;
+        }
+
+
+        private CookieAdminAccess Access => new(CurrentUser);
+
+
+        [HttpGet]
+        public IActionResult Index(string tab = null, Guid? product = null)
+        {
+            var products = _service.GetProducts(CurrentUser, Access);
+
+            if (!products.Success)
+                return products.ToActionResult();
+
+            var types = _service.GetProductTypes(CurrentUser, Access);
+
+            if (!types.Success)
+                return types.ToActionResult();
+
+            return View(new ProductLogsPageViewModel(tab, product, products.Value, [.. types.Value.Select(t => t.Name)]));
+        }
+
+
+        // === Reads ===
+
+        [HttpGet]
+        public IActionResult Products() => _service.GetProducts(CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult Product(Guid productId) => _service.GetProduct(productId, CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult Hosts(Guid productId) => _service.GetHosts(productId, CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult ProductTypes() => _service.GetProductTypes(CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult ProductType(string name) => _service.GetProductType(name, CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult FolderTenant(Guid folderId) => _service.GetFolderTenant(folderId, CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult Names(bool orphaned = false) => _service.GetLogNames(orphaned, CurrentUser, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult StoreNames() => _service.GetStoreNames(CurrentUser, Access).ToActionResult();
+
+
+        // === Writes ===
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SetProductType(Guid productId, [FromBody] SetProductLogTypeRequestDto request) =>
+            _service.SetProductType(productId, request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult AddLogName(Guid productId, [FromBody] AddLogNameRequestDto request) =>
+            _service.AddLogName(productId, request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult RemoveLogName(Guid productId, [FromBody] ProductLogNameRequest request) =>
+            _service.RemoveLogName(productId, request?.Name, request?.Tenant, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SetProductSources(Guid productId, [FromBody] SetProductLogSourcesRequestDto request) =>
+            _service.SetProductSources(productId, request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SetFolderTenant(Guid folderId, [FromBody] SetFolderLogTenantRequestDto request) =>
+            _service.SetFolderTenant(folderId, request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult ReleaseOrphanedNames(Guid productId) =>
+            _service.ReleaseOrphanedNames(productId, CurrentUser, Access).ToActionResult();
+    }
+}

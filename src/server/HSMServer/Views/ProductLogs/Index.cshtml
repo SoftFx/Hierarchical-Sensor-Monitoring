@@ -1,0 +1,205 @@
+@using HSMServer.Model.ProductLogsPage
+@model ProductLogsPageViewModel
+
+@{
+    ViewData["Title"] = "Product logs";
+
+    var labels = new Dictionary<string, string>
+    {
+        ["products"] = "Products",
+        ["names"] = "Names",
+        ["types"] = "Product types",
+        ["store"] = "Store",
+        ["hosts"] = "Hosts",
+        ["deletion"] = "Deletion",
+    };
+}
+
+@*
+    The product logs administration page (#2043). Everything that comes from outside (log names, store names, source
+    paths, descriptions) reaches the page in the JSON block below or from the JSON actions, and the scripts
+    (wwwroot/src/ts/product-logs) write it as text only.
+*@
+<div id="productLogsPage" class="mx-auto py-3 px-3" style="max-width: 1300px;">
+    @Html.AntiForgeryToken()
+    <script id="productLogsData" type="application/json">@Html.Raw(Model.InitialJson)</script>
+
+    <h4 class="mb-1">Product logs</h4>
+    <p class="text-muted small">
+        The log names, sources and product type of each product, and the names the log store holds. Every change is recorded in the Journal.
+    </p>
+
+    <div id="plBanner" class="alert alert-warning d-none" role="alert"></div>
+
+    <ul class="nav nav-tabs" id="plTabs" role="tablist">
+        @foreach (var tab in ProductLogsPageViewModel.Tabs)
+        {
+            var active = tab == Model.Tab;
+
+            <li class="nav-item" role="presentation">
+                <button class="nav-link @(active ? "active" : null)" id="pl-tab-@tab" data-pl-tab="@tab" data-bs-toggle="tab" data-bs-target="#pl-pane-@tab"
+                        type="button" role="tab" aria-controls="pl-pane-@tab" aria-selected="@(active ? "true" : "false")">@labels[tab]</button>
+            </li>
+        }
+    </ul>
+
+    <div class="tab-content pt-3">
+        <div class="tab-pane fade @(Model.Tab == "products" ? "show active" : null)" id="pl-pane-products" role="tabpanel" aria-labelledby="pl-tab-products">
+            <div class="row g-3">
+                <div class="col-lg-3">
+                    <label for="plProductFilter" class="form-label fw-medium">Product</label>
+                    <input type="search" id="plProductFilter" class="form-control form-control-sm mb-2" placeholder="Filter by product, folder or type" autocomplete="off" />
+                    <select id="plProductSelect" class="form-select form-select-sm" size="16" aria-label="Product"></select>
+                    <p id="plNoProducts" class="text-muted small mt-1 d-none">There are no products.</p>
+                </div>
+
+                <div class="col-lg-9">
+                    <p id="plProductEmpty" class="text-muted">Choose a product.</p>
+
+                    <div id="plProduct" class="d-none">
+                        <h5 class="mb-0"><span id="plProductName"></span></h5>
+                        <p class="text-muted small mb-2">
+                            Folder: <span id="plProductFolder"></span> &middot; revision <span id="plProductRevision"></span>
+                        </p>
+                        <div id="plProductBanner" class="alert alert-warning d-none" role="alert"></div>
+                        <div id="plProductSummary" class="alert alert-danger d-none" role="alert"></div>
+
+                        <div class="card mb-3" id="plTypeCard">
+                            <div class="card-body">
+                                <div class="row g-3">
+                                    <div class="col-md-6">
+                                        <label for="plProductType" class="form-label fw-medium">Product type</label>
+                                        <div class="input-group input-group-sm">
+                                            <select id="plProductType" class="form-select" data-error-key="productType"></select>
+                                            <button id="plProductTypeSave" class="btn btn-outline-primary" type="button">Set</button>
+                                        </div>
+                                        <div class="invalid-feedback d-block" data-error-for="productType"></div>
+                                    </div>
+                                    <div class="col-md-6">
+                                        <label for="plFolderTenant" class="form-label fw-medium">Tenant of the folder</label>
+                                        <div class="input-group input-group-sm">
+                                            <input id="plFolderTenant" class="form-control" placeholder="AccountID:ProjectID (empty: the default)" data-error-key="tenant" autocomplete="off" />
+                                            <button id="plFolderTenantSave" class="btn btn-outline-primary" type="button">Set</button>
+                                        </div>
+                                        <div class="form-text" id="plFolderTenantNote"></div>
+                                        <div class="invalid-feedback d-block" data-error-for="tenant"></div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="card mb-3" id="plNamesCard">
+                            <div class="card-body">
+                                <h6 class="card-title">Log names</h6>
+                                <table class="table table-sm align-middle mb-2">
+                                    <thead><tr><th>Name</th><th>Tenant</th><th>Origin</th><th>Added</th><th></th></tr></thead>
+                                    <tbody id="plNames"></tbody>
+                                </table>
+                                <div class="row g-2 align-items-start">
+                                    <div class="col-md-5">
+                                        <input id="plNewName" class="form-control form-control-sm" placeholder="Log name" data-error-key="name" autocomplete="off" />
+                                        <div class="invalid-feedback" data-error-for="name"></div>
+                                    </div>
+                                    <div class="col-md-4">
+                                        <input id="plNewNameTenant" class="form-control form-control-sm" placeholder="Tenant (empty: the folder's)" data-error-key="tenant" autocomplete="off" />
+                                    </div>
+                                    <div class="col-md-3">
+                                        <button id="plAddName" class="btn btn-sm btn-outline-primary" type="button">Add name</button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="card mb-3" id="plSourcesCard">
+                            <div class="card-body">
+                                <h6 class="card-title">Own sources</h6>
+                                <div id="plSourcesConflict" class="alert alert-warning d-none" role="alert">
+                                    <span id="plSourcesConflictText">Changed by someone else. Your draft is kept below.</span>
+                                    <button id="plSourcesReload" class="btn btn-sm btn-outline-secondary ms-2" type="button">Reload (drops the draft)</button>
+                                </div>
+                                <div id="plSources"></div>
+                                <div class="d-flex gap-2 mb-3">
+                                    <select id="plNewSourceKind" class="form-select form-select-sm w-auto" aria-label="Kind of the new source">
+                                        <option value="folder">folder</option>
+                                        <option value="windowsEventLog">windowsEventLog</option>
+                                        <option value="journal">journal</option>
+                                        <option value="containers">containers</option>
+                                        <option value="convention:root">the conventional root (change or switch off)</option>
+                                        <option value="convention:containers">all containers (change or switch off)</option>
+                                    </select>
+                                    <button id="plAddSource" class="btn btn-sm btn-outline-secondary" type="button">Add source</button>
+                                </div>
+
+                                <h6>Sources of the product type</h6>
+                                <p class="text-muted small mb-1">Unchecked: this product does not read the source.</p>
+                                <div id="plTypeSources" class="mb-3"></div>
+                                <div class="invalid-feedback d-block" data-error-for="disabledTypeSourceIds"></div>
+
+                                <button id="plSourcesSave" class="btn btn-sm btn-primary" type="button">Save sources</button>
+                                <span id="plSourcesDirty" class="text-muted small ms-2 d-none">Unsaved changes</span>
+                            </div>
+                        </div>
+
+                        <div class="card mb-3">
+                            <div class="card-body">
+                                <h6 class="card-title">Effective sources</h6>
+                                <p class="text-muted small mb-1">What the product's hosts read: its own sources, its type's and the conventional ones.</p>
+                                <table class="table table-sm mb-0">
+                                    <thead><tr><th>Id</th><th>Kind</th><th>Application / log</th><th>Reads</th><th>From</th><th>Enabled</th></tr></thead>
+                                    <tbody id="plEffective"></tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div class="card mb-3">
+                            <div class="card-body">
+                                <h6 class="card-title">Hosts</h6>
+                                <div id="plHostsBanner" class="alert alert-warning d-none" role="alert"></div>
+                                <table class="table table-sm mb-3">
+                                    <thead><tr><th>Platform</th><th>Configuration</th><th>Version</th><th>Files</th><th>Skipped sources</th></tr></thead>
+                                    <tbody id="plHostPlatforms"></tbody>
+                                </table>
+                                <table class="table table-sm mb-0">
+                                    <thead><tr><th>Host</th><th>Platform</th><th>Version</th><th>Applied</th><th>Problem</th><th>Sources</th><th>At</th></tr></thead>
+                                    <tbody id="plHosts"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="tab-pane fade @(Model.Tab == "names" ? "show active" : null)" id="pl-pane-names" role="tabpanel" aria-labelledby="pl-tab-names">
+            <div id="plNamesBanner" class="alert alert-warning d-none" role="alert"></div>
+
+            <h6>Every log name</h6>
+            <input type="search" id="plNamesFilter" class="form-control form-control-sm mb-2" style="max-width: 400px;" placeholder="Filter by name or product" autocomplete="off" />
+            <table class="table table-sm mb-4">
+                <thead><tr><th>Name</th><th>Tenant</th><th>Product</th><th>Origin</th></tr></thead>
+                <tbody id="plAllNames"></tbody>
+            </table>
+
+            <h6>Names of deleted products</h6>
+            <p class="text-muted small mb-1">They stay reserved until released.</p>
+            <table class="table table-sm mb-4">
+                <thead><tr><th>Name</th><th>Tenant</th><th>Deleted product</th><th></th></tr></thead>
+                <tbody id="plOrphanedNames"></tbody>
+            </table>
+
+            <h6>Names in the store attached to no product</h6>
+            <p class="text-muted small mb-1" id="plStoreNamesNote"></p>
+            <table class="table table-sm">
+                <thead><tr><th>Name</th><th>Tenant</th><th>Lines</th><th>Attach to</th></tr></thead>
+                <tbody id="plStoreNames"></tbody>
+            </table>
+        </div>
+
+        @foreach (var tab in ProductLogsPageViewModel.Tabs.Where(t => t is not "products" and not "names"))
+        {
+            <div class="tab-pane fade @(Model.Tab == tab ? "show active" : null)" id="pl-pane-@tab" role="tabpanel" aria-labelledby="pl-tab-@tab">
+                <p class="text-muted">@labels[tab]: coming in a later step.</p>
+            </div>
+        }
+    </div>
+</div>
