@@ -450,7 +450,67 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
         [Fact]
-        public void ThroughTheReadGate_ASavedQuery_OpensInVmuiOfEachClass_ScopedToTheProductWhenItIsAFilter()
+        public void EachLink_CarriesTheSavedQuery_LimitedToTheProductInItsStore_ForEveryStore()
+        {
+            var catalog = Standard();
+
+            // The text to run on that store as it is: the store's filter, then the query's part before its first pipe in
+            // parentheses, so that an 'or' in it cannot pull in another product's lines.
+            Assert.Equal(catalog.Stores.Select(s => $"{s.Filter} (level:error)"), catalog.SavedQueries[0].Links.Select(l => l.Query));
+            Assert.Equal(catalog.Stores.Select(s => $"{s.Filter} (msg:\"order filled\") | stats by (venue) count() fills"),
+                catalog.SavedQueries[1].Links.Select(l => l.Query));
+            Assert.All(catalog.SavedQueries.SelectMany(q => q.Links), l => Assert.Equal("product", l.Scope));
+        }
+
+        [Fact]
+        public void ASavedQueryThatCannotBeLimited_IsGivenAsWritten_AndLabelledTypeWide()
+        {
+            var store = BundledStore();
+            var queries = new LogTypeQueries("gateway",
+            [
+                new LogSavedQuery { Id = "a", Name = "Commented", Language = "logsql", Query = "error # every error" },
+                new LogSavedQuery { Id = "b", Name = "Union", Language = "logsql", Query = "error | union (panic)" },
+            ], 1);
+            var catalog = LogCatalogBuilder.Build(StandardView(), StandardType(), false, store, new LogGateQueryAddresses(store), null, queries);
+
+            Assert.All(catalog.SavedQueries, q => Assert.All(q.Links, l =>
+            {
+                Assert.Equal("type", l.Scope);
+                Assert.Equal(q.Query, l.Query);
+                Assert.Contains("query=" + Uri.EscapeDataString(q.Query) + "&", l.Url);
+            }));
+        }
+
+        [Fact]
+        public void TheGuideAndTheDescriptions_SayToPutTheSavedQueryInParentheses_AfterTheStoresFilter()
+        {
+            var rule = LogCatalogGuide.ToDtos().Single(r => r.Id == "saved-queries").Text;
+
+            Assert.Contains("`links[].query`", rule);
+            Assert.Contains("`filter (query)`", rule);
+            Assert.Contains("before the first `|`", rule);
+            Assert.Contains("`type`", rule);
+
+            string Description(Type type, string property) =>
+                ((System.ComponentModel.DescriptionAttribute)Attribute.GetCustomAttribute(type.GetProperty(property), typeof(System.ComponentModel.DescriptionAttribute))).Description;
+
+            foreach (var description in new[]
+                     {
+                         Description(typeof(ProductLogCatalogDto), nameof(ProductLogCatalogDto.SavedQueries)),
+                         Description(typeof(LogCatalogSavedQueryDto), nameof(LogCatalogSavedQueryDto.Query)),
+                     })
+            {
+                Assert.Contains("links[].query", description);
+                Assert.Contains("filter (query)", description);
+                Assert.DoesNotContain("filter before it", description);
+            }
+
+            Assert.Contains("filter (query)", Description(typeof(LogCatalogQueryLinkDto), nameof(LogCatalogQueryLinkDto.Query)));
+            Assert.Contains("type", Description(typeof(LogCatalogQueryLinkDto), nameof(LogCatalogQueryLinkDto.Scope)));
+        }
+
+        [Fact]
+        public void ThroughTheReadGate_ASavedQuery_OpensInVmuiOfEachClass_ScopedToTheProduct()
         {
             var store = BundledStore();
             var catalog = LogCatalogBuilder.Build(StandardView(), StandardType(), false, store, new LogGateQueryAddresses(store), null, StandardQueries());
@@ -460,12 +520,12 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal("{product in (\"billing\",\"billing-old\")}", filter);
             Assert.All(catalog.SavedQueries, q => Assert.Equal(["short 0:0", "long 0:0"], q.Links.Select(l => $"{l.Class} {l.Tenant}")));
 
-            // A filter is put after the product's own; a query with pipes cannot be, and opens as written (the read gate
-            // still limits it to the reader's names). The last hour, in the product's tenant.
+            // The query limited to the product: in parentheses after the product's filter, and with pipes only its part
+            // before the first pipe. The last hour, in the product's tenant.
             Assert.Equal(HSMServer.LogStore.LogsUiLinks.BuildAt("https://hsm.example.com/logs/short/select/vmui/", $"{filter} (level:error)", tenant, null,
                 TimeSpan.FromHours(1)), catalog.SavedQueries[0].Links[0].Url);
-            Assert.Equal(HSMServer.LogStore.LogsUiLinks.BuildAt("https://hsm.example.com/logs/long/select/vmui/", StandardQueries().Queries[1].Query, tenant,
-                null, TimeSpan.FromHours(1)), catalog.SavedQueries[1].Links[1].Url);
+            Assert.Equal(HSMServer.LogStore.LogsUiLinks.BuildAt("https://hsm.example.com/logs/long/select/vmui/",
+                $"{filter} (msg:\"order filled\") | stats by (venue) count() fills", tenant, null, TimeSpan.FromHours(1)), catalog.SavedQueries[1].Links[1].Url);
             Assert.Equal("https://hsm.example.com/logs/short/select/vmui/#/?query=" + Uri.EscapeDataString($"{filter} (level:error)") +
                          "&g0.range_input=1h&g0.relative_time=last_1_hour&accountID=0&projectID=0", catalog.SavedQueries[0].Links[0].Url);
 

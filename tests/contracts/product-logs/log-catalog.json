@@ -2,7 +2,7 @@
   "readPath": "store",
   "storeConfigured": true,
   "observedAt": "2026-12-05T11:00:00Z",
-  "guideVersion": "05b4f84041a0",
+  "guideVersion": "ca2a48258b60",
   "guide": [
     {
       "id": "each-store",
@@ -42,7 +42,7 @@
     },
     {
       "id": "saved-queries",
-      "text": "`savedQueries` are LogsQL queries an administrator saved for the product type: written for every product of the type, not for this one. Run one on each store with that store's `filter` in front and a time range, like any other query. Where `links[].url` is set it opens the query in the store's web UI behind HSM's read gate, over the last hour, limited to this product when the query is a plain filter."
+      "text": "`savedQueries` are LogsQL queries an administrator saved for the product type: written for every product of the type, not for this one. Run `links[].query` on its store with a time range: it is the saved query limited to this product, as `filter (query)` with that store's `filter`, the parentheses around the part before the first `|` when the query has pipes. Never put the filter and the query side by side: an `or` in the query would take in other products' lines. When `links[].scope` is `type` the query could not be limited and is given as written: its results can hold other products' lines. Where `links[].url` is set it opens `links[].query` in the store's web UI behind HSM's read gate, over the last hour."
     }
   ],
   "items": [
@@ -272,16 +272,22 @@
             {
               "class": "short",
               "tenant": "0:0",
+              "query": "{product in (\"billing\",\"billing-old\")} (level:error)",
+              "scope": "product",
               "url": null
             },
             {
               "class": "long",
               "tenant": "0:0",
+              "query": "{product in (\"billing\",\"billing-old\")} (level:error)",
+              "scope": "product",
               "url": null
             },
             {
               "class": "short",
               "tenant": "7:0",
+              "query": "{product in (\"billing\")} (level:error)",
+              "scope": "product",
               "url": null
             }
           ]
@@ -295,16 +301,22 @@
             {
               "class": "short",
               "tenant": "0:0",
+              "query": "{product in (\"billing\",\"billing-old\")} (msg:\"order filled\") | stats by (venue) count() fills",
+              "scope": "product",
               "url": null
             },
             {
               "class": "long",
               "tenant": "0:0",
+              "query": "{product in (\"billing\",\"billing-old\")} (msg:\"order filled\") | stats by (venue) count() fills",
+              "scope": "product",
               "url": null
             },
             {
               "class": "short",
               "tenant": "7:0",
+              "query": "{product in (\"billing\")} (msg:\"order filled\") | stats by (venue) count() fills",
+              "scope": "product",
               "url": null
             }
           ]

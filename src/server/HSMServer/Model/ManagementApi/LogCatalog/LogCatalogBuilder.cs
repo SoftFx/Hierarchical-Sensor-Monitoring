@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using HSMServer.Core.LogSensors;
 using HSMServer.Core.LogStore;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.LogsQl;
@@ -167,11 +166,11 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
             return result;
         }
 
-        // The type's saved queries, each with one link per store of the product in the order of the stores: vmui of the
-        // bundled store through the read gate, over the last hour; null for any other store (read at its own address,
-        // under its own access). A query that is a plain filter is put after the store's filter of the product's names; one
-        // with pipes cannot be (the filter would bind to its first part only) and opens as written, the gate still limiting
-        // it to the reader's names.
+        // The type's saved queries, each with one link per store of the product in the order of the stores: the query limited
+        // to the product's lines in that store (the store's filter, then the query's part before its first pipe in
+        // parentheses: LogsQlFilter.ScopeQuery), and vmui of the bundled store with it through the read gate, over the last
+        // hour (null for any other store, read at its own address under its own access). A query that cannot be limited
+        // safely is given as written and labelled "type": the gate still limits it to the reader's names, not the product.
         private static List<LogCatalogSavedQueryDto> SavedQueriesOf(LogTypeQueries queries, IReadOnlyList<(string Name, LogTenant Tenant)> names,
             LogStoreOptions store, ILogQueryAddresses addresses)
         {
@@ -188,17 +187,21 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
 
                         foreach (var target in store.TargetsOf(tenant.AccountId, tenant.ProjectId))
                         {
+                            var scoped = LogsQlFilter.ScopeQuery(LogsQlFilter.NameFilter(target.NameField, target.StreamFields, inTenant), query.Query);
+                            var text = scoped ?? query.Query;
                             string url = null;
 
-                            if (target.IsBundled && addresses.Of(target) is { Via: "gate", Ui: { Length: > 0 } ui })
-                            {
-                                var filter = LogsQlFilter.NameFilter(target.NameField, target.StreamFields, inTenant);
-                                var text = LogSensorValidator.CheckFilter(query.Query) is null ? $"{filter} ({query.Query})" : query.Query;
-
+                            if (target.IsBundled && addresses.Of(target) is { Via: "gate", Ui: { Length: > 0 } ui } && !string.IsNullOrEmpty(text))
                                 url = HSMServer.LogStore.LogsUiLinks.BuildAt(ui, text, tenant, null, LinkRange);
-                            }
 
-                            links.Add(new LogCatalogQueryLinkDto { Class = target.ClassName, Tenant = tenant.ToString(), Url = url });
+                            links.Add(new LogCatalogQueryLinkDto
+                            {
+                                Class = target.ClassName,
+                                Tenant = tenant.ToString(),
+                                Query = text,
+                                Scope = scoped is null ? LogCatalogQueryLinkDto.TypeScope : LogCatalogQueryLinkDto.ProductScope,
+                                Url = url,
+                            });
                         }
                     }
 
