@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using HSMServer.Authentication;
 using HSMServer.Core.LogSensors;
+using HSMServer.Core.LogStore;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Core.ProductLogs.Vrl;
@@ -39,12 +40,17 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         private readonly HostLogConfigurationService _hosts;
         private readonly LogSensorDryRun _dryRun;
         private readonly LogSensorScheduler _scheduler;
+        private readonly LogStoreOptions _storeOptions;
+        private readonly ILogQueryAddresses _queryAddresses;
 
 
         public ProductLogsAdministrationService(ProductLogsService model, ProductLogsStoreNames storeNames, ILogStoreSettings store,
             ILogStoreNameSource storeSource, IFolderManager folders, IApiTokenAuthorizationService authorization, IUserManager users,
-            HostLogConfigurationService hosts = null, LogSensorDryRun dryRun = null, LogSensorScheduler scheduler = null)
+            HostLogConfigurationService hosts = null, LogSensorDryRun dryRun = null, LogSensorScheduler scheduler = null,
+            LogStoreOptions storeOptions = null, ILogQueryAddresses queryAddresses = null)
         {
+            _storeOptions = storeOptions ?? LogStoreOptions.Off;
+            _queryAddresses = queryAddresses ?? new StoreQueryAddresses(_storeOptions);
             _scheduler = scheduler;
             _hosts = hosts;
             _dryRun = dryRun;
@@ -156,6 +162,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     })],
                 });
             });
+
+
+        /// <summary>
+        /// The store as the server is set up for it (#2043): mode, read path, default class, and each class's retention, disk
+        /// cap, tenants, name and stream fields. Never an address, a login or a secret.
+        /// </summary>
+        public ManagementReadResult<LogStoreDto> GetStore(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ManagementReadResult<LogStoreDto>.Ok(LogStoreDtoMapper.ToDto(_storeOptions, _queryAddresses.ReadPath)));
 
 
         // === Product types ===

@@ -186,6 +186,19 @@ namespace HSMServer.Controllers
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult GetStoreLogNames() => _service.GetStoreNames(User).ToActionResult();
 
+        /// <summary>
+        /// The store of product logs as this server is set up for it: the mode (off, existing, bundled), how readers outside
+        /// HSM reach it (readPath: store, gate, none, off), the default class, and each storage class with its retention in
+        /// days, its disk cap, its tenants with their stream fields, its name field and whether lines can be deleted by
+        /// filter. No address, login or secret. Administrators only.
+        /// </summary>
+        [HttpGet("logs/store")]
+        [ProducesResponseType(typeof(LogStoreDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public IActionResult GetLogStore() => _service.GetStore(User).ToActionResult();
+
         /// <summary>The masking rules of all product types: they run on every host first. Administrators only.</summary>
         [HttpGet("logs/maskingRules")]
         [ProducesResponseType(typeof(LogMaskingRulesDto), StatusCodes.Status200OK)]

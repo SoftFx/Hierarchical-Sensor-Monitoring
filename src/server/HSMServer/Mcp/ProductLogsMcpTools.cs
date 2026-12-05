@@ -109,6 +109,11 @@ namespace HSMServer.Mcp
         public StoreLogNamesDto ListStoreLogNames() => McpToolErrors.Unwrap(_service.GetStoreNames(User));
 
 
+        [McpServerTool(Name = "get_log_store", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Gets the store of product logs as the server is set up for it: mode ('off', 'existing', 'bundled'), readPath (how readers outside HSM reach it: 'store', 'gate', 'none', 'off'), defaultClass, and each storage class with retentionDays, maxDisk (the disk its store may take, as set), its tenants with their streamFields, nameField and deletionAvailable. No address, login or secret." + Admin)]
+        public LogStoreDto GetLogStore() => McpToolErrors.Unwrap(_service.GetStore(User));
+
+
         // === Masking rules of all types ===
 
         [McpServerTool(Name = "get_log_masking_rules", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]

@@ -544,6 +544,89 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
 
+        // === The store as the server is set up for it (#2043) ===
+
+        [Fact]
+        public void TheStore_WhileNoneIsConfigured_IsOff()
+        {
+            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller().GetLogStore()));
+
+            Assert.Equal(("off", "off", (string)null), (store.Mode, store.ReadPath, store.DefaultClass));
+            Assert.Empty(store.Classes);
+        }
+
+        [Fact]
+        public void TheBundledStore_IsShownByClass_ReadThroughTheGate_WithoutAnAddressLoginOrSecret()
+        {
+            var options = BundledStoreOptions();
+
+            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller(storeOptions: options, addresses: new LogGateQueryAddresses(options)).GetLogStore()));
+
+            Assert.Equal(("bundled", "gate", "short"), (store.Mode, store.ReadPath, store.DefaultClass));
+            Assert.Equal(["short", "long"], store.Classes.Select(c => c.Name));
+
+            var shortClass = store.Classes[0];
+            Assert.Equal((60d, "50GiB", "product", false), (shortClass.RetentionDays, shortClass.MaxDisk, shortClass.NameField, shortClass.DeletionAvailable));
+            Assert.Equal(LogStoreOptions.BundledStreamFields, shortClass.StreamFields);
+            Assert.Equal(["0:0", "7:3"], shortClass.Tenants.Select(t => t.Tenant));
+            Assert.All(shortClass.Tenants, t => Assert.Equal(LogStoreOptions.BundledStreamFields, t.StreamFields));
+            Assert.Equal((365d, "20GiB"), (store.Classes[1].RetentionDays, store.Classes[1].MaxDisk));
+
+            AssertNoAddressLoginOrSecret(store, options);
+        }
+
+        [Fact]
+        public void AnExistingStore_ShowsEachTenantsStreamFields_AndAnUnknownRetentionAndDiskCap_WithoutAnAddressLoginOrSecret()
+        {
+            var options = ExistingOptions();
+
+            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller(storeOptions: options, addresses: new StoreQueryAddresses(options)).GetLogStore()));
+
+            Assert.Equal(("existing", "store", "short"), (store.Mode, store.ReadPath, store.DefaultClass));
+
+            var shortClass = Assert.Single(store.Classes);
+            Assert.Equal(("service", (double?)null, (string)null), (shortClass.NameField, shortClass.RetentionDays, shortClass.MaxDisk));
+            Assert.Equal(["service", "host"], shortClass.StreamFields);
+            Assert.Equal([("0:0", "service,host"), ("7:2", "app")], shortClass.Tenants.Select(t => (t.Tenant, string.Join(",", t.StreamFields))));
+            Assert.False(shortClass.DeletionAvailable);
+
+            AssertNoAddressLoginOrSecret(store, options);
+        }
+
+        [Fact]
+        public void TheStoreMcpTool_RendersTheSameService()
+        {
+            var options = BundledStoreOptions();
+            var tools = new ProductLogsMcpTools(Service(storeOptions: options, addresses: new LogGateQueryAddresses(options)), HttpOf(_caller));
+
+            Assert.Equal(System.Text.Json.JsonSerializer.Serialize(BodyOf(Controller(storeOptions: options, addresses: new LogGateQueryAddresses(options)).GetLogStore())),
+                System.Text.Json.JsonSerializer.Serialize(tools.GetLogStore()));
+
+            Admit(read: false, write: false);
+            Assert.Throws<McpException>(() => tools.GetLogStore());
+        }
+
+        private static void AssertNoAddressLoginOrSecret(LogStoreDto store, LogStoreOptions options)
+        {
+            var json = System.Text.Json.JsonSerializer.Serialize(store);
+
+            Assert.DoesNotContain("://", json);
+            Assert.DoesNotContain("@", json);
+
+            foreach (var target in options.Targets)
+            {
+                Assert.DoesNotContain(target.WriteUri.Host, json);
+                Assert.DoesNotContain(target.ReadUri.Host, json);
+
+                foreach (var login in new[] { target.Write, target.Read }.Where(l => l is not null))
+                {
+                    Assert.DoesNotContain(login.User, json);
+                    Assert.DoesNotContain(login.PasswordSecret, json);
+                }
+            }
+        }
+
+
         // === Rows that cannot be read ===
 
         // A read built from a row that failed to read or parse says so by the row's key, instead of answering an empty
@@ -950,6 +1033,17 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Same(settings, provider.GetRequiredService<ILogStoreNameSource>());
             Assert.True(provider.GetRequiredService<ILogStoreNameSource>().IsConfigured);
             Assert.Equal(["short", "long"], settings.StorageClasses);
+
+            // The administration surface is given the store's options and the read gate's read path (#2043).
+            services.Replace(ServiceDescriptor.Singleton(_folders.Object));
+            services.Replace(ServiceDescriptor.Singleton(_users.Object));
+            services.Replace(ServiceDescriptor.Singleton(_authorization.Object));
+            using var surface = services.BuildServiceProvider();
+            using var scope = surface.CreateScope();
+
+            var store = Assert.IsType<LogStoreDto>(scope.ServiceProvider.GetRequiredService<ProductLogsAdministrationService>().GetStore(_caller).Value);
+            Assert.Equal(("bundled", "gate", "short"), (store.Mode, store.ReadPath, store.DefaultClass));
+            Assert.Equal(("50GiB", 60d), (store.Classes[0].MaxDisk, store.Classes[0].RetentionDays));
         }
 
         // A tenant the store cannot list is logged by the model and the others are listed; a listing that fails as a
@@ -981,6 +1075,7 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.GetProductLogSensors), false, c => c.GetProductLogSensors(product)),
             new(nameof(ProductLogsApiController.GetLogNames), false, c => c.GetLogNames()),
             new(nameof(ProductLogsApiController.GetStoreLogNames), false, c => c.GetStoreLogNames()),
+            new(nameof(ProductLogsApiController.GetLogStore), false, c => c.GetLogStore()),
             new(nameof(ProductLogsApiController.GetLogMaskingRules), false, c => c.GetLogMaskingRules()),
             new(nameof(ProductLogsApiController.GetLogProductTypes), false, c => c.GetLogProductTypes()),
             new(nameof(ProductLogsApiController.GetLogProductType), false, c => c.GetLogProductType(type)),
@@ -1020,6 +1115,7 @@ namespace HSMServer.Core.Tests.Controllers
                 new(nameof(ProductLogsAdministrationService.GetProductSensors), false, () => service.GetProductSensors(product, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetLogNames), false, () => service.GetLogNames(false, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetStoreNames), false, () => service.GetStoreNames(caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetStore), false, () => service.GetStore(caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetMaskingRules), false, () => service.GetMaskingRules(caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductTypes), false, () => service.GetProductTypes(caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductType), false, () => service.GetProductType(type, caller, access).ToActionResult()),
@@ -1074,17 +1170,22 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         private ProductLogsAdministrationService Service(ProductLogsService model = null, HostLogConfigurationService hosts = null,
-            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null)
+            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null,
+            LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null)
         {
             var store = new UnconfiguredLogStore();
 
             return new ProductLogsAdministrationService(model ?? _model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object,
-                hosts ?? _hosts, dryRun, scheduler);
+                hosts ?? _hosts, dryRun, scheduler, storeOptions, addresses);
         }
 
         private ProductLogsApiController Controller(ProductLogsService model = null, HostLogConfigurationService hosts = null,
-            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null) =>
-            new(Service(model, hosts, dryRun, scheduler)) { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } } };
+            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null,
+            LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null) =>
+            new(Service(model, hosts, dryRun, scheduler, storeOptions, addresses))
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } },
+            };
 
         private static LogSensorDefinitionDto CountSensor(string name, string filter = "level:error") => new()
         {
@@ -1143,6 +1244,60 @@ namespace HSMServer.Core.Tests.Controllers
             };
 
             return new() { Mode = HSMServer.Core.LogStore.LogStoreMode.Bundled, Targets = [At("short"), At("long")] };
+        }
+
+        // Two classes in two tenants, with the write logins, retention and disk caps the settings give them.
+        private static HSMServer.Core.LogStore.LogStoreOptions BundledStoreOptions()
+        {
+            HSMServer.Core.LogStore.LogStoreTarget At(string name, uint account, uint project, int days, string maxDisk) => new()
+            {
+                ClassName = name,
+                WriteUri = new Uri($"https://hsm.example.com/logs/{name}"),
+                Write = HSMServer.ServerConfiguration.LogStoreConfig.BundledWriteLogin(name, account, project),
+                AccountId = account,
+                ProjectId = project,
+                StreamFields = HSMServer.Core.LogStore.LogStoreOptions.BundledStreamFields,
+                NameField = HSMServer.Core.LogStore.LogStoreOptions.BundledNameField,
+                ReadUri = new Uri($"http://logs-{name}:9428/logs/{name}"),
+                IsBundled = true,
+                Retention = TimeSpan.FromDays(days),
+                MaxDisk = maxDisk,
+            };
+
+            return new()
+            {
+                Mode = HSMServer.Core.LogStore.LogStoreMode.Bundled,
+                Targets = [At("short", 0, 0, 60, "50GiB"), At("short", 7, 3, 60, "50GiB"), At("long", 0, 0, 365, "20GiB"), At("long", 7, 3, 365, "20GiB")],
+            };
+        }
+
+        private static LogStoreOptions ExistingOptions()
+        {
+            LogStoreTarget At(uint account, uint project, string[] streamFields, LogStoreLogin write) => new()
+            {
+                ClassName = "short",
+                WriteUri = new Uri("https://write.logs.example.com/vl"),
+                Write = write,
+                AccountId = account,
+                ProjectId = project,
+                StreamFields = streamFields,
+                NameField = "service",
+                ReadUri = new Uri("https://read.logs.example.com"),
+                Read = new LogStoreLogin("hsm-reader", "short-read"),
+                QueryUri = new Uri("https://query.logs.example.com"),
+                UiUri = new Uri("https://ui.logs.example.com"),
+                IsBundled = false,
+            };
+
+            return new()
+            {
+                Mode = LogStoreMode.Existing,
+                Targets =
+                [
+                    At(0, 0, ["service", "host"], new LogStoreLogin("hsm-writer", "short-write")),
+                    At(7, 2, ["app"], new LogStoreLogin("writer-7", "short-write-7-2")),
+                ],
+            };
         }
 
         private sealed class NoSecrets : HSMServer.Core.LogStore.ILogStoreSecrets
