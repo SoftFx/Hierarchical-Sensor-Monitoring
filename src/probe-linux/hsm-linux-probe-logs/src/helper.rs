@@ -136,9 +136,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         let policy = match Policy::read_from(&self.settings.policy) {
             Ok(policy) => Some(policy),
             Err(error) => {
-                status
-                    .problems
-                    .push(format!("{error}: nothing is applied or deleted"));
+                let problem = format!("{error}: nothing is applied or deleted");
+                status.handover = Some(problem.clone());
+                status.problems.push(problem);
                 None
             }
         };
@@ -184,7 +184,10 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                 // No configuration yet: nothing is shipped; Vector is left as it is.
                 let _ = error;
             }
-            (Some(_), Err(error)) => status.problems.push(error),
+            (Some(_), Err(error)) => {
+                status.handover = Some(error.clone());
+                status.problems.push(error);
+            }
         }
         if let Some((configuration, _, report, _)) = &self.applied {
             status.configuration = Some(ConfigurationStatus {

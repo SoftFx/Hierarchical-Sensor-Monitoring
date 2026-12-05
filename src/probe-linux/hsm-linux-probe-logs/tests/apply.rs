@@ -215,24 +215,7 @@ impl Host {
         }));
         let validations = Rc::new(RefCell::new(0));
         let seen = Rc::new(RefCell::new(Vec::new()));
-        let applier = Applier {
-            layout: Layout {
-                state_dir: dir.join("hsm-vector"),
-                vector_bin: PathBuf::from("/nonexistent/vector"),
-                vector_user,
-            },
-            validator: FakeValidator {
-                calls: Rc::clone(&validations),
-                seen: Rc::clone(&seen),
-            },
-            service: FakeService(Rc::clone(&world)),
-            metrics: FakeMetrics(Rc::clone(&world)),
-            timeouts: Timeouts {
-                reload: Duration::from_millis(300),
-                start: Duration::from_millis(300),
-                poll: Duration::from_millis(10),
-            },
-        };
+        let applier = fake_applier(&dir, &world, &validations, &seen, vector_user);
         Host {
             dir,
             world,
@@ -245,7 +228,36 @@ impl Host {
             applier,
         }
     }
+}
 
+fn fake_applier(
+    dir: &Path,
+    world: &Shared,
+    validations: &Rc<RefCell<usize>>,
+    seen: &Rc<RefCell<Vec<String>>>,
+    vector_user: Option<(u32, u32)>,
+) -> Applier<FakeValidator, FakeService, FakeMetrics> {
+    Applier {
+        layout: Layout {
+            state_dir: dir.join("hsm-vector"),
+            vector_bin: PathBuf::from("/nonexistent/vector"),
+            vector_user,
+        },
+        validator: FakeValidator {
+            calls: Rc::clone(validations),
+            seen: Rc::clone(seen),
+        },
+        service: FakeService(Rc::clone(world)),
+        metrics: FakeMetrics(Rc::clone(world)),
+        timeouts: Timeouts {
+            reload: Duration::from_millis(300),
+            start: Duration::from_millis(300),
+            poll: Duration::from_millis(10),
+        },
+    }
+}
+
+impl Host {
     fn apply(
         &mut self,
         configuration: &HostConfiguration,
@@ -1016,4 +1028,94 @@ fn a_bad_configuration_touches_nothing() {
     assert!(matches!(report.vector, VectorOutcome::Failed { .. }));
     assert_eq!(*host.validations.borrow(), before);
     assert_eq!(host.config("app.json"), Some(rendered(&app())));
+}
+
+/// What the helper does with the handover the probe writes (#2040, part L3): a file it cannot
+/// take is named in the status (`handover`), which the probe shows in `Configuration`; a good one
+/// is applied and clears it. Runs as any user: a missing policy is the default policy.
+#[test]
+fn a_handover_the_helper_cannot_take_is_named_in_its_status() {
+    use hsm_linux_probe_logs::deletion::Deleter;
+    use hsm_linux_probe_logs::helper::{Helper, Settings};
+    use hsm_linux_probe_logs::status::Status;
+    use std::time::{Instant, SystemTime};
+
+    let dir = std::env::temp_dir().join(format!(
+        "hsm-handover-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let me = fs::metadata(&dir).unwrap().uid();
+    let world: Shared = Rc::new(RefCell::new(World {
+        active: false,
+        reload: Reload::Confirm,
+        dead_after_restart: false,
+        scrapes: 0,
+        reloaded: 0.0,
+        errors: 0.0,
+        calls: Vec::new(),
+    }));
+    let applier = fake_applier(
+        &dir,
+        &world,
+        &Rc::new(RefCell::new(0)),
+        &Rc::new(RefCell::new(Vec::new())),
+        None,
+    );
+    let handover = dir.join("host-configuration.json");
+    let settings = Settings {
+        host_configuration: handover.clone(),
+        policy: dir.join("no-policy.json"),
+        owners: vec![me],
+        unit_folder: None,
+        deletion_period: Duration::from_secs(300),
+        retry_period: Duration::from_secs(300),
+    };
+    let deleter = Deleter::new(
+        Policy::default(),
+        dir.join("logs"),
+        dir.join("proc"),
+        dir.join("deleting.json"),
+    );
+    let mut helper = Helper::new(applier, deleter, settings);
+    let mut pass = || {
+        let mut status = Status::new(1, 2);
+        helper.pass(SystemTime::now(), Instant::now(), &mut status, None);
+        status
+    };
+
+    // Nothing handed over yet: nothing to say.
+    let status = pass();
+    assert_eq!(status.handover, None, "{status:#?}");
+
+    // Readable by others: refused, and the status says why.
+    let text = r#"{"version": "aa11", "files": [], "secrets": {}}"#;
+    fs::write(&handover, text).unwrap();
+    fs::set_permissions(&handover, fs::Permissions::from_mode(0o644)).unwrap();
+    let status = pass();
+    let reason = status
+        .handover
+        .clone()
+        .expect("a refused handover is named");
+    assert!(reason.contains("readable by others"), "{reason}");
+    assert!(status.problems.contains(&reason), "{status:#?}");
+    assert_eq!(status.configuration, None);
+
+    // Not a host configuration: refused as a whole.
+    fs::write(&handover, r#"{"version": "aa12", "sources": []}"#).unwrap();
+    fs::set_permissions(&handover, fs::Permissions::from_mode(0o600)).unwrap();
+    let reason = pass().handover.expect("a broken handover is named");
+    assert!(reason.contains("not a host configuration"), "{reason}");
+
+    // Private and well formed: applied, nothing to say.
+    fs::write(&handover, text).unwrap();
+    let status = pass();
+    assert_eq!(status.handover, None, "{status:#?}");
+    assert_eq!(
+        status.configuration.as_ref().map(|c| c.version.as_str()),
+        Some("aa11")
+    );
+    fs::remove_dir_all(&dir).unwrap();
 }

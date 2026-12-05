@@ -103,6 +103,11 @@ pub struct Status {
     pub sources: BTreeMap<String, SourceStatus>,
     /// Files deleted since the helper started.
     pub deleted_total: u64,
+    /// Why the host configuration the probe handed over is not taken this pass: it could not be
+    /// read or was refused as a whole, or the local policy is not good (then nothing is applied).
+    /// `None` when it was read, or there is none yet. The probe shows it in `Configuration`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<String>,
     /// Why the helper could not do part of its pass.
     #[serde(default)]
     pub problems: Vec<String>,

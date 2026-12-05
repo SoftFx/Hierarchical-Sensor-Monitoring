@@ -33,6 +33,9 @@
 //! * [`product_logs`] — `<module>/Product logs/…` (#2040): the state of the host's Vector and of
 //!   each log source, read from the status the root helper `hsm-linux-probe-logs` writes; off
 //!   unless the top-level `productLogs` block enables it, registered like [`top_cpu`].
+//! * [`log_configuration`] — no sensor of its own: with `productLogs` on, it fetches the host
+//!   configuration the server names in its `log-configuration` directive and hands it to that
+//!   helper; what fails shows in `Product logs/Configuration`.
 //!
 //! # Failure isolation (root rules #6 and #8)
 //!
@@ -45,6 +48,7 @@
 pub mod disks;
 pub mod docker;
 pub mod host;
+pub mod log_configuration;
 pub mod network;
 pub mod product_logs;
 pub mod top_cpu;

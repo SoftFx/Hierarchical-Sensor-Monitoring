@@ -166,7 +166,7 @@ See `tests.md`.
 ## Known Issues / Limitations
 
 - The name field is written as `product` by the rules; the guard of the host configuration moves it to the store's name field where that differs.
-- No agent reads the `log-configuration` directive yet: the Linux agent takes it in step 5 (part L3), the Windows agent in the later steps of part W2. Until then the configuration is fetched by nobody, and `logs/hosts` shows no host.
+- The Linux agent (probe, step 5 part L3) reads the directive and fetches the configuration; the Windows agent does not yet (part W2). The probe states `X-Agent-Version` to get directives at all, so it also receives `update-available:<v>` (computed against the Windows agent's staged build) and the `sensor-enable` / `sensor-disable` set; it ignores both. It sends `X-Agent-Platform: linux` and `?platform=linux` ahead of W2; a server before W2 ignores them.
 - No Windows agent sends `X-Agent-Platform` yet (W2, agent runtime): until it does, a Windows agent is told the Linux version, as before the split; it does not read the directive either.
 - The Windows configuration has no consumer yet: the Rust core that will check and render it on Windows (part W2, steps 2 and 3) does not exist, so `HostConfigurationSchema`'s Windows variant and the Windows golden file are the server's side of a contract the agent still has to take.
 - The Event Log source's end-to-end acknowledgement is taken from Vector 0.63's source code, not yet run: the elevated Windows smoke of W2 (step 7) repeats ADR-0026's memory-buffer test there, with an Event Log channel. If it fails, Event Log sources move to a chain of their own with a disk buffer, as the containers have.

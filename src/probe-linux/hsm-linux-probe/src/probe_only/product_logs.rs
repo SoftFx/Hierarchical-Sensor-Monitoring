@@ -38,6 +38,7 @@ use hsm_collector::{
 use hsm_linux_probe_io::clock::monotonic_ns;
 use hsm_linux_probe_logs::status::Status;
 
+use super::log_configuration::{Delivery, SharedDelivery, Wanted};
 use super::{FailureLog, Source};
 use crate::config::ProductLogsConfig;
 use crate::logging::{Level, Logger};
@@ -88,28 +89,90 @@ fn delta(now: u64, before: Option<u64>) -> Option<i32> {
     }
 }
 
+/// The `Configuration` sensor: always the version first (the server reads it from the text:
+/// `<version> applied`, or `<version> not fully applied: <why>`), then, by what went wrong first:
+///
+/// 1. the probe could not fetch or hand over what the server wants (`delivery.problem`): the
+///    version wanted, why, and what the helper has in effect;
+/// 2. the helper did not take the handover this pass (`status.handover`: unreadable, refused as a
+///    whole, or no good local policy): the version handed over, and why;
+/// 3. the helper's pass began after the probe handed a version over, yet it reports another one;
+/// 4. else what the helper reports of the configuration it applied.
+pub fn configuration_reading(
+    status: &Status,
+    delivery: Option<&Delivery>,
+) -> Option<(String, SensorStatus)> {
+    let helper = status.configuration.as_ref();
+    let handed_over = delivery.and_then(|delivery| delivery.handed_over.as_ref());
+    if let Some((delivery, problem)) =
+        delivery.and_then(|delivery| delivery.problem.as_ref().map(|p| (delivery, p)))
+    {
+        let wanted = delivery
+            .wanted
+            .as_ref()
+            .map(Wanted::version)
+            .or(handed_over.map(|h| h.version.as_str()))
+            .or(helper.map(|c| c.version.as_str()))
+            .unwrap_or("?");
+        let in_effect = match helper {
+            Some(c) if c.complete => format!("{} is in effect", c.version),
+            Some(c) => format!("{} is partly in effect", c.version),
+            None => "nothing is in effect".to_string(),
+        };
+        return Some((
+            format!("{wanted} not fully applied: {problem}; {in_effect}"),
+            SensorStatus::Error,
+        ));
+    }
+    if let Some(reason) = &status.handover {
+        let version = handed_over
+            .map(|h| h.version.as_str())
+            .or(helper.map(|c| c.version.as_str()))
+            .unwrap_or("?");
+        return Some((
+            format!("{version} not fully applied: {HELPER_UNIT} did not take it: {reason}"),
+            SensorStatus::Error,
+        ));
+    }
+    if let Some(handed_over) = handed_over {
+        let read_since = handed_over.at_mono_ns != 0 && status.mono_ns > handed_over.at_mono_ns;
+        if read_since && helper.map(|c| c.version.as_str()) != Some(handed_over.version.as_str()) {
+            return Some((
+                format!(
+                    "{} not fully applied: {HELPER_UNIT} has not taken it (see its journal)",
+                    handed_over.version
+                ),
+                SensorStatus::Error,
+            ));
+        }
+    }
+    helper.map(|configuration| {
+        if configuration.complete {
+            (
+                format!("{} applied", configuration.version),
+                SensorStatus::Ok,
+            )
+        } else {
+            (
+                format!(
+                    "{} not fully applied: {}",
+                    configuration.version,
+                    configuration
+                        .problem
+                        .as_deref()
+                        .unwrap_or("see the helper's log")
+                ),
+                SensorStatus::Error,
+            )
+        }
+    })
+}
+
 impl Readings {
-    pub fn of(status: &Status, previous: Option<&Status>) -> Readings {
-        let configuration = status.configuration.as_ref().map(|configuration| {
-            if configuration.complete {
-                (
-                    format!("{} applied", configuration.version),
-                    SensorStatus::Ok,
-                )
-            } else {
-                (
-                    format!(
-                        "{} not fully applied: {}",
-                        configuration.version,
-                        configuration
-                            .problem
-                            .as_deref()
-                            .unwrap_or("see the helper's log")
-                    ),
-                    SensorStatus::Error,
-                )
-            }
-        });
+    /// `delivery`: what the probe fetched and handed to the helper (`log_configuration`), when it
+    /// fetches; `None` leaves `Configuration` to the helper's report alone.
+    pub fn of(status: &Status, previous: Option<&Status>, delivery: Option<&Delivery>) -> Readings {
+        let configuration = configuration_reading(status, delivery);
         Readings {
             running: status.vector.running,
             undelivered_bytes: saturated(status.lag.undelivered_bytes),
@@ -145,6 +208,7 @@ pub fn register<'c>(
     collector: &'c Collector,
     config: &ProductLogsConfig,
     status: &Path,
+    delivery: Option<SharedDelivery>,
     logger: &Logger,
 ) -> Option<Box<dyn Source + 'c>> {
     if !config.enabled {
@@ -162,6 +226,7 @@ pub fn register<'c>(
     Some(Box::new(ProductLogs {
         collector,
         status_path: status.to_path_buf(),
+        delivery,
         previous: None,
         sensors: Sensors::default(),
         failures: FailureLog::default(),
@@ -183,6 +248,8 @@ struct Sensors<'c> {
 struct ProductLogs<'c> {
     collector: &'c Collector,
     status_path: PathBuf,
+    /// What the probe hands the helper (`log_configuration`), shown in `Configuration`.
+    delivery: Option<SharedDelivery>,
     previous: Option<Status>,
     sensors: Sensors<'c>,
     failures: FailureLog,
@@ -405,7 +472,11 @@ impl Source for ProductLogs<'_> {
     fn sample(&mut self, logger: &Logger) {
         match self.read(monotonic_ns()) {
             Ok(status) => {
-                let readings = Readings::of(&status, self.previous.as_ref());
+                let delivery = self
+                    .delivery
+                    .as_ref()
+                    .map(|shared| shared.lock().unwrap_or_else(|p| p.into_inner()).clone());
+                let readings = Readings::of(&status, self.previous.as_ref(), delivery.as_ref());
                 self.post(&readings, logger);
                 self.previous = Some(status);
             }
@@ -453,7 +524,7 @@ mod tests {
 
     #[test]
     fn readings_follow_the_status() {
-        let first = Readings::of(&status(10, true), None);
+        let first = Readings::of(&status(10, true), None, None);
         assert!(first.running);
         assert_eq!(
             (first.undelivered_bytes, first.oldest_undelivered_secs),
@@ -476,7 +547,7 @@ mod tests {
                 Some("/var/log/hsm/app/a.log".to_string())
             )]
         );
-        let second = Readings::of(&status(15, false), Some(&status(10, true)));
+        let second = Readings::of(&status(15, false), Some(&status(10, true)), None);
         assert_eq!((second.errors, second.discarded), (Some(5), Some(0)));
         let (text, sensor_status) = second.configuration.unwrap();
         assert!(
@@ -486,13 +557,119 @@ mod tests {
         assert_eq!(sensor_status, SensorStatus::Error);
         // The helper restarted: its totals started again, nothing is posted for that minute.
         assert_eq!(
-            Readings::of(&status(3, true), Some(&status(10, true))).errors,
+            Readings::of(&status(3, true), Some(&status(10, true)), None).errors,
             None
         );
         // More than an Int sensor carries: the widest value, not a wrapped one.
         let mut huge = status(10, true);
         huge.lag.undelivered_bytes = 5 << 30;
-        assert_eq!(Readings::of(&huge, None).undelivered_bytes, i32::MAX);
+        assert_eq!(Readings::of(&huge, None, None).undelivered_bytes, i32::MAX);
+    }
+
+    #[test]
+    fn configuration_names_what_the_probe_could_not_hand_over() {
+        use crate::probe_only::log_configuration::HandedOver;
+        let helper = status(1, true); // rules-7 applied, pass at mono 1 ns
+        let handed = |version: &str, at_mono_ns: u64| HandedOver {
+            version: version.into(),
+            at_mono_ns,
+        };
+        // Nothing fetched yet, or all in order: the helper's own word.
+        let quiet = Delivery::default();
+        assert_eq!(
+            configuration_reading(&helper, Some(&quiet)),
+            Some(("rules-7 applied".to_string(), SensorStatus::Ok))
+        );
+        // 1. The fetch failed: the version wanted, why, and what stays in effect.
+        let failed = Delivery {
+            wanted: Some(Wanted::Version("rules-8".into())),
+            handed_over: Some(handed("rules-7", 0)),
+            problem: Some("not fetched: the server answered 503: no write login".into()),
+        };
+        assert_eq!(
+            configuration_reading(&helper, Some(&failed)),
+            Some((
+                "rules-8 not fully applied: not fetched: the server answered 503: no write \
+                 login; rules-7 is in effect"
+                    .to_string(),
+                SensorStatus::Error
+            ))
+        );
+        // The sensor posts it.
+        assert_eq!(
+            Readings::of(&helper, None, Some(&failed)).configuration,
+            configuration_reading(&helper, Some(&failed))
+        );
+        assert_eq!(
+            Readings::of(&helper, None, Some(&failed))
+                .configuration
+                .map(|(_, status)| status),
+            Some(SensorStatus::Error)
+        );
+        let mut nothing_yet = helper.clone();
+        nothing_yet.configuration = None;
+        let (text, _) = configuration_reading(&nothing_yet, Some(&failed)).unwrap();
+        assert!(text.ends_with("; nothing is in effect"), "{text}");
+        // 2. The helper refused the handover this pass: the version handed over, and why.
+        let mut refused = helper.clone();
+        refused.handover = Some(
+            "/var/lib/hsm-linux-probe/product-logs/host-configuration.json is readable by others"
+                .into(),
+        );
+        let delivered = Delivery {
+            wanted: Some(Wanted::Version("rules-8".into())),
+            handed_over: Some(handed("rules-8", 0)),
+            problem: None,
+        };
+        assert_eq!(
+            configuration_reading(&refused, Some(&delivered)),
+            Some((
+                format!(
+                    "rules-8 not fully applied: {HELPER_UNIT} did not take it: \
+                     /var/lib/hsm-linux-probe/product-logs/host-configuration.json is readable \
+                     by others"
+                ),
+                SensorStatus::Error
+            ))
+        );
+        // Without the probe's fetch (`None`) the helper's refusal still shows.
+        let (text, sensor_status) = configuration_reading(&refused, None).unwrap();
+        assert!(
+            text.starts_with("rules-7 not fully applied: ") && text.contains("readable by others"),
+            "{text}"
+        );
+        assert_eq!(sensor_status, SensorStatus::Error);
+        // 3. A pass that began after the handover reports another version.
+        let mut later = helper.clone();
+        later.mono_ns = 5_000;
+        let in_place = Delivery {
+            wanted: Some(Wanted::Version("rules-8".into())),
+            handed_over: Some(handed("rules-8", 4_000)),
+            problem: None,
+        };
+        let (text, sensor_status) = configuration_reading(&later, Some(&in_place)).unwrap();
+        assert!(
+            text.starts_with("rules-8 not fully applied: ") && text.contains("has not taken it"),
+            "{text}"
+        );
+        assert_eq!(sensor_status, SensorStatus::Error);
+        // ... but a pass that began before it has simply not read it yet.
+        later.mono_ns = 3_000;
+        assert_eq!(
+            configuration_reading(&later, Some(&in_place)),
+            Some(("rules-7 applied".to_string(), SensorStatus::Ok))
+        );
+        // Once it took it, its word again.
+        later.mono_ns = 5_000;
+        later.configuration.as_mut().unwrap().version = "rules-8".into();
+        assert_eq!(
+            configuration_reading(&later, Some(&in_place)),
+            Some(("rules-8 applied".to_string(), SensorStatus::Ok))
+        );
+        assert_eq!(
+            Readings::of(&later, None, Some(&in_place)).configuration,
+            Some(("rules-8 applied".to_string(), SensorStatus::Ok))
+        );
     }
 
     #[test]
@@ -504,6 +681,7 @@ mod tests {
         let source = ProductLogs {
             collector: &collector,
             status_path: file.clone(),
+            delivery: None,
             previous: None,
             sensors: Sensors::default(),
             failures: FailureLog::default(),
