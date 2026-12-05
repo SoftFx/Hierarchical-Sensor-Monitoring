@@ -90,4 +90,4 @@ See `tests.md`.
 
 - Saved queries of product types are not in the catalog: they come with step 8.
 - The observed logs are at most an hour old and cover the last 7 days; a store with more than 10 000 streams in a tenant is cut off (`observedTruncated`).
-- A tenant whose stream fields lack the name field, `application` or `log` cannot be inventoried (`observedUnavailable`).
+- A tenant whose stream fields lack the name field, `application` or `log` cannot be inventoried (`observedUnavailable`); a class and tenant whose first streams read failed has `observedUnavailable` with the status (`the streams could not be read (Refused)`) until a read succeeds.

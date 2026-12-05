@@ -1,4 +1,4 @@
-﻿using HSMCommon.Model;
+using HSMCommon.Model;
 using HSMCommon.TaskResult;
 using HSMDatabase.AccessManager;
 using HSMDatabase.AccessManager.DatabaseEntities;
@@ -166,6 +166,17 @@ namespace HSMServer.Core.DataLayer
         ProductLogsRows<FolderLogTenantEntity> GetAllFolderLogTenants();
         void PutFolderLogTenant(FolderLogTenantEntity entity);
         void RemoveFolderLogTenant(Guid folderId);
+
+        // The log-based sensors of a product type (#2041), a row per type apart from the type's own row, so that saving
+        // them does not touch what the host configurations are made from.
+        ProductLogsRows<LogTypeSensorsEntity> GetAllLogTypeSensors();
+        void PutLogTypeSensors(LogTypeSensorsEntity entity);
+        void RemoveLogTypeSensors(string typeName);
+
+        // The cursors and stream state of the sensors from logs (#2041): one row. Null when never written; throws when
+        // the row cannot be read.
+        LogSensorStateEntity GetLogSensorState();
+        void PutLogSensorState(LogSensorStateEntity entity);
 
         #endregion
 

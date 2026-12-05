@@ -140,6 +140,99 @@ namespace HSMServer.Core.LogStore
         }
 
 
+        public async Task<LogStoreResult<LogStoreRows>> QueryAsync(LogStoreTarget target, string query, LogStoreScope scope, int maxRows,
+                                                                   TimeSpan timeout, CancellationToken token)
+        {
+            ArgumentNullException.ThrowIfNull(target);
+            ArgumentException.ThrowIfNullOrWhiteSpace(query);
+
+            if (maxRows < 1 || maxRows > MaxLimit)
+                throw new ArgumentOutOfRangeException(nameof(maxRows), maxRows, $"Expected 1..{MaxLimit}.");
+
+            const string path = "/select/logsql/query";
+
+            var form = new List<KeyValuePair<string, string>> { new("query", query) };
+
+            if (!string.IsNullOrEmpty(scope?.ExtraFilters))
+                form.Add(new("extra_filters", scope.ExtraFilters));
+
+            if (!string.IsNullOrEmpty(scope?.ExtraStreamFilters))
+                form.Add(new("extra_stream_filters", scope.ExtraStreamFilters));
+
+            if (scope?.Start is DateTime start)
+                form.Add(new("start", FormatTime(start)));
+
+            if (scope?.End is DateTime end)
+                form.Add(new("end", FormatTime(end)));
+
+            var answer = await SendAsync(target, target.Read, path, timeout, token, new FormUrlEncodedContent(form));
+
+            if (!answer.IsOk)
+                return LogStoreResult<LogStoreRows>.Fail(answer.Status, answer.Message);
+
+            var rows = ParseRows(answer.Value, maxRows, out var truncated, out var error);
+
+            return rows is null
+                ? LogStoreResult<LogStoreRows>.Fail(LogStoreCallStatus.InvalidResponse, $"{target}: {path} answered something that is not NDJSON: {error}")
+                : LogStoreResult<LogStoreRows>.Ok(new LogStoreRows(rows, truncated));
+        }
+
+        // One JSON object per line; empty lines are skipped. Values as text: a string as it is, anything else as its JSON.
+        internal static List<IReadOnlyDictionary<string, string>> ParseRows(byte[] body, int maxRows, out bool truncated, out string error)
+        {
+            truncated = false;
+            error = null;
+
+            var rows = new List<IReadOnlyDictionary<string, string>>();
+            var start = 0;
+
+            while (start < body.Length)
+            {
+                var end = Array.IndexOf(body, (byte)'\n', start);
+
+                if (end < 0)
+                    end = body.Length;
+
+                var line = new ReadOnlySpan<byte>(body, start, end - start);
+                start = end + 1;
+
+                if (line.Trim((byte)'\r').Trim((byte)' ').IsEmpty)
+                    continue;
+
+                if (rows.Count == maxRows)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                try
+                {
+                    using var document = JsonDocument.Parse(line.ToArray());
+
+                    if (document.RootElement.ValueKind != JsonValueKind.Object)
+                    {
+                        error = "a line that is not an object";
+                        return null;
+                    }
+
+                    var row = new Dictionary<string, string>(StringComparer.Ordinal);
+
+                    foreach (var property in document.RootElement.EnumerateObject())
+                        row[property.Name] = property.Value.ValueKind == JsonValueKind.String ? property.Value.GetString() : property.Value.GetRawText();
+
+                    rows.Add(row);
+                }
+                catch (JsonException ex)
+                {
+                    error = ex.Message;
+                    return null;
+                }
+            }
+
+            return rows;
+        }
+
+
         // A stream as VictoriaLogs writes it: {name="value",name2="value2"}, the values quoted as Go quotes them
         // (strconv.Quote: \", \\, \n, \xNN, \uNNNN, \UNNNNNNNN, ...). Names are taken as they are, up to the '='.
         internal static bool TryParseStream(string text, out IReadOnlyDictionary<string, string> fields)
@@ -392,12 +485,17 @@ namespace HSMServer.Core.LogStore
         }
 
 
+        private Task<LogStoreResult<byte[]>> SendAsync(LogStoreTarget target, LogStoreLogin login, string path, TimeSpan timeout,
+                                                       CancellationToken token, params (string Name, string Value)[] query) =>
+            SendAsync(target, login, path, timeout, token, null, query);
+
+        // content: a POST of it; null: a GET.
         private async Task<LogStoreResult<byte[]>> SendAsync(LogStoreTarget target, LogStoreLogin login, string path, TimeSpan timeout,
-                                                             CancellationToken token, params (string Name, string Value)[] query)
+                                                             CancellationToken token, HttpContent content, params (string Name, string Value)[] query)
         {
             var uri = BuildUri(target.ReadUri, path, query);
 
-            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            using var request = new HttpRequestMessage(content is null ? HttpMethod.Get : HttpMethod.Post, uri) { Content = content };
 
             request.Headers.Add("AccountID", target.AccountId.ToString(CultureInfo.InvariantCulture));
             request.Headers.Add("ProjectID", target.ProjectId.ToString(CultureInfo.InvariantCulture));
@@ -430,7 +528,7 @@ namespace HSMServer.Core.LogStore
                                                        $"{target}: {path} answered {(int)response.StatusCode} for {(login is null ? "no login" : $"the user '{login.User}'")}.");
 
                 if (!response.IsSuccessStatusCode)
-                    return LogStoreResult<byte[]>.Fail(LogStoreCallStatus.BadStatus,
+                    return LogStoreResult<byte[]>.Fail(StatusOf(response.StatusCode),
                                                        $"{target}: {path} answered {(int)response.StatusCode}: {Excerpt(body)}");
 
                 return LogStoreResult<byte[]>.Ok(body);
@@ -448,6 +546,14 @@ namespace HSMServer.Core.LogStore
                 return LogStoreResult<byte[]>.Fail(LogStoreCallStatus.Unreachable, $"{target}: {ex.Message}");
             }
         }
+
+        // 401 and 403 are answered before this.
+        internal static LogStoreCallStatus StatusOf(HttpStatusCode status) => status switch
+        {
+            HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable => LogStoreCallStatus.Busy,
+            >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError => LogStoreCallStatus.Refused,
+            _ => LogStoreCallStatus.BadStatus,
+        };
 
         internal static Uri BuildUri(Uri baseUri, string path, IEnumerable<(string Name, string Value)> query)
         {
@@ -528,6 +634,10 @@ namespace HSMServer.Core.LogStore
 
         private static string Unix(DateTime utc) =>
             new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc)).ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+
+        // RFC 3339 in UTC, to the tick; trailing zeros of the fraction (and its dot) are dropped.
+        private static string FormatTime(DateTime utc) =>
+            DateTime.SpecifyKind(utc, DateTimeKind.Utc).ToString("yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", CultureInfo.InvariantCulture);
 
         private static string Excerpt(byte[] body)
         {

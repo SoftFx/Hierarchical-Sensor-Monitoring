@@ -212,6 +212,108 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
 
 
     /// <summary>
+    /// The log-based sensors of a product type (#2041): structured statistics queries, in a row of their own beside the
+    /// type's row (saving them changes nothing a host configuration is made from).
+    /// </summary>
+    public sealed class LogTypeSensorsEntity
+    {
+        public string TypeName { get; set; }
+
+        public List<LogSensorDefinitionEntity> Definitions { get; set; } = [];
+
+        public long Revision { get; set; }
+
+
+        public override string ToString() => $"log-based sensors of product type {TypeName}";
+    }
+
+
+    public sealed class LogSensorDefinitionEntity
+    {
+        public string Id { get; set; }
+
+        public string Name { get; set; }
+
+        public string Description { get; set; }
+
+        public string Filter { get; set; }
+
+        public byte Stat { get; set; }
+
+        public string Field { get; set; }
+
+        public byte Group { get; set; }
+
+        public int PeriodMinutes { get; set; }
+
+        public int WindowMinutes { get; set; }
+
+        public int? Unit { get; set; }
+
+        // Both set, or neither: the condition of the Error status.
+        public byte? AlertOperation { get; set; }
+
+        public double? AlertTarget { get; set; }
+    }
+
+
+    /// <summary>
+    /// Where the sensors from logs (#2041) stopped, so that a restart catches up its downtime: the end of the last window
+    /// each job posted, and the streams seen with what is posted for them.
+    /// </summary>
+    public sealed class LogSensorStateEntity
+    {
+        public List<LogSensorCursorEntity> Cursors { get; set; } = [];
+
+        public List<LogSensorStreamEntity> Streams { get; set; } = [];
+
+        // Product-level sensors posted every window once created: product id and the definition's key.
+        public List<LogSensorPostingEntity> Products { get; set; } = [];
+    }
+
+
+    public sealed class LogSensorCursorEntity
+    {
+        // The job: its kind, class, tenant (and product type and definition).
+        public string Job { get; set; }
+
+        // UTC ticks of the end of the last window handed to the products.
+        public long EndTicks { get; set; }
+    }
+
+
+    public sealed class LogSensorStreamEntity
+    {
+        public Guid ProductId { get; set; }
+
+        public string Application { get; set; }
+
+        public string Log { get; set; }
+
+        // The class and tenant (AccountID:ProjectID) the stream was last seen in.
+        public string Class { get; set; }
+
+        public string Tenant { get; set; }
+
+        // UTC ticks: the end of the last window with lines, and the time of the last line.
+        public long SeenTicks { get; set; }
+
+        public long LastLineTicks { get; set; }
+
+        // What is posted every window once created: "credentials" and the keys of definitions.
+        public List<string> Posting { get; set; } = [];
+    }
+
+
+    public sealed class LogSensorPostingEntity
+    {
+        public Guid ProductId { get; set; }
+
+        public string Key { get; set; }
+    }
+
+
+    /// <summary>
     /// The rows of one kind as a read found them: those it could parse, and the keys of those it could not (kept as they
     /// are; never taken for an absent row and overwritten).
     /// </summary>

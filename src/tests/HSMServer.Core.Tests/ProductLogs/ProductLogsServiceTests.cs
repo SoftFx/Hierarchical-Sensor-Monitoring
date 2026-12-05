@@ -1,6 +1,7 @@
 using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
 using HSMServer.Core.Cache.UpdateEntities;
 using HSMServer.Core.Journal;
+using HSMServer.Core.LogSensors;
 using HSMServer.Core.Model;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Vrl;
@@ -972,6 +973,166 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.True((await RenameAsync(a, newName)).IsOk);
 
             Assert.Equal([.. new[] { oldName, newName }.Order(StringComparer.Ordinal)], service.GetReadableNames([a.Id])[LogTenant.Default]);
+        }
+
+        // === Log-based sensors of a type (#2041) ===
+
+        private static LogSensorDefinition CountSensor(string name, string id = null) =>
+            new() { Id = id, Name = name, Filter = "level:error", Stat = LogSensorStat.Count, PeriodMinutes = 5, WindowMinutes = 5 };
+
+        [Fact]
+        public async Task TypeSensors_AreSavedInTheirOwnRow_Journaled_AndChangeNoHostConfiguration()
+        {
+            var service = CreateService();
+            var name = Unique("sensors").Replace('_', '-')[..24];
+            CreateType(service, name);
+            var product = await AddProductAsync();
+            Assert.True(service.SetProductType(product.Id, name, Admin).Success);
+
+            using var hosts = new HSMServer.Core.ProductLogs.Host.HostLogConfigurationService(service, _valuesCache, HostConfigurationComposerTests.Store(),
+                HostConfigurationComposerTests.Secrets());
+            var version = hosts.Get(product.Id).Version;
+            var typeRevision = service.GetProductType(name).Value.Revision;
+            var rulesChanged = 0;
+            service.RulesChanged += () => rulesChanged++;
+            _records.Clear();
+
+            var set = service.SetTypeSensors(name, [CountSensor("Errors"), CountSensor("Warnings", id: "warn")], expectedRevision: 0, Admin);
+
+            Assert.True(set.Success, set.Message);
+            Assert.Equal(1, set.Value.Revision);
+            Assert.Equal(["sensor-1", "warn"], set.Value.Definitions.Select(d => d.Id));
+
+            var row = Assert.Single(_databaseCoreManager.DatabaseCore.GetAllLogTypeSensors().Rows, r => r.TypeName == name);
+            Assert.Equal(1, row.Revision);
+            Assert.Equal(["Errors", "Warnings"], row.Definitions.Select(d => d.Name));
+
+            Assert.Equal(typeRevision, service.GetProductType(name).Value.Revision);
+            Assert.Equal(0, rulesChanged);
+            Assert.Equal(version, hosts.Get(product.Id).Version);
+
+            var record = Assert.Single(_records);
+            Assert.Equal("Log-based sensors", record.PropertyName);
+            Assert.Equal("[]", record.OldValue);
+            Assert.Contains("Warnings", record.NewValue);
+            Assert.Equal(JournalKinds.ProductLogs, record.Kind);
+
+            // A new service reads them back from the row; a stale revision is a conflict and changes nothing.
+            var loaded = CreateService().GetTypeSensors(name);
+            Assert.Equal(1, loaded.Value.Revision);
+            Assert.Equal(set.Value.Definitions, loaded.Value.Definitions);
+            Assert.Equal(ProductLogsOutcome.Conflict, service.SetTypeSensors(name, [], expectedRevision: 0, Admin).Outcome);
+            Assert.Equal(2, service.GetTypeSensors(name).Value.Definitions.Count);
+
+            var inputs = service.GetLogSensorInputs();
+            Assert.Equal(2, inputs.TypeSensors[name].Definitions.Count);
+            var input = Assert.Single(inputs.Products, p => p.ProductId == product.Id);
+            Assert.Equal(name, input.ProductType);
+            Assert.Equal(product.DisplayName, input.LogNames[0].Name);
+        }
+
+        [Fact]
+        public void ASensorKeepingItsName_CannotChangeItsKindOfValue_ButARenamedOneCan()
+        {
+            var service = CreateService();
+            var name = Unique("sensors").Replace('_', '-')[..24];
+            CreateType(service, name);
+            Assert.True(service.SetTypeSensors(name, [CountSensor("Errors", "errors")], null, Admin).Success);
+
+            var average = CountSensor("Errors", "errors") with { Stat = LogSensorStat.Avg, Field = "latency" };
+
+            // The same id, or a new one with the same name (any case): its sensors hold integers, the average is a decimal.
+            foreach (var changed in new[] { average, average with { Id = "latency" }, average with { Id = "latency", Name = "ERRORS" } })
+            {
+                var refused = service.SetTypeSensors(name, [changed], null, Admin);
+
+                Assert.Equal(ProductLogsOutcome.Invalid, refused.Outcome);
+                var message = Assert.Single(refused.Errors["sensors[0].stat"]);
+                Assert.Contains("'" + changed.Name + "'", message);
+                Assert.Contains("Rename it", message);
+            }
+
+            Assert.Equal(1, service.GetTypeSensors(name).Value.Revision);
+
+            // Renamed, it makes new sensors; and a decimal statistic may change into another one.
+            Assert.True(service.SetTypeSensors(name, [average with { Name = "Latency" }], null, Admin).Success);
+            Assert.True(service.SetTypeSensors(name, [average with { Name = "Latency", Stat = LogSensorStat.Max }], null, Admin).Success);
+            Assert.Equal(3, service.GetTypeSensors(name).Value.Revision);
+        }
+
+        [Fact]
+        public void TypeSensors_OfAnUnknownType_AreNotFound_AndInvalidOnes_AreRefusedByItem()
+        {
+            var service = CreateService();
+            var name = Unique("sensors").Replace('_', '-')[..24];
+            CreateType(service, name);
+
+            Assert.Equal(ProductLogsOutcome.NotFound, service.GetTypeSensors(Unique("none")).Outcome);
+            Assert.Equal(ProductLogsOutcome.NotFound, service.SetTypeSensors(Unique("none"), [], null, Admin).Outcome);
+            Assert.Equal(0, service.GetTypeSensors(name).Value.Revision);
+
+            var invalid = service.SetTypeSensors(name, [CountSensor("Errors"), CountSensor("Errors") with { Filter = "a | stats count()" }], null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Invalid, invalid.Outcome);
+            Assert.Contains("sensors[1].name", invalid.Errors.Keys);
+            Assert.Contains("sensors[1].filter", invalid.Errors.Keys);
+            Assert.DoesNotContain(_databaseCoreManager.DatabaseCore.GetAllLogTypeSensors().Rows, r => r.TypeName == name);
+        }
+
+        [Fact]
+        public void TypeSensors_GoWithTheirType_AndATypeOfThatNameStartsWithout()
+        {
+            var service = CreateService();
+            var name = Unique("sensors").Replace('_', '-')[..24];
+            CreateType(service, name);
+            Assert.True(service.SetTypeSensors(name, [CountSensor("Errors")], null, Admin).Success);
+
+            Assert.True(service.DeleteType(name, Admin).Success);
+
+            Assert.DoesNotContain(_databaseCoreManager.DatabaseCore.GetAllLogTypeSensors().Rows, r => r.TypeName == name);
+            CreateType(service, name);
+            Assert.Empty(service.GetTypeSensors(name).Value.Definitions);
+            Assert.Empty(CreateService().GetTypeSensors(name).Value.Definitions);
+        }
+
+        [Fact]
+        public void UnreadableTypeSensors_AreNeitherReplacedNorRemoved_AndNoneOfThemRuns()
+        {
+            var name = Unique("sensors").Replace('_', '-')[..24];
+            var key = ProductLogsService.TypeSensorsRowKey(name);
+            var first = CreateService();
+            CreateType(first, name);
+            Assert.True(first.SetTypeSensors(name, [CountSensor("Errors")], null, Admin).Success);
+            _database.UnreadableProductLogsKeys.Add(key);
+
+            var service = CreateService();
+
+            foreach (var result in new[] { service.GetTypeSensors(name), service.SetTypeSensors(name, [], null, Admin) })
+            {
+                Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+                Assert.Contains(key, result.Message);
+            }
+
+            Assert.Contains(name, service.GetLogSensorInputs().UnreadableTypes);
+            Assert.False(service.GetLogSensorInputs().TypeSensors.ContainsKey(name));
+
+            // Deleting the type leaves the row it cannot read.
+            Assert.True(service.DeleteType(name, Admin).Success);
+            Assert.Contains(_databaseCoreManager.DatabaseCore.GetAllLogTypeSensors().Rows, r => r.TypeName == name);
+            _database.UnreadableProductLogsKeys.Remove(key);
+            _databaseCoreManager.DatabaseCore.RemoveLogTypeSensors(name);
+        }
+
+        [Fact]
+        public void TypeSensors_ThatTheDatabaseRefuses_ChangeNothing()
+        {
+            var service = CreateService();
+            var name = Unique("sensors").Replace('_', '-')[..24];
+            CreateType(service, name);
+            _database.ShouldFailProductLogsOp = op => op == nameof(FailingDatabaseCore.PutLogTypeSensors);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, service.SetTypeSensors(name, [CountSensor("Errors")], null, Admin).Outcome);
+            Assert.Empty(service.GetTypeSensors(name).Value.Definitions);
         }
 
 

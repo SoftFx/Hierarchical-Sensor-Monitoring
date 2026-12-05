@@ -123,8 +123,9 @@ namespace HSMServer.Core.LogStore
                 {
                     _logger.Error($"Product logs: the streams of {target} could not be read ({answer.Status}): {answer.Message}. The last inventory of it is kept.");
 
-                    if (previous is not null)
-                        targets.Add(previous);
+                    // Without an earlier read the target is still listed, so the catalog tells "never read" apart from "the
+                    // store refuses the read". The status only: the message may hold an address.
+                    targets.Add(previous ?? new ObservedTarget(target.ClassName, tenant, null, $"the streams could not be read ({answer.Status})", false, []));
 
                     continue;
                 }

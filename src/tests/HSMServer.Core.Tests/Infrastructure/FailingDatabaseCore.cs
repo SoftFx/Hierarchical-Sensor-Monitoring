@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using HSMCommon.Model;
@@ -313,6 +313,33 @@ namespace HSMServer.Core.Tests.Infrastructure
         {
             FailProductLogs(nameof(RemoveFolderLogTenant));
             _inner.RemoveFolderLogTenant(folderId);
+        }
+
+        public ProductLogsRows<LogTypeSensorsEntity> GetAllLogTypeSensors() =>
+            WithUnreadable(_inner.GetAllLogTypeSensors(), r => "LogTypeSensors_" + r.TypeName);
+
+        public void PutLogTypeSensors(LogTypeSensorsEntity entity)
+        {
+            FailProductLogs(nameof(PutLogTypeSensors));
+            _inner.PutLogTypeSensors(entity);
+        }
+
+        public void RemoveLogTypeSensors(string typeName)
+        {
+            FailProductLogs(nameof(RemoveLogTypeSensors));
+            _inner.RemoveLogTypeSensors(typeName);
+        }
+
+        public LogSensorStateEntity GetLogSensorState()
+        {
+            FailProductLogs(nameof(GetLogSensorState));
+            return _inner.GetLogSensorState();
+        }
+
+        public void PutLogSensorState(LogSensorStateEntity entity)
+        {
+            FailProductLogs(nameof(PutLogSensorState));
+            _inner.PutLogSensorState(entity);
         }
 
         // Optional injection point for sensor entity update failures, used to

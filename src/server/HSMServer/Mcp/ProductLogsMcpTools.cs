@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Security.Claims;
+using System.Threading;
+using System.Threading.Tasks;
 using HSMServer.Model.ManagementApi.ProductLogs;
 using Microsoft.AspNetCore.Http;
 using ModelContextProtocol.Server;
@@ -78,6 +80,11 @@ namespace HSMServer.Mcp
         [Description("Gets the host configurations of the product's agents, one per platform (linux, windows) in platforms[], each with its state, version, files and what became of each source (no write logins); the keys that fetched one since the server started, with the platform they fetched; and, per host and platform, the version it reports as applied or refused." + Admin)]
         public ProductLogHostsDto GetProductLogHosts([Description("Root product id.")] Guid productId) =>
             McpToolErrors.Unwrap(_service.GetHosts(productId, User));
+
+        [McpServerTool(Name = "get_product_log_sensors", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Gets the sensors from logs of a product: its type's log-based sensors with their revision, the streams found in its logs (posted under .logs/<application>/<log>), and the jobs that read them (streams, credentials check, each definition) with the end of the last window each posted, its last error and next attempt. running is false while no log store is configured." + Admin)]
+        public ProductLogSensorsDto GetProductLogSensors([Description("Root product id.")] Guid productId) =>
+            McpToolErrors.Unwrap(_service.GetProductSensors(productId, User));
 
 
         // === Names of all products ===
@@ -167,6 +174,24 @@ namespace HSMServer.Mcp
                 DefaultClass = defaultClass,
                 ExpectedRevision = expectedRevision,
             }, User));
+
+        [McpServerTool(Name = "get_log_product_type_sensors", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Gets the log-based sensors of a product type with their revision (see set_log_product_type_sensors)." + Admin)]
+        public LogTypeSensorsDto GetLogProductTypeSensors([Description("Product type name.")] string name) =>
+            McpToolErrors.Unwrap(_service.GetProductTypeSensors(name, User));
+
+        [McpServerTool(Name = "set_log_product_type_sensors", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Replaces the log-based sensors of a product type as a whole (at most 20). Each is a statistic over the lines a LogsQL filter selects (a filter only: no '|' and no _time outside quotes, at most 4 KB): stat 'count' (no field), 'sum', 'min', 'max', 'avg' (of a numeric field), 'rate' (lines, or the field's sum, per second); group 'stream' posts it under .logs/<application>/<log>/<name> of every product of the type, 'product' under .logs/<name>; periodMinutes 1..60, windowMinutes from the period to 1440. An optional alert {operation '>', '>=', '<', '<=', '=', '!=', target} posts a value that meets it with the Error status and gives the sensor the default alert 'status changed to Error'. A sensor that keeps its name keeps its kind of value: switching between 'count' and another stat is an error (rename it). The store runs each query once first, for 15 s at most: a query it refuses is an error, and 'unchecked' in the answer names the sensors it could not check in time, saved all the same. Saving changes no host configuration. Pass expectedRevision (from get_log_product_type_sensors) to refuse a change made over a newer set." + Admin)]
+        public async Task<LogTypeSensorsDto> SetLogProductTypeSensors(
+            [Description("Product type name.")] string name,
+            [Description("The type's log-based sensors, replacing the current ones; empty removes them.")] LogSensorDefinitionDto[] sensors,
+            [Description("The revision the sensors were read at.")] long? expectedRevision = null,
+            CancellationToken token = default) =>
+            McpToolWriteErrors.Unwrap(await _service.SetProductTypeSensorsAsync(name, new SetLogProductTypeSensorsRequestDto
+            {
+                Sensors = sensors,
+                ExpectedRevision = expectedRevision,
+            }, User, token));
 
 
         // === Folder tenants ===
