@@ -679,15 +679,20 @@ mod tests {
             Some(Path::new("/srv/app/logs"))
         );
         // Writable only through the view root prepares, never the path itself (a link there
-        // would make its target writable).
-        let helper = policy.unit_drop_in();
-        assert!(helper
-            .contains("BindPaths=-/run/hsm-linux-probe-view/delete/srv/app/logs:/srv/app/logs\n"));
-        assert!(!helper.contains("ReadWritePaths"));
+        // would make its target writable). systemd's drop-ins: Linux paths, joined as Linux joins.
+        #[cfg(unix)]
+        {
+            let helper = policy.unit_drop_in();
+            assert!(helper.contains(
+                "BindPaths=-/run/hsm-linux-probe-view/delete/srv/app/logs:/srv/app/logs\n"
+            ));
+            assert!(!helper.contains("ReadWritePaths"));
+        }
     }
 
     /// Vector's unit sees the read roots from their view, and the journal and the Docker socket
-    /// only when the policy allows a unit or a container.
+    /// only when the policy allows a unit or a container. (systemd's drop-ins: Linux only.)
+    #[cfg(unix)]
     #[test]
     fn vectors_view_of_the_host_follows_the_policy() {
         let defaults = Policy::default().vector_drop_in();
@@ -779,7 +784,7 @@ mod tests {
     }
 
     fn windows() -> Platform {
-        Platform::windows(r"C:\ProgramData")
+        Platform::windows(r"C:\ProgramData").unwrap()
     }
 
     /// A Windows host's file: its own fields, drive-letter roots compared without case, and the

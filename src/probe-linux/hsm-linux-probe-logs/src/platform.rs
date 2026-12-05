@@ -78,13 +78,26 @@ impl Platform {
 
     /// The Windows agent, under `program_data` (`%ProgramData%`, `C:\ProgramData` on most hosts):
     /// `<program_data>\HSM\logs` and `<program_data>\HSM\logs-policy.json`.
-    pub fn windows(program_data: &str) -> Platform {
+    ///
+    /// `program_data` comes from the environment, so it is checked as a source's folder is: a
+    /// drive-letter folder of plain names (no `..`, 8.3 short name or non-ASCII name). The
+    /// conventional root is a read and deletion root by default, and every pattern of a
+    /// `convention` source starts with it.
+    pub fn windows(program_data: &str) -> Result<Platform, String> {
         let base = join(program_data, "HSM", PathFlavor::Windows);
-        Platform {
-            flavor: PathFlavor::Windows,
-            conventional_root: PathBuf::from(join(&base, "logs", PathFlavor::Windows)),
-            policy_file: join(&base, "logs-policy.json", PathFlavor::Windows),
+        let conventional_root = join(&base, "logs", PathFlavor::Windows);
+        check_windows_folder(&conventional_root)
+            .map_err(|error| format!("%ProgramData% '{program_data}': {error}"))?;
+        if !is_plain_absolute(Path::new(&conventional_root), PathFlavor::Windows) {
+            return Err(format!(
+                "%ProgramData% '{program_data}' is not a plain drive-letter folder"
+            ));
         }
+        Ok(Platform {
+            flavor: PathFlavor::Windows,
+            conventional_root: PathBuf::from(conventional_root),
+            policy_file: join(&base, "logs-policy.json", PathFlavor::Windows),
+        })
     }
 }
 
@@ -554,6 +567,7 @@ pub fn check_event_query(query: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     const POSIX_CASES: &[&str] = &[
         "/",
         "//",
@@ -816,7 +830,22 @@ mod tests {
             join("/var/log/hsm", "x", PathFlavor::Posix),
             "/var/log/hsm/x"
         );
-        let windows = Platform::windows(r"C:\ProgramData");
+        let windows = Platform::windows(r"C:\ProgramData").unwrap();
+        assert_eq!(
+            Platform::windows(r"D:\Data\").unwrap().conventional_root,
+            PathBuf::from(r"D:\Data\HSM\logs")
+        );
+        for program_data in [
+            r"C:\Données",
+            r"C:\PROGRA~3",
+            r"C:\ProgramData\..\Windows",
+            r"\\server\share",
+            r"\\?\C:\ProgramData",
+            "ProgramData",
+            "",
+        ] {
+            assert!(Platform::windows(program_data).is_err(), "{program_data}");
+        }
         assert_eq!(
             windows.conventional_root,
             PathBuf::from(r"C:\ProgramData\HSM\logs")

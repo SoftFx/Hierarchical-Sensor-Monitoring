@@ -21,8 +21,44 @@
 
 use std::time::Duration;
 
+use serde_json::{json, Value};
+
 use crate::service::HELPER_UNIT;
 use crate::status::Status;
+
+/// What the sensors' texts call the host's own parts: the only thing that differs between the
+/// agents' sensors (the paths, types, units, alert and readings are the same).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostNames {
+    /// Vector's service, as the `Vector running` description names it.
+    pub vector_service: &'static str,
+    /// Who posts the sensors, for the same description.
+    pub poster: &'static str,
+    /// What applies the configuration, as `Configuration` names it.
+    pub applier: &'static str,
+    /// Where it says why it did not take a configuration.
+    pub applier_log: &'static str,
+    /// The pointer `Configuration` gives when the report names no problem.
+    pub see_log: &'static str,
+}
+
+/// The Linux agent: `hsm-vector.service` and the root helper.
+pub const LINUX: HostNames = HostNames {
+    vector_service: "`hsm-vector.service`",
+    poster: "the root helper's status",
+    applier: HELPER_UNIT,
+    applier_log: "its journal",
+    see_log: "see the helper's log",
+};
+
+/// The Windows agent: the `HsmVector` service, applied by the agent itself.
+pub const WINDOWS: HostNames = HostNames {
+    vector_service: "the `HsmVector` service",
+    poster: "the HSM agent",
+    applier: "the HSM agent",
+    applier_log: "its log",
+    see_log: "see the agent's log",
+};
 
 pub const ROOT: &str = "Product logs";
 
@@ -52,10 +88,20 @@ pub const UNIT_BYTES: i32 = 1;
 pub const UNIT_SECONDS: i32 = 1011;
 pub const UNIT_COUNT: i32 = 1100;
 
+/// The Linux agent's [`running_description`].
 pub const RUNNING_DESCRIPTION: &str =
     "The Vector that ships this host's logs (`hsm-vector.service`) runs and serves \
      its metrics. Posted every minute by the root helper's status; a missing \
      value turns the sensor to Timeout.";
+
+/// The description of `Vector running`, naming the host's service.
+pub fn running_description(names: &HostNames) -> String {
+    format!(
+        "The Vector that ships this host's logs ({}) runs and serves its metrics. Posted every \
+         minute by {}; a missing value turns the sensor to Timeout.",
+        names.vector_service, names.poster
+    )
+}
 pub const UNDELIVERED_BYTES_DESCRIPTION: &str =
     "Bytes of complete lines in the log files Vector follows that the log store has \
      not acknowledged yet (Vector's read position moves only on the store's 2xx).";
@@ -93,6 +139,41 @@ pub fn path(name: &str) -> String {
 /// The path of one source's sensor.
 pub fn source_path(id: &str) -> String {
     path(&format!("{SOURCES}/{id}"))
+}
+
+/// The sensor table as data, for an agent that registers the sensors from outside Rust (the
+/// Windows agent's C++, which checks its own table against the golden
+/// `tests/contracts/product-logs/sensors.json` this renders for [`WINDOWS`]).
+pub fn table(names: &HostNames) -> Value {
+    let int = |name: &str, unit: i32, description: String| {
+        json!({"name": name, "path": path(name), "type": "int", "unit": unit,
+               "description": description})
+    };
+    json!({
+        "root": ROOT,
+        "periodSecs": PERIOD.as_secs(),
+        "staleSecs": STALE.as_secs(),
+        "maxSources": MAX_SOURCES,
+        "sensors": [
+            {"name": RUNNING, "path": path(RUNNING), "type": "bool", "aggregateData": true,
+             "ttlSecs": RUNNING_TTL.as_secs(), "description": running_description(names)},
+            int(UNDELIVERED_BYTES, UNIT_BYTES, UNDELIVERED_BYTES_DESCRIPTION.into()),
+            {"name": OLDEST_UNDELIVERED, "path": path(OLDEST_UNDELIVERED), "type": "int",
+             "unit": UNIT_SECONDS, "description": oldest_undelivered_description(),
+             "alert": {"kind": "instant", "property": "value", "operation": "greaterThan",
+                       "target": OLDEST_ALERT_SECS, "template": OLDEST_ALERT_TEMPLATE,
+                       "repeat": "hourly", "icon": "warning", "destination": "fromParent"}},
+            int(ERRORS, UNIT_COUNT, ERRORS_DESCRIPTION.into()),
+            int(DISCARDED_EVENTS, UNIT_COUNT, DISCARDED_EVENTS_DESCRIPTION.into()),
+            {"name": CONFIGURATION, "path": path(CONFIGURATION), "type": "string",
+             "aggregateData": true, "description": CONFIGURATION_DESCRIPTION}
+        ],
+        "source": {"folder": path(SOURCES), "type": "string", "aggregateData": true,
+                   "description": SOURCE_DESCRIPTION,
+                   "states": ["ok", "repeated first line", "deletion off", "line too long",
+                              "not applied", "error"],
+                   "okState": "ok"}
+    })
 }
 
 /// The status a value carries; the agent maps it to its collector's.
@@ -194,6 +275,16 @@ pub fn configuration_reading(
     status: &Status,
     delivery: Option<&Delivery>,
 ) -> Option<(String, SensorStatus)> {
+    configuration_reading_on(&LINUX, status, delivery)
+}
+
+/// [`configuration_reading`] on the host `names` names.
+pub fn configuration_reading_on(
+    names: &HostNames,
+    status: &Status,
+    delivery: Option<&Delivery>,
+) -> Option<(String, SensorStatus)> {
+    let applier = names.applier;
     let helper = status.configuration.as_ref();
     let handed_over = delivery.and_then(|delivery| delivery.handed_over.as_ref());
     if let Some((delivery, problem)) =
@@ -222,7 +313,7 @@ pub fn configuration_reading(
             .or(helper.map(|c| c.version.as_str()))
             .unwrap_or("?");
         return Some((
-            format!("{version} not fully applied: {HELPER_UNIT} did not take it: {reason}"),
+            format!("{version} not fully applied: {applier} did not take it: {reason}"),
             SensorStatus::Error,
         ));
     }
@@ -231,8 +322,8 @@ pub fn configuration_reading(
         if read_since && helper.map(|c| c.version.as_str()) != Some(handed_over.version.as_str()) {
             return Some((
                 format!(
-                    "{} not fully applied: {HELPER_UNIT} has not taken it (see its journal)",
-                    handed_over.version
+                    "{} not fully applied: {applier} has not taken it (see {})",
+                    handed_over.version, names.applier_log
                 ),
                 SensorStatus::Error,
             ));
@@ -249,10 +340,7 @@ pub fn configuration_reading(
                 format!(
                     "{} not fully applied: {}",
                     configuration.version,
-                    configuration
-                        .problem
-                        .as_deref()
-                        .unwrap_or("see the helper's log")
+                    configuration.problem.as_deref().unwrap_or(names.see_log)
                 ),
                 SensorStatus::Error,
             )
@@ -264,7 +352,17 @@ impl Readings {
     /// `delivery`: what the probe fetched and handed to the helper, when it fetches; `None` leaves
     /// `Configuration` to the helper's report alone.
     pub fn of(status: &Status, previous: Option<&Status>, delivery: Option<&Delivery>) -> Readings {
-        let configuration = configuration_reading(status, delivery);
+        Readings::on(&LINUX, status, previous, delivery)
+    }
+
+    /// [`Readings::of`] on the host `names` names.
+    pub fn on(
+        names: &HostNames,
+        status: &Status,
+        previous: Option<&Status>,
+        delivery: Option<&Delivery>,
+    ) -> Readings {
+        let configuration = configuration_reading_on(names, status, delivery);
         Readings {
             running: status.vector.running,
             undelivered_bytes: saturated(status.lag.undelivered_bytes),
@@ -298,6 +396,7 @@ impl Readings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::UNIT as VECTOR_UNIT;
     use crate::status::{ConfigurationStatus, LagStatus, SourceState, SourceStatus, VectorStatus};
 
     fn status(errors: u64, complete: bool) -> Status {
@@ -346,6 +445,54 @@ mod tests {
         assert_eq!(source_status("ok"), SensorStatus::Ok);
         assert_eq!(source_status("line too long"), SensorStatus::Error);
         assert_eq!(Wanted::Nothing.version(), NOTHING);
+    }
+
+    /// Bot finding 2 on the step 2 PR: the texts name the host's own service and applier; the
+    /// Linux agent's stay what they were.
+    #[test]
+    fn the_texts_name_the_hosts_own_parts() {
+        assert_eq!(running_description(&LINUX), RUNNING_DESCRIPTION);
+        let windows = running_description(&WINDOWS);
+        assert!(windows.contains("`HsmVector`"), "{windows}");
+        assert!(!windows.contains("hsm-vector.service"), "{windows}");
+        let mut refused = status(1, true);
+        refused.handover = Some("unreadable".into());
+        let (text, _) = configuration_reading_on(&WINDOWS, &refused, None).unwrap();
+        assert_eq!(
+            text,
+            "rules-7 not fully applied: the HSM agent did not take it: unreadable"
+        );
+        let (text, _) = configuration_reading(&refused, None).unwrap();
+        assert!(text.contains(HELPER_UNIT), "{text}");
+        let (text, _) = configuration_reading_on(&WINDOWS, &status(1, false), None).unwrap();
+        assert_eq!(text, "rules-7 not fully applied: app.json refused");
+        for names in [LINUX, WINDOWS] {
+            let text = table(&names).to_string();
+            assert!(!text.contains(if names == LINUX { "HsmVector" } else { "hsm-" }));
+        }
+        assert!(table(&LINUX).to_string().contains(VECTOR_UNIT));
+    }
+
+    /// The Windows agent's sensor table, which its C++ checks its own against (step 4): written
+    /// here, `HSM_UPDATE_GOLDEN=1` rewrites it.
+    #[test]
+    fn the_windows_sensor_table_is_the_golden_file() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/contracts/product-logs/sensors.json");
+        let mut text = serde_json::to_string_pretty(&table(&WINDOWS)).unwrap();
+        text.push('\n');
+        if std::env::var_os("HSM_UPDATE_GOLDEN").is_some() {
+            std::fs::write(&path, &text).unwrap();
+        }
+        let on_disk = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+            .replace("\r\n", "\n");
+        assert_eq!(
+            on_disk,
+            text,
+            "{} is not the Windows sensor table: run the test with HSM_UPDATE_GOLDEN=1",
+            path.display()
+        );
     }
 
     #[test]
