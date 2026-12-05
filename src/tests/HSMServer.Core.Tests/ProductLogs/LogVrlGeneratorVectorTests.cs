@@ -215,6 +215,51 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
         [VectorFact]
+        public void JsonKeyMasking_CoversEverySpellingAndValueKind_InTheMessageAndInTheParsedFields()
+        {
+            var rules = new LogRuleSet(
+                [new LogMaskingRule { Id = "all", Kind = LogMaskingKind.JsonKeys, Keys = ["password"] }],
+                [
+                    new LogProductType
+                    {
+                        Name = "js",
+                        MaskingRules = [new LogMaskingRule { Id = "own", Kind = LogMaskingKind.JsonKeys, Keys = ["apiKey"] }],
+                        ParsingRules = [new LogParsingRule { Id = "json", Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json }] }],
+                    },
+                    new LogProductType
+                    {
+                        Name = "lf",
+                        ParsingRules = [new LogParsingRule { Id = "lf", Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Logfmt }] }],
+                    },
+                ]);
+
+            var router = Router();
+            var output = LogVrlGenerator.ClassOutput(router, "standard");
+
+            JsonObject Masked(string name, string message, string secret, params string[] conditions) =>
+                Test(name, Line("js", "app", "main", message), output,
+                    [$"!contains(string!(.message), {LogVrlGenerator.Str(secret)})", $"!contains(encode_json(.), {LogVrlGenerator.Str(secret)})",
+                     "!exists(.hsm_rule_failed)", "!exists(.hsm_masking_failed)", .. conditions]);
+
+            RunInVector(rules,
+                Masked("a key spelled with a \\u escape", """{"apiKey":"s-esc","level":"info"}""", "s-esc", ".apiKey == \"***\"", ".level == \"info\""),
+                Masked("a number", """{"password":12345,"level":"info"}""", "12345", ".password == \"***\""),
+                Masked("a boolean and null", """{"password":true,"apiKey":null}""", "true", ".password == \"***\"", ".apiKey == \"***\""),
+                Masked("another case", """{"APIKEY":"s-case"}""", "s-case", ".APIKEY == \"***\""),
+                Masked("an array", """{"password":["s-a1",{"x":"s-a2"}],"n":1}""", "s-a", ".password == \"***\"", ".n == 1"),
+                Masked("a nested object", """{"cfg":{"apiKey":"s-nest","port":1}}""", "s-nest", ".cfg.apiKey == \"***\"", ".cfg.port == 1"),
+                Masked("JSON inside a string", """{"inner":"{\"apiKey\":\"s-in\",\"n\":1}"}""", "s-in"),
+                Masked("JSON inside a string, with an escaped quote", """{"inner":"{\"apiKey\":\"a\\\"s-q\"}"}""", "s-q"),
+                Masked("JSON inside a string, pretty-printed", """{"inner":"{\n  \"password\": \"s-pp\"\n}"}""", "s-pp"),
+                Test("a value nested deeper than the masking reads is not stored: the line gets the marker",
+                    Line("js", "app", "main", """{"password":[[[["s-deep"]]]]}"""), output,
+                    ".message == \"[masking failed]\"", ".hsm_masking_failed == true", "!contains(encode_json(.), \"s-deep\")"),
+                Test("a parsed logfmt field named by a masking rule of all types is masked",
+                    Line("lf", "app", "main", "password=s-lf level=info"), output,
+                    ".password == \"***\"", ".level == \"info\""));
+        }
+
+        [VectorFact]
         public void ASecretReference_NeverReachesTheHost_AndTextNearOneStaysLiteral()
         {
             // Vector replaces SECRET[backend.key] in the configuration text with the host's secret, string literals

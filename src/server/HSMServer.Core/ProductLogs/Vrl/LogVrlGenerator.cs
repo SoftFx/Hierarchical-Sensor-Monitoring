@@ -75,8 +75,8 @@ namespace HSMServer.Core.ProductLogs.Vrl
     /// class into the metadata <c>%hsm_class</c>), and the class router, whose output per class feeds that class's sink.
     ///
     /// Masking comes first and nothing but the masking stage may take the source as its input: no buffer and no sink
-    /// sees a line before it is masked. A line the masking fails on (it cannot fail on a string message; a message that
-    /// is not a string is masked as its JSON text) leaves the masking remap by its <c>dropped</c> output into a second
+    /// sees a line before it is masked. A line the masking fails on (a message that is not a string is masked as its JSON
+    /// text; a JSON-key rule refuses a line whose masked key holds a value nested deeper than its patterns read) leaves the masking remap by its <c>dropped</c> output into a second
     /// component, which replaces the message with a fixed marker and sets the marker field: the raw text never goes on,
     /// and the line is not silently lost either: it is stored, so the failure is counted and seen. Parsing skips it.
     ///
@@ -161,12 +161,18 @@ namespace HSMServer.Core.ProductLogs.Vrl
 
             AppendTypeDispatch(vrl, typed, "  ", (type, indent) =>
             {
+                // The JSON keys the masking of all types and of this type name: a field a parser produces under one of
+                // them is masked too, whatever its value.
+                var keys = (rules.GlobalMasking ?? []).Concat(type.MaskingRules)
+                    .Where(r => r.Kind == LogMaskingKind.JsonKeys).SelectMany(r => r.Keys)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
                 foreach (var rule in type.ParsingRules)
                 {
                     vrl.AppendLine($"{indent}if {GlobMatch(AppExpression, rule.Application)} && {GlobMatch(LogExpression, rule.Log)} {{");
 
                     foreach (var step in rule.Steps)
-                        AppendStep(vrl, step, rule.Id ?? "", indent + "  ", options);
+                        AppendStep(vrl, step, rule.Id ?? "", keys, indent + "  ", options);
 
                     vrl.AppendLine($"{indent}}}");
                 }
@@ -317,10 +323,25 @@ namespace HSMServer.Core.ProductLogs.Vrl
 
         private static void AppendMasking(StringBuilder vrl, LogMaskingRule rule, string indent)
         {
+            if (rule.Kind == LogMaskingKind.JsonKeys)
+            {
+                // A key spelled with \u escapes is read as written: a message that has one and is JSON is masked in its
+                // canonical form (keys as plain text).
+                vrl.AppendLine($"{indent}if contains(msg, {Str("\\u")}) {{");
+                vrl.AppendLine($"{indent}  hsm_j, hsm_je = parse_json(msg)");
+                vrl.AppendLine($"{indent}  if hsm_je == null && (is_object(hsm_j) || is_array(hsm_j)) {{ msg = encode_json(hsm_j) }}");
+                vrl.AppendLine($"{indent}}}");
+
+                AppendJsonKeyMasking(vrl, "msg", rule.Keys, indent);
+
+                // A value nested deeper than the patterns read is not stored: the line goes to the masking-failed marker.
+                vrl.AppendLine($"{indent}if match(msg, {Regex(JsonKeyPatterns(rule.Keys).Residual)}) {{ abort }}");
+                return;
+            }
+
             var (pattern, replacement) = rule.Kind switch
             {
                 LogMaskingKind.FixTags => ($@"(^|[\x01|])({string.Join("|", rule.Tags)})=[^\x01|]*", "${1}${2}=***"),
-                LogMaskingKind.JsonKeys => ($@"(""(?i:{string.Join("|", rule.Keys.Select(EscapeRegexLiteral))})""\s*:\s*"")(?:[^""\\]|\\.)*("")", "${1}***${2}"),
                 LogMaskingKind.Regex => (rule.Pattern, rule.Replacement),
                 _ => throw new ArgumentOutOfRangeException(nameof(rule), $"Unknown masking kind {rule.Kind}"),
             };
@@ -328,7 +349,42 @@ namespace HSMServer.Core.ProductLogs.Vrl
             vrl.AppendLine($"{indent}msg = replace(msg, {Regex(pattern)}, {Str(replacement)})");
         }
 
-        private static void AppendStep(StringBuilder vrl, LogRuleStep step, string ruleId, string indent, LogVrlOptions options)
+        private static void AppendJsonKeyMasking(StringBuilder vrl, string variable, IEnumerable<string> keys, string indent)
+        {
+            var patterns = JsonKeyPatterns(keys);
+
+            vrl.AppendLine($"{indent}{variable} = replace({variable}, {Regex(patterns.Plain)}, {Str("${1}\"***\"")})");
+            vrl.AppendLine($"{indent}{variable} = replace({variable}, {Regex(patterns.Escaped)}, {Str("${1}\\\"***\\\"")})");
+        }
+
+        /// <summary>
+        /// The patterns that mask the value of a JSON key (any case) in JSON text: <c>Plain</c> for a key of the text
+        /// itself, <c>Escaped</c> for a key of JSON written inside a JSON string (<c>\"apiKey\":\"x\"</c>). A value is a
+        /// string, a number, <c>true</c>, <c>false</c>, <c>null</c>, or an array or object nested at most three deep; it
+        /// becomes <c>"***"</c>. <c>Residual</c> finds a masked key still followed by an array or object: one nested
+        /// deeper than the patterns read.
+        /// </summary>
+        internal static (string Plain, string Escaped, string Residual) JsonKeyPatterns(IEnumerable<string> keys)
+        {
+            var names = "(?i:" + string.Join("|", keys.Select(EscapeRegexLiteral)) + ")";
+
+            const string scalar = @"-?[0-9][0-9.eE+\-]*|true|false|null";
+            const string nested = @"[\[{](?:[^\[\]{}]|[\[{](?:[^\[\]{}]|[\[{][^\[\]{}]*[\]}])*[\]}])*[\]}]";
+            const string space = @"(?:\s|\\[nrt])*";
+
+            var plain = @"(""" + names + @"""\s*:\s*)(?:""(?:[^""\\]|\\.)*""|" + scalar + "|" + nested + ")";
+
+            // Inside a JSON string a quote of the inner text is \" and a quote of an inner string \\\"; an inner
+            // backslash is \\\\; other escapes are \\n (inner) or \n (outer).
+            var escapedString = @"\\""(?:[^""\\]|\\\\\\\\|\\\\\\""|\\\\[^""\\]|\\[^""\\])*\\""";
+            var escaped = @"(\\""" + names + @"\\""" + space + ":" + space + ")(?:" + escapedString + "|" + scalar + "|" + nested + ")";
+
+            var residual = @"\\?""" + names + @"\\?""" + space + ":" + space + @"[\[{]";
+
+            return (plain, escaped, residual);
+        }
+
+        private static void AppendStep(StringBuilder vrl, LogRuleStep step, string ruleId, IReadOnlyList<string> maskedKeys, string indent, LogVrlOptions options)
         {
             var fail = $"{Path(options.FailureField)} = {Str(ruleId)}";
 
@@ -367,7 +423,22 @@ namespace HSMServer.Core.ProductLogs.Vrl
                         // answer an object, and Vector refuses a fallback that cannot happen (E651).
                         vrl.AppendLine(step.Parser == LogParser.Json ? $"{indent}  hsm_o = object(hsm_p) ?? {{}}" : $"{indent}  hsm_o = hsm_p");
                         vrl.AppendLine($"{indent}  hsm_o = filter(hsm_o) -> |hsm_k, _hsm_v| {{ !includes([{reserved}], hsm_k) }}");
-                        vrl.AppendLine($"{indent}  . = merge(., hsm_o)");
+
+                        if (maskedKeys.Count > 0)
+                        {
+                            // The parsed fields are masked by key name too, at any depth and of any value: the masking
+                            // stage saw the text, where a key can hide (an escape, JSON inside a string, a logfmt pair).
+                            // Fields the patterns cannot mask are not merged: the rule fails on the line.
+                            vrl.AppendLine($"{indent}  hsm_mt = encode_json(hsm_o)");
+                            AppendJsonKeyMasking(vrl, "hsm_mt", maskedKeys, indent + "  ");
+                            vrl.AppendLine($"{indent}  hsm_m, hsm_me = parse_json(hsm_mt)");
+                            vrl.AppendLine($"{indent}  if hsm_me == null && is_object(hsm_m) && !match(hsm_mt, {Regex(JsonKeyPatterns(maskedKeys).Residual)}) {{");
+                            vrl.AppendLine($"{indent}    . = merge(., object(hsm_m) ?? {{}})");
+                            vrl.AppendLine($"{indent}  }} else {{ {fail} }}");
+                        }
+                        else
+                            vrl.AppendLine($"{indent}  . = merge(., hsm_o)");
+
                         vrl.AppendLine($"{indent}}} else {{ {fail} }}");
                     }
                     break;
