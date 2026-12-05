@@ -29,6 +29,10 @@ pub struct SurveyedFile {
     pub id: FileId,
     pub size: u64,
     pub modified: SystemTime,
+    /// The inode's change time (ctime: seconds, nanoseconds). Not an age — `modified` is — but
+    /// the one time a writer cannot set back: a rewrite in place to the same length with the
+    /// modification time restored still moves it.
+    pub changed: (i64, i64),
     /// The name is a symbolic link (Vector follows it; the agent never deletes through one).
     pub symlink: bool,
     pub links: u64,
@@ -223,6 +227,7 @@ fn survey_file(path: &Path, source: &FileSource) -> Result<Option<SurveyedFile>,
         modified: metadata
             .modified()
             .map_err(|error| format!("{}: no modification time: {error}", path.display()))?,
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
         symlink,
         links: metadata.nlink(),
         fingerprint,

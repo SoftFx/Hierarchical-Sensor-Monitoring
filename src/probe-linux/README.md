@@ -1028,9 +1028,14 @@ no child program, so it does not take this on. Capabilities: `CAP_DAC_READ_SEARC
   `O_WRONLY`/`O_RDWR`), the source's sink is the acknowledged files sink (http, acknowledgements on,
   memory buffer that blocks, `retry_strategy: all`; the source reads from the beginning, keeps its
   checkpoints, no `remove_after_secs`, `\n` lines), and no line reaches the source's
-  `max_line_bytes`. It then renames the file to a hidden name in the same folder that no source
-  pattern matches (`renameat2(RENAME_NOREPLACE)`), checks again for writers and that device, inode,
-  size and change time are the same, and unlinks it or renames it back; a hidden file left by a stop
+  `max_line_bytes`. Just before the rename it checks that device, inode, size, modification time
+  and ctime are still those of the survey; it then renames the file to a hidden name in the same
+  folder that no source pattern matches (`renameat2(RENAME_NOREPLACE)`), reads the ctime the rename
+  left, checks again for writers and that device, inode, size, modification time and that ctime
+  are unchanged, and unlinks it or renames it back. ctime is what catches a rewrite in place to the
+  same length with the modification time put back (`touch -d`); it is never used for the age. A
+  change in the same tick of the kernel's timestamp clock as the rename cannot be seen by ctime
+  (a few ms with coarse timestamps). A hidden file left by a stop
   is renamed back at start. Outside `/var/log/hsm` nothing is deleted unless the source says so.
   Symlinks, hard-linked files, gzip files, a source whose settings the agent does not recognise,
   and any doubt in the survey (an unreadable folder, a `/proc` scan error, an unreadable checkpoint)

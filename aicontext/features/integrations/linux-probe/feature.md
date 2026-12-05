@@ -374,7 +374,9 @@ regular file owned by root or `hsm-probe` with no group/other bits. Nothing writ
   all`; source `read_from: beginning`, no `ignore_checkpoints`/`remove_after_secs`/`encoding`, `\n`
   delimiter, a `data_dir`); no line of `max_line_bytes` or more (the policy's limit must equal the
   source's). Then `renameat2(RENAME_NOREPLACE)` to `.<name>.hsm-deleting[-n]` (a name no source
-  pattern matches), re-scan writers, compare dev/inode/size/mtime, unlink or rename back;
+  pattern matches), re-scan writers, compare dev/inode/size/mtime and ctime (the survey's ctime before the rename,
+  the rename's own ctime after it; ctime catches a same-length rewrite with mtime restored and is
+  never an age), unlink or rename back;
   `restore_hidden` at start. Outside `/var/log/hsm` only with `deleteOutsideRoot`. Symlinks, hard
   links, gzip, unknown settings and any survey doubt keep the files. Every 5 min.
 - `status` — `/run/hsm-linux-probe-logs/status.json` every 30 s: Vector running (active + metrics

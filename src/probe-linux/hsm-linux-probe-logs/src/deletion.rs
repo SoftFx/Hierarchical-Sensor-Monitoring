@@ -110,13 +110,19 @@ pub struct Deleter {
     pub root: PathBuf,
     /// `/proc`.
     pub proc_root: PathBuf,
-    /// Line scans already done: (file, size, change time) -> has a too long line.
-    scans: HashMap<(FileId, u64, SystemTime, u64), bool>,
+    /// Line scans already done: (file, size, modification time, ctime, limit) -> has a too long
+    /// line.
+    scans: HashMap<ScanKey, bool>,
 }
+
+type ScanKey = (FileId, u64, SystemTime, (i64, i64), u64);
 
 struct Candidate<'s> {
     file: &'s SurveyedFile,
     hidden: PathBuf,
+    /// The ctime the rename itself left (a rename moves ctime on Linux): the re-check before the
+    /// unlink must find it unchanged.
+    renamed_changed: (i64, i64),
 }
 
 impl Deleter {
@@ -197,8 +203,45 @@ impl Deleter {
                     .push((file.source.clone(), file.path.clone(), Kept::OpenForWriting));
                 continue;
             }
+            // Nothing changed since the survey, ctime included: the conditions above were
+            // decided on what the survey saw.
+            match unchanged_since_survey(&file.path, file) {
+                Ok(true) => {}
+                Ok(false) => {
+                    report.kept.push((
+                        file.source.clone(),
+                        file.path.clone(),
+                        Kept::ChangedDuringDelete,
+                    ));
+                    continue;
+                }
+                Err(message) => {
+                    report.kept.push((
+                        file.source.clone(),
+                        file.path.clone(),
+                        Kept::Error { message },
+                    ));
+                    continue;
+                }
+            }
             match hide(&file.path, &patterns) {
-                Ok(Some(hidden)) => renamed.push(Candidate { file, hidden }),
+                Ok(Some(hidden)) => match renamed_ctime(&hidden, file) {
+                    Ok(renamed_changed) => renamed.push(Candidate {
+                        file,
+                        hidden,
+                        renamed_changed,
+                    }),
+                    Err(message) => {
+                        let back = restore(&hidden, &file.path);
+                        report.kept.push((
+                            file.source.clone(),
+                            file.path.clone(),
+                            Kept::Error {
+                                message: format!("{message}{back}"),
+                            },
+                        ));
+                    }
+                },
                 Ok(None) => report.kept.push((
                     file.source.clone(),
                     file.path.clone(),
@@ -225,9 +268,8 @@ impl Deleter {
         for candidate in renamed {
             let file = candidate.file;
             let unchanged = match &second {
-                Ok(scan) => {
-                    same_file(&candidate.hidden, file).map(|same| same && !scan.holds(file.id))
-                }
+                Ok(scan) => same_file(&candidate.hidden, file, candidate.renamed_changed)
+                    .map(|same| same && !scan.holds(file.id)),
                 Err(error) => Err(error.clone()),
             };
             match unchanged {
@@ -334,7 +376,7 @@ impl Deleter {
 
     /// Scan the file through a descriptor that is checked to be the surveyed file.
     fn has_long_line(&mut self, file: &SurveyedFile, limit: u64) -> Result<bool, Kept> {
-        let key = (file.id, file.size, file.modified, limit);
+        let key = (file.id, file.size, file.modified, file.changed, limit);
         if let Some(found) = self.scans.get(&key) {
             return Ok(*found);
         }
@@ -348,7 +390,10 @@ impl Deleter {
         let metadata = handle.metadata().map_err(|error| Kept::Error {
             message: format!("cannot stat {}: {error}", file.path.display()),
         })?;
-        if (metadata.dev(), metadata.ino()) != file.id || metadata.size() != file.size {
+        if (metadata.dev(), metadata.ino()) != file.id
+            || metadata.size() != file.size
+            || (metadata.ctime(), metadata.ctime_nsec()) != file.changed
+        {
             return Err(Kept::ChangedDuringDelete);
         }
         let found =
@@ -497,14 +542,47 @@ fn original_name(hidden: &str) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
-/// The hidden name is still the surveyed file: the same device and inode, size and change time.
-fn same_file(hidden: &Path, file: &SurveyedFile) -> Result<bool, String> {
+/// The path is still the surveyed file, unchanged: the same device and inode, size,
+/// modification time and ctime.
+fn unchanged_since_survey(path: &Path, file: &SurveyedFile) -> Result<bool, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot stat {}: {error}", path.display()))?;
+    Ok(metadata.is_file()
+        && (metadata.dev(), metadata.ino()) == file.id
+        && metadata.size() == file.size
+        && metadata.modified().ok() == Some(file.modified)
+        && (metadata.ctime(), metadata.ctime_nsec()) == file.changed)
+}
+
+/// The ctime of the file under its hidden name, right after the rename (which set it).
+fn renamed_ctime(hidden: &Path, file: &SurveyedFile) -> Result<(i64, i64), String> {
+    let metadata = fs::symlink_metadata(hidden)
+        .map_err(|error| format!("cannot stat {}: {error}", hidden.display()))?;
+    if (metadata.dev(), metadata.ino()) != file.id {
+        return Err(format!(
+            "{} is not the file that was checked",
+            hidden.display()
+        ));
+    }
+    Ok((metadata.ctime(), metadata.ctime_nsec()))
+}
+
+/// The hidden name is still the surveyed file: the same device and inode, size and modification
+/// time, and the ctime the rename left. A change that lands in the same tick of the kernel's
+/// timestamp clock as the rename (a few milliseconds on a kernel with coarse timestamps) cannot
+/// be told from it by ctime; size, modification time and the writer scan still apply.
+fn same_file(
+    hidden: &Path,
+    file: &SurveyedFile,
+    renamed_changed: (i64, i64),
+) -> Result<bool, String> {
     let metadata = fs::symlink_metadata(hidden)
         .map_err(|error| format!("cannot stat {}: {error}", hidden.display()))?;
     Ok(metadata.is_file()
         && (metadata.dev(), metadata.ino()) == file.id
         && metadata.size() == file.size
-        && metadata.modified().ok() == Some(file.modified))
+        && metadata.modified().ok() == Some(file.modified)
+        && (metadata.ctime(), metadata.ctime_nsec()) == renamed_changed)
 }
 
 /// `renameat2(RENAME_NOREPLACE)`: never replaces an existing name.

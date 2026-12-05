@@ -7,7 +7,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -142,11 +142,17 @@ impl Host {
     }
 
     fn run_with(&mut self, hook: Option<AfterRename<'_>>) -> PassReport {
+        self.run_full(&mut || {}, hook)
+    }
+
+    /// `between` runs after the survey and before the deletion pass.
+    fn run_full(&mut self, between: &mut dyn FnMut(), hook: Option<AfterRename<'_>>) -> PassReport {
         self.write_checkpoints();
         let text = self.config.to_string();
         let topology = Topology::from_files([("app.json", text.as_str())]).unwrap();
         let sources = topology.file_sources();
         let survey = Survey::take(&sources);
+        between();
         let mut deleter = Deleter::new(&self.root, "/proc");
         deleter.run(&sources, &self.policies, &survey, SystemTime::now(), hook)
     }
@@ -160,6 +166,41 @@ impl Drop for Host {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Rewrite `path` in place with `content` of the same length, then put its modification time back
+/// with `touch -d`, as a tool that preserves timestamps would: only the inode's change time
+/// (ctime) shows the rewrite. Waits first so the change lands on a later tick of the kernel's
+/// coarse timestamp clock than the last change.
+fn rewrite_keeping_mtime(path: &Path, content: &[u8]) {
+    let before = fs::metadata(path).unwrap();
+    assert_eq!(before.len(), content.len() as u64, "same length");
+    let modified = before
+        .modified()
+        .unwrap()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    thread::sleep(Duration::from_millis(30));
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .write_all(content)
+        .unwrap();
+    let stamp = format!("@{}.{:09}", modified.as_secs(), modified.subsec_nanos());
+    let touched = Command::new("touch")
+        .args(["-d", &stamp])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(touched.success());
+    let after = fs::metadata(path).unwrap();
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    assert_eq!(after.len(), before.len());
+    assert_ne!(
+        (after.ctime(), after.ctime_nsec()),
+        (before.ctime(), before.ctime_nsec())
+    );
 }
 
 fn age_file(path: &Path, age: Duration) {
@@ -467,6 +508,47 @@ fn the_re_check_compares_size_and_change_time_separately() {
         "{report:#?}"
     );
     assert!(appended.exists() && rewritten.exists());
+}
+
+/// A rewrite in place to the same length with the modification time put back (`touch -d`) shows
+/// only in ctime: since the survey (checked before the rename), and after the rename (checked
+/// against the ctime the rename itself left). The age is never taken from ctime: both files are
+/// as old as their modification time says.
+#[test]
+fn a_rewrite_in_place_with_the_modification_time_put_back_keeps_the_file() {
+    let mut host = Host::new();
+    let before = host.file(&host.app("before.log"), b"header\nold body\n", 2 * DAY);
+    let during = host.file(&host.app("during.log"), b"banner\nold body\n", 2 * DAY);
+    host.delivered(&before);
+    host.delivered(&during);
+    let before_path = before.clone();
+    let mut between = || rewrite_keeping_mtime(&before_path, b"header\nnew body\n");
+    let mut hook = |original: &Path, hidden: &Path| {
+        if original.ends_with("during.log") {
+            rewrite_keeping_mtime(hidden, b"banner\nnew body\n");
+        }
+    };
+    let report = host.run_full(&mut between, Some(&mut hook));
+    assert_eq!(
+        kept(&report, &before),
+        Some(Kept::ChangedDuringDelete),
+        "{report:#?}"
+    );
+    assert_eq!(
+        kept(&report, &during),
+        Some(Kept::ChangedDuringDelete),
+        "{report:#?}"
+    );
+    assert_eq!(fs::read(&before).unwrap(), b"header\nnew body\n");
+    assert_eq!(fs::read(&during).unwrap(), b"banner\nnew body\n");
+
+    // Untouched, the same two files go: a fresh ctime alone (the rename's, a chmod's) does not
+    // make a file young.
+    let mut host = Host::new();
+    let old = host.file(&host.app("old.log"), b"header\nbody\n", 2 * DAY);
+    host.delivered(&old);
+    let report = host.run();
+    assert!(deleted(&report, &old), "{report:#?}");
 }
 
 /// Another file put in place of the hidden one, of the same size and change time, is not the
