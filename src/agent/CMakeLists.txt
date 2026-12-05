@@ -223,6 +223,11 @@ if(HSM_AGENT_BUILD_TESTS)
             set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
 
+        # The driver of tests/product_logs_smoke.ps1 (not a test itself, not shipped).
+        add_executable(hsm_agent_vector_smoke_tool tests/vector_smoke_tool.cpp)
+        target_link_libraries(hsm_agent_vector_smoke_tool PRIVATE hsm_agent_vector)
+        hsm_agent_set_warnings(hsm_agent_vector_smoke_tool)
+
         set(_hsm_vector_env "HSM_VECTOR_BIN=${HSM_VECTOR_BIN}")
         if(HSM_VECTOR_REQUIRED)
             list(APPEND _hsm_vector_env "HSM_VECTOR_REQUIRED=1")
