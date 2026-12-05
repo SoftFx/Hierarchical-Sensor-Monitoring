@@ -1,6 +1,6 @@
 # Feature: HSM Agent (Windows service)
 
-> Owner: agent | Last reviewed: 2026-11-11 | Canonical: yes
+> Owner: agent | Last reviewed: 2026-12-05 | Canonical: yes
 > Scope: The standalone **HSM Agent** product (`src/agent/`) — an always-on Windows service that hosts the native collector and streams this computer's metrics to an HSM server with zero client-side configuration. This feature owns the service host, config, and logging; it owns NO wire behavior (that all lives in `collector/` + `integrations/native-collector`).
 
 ---
@@ -351,6 +351,164 @@ entry) so `MainModule` is probed once per name rather than throwing every tick.
 Aggregating by exe name (not PID, not PDH `#n` suffix) keeps a stable sensor identity over time.
 **Out of scope:** browser tab/site attribution (needs browser-level instrumentation; tracked separately).
 
+## Product logs: the agent's Vector (#2040, part W1)
+
+Epic #2034, ADR-0026 points 11–18. The agent carries the Vector release pinned in `src/vector/vector.pin`
+(one pin for both agents; the Linux agent's side is `integrations/linux-probe/feature.md`) and installs it
+as a Windows service of its own. **Nothing configures or starts it yet**: the part that receives the host
+configuration from the server writes the configuration, switches the service to automatic start and
+starts it.
+
+**Packaging.** `src/agent/packaging/fetch-vector.ps1 <work-dir>` downloads
+`vector-<version>-x86_64-pc-windows-msvc.zip`, refuses any SHA-256 but the pinned one, checks that
+`vector.exe --version` reports the pinned version, and lays out `<work-dir>\vector-<version>\` — the folder
+the agent ships as `<agent dir>\vector\`: `bin\vector.exe` unmodified, `LICENSE.txt` (MPL-2.0),
+`LICENSE-3rdparty.csv`, `licenses\`, and a `NOTICE.txt` written by the script (unmodified build, the
+source tag `https://github.com/vectordotdev/vector/tree/v<version>`, the archive's SHA-256). The Windows
+archive has no NOTICE of its own (the Linux one has); its `config\` examples and README are not shipped.
+`agent-release.yml` publishes that folder as `hsm-agent-vector.zip` (+ `.sha256`) beside `hsm-agent.exe`;
+`agent-windows-build.yml` puts it into the bundle artifact as `vector\`. **Not yet:** the server's
+per-product zip (`AgentInstallerBundle`) and `server-build.yml` staging do not carry `vector\` — that is a
+server-side follow-up once an agent release with the asset exists; the generated install script already
+handles the folder.
+
+**Layout** — apart from any Vector installed by other means (Vector's own `vector service install` uses
+the service name `vector`; the MSI `C:\Program Files\Vector`):
+
+| What | Where |
+|---|---|
+| binary + licences | `<agent dir>\vector\` (`%ProgramFiles%\HSM Agent\vector\`) |
+| service | `HsmVector`, LocalSystem, own process, **manual start**, restart on failure after 5 s / 5 s / 60 s (count reset after a day; a non-zero exit counts) |
+| command line | `"<agent dir>\vector\bin\vector.exe" --config-dir "%ProgramData%\HSM\vector\config" --watch-config --threads 2` (never `--dangerously-allow-env-var-interpolation`) |
+| state | `%ProgramData%\HSM\vector\` (the configuration Vector runs as LocalSystem and the store's write logins live there): `%ProgramData%\HSM` and the folder are owned by Administrators with a protected SYSTEM + Administrators DACL, everything inside owned by Administrators with only the ACEs it inherits (see **State directory** below) |
+| configuration | `%ProgramData%\HSM\vector\config\` (written by the agent only, a later part) |
+| data | `%ProgramData%\HSM\vector\data\` (read positions, buffers; the base configuration, a later part, sets `data_dir` to it) |
+
+
+**Why manual start and not automatic (deviation from ADR-0026 point 18's "auto start"):** with an empty
+configuration directory Vector exits at once; an automatic service would fail and be restarted on every
+boot. The Linux unit is installed disabled for the same reason. An update restores whatever start type the
+service had.
+
+**Lifecycle** (`src/service/vector_service.cpp`; the SCM behind `vector::ServiceManager`):
+
+- Every `--install` first undoes a swap interrupted earlier (no `<agent dir>\vector\`, a `vector.old`
+  beside it), before it looks for Vector in the bundle or beside the exe.
+- A new service (`--install --vector-from <bundle>\vector`, which the install script passes when the
+  bundle has `vector\bin\vector.exe`; without `--vector-from`, for a Vector already beside the exe) is
+  registered after the state directory is secured and the folder copied; it is not started.
+- An existing service is **suspended for the whole step**, with or without `--vector-from`:
+  - first its start type and whether it was running are saved with the service (a REG_DWORD
+    `HsmAgentUpdateSuspension` under its registry key, deleted with the service), then it is **disabled
+    and its failure actions cleared** (a Vector that exits non-zero after its drain counts as a failure,
+    and the SCM would otherwise restart whatever binary is in place in the middle of the swap), and
+    stopped if running (`StopAndWait`: pending states and "cannot accept control" (1061) are waited out;
+    every process the service runs in is awaited, and one that cannot be opened for waiting is polled
+    for until it is gone, its still being there at the deadline an error naming why it could not be
+    opened);
+  - then the state directory is secured, the bundle folder replaces `<agent dir>\vector\` (copied to
+    `vector.new`, swapped in via `vector.old`), the service is brought to the spec (failure actions
+    back), the saved start type restored, and it is started if it was running **or its start type is
+    automatic** (an automatic service found stopped is waiting out a failure-restart delay), but never
+    when the saved start type is disabled (an administrator's choice, and the SCM refuses the start);
+  - the record is deleted once all that succeeded. An update killed half-way leaves the service
+    disabled and the record in place: the next `--install` finds the record and restores what it says,
+    not the disabled state it sees.
+  - A step that fails after the suspension restores failure actions, start type and running state (with
+    the binary then in place) and reports every failure; the record stays until a restore succeeds.
+  - A state directory that must not be used (see below) leaves the service **stopped and disabled**, and
+    the error says so: Vector is not started on a directory just declared unsafe. The install after the
+    administrator's fix restores it from the record.
+- `vector.old` is the only copy of the previous Vector during the swap: it is deleted only once `vector\`
+  is in place, and a failed move back is reported with where the previous copy is. The data and config
+  folders are never emptied. Without Vector in the bundle or beside the exe nothing is done.
+- **Exit codes** (`include/agent/exit_codes.hpp`): `--install` and `--uninstall` return 1 when the
+  agent's own service step fails, and **3** (`kExitVectorStepFailed`) when it succeeded and only the
+  Vector step failed. The install script (`install-hsmagent-service.cmd`, and the copy the server
+  generates, `AgentInstallerBundle.BuildInstallScript`) aborts on any other non-zero code, but on 3 it
+  still starts HSMAgent, then says the Vector step failed and exits 3: metrics do not stop because the
+  log shipper, not in use yet, could not be installed (a loose `%ProgramData%\HSM`, a handle held in a
+  state dir that must be rebuilt, a stop timeout).
+- `--uninstall` clears the failure actions of a running `HsmVector` before stopping it (so it is not
+  restarted if it exits non-zero), stops and deletes it, deletes the Vector folder the service was registered with
+  (`...\vector` of its quoted `...\vector\bin\vector.exe`; never the folder beside an exe run from an
+  agent bundle, and none when no service is registered), its `vector.old` and `vector.new` siblings, and
+  the config folder; it keeps the data folder (a reinstall does not re-send every file still on the
+  host); the agent's own service is removed even if the Vector step fails. The agent has no purge mode,
+  so the data folder stays until an administrator deletes `%ProgramData%\HSM\vector`.
+- Every SCM handle is opened with the rights its calls need (`vector::operation_access`); bringing the
+  service to the spec needs `SERVICE_START` besides `SERVICE_CHANGE_CONFIG`, because failure actions that
+  restart the service require it. The fake SCM of the unit tests refuses a call opened without the
+  documented rights.
+- `%ProgramData%` is the known folder (`SHGetKnownFolderPath(FOLDERID_ProgramData)`, `ProgramDataDir()`
+  in `paths.cpp`), not the `ProgramData` environment variable, which an elevated caller's environment
+  could point at a folder a user controls; the agent's own data dir (`%ProgramData%\HSM Agent`) uses it
+  too.
+- The manual update script (`update-hsmagent-service.cmd`) and self-update swap only `hsm-agent.exe`; a
+  new Vector arrives through the install script.
+
+**State directory** (`include/agent/vector_state_acl.hpp`, `HardenVectorState`, run by every
+`--install` before the config and data folders are created). Any user may create folders in
+`%ProgramData%`, and the configuration there is run by Vector as LocalSystem (a configuration can run
+commands), so:
+
+- `%ProgramData%\HSM` and `HSM\vector`, when missing, are created with their final security (owner
+  Administrators, protected DACL of SYSTEM + Administrators full control): there is no moment in which
+  another user can reach into them.
+- A reparse point (junction, symbolic link, mount point) at `HSM`, `HSM\vector` or anywhere inside it is
+  refused, and nothing is followed: every check and change goes through a handle on the entry itself
+  (`FILE_FLAG_OPEN_REPARSE_POINT`), and the DACLs are written with `SetKernelObjectSecurity`, which does
+  not walk the tree the way `SetNamedSecurityInfo` propagates. A file with more than one name (a hard
+  link) is refused too: securing it would change the security of its other names.
+- A pre-existing `HSM`, `HSM\vector` or entry inside it owned by anyone but SYSTEM or Administrators is
+  refused with its path and owner: a user created it and may have written a configuration; the
+  administrator inspects and deletes it. Content SYSTEM or an administrator wrote is kept (a user cannot
+  make Administrators the owner of a file), so the config folder is not emptied.
+- A pre-existing DACL that grants anyone else rights is judged by what a handle opened under it could
+  still do, because changing a DACL does not revoke a handle already open:
+  - `HSM` granting others any add, write, delete or security right is **refused** (delete it, keeping
+    `vector\data` if the read positions matter, and install again). It is not rebuilt: it is the parent
+    of whatever else lands under `HSM`.
+  - Inside, a folder that lets others only add entries or write attributes (what the default
+    `%ProgramData%` DACL hands Users on folders) makes the whole state directory be **rebuilt**: `vector`
+    is moved aside to `vector.untrusted[.N]`, a new `vector` created with its final security, every
+    folder created anew and every trusted file moved over through the handle it was checked by, so no
+    handle opened in an old folder reaches the new tree; the emptied old folders are removed, and what a
+    user added meanwhile stays behind in the old tree. NTFS does not rename a folder with anything open
+    inside it, so a handle a user holds inside the old tree stops the rebuild before anything changes:
+    refused, "close it (restart the machine if unsure) and install again" (fail closed; a user can
+    delay the install this way, not get into the new tree).
+  - A folder that lets others delete, rename or change security, or a file that lets them write its
+    content, is **refused**: a rebuild could not trust what it would move.
+- Then `HSM` and `HSM\vector` get owner Administrators and the protected DACL, and every entry inside
+  owner Administrators and only the inherited SYSTEM + Administrators ACEs (explicit ACEs are dropped).
+  A folder is secured before it is listed, so nothing is added to it unseen. Every DACL is marked
+  auto-inherited (`SE_DACL_AUTO_INHERITED`, set by a second `SetKernelObjectSecurity` with
+  `SE_DACL_AUTO_INHERIT_REQ`; creation and a plain set drop the mark): without it what is created later
+  (the install's `config` and `data`, Vector's own files) got the ACEs as explicit ones, not inherited,
+  as the first elevated smoke showed.
+- An entry that disappears while the tree is walked (deleted or renamed since it was listed, or with a
+  delete still pending: `STATUS_DELETE_PENDING`, which Win32 reports as access denied, is told apart
+  through `RtlGetLastNtStatus`) is skipped; any other failure to open one, a real access denial
+  included, is an error.
+
+
+**Fingerprint and checkpoints** (`include/agent/vector_fingerprint.hpp`, `vector_checkpoints.hpp`, the C++
+twin of `src/probe-linux/hsm-linux-probe-logs`): CRC-64/ECMA-182 of the first `lines` lines including the
+newline (a CRLF line keeps its CR), after `ignored_header_bytes`, within `max_line_bytes` (a full window
+without enough newlines is checksummed as it is); no fingerprint for a file under two bytes, a file shorter
+than its header, or a window that ends before the `lines`-th newline; a gzip file is `Compressed` and never
+deleted. `checkpoints.json` is read only as version `"1"` with `first_lines_checksum` /
+`first_line_checksum` / `dev_inode` fingerprints, checksums and positions as exact unsigned 64-bit
+integers (nlohmann/json; a negative, fractional or larger number is refused); anything else is an error and
+`CheckpointIndex::Read` fails as a whole, so the deletion rule (a later part) deletes nothing; a source
+folder that is a junction or other reparse point is skipped, not followed. Files are opened with
+`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (`SharedReadFile`), so an open log file can still
+be rotated or deleted and Vector can still rename `checkpoints.new.json` over `checkpoints.json`;
+`FingerprintHandle` fingerprints through a handle already open. The fingerprint reads in 8 KiB chunks and
+stops at the first `lines` newline(s) or the gzip magic, never more than `ignored_header_bytes +
+max_line_bytes`. The reader is not called by the agent yet.
+
 ## Logging
 
 `AgentRuntime` installs a fan-out `SetLogger`: the **rolling file** sink takes every line
@@ -415,6 +573,41 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   lane (`agent-release.yml`) runs the identical smoke step. The exe is also staged into the server
   image by `server-build.yml` (copied into `wwwroot/agent/` before publish) so the download serves a
   real bundle.
+- **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 51 cases): the
+  fingerprint and checkpoint cases of the Rust crate, plus reads that stop once decided, an open file
+  that can still be renamed, deleted and replaced the way Vector does (`FILE_SHARE_DELETE`), and a
+  junction among the sources that is not followed; the lifecycle against a fake SCM that enforces the
+  documented access rights and can "kill" the install after any call (fresh install registers without
+  starting; Reconfigure opens with `SERVICE_START`; an update saves the record, disables the service
+  and clears its failure actions before the stop, so nothing can start it during the swap, replaces
+  after the stop, then restores spec, start type and running state and deletes the record, keeping
+  config and data; a stopped manual service stays stopped, a stopped automatic one is started, a
+  running one an administrator disabled is stopped and stays disabled, not started; an
+  install killed after the disable is finished by the next one, which restores automatic and starts;
+  an unsafe state dir leaves the service stopped and disabled with the record kept; a failed stop or
+  reconfigure restores everything; an interrupted swap keeps `vector.old` and is undone even when the
+  bundle has no Vector; no Vector in the bundle is otherwise a no-op; uninstall removes all but data,
+  `vector.old` and `vector.new` included, twice, and deletes the folder the service ran from, never a
+  bundle's copy; the state dir comes from the known folder, not the environment); `StopAndWait`
+  against a fake port with a virtual clock (pending states and 1061 waited out; a process that cannot
+  be opened polled until gone, or reported with the open error); the state directory, run as the
+  default owner of the test process standing in for Administrators (a root owned by another account is refused; a junction
+  at the root, the state dir, `config` or deep in `data` is refused and its target untouched; an entry
+  owned by another account is refused; a hard-linked file is refused; add-only rights for others are
+  rebuilt into new folders with the files' identities kept, a handle on `vector` left on the old
+  object, a handle inside refusing with nothing changed; delete, security or file-write rights for
+  others, and any on `HSM`, are refused; an entry deleted or delete-pending mid-walk is skipped while a
+  real access denial is an error; what is created after a fresh, in-place or rebuilt hardening inherits
+  the ACEs and every DACL is marked auto-inherited; elevated only, skipped otherwise: owner and DACLs exactly as
+  described, explicit ACEs gone, a rebuild under Administrators). `vector_bundled_checkpoints_match_the_agent`
+  runs the real pinned `vector.exe` (`-DHSM_VECTOR_BIN=`) over plain, CRLF, duplicate-first-line,
+  too-short, `lines: 2`, header-skip and over-long files and requires every checkpoint to be one the
+  agent predicts, at the file's size; without the binary it is skipped, and the CI and release lanes set
+  `-DHSM_VECTOR_REQUIRED=ON` so a skip fails. With the newline dropped from the checksum it fails with 8
+  mismatches. `tests/vector_service_smoke.ps1` (CI and release, elevated runner only) registers the
+  service from the fetched folder, checks `sc qc` / `sc qfailure` / the owner and ACL of `HSM`, the state
+  dir, `config` and `data`, starts it with a minimal configuration, updates it while running (start type,
+  failure actions, the secured state dir and the deleted suspension record checked), and uninstalls it.
 - Live E2E mirrors the already-proven collector recipe (#1166): against a Dockerized
   `hsmonitoring/hierarchical_sensor_monitoring:latest`, the host sensors land in the tree under
   `<computer>/.computer/...` for the key's product. In HTTP mode `SentCount()` stays 0 (in-memory

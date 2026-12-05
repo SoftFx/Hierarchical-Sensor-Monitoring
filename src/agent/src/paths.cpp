@@ -1,4 +1,4 @@
-// _wgetenv is the simplest portable way to read %ProgramData%; the _s variant adds nothing here.
+// _wgetenv is the simplest portable way to read %ProgramFiles%; the _s variant adds nothing here.
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -16,13 +16,38 @@
 #endif
 #include <windows.h>
 
+#include <knownfolders.h>
+#include <shlobj.h>
+
 namespace hsm::agent
 {
+    namespace
+    {
+        std::wstring& ProgramDataOverride()
+        {
+            static std::wstring dir;
+            return dir;
+        }
+    } // namespace
+
+    void OverrideProgramDataDirForTests(const std::wstring& dir) { ProgramDataOverride() = dir; }
+
+    std::wstring ProgramDataDir()
+    {
+        if (!ProgramDataOverride().empty())
+            return ProgramDataOverride();
+        PWSTR known = nullptr;
+        std::wstring base = L"C:\\ProgramData";
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DEFAULT, nullptr, &known)) && known != nullptr &&
+            known[0] != L'\0')
+            base = known;
+        CoTaskMemFree(known);
+        return base;
+    }
+
     std::wstring ProgramDataAgentDir()
     {
-        const wchar_t* program_data = _wgetenv(L"ProgramData");
-        std::wstring base = (program_data != nullptr && program_data[0] != L'\0') ? program_data : L"C:\\ProgramData";
-        return base + L"\\HSM Agent";
+        return ProgramDataDir() + L"\\HSM Agent";
     }
 
     std::wstring DefaultConfigPath()

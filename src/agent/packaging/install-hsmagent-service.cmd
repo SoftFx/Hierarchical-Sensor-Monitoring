@@ -8,6 +8,7 @@ setlocal
 ::   update-hsmagent-service.cmd
 ::   uninstall-hsmagent-service.cmd
 ::   hsm-agent.exe                 <- built by cmake, gitignored
+::   vector\                       <- optional: fetch-vector.ps1 output (bin\vector.exe + licences)
 ::   config.json                   <- edit before first install if needed
 
 net session >nul 2>&1
@@ -78,13 +79,24 @@ if exist "%~dp0config.json" (
   )
 )
 
-"%INSTALL_DIR%\hsm-agent.exe" --install
-if %errorlevel% neq 0 (
+:: The agent's Vector (product logs, #2040): a bundle with a vector\ folder installs or updates it
+:: beside the agent (service HsmVector, not started until the server configures it). Exit code 3 means
+:: the agent's service is installed and only the Vector step failed: HSMAgent is started all the same
+:: (metrics do not wait for the log shipper), and the script ends with code 3 after saying so.
+set "VECTOR_FROM="
+if exist "%~dp0vector\bin\vector.exe" set VECTOR_FROM=--vector-from "%~dp0vector"
+"%INSTALL_DIR%\hsm-agent.exe" --install %VECTOR_FROM%
+set "INSTALL_RC=%errorlevel%"
+if %INSTALL_RC% neq 0 if %INSTALL_RC% neq 3 (
   echo HSM Agent --install failed. & pause & exit /b 1
 )
 sc start HSMAgent
 if %errorlevel% neq 0 (
   echo HSM Agent failed to start. & pause & exit /b 1
+)
+if %INSTALL_RC% equ 3 (
+  echo HSM Agent installed and started, but installing its Vector failed ^(see the error above^); run this script again once it is fixed.
+  pause & exit /b 3
 )
 echo HSM Agent installed and started.
 pause
