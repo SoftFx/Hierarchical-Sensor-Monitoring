@@ -184,11 +184,18 @@ impl Journal {
         self.unreadable.as_deref()
     }
 
+    /// Durable before it returns: the file and its folder are synced (`write_private`), and so is
+    /// the folder after the file is removed.
     fn save(&self) -> io::Result<()> {
         if self.entries.is_empty() {
-            return match fs::remove_file(&self.path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
+            match fs::remove_file(&self.path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+                Ok(()) => {}
+            }
+            return match self.path.parent() {
+                Some(folder) => fs::File::open(folder)?.sync_all(),
+                None => Ok(()),
             };
         }
         let text = serde_json::to_vec_pretty(&self.entries).map_err(io::Error::other)?;
@@ -234,6 +241,9 @@ pub struct Deleter {
     why_hidden: HashMap<(PathBuf, String), String>,
     /// What this pass put back, for [`PassReport::notes`].
     notes: Vec<String>,
+    /// Syncs a log folder after a rename or an unlink in it, before the journal forgets the file:
+    /// [`Folder::sync`]; tests make it fail.
+    sync: fn(&Folder) -> io::Result<()>,
     /// Line scans already done: (file, size, modification time, ctime, limit) -> has a too long
     /// line.
     scans: HashMap<ScanKey, bool>,
@@ -249,6 +259,9 @@ enum Back {
     NotTheFile,
     /// It stays hidden, for this reason.
     Failed(String),
+    /// Renamed out of its hidden name, but the folder could not be synced, so a power loss could
+    /// undo the rename: it stays journaled, for this reason, like [`Back::Failed`].
+    Unsynced(String),
 }
 
 type ScanKey = (FileId, u64, SystemTime, (i64, i64), u64);
@@ -312,6 +325,7 @@ impl Deleter {
             journal: Journal::load(journal.into()),
             why_hidden: HashMap::new(),
             notes: Vec::new(),
+            sync: Folder::sync,
             scans: HashMap::new(),
         }
     }
@@ -381,11 +395,12 @@ impl Deleter {
             let back = match self.policy.deletion_root_of(&entry.folder) {
                 None => Back::Failed("its folder is outside the policy's deletion roots".into()),
                 Some(root) => match Folder::open_beneath(root, &entry.folder) {
-                    Ok(folder) => put_back(&folder, &entry, sources),
+                    Ok(folder) => put_back(&folder, &entry, sources, self.sync),
                     Err(error) => Back::Failed(error),
                 },
             };
-            if matches!(back, Back::To(_)) {
+            // Moved, durably or not: this pass's survey did not see it.
+            if matches!(back, Back::To(_) | Back::Unsynced(_)) {
                 restored += 1;
             }
             // A failure stays in the journal and in `why_hidden`, for the report.
@@ -405,7 +420,7 @@ impl Deleter {
         let key = (entry.folder.clone(), entry.hidden.clone());
         let hidden = entry.folder.join(&entry.hidden);
         let note = match back {
-            Back::Failed(why) => {
+            Back::Failed(why) | Back::Unsynced(why) => {
                 self.why_hidden.insert(key, why.clone());
                 return Err(why);
             }
@@ -575,11 +590,9 @@ impl Deleter {
                 Ok(scan) => same_file(&candidate).map(|same| same && !scan.holds(file.id)),
                 Err(error) => Err(error.clone()),
             };
-            let hidden = OsStr::new(&candidate.hidden);
             match unchanged {
-                Ok(true) => match candidate.folder.unlink(hidden) {
-                    Ok(()) => {
-                        let forgot = self.forget(&candidate);
+                Ok(true) => match self.unlink_hidden(&candidate.folder, &candidate.entry()) {
+                    Ok(forgot) => {
                         report
                             .deleted
                             .push((file.source.clone(), file.path.clone()));
@@ -744,8 +757,8 @@ impl Deleter {
     /// tries again.
     fn restore(&mut self, candidate: &Candidate<'_>, sources: &[FileSource]) -> String {
         let entry = candidate.entry();
-        let back = put_back(&candidate.folder, &entry, sources);
-        let failed = matches!(back, Back::Failed(_));
+        let back = put_back(&candidate.folder, &entry, sources, self.sync);
+        let failed = matches!(back, Back::Failed(_) | Back::Unsynced(_));
         match self.settle(&entry, back, false) {
             Ok(()) => String::new(),
             Err(why) if failed => format!(
@@ -756,10 +769,33 @@ impl Deleter {
         }
     }
 
-    fn forget(&mut self, candidate: &Candidate<'_>) -> Result<(), String> {
-        self.journal
-            .remove(&candidate.folder.path, &candidate.hidden)
-            .map_err(|error| format!("cannot update {}: {error}", self.journal.path.display()))
+    /// Unlink the hidden file of `entry`, then sync its folder, and only then take the entry out
+    /// of the journal: an unlink lost to a power loss leaves the file hidden, and the journal must
+    /// still name it. `Err` when the unlink failed (the file is still hidden); `Ok(Err)` when it
+    /// is unlinked but the folder could not be synced (the entry stays; a later pass finds the
+    /// name gone and drops it once the folder syncs) or the journal not rewritten.
+    fn unlink_hidden(
+        &mut self,
+        folder: &Folder,
+        entry: &JournalEntry,
+    ) -> io::Result<Result<(), String>> {
+        folder.unlink(OsStr::new(&entry.hidden))?;
+        if let Err(error) = (self.sync)(folder) {
+            let why = format!(
+                "unlinked, but {} could not be synced: {error}",
+                folder.path.display()
+            );
+            self.why_hidden
+                .insert((entry.folder.clone(), entry.hidden.clone()), why.clone());
+            return Ok(Err(format!(
+                "{}: {why}; the journal keeps it",
+                entry.folder.join(&entry.hidden).display()
+            )));
+        }
+        Ok(self
+            .journal
+            .remove(&entry.folder, &entry.hidden)
+            .map_err(|error| format!("cannot update {}: {error}", self.journal.path.display())))
     }
 
     fn check(
@@ -907,11 +943,29 @@ fn same_file(candidate: &Candidate<'_>) -> Result<bool, String> {
 
 /// Put the file `entry` hid back in `folder` (opened beneath its deletion root): under its own name
 /// if that is free, else under the first free name of [`readable_names`]. Nothing is replaced, and
-/// a hidden name that is no longer the hidden file is left alone.
-fn put_back(folder: &Folder, entry: &JournalEntry, sources: &[FileSource]) -> Back {
+/// a hidden name that is no longer the hidden file is left alone. After a rename, and before a
+/// name found gone is given up, the folder is synced (`sync`): the journal forgets the file only
+/// once where it is cannot be undone by a power loss; a sync that fails keeps it journaled.
+fn put_back(
+    folder: &Folder,
+    entry: &JournalEntry,
+    sources: &[FileSource],
+    sync: fn(&Folder) -> io::Result<()>,
+) -> Back {
+    let synced = |back: Back| match sync(folder) {
+        Ok(()) => back,
+        Err(error) => match back {
+            Back::To(name) => Back::Unsynced(format!(
+                "put back as {name}, but the folder could not be synced: {error}"
+            )),
+            _ => Back::Failed(format!(
+                "its hidden name is gone, but the folder could not be synced: {error}"
+            )),
+        },
+    };
     let hidden = OsStr::new(&entry.hidden);
     match folder.stat(hidden) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Back::Missing,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return synced(Back::Missing),
         Err(error) => return Back::Failed(format!("cannot stat it: {error}")),
         Ok(stat) if !is_regular(&stat) || file_id(&stat) != (entry.dev, entry.ino) => {
             return Back::NotTheFile
@@ -919,7 +973,7 @@ fn put_back(folder: &Folder, entry: &JournalEntry, sources: &[FileSource]) -> Ba
         Ok(_) => {}
     }
     match folder.rename_noreplace(hidden, OsStr::new(&entry.original)) {
-        Ok(()) => return Back::To(entry.original.clone()),
+        Ok(()) => return synced(Back::To(entry.original.clone())),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => {
             return Back::Failed(format!(
@@ -931,7 +985,7 @@ fn put_back(folder: &Folder, entry: &JournalEntry, sources: &[FileSource]) -> Ba
     let names = readable_names(&folder.path, &entry.original, sources);
     for name in &names {
         match folder.rename_noreplace(hidden, OsStr::new(name)) {
-            Ok(()) => return Back::To(name.clone()),
+            Ok(()) => return synced(Back::To(name.clone())),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Back::Failed(format!("cannot rename it to {name}: {error}")),
         }
@@ -1165,6 +1219,65 @@ mod tests {
         assert!(broken.hide(&folder, "a.log", (0, 0), "app", &[]).is_err());
         assert!(app.join("a.log").exists());
         assert_eq!(fs::read(&journal).unwrap(), b"[");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn no_sync(_: &Folder) -> io::Result<()> {
+        Err(io::Error::other("sync refused by the test"))
+    }
+
+    /// A rename back or an unlink is followed by a sync of its folder before the journal forgets
+    /// the file: when the sync fails the entry stays, and a later pass that finds the hidden name
+    /// gone drops it only once the folder syncs.
+    #[test]
+    fn the_journal_forgets_a_file_only_after_its_folder_synced() {
+        let dir = scratch("sync");
+        let app = dir.join("app");
+        fs::create_dir_all(&app).unwrap();
+        let hidden_file = |hidden: &str, original: &str| {
+            let path = app.join(hidden);
+            fs::write(&path, b"x\n").unwrap();
+            let metadata = fs::metadata(&path).unwrap();
+            JournalEntry {
+                folder: app.clone(),
+                hidden: hidden.into(),
+                original: original.into(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                source: Some("app".into()),
+            }
+        };
+        let journal = dir.join(JOURNAL_FILE);
+        // Put back, folder not synced: the entry stays, and the pass counts it as put back.
+        let a = hidden_file(".a.log.hsm-deleting", "a.log");
+        fs::write(&journal, serde_json::to_vec(&vec![a.clone()]).unwrap()).unwrap();
+        let mut recovering = deleter(&dir);
+        recovering.sync = no_sync;
+        assert_eq!(recovering.recover(&[]), 1);
+        assert!(app.join("a.log").exists());
+        assert_eq!(on_disk(&journal), vec![a.clone()]);
+        let mut report = PassReport::default();
+        recovering.report_hidden(&mut report, &[]);
+        assert!(
+            report.hidden[0].contains("could not be synced"),
+            "{report:?}"
+        );
+        // Unlinked, folder not synced: the entry stays too.
+        let folder = Folder::open_beneath(&dir, &app).unwrap();
+        let b = hidden_file(".b.log.hsm-deleting", "b.log");
+        recovering.journal.add(b.clone()).unwrap();
+        let unlinked = recovering.unlink_hidden(&folder, &b).unwrap();
+        assert!(unlinked.is_err());
+        assert!(!app.join(".b.log.hsm-deleting").exists());
+        assert_eq!(on_disk(&journal), vec![a.clone(), b.clone()]);
+        // Both names gone, still no sync: kept.
+        assert_eq!(recovering.recover(&[]), 0);
+        assert_eq!(on_disk(&journal), vec![a, b]);
+        // Once the folder syncs, both leave the journal.
+        recovering.sync = Folder::sync;
+        assert_eq!(recovering.recover(&[]), 0);
+        assert!(!journal.exists(), "{:?}", recovering.notes);
+        assert!(app.join("a.log").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

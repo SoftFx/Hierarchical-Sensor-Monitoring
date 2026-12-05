@@ -188,6 +188,25 @@ impl Folder {
         // SAFETY: a valid descriptor and a NUL-terminated name.
         check(unsafe { libc::unlinkat(self.fd.as_raw_fd(), name.as_ptr(), 0) })
     }
+
+    /// `fsync` of the folder itself, so a rename or an unlink in it survives a power loss. The
+    /// `O_PATH` descriptor cannot be synced: the folder is opened for reading as `.` relative to
+    /// it, which is the same folder whatever its path has become.
+    pub fn sync(&self) -> io::Result<()> {
+        // SAFETY: a valid descriptor and a NUL-terminated name.
+        let fd = unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the kernel just returned this descriptor; nothing else owns it.
+        fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }).sync_all()
+    }
 }
 
 #[cfg(test)]
@@ -237,6 +256,8 @@ mod tests {
             .rename_noreplace(OsStr::new("a.log"), OsStr::new(".a.log.hidden"))
             .unwrap();
         folder.unlink(OsStr::new(".a.log.hidden")).unwrap();
+        // The opened folder can still be synced (through `.` of its own descriptor).
+        folder.sync().unwrap();
         assert_eq!(fs::read(outside.join("a.log")).unwrap(), b"outside\n");
         assert!(!root.join("moved/a.log").exists());
         assert!(folder.unlink(OsStr::new("../x")).is_err());

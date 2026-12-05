@@ -551,7 +551,12 @@ Modules:
   it stays journaled, the status carries a problem naming it, and its source (or the sources reading
   its name) shows `error` with the reason, every pass until it goes back. The helper logs what it
   put back. A journal that does not parse or cannot be read is never written over: nothing is
-  hidden or deleted (each surveyed file kept with the reason) until it can be read. Then
+  hidden or deleted (each surveyed file kept with the reason) until it can be read. *Durability*:
+  the journal is written and its folder synced before the hiding rename (and synced again when the
+  file is removed); after a rename back (to either name) or the unlink, the log folder is synced
+  (`fsync` of `.` opened from the folder's checked descriptor) before the entry leaves the journal,
+  so a power loss cannot leave a hidden file the journal forgot; a sync that fails keeps the entry,
+  and a later pass that finds the hidden name gone drops it once the folder syncs. Then
   `renameat2(RENAME_NOREPLACE)` to `.<name>.hsm-deleting[-n]` (a name no source
   pattern matches), re-scan writers, compare dev/inode/size/mtime and ctime (the survey's ctime before the rename,
   the rename's own ctime after it; ctime catches a same-length rewrite with mtime restored and is
