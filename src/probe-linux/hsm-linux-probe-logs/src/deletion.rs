@@ -4,7 +4,8 @@
 //! 1. Vector's read position for the file's fingerprint exists in exactly one source, the file's
 //!    own, and equals the file's size;
 //! 2. no other file the sources follow has the same fingerprint;
-//! 3. the file was last modified (mtime, not ctime) longer ago than the source's retention (and the policy's minimum);
+//! 3. the file was last modified (mtime, not ctime) longer ago than the source's retention (and
+//!    the policy's minimum);
 //! 4. no process holds the file open for writing ([`crate::writers`]);
 //! 5. every sink the source reaches is the files sink of point 7, written by the agent
 //!    ([`crate::topology`]);
@@ -845,8 +846,7 @@ impl Deleter {
             });
         }
         // Condition 3, on the modification time (mtime: a rename or chmod bumps ctime). One in the
-        // future is not old. Never less than the policy's
-        // minimum, whatever the source says.
+        // future is not old. Never less than the policy's minimum, whatever the source says.
         let retention =
             Duration::from_secs(policy.retention_secs.max(self.policy.min_retention_secs));
         match now.duration_since(file.modified) {

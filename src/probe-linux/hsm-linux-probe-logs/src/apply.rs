@@ -14,8 +14,9 @@
 //!    is tried away, each with `vector validate --no-environment --resolve-secrets` (without
 //!    `--resolve-secrets` a reference to a missing secret passes and then stops Vector), run as
 //!    its own user (`hsm-vector-validate`, never Vector's: the running Vector must not reach the
-//!    validate process through `/proc/<pid>/root`), with a timeout. A file that fails is refused and the last good one stays;
-//!    files that need one another are tried again until nothing changes. What validate printed is
+//!    validate process through `/proc/<pid>/root`), with a timeout. A file that fails is refused
+//!    and the last good one stays; files that need one another are tried again until nothing
+//!    changes. What validate printed is
 //!    never passed on: only its error lines, with quoted text removed and the logins redacted;
 //! 3. the logins, the base file and the accepted files are written into place atomically;
 //! 4. Vector's reload is confirmed from its metrics: `vector_reloaded_total` went up. A reload
