@@ -89,6 +89,11 @@ namespace HSMDataCollector.LargeFiles
             internal int NotHeld;
             internal int EndFaults;
 
+            // What the owner is told once the upload is no longer the current one (RunOne): a Stop the caller makes on
+            // hearing it does not cut a finished upload's connection.
+            internal LargeFileResult Result;
+            internal bool Stored;
+
             internal LargeFileWatch Watch => Work.Watch;
             internal bool IsHanded => Work.Handed != null;
             internal Routed Routed => Work.Routed;
@@ -169,6 +174,8 @@ namespace HSMDataCollector.LargeFiles
                 }
                 finally
                 {
+                    _timings.UploadEnding();
+
                     lock (_gate)
                     {
                         _currentCut = null;
@@ -181,6 +188,14 @@ namespace HSMDataCollector.LargeFiles
 
                     if (job.IsHanded)
                         job.StateLock?.Dispose();
+
+                    // Told only now: a caller that stops the collector on hearing it finds no upload to cut, and the file
+                    // connection is closed politely.
+                    if (job.Result != null)
+                        job.Work.Handed.Complete(job.Result);
+
+                    if (job.Stored)
+                        job.Watch.CountStored();
                 }
             }
         }
@@ -1257,7 +1272,7 @@ namespace HSMDataCollector.LargeFiles
                 Settle(job, new LargeFileResult(LargeFileOutcome.Stored, note, time, deleted));
             else
             {
-                job.Watch.CountStored();
+                job.Stored = true;
 
                 if (!deleted)
                     job.Work.Observation.KnownEntryConfirmed = true;
@@ -1270,10 +1285,13 @@ namespace HSMDataCollector.LargeFiles
                 return _handed.Contains(item);
         }
 
+        // The hand-over leaves the queue now; its result is given when the upload is no longer the current one (RunOne).
         private void Settle(Job job, LargeFileResult result)
         {
             Remove(job.Work.Handed);
-            job.Work.Handed.Complete(result);
+
+            if (job.Result == null)
+                job.Result = result;
         }
 
         private void Final(Job job, string reason)

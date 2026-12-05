@@ -126,6 +126,87 @@ namespace HSMDataCollector.Tests.LargeFiles
             }
         }
 
+        // A host that stops the collector as soon as it learns that a file is stored stops a collector whose upload is over:
+        // the file connection is closed politely (1000), not cut. The uploader holds at the end of each upload, while it is
+        // still the current one; when the news is out by then, the test stops there, as the quickest host would.
+        private static Thread StopIfToldDuringUpload(LargeFileHarness h, Func<bool> told, Action seen)
+        {
+            if (!told())
+                return null;
+
+            seen();
+
+            var stopping = new Thread(() => h.Service.Stop()) { IsBackground = true };
+            stopping.Start();
+
+            // Stop cuts under its lock before it waits for this thread.
+            LargeFileHarness.Until(() => h.Transport.FakeChannel.Aborts > 0, 5);
+            return stopping;
+        }
+
+        [Fact]
+        public void A_stop_on_the_result_of_a_hand_over_closes_the_file_connection_politely()
+        {
+            using (var h = new LargeFileHarness(Piece))
+            {
+                var path = h.WriteFile("a.dmp", Piece * 2);
+                var sent = new ManualResetEventSlim(false);
+                Task<LargeFileResult> task = null;
+                Thread stopping = null;
+                var seen = false;
+
+                h.Start();
+                h.Timings.UploadEndingHook = () =>
+                {
+                    sent.Wait(Wait);
+                    stopping = StopIfToldDuringUpload(h, () => task.IsCompleted, () => seen = true);
+                };
+
+                task = h.Service.Send("dumps", path, null, CancellationToken.None);
+                sent.Set();
+
+                Assert.True(task.Wait(Wait));
+                Assert.Equal(LargeFileOutcome.Stored, task.Result.Outcome);
+
+                h.Service.Stop();
+                stopping?.Join(Wait);
+
+                Assert.False(seen, "the result of the hand-over was out while its upload could still be cut");
+                Assert.Equal(0, h.Transport.FakeChannel.Aborts);
+                Assert.Equal(1, h.Transport.FakeChannel.Closes);
+            }
+        }
+
+        [Fact]
+        public void A_stop_on_a_stored_count_of_a_watch_closes_the_file_connection_politely()
+        {
+            using (var h = new LargeFileHarness(Piece))
+            {
+                h.WriteFile("a.dmp", Piece * 2);
+
+                h.Start();
+
+                Thread stopping = null;
+                var seen = false;
+                var watch = h.Service.Watch("dumps", h.Folder, "*.dmp", new LargeFileOptions { SettleTime = TimeSpan.FromSeconds(5) });
+
+                h.Timings.UploadEndingHook = () =>
+                {
+                    if (stopping == null)
+                        stopping = StopIfToldDuringUpload(h, () => watch.FilesStored > 0, () => seen = true);
+                };
+
+                Assert.True(h.AdvanceUntil(() => watch.FilesStored == 1, 30));
+
+                h.Service.Stop();
+                stopping?.Join(Wait);
+
+                Assert.False(seen, "the stored count of the watch was out while its upload could still be cut");
+                Assert.Equal(0, h.Transport.FakeChannel.Aborts);
+                Assert.Equal(1, h.Transport.FakeChannel.Closes);
+            }
+        }
+
         [Fact]
         public void The_same_file_handed_over_twice_while_pending_gets_the_same_task()
         {
