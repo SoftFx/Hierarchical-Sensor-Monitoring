@@ -11,7 +11,33 @@ namespace HSMServer.Core.Cache
     /// A value the server derives itself for a sensor of a user's product (#1847), with what the sensor is created with when
     /// its path is free: its description, its unit, and the name the journal gives the server's action.
     /// </summary>
-    public sealed record ServerSensorValue(SensorValueBase Value, string Description, Unit Unit, string Initiator);
+    public sealed record ServerSensorValue(SensorValueBase Value, string Description, Unit Unit, string Initiator)
+    {
+        /// <summary>What the sensor is created with beyond its description and unit; null: nothing (#2041).</summary>
+        public ServerSensorDefaults Defaults { get; init; }
+    }
+
+
+    /// <summary>
+    /// What a sensor the server posts itself is created with (#2041); applied at its creation only, never to a sensor that
+    /// exists (a user's change or removal stays).
+    /// <list type="bullet">
+    /// <item><see cref="DisableTtl"/>: the TTL inherited from the product is created switched off (silence alerts come
+    /// from the folder's alert templates, which still apply);</item>
+    /// <item><see cref="AlertTemplate"/>: the default alert "status changed to Error" with this template, sent where the
+    /// product's other alerts go, owned by the server until the user changes it, and journaled with the sensor;</item>
+    /// <item><see cref="Baseline"/>: a value added before the first one, so that a first value in Error is a change to
+    /// Error (a first value has no status to change from).</item>
+    /// </list>
+    /// </summary>
+    public sealed record ServerSensorDefaults
+    {
+        public bool DisableTtl { get; init; }
+
+        public string AlertTemplate { get; init; }
+
+        public SensorValueBase Baseline { get; init; }
+    }
 
 
     /// <summary>

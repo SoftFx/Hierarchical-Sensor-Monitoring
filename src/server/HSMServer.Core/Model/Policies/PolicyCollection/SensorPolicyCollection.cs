@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -52,6 +52,8 @@ namespace HSMServer.Core.Model.Policies
         internal abstract void AddDefault(DefaultAlertsOptions options);
 
         internal abstract Policy AddLargeFileAlert();
+
+        internal abstract Policy AddServerDefaultAlert(string template);
 
         /// <summary>The journal record of a policy added before its sensor existed, written once the sensor is stored.</summary>
         internal void JournalAddedPolicy(Policy policy, InitiatorInfo initiator) =>
@@ -601,6 +603,44 @@ namespace HSMServer.Core.Model.Policies
             return policy;
         }
 
+        // The default alert of a sensor the server posts itself (#2041): "status changed to Error" with the server's
+        // template, sent where the product's other alerts go. Added at the sensor's creation only, persisted through
+        // Uploaded and journaled by the caller once the sensor is stored, like the default alert of large files; the user
+        // may change or remove it, and nothing adds it again.
+        internal override Policy AddServerDefaultAlert(string template)
+        {
+            var policy = new PolicyType();
+
+            var update = new PolicyUpdate
+            {
+                Id = Guid.NewGuid(),
+                Status = SensorStatus.Ok,
+                Template = template,
+                Destination = new PolicyDestinationUpdate(PolicyDestinationMode.FromParent),
+                Conditions =
+                [
+                    new PolicyConditionUpdate(
+                        PolicyOperation.IsChangedToError,
+                        PolicyProperty.Status,
+                        new TargetValue(TargetType.LastValue, _sensor.Id.ToString())),
+                ],
+            };
+
+            if (!policy.TryUpdate(update, out _, _sensor))
+                return null;
+
+            AddPolicy(policy);
+
+            AlertChangeTable[policy.Id.ToString()].SetUpdate(ServerDefaultAlertOwner);
+            Uploaded?.Invoke(ActionType.Add, policy);
+
+            return policy;
+        }
+
+        internal const string ServerDefaultAlertOwnerInfo = "default alert of the server";
+
+        internal static InitiatorInfo ServerDefaultAlertOwner { get; } = InitiatorInfo.AsSystemInfo(ServerDefaultAlertOwnerInfo);
+
         internal const string LargeFileAlertOwnerInfo = "default alert of large files";
 
         /// <summary>
@@ -611,7 +651,7 @@ namespace HSMServer.Core.Model.Policies
 
         // The default alert of large files untouched since the server added it.
         private bool IsUntouchedLargeFileAlert(Guid policyId) =>
-            AlertChangeTable[policyId.ToString()].Initiator is { Type: InitiatorType.System, Info: LargeFileAlertOwnerInfo };
+            AlertChangeTable[policyId.ToString()].Initiator is { Type: InitiatorType.System, Info: LargeFileAlertOwnerInfo or ServerDefaultAlertOwnerInfo };
 
         public override IEnumerator<Policy> GetEnumerator() => _storage.Values.GetEnumerator();
     }

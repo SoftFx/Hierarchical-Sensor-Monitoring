@@ -44,6 +44,7 @@ namespace HSMServer.Core.Cache
                 }
 
                 var type = add.BaseValue.Type;
+                var created = false;
 
                 if (!TryGetSensorFromCache(request.ProductId, add.Path, out var sensor))
                 {
@@ -61,11 +62,15 @@ namespace HSMServer.Core.Cache
 
                             // Checked like a registration: a sensor whose row the store did not write is rolled back, not
                             // answered as created (its values would stay under an id gone at the next start).
-                            if (!TryAddSensorUnderLock(add, type, request.ProductId, DefaultAlertsOptions.None, checkStore: true, out sensor, out var error, out _, item))
+                            var options = item.Defaults?.DisableTtl == true ? DefaultAlertsOptions.DisableTtl : DefaultAlertsOptions.None;
+
+                            if (!TryAddSensorUnderLock(add, type, request.ProductId, options, checkStore: true, out sensor, out var error, out _, item))
                             {
                                 request.Response[add.Path] = string.IsNullOrEmpty(error) ? "The sensor could not be created." : error;
                                 continue;
                             }
+
+                            created = true;
                         }
                     }
                 }
@@ -80,6 +85,15 @@ namespace HSMServer.Core.Cache
                 {
                     request.Response[add.Path] = $"The path holds a {sensor.Type} sensor, the value is {type}; it is left as it is.";
                     continue;
+                }
+
+                // The baseline of a sensor just created (#2041): its first value then has a status to change from.
+                if (created && item.Defaults?.Baseline is { } baseline)
+                {
+                    var first = new AddSensorValueRequest(Guid.Empty, request.ProductId, item.Value.Path, baseline.Convert());
+
+                    if (first.BaseValue?.Type == type)
+                        AddValueToSensor(sensor, add.Path, first.BaseValue);
                 }
 
                 if (!AddValueToSensor(sensor, add.Path, add.BaseValue))
