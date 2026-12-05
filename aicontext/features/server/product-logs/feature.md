@@ -150,7 +150,7 @@ See `tests.md`.
 ## Known Issues / Limitations
 
 - The name field is written as `product` by the rules; the guard of the host configuration moves it to the store's name field where that differs.
-- No agent reads the `log-configuration` directive yet: the Linux agent takes it in step 5. Until then the configuration is fetched by nobody, and `logs/hosts` shows no host.
+- The Linux agent (probe, step 5 part L3) reads the directive and fetches the configuration; the Windows agent does not yet (part W2). The probe states `X-Agent-Version` to get directives at all, so it also receives `update-available:<v>` (computed against the Windows agent's staged build) and the `sensor-enable` / `sensor-disable` set; it ignores both. It sends `X-Agent-Platform: linux` and `?platform=linux` ahead of W2; a server before W2 ignores them.
 - The host's policy (`/etc/hsm-linux-probe/logs-policy.json`: `readRoots`, `journaldUnits`, `containers`, `sinkHosts`) is not seen by the server: it must cover what the product's sources name, or the helper refuses those sources (shown per source in the host's report, `Product logs/Sources/<id>`), and refuses everything when it does not allow the store's write host. The server checks everything else the helper checks.
 - A denied VRL function name followed by `(` is refused even inside a string or regex literal (`r'error log (\d+)'`): the helper's pattern does not tell a literal from code, and the server mirrors it, so such a rule makes `pipeline.json` refused on both sides. A rule can avoid it (`log:`, `log\s*\(`).
 - Deliveries are in memory: after a restart `logs/hosts` lists no key until the agents fetch again.

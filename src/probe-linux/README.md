@@ -1117,6 +1117,14 @@ defence is its input.
   name's folder beneath a read folder of the policy with `RESOLVE_NO_SYMLINKS`, takes the name only
   when it is a regular file there, opens it without following a link or blocking (a FIFO swapped in
   is never waited on), and reads only the regular file it looked at.
+- **Where the input comes from**: the probe, while `productLogs.enabled` is set. It tells the
+  server its version on every request (`X-Agent-Version`, which is what makes the server send it
+  directives) and, when the server's `log-configuration:<version>` names a version it has not
+  handed over, fetches `GET /api/agent/log-configuration` with its key, over the same address and
+  TLS settings as its data, and replaces the file atomically (0600, its own user). `none` hands over
+  an empty configuration, which stops Vector. A failed fetch (the server answered 503, no answer, a
+  body over 16 MiB or not a configuration) keeps the file in effect, is retried after 30 s up to
+  every 10 min, and shows in `…/Configuration`; so does a file the helper cannot read or refuses.
 - **Status**: `/run/hsm-linux-probe-logs/status.json` (`root:hsm-probe` 0640), which the probe posts
   when `productLogs.enabled` is set in its config:
 
@@ -1127,7 +1135,7 @@ defence is its input.
 | `…/Oldest undelivered` | Int, seconds | how long the oldest of them has waited; alert above 3600 s, hourly |
 | `…/Errors` | Int, per minute | component errors and failed or refused requests (each retry counts) |
 | `…/Discarded events` | Int, per minute | events Vector discarded |
-| `…/Configuration` | String | `<version> applied`, or Error with what was not applied |
+| `…/Configuration` | String | `<version> applied`, or Error with what was not applied: not fetched (and what is in effect), not taken by the helper, or refused in part |
 | `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `not applied`, `error`; the file or reason in the comment |
 
 A missing or stale status (older than 90 s) posts nothing, so `Vector running` turns to Timeout.
@@ -1137,10 +1145,11 @@ A missing or stale status (older than 90 s) posts nothing, so `Vector running` t
 ```
 src/probe-linux/
   hsm-collector-sys/   raw FFI declarations for the ABI subset the probe uses + the CMake build
-  hsm-collector/       safe RAII wrapper: Collector, typed sensor handles, alerts, log sink
+  hsm-collector/       safe RAII wrapper: Collector, typed sensor handles, alerts, log sink, directives,
+                       GETs on the server
   hsm-linux-probe/     the binary: config, logging, signals, lifecycle wiring, sensor registration
     src/probe_only/    probe-only sources (host.rs, disks/, docker/, top_cpu/, top_disk_io/, network/,
-                       product_logs.rs) and their threads
+                       product_logs.rs, log_configuration.rs) and their threads
     fixtures/docker/   Engine API captures from demo-server
   hsm-linux-probe-io/  the root helper of top disk I/O (#1547): reads /proc/<pid>/{stat,io,task/*/io,exe}, writes
                        the snapshot; its library (stat parser, scan, reaper walk, snapshot format,
