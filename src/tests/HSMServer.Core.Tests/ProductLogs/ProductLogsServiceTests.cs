@@ -895,6 +895,86 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === The names a reader reads through the read gate (#2039) ===
+
+        [Fact]
+        public async Task GetReadableNames_GivesTheOwnName_InTheProductsTenant_AlsoWithoutLogsInUse()
+        {
+            var service = CreateService();
+            var folder = Guid.NewGuid();
+            var a = await AddProductAsync(folder);
+
+            Assert.True(service.SetFolderTenant(folder, new LogTenant(3, 4), Admin).Success);
+
+            var names = service.GetReadableNames([a.Id]);
+
+            Assert.Equal([new LogTenant(3, 4)], names.Keys);
+            Assert.Equal([a.DisplayName], names[new LogTenant(3, 4)]);
+        }
+
+        [Fact]
+        public async Task GetReadableNames_GivesEveryNameInItsTenant_EachOnce_Ordered_AcrossProducts()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            var b = await AddProductAsync();
+            var legacy = Unique("zz-legacy");
+            var seven = Unique("aa-seven");
+
+            Assert.True(service.AddLogName(a.Id, legacy, null, Admin).Success);
+            Assert.True(service.AddLogName(a.Id, seven, new LogTenant(7, 0), Admin).Success);
+            Assert.True(service.AddLogName(b.Id, a.DisplayName + "-b", null, Admin).Success);
+
+            var names = service.GetReadableNames([a.Id, b.Id, a.Id]);
+
+            Assert.Equal([.. new[] { a.DisplayName, legacy, b.DisplayName, a.DisplayName + "-b" }.Order(StringComparer.Ordinal)], names[LogTenant.Default]);
+            Assert.Equal([seven], names[new LogTenant(7, 0)]);
+        }
+
+        [Fact]
+        public async Task GetReadableNames_GivesNothing_ForUnknownIds_AndDeletedProducts()
+        {
+            var service = CreateService();
+            var a = await AddProductWithLogsAsync(service);
+            var legacy = Unique("legacy");
+
+            Assert.True(service.AddLogName(a.Id, legacy, null, Admin).Success);
+
+            await RemoveAsync(a);
+
+            // The deleted product's names are orphaned: for administrators, never in a reader's filter.
+            Assert.Contains(service.GetLogNames(orphanedOnly: true), n => n.Name == legacy);
+            Assert.Empty(service.GetReadableNames([a.Id, Guid.NewGuid()]));
+        }
+
+        [Fact]
+        public async Task GetReadableNames_OfAProductWithAnUnreadableRow_IsItsOwnNameOnly()
+        {
+            var a = await AddProductAsync();
+            var legacy = Unique("legacy");
+
+            Assert.True(CreateService().AddLogName(a.Id, legacy, null, Admin).Success);
+            _database.UnreadableProductLogsKeys.Add("ProductLogs_" + a.Id);
+
+            var names = CreateService().GetReadableNames([a.Id]);
+
+            Assert.Equal([a.DisplayName], Assert.Single(names).Value);
+        }
+
+        [Fact]
+        public async Task GetReadableNames_AfterARename_KeepsTheOldName()
+        {
+            var service = CreateService();
+            var a = await AddProductWithLogsAsync(service);
+            var oldName = a.DisplayName;
+            var newName = Unique("renamed");
+
+            Assert.True((await RenameAsync(a, newName)).IsOk);
+
+            Assert.Equal([.. new[] { oldName, newName }.Order(StringComparer.Ordinal)], service.GetReadableNames([a.Id])[LogTenant.Default]);
+        }
+
+
         private ProductLogsService CreateService()
         {
             var service = new ProductLogsService(_database, _valuesCache, _journal.Object, new UnconfiguredLogStore());
