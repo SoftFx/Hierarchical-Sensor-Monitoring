@@ -151,6 +151,15 @@ pub struct RemapSpec {
     pub inputs: Vec<String>,
     /// VRL.
     pub source: String,
+    /// Vector's `drop_on_abort`, `drop_on_error` and `reroute_dropped`: a masking remap drops an
+    /// event its VRL aborted or failed on instead of passing it on unmasked, and with
+    /// `rerouteDropped` sends it to its `<id>.dropped` output, which later components may read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_on_abort: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_on_error: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reroute_dropped: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,7 +519,7 @@ impl FileSpec {
                 SourceSpec::DockerLogs(docker) => {
                     if docker.include_containers.is_empty() {
                         return Err(format!(
-                            "{what}: includeContainers is empty (every container is not shipped; containers of {} says which may be)",
+                            "{what}: includeContainers is empty (Vector would ship every container on the host; containers of {} says which may be shipped)",
                             crate::policy::DEFAULT_PATH
                         ));
                     }
@@ -632,11 +641,23 @@ impl FileSpec {
         let mut transforms = Map::new();
         for (id, transform) in &self.transforms {
             let table = match transform {
-                TransformSpec::Remap(remap) => json!({
-                    "type": "remap",
-                    "inputs": remap.inputs,
-                    "source": remap.source,
-                }),
+                TransformSpec::Remap(remap) => {
+                    let mut table = json!({
+                        "type": "remap",
+                        "inputs": remap.inputs,
+                        "source": remap.source,
+                    });
+                    for (key, value) in [
+                        ("drop_on_abort", remap.drop_on_abort),
+                        ("drop_on_error", remap.drop_on_error),
+                        ("reroute_dropped", remap.reroute_dropped),
+                    ] {
+                        if let Some(value) = value {
+                            table[key] = json!(value);
+                        }
+                    }
+                    table
+                }
                 TransformSpec::Route(route) => {
                     let mut table = json!({
                         "type": "route",
@@ -889,6 +910,34 @@ mod tests {
                 delete_outside_root: false,
             }]
         );
+    }
+
+    /// The masking remap of the server: a runtime error drops the line to `<id>.dropped` instead
+    /// of passing it on unmasked, and a later remap reads that output.
+    #[test]
+    fn a_remap_keeps_its_drop_options_and_its_dropped_output_is_an_input() {
+        let mut spec = standard();
+        spec["transforms"]["mask_app"]["dropOnError"] = json!(true);
+        spec["transforms"]["mask_app"]["rerouteDropped"] = json!(true);
+        spec["transforms"]["mask_failed"] = json!({
+            "type": "remap", "inputs": ["mask_app.dropped"], "source": ".message = \"masking failed\"",
+            "dropOnAbort": false
+        });
+        spec["transforms"]["route_app"]["inputs"] = json!(["mask_app", "mask_failed"]);
+        let text = render(&spec, &policy()).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let mask = &value["transforms"]["mask_app"];
+        assert_eq!(mask["drop_on_error"], json!(true));
+        assert_eq!(mask["reroute_dropped"], json!(true));
+        assert!(mask.get("drop_on_abort").is_none(), "{mask}");
+        let failed = &value["transforms"]["mask_failed"];
+        assert_eq!(failed["inputs"], json!(["mask_app.dropped"]));
+        assert_eq!(failed["drop_on_abort"], json!(false));
+        assert!(failed.get("drop_on_error").is_none() && failed.get("reroute_dropped").is_none());
+        check_rendered(&text, &policy()).unwrap();
+        // Not booleans: refused.
+        spec["transforms"]["mask_app"]["dropOnError"] = json!("yes");
+        assert!(render(&spec, &policy()).is_err());
     }
 
     type Change = Box<dyn Fn(&mut Value)>;

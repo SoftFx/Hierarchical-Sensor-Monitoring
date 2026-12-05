@@ -400,8 +400,11 @@ fn validate_refuses_bad_files_and_missing_logins_and_quotes_nothing() {
             "ctr": {"type": "docker_logs", "includeContainers": ["app-"], "includeLabels": ["a=b"], "includeImages": ["img"]}
         },
         "transforms": {
-            "mask": {"type": "remap", "inputs": ["web"], "source": ".message = redact(string!(.message), filters: [r'\\d{16}'])"},
-            "keep": {"type": "filter", "inputs": ["mask"], "condition": "exists(.message)"}
+            "mask": {"type": "remap", "inputs": ["web"], "source": ".message = redact(string!(.message), filters: [r'\\d{16}'])",
+                     "dropOnError": true, "dropOnAbort": true, "rerouteDropped": true},
+            "mask_failed": {"type": "remap", "inputs": ["mask.dropped"], "source": ".message = \"[masking failed]\"",
+                            "dropOnAbort": false},
+            "keep": {"type": "filter", "inputs": ["mask", "mask_failed"], "condition": "exists(.message)"}
         },
         "sinks": {
             "class_long": {
@@ -712,6 +715,138 @@ fn a_squatted_metrics_port_changes_nothing() {
     assert_eq!(report.vector, VectorOutcome::Reloaded, "{}", host.log());
     assert!(report.complete(), "{report:#?}");
     assert!(host.applier.metrics.scrape().unwrap().reloaded_total > before.reloaded_total);
+}
+
+/// The shared pipeline (step 3): one source file per source and one pipeline reading them all.
+/// A source whose VRL Vector refuses leaves the pipeline running on the others: it is tried again
+/// without that input, and the report says what was taken out.
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+fn a_source_vector_refuses_leaves_the_shared_pipeline_running() {
+    let mut host = Host::new("shared", Duration::from_secs(30));
+    let receiver = Receiver::start(&host.dir);
+    let source = |name: &str, vrl: &str| {
+        json!({
+            "sources": {format!("src-{name}"): {
+                "type": "file",
+                "include": [host.logs.join("app").join(format!("{name}*.log"))],
+                "maxLineBytes": LIMIT,
+                "retentionSecs": DAY.as_secs()
+            }},
+            "transforms": {format!("stamp-{name}"): {
+                "type": "remap", "inputs": [format!("src-{name}")], "source": vrl
+            }}
+        })
+    };
+    let mut pipeline = host.app_spec(&receiver.uri());
+    pipeline.as_object_mut().unwrap().remove("sources");
+    pipeline["transforms"]["mask"] = json!({
+        "type": "remap", "inputs": ["stamp-a", "stamp-b"], "source": ".message = string!(.message)",
+        "dropOnError": true, "rerouteDropped": true
+    });
+    pipeline["transforms"]["mask_failed"] = json!({
+        "type": "remap", "inputs": ["mask.dropped"], "source": ".message = \"[masking failed]\"",
+        "dropOnAbort": false
+    });
+    pipeline["transforms"]["route_app"]["inputs"] = json!(["mask", "mask_failed"]);
+    let configuration = host.configuration(
+        "v1",
+        vec![
+            ("a.json", source("a", ".a = 1")),
+            ("b.json", source("b", ".b = \"TOPSECRET\" +++ ((vrl")),
+            ("pipeline.json", pipeline),
+        ],
+    );
+    let report = host.apply(&configuration);
+    assert_eq!(
+        report.vector,
+        VectorOutcome::Started,
+        "{report:#?}\n{}",
+        host.log()
+    );
+    let FileOutcome::Refused { reason, .. } = &report.files["b.json"] else {
+        panic!("{report:#?}")
+    };
+    assert!(reason.contains("error[E"), "{reason}");
+    assert!(!reason.contains("TOPSECRET"), "{reason}");
+    for name in ["a.json", "pipeline.json"] {
+        assert!(
+            matches!(report.files[name], FileOutcome::Applied { .. }),
+            "{report:#?}"
+        );
+    }
+    assert_eq!(
+        report.pruned["pipeline.json"],
+        vec!["'mask' no longer reads 'stamp-b' (not in effect)"]
+    );
+    let text = fs::read_to_string(host.applier.layout.config_dir().join("pipeline.json")).unwrap();
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["transforms"]["mask"]["inputs"], json!(["stamp-a"]));
+    assert_eq!(value["transforms"]["mask"]["reroute_dropped"], json!(true));
+    assert!(host.applier.service.is_active().unwrap());
+}
+
+/// The golden host configuration of the server (#2038), as the helper renders it under a policy
+/// that allows it, is one Vector takes; without the file the test says so and passes.
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+fn the_servers_host_configuration_validates_in_vector() {
+    let path = std::env::var_os("HSM_HOST_CONFIGURATION_CONTRACT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../tests/contracts/product-logs/host-configuration.json")
+        });
+    let Ok(text) = fs::read_to_string(&path) else {
+        eprintln!(
+            "SKIPPED: no golden host configuration at {}",
+            path.display()
+        );
+        return;
+    };
+    let configuration = HostConfiguration::parse(&text).unwrap();
+    let host = Host::new("golden", Duration::from_secs(5));
+    let policy = Policy {
+        sink_hosts: vec!["logs.example.com".into()],
+        read_roots: vec!["/var/log/hsm".into(), "/var/log/gateway".into()],
+        journald_units: vec!["*.service".into()],
+        ..host.policy.clone()
+    };
+    let dir = host.dir.join("golden");
+    fs::create_dir_all(&dir).unwrap();
+    let secrets = dir.join("secrets.json");
+    fs::write(
+        &secrets,
+        serde_json::to_vec(&configuration.secrets.0).unwrap(),
+    )
+    .unwrap();
+    let base = dir.join("00-base.json");
+    fs::write(
+        &base,
+        hsm_linux_probe_logs::apply::base_file(&host.applier.layout, &secrets),
+    )
+    .unwrap();
+    let rendered: BTreeMap<String, String> = configuration
+        .files
+        .iter()
+        .filter_map(|file| {
+            let text = schema::render(&file.spec, &policy);
+            if let Err(reason) = &text {
+                eprintln!("refused by the helper: {}: {reason}", file.name);
+            }
+            Some((file.name.clone(), text.ok()?))
+        })
+        .collect();
+    let pruned = hsm_linux_probe_logs::prune::prune(&rendered);
+    let mut files = vec![base];
+    for (name, text) in &pruned.files {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        files.push(path);
+    }
+    validator()
+        .validate(&files)
+        .unwrap_or_else(|error| panic!("Vector refuses the golden configuration: {error}"));
 }
 
 #[test]

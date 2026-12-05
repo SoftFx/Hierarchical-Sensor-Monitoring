@@ -109,8 +109,8 @@ impl MetricsSource for FakeMetrics {
     }
 }
 
-/// Refuses a set that holds a file containing `INVALID`, a file `needs_<x>` without `<x>.json`,
-/// or a reference to a secret the staged secrets file lacks. Its message repeats every secret
+/// Refuses a set that holds an input naming no component, a file containing `INVALID`, a file
+/// `needs_<x>` without `<x>.json`, or a reference to a secret the staged secrets file lacks. Its message repeats every secret
 /// value, which the report must not. It records the name of every file it was shown.
 struct FakeValidator {
     calls: Rc<RefCell<usize>>,
@@ -130,6 +130,31 @@ impl Validator for FakeValidator {
             .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         self.seen.borrow_mut().extend(names.iter().cloned());
+        // Like Vector: every input names a component of the set (`<id>` or `<id>.<output>`).
+        let parsed: Vec<Value> = files
+            .iter()
+            .filter_map(|file| serde_json::from_str(&fs::read_to_string(file).ok()?).ok())
+            .collect();
+        let sections = ["sources", "transforms", "sinks"];
+        let ids: Vec<&String> = parsed
+            .iter()
+            .flat_map(|file| sections.iter().filter_map(|s| file.get(*s)?.as_object()))
+            .flat_map(|table| table.keys())
+            .collect();
+        for table in parsed
+            .iter()
+            .flat_map(|file| sections.iter().filter_map(|s| file.get(*s)?.as_object()))
+        {
+            for (id, component) in table {
+                for input in component["inputs"].as_array().into_iter().flatten() {
+                    let input = input.as_str().unwrap();
+                    let target = input.split('.').next().unwrap();
+                    if !ids.iter().any(|id| id.as_str() == target) {
+                        return Err(format!("input '{input}' of '{id}' does not exist"));
+                    }
+                }
+            }
+        }
         for file in &files[1..] {
             let text = fs::read_to_string(file).unwrap();
             let leak = secrets.values().cloned().collect::<Vec<_>>().join(",");
@@ -633,16 +658,233 @@ fn files_that_need_each_other_are_taken_together() {
         host.config_names(),
         vec!["00-base.json", "a.json", "b.json"]
     );
-    // b.json cannot go while a.json needs it.
+    // b.json cannot go while the a.json in effect needs it (its new version is refused).
     let report = host.apply(&configuration(
         "v2",
-        vec![file("a.json", "r1", remap("a", ".x = \"needs_b\""))],
+        vec![file("a.json", "r2", source("own", ".x = \"INVALID\""))],
     ));
+    assert!(
+        matches!(
+            report.files["a.json"],
+            FileOutcome::Refused { kept: Some(_), .. }
+        ),
+        "{report:#?}"
+    );
     assert!(
         matches!(report.files["b.json"], FileOutcome::RemovalRefused { .. }),
         "{report:#?}"
     );
     assert!(host.config("b.json").is_some());
+}
+
+/// A file source `src-<name>` under `/var/log/hsm/<name>` and its stamp remap `stamp-<name>`
+/// (VRL `vrl`), as the server sends one file per source.
+fn source(name: &str, vrl: &str) -> Value {
+    source_at(name, &format!("/var/log/hsm/{name}/*.log"), vrl)
+}
+
+fn source_at(name: &str, pattern: &str, vrl: &str) -> Value {
+    json!({
+        "sources": {format!("src-{name}"): {
+            "type": "file", "include": [pattern], "maxLineBytes": 4096, "retentionSecs": 86400
+        }},
+        "transforms": {format!("stamp-{name}"): {
+            "type": "remap", "inputs": [format!("src-{name}")], "source": vrl
+        }}
+    })
+}
+
+/// The shared pipeline: a masking remap over every stamp (a runtime error goes to
+/// `mask.dropped`), a remap marking those lines, and the store.
+fn pipeline(stamps: &[&str]) -> Value {
+    json!({
+        "transforms": {
+            "mask": {"type": "remap", "inputs": stamps, "source": ".",
+                     "dropOnError": true, "rerouteDropped": true},
+            "mask_failed": {"type": "remap", "inputs": ["mask.dropped"],
+                            "source": ".mask_failed = true", "dropOnAbort": false}
+        },
+        "sinks": {
+            "store": {
+                "type": "http",
+                "inputs": ["mask", "mask_failed"],
+                "uri": "https://logs.example.com/insert/jsonline",
+                "auth": {"strategy": "basic", "user": "SECRET[store.short_user]", "password": "SECRET[store.short_password]"}
+            }
+        }
+    })
+}
+
+fn inputs_of(host: &Host, name: &str, section: &str, id: &str) -> Value {
+    let text = host
+        .config(name)
+        .unwrap_or_else(|| panic!("{name} is not in effect"));
+    serde_json::from_str::<Value>(&text).unwrap()[section][id]["inputs"].clone()
+}
+
+/// One source outside the policy: it is refused, the pipeline stops reading it and ships the
+/// other one, and the report says what was taken out.
+#[test]
+fn a_source_the_policy_refuses_leaves_the_shared_pipeline_running() {
+    let mut host = Host::new();
+    let report = host.apply(&configuration(
+        "v1",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("b.json", "r1", source_at("b", "/etc/b/*.log", ".b = 1")),
+            file("pipeline.json", "r1", pipeline(&["stamp-a", "stamp-b"])),
+        ],
+    ));
+    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
+    let FileOutcome::Refused { reason, kept, .. } = &report.files["b.json"] else {
+        panic!("{report:#?}")
+    };
+    assert!(reason.contains("readRoots"), "{reason}");
+    assert_eq!(kept, &None);
+    for name in ["a.json", "pipeline.json"] {
+        assert_eq!(
+            report.files[name],
+            FileOutcome::Applied {
+                version: "r1".into()
+            },
+            "{report:#?}"
+        );
+    }
+    assert_eq!(
+        report.pruned["pipeline.json"],
+        vec!["'mask' no longer reads 'stamp-b' (not in effect)"]
+    );
+    assert!(!report.complete());
+    assert_eq!(
+        inputs_of(&host, "pipeline.json", "transforms", "mask"),
+        json!(["stamp-a"])
+    );
+    assert_eq!(
+        inputs_of(&host, "pipeline.json", "transforms", "mask_failed"),
+        json!(["mask.dropped"])
+    );
+    assert_eq!(host.config("b.json"), None);
+    assert_eq!(report.sources["src-b"], "b.json");
+
+    // The same configuration again: nothing to change, still reported.
+    let again = host.apply(&configuration(
+        "v1",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("b.json", "r1", source_at("b", "/etc/b/*.log", ".b = 1")),
+            file("pipeline.json", "r1", pipeline(&["stamp-a", "stamp-b"])),
+        ],
+    ));
+    assert_eq!(again.vector, VectorOutcome::Unchanged, "{again:#?}");
+    assert_eq!(again.pruned, report.pruned);
+
+    // The source fixed: the pipeline reads both again.
+    let fixed = host.apply(&configuration(
+        "v2",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("b.json", "r2", source("b", ".b = 1")),
+            file("pipeline.json", "r1", pipeline(&["stamp-a", "stamp-b"])),
+        ],
+    ));
+    assert!(fixed.complete(), "{fixed:#?}");
+    assert_eq!(
+        inputs_of(&host, "pipeline.json", "transforms", "mask"),
+        json!(["stamp-a", "stamp-b"])
+    );
+}
+
+/// A source Vector refuses: the pipeline, refused with it at first, is tried again without it.
+#[test]
+fn a_source_vector_refuses_leaves_the_shared_pipeline_running() {
+    let mut host = Host::new();
+    let report = host.apply(&configuration(
+        "v1",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("b.json", "r1", source("b", ".b = \"INVALID\"")),
+            file("pipeline.json", "r1", pipeline(&["stamp-a", "stamp-b"])),
+        ],
+    ));
+    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
+    let FileOutcome::Refused { reason, .. } = &report.files["b.json"] else {
+        panic!("{report:#?}")
+    };
+    assert!(reason.contains("bad VRL"), "{reason}");
+    assert!(
+        matches!(report.files["pipeline.json"], FileOutcome::Applied { .. }),
+        "{report:#?}"
+    );
+    assert_eq!(
+        inputs_of(&host, "pipeline.json", "transforms", "mask"),
+        json!(["stamp-a"])
+    );
+    assert_eq!(
+        report.pruned["pipeline.json"],
+        vec!["'mask' no longer reads 'stamp-b' (not in effect)"]
+    );
+
+    // Its last good version in effect: the pipeline keeps reading that one.
+    let fixed = host.apply(&configuration(
+        "v2",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("b.json", "r2", source("b", ".b = 1")),
+            file("pipeline.json", "r1", pipeline(&["stamp-a", "stamp-b"])),
+        ],
+    ));
+    assert!(fixed.complete(), "{fixed:#?}");
+    let broken = host.apply(&configuration(
+        "v3",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("b.json", "r3", source("b", ".b = \"INVALID\"")),
+            file("pipeline.json", "r1", pipeline(&["stamp-a", "stamp-b"])),
+        ],
+    ));
+    assert!(
+        matches!(&broken.files["b.json"], FileOutcome::Refused { kept: Some(kept), .. } if kept == "r2"),
+        "{broken:#?}"
+    );
+    assert!(broken.pruned.is_empty(), "{broken:#?}");
+    assert_eq!(
+        inputs_of(&host, "pipeline.json", "transforms", "mask"),
+        json!(["stamp-a", "stamp-b"])
+    );
+}
+
+/// No source left: the pipeline has nothing to run, is refused, and goes from effect.
+#[test]
+fn a_pipeline_with_no_source_left_is_refused_and_goes() {
+    let mut host = Host::new();
+    assert!(host
+        .apply(&configuration(
+            "v1",
+            vec![
+                file("a.json", "r1", source("a", ".a = 1")),
+                file("pipeline.json", "r1", pipeline(&["stamp-a", "stamp-b"])),
+            ],
+        ))
+        .files
+        .values()
+        .all(|outcome| matches!(outcome, FileOutcome::Applied { .. })));
+    assert!(host.config("pipeline.json").is_some());
+    let report = host.apply(&configuration(
+        "v2",
+        vec![
+            file("b.json", "r1", source_at("b", "/etc/b/*.log", ".b = 1")),
+            file("pipeline.json", "r1", pipeline(&["stamp-a", "stamp-b"])),
+        ],
+    ));
+    let FileOutcome::Refused { reason, kept, .. } = &report.files["pipeline.json"] else {
+        panic!("{report:#?}")
+    };
+    assert!(reason.contains("nothing of it is left to run"), "{reason}");
+    assert!(reason.contains("'store' dropped"), "{reason}");
+    assert_eq!(kept, &None);
+    assert_eq!(report.files["a.json"], FileOutcome::Removed);
+    assert_eq!(host.config_names(), vec!["00-base.json"]);
+    assert_eq!(report.vector, VectorOutcome::Stopped, "{report:#?}");
 }
 
 #[test]

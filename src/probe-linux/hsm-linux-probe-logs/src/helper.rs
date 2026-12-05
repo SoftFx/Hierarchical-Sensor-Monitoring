@@ -327,6 +327,11 @@ fn problem_of(report: &ApplyReport) -> Option<String> {
             _ => {}
         }
     }
+    for (name, notes) in &report.pruned {
+        for note in notes {
+            problems.push(format!("{name}: {note}"));
+        }
+    }
     (!problems.is_empty()).then(|| problems.join("; "))
 }
 

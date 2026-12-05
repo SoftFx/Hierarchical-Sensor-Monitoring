@@ -17,6 +17,8 @@
 //! * [`host_config`] — the host configuration the helper applies (its input from the probe);
 //! * `schema` — the structure of each of its files, which the helper checks and renders into
 //!   Vector's JSON itself (a fixed set of components, no Vector configuration from outside);
+//! * `prune` — inputs that name nothing in effect taken out of the set, so one refused source
+//!   does not stop the shared pipeline;
 //! * [`policy`] — the host's own limits (`/etc/hsm-linux-probe/logs-policy.json`, root's): the
 //!   sink hosts, the folders read and the folders deleted in; the host configuration only narrows
 //!   them;
@@ -37,6 +39,8 @@ pub mod policy;
 pub mod status;
 pub mod topology;
 
+#[cfg(feature = "helper")]
+pub mod prune;
 #[cfg(feature = "helper")]
 pub mod schema;
 

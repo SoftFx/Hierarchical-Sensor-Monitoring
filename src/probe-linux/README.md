@@ -1056,7 +1056,10 @@ defence is its input.
   the staging copy, with a cleared environment, as `hsm-vector`, killed after 60 s; a refused file
   keeps the last good one and is reported with its version and Vector's error lines only, with
   anything Vector quoted (VRL, file contents) cut out. A file in effect that the policy no longer
-  allows stops Vector and is removed. The write logins go to `/var/lib/hsm-vector/secrets.json`
+  allows stops Vector and is removed. One refused source does not stop the others: inputs that name
+  nothing in effect are taken out of the shared pipeline (and a component left with no input with
+  them) before validate, the rest is applied, and the problem sensor says what was taken out; a file
+  left with nothing to run is refused and removed. The write logins go to `/var/lib/hsm-vector/secrets.json`
   (`root:hsm-vector` 0640, temp file + rename + folder fsync) and are referenced as
   `SECRET[store.<key>]`; no message quotes a login.
   `00-base.json` holds the data directory, the `file` secret backend, Vector's API off and its

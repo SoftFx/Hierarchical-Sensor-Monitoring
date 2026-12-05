@@ -41,6 +41,7 @@ use serde_json::json;
 use crate::host_config::{HostConfiguration, Secrets, BASE_FILE};
 use crate::metrics::{MetricsSource, VectorMetrics};
 use crate::policy::Policy;
+use crate::prune;
 use crate::schema;
 use crate::secrets;
 use crate::service::VectorService;
@@ -342,6 +343,10 @@ pub struct ApplyReport {
     pub vector: VectorOutcome,
     /// Source id -> the file that defines it, of every file sent.
     pub sources: BTreeMap<String, String>,
+    /// File -> the inputs and components taken out of it because what they read is not in
+    /// effect (a source refused or never sent). The rest of the file is applied.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pruned: BTreeMap<String, Vec<String>>,
 }
 
 impl ApplyReport {
@@ -351,6 +356,7 @@ impl ApplyReport {
             .values()
             .all(|outcome| matches!(outcome, FileOutcome::Applied { .. } | FileOutcome::Removed))
             && !matches!(self.secrets, Some(Err(_)))
+            && self.pruned.is_empty()
             && !matches!(
                 self.vector,
                 VectorOutcome::RolledBack { .. } | VectorOutcome::Failed { .. }
@@ -534,6 +540,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
             secrets: None,
             vector: VectorOutcome::Unchanged,
             sources: sources_of(desired),
+            pruned: BTreeMap::new(),
         };
         if let Err(reason) = desired.check() {
             report.vector = VectorOutcome::Failed { reason };
@@ -627,69 +634,147 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
         }
 
         // Each file's spec, checked and rendered: a refusal here never reaches `vector validate`.
-        let rendered: BTreeMap<&str, (&crate::host_config::ConfigFile, Result<String, String>)> =
-            desired
-                .files
-                .iter()
-                .map(|file| {
-                    (
-                        file.name.as_str(),
-                        (file, schema::render(&file.spec, policy)),
-                    )
-                })
-                .collect();
-        let text_of = |name: &str| -> Option<&str> {
-            rendered
-                .get(name)
-                .and_then(|(_, text)| text.as_ref().ok())
-                .map(String::as_str)
-        };
-
-        // Try every change on top of the set, until nothing more can be taken.
-        let mut candidate = current.clone();
-        let mut reasons: BTreeMap<String, String> = rendered
+        let files_sent: BTreeMap<&str, &crate::host_config::ConfigFile> = desired
+            .files
             .iter()
-            .filter_map(|(name, (_, text))| {
+            .map(|file| (file.name.as_str(), file))
+            .collect();
+        let originals: BTreeMap<String, Result<String, String>> = desired
+            .files
+            .iter()
+            .map(|file| (file.name.clone(), schema::render(&file.spec, policy)))
+            .collect();
+        // What is tried of each file: its rendering, pruned of inputs nothing in effect offers.
+        let mut rendered: BTreeMap<String, Result<String, String>> = originals.clone();
+        let mut reasons: BTreeMap<String, String> = originals
+            .iter()
+            .filter_map(|(name, text)| {
                 text.as_ref()
                     .err()
-                    .map(|reason| ((*name).to_string(), reason.clone()))
+                    .map(|reason| (name.clone(), reason.clone()))
             })
             .collect();
-        let mut pending: BTreeSet<String> = rendered
-            .iter()
-            .filter_map(|(name, (_, text))| {
-                let text = text.as_ref().ok()?;
-                (current.get(*name) != Some(text)).then(|| (*name).to_string())
-            })
-            .chain(
-                current
-                    .keys()
-                    .filter(|name| !rendered.contains_key(name.as_str()))
-                    .cloned(),
-            )
+        let removals: Vec<String> = current
+            .keys()
+            .filter(|name| !originals.contains_key(name.as_str()))
+            .cloned()
             .collect();
-        loop {
-            let mut progress = false;
-            for name in pending.clone() {
-                let new = text_of(&name);
-                self.stage(&name, new)?;
-                match self.validate_staging(&desired.secrets) {
-                    Ok(()) => {
-                        match new {
-                            Some(text) => candidate.insert(name.clone(), text.to_string()),
-                            None => candidate.remove(&name),
-                        };
-                        reasons.remove(&name);
-                        pending.remove(&name);
-                        progress = true;
+
+        // Rounds: prune the set aimed at, try every change on top of the set in effect until
+        // nothing more can be taken; a file Vector refused leaves the set aimed at, and the files
+        // that read from it are pruned and tried again (one refused source does not stop the
+        // shared pipeline).
+        let mut candidate = current.clone();
+        let mut refused_by_vector: BTreeSet<String> = BTreeSet::new();
+        let mut pending: BTreeSet<String> = BTreeSet::new();
+        let mut emptied: BTreeMap<String, String> = BTreeMap::new();
+        for _round in 0..=originals.len() {
+            let mut aim = BTreeMap::new();
+            for (name, original) in &originals {
+                match original {
+                    Ok(text) if !refused_by_vector.contains(name) => {
+                        aim.insert(name.clone(), text.clone());
                     }
-                    Err(reason) => {
-                        self.stage(&name, candidate.get(&name).map(String::as_str))?;
-                        reasons.insert(name.clone(), reason);
+                    // Refused: what is kept of it in effect, if anything.
+                    _ => {
+                        if let Some(text) = candidate.get(name) {
+                            aim.insert(name.clone(), text.clone());
+                        }
                     }
                 }
             }
-            if !progress || pending.is_empty() {
+            let pruned = prune::prune(&aim);
+            report.pruned.clear();
+            emptied.clear();
+            for (name, original) in &originals {
+                if original.is_err() || refused_by_vector.contains(name) {
+                    continue;
+                }
+                let notes = pruned.notes.get(name);
+                let text = if pruned.emptied.contains(name) {
+                    // Nothing of it can run: it goes like a file no longer sent.
+                    let why = notes.map(|notes| notes.join("; ")).unwrap_or_default();
+                    emptied.insert(name.clone(), format!("nothing of it is left to run: {why}"));
+                    Err(String::new())
+                } else {
+                    if let Some(notes) = notes {
+                        report.pruned.insert(name.clone(), notes.clone());
+                    }
+                    Ok(pruned.files[name].clone())
+                };
+                rendered.insert(name.clone(), text);
+            }
+            pending = rendered
+                .iter()
+                .filter(|(name, _)| !refused_by_vector.contains(*name))
+                .filter_map(|(name, text)| {
+                    let text = text.as_ref().ok()?;
+                    (candidate.get(name) != Some(text)).then(|| name.clone())
+                })
+                .chain(
+                    removals
+                        .iter()
+                        .chain(emptied.keys())
+                        .filter(|name| candidate.contains_key(*name))
+                        .cloned(),
+                )
+                .collect();
+            loop {
+                let mut progress = false;
+                for name in pending.clone() {
+                    let new = rendered
+                        .get(&name)
+                        .and_then(|text| text.as_ref().ok())
+                        .map(String::as_str);
+                    self.stage(&name, new)?;
+                    match self.validate_staging(&desired.secrets) {
+                        Ok(()) => {
+                            match new {
+                                Some(text) => candidate.insert(name.clone(), text.to_string()),
+                                None => candidate.remove(&name),
+                            };
+                            reasons.remove(&name);
+                            pending.remove(&name);
+                            progress = true;
+                        }
+                        Err(reason) => {
+                            self.stage(&name, candidate.get(&name).map(String::as_str))?;
+                            reasons.insert(name.clone(), reason);
+                        }
+                    }
+                }
+                if !progress || pending.is_empty() {
+                    break;
+                }
+            }
+            // The files Vector refused that no other refused file reads from are the cause;
+            // the ones reading from them are tried again without them.
+            let failed: Vec<(&String, &str)> = pending
+                .iter()
+                .filter_map(|name| {
+                    rendered
+                        .get(name)
+                        .and_then(|text| text.as_ref().ok())
+                        .map(|text| (name, text.as_str()))
+                })
+                .collect();
+            let causes: Vec<String> = failed
+                .iter()
+                .filter(|(name, reader)| {
+                    !failed
+                        .iter()
+                        .any(|(other, writer)| other != name && prune::reads_from(reader, writer))
+                })
+                .map(|(name, _)| (*name).clone())
+                .collect();
+            let causes = if causes.is_empty() {
+                failed.iter().map(|(name, _)| (*name).clone()).collect()
+            } else {
+                causes
+            };
+            let readers_left = failed.len() > causes.len();
+            refused_by_vector.extend(causes);
+            if !readers_left {
                 break;
             }
         }
@@ -716,11 +801,23 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
             candidate = current.clone();
         }
         let secrets_written = secrets_changed && secrets_ok;
+        for (name, why) in emptied {
+            let reason = match reasons.remove(&name) {
+                Some(stays) if candidate.contains_key(&name) => {
+                    format!("{why}; the version in effect stays: {stays}")
+                }
+                _ => why,
+            };
+            reasons.insert(name, reason);
+        }
 
         // Outcomes per file.
         let version_of = |name: &str| applied.files.get(name).cloned();
-        for (name, (file, _)) in &rendered {
-            let text = text_of(name);
+        for (name, file) in &files_sent {
+            let text = rendered
+                .get(*name)
+                .and_then(|text| text.as_ref().ok())
+                .map(String::as_str);
             let outcome = match reasons.get(*name) {
                 Some(reason)
                     if text.is_none() || candidate.get(*name).map(String::as_str) != text =>
@@ -728,7 +825,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
                     FileOutcome::Refused {
                         version: file.version.clone(),
                         reason: redact(reason, &desired.secrets),
-                        kept: current
+                        kept: candidate
                             .get(*name)
                             .map(|_| version_of(name).unwrap_or_default()),
                     }
@@ -739,6 +836,10 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
             };
             report.files.insert((*name).to_string(), outcome);
         }
+        // What was taken out matters only of a file applied without it.
+        report
+            .pruned
+            .retain(|name, _| matches!(report.files.get(name), Some(FileOutcome::Applied { .. })));
         for name in disallowed.keys() {
             report
                 .files
@@ -747,7 +848,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
         }
         for name in current
             .keys()
-            .filter(|name| !rendered.contains_key(name.as_str()))
+            .filter(|name| !originals.contains_key(name.as_str()))
         {
             let outcome = if candidate.contains_key(name) {
                 FileOutcome::RemovalRefused {

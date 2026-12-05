@@ -388,7 +388,8 @@ works on deletion folders through descriptors.
               "includeImages": [], "includeLabels": [] }
   },
   "transforms": {
-    "<id>": { "type": "remap", "inputs": ["<id>"], "source": "<VRL>" },
+    "<id>": { "type": "remap", "inputs": ["<id>"], "source": "<VRL>",
+              "dropOnAbort": true, "dropOnError": false, "rerouteDropped": false },
     "<id>": { "type": "route", "inputs": ["<id>"], "route": { "<output>": "<VRL condition>" },
               "rerouteUnmatched": false },
     "<id>": { "type": "filter", "inputs": ["<id>"], "condition": "<VRL condition>" }
@@ -405,7 +406,12 @@ works on deletion folders through descriptors.
 
 Rules: ids `^[a-z0-9][a-z0-9_-]{0,63}$`, not `hsm_*`/`hsm-*` (the base file's; a duplicate across
 files is left to `vector validate` of the whole set), at most 256 components a file; `inputs` name components or `<route>.<output>`
-(no wildcards; other files' components allowed); file patterns (include and exclude) plain
+(no wildcards; other files' components allowed), and `<remap>.dropped` of a remap with
+`rerouteDropped: true`; the three remap booleans are optional, rendered as `drop_on_abort`,
+`drop_on_error`, `reroute_dropped` only when sent (Vector's defaults otherwise: true, false,
+false). The server's masking remap uses `dropOnError` + `rerouteDropped` so a runtime error sends
+the line to `<id>.dropped` (a later remap marks it "masking failed") instead of passing it on
+unmasked; with `dropOnAbort` left at true an aborted line goes there too. File patterns (include and exclude) plain
 absolute (no `.`, `..`, `//`), and no part that starts with `.` and has a wildcard (`.*`, `.?`,
 `.[..]`, `.{a,.}`): the `glob` crate Vector uses matches such a part against `.` and `..`, so
 `/var/log/hsm/.*/.*/.*/etc/x` climbed out of the read root (re-review, 2026-12-05); each under a
@@ -471,7 +477,22 @@ Modules:
   Vector's error lines (`x …`, `error[E…]`), every quoted text in them replaced by `…` unless it is
   a plain lower-case name, at most six lines and 600 characters, secret values redacted: Vector
   echoes refused VRL and the content of files it was made to read. A file in effect that the
-  policy no longer allows (`schema::check_rendered`) stops Vector and is removed. Config and
+  policy no longer allows (`schema::check_rendered`) stops Vector and is removed.
+  *One refused source does not stop the others* (`prune`): the server sends one file per source and
+  one shared `pipeline.json` whose first transform reads every source's stamp. Before validate, every
+  input that names nothing in the set aimed at (a source refused by the schema or policy, one the
+  server no longer sends, a typo) is taken out of the component reading it; a transform or sink left
+  with no input goes too, and so on to a fixpoint. The outputs counted are a component's id,
+  `<route>.<output>`, `<route>._unmatched` unless `rerouteUnmatched: false`, and `<remap>.dropped`
+  with `rerouteDropped: true`. Then every change is tried on top of the set in effect as before; if
+  Vector refuses a file, the refused files that no other refused file reads from are taken as the
+  cause, leave the set aimed at (their last good version, if any, stays in it), and the rest is pruned
+  and tried again (rounds, at most one per file). The report carries `pruned` (file → "'<id>' no
+  longer reads '<input>' (not in effect)" / "'<id>' dropped: none of its inputs is in effect"); the
+  file is applied without them, the pass is not complete, and the problem sensor lists the notes. A
+  file left with no component at all is refused ("nothing of it is left to run: …") and removed from
+  effect like a file no longer sent; per source, a refused source file shows as not applied with
+  its reason. Config and
   staging folders `root:hsm-vector` 0750, files 0640; `secrets` writes
   `/var/lib/hsm-vector/secrets.json` `root:hsm-vector` 0640 atomically; the data folder is created
   for `hsm-vector` 0700 and never changed afterwards (Vector's unit has `StateDirectory=
@@ -562,9 +583,15 @@ Modules:
   alone, a writer opening during the check, a line appended during it, a reopen after the rename,
   policy narrowing, a folder that is a link, a folder swapped during the delete, the journal), `tests/
   apply.rs` (fakes; a spec outside the schema never reaches the validator, group ownership, a
-  narrowed policy), `src/schema.rs` (about 50 refusals), `tests/vector_host.rs` (real Vector,
+  narrowed policy, a source refused by the policy or by Vector leaving the shared pipeline running,
+  a pipeline with no source left refused and removed), `src/prune.rs`, `tests/contract.rs` (the
+  server's golden `tests/contracts/product-logs/host-configuration.json`, or
+  `HSM_HOST_CONFIGURATION_CONTRACT`, through the envelope check, the schema, a permissive policy and
+  pruning; skipped with a message when absent), `src/schema.rs` (about 50 refusals), `tests/vector_host.rs` (real Vector,
   `#[ignore]`, run by `build-deb.sh` with `--features insecure-test-sinks`: every schema component
-  accepted by real Vector, refusals quote nothing, an `exec` secret backend that does run when given
+  accepted by real Vector (the remap drop options and a `.dropped` input included), the golden
+  configuration rendered and pruned validates, a source with VRL Vector refuses leaves the shared
+  pipeline started on the other, refusals quote nothing, an `exec` secret backend that does run when given
   to validate directly (positive control) never runs from a spec (marker file absent), start, folder
   reload, SIGHUP reload of rotated logins, stop, stuck reload → restart, a start and a reload
   confirmed with `127.0.0.1:59598` held by someone else, a delivered file deleted and nothing else
