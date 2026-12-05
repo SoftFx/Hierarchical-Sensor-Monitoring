@@ -468,11 +468,10 @@ hsm-vector`; until then every pass reports a drop-in that differs from what the 
 ("… does not match …"), and a unit systemd has not reloaded (`NeedDaemonReload`) or that started
 before its drop-in or the policy last changed (`ActiveEnterTimestamp`, whole seconds; "… runs with
 what … said before it changed: run `systemctl try-restart …`"): a drop-in on disk is not what a
-running unit has. **Open owner decision:** sink hosts from this file or from a server
-signature over the configuration. `Policy::check_sink(host)` is the single check every sink passes;
-a signature check would hold the server's public key in the policy and verify a detached signature
-over each file's `spec` (or the whole configuration) in `HostConfiguration::check` before
-`check_sink`, which would then accept any host the signed spec names.
+running unit has. **Owner decision (2026-12-05):** sink hosts come from this file only; the server does
+not sign configurations. A signature would protect only against a forged server, which TLS
+already rules out, and a compromised server holding the key could sign anything; the local file
+limits even a compromised server. `Policy::check_sink(host)` is the single check every sink passes.
 
 Modules:
 - `apply` — ADR-0026 points 15–16 and 18: render each file from its spec (refused before validate
