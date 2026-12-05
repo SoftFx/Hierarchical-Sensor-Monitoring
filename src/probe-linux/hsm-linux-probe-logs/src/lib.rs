@@ -19,6 +19,8 @@
 //!   Vector's JSON itself (a fixed set of components, no Vector configuration from outside);
 //! * `prune` — inputs that name nothing in effect taken out of the set, so one refused source
 //!   does not stop the shared pipeline;
+//! * [`platform`] — the host's path rules (Linux or Windows), a runtime value, so either agent's
+//!   configuration can be checked anywhere;
 //! * [`policy`] — the host's own limits (`/etc/hsm-linux-probe/logs-policy.json`, root's): the
 //!   sink hosts, the folders read and the folders deleted in; the host configuration only narrows
 //!   them;
@@ -37,6 +39,7 @@
 pub mod checkpoints;
 pub mod fingerprint;
 pub mod host_config;
+pub mod platform;
 pub mod policy;
 pub mod status;
 pub mod topology;

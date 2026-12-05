@@ -1,4 +1,5 @@
-//! The host's own limits on product logs: `/etc/hsm-linux-probe/logs-policy.json`.
+//! The host's own limits on product logs: `/etc/hsm-linux-probe/logs-policy.json` on Linux,
+//! `%ProgramData%\HSM\logs-policy.json` on Windows (#2040, part W2).
 //!
 //! Whoever writes the host configuration (the probe, from the server's message) decides what Vector
 //! reads, where it sends it and what the helper deletes. This file, which only root writes, bounds
@@ -21,6 +22,12 @@
 //! * `containers` — container name prefixes a `docker_logs` source may read (Vector matches its
 //!   container filters as prefixes too); none by default, so `docker_logs` is refused.
 //!
+//! A Windows host's file ([`Policy::parse_for`] with [`Platform::windows`]) has the same fields
+//! but `journaldUnits` and `containers`, which it refuses, plus `eventLogChannels`, which a Linux
+//! file refuses: the Event Log channels a `windows_event_log` source may read (exact names,
+//! compared without case), none by default. Its roots are drive-letter folders, compared without
+//! case ([`crate::platform`]); its conventional root is `%ProgramData%\HSM\logs`.
+//!
 //! A missing file means the defaults. A file that is not a regular root-owned file, is writable by
 //! anyone but root, or does not parse is an error, and the helper then applies nothing and deletes
 //! nothing.
@@ -30,7 +37,9 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer};
+
+use crate::platform::{self, PathFlavor, Platform};
 
 /// Where the package and the operator keep it.
 pub const DEFAULT_PATH: &str = "/etc/hsm-linux-probe/logs-policy.json";
@@ -38,21 +47,62 @@ pub const DEFAULT_PATH: &str = "/etc/hsm-linux-probe/logs-policy.json";
 pub const CONVENTIONAL_ROOT: &str = "/var/log/hsm";
 
 /// The policy, as read.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
-    #[serde(default)]
     pub sink_hosts: Vec<String>,
-    #[serde(default = "default_read_roots")]
     pub read_roots: Vec<PathBuf>,
-    #[serde(default = "default_deletion_roots")]
     pub deletion_roots: Vec<PathBuf>,
-    #[serde(default = "default_min_retention_secs")]
     pub min_retention_secs: u64,
-    #[serde(default)]
+    /// Linux only.
     pub journald_units: Vec<String>,
-    #[serde(default)]
+    /// Linux only.
     pub containers: Vec<String>,
+    /// Windows only: the Event Log channels a `windows_event_log` source may read.
+    pub event_log_channels: Vec<String>,
+    /// The host it was read for: its path rules and conventional root. Linux by default.
+    pub platform: Platform,
+}
+
+/// The Linux file, as it always was.
+#[derive(Deserialize)]
+#[serde(rename = "Policy", rename_all = "camelCase", deny_unknown_fields)]
+struct LinuxFile {
+    #[serde(default)]
+    sink_hosts: Vec<String>,
+    #[serde(default = "default_read_roots")]
+    read_roots: Vec<PathBuf>,
+    #[serde(default = "default_deletion_roots")]
+    deletion_roots: Vec<PathBuf>,
+    #[serde(default = "default_min_retention_secs")]
+    min_retention_secs: u64,
+    #[serde(default)]
+    journald_units: Vec<String>,
+    #[serde(default)]
+    containers: Vec<String>,
+}
+
+/// The Windows file: no journal, no containers; Event Log channels. The roots default to the
+/// host's conventional root, which is known only at run time.
+#[derive(Deserialize)]
+#[serde(rename = "Policy", rename_all = "camelCase", deny_unknown_fields)]
+struct WindowsFile {
+    #[serde(default)]
+    sink_hosts: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    read_roots: Option<Vec<PathBuf>>,
+    #[serde(default, deserialize_with = "present")]
+    deletion_roots: Option<Vec<PathBuf>>,
+    #[serde(default = "default_min_retention_secs")]
+    min_retention_secs: u64,
+    #[serde(default)]
+    event_log_channels: Vec<String>,
+}
+
+/// A field that is there (`null` is not a value of it).
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn default_read_roots() -> Vec<PathBuf> {
@@ -69,14 +119,7 @@ fn default_min_retention_secs() -> u64 {
 
 impl Default for Policy {
     fn default() -> Self {
-        Self {
-            sink_hosts: Vec::new(),
-            read_roots: default_read_roots(),
-            deletion_roots: default_deletion_roots(),
-            min_retention_secs: default_min_retention_secs(),
-            journald_units: Vec::new(),
-            containers: Vec::new(),
-        }
+        Policy::defaults_for(Platform::linux())
     }
 }
 
@@ -100,32 +143,81 @@ fn valid_unit_pattern(pattern: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b":_.@-*?[]".contains(&b))
 }
 
-/// `path` is absolute and has no `.`, `..` or empty component. Checked on the text:
-/// `Path::components` drops an interior `.` silently.
+/// `path` is absolute and has no `.`, `..` or empty component (Linux's rules,
+/// [`platform::is_plain_absolute`]). Checked on the text: `Path::components` drops an interior
+/// `.` silently.
 pub fn is_plain_absolute(path: &Path) -> bool {
-    let Some(text) = path.to_str() else {
-        return false;
-    };
-    let Some(rest) = text.strip_prefix('/') else {
-        return false;
-    };
-    rest.is_empty()
-        || rest
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
+    platform::is_plain_absolute(path, PathFlavor::Posix)
 }
 
-/// `path` is `root` or below it, component by component (not as text).
+/// `path` is `root` or below it, component by component (not as text; Linux's rules,
+/// [`platform::is_under`]).
 pub fn is_under(path: &Path, root: &Path) -> bool {
-    path.starts_with(root)
+    platform::is_under(path, root, PathFlavor::Posix)
 }
 
 impl Policy {
+    /// The defaults of a host: nothing shipped, the conventional root read and deleted in.
+    pub fn defaults_for(platform: Platform) -> Policy {
+        Policy {
+            sink_hosts: Vec::new(),
+            read_roots: vec![platform.conventional_root.clone()],
+            deletion_roots: vec![platform.conventional_root.clone()],
+            min_retention_secs: default_min_retention_secs(),
+            journald_units: Vec::new(),
+            containers: Vec::new(),
+            event_log_channels: Vec::new(),
+            platform,
+        }
+    }
+
+    /// A Linux host's file.
     pub fn parse(text: &str) -> Result<Policy, String> {
-        let policy: Policy = serde_json::from_str(text)
-            .map_err(|error| format!("{DEFAULT_PATH} does not parse: {error}"))?;
+        Policy::parse_for(text, Platform::linux())
+    }
+
+    /// The file of a host of `platform`: each has its own fields (see the module).
+    pub fn parse_for(text: &str, platform: Platform) -> Result<Policy, String> {
+        let does_not_parse =
+            |error: serde_json::Error| format!("{} does not parse: {error}", platform.policy_file);
+        let policy = match platform.flavor {
+            PathFlavor::Posix => {
+                let file: LinuxFile = serde_json::from_str(text).map_err(does_not_parse)?;
+                Policy {
+                    sink_hosts: file.sink_hosts,
+                    read_roots: file.read_roots,
+                    deletion_roots: file.deletion_roots,
+                    min_retention_secs: file.min_retention_secs,
+                    journald_units: file.journald_units,
+                    containers: file.containers,
+                    event_log_channels: Vec::new(),
+                    platform,
+                }
+            }
+            PathFlavor::Windows => {
+                let file: WindowsFile = serde_json::from_str(text).map_err(does_not_parse)?;
+                let defaults = Policy::defaults_for(platform);
+                Policy {
+                    sink_hosts: file.sink_hosts,
+                    read_roots: file.read_roots.unwrap_or(defaults.read_roots),
+                    deletion_roots: file.deletion_roots.unwrap_or(defaults.deletion_roots),
+                    min_retention_secs: file.min_retention_secs,
+                    event_log_channels: file.event_log_channels,
+                    ..defaults
+                }
+            }
+        };
         policy.check()?;
         Ok(policy)
+    }
+
+    fn flavor(&self) -> PathFlavor {
+        self.platform.flavor
+    }
+
+    /// Where the host keeps this file, for the messages that name it.
+    pub fn file(&self) -> &str {
+        &self.platform.policy_file
     }
 
     fn check(&self) -> Result<(), String> {
@@ -139,18 +231,38 @@ impl Policy {
             ("deletionRoots", &self.deletion_roots),
         ] {
             for root in roots {
-                // Roots become BindPaths= and BindReadOnlyPaths= entries of the units: a
-                // space, quote, backslash, `%` or `:` there would make it another path, a
-                // specifier or a bind destination.
-                let printable = root.to_str().is_some_and(|text| {
-                    text.bytes()
-                        .all(|b| b.is_ascii_graphic() && !b"\"'\\%:".contains(&b))
-                });
-                if !is_plain_absolute(root) || root == Path::new("/") || !printable {
-                    return Err(format!(
-                        "{what}: '{}' is not an absolute folder below / (printable ASCII, no space, quote, '\\', '%' or ':')",
-                        root.display()
-                    ));
+                match self.flavor() {
+                    PathFlavor::Posix => {
+                        // Roots become BindPaths= and BindReadOnlyPaths= entries of the units: a
+                        // space, quote, backslash, `%` or `:` there would make it another path, a
+                        // specifier or a bind destination.
+                        let printable = root.to_str().is_some_and(|text| {
+                            text.bytes()
+                                .all(|b| b.is_ascii_graphic() && !b"\"'\\%:".contains(&b))
+                        });
+                        if !is_plain_absolute(root) || root == Path::new("/") || !printable {
+                            return Err(format!(
+                                "{what}: '{}' is not an absolute folder below / (printable ASCII, no space, quote, '\\', '%' or ':')",
+                                root.display()
+                            ));
+                        }
+                    }
+                    PathFlavor::Windows => {
+                        // As the server takes a source's folder, without a trailing separator,
+                        // and not a whole drive.
+                        let text = root.to_str().unwrap_or_default();
+                        let folder = platform::check_windows_folder(text);
+                        if folder.is_err()
+                            || !platform::is_plain_absolute(root, PathFlavor::Windows)
+                            || text.len() <= 3
+                        {
+                            return Err(format!(
+                                "{what}: '{}' is not an absolute drive-letter folder below a drive's root (C:\\Logs\\App){}",
+                                root.display(),
+                                folder.err().map(|error| format!(": {error}")).unwrap_or_default()
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -171,7 +283,28 @@ impl Policy {
                 ));
             }
         }
+        for channel in &self.event_log_channels {
+            platform::check_channel(channel)
+                .map_err(|error| format!("eventLogChannels: {error}"))?;
+        }
         Ok(())
+    }
+
+    /// A `windows_event_log` source may read `channel` only when `eventLogChannels` names it
+    /// (Windows compares channel names without case).
+    pub fn check_event_log_channel(&self, channel: &str) -> Result<(), String> {
+        if self
+            .event_log_channels
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(channel))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "Event Log channel '{channel}' is not in eventLogChannels of {}",
+                self.file()
+            ))
+        }
     }
 
     /// A `journald` source may read `unit` (as Vector reads it: `.service` added to a name
@@ -191,7 +324,8 @@ impl Policy {
             Ok(())
         } else {
             Err(format!(
-                "journal unit '{unit}' is not in journaldUnits of {DEFAULT_PATH}"
+                "journal unit '{unit}' is not in journaldUnits of {}",
+                self.file()
             ))
         }
     }
@@ -221,7 +355,8 @@ impl Policy {
             Ok(())
         } else {
             Err(format!(
-                "container filter '{filter}' is not under containers of {DEFAULT_PATH}"
+                "container filter '{filter}' is not under containers of {}",
+                self.file()
             ))
         }
     }
@@ -262,19 +397,25 @@ impl Policy {
             Ok(())
         } else {
             Err(format!(
-                "sink host '{host}' is not in sinkHosts of {DEFAULT_PATH}"
+                "sink host '{host}' is not in sinkHosts of {}",
+                self.file()
             ))
         }
     }
 
     /// A `file` source may read under `prefix` (the part of a pattern before its first wildcard).
     pub fn check_read(&self, prefix: &Path) -> Result<(), String> {
-        if self.read_roots.iter().any(|root| is_under(prefix, root)) {
+        if self
+            .read_roots
+            .iter()
+            .any(|root| platform::is_under(prefix, root, self.flavor()))
+        {
             Ok(())
         } else {
             Err(format!(
-                "'{}' is not under readRoots of {DEFAULT_PATH}",
-                prefix.display()
+                "'{}' is not under readRoots of {}",
+                prefix.display(),
+                self.file()
             ))
         }
     }
@@ -284,17 +425,21 @@ impl Policy {
     /// textual check of a plain absolute path; the delete itself opens the folder beneath its
     /// root without following links (`crate::folder`).
     pub fn may_delete(&self, path: &Path, delete_outside_root: bool, conventional: &Path) -> bool {
-        is_plain_absolute(path)
-            && self.deletion_roots.iter().any(|root| is_under(path, root))
-            && (delete_outside_root || is_under(path, conventional))
+        let flavor = self.flavor();
+        platform::is_plain_absolute(path, flavor)
+            && self
+                .deletion_roots
+                .iter()
+                .any(|root| platform::is_under(path, root, flavor))
+            && (delete_outside_root || platform::is_under(path, conventional, flavor))
     }
 
     /// The deletion root `path` is under (the deepest), to open folders beneath it.
     pub fn deletion_root_of(&self, path: &Path) -> Option<&Path> {
         self.deletion_roots
             .iter()
-            .filter(|root| is_under(path, root))
-            .max_by_key(|root| root.components().count())
+            .filter(|root| platform::is_under(path, root, self.flavor()))
+            .max_by_key(|root| platform::component_count(root, self.flavor()))
             .map(PathBuf::as_path)
     }
 
@@ -331,12 +476,18 @@ impl Policy {
     /// The roots of a view that are not under another one of it (the outer one already holds
     /// them), each once.
     pub fn outermost(roots: &[PathBuf]) -> Vec<&Path> {
+        Self::outermost_for(roots, PathFlavor::Posix)
+    }
+
+    fn outermost_for(roots: &[PathBuf], flavor: PathFlavor) -> Vec<&Path> {
+        let under = |path: &Path, root: &Path| platform::is_under(path, root, flavor);
+        let same = |a: &Path, b: &Path| under(a, b) && under(b, a);
         let mut out: Vec<&Path> = Vec::new();
         for root in roots {
             let covered = roots
                 .iter()
-                .any(|other| other != root && is_under(root, other));
-            if !covered && !out.contains(&root.as_path()) {
+                .any(|other| under(root, other) && !under(other, root));
+            if !covered && !out.iter().any(|kept| same(kept, root)) {
                 out.push(root);
             }
         }
@@ -346,8 +497,8 @@ impl Policy {
     /// The roots of a view: the read roots for Vector's, the deletion roots for the helper's.
     pub fn view_roots(&self, kind: ViewKind) -> Vec<&Path> {
         match kind {
-            ViewKind::Read => Self::outermost(&self.read_roots),
-            ViewKind::Delete => Self::outermost(&self.deletion_roots),
+            ViewKind::Read => Self::outermost_for(&self.read_roots, self.flavor()),
+            ViewKind::Delete => Self::outermost_for(&self.deletion_roots, self.flavor()),
         }
     }
 
@@ -625,6 +776,84 @@ mod tests {
         ] {
             assert!(Policy::parse(text).is_err(), "{text}");
         }
+    }
+
+    fn windows() -> Platform {
+        Platform::windows(r"C:\ProgramData")
+    }
+
+    /// A Windows host's file: its own fields, drive-letter roots compared without case, and the
+    /// conventional root under `%ProgramData%`.
+    #[test]
+    fn a_windows_policy_has_its_own_fields_and_path_rules() {
+        let defaults = Policy::parse_for("{}", windows()).unwrap();
+        assert_eq!(defaults, Policy::defaults_for(windows()));
+        assert_eq!(
+            defaults.read_roots,
+            vec![PathBuf::from(r"C:\ProgramData\HSM\logs")]
+        );
+        assert!(defaults.event_log_channels.is_empty());
+        let conventional = defaults.platform.conventional_root.clone();
+        assert!(defaults
+            .check_read(Path::new(r"c:\programdata\hsm\LOGS\app"))
+            .is_ok());
+        assert!(defaults.check_read(Path::new(r"C:\Windows")).is_err());
+        assert!(defaults.may_delete(
+            Path::new(r"C:\ProgramData\HSM\logs\app\x\a.log"),
+            false,
+            &conventional
+        ));
+        assert!(!defaults.may_delete(
+            Path::new(r"C:\ProgramData\HSM\logs\app\PROGRA~1\a.log"),
+            false,
+            &conventional
+        ));
+        let error = defaults.check_sink("logs.example.com").unwrap_err();
+        assert!(
+            error.contains(r"C:\ProgramData\HSM\logs-policy.json"),
+            "{error}"
+        );
+
+        let policy = Policy::parse_for(
+            r#"{"sinkHosts": ["logs.example.com"], "readRoots": ["C:\\Logs\\Gateway", "D:/Apps/Logs"],
+                "deletionRoots": ["C:\\ProgramData\\HSM\\logs", "C:\\Logs"], "eventLogChannels": ["Application", "System"]}"#,
+            windows(),
+        )
+        .unwrap();
+        assert!(policy
+            .check_read(Path::new(r"C:\LOGS\gateway\archive"))
+            .is_ok());
+        assert!(policy.check_read(Path::new(r"D:\Apps\Logs")).is_ok());
+        assert!(policy.check_read(Path::new(r"C:\Logs")).is_err());
+        assert!(policy.check_event_log_channel("application").is_ok());
+        assert!(policy.check_event_log_channel("Security").is_err());
+        assert!(!policy.may_delete(Path::new(r"C:\Logs\a.log"), false, &conventional));
+        assert!(policy.may_delete(Path::new(r"C:\Logs\a.log"), true, &conventional));
+        assert_eq!(
+            policy.deletion_root_of(Path::new(r"c:\logs\x\a.log")),
+            Some(Path::new(r"C:\Logs"))
+        );
+
+        for text in [
+            // Linux's fields are not a Windows host's.
+            r#"{"journaldUnits": ["nginx.service"]}"#,
+            r#"{"containers": []}"#,
+            r#"{"readRoots": null}"#,
+            r#"{"readRoots": ["/var/log/hsm"]}"#,
+            r#"{"readRoots": ["C:\\"]}"#,
+            r#"{"readRoots": ["C:\\Logs\\"]}"#,
+            r#"{"readRoots": ["\\\\server\\share\\logs"]}"#,
+            r#"{"readRoots": ["C:\\Logs\\..\\Windows"]}"#,
+            r#"{"readRoots": ["C:\\PROGRA~1\\App"]}"#,
+            r#"{"deletionRoots": ["C:\\Logs\\a:b"]}"#,
+            r#"{"deletionRoots": ["Logs"]}"#,
+            r#"{"eventLogChannels": ["App*"]}"#,
+            r#"{"eventLogChannels": [""]}"#,
+        ] {
+            assert!(Policy::parse_for(text, windows()).is_err(), "{text}");
+        }
+        // And a Linux host refuses the Windows field.
+        assert!(Policy::parse(r#"{"eventLogChannels": ["Application"]}"#).is_err());
     }
 
     #[cfg(unix)]

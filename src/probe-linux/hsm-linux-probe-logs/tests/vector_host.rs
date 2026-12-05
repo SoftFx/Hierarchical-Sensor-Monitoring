@@ -269,6 +269,7 @@ impl Host {
             min_retention_secs: DAY.as_secs(),
             journald_units: vec!["nginx.service".into()],
             containers: vec!["app-".into()],
+            ..Policy::default()
         };
         Host {
             dir,
