@@ -25,6 +25,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using HSMServer.ServiceExtensions;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
@@ -465,6 +466,54 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Contains(_model.GetProduct(product.Id).Value.Model.Names, n => n.Name == product.DisplayName && n.Origin == LogNameOrigin.Store);
         }
 
+        // The real store connection (#2036): the listing reads the names of the tenant's classes from the store through
+        // the adapter and its read client, and attaches the one equal to a product name.
+        [Fact]
+        public async Task TheStoreListing_GetsTheStoresNamesThroughTheAdapter()
+        {
+            var product = await AddProductAsync();
+            var unknown = $"unknown_{Guid.NewGuid():N}";
+            var options = BundledOptions();
+            var handler = new StoreHandler(request => request.RequestUri.AbsolutePath.StartsWith("/logs/short/")
+                ? $$"""{"values":[{"value":"{{product.DisplayName}}","hits":10}]}"""
+                : $$"""{"values":[{"value":"{{unknown}}","hits":3}]}""");
+            var client = new HSMServer.Core.LogStore.VictoriaLogsClient(new System.Net.Http.HttpClient(handler), new NoSecrets());
+            var store = new HSMServer.Core.LogStore.ConfiguredLogStore(options, client);
+
+            await new ProductLogsStoreNamesService(_model, store, _storeNames).ListOnceAsync(default);
+
+            Assert.NotNull(_storeNames.Last.ListedAt);
+            Assert.Contains(_storeNames.Last.Names, n => n.Name == product.DisplayName && n.ProductId == product.Id && n.Lines == 10);
+            Assert.Contains(_storeNames.Last.Names, n => n.Name == unknown && n.ProductId is null && n.Lines == 3);
+            Assert.Contains(_model.GetProduct(product.Id).Value.Model.Names, n => n.Name == product.DisplayName && n.Origin == LogNameOrigin.Store);
+            Assert.Equal(["/logs/long/select/logsql/stream_field_values", "/logs/short/select/logsql/stream_field_values"],
+                         handler.Paths.OrderBy(p => p, StringComparer.Ordinal));
+        }
+
+        [Fact]
+        public void AddApplicationServices_WithAStore_ResolvesTheAdapter()
+        {
+            var logStore = HSMServer.ServerConfiguration.LogStoreConfig.Bind(
+                new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+                    .AddInMemoryCollection(new Dictionary<string, string> { ["LogStore:Mode"] = "Bundled" })
+                    .Build().GetSection("LogStore"));
+            Assert.Empty(logStore.Resolve("hsm.example.com", name => name == "HSM_LOGS_MODE" ? "bundled" : null));
+
+            var config = new Mock<HSMServer.ServerConfiguration.IServerConfig>();
+            config.Setup(c => c.ApiTokens).Returns(new HSMServer.ServerConfiguration.ApiTokensConfig());
+            config.Setup(c => c.LogStore).Returns(logStore);
+
+            var services = new ServiceCollection().AddApplicationServices(config.Object);
+            services.Replace(ServiceDescriptor.Singleton(_model));
+
+            using var provider = services.BuildServiceProvider();
+
+            var settings = Assert.IsType<HSMServer.Core.LogStore.ConfiguredLogStore>(provider.GetRequiredService<ILogStoreSettings>());
+            Assert.Same(settings, provider.GetRequiredService<ILogStoreNameSource>());
+            Assert.True(provider.GetRequiredService<ILogStoreNameSource>().IsConfigured);
+            Assert.Equal(["short", "long"], settings.StorageClasses);
+        }
+
         // A tenant the store cannot list is logged by the model and the others are listed; a listing that fails as a
         // whole is logged here, and the last one stays.
         [Fact]
@@ -568,6 +617,48 @@ namespace HSMServer.Core.Tests.Controllers
 
         private static ManagementApiErrorDto ErrorOf(IActionResult result) => Assert.IsType<ManagementApiErrorDto>(BodyOf(result));
 
+
+        private static HSMServer.Core.LogStore.LogStoreOptions BundledOptions()
+        {
+            HSMServer.Core.LogStore.LogStoreTarget At(string name) => new()
+            {
+                ClassName = name,
+                WriteUri = new Uri($"https://hsm.example.com/logs/{name}"),
+                AccountId = 0,
+                ProjectId = 0,
+                StreamFields = HSMServer.Core.LogStore.LogStoreOptions.BundledStreamFields,
+                NameField = HSMServer.Core.LogStore.LogStoreOptions.BundledNameField,
+                ReadUri = new Uri($"http://logs-{name}:9428/logs/{name}"),
+                IsBundled = true,
+            };
+
+            return new() { Mode = HSMServer.Core.LogStore.LogStoreMode.Bundled, Targets = [At("short"), At("long")] };
+        }
+
+        private sealed class NoSecrets : HSMServer.Core.LogStore.ILogStoreSecrets
+        {
+            public bool TryRead(string name, out string value)
+            {
+                value = null;
+                return false;
+            }
+        }
+
+        // The store's HTTP answers: a JSON body per request path.
+        private sealed class StoreHandler(Func<System.Net.Http.HttpRequestMessage, string> answer) : System.Net.Http.HttpMessageHandler
+        {
+            public ConcurrentQueue<string> Paths { get; } = new();
+
+            protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, CancellationToken token)
+            {
+                Paths.Enqueue(request.RequestUri.AbsolutePath);
+
+                return Task.FromResult(new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new System.Net.Http.StringContent(answer(request)),
+                });
+            }
+        }
 
         private sealed class FakeStore(LogTenant tenant, params (string Name, long Lines)[] values) : ILogStoreNameSource
         {

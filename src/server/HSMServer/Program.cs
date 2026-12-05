@@ -153,6 +153,10 @@ try
     else if (serverConfig.Oidc.IsActive)
         logger.Info($"SSO sign-in is ON: provider {serverConfig.Oidc.Authority}, client {serverConfig.Oidc.ClientId}, redirect path {HsmOidcDefaults.CallbackPath}.");
 
+    // Product logs (#2036): the store setting, and the bundled store's write logins, created before HSM listens so that
+    // Caddy (which starts once HSM is healthy) finds them.
+    HSMServer.LogStore.LogStoreStartup.Prepare(serverConfig, logger);
+
     if (serverConfig.Kestrel.TrustedProxies.Length > 0)
         forwardedHeaders = TrustedProxyOptionsFactory.Build(serverConfig.Kestrel.TrustedProxies);
 

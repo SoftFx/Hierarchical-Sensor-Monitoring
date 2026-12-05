@@ -108,6 +108,16 @@ namespace HSMServer.ServerConfiguration
         [JsonIgnore]
         public IReadOnlyList<string> OidcErrors { get; }
 
+        // Where product logs are stored (#2036). Off without the section; a section with errors keeps logs off and is
+        // reported at startup (LogStoreConfig.Errors), never stopping the server.
+        [JsonIgnore]
+        public LogStoreConfig LogStore { get; }
+
+        // What the resave writes for the section: the bound settings, or the section as the file held it when it could
+        // not be bound, so a typo is not replaced by the defaults.
+        [JsonPropertyName(LogStoreConfig.SectionName)]
+        public object LogStoreSection => (object)LogStore.UnboundSection ?? LogStore;
+
 
         static ServerConfig()
         {
@@ -175,6 +185,9 @@ namespace HSMServer.ServerConfiguration
             LargeFileArchives.Validate();
             LargeFiles.Validate();
             OidcErrors = Oidc.Validate();
+
+            LogStore = LogStoreConfig.Bind(configuration.GetSection(LogStoreConfig.SectionName));
+            LogStore.Resolve(Environment.GetEnvironmentVariable(LogStoreConfig.DomainVariable), Environment.GetEnvironmentVariable);
 
             ResaveSettings();
 

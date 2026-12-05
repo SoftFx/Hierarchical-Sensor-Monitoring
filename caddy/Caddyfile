@@ -90,10 +90,69 @@
 	}
 }
 
+# Product logs, bundled store (ADR-0026 points 6 and 24, #2036): the write route of a storage
+# class. Hosts post their lines straight to the class's VictoriaLogs (service logs-<class>, run
+# with -http.pathPrefix=/logs/<class>); no log byte reaches the app. The entrypoint selects
+# hsm-logs-write for a class that has write logins (Config/LogStoreSecrets/logs-<class>-<a>-<p>)
+# and hsm-logs-off for one that has none, so without a store nothing below is active.
+(hsm-logs-off) {
+}
+(hsm-logs-write) {
+	handle /logs/{args[0]}/* {
+		# Only POST to the JSON-lines insert endpoint; everything else of the store under the
+		# prefix (select, delete, internal, metrics) is not reachable here.
+		@hsm_logs_insert {
+			method POST
+			path /logs/{args[0]}/insert/jsonline
+		}
+		handle @hsm_logs_insert {
+			route {
+				# One login per class and tenant, written by the entrypoint from the secret
+				# files; low bcrypt cost, because the passwords are long and random.
+				basic_auth bcrypt {
+					import /run/hsm-caddy/logs-{args[0]}-users.caddy
+				}
+				# The tenant is the login's: a host cannot write into another tenant, whatever
+				# headers it sends. An unmapped login gets a tenant the store refuses (400).
+				map {http.auth.user.id} {hsm_logs_account} {hsm_logs_project} {
+					import /run/hsm-caddy/logs-{args[0]}-tenants.caddy
+					default refused refused
+				}
+				request_header AccountID {hsm_logs_account}
+				request_header ProjectID {hsm_logs_project}
+				# The stream, message and time fields are the store's own (ADR-0026 point 2), so
+				# every line's product is a stream value HSM's name listing reads, and no host makes
+				# a field of its choice a stream field. Fields the host could add to every line
+				# beyond its own are not taken. What a host sends in the query or the headers loses.
+				uri query {
+					_stream_fields product,host,application,log
+					_msg_field message
+					_time_field timestamp
+					-extra_fields
+				}
+				request_header -VL-Stream-Fields
+				request_header -VL-Msg-Field
+				request_header -VL-Time-Field
+				request_header -VL-Extra-Fields
+				# The login is Caddy's business; the store does not see it.
+				request_header -Authorization
+				# No body limit: a host sends batches of up to 1 MB, and an event larger than
+				# that alone (ADR-0026 point 6: a limit below the batch gives 413 for ever).
+				reverse_proxy logs-{args[0]}:9428
+			}
+		}
+		handle {
+			respond 404
+		}
+	}
+}
+
 # The primary address (#1590): one port, 443, serving the Web UI and the Sensor API
 # through the app's single listener.
 {$HSM_DOMAIN} {
 	import {$HSM_TLS_SNIPPET}
+	import {$HSM_LOGS_SNIPPET_SHORT} short
+	import {$HSM_LOGS_SNIPPET_LONG} long
 	handle {
 		reverse_proxy https://app:443 {
 			import hsm_upstream
@@ -104,6 +163,8 @@
 # Preserve connections made by IP, short name, or an old CNAME. These clients receive the
 # HSM_DOMAIN certificate and may need "allow untrusted certificate" for a name mismatch.
 https://:443 {
+	import {$HSM_LOGS_SNIPPET_SHORT} short
+	import {$HSM_LOGS_SNIPPET_LONG} long
 	handle {
 		reverse_proxy https://app:443 {
 			import hsm_upstream

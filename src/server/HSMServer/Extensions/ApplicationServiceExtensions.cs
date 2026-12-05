@@ -63,19 +63,28 @@ namespace HSMServer.ServiceExtensions
                     .AddHostedService<BackgroundServices.TableFeedSensorsService>();
 
         // Product logs (#2037): the log model, the surface that administers it, and the hourly listing of the store's
-        // names. Until the store connection (step 1) is wired, the store is the unconfigured one: the shared tenant 0:0,
-        // no storage classes, nothing listed. The listing service holds the model, so the model loads (and claims its
-        // reserved names in the cache) when the server starts.
+        // names. The store is the configured one (#2036, AddLogStore registers its options and read client) when the
+        // LogStore section turns logs on; otherwise the unconfigured one: the shared tenant 0:0, no storage classes,
+        // nothing listed. The listing service holds the model, so the model loads (and claims its reserved names in the
+        // cache) when the server starts.
         public static IServiceCollection AddProductLogs(this IServiceCollection services) =>
             services.AddSingleton<HSMServer.Core.ProductLogs.UnconfiguredLogStore>()
-                    .AddSingleton<HSMServer.Core.ProductLogs.ILogStoreSettings>(provider => provider.GetRequiredService<HSMServer.Core.ProductLogs.UnconfiguredLogStore>())
-                    .AddSingleton<HSMServer.Core.ProductLogs.ILogStoreNameSource>(provider => provider.GetRequiredService<HSMServer.Core.ProductLogs.UnconfiguredLogStore>())
+                    .AddSingleton(provider => new HSMServer.Core.LogStore.ConfiguredLogStore(
+                        provider.GetRequiredService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetRequiredService<HSMServer.Core.LogStore.ILogStoreClient>()))
+                    .AddSingleton(ProductLogsStore<HSMServer.Core.ProductLogs.ILogStoreSettings>)
+                    .AddSingleton(ProductLogsStore<HSMServer.Core.ProductLogs.ILogStoreNameSource>)
                     .AddSingleton(provider => new HSMServer.Core.ProductLogs.ProductLogsService(
                         provider.GetRequiredService<IDatabaseCore>(), provider.GetRequiredService<ITreeValuesCache>(),
                         provider.GetRequiredService<IJournalService>(), provider.GetRequiredService<HSMServer.Core.ProductLogs.ILogStoreSettings>()))
                     .AddSingleton<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames>()
                     .AddScoped<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService>()
                     .AddHostedService<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNamesService>();
+
+        // One instance serves both interfaces. Without AddLogStore (or with logs off) the store is the unconfigured one.
+        private static T ProductLogsStore<T>(IServiceProvider provider) where T : class =>
+            provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>() is { IsOn: true }
+                ? (T)(object)provider.GetRequiredService<HSMServer.Core.LogStore.ConfiguredLogStore>()
+                : (T)(object)provider.GetRequiredService<HSMServer.Core.ProductLogs.UnconfiguredLogStore>();
 
         public static IServiceCollection AddApplicationServices(this IServiceCollection services, IServerConfig config)
         {
@@ -104,6 +113,9 @@ namespace HSMServer.ServiceExtensions
             services.AddSingleton(_ => new HSMServer.Core.TableSensors.TableReadGate(config.TableSensors.MaxConcurrentReads));
 
             services.AddTableFeedSensors();
+
+            // Product logs (#2036): the store setting and its read client; nothing runs when no store is configured.
+            HSMServer.LogStore.LogStoreStartup.AddLogStore(services, config);
 
             // The archive side of large files (#1885): archives, dump passwords, the download log and its routes.
             services.AddLargeFileArchives(config);

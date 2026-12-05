@@ -35,7 +35,7 @@ permissions:
 
 env:
   IMAGE: hsmonitoring/hsm-caddy
-  VERSION: 2.11.4-9
+  VERSION: 2.11.4-10
 
 jobs:
   build-test:
@@ -71,6 +71,10 @@ jobs:
 
       - name: Test modules, modes, validation, and secret handling
         run: sh caddy/test.sh hsm-caddy:test
+
+      # Product logs (#2036): the bundled store's write gate on the real docker-compose.yml.
+      - name: Test the product-logs write route with the bundled log store
+        run: sh caddy/test-log-store.sh hsm-caddy:test
 
       # The publish job pushes these exact tested bytes instead of rebuilding.
       - name: Export tested image
