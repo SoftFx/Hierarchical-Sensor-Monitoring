@@ -522,5 +522,46 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.All(config.Options.Targets, t => Assert.Null(t.QueryUri));
             Assert.All(config.Options.Targets, t => Assert.Null(t.UiUri));
         }
+
+        [Fact]
+        public void Sensors_DefaultToThePlan_AndAreWrittenBack()
+        {
+            var config = Bind("""{ "LogStore": { "Mode": "Bundled" } }""");
+
+            Assert.Empty(config.Resolve(Domain, BundledMode));
+            Assert.Equal(HSMServer.Core.LogSensors.LogSensorOptions.Default, config.SensorOptions);
+            Assert.Contains("\"Sensors\":{\"StreamPeriodMinutes\":5,\"CredentialsPeriodMinutes\":15,\"CredentialsWindowMinutes\":60", Resave(config));
+        }
+
+        [Fact]
+        public void Sensors_AreRead_FromTheSection()
+        {
+            var config = Bind("""
+                { "LogStore": { "Mode": "Bundled", "Sensors": { "StreamPeriodMinutes": 10, "CredentialsWindowMinutes": 120, "QueryTimeoutSeconds": 20,
+                  "MaxStreamsPerProduct": 50 } } }
+                """);
+
+            Assert.Empty(config.Resolve(Domain, BundledMode));
+            Assert.Empty(config.Warnings);
+            Assert.Equal(TimeSpan.FromMinutes(10), config.SensorOptions.StreamPeriod);
+            Assert.Equal(TimeSpan.FromMinutes(120), config.SensorOptions.CredentialsWindow);
+            Assert.Equal(TimeSpan.FromSeconds(20), config.SensorOptions.QueryTimeout);
+            Assert.Equal(50, config.SensorOptions.MaxStreamsPerProduct);
+            Assert.Equal(TimeSpan.FromMinutes(15), config.SensorOptions.CredentialsPeriod);
+        }
+
+        [Fact]
+        public void Sensors_WithProblems_RunWithTheDefaults_AndAreWarned_WithoutSwitchingLogsOff()
+        {
+            var config = Bind("""{ "LogStore": { "Mode": "Bundled", "Sensors": { "StreamPeriodMinutes": 0, "MaxConcurrentQueries": 99 } } }""");
+
+            Assert.Empty(config.Resolve(Domain, BundledMode));
+            Assert.True(config.Options.IsOn);
+            Assert.Equal(HSMServer.Core.LogSensors.LogSensorOptions.Default, config.SensorOptions);
+
+            var warning = Assert.Single(config.Warnings);
+            Assert.Contains("Sensors.StreamPeriodMinutes = 0", warning);
+            Assert.Contains("Sensors.MaxConcurrentQueries = 99", warning);
+        }
     }
 }

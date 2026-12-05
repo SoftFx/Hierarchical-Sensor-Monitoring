@@ -70,6 +70,7 @@ namespace HSMServer.Core.Tests.Mcp
                 "get_node",
                 "get_product_log_host_rules",
                 "get_product_log_hosts",
+                "get_product_log_sensors",
                 "get_product_logs",
                 "get_sensor",
                 "get_sensor_history",
@@ -172,7 +173,7 @@ namespace HSMServer.Core.Tests.Mcp
 
             var tools = provider.GetRequiredService<IEnumerable<McpServerTool>>().ToList();
 
-            Assert.Equal(74, tools.Count);
+            Assert.Equal(75, tools.Count);
             Assert.All(tools, tool =>
             {
                 var schema = tool.ProtocolTool.OutputSchema;

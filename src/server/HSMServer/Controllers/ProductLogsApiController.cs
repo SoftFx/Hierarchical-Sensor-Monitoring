@@ -135,6 +135,20 @@ namespace HSMServer.Controllers
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status503ServiceUnavailable)]
         public IActionResult GetProductLogHosts(Guid productId) => _service.GetHosts(productId, User).ToActionResult();
 
+        /// <summary>
+        /// The sensors from logs of a product (#2041): its type's log-based sensors with their revision, the streams found in
+        /// its logs (posted under .logs/&lt;application&gt;/&lt;log&gt;), and the jobs that read them: the end of the last
+        /// window each posted, its last error and next attempt. Administrators only.
+        /// </summary>
+        [HttpGet("products/{productId:guid}/logs/sensors")]
+        [ProducesResponseType(typeof(ProductLogSensorsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status503ServiceUnavailable)]
+        public IActionResult GetProductLogSensors(Guid productId) => _service.GetProductSensors(productId, User).ToActionResult();
+
 
         /// <summary>
         /// Every log name: each product's own name, the names products were given or kept, and the names deleted products

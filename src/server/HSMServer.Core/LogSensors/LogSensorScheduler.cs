@@ -32,6 +32,15 @@ namespace HSMServer.Core.LogSensors
 
 
     /// <summary>
+    /// A job of the sensors from logs that reads a product's logs: its class and tenant, the definition it runs (none for the
+    /// streams and the credentials check), the product's names it reads, the end of the last window it posted, and the last
+    /// error of the job or of its class and tenant with the time of the next attempt (none while it runs).
+    /// </summary>
+    public sealed record LogSensorJobStatus(string Key, LogSensorJobKind Kind, string Class, string Tenant, string ProductType, string DefinitionId,
+        IReadOnlyList<string> Names, DateTime? PostedUpTo, string LastError, DateTime? NextAttempt);
+
+
+    /// <summary>
     /// Runs the sensors from logs (#2041): at each tick, the jobs of the log model (<see cref="LogSensorPlanner"/>) over
     /// their due windows, statistics queries only, at most a few at a time and one per class, each window's rows turned into
     /// values (<see cref="LogSensorResults"/>) and posted through the products' bounded lanes. A job's cursor advances once
@@ -183,6 +192,30 @@ namespace HSMServer.Core.LogSensors
                     .OrderBy(s => s.Key.Application, StringComparer.Ordinal).ThenBy(s => s.Key.Log, StringComparer.Ordinal)
                     .Select(s => (s.Value.Application, s.Value.Log, s.Value.Class, s.Value.Tenant, s.Value.Seen,
                         s.Value.LastLine == DateTime.MinValue ? (DateTime?)null : s.Value.LastLine))];
+            }
+        }
+
+        /// <summary>The jobs that read a product's logs now (from the current log model), with how they ran so far.</summary>
+        public IReadOnlyList<LogSensorJobStatus> JobsOf(Guid productId)
+        {
+            var jobs = LogSensorPlanner.Jobs(_inputs?.Invoke() ?? LogSensorInputs.Empty, _store, _options);
+
+            lock (_lock)
+            {
+                LoadState();
+
+                return [.. jobs.Where(j => j.Owners.Values.Any(o => o.ProductId == productId)).Select(job =>
+                {
+                    _jobs.TryGetValue(job.Key, out var state);
+                    _targets.TryGetValue(job.TargetKey, out var target);
+
+                    var error = target?.LastError ?? state?.LastError;
+                    var next = new[] { state?.NextAttempt, target?.NextAttempt }.Max();
+
+                    return new LogSensorJobStatus(job.Key, job.Kind, job.Target.ClassName, job.Tenant.ToString(), job.ProductType, job.Definition?.Id,
+                        job.NamesOf(productId), _state.Cursors.TryGetValue(job.Key, out var end) ? end : null, error,
+                        error is not null && next > DateTime.MinValue ? next : null);
+                })];
             }
         }
 
@@ -377,25 +410,25 @@ namespace HSMServer.Core.LogSensors
                 switch (status)
                 {
                     case LogStoreCallStatus.Busy:
-                        target.LastError = $"busy: {message}";
+                        target.LastError = $"{status}: {message}";
                         break;
 
                     case LogStoreCallStatus.Refused:
                         state.Failures++;
                         state.NextAttempt = now + Backoff[Math.Min(state.Failures - 1, Backoff.Count - 1)];
-                        state.LastError = message;
+                        state.LastError = $"{status}: {message}";
                         break;
 
                     case LogStoreCallStatus.MissingSecret or LogStoreCallStatus.Unauthorized:
                         target.Failures++;
                         target.NextAttempt = now + Backoff[^1];
-                        target.LastError = message;
+                        target.LastError = $"{status}: {message}";
                         break;
 
                     default:
                         target.Failures++;
                         target.NextAttempt = now + Backoff[Math.Min(target.Failures - 1, Backoff.Count - 1)];
-                        target.LastError = message;
+                        target.LastError = $"{status}: {message}";
                         break;
                 }
             }

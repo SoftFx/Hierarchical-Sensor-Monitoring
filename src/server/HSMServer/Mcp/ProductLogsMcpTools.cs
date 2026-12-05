@@ -81,6 +81,11 @@ namespace HSMServer.Mcp
         public ProductLogHostsDto GetProductLogHosts([Description("Root product id.")] Guid productId) =>
             McpToolErrors.Unwrap(_service.GetHosts(productId, User));
 
+        [McpServerTool(Name = "get_product_log_sensors", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Gets the sensors from logs of a product: its type's log-based sensors with their revision, the streams found in its logs (posted under .logs/<application>/<log>), and the jobs that read them (streams, credentials check, each definition) with the end of the last window each posted, its last error and next attempt. running is false while no log store is configured." + Admin)]
+        public ProductLogSensorsDto GetProductLogSensors([Description("Root product id.")] Guid productId) =>
+            McpToolErrors.Unwrap(_service.GetProductSensors(productId, User));
+
 
         // === Names of all products ===
 

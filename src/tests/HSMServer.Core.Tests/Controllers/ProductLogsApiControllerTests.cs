@@ -540,6 +540,34 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         [Fact]
+        public async Task TheSensorsOfAProduct_AreItsTypesDefinitions_AndTheJobsThatReadItsNames()
+        {
+            var (product, type) = await WorldAsync();
+            Assert.Equal(200, StatusOf(Controller().SetProductLogType(product.Id, new SetProductLogTypeRequestDto { ProductType = type })));
+            Assert.Equal(200, StatusOf(await Controller().SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, default)));
+
+            // Without a store nothing reads the logs.
+            var off = Assert.IsType<ProductLogSensorsDto>(BodyOf(Controller().GetProductLogSensors(product.Id)));
+            Assert.False(off.Running);
+            Assert.Equal((type, 1L), (off.TypeSensors.ProductType, off.TypeSensors.Revision));
+            Assert.Empty(off.Streams);
+            Assert.Empty(off.Jobs);
+
+            var scheduler = new HSMServer.Core.LogSensors.LogSensorScheduler(BundledOptions(), Mock.Of<ILogStoreClient>(), null, _model.GetLogSensorInputs,
+                Mock.Of<HSMServer.Core.Cache.IServerSensorValues>(), null);
+            var on = Assert.IsType<ProductLogSensorsDto>(BodyOf(Controller(scheduler: scheduler).GetProductLogSensors(product.Id)));
+
+            Assert.True(on.Running);
+            Assert.Equal(
+                ["short/streams", "short/credentials", "short/definition/sensor-1", "long/streams", "long/credentials", "long/definition/sensor-1"],
+                on.Jobs.Select(j => string.Join("/", new[] { j.Class, j.Kind, j.DefinitionId }.Where(p => p is not null))));
+            Assert.All(on.Jobs, j => Assert.Equal([product.DisplayName], j.Names));
+            Assert.All(on.Jobs, j => Assert.Null(j.PostedUpTo));
+
+            Assert.Equal(404, StatusOf(Controller(scheduler: scheduler).GetProductLogSensors(Guid.NewGuid())));
+        }
+
+        [Fact]
         public async Task TheTypeSensorsMcpTools_RenderTheSameService()
         {
             var (_, type) = await WorldAsync();
@@ -707,6 +735,7 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.GetProductLogs), false, c => c.GetProductLogs(product)),
             new(nameof(ProductLogsApiController.GetProductLogHostRules), false, c => c.GetProductLogHostRules(product)),
             new(nameof(ProductLogsApiController.GetProductLogHosts), false, c => c.GetProductLogHosts(product)),
+            new(nameof(ProductLogsApiController.GetProductLogSensors), false, c => c.GetProductLogSensors(product)),
             new(nameof(ProductLogsApiController.GetLogNames), false, c => c.GetLogNames()),
             new(nameof(ProductLogsApiController.GetStoreLogNames), false, c => c.GetStoreLogNames()),
             new(nameof(ProductLogsApiController.GetLogMaskingRules), false, c => c.GetLogMaskingRules()),
@@ -763,17 +792,17 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         private ProductLogsAdministrationService Service(ProductLogsService model = null, HostLogConfigurationService hosts = null,
-            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null)
+            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null)
         {
             var store = new UnconfiguredLogStore();
 
             return new ProductLogsAdministrationService(model ?? _model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object,
-                hosts ?? _hosts, dryRun);
+                hosts ?? _hosts, dryRun, scheduler);
         }
 
         private ProductLogsApiController Controller(ProductLogsService model = null, HostLogConfigurationService hosts = null,
-            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null) =>
-            new(Service(model, hosts, dryRun)) { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } } };
+            HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null) =>
+            new(Service(model, hosts, dryRun, scheduler)) { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } } };
 
         private static LogSensorDefinitionDto CountSensor(string name, string filter = "level:error") => new()
         {

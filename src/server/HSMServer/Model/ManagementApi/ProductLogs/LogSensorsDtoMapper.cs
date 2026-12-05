@@ -42,6 +42,33 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             Sensors = [.. sensors.Definitions.Select(ToDto)],
         };
 
+        public static ProductLogStreamDto ToDto((string Application, string Log, string Class, string Tenant, DateTime Seen, DateTime? LastLine) stream) => new()
+        {
+            Application = stream.Application,
+            Log = stream.Log,
+            Class = stream.Class,
+            Tenant = stream.Tenant,
+            Seen = stream.Seen,
+            LastLine = stream.LastLine,
+        };
+
+        public static ProductLogSensorJobDto ToDto(LogSensorJobStatus job) => new()
+        {
+            Kind = job.Kind switch
+            {
+                LogSensorJobKind.Streams => "streams",
+                LogSensorJobKind.Credentials => "credentials",
+                _ => "definition",
+            },
+            Class = job.Class,
+            Tenant = job.Tenant,
+            DefinitionId = job.DefinitionId,
+            Names = job.Names,
+            PostedUpTo = job.PostedUpTo,
+            LastError = job.LastError,
+            NextAttempt = job.NextAttempt,
+        };
+
         public static LogSensorDefinitionDto ToDto(LogSensorDefinition definition) => new()
         {
             Id = definition.Id,

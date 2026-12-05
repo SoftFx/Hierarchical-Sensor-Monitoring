@@ -286,6 +286,39 @@ namespace HSMServer.Core.Tests.LogSensors
         }
 
 
+        [Fact]
+        public async Task JobsOf_AProduct_AreTheJobsThatReadItsNames_WithTheirCursorAndLastError()
+        {
+            var other = Guid.NewGuid();
+            var inputs = Inputs([Product(_gateway, "gw", "gateway"), Product(other, "plain")], ("gateway", [Definition("Errors")]));
+            var scheduler = Scheduler(inputs: inputs);
+
+            Assert.All(scheduler.JobsOf(_gateway), j => Assert.Null(j.PostedUpTo));
+
+            await scheduler.TickAsync();
+
+            var jobs = scheduler.JobsOf(_gateway);
+            Assert.Equal([LogSensorJobKind.Streams, LogSensorJobKind.Credentials, LogSensorJobKind.Definition], jobs.Select(j => j.Kind));
+            Assert.All(jobs, j => Assert.Equal(["gw"], j.Names));
+            Assert.Equal(("gateway", "errors"), (jobs[2].ProductType, jobs[2].DefinitionId));
+            Assert.Equal(T0.Date.AddHours(10).AddMinutes(5), jobs[0].PostedUpTo);
+            Assert.All(jobs, j => Assert.Null(j.LastError));
+
+            // A product of no type has no definition job.
+            Assert.DoesNotContain(scheduler.JobsOf(other), j => j.Kind == LogSensorJobKind.Definition);
+            Assert.Equal(["plain"], scheduler.JobsOf(other)[0].Names);
+
+            _client.Answer = (_, _) => LogStoreResult<LogStoreRows>.Fail(LogStoreCallStatus.Unreachable, "connection refused");
+            _now += TimeSpan.FromMinutes(5);
+            await scheduler.TickAsync();
+
+            var failed = scheduler.JobsOf(_gateway)[0];
+            Assert.Contains("connection refused", failed.LastError);
+            Assert.Equal(_now.AddSeconds(30), failed.NextAttempt);
+            Assert.Equal(T0.Date.AddHours(10).AddMinutes(5), failed.PostedUpTo);
+        }
+
+
         private static LogStoreResult<LogStoreRows> Rows(params IReadOnlyDictionary<string, string>[] rows) =>
             LogStoreResult<LogStoreRows>.Ok(new LogStoreRows(rows, false));
 

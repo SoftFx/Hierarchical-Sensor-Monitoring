@@ -36,12 +36,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         private readonly IUserManager _users;
         private readonly HostLogConfigurationService _hosts;
         private readonly LogSensorDryRun _dryRun;
+        private readonly LogSensorScheduler _scheduler;
 
 
         public ProductLogsAdministrationService(ProductLogsService model, ProductLogsStoreNames storeNames, ILogStoreSettings store,
             ILogStoreNameSource storeSource, IFolderManager folders, IApiTokenAuthorizationService authorization, IUserManager users,
-            HostLogConfigurationService hosts = null, LogSensorDryRun dryRun = null)
+            HostLogConfigurationService hosts = null, LogSensorDryRun dryRun = null, LogSensorScheduler scheduler = null)
         {
+            _scheduler = scheduler;
             _hosts = hosts;
             _dryRun = dryRun;
             _model = model;
@@ -199,6 +201,37 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
 
         // === Log-based sensors of a product type (#2041) ===
+
+        /// <summary>The sensors from logs of a product: its type's definitions, its streams and the jobs that read its logs.</summary>
+        public ManagementReadResult<ProductLogSensorsDto> GetProductSensors(Guid productId, ClaimsPrincipal caller) =>
+            Read(caller, () =>
+            {
+                var product = _model.GetProduct(productId);
+
+                if (product.Outcome != ProductLogsOutcome.Ok)
+                    return ToRead(product, _ => (ProductLogSensorsDto)null);
+
+                LogTypeSensorsDto typeSensors = null;
+
+                if (product.Value.Model.ProductType is { } type)
+                {
+                    var sensors = _model.GetTypeSensors(type);
+
+                    if (sensors.Outcome != ProductLogsOutcome.Ok)
+                        return ToRead(sensors, _ => (ProductLogSensorsDto)null);
+
+                    typeSensors = LogSensorsDtoMapper.ToDto(sensors.Value);
+                }
+
+                return ManagementReadResult<ProductLogSensorsDto>.Ok(new ProductLogSensorsDto
+                {
+                    ProductId = productId,
+                    Running = _scheduler is not null,
+                    TypeSensors = typeSensors,
+                    Streams = [.. (_scheduler?.StreamsOf(productId) ?? []).Select(LogSensorsDtoMapper.ToDto)],
+                    Jobs = [.. (_scheduler?.JobsOf(productId) ?? []).Select(LogSensorsDtoMapper.ToDto)],
+                });
+            });
 
         public ManagementReadResult<LogTypeSensorsDto> GetProductTypeSensors(string name, ClaimsPrincipal caller) =>
             Read(caller, () => ToRead(_model.GetTypeSensors(name), LogSensorsDtoMapper.ToDto));

@@ -1,4 +1,8 @@
+using HSMServer.Core.Cache;
+using HSMServer.Core.DataLayer;
+using HSMServer.Core.LogSensors;
 using HSMServer.Core.LogStore;
+using HSMServer.Core.ProductLogs;
 using HSMServer.ServerConfiguration;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -144,6 +148,15 @@ namespace HSMServer.LogStore
                 services.AddHostedService<LogStoreStartupCheck>();
                 services.AddHostedService<LogStoreSensorsService>();
                 services.AddHostedService<LogStreamInventoryService>();
+
+                // The sensors from logs (#2041): statistics queries of the store, posted into the products' sensors.
+                var sensorOptions = config.LogStore.SensorOptions ?? LogSensorOptions.Default;
+
+                services.AddSingleton(provider => new LogSensorScheduler(options, provider.GetRequiredService<ILogStoreClient>(),
+                    provider.GetRequiredService<ILogQueryAddresses>(), provider.GetRequiredService<ProductLogsService>().GetLogSensorInputs,
+                    provider.GetRequiredService<IServerSensorValues>(), new DatabaseLogSensorStateStore(provider.GetRequiredService<IDatabaseCore>()),
+                    sensorOptions));
+                services.AddHostedService<LogSensorsService>();
             }
 
             return services;
