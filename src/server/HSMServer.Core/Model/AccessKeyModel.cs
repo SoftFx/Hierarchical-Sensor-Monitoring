@@ -19,7 +19,10 @@ namespace HSMServer.Core.Model
         // (or the agent's shipping switch, step 5) grants it. A server that
         // predates the flag keeps the bit as it loads it and drops it only when an
         // administrator re-permissions the key there.
-        CanSendLogs = 16,
+        // Bit 16 means nothing and stays unused: it was CanUseGrafana in server 3.16.3 (whose
+        // default keys were stored as 31) and servers 2.11.6..2.12.2 stored their default keys
+        // as 16, so keys carrying it are in databases. 32 was never written by any release.
+        CanSendLogs = 32,
     }
 
     public enum KeyState : byte

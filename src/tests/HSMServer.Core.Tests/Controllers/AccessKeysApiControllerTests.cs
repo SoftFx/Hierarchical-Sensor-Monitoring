@@ -615,8 +615,50 @@ namespace HSMServer.Core.Tests.Controllers
         public void SendLogs_IsNotAPartOfFullPermissions()
         {
             Assert.Equal(15, (int)AccessKeyModel.FullPermissions);
-            Assert.Equal(16, (int)KeyPermissions.CanSendLogs);
             Assert.False(AccessKeyModel.FullPermissions.HasFlag(KeyPermissions.CanSendLogs));
+        }
+
+        // Bit 16 was CanUseGrafana in server 3.16.3 (FullPermissions 31), and servers 2.11.6..2.12.2 stored their default
+        // keys as 16: keys with that bit are in databases, so the log permission is a bit no release ever wrote.
+        [Fact]
+        public void SendLogs_IsABitNoReleaseEverWrote()
+        {
+            Assert.Equal(32, (long)KeyPermissions.CanSendLogs);
+            Assert.Equal(0, (long)KeyPermissions.CanSendLogs & 31);
+        }
+
+        [Theory]
+        [InlineData(16L, new string[0])]
+        [InlineData(31L, new[] { "canSendSensorData", "canAddNodes", "canAddSensors", "canReadSensorData" })]
+        public void AStoredKeyWithBit16_DoesNotSendLogs_AndReadsAsBefore(long stored, string[] permissions)
+        {
+            var product = AddProduct("Alpha");
+            var key = AddKey(product, "old", (KeyPermissions)stored);
+
+            Assert.False(key.Permissions.HasFlag(KeyPermissions.CanSendLogs));
+
+            var result = CreateController(ownerIsAdmin: true).GetProductAccessKey(product.Id, key.Id);
+            var dto = Assert.IsType<AccessKeyDto>(Assert.IsType<OkObjectResult>(result).Value);
+
+            Assert.Equal(permissions, dto.Permissions);
+        }
+
+        [Theory]
+        [InlineData(16L, false)]
+        [InlineData(31L, false)]
+        [InlineData(16L, true)]
+        [InlineData(31L, true)]
+        public void EditingAStoredKeyWithBit16_DoesNotAddSendLogs(long stored, bool administrator)
+        {
+            var product = AddProduct("Alpha");
+            var key = AddKey(product, "old", (KeyPermissions)stored);
+            var applied = CaptureUpdate(key);
+
+            Assert.IsType<OkObjectResult>(CreateController(ownerIsAdmin: administrator).UpdateAccessKey(product.Id, key.Id,
+                new UpdateAccessKeyRequestDto { Permissions = ["canSendSensorData"] }));
+
+            Assert.Equal(KeyPermissions.CanSendSensorData, applied().Permissions);
+            Assert.False(key.Permissions.HasFlag(KeyPermissions.CanSendLogs));
         }
 
         [Fact]
