@@ -77,7 +77,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var keyB = AddKey(b, LogKey);
 
             var before = new[] { a, b, c }.Select(p => Composed(hosts, p)).ToList();
-            Assert.Equal(before[0].Version, hosts.DirectiveFor(keyA));
+            Assert.Equal(before[0].Version, hosts.DirectiveFor(keyA, HostPlatform.Linux));
 
             var changed = HostConfigurationComposerTests.GatewayType("secret") with { Name = gateway };
             Assert.True(logs.SetTypeRules(gateway, RulesOf(changed), null, Admin).Success);
@@ -93,8 +93,8 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(before[0].Files.Where(f => f.Name != HostConfigurationComposer.PipelineFile).Select(f => f.Version),
                          after[0].Files.Where(f => f.Name != HostConfigurationComposer.PipelineFile).Select(f => f.Version));
 
-            Assert.Equal(after[0].Version, hosts.DirectiveFor(keyA));
-            Assert.Equal(after[1].Version, hosts.DirectiveFor(keyB));
+            Assert.Equal(after[0].Version, hosts.DirectiveFor(keyA, HostPlatform.Linux));
+            Assert.Equal(after[1].Version, hosts.DirectiveFor(keyB, HostPlatform.Linux));
         }
 
         [Fact]
@@ -158,9 +158,9 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             foreach (var key in new[] { plain, blocked })
             {
-                Assert.Equal(HostLogConfigurationService.NoConfiguration, hosts.DirectiveFor(key));
+                Assert.Equal(HostLogConfigurationService.NoConfiguration, hosts.DirectiveFor(key, HostPlatform.Linux));
 
-                var answer = hosts.Serve(key.Id.ToString(), "10.0.0.1");
+                var answer = hosts.Serve(key.Id.ToString(), "10.0.0.1", HostPlatform.Linux);
 
                 Assert.Equal(HostConfigurationAnswerStatus.Forbidden, answer.Status);
                 Assert.Null(answer.Configuration);
@@ -176,10 +176,10 @@ namespace HSMServer.Core.Tests.ProductLogs
             var a = await AddProductAsync(logs, CreateType(logs));
             var key = AddKey(a, LogKey);
 
-            var answer = hosts.Serve(key.Id.ToString(), "10.0.0.1");
+            var answer = hosts.Serve(key.Id.ToString(), "10.0.0.1", HostPlatform.Linux);
 
             Assert.Equal(HostConfigurationAnswerStatus.Ok, answer.Status);
-            Assert.Equal(hosts.DirectiveFor(key), answer.Configuration.Version);
+            Assert.Equal(hosts.DirectiveFor(key, HostPlatform.Linux), answer.Configuration.Version);
             Assert.Null(HostConfigurationSchema.Check(answer.Configuration));
 
             var delivery = Assert.Single(hosts.GetStates(a.Id).Deliveries);
@@ -194,7 +194,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var (_, hosts) = CreateServices();
 
-            var answer = hosts.Serve(header, null);
+            var answer = hosts.Serve(header, null, HostPlatform.Linux);
 
             Assert.Equal(HostConfigurationAnswerStatus.Unauthorized, answer.Status);
             Assert.Null(answer.Configuration);
@@ -207,7 +207,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var a = await AddProductAsync(logs, CreateType(logs));
             var key = AddKey(a, LogKey);
 
-            var json = hosts.Serve(key.Id.ToString(), null).Configuration.ToJson();
+            var json = hosts.Serve(key.Id.ToString(), null, HostPlatform.Linux).Configuration.ToJson();
 
             foreach (var format in new[] { "D", "N", "B" })
                 Assert.DoesNotContain(key.Id.ToString(format), json, StringComparison.OrdinalIgnoreCase);
@@ -240,9 +240,9 @@ namespace HSMServer.Core.Tests.ProductLogs
             var a = await _valuesCache.AddProductAsync(Unique("product"), Guid.Empty);
             var key = AddKey(a, LogKey);
 
-            Assert.Equal(HostCompositionOutcome.NothingToSend, hosts.Get(a.Id).Outcome);
-            Assert.Equal(HostLogConfigurationService.NoConfiguration, hosts.DirectiveFor(key));
-            Assert.Equal(HostConfigurationAnswerStatus.NotFound, hosts.Serve(key.Id.ToString(), null).Status);
+            Assert.Equal(HostCompositionOutcome.NothingToSend, hosts.Get(a.Id, HostPlatform.Linux).Outcome);
+            Assert.Equal(HostLogConfigurationService.NoConfiguration, hosts.DirectiveFor(key, HostPlatform.Linux));
+            Assert.Equal(HostConfigurationAnswerStatus.NotFound, hosts.Serve(key.Id.ToString(), null, HostPlatform.Linux).Status);
         }
 
         [Fact]
@@ -252,8 +252,8 @@ namespace HSMServer.Core.Tests.ProductLogs
             var a = await AddProductAsync(logs, null);
             var key = AddKey(a, LogKey);
 
-            Assert.Null(hosts.DirectiveFor(key));
-            Assert.Equal(HostConfigurationAnswerStatus.NotFound, hosts.Serve(key.Id.ToString(), null).Status);
+            Assert.Null(hosts.DirectiveFor(key, HostPlatform.Linux));
+            Assert.Equal(HostConfigurationAnswerStatus.NotFound, hosts.Serve(key.Id.ToString(), null, HostPlatform.Linux).Status);
             Assert.DoesNotContain(Directives(hosts, a, key), d => d.StartsWith(HostLogConfigurationService.Directive, StringComparison.Ordinal));
         }
 
@@ -293,20 +293,20 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             secrets.OnRead = () => throw new InvalidOperationException("broken");
 
-            var composition = hosts.Get(a.Id);
+            var composition = hosts.Get(a.Id, HostPlatform.Linux);
             var reads = secrets.Reads;
 
             Assert.Equal(HostCompositionOutcome.Refused, composition.Outcome);
             Assert.Equal(HostLogConfigurationService.CompositionFailed, composition.Reason);
-            Assert.Null(hosts.DirectiveFor(key));
-            Assert.Equal(HostConfigurationAnswerStatus.Unavailable, hosts.Serve(key.Id.ToString(), null).Status);
+            Assert.Null(hosts.DirectiveFor(key, HostPlatform.Linux));
+            Assert.Equal(HostConfigurationAnswerStatus.Unavailable, hosts.Serve(key.Id.ToString(), null, HostPlatform.Linux).Status);
             Assert.DoesNotContain(Directives(hosts, a, key), d => d.StartsWith(HostLogConfigurationService.Directive, StringComparison.Ordinal));
             Assert.Equal(reads, secrets.Reads);
 
             secrets.OnRead = null;
             _time.Advance(HostLogConfigurationService.MaxAge);
 
-            Assert.Equal(HostCompositionOutcome.Composed, hosts.Get(a.Id).Outcome);
+            Assert.Equal(HostCompositionOutcome.Composed, hosts.Get(a.Id, HostPlatform.Linux).Outcome);
         }
 
         [Fact]
@@ -316,7 +316,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var a = await AddProductAsync(logs, CreateType(logs));
             var key = AddKey(a, LogKey);
 
-            Assert.Equal(HostConfigurationAnswerStatus.Ok, hosts.Serve(key.Id.ToString(), null).Status);
+            Assert.Equal(HostConfigurationAnswerStatus.Ok, hosts.Serve(key.Id.ToString(), null, HostPlatform.Linux).Status);
             Assert.Single(hosts.GetStates(a.Id).Deliveries);
 
             Assert.NotNull(_valuesCache.RemoveAccessKey(key.Id));
@@ -369,12 +369,12 @@ namespace HSMServer.Core.Tests.ProductLogs
             _database.UnreadableProductLogsKeys.Add(tenantRow);
             var (_, hosts) = CreateServices();
 
-            var composition = hosts.Get(a.Id);
-            var answer = hosts.Serve(key.Id.ToString(), null);
+            var composition = hosts.Get(a.Id, HostPlatform.Linux);
+            var answer = hosts.Serve(key.Id.ToString(), null, HostPlatform.Linux);
 
             Assert.Equal(HostCompositionOutcome.Refused, composition.Outcome);
             Assert.Contains(tenantRow, composition.Reason);
-            Assert.Null(hosts.DirectiveFor(key));
+            Assert.Null(hosts.DirectiveFor(key, HostPlatform.Linux));
             Assert.Equal(HostConfigurationAnswerStatus.Unavailable, answer.Status);
             Assert.Null(answer.Configuration);
             Assert.DoesNotContain(Directives(hosts, a, key), d => d.StartsWith(HostLogConfigurationService.Directive, StringComparison.Ordinal));
@@ -386,18 +386,18 @@ namespace HSMServer.Core.Tests.ProductLogs
             var (logs, hosts) = CreateServices();
             var a = await AddProductAsync(logs, CreateType(logs));
             var key = AddKey(a, LogKey);
-            var before = hosts.DirectiveFor(key);
+            var before = hosts.DirectiveFor(key, HostPlatform.Linux);
             Assert.NotNull(before);
 
             _secrets.Values.Remove("long-write-0");
             _time.Advance(HostLogConfigurationService.MaxAge);
 
-            var composition = hosts.Get(a.Id);
+            var composition = hosts.Get(a.Id, HostPlatform.Linux);
 
             Assert.Equal(HostCompositionOutcome.Refused, composition.Outcome);
             Assert.Contains("long-write-0", composition.Reason);
-            Assert.Null(hosts.DirectiveFor(key));
-            Assert.Equal(HostConfigurationAnswerStatus.Unavailable, hosts.Serve(key.Id.ToString(), null).Status);
+            Assert.Null(hosts.DirectiveFor(key, HostPlatform.Linux));
+            Assert.Equal(HostConfigurationAnswerStatus.Unavailable, hosts.Serve(key.Id.ToString(), null, HostPlatform.Linux).Status);
         }
 
         // A refusal is logged when it starts and when its reason changes, not on every refill of the cache, and the line
@@ -411,7 +411,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             using var warns = new WarnCapture(line => line.Contains(id), NLog.LogLevel.Warn, typeof(HostLogConfigurationService).FullName);
 
-            Assert.Equal(HostCompositionOutcome.Composed, hosts.Get(a.Id).Outcome);
+            Assert.Equal(HostCompositionOutcome.Composed, hosts.Get(a.Id, HostPlatform.Linux).Outcome);
             Assert.Empty(warns.Lines);
 
             _secrets.Values.Remove("long-write-0");
@@ -419,7 +419,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             for (var i = 0; i < 3; i++)
             {
                 _time.Advance(HostLogConfigurationService.MaxAge);
-                Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id).Outcome);
+                Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id, HostPlatform.Linux).Outcome);
             }
 
             var first = Assert.Single(warns.Lines);
@@ -433,7 +433,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             for (var i = 0; i < 3; i++)
             {
                 _time.Advance(HostLogConfigurationService.MaxAge);
-                Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id).Outcome);
+                Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id, HostPlatform.Linux).Outcome);
             }
 
             Assert.Equal(2, warns.Lines.Count);
@@ -451,7 +451,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             _database.UnreadableProductLogsKeys.Add("LogProductType_" + type);
             var (_, hosts) = CreateServices();
 
-            Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id).Outcome);
+            Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id, HostPlatform.Linux).Outcome);
         }
 
         [Fact]
@@ -462,7 +462,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             _database.ShouldFailProductLogsOp = op => op == nameof(FailingDatabaseCore.GetLogSettings);
             var (_, hosts) = CreateServices();
 
-            Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id).Outcome);
+            Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id, HostPlatform.Linux).Outcome);
         }
 
 
@@ -482,6 +482,158 @@ namespace HSMServer.Core.Tests.ProductLogs
             // Without a key (a caller the server does not know) and without an agent version, none.
             Assert.DoesNotContain(Directives(hosts, a, null), d => d.StartsWith(HostLogConfigurationService.Directive, StringComparison.Ordinal));
             Assert.Empty(new AgentDirectives(null, null, _time, hosts).For(null, a, logKey));
+        }
+
+
+        // === One configuration per platform (#2040, part W2) ===
+
+        // The directive an agent gets names the configuration of the platform it states in X-Agent-Platform; a missing or
+        // empty header is linux (every agent that predates it), and a platform the server does not know gets no log directive.
+        [Theory]
+        [InlineData(null, HostPlatform.Linux)]
+        [InlineData("", HostPlatform.Linux)]
+        [InlineData("linux", HostPlatform.Linux)]
+        [InlineData("windows", HostPlatform.Windows)]
+        [InlineData("Windows", HostPlatform.Windows)]
+        [InlineData(" WINDOWS ", HostPlatform.Windows)]
+        public async Task TheDirective_NamesTheConfigurationOfThePlatformTheAgentStates(string header, HostPlatform platform)
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            var directive = Directives(hosts, a, key, header).Last();
+
+            Assert.Equal($"log-configuration:{hosts.Get(a.Id, platform).Version}", directive);
+        }
+
+        [Fact]
+        public async Task AWindowsAgent_GetsTheWindowsConfiguration_NotTheLinuxOne()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            var linux = Composed(hosts, a, HostPlatform.Linux);
+            var windows = Composed(hosts, a, HostPlatform.Windows);
+
+            Assert.NotEqual(linux.Version, windows.Version);
+            Assert.Equal($"log-configuration:{windows.Version}", Directives(hosts, a, key, "windows").Last());
+
+            var answer = hosts.Serve(key.Id.ToString(), "10.0.0.9", HostPlatform.Windows);
+
+            Assert.Equal(HostConfigurationAnswerStatus.Ok, answer.Status);
+            Assert.Equal(windows.ToJson(), answer.Configuration.ToJson());
+            Assert.Null(HostConfigurationSchema.Check(answer.Configuration, HostPlatform.Windows));
+
+            // The conventional root as a Windows agent resolves it, and no Linux-only source.
+            var root = answer.Configuration.Files.Single(f => f.Name == "source-root.json").Spec["sources"]!["src-root"]!;
+            Assert.Equal(HostConfigurationComposer.ConventionRootReference, (string)root["root"]);
+            Assert.DoesNotContain(answer.Configuration.Files, f => f.Name == "source-containers.json");
+        }
+
+        [Fact]
+        public async Task AnUnknownPlatform_GetsNoLogDirective_AndTheOthersStay()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            var directives = Directives(hosts, a, key, "macos");
+
+            Assert.DoesNotContain(directives, d => d.StartsWith(HostLogConfigurationService.Directive, StringComparison.Ordinal));
+            Assert.Contains("sensor-enable:computer", directives);
+        }
+
+        [Fact]
+        public async Task OneKey_FetchingForBothPlatforms_HasADeliveryPerPlatform()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            var linux = hosts.Serve(key.Id.ToString(), "10.0.0.1", HostPlatform.Linux);
+            var windows = hosts.Serve(key.Id.ToString(), "10.0.0.2", HostPlatform.Windows);
+
+            var deliveries = hosts.GetStates(a.Id).Deliveries;
+
+            Assert.Equal(2, deliveries.Count);
+            Assert.Equal((HostPlatform.Linux, linux.Configuration.Version, "10.0.0.1"), (deliveries[0].Platform, deliveries[0].Version, deliveries[0].From));
+            Assert.Equal((HostPlatform.Windows, windows.Configuration.Version, "10.0.0.2"), (deliveries[1].Platform, deliveries[1].Version, deliveries[1].From));
+
+            // A deleted key's deliveries go on every platform.
+            Assert.NotNull(_valuesCache.RemoveAccessKey(key.Id));
+            Assert.Empty(hosts.GetStates(a.Id).Deliveries);
+        }
+
+        [Fact]
+        public async Task ASourceChange_RecomposesEveryPlatform()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var linux = Composed(hosts, a, HostPlatform.Linux);
+            var windows = Composed(hosts, a, HostPlatform.Windows);
+
+            var source = new LogSource { Id = "events", Kind = LogSourceKind.WindowsEventLog, Channels = ["Application"], Application = "windows", Log = "application" };
+            Assert.True(logs.SetProductSources(a.Id, [source], null, Admin).Success);
+
+            // A Windows source: a new Windows version at once, and the Linux files stay the same.
+            Assert.NotEqual(windows.Version, Composed(hosts, a, HostPlatform.Windows).Version);
+            Assert.Contains(Composed(hosts, a, HostPlatform.Windows).Files, f => f.Name == "source-events.json");
+            Assert.Equal(linux.ToJson(), Composed(hosts, a, HostPlatform.Linux).ToJson());
+        }
+
+        [Fact]
+        public async Task TheReportedState_NamesThePlatformWhoseVersionTheHostApplied()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            await AddValueAsync(key, a, "lin-1/.module/Product logs/Configuration", $"{Composed(hosts, a, HostPlatform.Linux).Version} applied");
+            await AddValueAsync(key, a, "win-1/.module/Product logs/Configuration", $"{Composed(hosts, a, HostPlatform.Windows).Version} applied");
+            await AddValueAsync(key, a, "old-1/.module/Product logs/Configuration", "0123456789abcdef applied");
+
+            var hostsByName = hosts.GetStates(a.Id).Hosts.ToDictionary(h => h.Host);
+
+            Assert.Equal(HostPlatform.Linux, hostsByName["lin-1/.module"].Platform);
+            Assert.Equal(HostPlatform.Windows, hostsByName["win-1/.module"].Platform);
+            Assert.Null(hostsByName["old-1/.module"].Platform);
+        }
+
+
+        // === GET /api/agent/log-configuration?platform= ===
+
+        [Theory]
+        [InlineData(null, HostPlatform.Linux)]
+        [InlineData("linux", HostPlatform.Linux)]
+        [InlineData("windows", HostPlatform.Windows)]
+        public async Task TheEndpoint_AnswersTheConfigurationOfThePlatformAsked(string platform, HostPlatform expected)
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            var result = AgentController(key).GetLogConfiguration(hosts, platform);
+
+            var content = Assert.IsType<Microsoft.AspNetCore.Mvc.ContentResult>(result);
+            Assert.Equal(Composed(hosts, a, expected).ToJson(), content.Content);
+            Assert.Equal(expected, Assert.Single(hosts.GetStates(a.Id).Deliveries).Platform);
+        }
+
+        [Theory]
+        [InlineData("macos")]
+        [InlineData("win")]
+        public async Task TheEndpoint_RefusesAPlatformItDoesNotKnow(string platform)
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            var result = AgentController(key).GetLogConfiguration(hosts, platform);
+
+            Assert.Equal(400, Assert.IsAssignableFrom<Microsoft.AspNetCore.Mvc.ObjectResult>(result).StatusCode);
+            Assert.Empty(hosts.GetStates(a.Id).Deliveries);
         }
 
 
@@ -540,12 +692,25 @@ namespace HSMServer.Core.Tests.ProductLogs
             return (logs, hosts);
         }
 
-        private List<string> Directives(HostLogConfigurationService hosts, ProductModel product, AccessKeyModel key) =>
-            new AgentDirectives(null, null, _time, hosts).For(AgentVersion, product, key);
+        private List<string> Directives(HostLogConfigurationService hosts, ProductModel product, AccessKeyModel key, string platformHeader = null) =>
+            new AgentDirectives(null, null, _time, hosts).For(AgentVersion, product, key, platformHeader);
 
-        private static HostConfiguration Composed(HostLogConfigurationService hosts, ProductModel product)
+        // The agent's endpoint, asked with the key in its Key header.
+        private HSMServer.Controllers.AgentController AgentController(AccessKeyModel key)
         {
-            var composition = hosts.Get(product.Id);
+            var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            context.Request.Headers["Key"] = key.Id.ToString();
+
+            return new HSMServer.Controllers.AgentController(new Mock<HSMServer.Authentication.IUserManager>().Object, _valuesCache,
+                new Mock<HSMServer.ServerConfiguration.IServerConfig>().Object, new Mock<Microsoft.AspNetCore.Hosting.IWebHostEnvironment>().Object)
+            {
+                ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = context },
+            };
+        }
+
+        private static HostConfiguration Composed(HostLogConfigurationService hosts, ProductModel product, HostPlatform platform = HostPlatform.Linux)
+        {
+            var composition = hosts.Get(product.Id, platform);
 
             Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
 

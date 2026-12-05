@@ -251,14 +251,18 @@ namespace HSMServer.Controllers
         /// directive <c>log-configuration:&lt;version&gt;</c> names a version it has not applied.
         /// 401: no valid product key; 403: the key may not receive logs; 404: nothing to send (the store is off, or the
         /// product's logs are not in use); 503: refused now (a needed row or login cannot be read; the agent keeps the
-        /// configuration it has). Never cached.
+        /// configuration it has). Never cached. <c>?platform=windows|linux</c> picks the platform's configuration
+        /// (#2040, part W2); missing means linux, anything else is a 400.
         /// </summary>
         [HttpGet("log-configuration")]
         [AllowAnonymous]
         [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)] // carries the store's write logins
-        public IActionResult GetLogConfiguration([FromServices] HostLogConfigurationService logs)
+        public IActionResult GetLogConfiguration([FromServices] HostLogConfigurationService logs, [FromQuery(Name = HostPlatforms.QueryParameter)] string platform = null)
         {
-            var answer = logs.Serve(Request.Headers["Key"].ToString(), HttpContext.Connection.RemoteIpAddress?.ToString());
+            if (!HostPlatforms.TryParse(platform, out var hostPlatform))
+                return BadRequest("The platform is linux or windows.");
+
+            var answer = logs.Serve(Request.Headers["Key"].ToString(), HttpContext.Connection.RemoteIpAddress?.ToString(), hostPlatform);
 
             return answer.Status switch
             {
