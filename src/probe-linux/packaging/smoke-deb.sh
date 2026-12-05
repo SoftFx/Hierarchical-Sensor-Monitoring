@@ -48,10 +48,12 @@ echo "==> package contents"
 CONTENTS="$(dpkg-deb --contents "$DEB")"
 echo "$CONTENTS"
 for path in ./usr/bin/hsm-linux-probe ./lib/systemd/system/hsm-linux-probe.service \
+    ./usr/share/hsm-linux-probe/logs-policy.example.json \
     ./usr/bin/hsm-linux-probe-io ./lib/systemd/system/hsm-linux-probe-io.service \
+    ./usr/bin/hsm-linux-probe-logs ./lib/systemd/system/hsm-linux-probe-logs.service \
     ./usr/share/hsm-linux-probe/config.example.json ./usr/lib/hsm-linux-probe/docker-access.sh \
     ./usr/lib/tmpfiles.d/hsm-linux-probe.conf ./usr/share/doc/hsm-linux-probe/copyright \
-    ./etc/hsm-linux-probe/ ./usr/lib/hsm-linux-probe/vector/vector ./lib/systemd/system/hsm-vector.service \
+    ./etc/hsm-linux-probe/ ./usr/lib/hsm-linux-probe/vector/vector ./lib/systemd/system/hsm-vector.service     ./lib/systemd/system/hsm-vector-view.service ./lib/systemd/system/hsm-linux-probe-logs-view.service \
     ./usr/share/doc/hsm-linux-probe/vector/LICENSE ./usr/share/doc/hsm-linux-probe/vector/NOTICE \
     ./usr/share/doc/hsm-linux-probe/vector/LICENSE-3rdparty.csv \
     ./usr/share/doc/hsm-linux-probe/vector/licenses/MPL-2.0; do
@@ -102,6 +104,43 @@ grep -qE '^1 [0-9]+ 0 0 [01] [0-9]+ [0-9]+ ([0-9]+|-) ([0-9]+|-) [0-9]+ ' "$HELP
     fail "the snapshot has no readable line for pid 1: $(head -3 "$HELPER/snapshot")"
 [[ ! -e "$HELPER/snapshot.tmp" ]] || fail "the helper left its temp file"
 
+echo "==> the product logs helper (#2040): no host configuration yet"
+if ldd /usr/bin/hsm-linux-probe-logs | grep -q 'not found'; then
+    fail "the installed logs helper has an unresolved shared library"
+fi
+LOGS_LINE="$(hsm-linux-probe-logs --version)"
+[[ "$LOGS_LINE" == "hsm-linux-probe-logs $EXPECTED" ]] ||
+    fail "hsm-linux-probe-logs --version says '$LOGS_LINE', expected $EXPECTED"
+LOGS="$(mktemp -d)"
+hsm-linux-probe-logs --once --host-configuration "$LOGS/none.json" --status "$LOGS/status.json" \
+    --state-dir "$LOGS/state" 2>"$LOGS/stderr.log" ||
+    fail "the logs helper failed without a host configuration: $(cat "$LOGS/stderr.log")"
+grep -qE '"format": *"hsm-linux-probe-logs-status"' "$LOGS/status.json" ||
+    fail "the logs helper wrote no status: $(cat "$LOGS/status.json" 2>&1)"
+grep -qE '"running": *false' "$LOGS/status.json" ||
+    fail "the status says Vector runs without a configuration: $(cat "$LOGS/status.json")"
+# Vector's metrics come over the helper's unix socket (root:hsm-vector 0660), not a TCP port, in
+# the one folder of the helper's state Vector's unit binds besides config/ and data/.
+[[ "$(stat -c '%U:%G %a' "$LOGS/state/shared")" == "root:hsm-vector 750" ]] ||
+    fail "the shared folder is $(stat -c '%U:%G %a' "$LOGS/state/shared" 2>&1), expected root:hsm-vector 750"
+[[ "$(stat -c '%F %U:%G %a' "$LOGS/state/shared/metrics.sock")" == "socket root:hsm-vector 660" ]] ||
+    fail "the metrics socket is $(stat -c '%F %U:%G %a' "$LOGS/state/shared/metrics.sock" 2>&1), expected a socket root:hsm-vector 660"
+# Drop-ins that match the policy are not reported (postinst wrote them).
+if grep -q "does not match" "$LOGS/status.json"; then
+    fail "the logs helper reports the packaged drop-ins as stale: $(cat "$LOGS/status.json")"
+fi
+# A policy anyone but root may write is not trusted: the helper then applies nothing.
+install -m 0666 /etc/hsm-linux-probe/logs-policy.json "$LOGS/open-policy.json"
+hsm-linux-probe-logs --once --policy "$LOGS/open-policy.json" --host-configuration "$LOGS/none.json" \
+    --status "$LOGS/status.json" --state-dir "$LOGS/state" 2>"$LOGS/stderr.log" ||
+    fail "the logs helper failed on an open policy: $(cat "$LOGS/stderr.log")"
+grep -q "writable by root only" "$LOGS/status.json" ||
+    fail "the logs helper took a policy others may write: $(cat "$LOGS/status.json")"
+if hsm-linux-probe-logs --policy "$LOGS/open-policy.json" --unit-folder "$LOGS/units" --write-unit-drop-ins 2>/dev/null; then
+    fail "the logs helper wrote unit drop-ins from a policy others may write"
+fi
+[[ ! -e "$LOGS/units" ]] || fail "the logs helper wrote drop-ins from a policy others may write"
+
 echo "==> the bundled Vector (#2040)"
 PIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/vector/vector.pin"
 VECTOR_PIN="$(grep -E '^VECTOR_VERSION=' "$PIN" | cut -d= -f2 | tr -d '\r')"
@@ -115,7 +154,7 @@ if ldd "$VECTOR" 2>&1 | grep -q '=>'; then
     fail "the bundled Vector loads shared libraries: $(ldd "$VECTOR" 2>&1)"
 fi
 COMPONENTS="$("$VECTOR" list)"
-for component in file docker_logs journald internal_metrics remap route http prometheus_exporter blackhole; do
+for component in file docker_logs journald internal_metrics remap route filter http socket blackhole; do
     grep -qx -- "- $component" <<<"$COMPONENTS" || fail "the bundled Vector has no component '$component'"
 done
 # A configuration of the standard host configuration's shape (owner, 2026-12-05: HSM only configures
@@ -123,7 +162,7 @@ done
 # one http sink per storage class and pipeline, NDJSON with zstd to the class's VictoriaLogs
 # JSON-lines endpoint, the store's write login from the file secret backend, tenant headers per
 # sink. Files acknowledged with a memory buffer and every refusal retried, containers on a disk
-# buffer (ADR-0026 point 7), metrics on loopback only. JSON, as the agent writes it; the agent
+# buffer (ADR-0026 point 7), metrics to the helper's unix socket. JSON, as the agent writes it; the agent
 # validates every file the same way before it moves it into place.
 VCONF="$(mktemp -d)"
 cat >"$VCONF/00-base.json" <<EOF
@@ -176,7 +215,9 @@ cat >"$VCONF/00-base.json" <<EOF
                                 "auth": { "strategy": "basic", "user": "SECRET[store.short_user]", "password": "SECRET[store.short_password]" },
                                 "request": { "headers": { "AccountID": "0", "ProjectID": "0" } },
                                 "buffer": { "type": "disk", "max_size": 268435488, "when_full": "block" } },
-    "metrics": { "type": "prometheus_exporter", "inputs": ["vector_metrics"], "address": "127.0.0.1:59598" }
+    "metrics": { "type": "socket", "inputs": ["vector_metrics"], "mode": "unix", "path": "$VCONF/metrics.sock",
+                 "encoding": { "codec": "json" }, "framing": { "method": "newline_delimited" },
+                 "healthcheck": { "enabled": false } }
   }
 }
 EOF
@@ -195,6 +236,15 @@ apt-get install -y -qq --no-install-recommends systemd >/dev/null 2>&1 ||
     fail "cannot install systemd for systemd-analyze"
 systemd-analyze verify /lib/systemd/system/hsm-vector.service ||
     fail "systemd-analyze rejects hsm-vector.service"
+[[ ! -e /etc/systemd/system/multi-user.target.wants/hsm-linux-probe-logs.service ]] ||
+    fail "the package enabled hsm-linux-probe-logs.service"
+systemd-analyze verify /lib/systemd/system/hsm-linux-probe-logs.service ||
+    fail "systemd-analyze rejects hsm-linux-probe-logs.service"
+for view in hsm-vector-view hsm-linux-probe-logs-view; do
+    systemd-analyze verify "/lib/systemd/system/$view.service" || fail "systemd-analyze rejects $view.service"
+done
+# The helper reloads Vector with `systemctl kill --kill-whom=main --signal=SIGHUP`.
+systemctl --help | grep -q -- '--kill-whom' || fail "this systemctl has no --kill-whom"
 
 echo "==> postinst results"
 PASSWD="$(getent passwd hsm-probe)" || fail "postinst did not create the hsm-probe user"
@@ -206,6 +256,48 @@ cmp /usr/share/hsm-linux-probe/config.example.json /etc/hsm-linux-probe/config.j
 # No docker group in this container, so docker-access.sh must not have written the drop-in.
 [[ ! -e /etc/systemd/system/hsm-linux-probe.service.d/docker.conf ]] ||
     fail "the Docker drop-in was written on a host without a docker group"
+[[ ! -e /etc/systemd/system/hsm-vector.service.d/docker.conf ]] ||
+    fail "Vector's Docker drop-in was written on a host without a docker group"
+# Product logs (#2040): Vector's own user, its state folder, the policy and the helper's drop-in.
+VPASSWD="$(getent passwd hsm-vector)" || fail "postinst did not create the hsm-vector user"
+[[ "$VPASSWD" == *":/nonexistent:/usr/sbin/nologin" ]] || fail "hsm-vector has an unexpected home or shell"
+[[ "$(stat -c '%U:%G %a' /var/lib/hsm-vector)" == "root:hsm-vector 750" ]] ||
+    fail "/var/lib/hsm-vector is $(stat -c '%U:%G %a' /var/lib/hsm-vector), expected root:hsm-vector 750"
+cmp /usr/share/hsm-linux-probe/logs-policy.example.json /etc/hsm-linux-probe/logs-policy.json ||
+    fail "postinst did not seed /etc/hsm-linux-probe/logs-policy.json"
+[[ "$(stat -c '%U %a' /etc/hsm-linux-probe/logs-policy.json)" == "root 644" ]] ||
+    fail "the logs policy is $(stat -c '%U %a' /etc/hsm-linux-probe/logs-policy.json), expected root 644"
+# `vector validate` runs under a user of its own in Vector's group, never under Vector's uid.
+VVPASSWD="$(getent passwd hsm-vector-validate)" || fail "postinst did not create the hsm-vector-validate user"
+[[ "$VVPASSWD" == *":/nonexistent:/usr/sbin/nologin" ]] || fail "hsm-vector-validate has an unexpected home or shell"
+[[ "$(id -gn hsm-vector-validate)" == "hsm-vector" ]] || fail "hsm-vector-validate is not in Vector's group"
+[[ "$(id -u hsm-vector-validate)" != "$(id -u hsm-vector)" ]] || fail "hsm-vector-validate has Vector's uid"
+# The helper writes deletion roots only through their view (BindPaths=), never ReadWritePaths=,
+# which follows a link put in a root's place.
+HDROP=/etc/systemd/system/hsm-linux-probe-logs.service.d/policy.conf
+[[ "$(grep -E '^(Bind|ReadWrite)' "$HDROP" 2>&1)" == "BindPaths=-/run/hsm-linux-probe-view/delete/var/log/hsm:/var/log/hsm" ]] ||
+    fail "the logs helper's policy drop-in is missing or wrong: $(cat "$HDROP" 2>&1)"
+# Vector's view of the host from the default policy: /var/log/hsm only, from its view, no journal,
+# no Docker socket.
+VDROP=/etc/systemd/system/hsm-vector.service.d/policy.conf
+[[ "$(grep -E '^Bind' "$VDROP" 2>&1)" == "BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/log/hsm:/var/log/hsm" ]] ||
+    fail "Vector's policy drop-in is missing or wrong: $(cat "$VDROP" 2>&1)"
+grep -qx 'TemporaryFileSystem=/:ro' /lib/systemd/system/hsm-vector.service ||
+    fail "hsm-vector.service does not start from an empty root"
+grep -qx 'PrivatePIDs=yes' /lib/systemd/system/hsm-vector.service ||
+    fail "hsm-vector.service shares the host's PID namespace"
+grep -qx 'BindReadOnlyPaths=/var/lib/hsm-vector/config /var/lib/hsm-vector/shared' /lib/systemd/system/hsm-vector.service ||
+    fail "hsm-vector.service binds more of the helper's state than config/ and shared/"
+# Each unit requires the unit that makes its view, which is part of it.
+for unit in hsm-vector:read hsm-linux-probe-logs:delete; do
+    name="${unit%%:*}"
+    if ! grep -qx "Requires=$name-view.service" "/lib/systemd/system/$name.service" ||
+        ! grep -qx "PartOf=$name.service" "/lib/systemd/system/$name-view.service" ||
+        ! grep -qx "ExecStart=/usr/bin/hsm-linux-probe-logs --prepare-view ${unit#*:}" "/lib/systemd/system/$name-view.service" ||
+        ! grep -qx "ExecStop=/usr/bin/hsm-linux-probe-logs --clear-view ${unit#*:}" "/lib/systemd/system/$name-view.service"; then
+        fail "$name.service does not get its view from $name-view.service"
+    fi
+done
 
 echo "==> run against an unreachable server, then SIGTERM"
 WORK="$(mktemp -d)"
@@ -248,10 +340,24 @@ echo "==> remove keeps Vector's read positions, drops its configuration and the 
 # What the agent and Vector create at run time (later parts of #2040).
 mkdir -p /var/lib/hsm-vector/config /var/lib/hsm-vector/data/files_root /var/lib/hsm-vector/staging
 printf '{}\n' >/var/lib/hsm-vector/config/00-base.json
+mkdir -p /var/lib/hsm-vector/shared
+printf '{"short_user":"writer","short_password":"smoke-not-a-real-password"}\n' >/var/lib/hsm-vector/shared/secrets.json
+# Where trial builds kept it: remove takes it away too.
 printf '{"short_user":"writer","short_password":"smoke-not-a-real-password"}\n' >/var/lib/hsm-vector/secrets.json
+# A view left behind by a stop that did not clear it: folders only, nothing mounted.
+mkdir -p /run/hsm-linux-probe-view/read/var/log/hsm /run/hsm-linux-probe-view/delete/var/log/hsm
 printf '{"version":"1","checkpoints":[]}\n' >/var/lib/hsm-vector/data/files_root/checkpoints.json
+printf '{"version":"v1","files":{}}\n' >/var/lib/hsm-vector/applied.json
+printf '[]\n' >/var/lib/hsm-vector/deleting.json
+mkdir -p /etc/systemd/system/hsm-vector.service.d
+printf '[Service]\nSupplementaryGroups=docker\n' >/etc/systemd/system/hsm-vector.service.d/docker.conf
+mkdir -p /var/lib/hsm-linux-probe/product-logs /run/hsm-linux-probe-logs
+printf '{}\n' >/var/lib/hsm-linux-probe/product-logs/host-configuration.json
+printf '{}\n' >/run/hsm-linux-probe-logs/status.json
 mkdir -p /etc/systemd/system/multi-user.target.wants
 ln -sf /lib/systemd/system/hsm-vector.service /etc/systemd/system/multi-user.target.wants/hsm-vector.service
+ln -sf /lib/systemd/system/hsm-linux-probe-logs.service \
+    /etc/systemd/system/multi-user.target.wants/hsm-linux-probe-logs.service
 apt-get remove -y -qq hsm-linux-probe >/dev/null
 [[ ! -e /usr/lib/hsm-linux-probe/vector/vector ]] || fail "remove left the Vector binary"
 [[ ! -e /lib/systemd/system/hsm-vector.service ]] || fail "remove left the Vector unit"
@@ -259,7 +365,20 @@ apt-get remove -y -qq hsm-linux-probe >/dev/null
 [[ ! -e /var/lib/hsm-vector/config ]] || fail "remove left Vector's configuration"
 [[ ! -e /var/lib/hsm-vector/staging ]] || fail "remove left Vector's staging folder"
 [[ ! -e /var/lib/hsm-vector/secrets.json ]] || fail "remove left the log store's write login in secrets.json"
+[[ ! -e /var/lib/hsm-vector/shared ]] || fail "remove left the shared folder: $(ls -A /var/lib/hsm-vector/shared)"
+[[ ! -e /run/hsm-linux-probe-view ]] || fail "remove left the views: $(find /run/hsm-linux-probe-view)"
 [[ -e /var/lib/hsm-vector/data/files_root/checkpoints.json ]] || fail "remove dropped Vector's read positions"
+[[ ! -e /var/lib/hsm-vector/applied.json ]] || fail "remove left the record of the applied configuration"
+[[ ! -e /var/lib/hsm-linux-probe/product-logs ]] ||
+    fail "remove left the host configuration (it carries the write logins)"
+[[ ! -e /run/hsm-linux-probe-logs ]] || fail "remove left the logs helper's status"
+[[ ! -e /usr/bin/hsm-linux-probe-logs ]] || fail "remove left the logs helper"
+[[ ! -L /etc/systemd/system/multi-user.target.wants/hsm-linux-probe-logs.service ]] ||
+    fail "remove left the logs helper's enablement link"
+[[ ! -e /etc/systemd/system/hsm-vector.service.d ]] || fail "remove left Vector's Docker drop-in"
+[[ ! -e /etc/systemd/system/hsm-linux-probe-logs.service.d ]] || fail "remove left the logs helper's policy drop-in"
+[[ -e /var/lib/hsm-vector/deleting.json ]] ||
+    fail "remove dropped the journal of hidden files (a reinstall puts them back)"
 
 echo "==> purge"
 # The top-CPU drop-in the server bundle's install.sh writes (#1479): postrm must remove it.

@@ -41,6 +41,18 @@ pub struct Config {
     /// install bundle's top-level-only check and the probe agree on when the feature is on.
     #[serde(default)]
     pub top_disk_io: TopDiskIoConfig,
+    /// Product logs (#2040): the sensors of the Vector the root helper `hsm-linux-probe-logs`
+    /// runs, from its status file. Off unless `enabled`, at the top level like `topDiskIo`.
+    #[serde(default)]
+    pub product_logs: ProductLogsConfig,
+}
+
+/// `productLogs { enabled }` (#2040): off.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductLogsConfig {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// `topDiskIo { enabled, periodMs, minBytesPerSec, count }` (#1547): off, 60000 ms, 1 MiB/s, 10.
@@ -1234,6 +1246,17 @@ mod tests {
         let off = r#"{ "hsm": { "address": "https://g", "port": 1, "accessKeyFile": "/k" },
              "topDiskIo": { "enabled": false, "periodMs": 0, "count": 0 } }"#;
         assert!(Config::parse(off).is_ok());
+    }
+
+    #[test]
+    fn product_logs_is_a_top_level_block_off_unless_enabled() {
+        assert!(!Config::parse(MINIMAL).expect("parse").product_logs.enabled);
+        let text = r#"{ "hsm": { "address": "https://g", "port": 1, "accessKeyFile": "/k" },
+             "productLogs": { "enabled": true } }"#;
+        assert!(Config::parse(text).expect("parse").product_logs.enabled);
+        let nested = r#"{ "hsm": { "address": "https://g", "port": 1, "accessKeyFile": "/k" },
+             "probe": { "productLogs": { "enabled": true } } }"#;
+        assert!(!Config::parse(nested).expect("parse").product_logs.enabled);
     }
 
     #[test]

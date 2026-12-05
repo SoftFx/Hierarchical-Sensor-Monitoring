@@ -1,0 +1,29 @@
+# systemd unit for the folders Vector's unit binds its read roots from (#2040, third review).
+#
+# The .deb installs it as /lib/systemd/system/hsm-vector-view.service, static: hsm-vector.service
+# requires it and is ordered after it, and it is part of that unit, so a start, stop or restart of
+# Vector makes the view again from /etc/hsm-linux-probe/logs-policy.json or takes it away.
+#
+# What it makes, as root in the host's mount namespace: /run/hsm-linux-probe-view/read/<root> for
+# every outermost readRoots entry that no other user can replace (no link in its path, every folder
+# above it root's and not writable by group or others, a sticky one aside), a bind of the folder it
+# checked, remounted nosymfollow,nosuid,nodev,noexec,ro. hsm-vector.service's policy drop-in binds
+# each root from there, so Vector follows no link under a read root. A root that fails the check is
+# not bound and is reported (`--write-unit-drop-ins`, and every pass of the helper).
+#
+# Why a unit of its own: every command of hsm-vector.service, '+' ones included, runs inside its
+# TemporaryFileSystem=/:ro view (checked on systemd 257), where /run is read-only and the host's
+# /proc absent, so an ExecStartPre=+ there cannot make the view.
+
+[Unit]
+Description=HSM Linux probe: the log folders Vector may read (bind view)
+Documentation=https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/blob/master/src/probe-linux/README.md
+After=local-fs.target
+Before=hsm-vector.service
+PartOf=hsm-vector.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/hsm-linux-probe-logs --prepare-view read
+ExecStop=/usr/bin/hsm-linux-probe-logs --clear-view read

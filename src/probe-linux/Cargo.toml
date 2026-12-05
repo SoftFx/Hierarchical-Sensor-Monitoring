@@ -3,7 +3,7 @@ resolver = "2"
 members = ["hsm-collector-sys", "hsm-collector", "hsm-linux-probe", "hsm-linux-probe-io", "hsm-linux-probe-logs"]
 
 [workspace.package]
-version = "0.15.0"
+version = "0.16.0"
 edition = "2021"
 # Verified against 1.83 (the floor) and current stable; the lockfile format needs >= 1.78.
 rust-version = "1.83"
@@ -11,14 +11,21 @@ license = "MIT"
 repository = "https://github.com/SoftFx/Hierarchical-Sensor-Monitoring"
 
 [workspace.dependencies]
-hsm-collector-sys = { path = "hsm-collector-sys", version = "0.15.0" }
-hsm-collector = { path = "hsm-collector", version = "0.15.0" }
-hsm-linux-probe-io = { path = "hsm-linux-probe-io", version = "0.15.0" }
+hsm-collector-sys = { path = "hsm-collector-sys", version = "0.16.0" }
+hsm-collector = { path = "hsm-collector", version = "0.16.0" }
+hsm-linux-probe-io = { path = "hsm-linux-probe-io", version = "0.16.0" }
+# The probe reads the log helper's status only: without the helper's own dependencies.
+hsm-linux-probe-logs = { path = "hsm-linux-probe-logs", version = "0.16.0", default-features = false }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # CRC-64/ECMA-182, the checksum Vector computes its file fingerprint with (the same crate Vector uses).
 crc = "3"
+# Vector's file source finds its files with this crate (glob_with, default options): the deletion
+# rule enumerates the same files the same way.
+glob = "0.3"
+# The product logs helper's schema checks (component ids, sink URIs, denied VRL functions).
+regex = "1"
 
 [profile.release]
 # A long-running daemon on a 4-core host: optimize for size/locality, and keep panics
