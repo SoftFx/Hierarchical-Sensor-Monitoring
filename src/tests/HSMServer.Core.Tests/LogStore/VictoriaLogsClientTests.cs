@@ -291,6 +291,26 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Equal(13, counters.Total);
         }
 
+        // As VictoriaLogs v1.55.0 answers them (#2038).
+        [Fact]
+        public void ParseDropCounters_ReadsTheDiskOfTheSameAnswer()
+        {
+            var counters = VictoriaLogsClient.ParseDropCounters(
+                "vl_rows_dropped_total{reason=\"too_many_fields\"} 0\n" +
+                "vl_free_disk_space_bytes{path=\"victoria-logs-data\"} 746442649600\n" +
+                "vl_total_disk_space_bytes{path=\"victoria-logs-data\"} 1081101176832\n" +
+                "vl_storage_is_read_only{path=\"victoria-logs-data\"} 1\n" +
+                "vl_data_size_bytes{type=\"indexdb\"} 1000\n" +
+                "vl_data_size_bytes{type=\"storage\"} 24000\n");
+
+            Assert.True(counters.Found);
+            Assert.Equal(0, counters.Total);
+            Assert.Equal(746442649600, counters.FreeDiskBytes);
+            Assert.Equal(1081101176832, counters.TotalDiskBytes);
+            Assert.Equal(25000, counters.StoredBytes);
+            Assert.True(counters.ReadOnly);
+        }
+
         [Fact]
         public void ParseDropCounters_OfSomethingElse_IsNotFound()
         {
@@ -298,6 +318,9 @@ namespace HSMServer.Core.Tests.LogStore
 
             Assert.False(counters.Found);
             Assert.Equal(0, counters.Total);
+            Assert.Null(counters.FreeDiskBytes);
+            Assert.Null(counters.StoredBytes);
+            Assert.False(counters.ReadOnly);
         }
 
         [Fact]

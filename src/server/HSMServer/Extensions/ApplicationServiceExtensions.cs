@@ -76,9 +76,23 @@ namespace HSMServer.ServiceExtensions
                     .AddSingleton(provider => new HSMServer.Core.ProductLogs.ProductLogsService(
                         provider.GetRequiredService<IDatabaseCore>(), provider.GetRequiredService<ITreeValuesCache>(),
                         provider.GetRequiredService<IJournalService>(), provider.GetRequiredService<HSMServer.Core.ProductLogs.ILogStoreSettings>()))
+                    // The host log configuration of the agents (#2038); AddLogStore registers the options and the secret folder.
+                    .AddSingleton(HostLogConfiguration)
                     .AddSingleton<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames>()
                     .AddScoped<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService>()
                     .AddHostedService<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNamesService>();
+
+        // The version key is kept in the secret folder while the store is on, so a restart does not change every version.
+        private static HSMServer.Core.ProductLogs.Host.HostLogConfigurationService HostLogConfiguration(IServiceProvider provider)
+        {
+            var options = provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>() ?? HSMServer.Core.LogStore.LogStoreOptions.Off;
+            var folder = new HSMServer.Core.LogStore.LogStoreSecretFolder(HSMServer.LogStore.LogStoreStartup.SecretsFolder);
+
+            return new HSMServer.Core.ProductLogs.Host.HostLogConfigurationService(
+                provider.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>(), provider.GetRequiredService<ITreeValuesCache>(), options,
+                provider.GetService<HSMServer.Core.LogStore.ILogStoreSecrets>() ?? folder,
+                versionKey: options.IsOn ? HSMServer.Core.ProductLogs.Host.HostLogConfigurationService.ReadOrCreateVersionKey(folder) : null);
+        }
 
         // One instance serves both interfaces. Without AddLogStore (or with logs off) the store is the unconfigured one.
         private static T ProductLogsStore<T>(IServiceProvider provider) where T : class =>

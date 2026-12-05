@@ -1,4 +1,5 @@
 using HSMServer.Core.Model;
+using HSMServer.Core.ProductLogs.Host;
 using HSMServer.ServerConfiguration;
 using Microsoft.AspNetCore.Hosting;
 using System;
@@ -36,25 +37,31 @@ namespace HSMServer.SensorApi
         private readonly IServerConfig _config;
         private readonly IWebHostEnvironment _environment;
         private readonly TimeProvider _time;
+        private readonly HostLogConfigurationService _logs;
 
         private readonly object _stagedLock = new();
         private volatile StagedVersion _staged;
 
 
-        public AgentDirectives(IServerConfig config, IWebHostEnvironment environment, TimeProvider time)
+        // `logs` is null where product logs are not registered: no log directive then.
+        public AgentDirectives(IServerConfig config, IWebHostEnvironment environment, TimeProvider time, HostLogConfigurationService logs = null)
         {
             _config = config;
             _environment = environment;
             _time = time ?? TimeProvider.System;
+            _logs = logs;
         }
 
 
         // The directives for an agent that stated `agentVersion`, whose key belongs to
         // `product` (null when the caller is not known), in the order they are sent. Empty for
-        // a client that stated no version.
-        public List<string> For(string agentVersion, ProductModel product)
+        // a client that stated no version. Given the caller's `key`, the last one names its host
+        // log configuration (#2038): "log-configuration:<version>", or "log-configuration:none"
+        // when it has nothing to ship; none at all while the store is off or the configuration is
+        // refused, so that the agent keeps what it has.
+        public List<string> For(string agentVersion, ProductModel product, AccessKeyModel key = null)
         {
-            var directives = new List<string>(1 + _knownSensorGroups.Length);
+            var directives = new List<string>(2 + _knownSensorGroups.Length);
 
             if (string.IsNullOrEmpty(agentVersion))
                 return directives;
@@ -76,6 +83,9 @@ namespace HSMServer.SensorApi
 
             foreach (var group in _knownSensorGroups)
                 directives.Add($"{(product.DisabledSensorGroups.Contains(group) ? "sensor-disable" : "sensor-enable")}:{group}");
+
+            if (key is not null && _logs?.DirectiveFor(key) is { } logConfiguration)
+                directives.Add($"{HostLogConfigurationService.Directive}:{logConfiguration}");
 
             return directives;
         }

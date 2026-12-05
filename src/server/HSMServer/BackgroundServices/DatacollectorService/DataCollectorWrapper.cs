@@ -81,6 +81,9 @@ namespace HSMServer.BackgroundServices
         // The failed and refused writes of every LevelDB database of the server (#1791).
         internal StoreWriteFaultSensors StoreWriteFaultSensors { get; }
 
+        // The log store of product logs (#2038), sampled by LogStoreSensorsService while a store is configured.
+        internal LogStoreSensors LogStoreSensors { get; }
+
         private readonly IDatabaseCore _database;
 
         internal BackupSensors BackupSensors { get; }
@@ -134,6 +137,7 @@ namespace HSMServer.BackgroundServices
             TableBlockSensors = new TableBlockSensors(_collector, db.TableBlocks, db.TableBatches);
             LargeFileSensors = new LargeFileSensors(_collector, db.LargeFiles);
             StoreWriteFaultSensors = new StoreWriteFaultSensors(_collector);
+            LogStoreSensors = new LogStoreSensors(_collector);
 
             if (largeFileArchiveSide is not null)
                 LargeFileSensors.UseArchiveSide(largeFileArchiveSide.FailedBuilds, largeFileArchiveSide.HasDumpPassword);

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Security.Claims;
 using HSMServer.Authentication;
 using HSMServer.Core.ProductLogs;
+using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Core.ProductLogs.Vrl;
 using HSMServer.Folders;
 using HSMServer.Model.Authentication;
@@ -30,11 +31,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         private readonly IFolderManager _folders;
         private readonly IApiTokenAuthorizationService _authorization;
         private readonly IUserManager _users;
+        private readonly HostLogConfigurationService _hosts;
 
 
         public ProductLogsAdministrationService(ProductLogsService model, ProductLogsStoreNames storeNames, ILogStoreSettings store,
-            ILogStoreNameSource storeSource, IFolderManager folders, IApiTokenAuthorizationService authorization, IUserManager users)
+            ILogStoreNameSource storeSource, IFolderManager folders, IApiTokenAuthorizationService authorization, IUserManager users,
+            HostLogConfigurationService hosts = null)
         {
+            _hosts = hosts;
             _model = model;
             _storeNames = storeNames;
             _store = store;
@@ -99,6 +103,19 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     Transforms = LogVrlGenerator.ToTransforms(stage),
                 };
             }));
+
+        /// <summary>The host configuration of the product's agents (#2038), the keys that fetched it and what the hosts report.</summary>
+        public ManagementReadResult<ProductLogHostsDto> GetHosts(Guid productId, ClaimsPrincipal caller) =>
+            Read(caller, () =>
+            {
+                if (_hosts is null)
+                    return ManagementReadResult<ProductLogHostsDto>.Fail(ManagementReadOutcome.Unavailable, message: "The host configuration is not served by this server.");
+
+                if (_model.GetProduct(productId).Outcome == ProductLogsOutcome.NotFound)
+                    return ManagementReadResult<ProductLogHostsDto>.Fail(ManagementReadOutcome.NotFound);
+
+                return ManagementReadResult<ProductLogHostsDto>.Ok(ProductLogsDtoMapper.ToDto(_hosts.GetStates(productId)));
+            });
 
 
         // === Names of all products ===

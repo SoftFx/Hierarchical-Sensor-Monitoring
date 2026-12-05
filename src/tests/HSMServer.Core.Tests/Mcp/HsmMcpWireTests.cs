@@ -114,6 +114,7 @@ namespace HSMServer.Core.Tests.Mcp
             "get_log_masking_rules",
             "get_log_product_type",
             "get_product_log_host_rules",
+            "get_product_log_hosts",
             "get_product_logs",
             "list_log_names",
             "list_log_product_types",
@@ -709,7 +710,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(70, tools.Count);
+                Assert.Equal(71, tools.Count);
 
                 foreach (var tool in tools)
                 {

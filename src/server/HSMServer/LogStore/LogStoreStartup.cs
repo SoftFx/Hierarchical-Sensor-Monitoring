@@ -125,7 +125,10 @@ namespace HSMServer.LogStore
                     .ConfigurePrimaryHttpMessageHandler(() => CreatePrimaryHandler(options));
 
             if (options.IsOn)
+            {
                 services.AddHostedService<LogStoreStartupCheck>();
+                services.AddHostedService<LogStoreSensorsService>();
+            }
 
             return services;
         }
@@ -133,7 +136,7 @@ namespace HSMServer.LogStore
 
 
     // One look at every class and tenant shortly after the start: reachable with its read login, and what the store
-    // dropped so far. A report in the log only; the diagnostic sensors come with the sensors from logs.
+    // dropped so far. A report in the log only; LogStoreSensorsService keeps the diagnostic sensors (#2038).
     internal sealed class LogStoreStartupCheck(LogStoreOptions options, ILogStoreClient client) : BackgroundService
     {
         private static readonly Logger _logger = LogManager.GetLogger("LogStore");

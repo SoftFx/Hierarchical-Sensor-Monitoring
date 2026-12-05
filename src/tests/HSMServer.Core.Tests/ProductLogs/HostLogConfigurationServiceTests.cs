@@ -1,0 +1,632 @@
+using HSMSensorDataObjects.SensorValueRequests;
+using HSMServer.Core.Cache.UpdateEntities;
+using HSMServer.Core.Journal;
+using HSMServer.Core.LogStore;
+using HSMServer.Core.Model;
+using HSMServer.Core.ProductLogs;
+using HSMServer.Core.ProductLogs.Host;
+using HSMServer.Core.TableOfChanges;
+using HSMServer.Core.Tests.Infrastructure;
+using HSMServer.Core.Tests.MonitoringCoreTests;
+using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
+using HSMServer.Core.Tests.SensorApi;
+using HSMServer.SensorApi;
+using Moq;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using Xunit;
+
+namespace HSMServer.Core.Tests.ProductLogs
+{
+    public sealed class HostLogConfigurationFixture : DatabaseFixture
+    {
+        protected override string DatabaseFolder => nameof(HostLogConfigurationServiceTests);
+    }
+
+
+    /// <summary>
+    /// The host configuration of a product's agents as the server keeps and delivers it (#2038), over a real cache and a
+    /// real configuration database: recomposed after a rule change and a login rotation, given only to a key with
+    /// canSendLogs and only with the logins of the folder's tenant, refused while a row or login cannot be read, named by
+    /// the directive the agents get, and the state the agents report.
+    /// </summary>
+    public sealed class HostLogConfigurationServiceTests : MonitoringCoreTestsBase<HostLogConfigurationFixture>, IDisposable
+    {
+        private const string AgentVersion = "0.13.0";
+
+        private static readonly InitiatorInfo Admin = InitiatorInfo.AsUser("admin");
+
+        private static readonly KeyPermissions LogKey = AccessKeyModel.FullPermissions | KeyPermissions.CanSendLogs;
+
+        private readonly FailingDatabaseCore _database;
+        private readonly Mock<IJournalService> _journal = new();
+        private readonly ManualTimeProvider _time = new();
+        private readonly MemorySecrets _secrets = HostConfigurationComposerTests.Secrets();
+        private readonly LogStoreOptions _store = HostConfigurationComposerTests.Store();
+        private readonly List<IDisposable> _disposables = [];
+
+
+        public HostLogConfigurationServiceTests(HostLogConfigurationFixture fixture, DatabaseRegisterFixture registerFixture)
+            : base(fixture, registerFixture, addTestProduct: false)
+        {
+            _database = new FailingDatabaseCore(_databaseCoreManager.DatabaseCore, _ => false);
+        }
+
+        public void Dispose()
+        {
+            foreach (var disposable in Enumerable.Reverse(_disposables))
+                disposable.Dispose();
+        }
+
+
+        // === Recomposed after a change ===
+
+        [Fact]
+        public async Task ARuleChange_GivesEveryAgentOfTheTypeANewVersion_AndTheOthersKeepTheirs()
+        {
+            var (logs, hosts) = CreateServices();
+            var gateway = CreateType(logs);
+            var backend = CreateType(logs);
+            var a = await AddProductAsync(logs, gateway);
+            var b = await AddProductAsync(logs, gateway);
+            var c = await AddProductAsync(logs, backend);
+            var keyA = AddKey(a, LogKey);
+            var keyB = AddKey(b, LogKey);
+
+            var before = new[] { a, b, c }.Select(p => Composed(hosts, p)).ToList();
+            Assert.Equal(before[0].Version, hosts.DirectiveFor(keyA));
+
+            var changed = HostConfigurationComposerTests.GatewayType("secret") with { Name = gateway };
+            Assert.True(logs.SetTypeRules(gateway, RulesOf(changed), null, Admin).Success);
+
+            var after = new[] { a, b, c }.Select(p => Composed(hosts, p)).ToList();
+
+            Assert.NotEqual(before[0].Version, after[0].Version);
+            Assert.NotEqual(before[1].Version, after[1].Version);
+            Assert.Equal(before[2].Version, after[2].Version);
+
+            // Only the shared pipeline changed: the source files are the same.
+            Assert.NotEqual(PipelineOf(before[0]).Version, PipelineOf(after[0]).Version);
+            Assert.Equal(before[0].Files.Where(f => f.Name != HostConfigurationComposer.PipelineFile).Select(f => f.Version),
+                         after[0].Files.Where(f => f.Name != HostConfigurationComposer.PipelineFile).Select(f => f.Version));
+
+            Assert.Equal(after[0].Version, hosts.DirectiveFor(keyA));
+            Assert.Equal(after[1].Version, hosts.DirectiveFor(keyB));
+        }
+
+        [Fact]
+        public async Task ASourceChange_GivesTheProductANewVersion_AtOnce()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var before = Composed(hosts, a);
+
+            var source = new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" };
+            var result = logs.SetProductSources(a.Id, [source], null, Admin);
+            Assert.True(result.Success, result.Message);
+
+            var after = Composed(hosts, a);
+
+            Assert.NotEqual(before.Version, after.Version);
+            Assert.Contains(after.Files, f => f.Name == "source-srv.json");
+        }
+
+        [Fact]
+        public async Task ALoginRotation_ReachesTheAgents_WithinTheMaxAge_AndChangesNoFile()
+        {
+            var (logs, hosts) = CreateServices();
+            var folder = Guid.NewGuid();
+            Assert.True(logs.SetFolderTenant(folder, HostConfigurationComposerTests.Tenant, Admin).Success);
+            var a = await AddProductAsync(logs, CreateType(logs), folder);
+            var before = Composed(hosts, a);
+
+            _secrets.Values["short-write-7"] = "rotated-short-password-0123";
+
+            Assert.Equal(before.Version, Composed(hosts, a).Version);
+
+            _time.Advance(HostLogConfigurationService.MaxAge);
+            var after = Composed(hosts, a);
+
+            Assert.NotEqual(before.Version, after.Version);
+            Assert.Equal(before.Files.Select(f => f.Version), after.Files.Select(f => f.Version));
+            Assert.Equal("rotated-short-password-0123", after.Secrets[HostConfigurationComposer.SecretPasswordKey("short")]);
+        }
+
+        [Fact]
+        public async Task TheComposition_IsDeterministic()
+        {
+            var (logs, first) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var (_, second) = CreateServices();
+
+            Assert.Equal(Composed(first, a).ToJson(), Composed(second, a).ToJson());
+        }
+
+
+        // === Who gets it ===
+
+        [Fact]
+        public async Task AKeyWithoutCanSendLogs_GetsNone_AndNoConfiguration()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var plain = AddKey(a, AccessKeyModel.FullPermissions);
+            var blocked = AddKey(a, LogKey, KeyState.Blocked);
+
+            foreach (var key in new[] { plain, blocked })
+            {
+                Assert.Equal(HostLogConfigurationService.NoConfiguration, hosts.DirectiveFor(key));
+
+                var answer = hosts.Serve(key.Id.ToString(), "10.0.0.1");
+
+                Assert.Equal(HostConfigurationAnswerStatus.Forbidden, answer.Status);
+                Assert.Null(answer.Configuration);
+            }
+
+            Assert.Empty(hosts.GetStates(a.Id).Deliveries);
+        }
+
+        [Fact]
+        public async Task AKeyWithCanSendLogs_GetsTheVersion_AndTheConfiguration()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            var answer = hosts.Serve(key.Id.ToString(), "10.0.0.1");
+
+            Assert.Equal(HostConfigurationAnswerStatus.Ok, answer.Status);
+            Assert.Equal(hosts.DirectiveFor(key), answer.Configuration.Version);
+            Assert.Null(HostConfigurationSchema.Check(answer.Configuration));
+
+            var delivery = Assert.Single(hosts.GetStates(a.Id).Deliveries);
+            Assert.Equal((key.Id, answer.Configuration.Version, "10.0.0.1"), (delivery.KeyId, delivery.Version, delivery.From));
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("not-a-key")]
+        [InlineData("6f0f8c34-3f5e-4bcb-9a52-6d1d00002038")]
+        public void AnUnknownKey_IsUnauthorized(string header)
+        {
+            var (_, hosts) = CreateServices();
+
+            var answer = hosts.Serve(header, null);
+
+            Assert.Equal(HostConfigurationAnswerStatus.Unauthorized, answer.Status);
+            Assert.Null(answer.Configuration);
+        }
+
+        [Fact]
+        public async Task TheAccessKey_NeverAppearsInTheConfiguration()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            var json = hosts.Serve(key.Id.ToString(), null).Configuration.ToJson();
+
+            foreach (var format in new[] { "D", "N", "B" })
+                Assert.DoesNotContain(key.Id.ToString(format), json, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public async Task AnAgent_GetsOnlyTheLoginsOfItsFoldersTenant()
+        {
+            var (logs, hosts) = CreateServices();
+            var folder = Guid.NewGuid();
+            Assert.True(logs.SetFolderTenant(folder, HostConfigurationComposerTests.Tenant, Admin).Success);
+            var type = CreateType(logs);
+            var inFolder = await AddProductAsync(logs, type, folder);
+            var outside = await AddProductAsync(logs, type);
+
+            var seven = Composed(hosts, inFolder).Secrets.Values.ToList();
+            var zero = Composed(hosts, outside).Secrets.Values.ToList();
+
+            Assert.Contains(HostConfigurationComposerTests.ShortPassword, seven);
+            Assert.Contains(HostConfigurationComposerTests.LongPassword, seven);
+            Assert.DoesNotContain(seven, v => v.StartsWith("other-tenant", StringComparison.Ordinal));
+            Assert.Contains("other-tenant-short", zero);
+            Assert.DoesNotContain(HostConfigurationComposerTests.ShortPassword, zero);
+        }
+
+        [Fact]
+        public async Task AProductWhoseLogsAreNotInUse_GetsNone()
+        {
+            var (_, hosts) = CreateServices();
+            var a = await _valuesCache.AddProductAsync(Unique("product"), Guid.Empty);
+            var key = AddKey(a, LogKey);
+
+            Assert.Equal(HostCompositionOutcome.NothingToSend, hosts.Get(a.Id).Outcome);
+            Assert.Equal(HostLogConfigurationService.NoConfiguration, hosts.DirectiveFor(key));
+            Assert.Equal(HostConfigurationAnswerStatus.NotFound, hosts.Serve(key.Id.ToString(), null).Status);
+        }
+
+        [Fact]
+        public async Task WithTheStoreOff_ThereIsNoDirective_AndNothingToFetch()
+        {
+            var (logs, hosts) = CreateServices(LogStoreOptions.Off);
+            var a = await AddProductAsync(logs, null);
+            var key = AddKey(a, LogKey);
+
+            Assert.Null(hosts.DirectiveFor(key));
+            Assert.Equal(HostConfigurationAnswerStatus.NotFound, hosts.Serve(key.Id.ToString(), null).Status);
+            Assert.DoesNotContain(Directives(hosts, a, key), d => d.StartsWith(HostLogConfigurationService.Directive, StringComparison.Ordinal));
+        }
+
+
+        // === The cache ===
+
+        // The secrets are read while composing, after the log model's lock: a source change made then is not in the
+        // composition, which is not cached, so the next request has the change.
+        [Fact]
+        public async Task AChangeWhileComposing_IsNotLostToTheCache()
+        {
+            ProductLogsService logs = null;
+            ProductModel a = null;
+            var secrets = new CallbackSecrets(_secrets);
+            (logs, var hosts) = CreateServices(secrets: secrets);
+            a = await AddProductAsync(logs, CreateType(logs));
+
+            secrets.OnRead = () =>
+            {
+                secrets.OnRead = null;
+                var source = new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" };
+                Assert.True(logs.SetProductSources(a.Id, [source], null, Admin).Success);
+            };
+
+            Assert.DoesNotContain(Composed(hosts, a).Files, f => f.Name == "source-srv.json");
+            Assert.Contains(Composed(hosts, a).Files, f => f.Name == "source-srv.json");
+        }
+
+        // A composition that throws is a refusal, cached like any answer: the directive and the data answer carrying it never fail.
+        [Fact]
+        public async Task ACompositionThatThrows_IsARefusal_CachedForTheMaxAge()
+        {
+            var secrets = new CallbackSecrets(_secrets);
+            var (logs, hosts) = CreateServices(secrets: secrets);
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            secrets.OnRead = () => throw new InvalidOperationException("broken");
+
+            var composition = hosts.Get(a.Id);
+            var reads = secrets.Reads;
+
+            Assert.Equal(HostCompositionOutcome.Refused, composition.Outcome);
+            Assert.Equal(HostLogConfigurationService.CompositionFailed, composition.Reason);
+            Assert.Null(hosts.DirectiveFor(key));
+            Assert.Equal(HostConfigurationAnswerStatus.Unavailable, hosts.Serve(key.Id.ToString(), null).Status);
+            Assert.DoesNotContain(Directives(hosts, a, key), d => d.StartsWith(HostLogConfigurationService.Directive, StringComparison.Ordinal));
+            Assert.Equal(reads, secrets.Reads);
+
+            secrets.OnRead = null;
+            _time.Advance(HostLogConfigurationService.MaxAge);
+
+            Assert.Equal(HostCompositionOutcome.Composed, hosts.Get(a.Id).Outcome);
+        }
+
+        [Fact]
+        public async Task ADeletedKey_LeavesNoDelivery()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            Assert.Equal(HostConfigurationAnswerStatus.Ok, hosts.Serve(key.Id.ToString(), null).Status);
+            Assert.Single(hosts.GetStates(a.Id).Deliveries);
+
+            Assert.NotNull(_valuesCache.RemoveAccessKey(key.Id));
+
+            Assert.Empty(hosts.GetStates(a.Id).Deliveries);
+        }
+
+        // The version is keyed by the server: the same key gives the same version (after a restart too, the key being kept
+        // in the secret folder), another key another one.
+        [Fact]
+        public async Task TheVersion_DependsOnTheServersKey_KeptInTheSecretFolder()
+        {
+            var (logs, first) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var (_, other) = CreateServices(versionKey: [.. Enumerable.Repeat((byte)9, 32)]);
+
+            Assert.NotEqual(Composed(first, a).Version, Composed(other, a).Version);
+
+            var folder = Path.Combine(Path.GetTempPath(), "hsm-version-key-" + Guid.NewGuid().ToString("N"));
+
+            try
+            {
+                var key = HostLogConfigurationService.ReadOrCreateVersionKey(new LogStoreSecretFolder(folder));
+
+                Assert.NotNull(key);
+                Assert.True(key.Length >= 16);
+                Assert.True(File.Exists(Path.Combine(folder, HostLogConfigurationService.VersionKeySecret)));
+                Assert.Equal(key, HostLogConfigurationService.ReadOrCreateVersionKey(new LogStoreSecretFolder(folder)));
+                Assert.Empty(HSMServer.LogStore.LogStoreStartup.FindStaleWriteLogins(folder, _store));
+            }
+            finally
+            {
+                Directory.Delete(folder, recursive: true);
+            }
+        }
+
+
+        // === Refused while something cannot be read ===
+
+        [Fact]
+        public async Task AnUnreadableFolderTenant_RefusesTheConfiguration_AndSendsNoDirective()
+        {
+            var (logs, _) = CreateServices();
+            var folder = Guid.NewGuid();
+            Assert.True(logs.SetFolderTenant(folder, HostConfigurationComposerTests.Tenant, Admin).Success);
+            var a = await AddProductAsync(logs, CreateType(logs), folder);
+            var key = AddKey(a, LogKey);
+
+            var tenantRow = "FolderLogTenant_" + folder;
+            _database.UnreadableProductLogsKeys.Add(tenantRow);
+            var (_, hosts) = CreateServices();
+
+            var composition = hosts.Get(a.Id);
+            var answer = hosts.Serve(key.Id.ToString(), null);
+
+            Assert.Equal(HostCompositionOutcome.Refused, composition.Outcome);
+            Assert.Contains(tenantRow, composition.Reason);
+            Assert.Null(hosts.DirectiveFor(key));
+            Assert.Equal(HostConfigurationAnswerStatus.Unavailable, answer.Status);
+            Assert.Null(answer.Configuration);
+            Assert.DoesNotContain(Directives(hosts, a, key), d => d.StartsWith(HostLogConfigurationService.Directive, StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public async Task AnUnreadableWriteLogin_RefusesTheConfiguration_AndSendsNoDirective()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+            var before = hosts.DirectiveFor(key);
+            Assert.NotNull(before);
+
+            _secrets.Values.Remove("long-write-0");
+            _time.Advance(HostLogConfigurationService.MaxAge);
+
+            var composition = hosts.Get(a.Id);
+
+            Assert.Equal(HostCompositionOutcome.Refused, composition.Outcome);
+            Assert.Contains("long-write-0", composition.Reason);
+            Assert.Null(hosts.DirectiveFor(key));
+            Assert.Equal(HostConfigurationAnswerStatus.Unavailable, hosts.Serve(key.Id.ToString(), null).Status);
+        }
+
+        // A refusal is logged when it starts and when its reason changes, not on every refill of the cache, and the line
+        // names the product and the reason, never a password.
+        [Fact]
+        public async Task ARefusal_IsLoggedOnce_AndAgainWhenItsReasonChanges()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var id = a.Id.ToString();
+
+            using var warns = new WarnCapture(line => line.Contains(id), NLog.LogLevel.Warn, typeof(HostLogConfigurationService).FullName);
+
+            Assert.Equal(HostCompositionOutcome.Composed, hosts.Get(a.Id).Outcome);
+            Assert.Empty(warns.Lines);
+
+            _secrets.Values.Remove("long-write-0");
+
+            for (var i = 0; i < 3; i++)
+            {
+                _time.Advance(HostLogConfigurationService.MaxAge);
+                Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id).Outcome);
+            }
+
+            var first = Assert.Single(warns.Lines);
+            Assert.Contains(a.DisplayName, first);
+            Assert.Contains("long-write-0", first);
+
+            // The product's folder has no tenant of its own: its logins are tenant 0's ("other-tenant-...").
+            _secrets.Values["long-write-0"] = "other-tenant-long";
+            _secrets.Values.Remove("short-write-0");
+
+            for (var i = 0; i < 3; i++)
+            {
+                _time.Advance(HostLogConfigurationService.MaxAge);
+                Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id).Outcome);
+            }
+
+            Assert.Equal(2, warns.Lines.Count);
+            Assert.Contains("short-write-0", warns.Lines[1]);
+
+            Assert.All(warns.Lines, line => Assert.DoesNotContain("other-tenant", line));
+        }
+
+        [Fact]
+        public async Task AnUnreadableTypeRow_RefusesTheConfiguration()
+        {
+            var (logs, _) = CreateServices();
+            var type = CreateType(logs);
+            var a = await AddProductAsync(logs, type);
+            _database.UnreadableProductLogsKeys.Add("LogProductType_" + type);
+            var (_, hosts) = CreateServices();
+
+            Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id).Outcome);
+        }
+
+        [Fact]
+        public async Task UnreadableGlobalMasking_RefusesTheConfiguration()
+        {
+            var (logs, _) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            _database.ShouldFailProductLogsOp = op => op == nameof(FailingDatabaseCore.GetLogSettings);
+            var (_, hosts) = CreateServices();
+
+            Assert.Equal(HostCompositionOutcome.Refused, hosts.Get(a.Id).Outcome);
+        }
+
+
+        // === The directive ===
+
+        [Fact]
+        public async Task TheDirective_IsTheLastOne_AndNamesTheVersionOrNone()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var logKey = AddKey(a, LogKey);
+            var plainKey = AddKey(a, AccessKeyModel.FullPermissions);
+
+            Assert.Equal($"log-configuration:{Composed(hosts, a).Version}", Directives(hosts, a, logKey).Last());
+            Assert.Equal("log-configuration:none", Directives(hosts, a, plainKey).Last());
+
+            // Without a key (a caller the server does not know) and without an agent version, none.
+            Assert.DoesNotContain(Directives(hosts, a, null), d => d.StartsWith(HostLogConfigurationService.Directive, StringComparison.Ordinal));
+            Assert.Empty(new AgentDirectives(null, null, _time, hosts).For(null, a, logKey));
+        }
+
+
+        // === What the agents report ===
+
+        [Fact]
+        public async Task TheReportedState_IsReadFromTheAgentsSensors()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+            var version = Composed(hosts, a).Version;
+
+            await AddValueAsync(key, a, "web-1/.module/Product logs/Configuration", $"{version} applied");
+            await AddValueAsync(key, a, "web-1/.module/Product logs/Sources/src-root", "ok", "all files read");
+            await AddValueAsync(key, a, "web-2/.module/Product logs/Configuration", $"{version} not fully applied: source-root.json refused");
+            await AddValueAsync(key, a, "web-2/.module/Product logs/Sources/src-containers", "not applied");
+
+            var states = hosts.GetStates(a.Id);
+
+            Assert.Equal(new[] { "web-1/.module", "web-2/.module" }, states.Hosts.Select(h => h.Host));
+
+            var web1 = states.Hosts[0];
+            Assert.Equal((version, true, (string)null), (web1.Version, web1.Applied, web1.Problem));
+            var source = Assert.Single(web1.Sources);
+            Assert.Equal(("src-root", LogSource.ConventionRootId, "ok", "all files read"), (source.ComponentId, source.SourceId, source.State, source.Detail));
+
+            var web2 = states.Hosts[1];
+            Assert.Equal((version, false, "source-root.json refused"), (web2.Version, web2.Applied, web2.Problem));
+            Assert.Equal("not applied", Assert.Single(web2.Sources).State);
+        }
+
+        [Theory]
+        [InlineData("0123456789abcdef applied", "0123456789abcdef", true, null)]
+        [InlineData("0123456789abcdef not fully applied: pipeline.json refused", "0123456789abcdef", false, "pipeline.json refused")]
+        [InlineData("0123456789abcdef", "0123456789abcdef", false, "")]
+        [InlineData("", null, false, null)]
+        public void AReport_IsParsed(string text, string version, bool applied, string problem)
+        {
+            Assert.Equal((version, applied, problem), HostLogConfigurationService.ParseReport(text));
+        }
+
+
+        private (ProductLogsService Logs, HostLogConfigurationService Hosts) CreateServices(LogStoreOptions store = null, ILogStoreSecrets secrets = null,
+            byte[] versionKey = null)
+        {
+            store ??= _store;
+
+            var settings = store.IsOn ? (ILogStoreSettings)new ConfiguredLogStore(store, new Mock<ILogStoreClient>().Object) : new UnconfiguredLogStore();
+            var logs = new ProductLogsService(_database, _valuesCache, _journal.Object, settings);
+            var hosts = new HostLogConfigurationService(logs, _valuesCache, store, secrets ?? _secrets, _time, versionKey ?? HostConfigurationComposerTests.VersionKey);
+
+            _disposables.Add(logs);
+            _disposables.Add(hosts);
+
+            return (logs, hosts);
+        }
+
+        private List<string> Directives(HostLogConfigurationService hosts, ProductModel product, AccessKeyModel key) =>
+            new AgentDirectives(null, null, _time, hosts).For(AgentVersion, product, key);
+
+        private static HostConfiguration Composed(HostLogConfigurationService hosts, ProductModel product)
+        {
+            var composition = hosts.Get(product.Id);
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+
+            return composition.Configuration;
+        }
+
+        private static HostConfigurationFile PipelineOf(HostConfiguration configuration) =>
+            configuration.Files.Single(f => f.Name == HostConfigurationComposer.PipelineFile);
+
+        private static LogTypeRules RulesOf(LogProductType type) => new()
+        {
+            MaskingRules = type.MaskingRules,
+            ParsingRules = type.ParsingRules,
+            ClassRoutes = type.ClassRoutes,
+            DefaultClass = type.DefaultClass,
+        };
+
+        private static string CreateType(ProductLogsService logs)
+        {
+            var name = Unique("type").ToLowerInvariant();
+
+            var created = logs.CreateType(name, null, Admin);
+            Assert.True(created.Success, created.Message);
+
+            var rules = logs.SetTypeRules(name, RulesOf(HostConfigurationComposerTests.GatewayType()), null, Admin);
+            Assert.True(rules.Success, rules.Message + string.Join("; ", rules.Errors?.Select(e => $"{e.Key}: {e.Value}") ?? []));
+
+            return name;
+        }
+
+        // Logs in use: the type set on the product (none: a log name of its own).
+        private async Task<ProductModel> AddProductAsync(ProductLogsService logs, string type, Guid? folder = null)
+        {
+            var product = await _valuesCache.AddProductAsync(Unique("product"), Guid.Empty);
+
+            if (folder is not null)
+            {
+                var moved = await _valuesCache.UpdateProductAsync(new ProductUpdate { Id = product.Id, FolderId = folder, Initiator = Admin }, default);
+                Assert.True(moved.IsOk, moved.Error);
+            }
+
+            var result = type is null ? logs.AddLogName(product.Id, Unique("logs"), null, Admin) : logs.SetProductType(product.Id, type, Admin);
+            Assert.True(result.Success, result.Message);
+
+            return _valuesCache.GetProduct(product.Id);
+        }
+
+        private AccessKeyModel AddKey(ProductModel product, KeyPermissions permissions, KeyState state = KeyState.Active)
+        {
+            var key = new AccessKeyModel(Guid.NewGuid(), product.Id) { ExpirationTime = DateTime.MaxValue }
+                .Update(new AccessKeyUpdate(Guid.Empty, state) { Permissions = permissions, DisplayName = Unique("key") });
+
+            Assert.NotNull(_valuesCache.AddAccessKey(key));
+
+            return key;
+        }
+
+        private async Task AddValueAsync(AccessKeyModel key, ProductModel product, string path, string value, string comment = null)
+        {
+            var result = await _valuesCache.AddSensorValueAsync(key.Id, product.Id,
+                new StringSensorValue { Path = path, Value = value, Comment = comment, Time = DateTime.UtcNow });
+
+            Assert.True(result.IsOk, result.Error);
+        }
+
+        private static string Unique(string prefix) => $"{prefix}_{Guid.NewGuid():N}";
+
+
+        // The test logins, with a hook run on every read (while composing).
+        private sealed class CallbackSecrets(ILogStoreSecrets inner) : ILogStoreSecrets
+        {
+            public Action OnRead { get; set; }
+
+            public int Reads { get; private set; }
+
+            public bool TryRead(string name, out string value)
+            {
+                Reads++;
+                OnRead?.Invoke();
+                return inner.TryRead(name, out value);
+            }
+        }
+    }
+}

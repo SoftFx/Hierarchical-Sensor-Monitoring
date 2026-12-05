@@ -10,7 +10,10 @@ using HSMServer.Authentication;
 using HSMServer.Controllers;
 using HSMServer.Core.Journal;
 using HSMServer.Core.Model;
+using HSMServer.Core.LogStore;
 using HSMServer.Core.ProductLogs;
+using HSMServer.Core.ProductLogs.Host;
+using HSMServer.Core.Tests.ProductLogs;
 using HSMServer.Core.TableOfChanges;
 using HSMServer.Core.Tests.MonitoringCoreTests;
 using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
@@ -58,6 +61,7 @@ namespace HSMServer.Core.Tests.Controllers
         private readonly Mock<IFolderManager> _folders = new();
         private readonly ProductLogsStoreNames _storeNames = new();
         private readonly ProductLogsService _model;
+        private readonly HostLogConfigurationService _hosts;
         private readonly ClaimsPrincipal _caller;
 
 
@@ -66,6 +70,7 @@ namespace HSMServer.Core.Tests.Controllers
         {
             _journal.Setup(j => j.AddRecord(It.IsAny<JournalRecordModel>())).Callback<JournalRecordModel>(_records.Enqueue);
             _model = new ProductLogsService(_databaseCoreManager.DatabaseCore, _valuesCache, _journal.Object, new UnconfiguredLogStore());
+            _hosts = new HostLogConfigurationService(_model, _valuesCache, LogStoreOptions.Off, new MemorySecrets());
 
             _users.Setup(u => u[OwnerId]).Returns(new User("admin") { Id = OwnerId, IsAdmin = true });
 
@@ -78,7 +83,11 @@ namespace HSMServer.Core.Tests.Controllers
             Admit(read: true, write: true);
         }
 
-        public void Dispose() => _model.Dispose();
+        public void Dispose()
+        {
+            _hosts.Dispose();
+            _model.Dispose();
+        }
 
 
         // === Who may call it ===
@@ -216,6 +225,32 @@ namespace HSMServer.Core.Tests.Controllers
 
             Assert.NotEmpty(_records);
             Assert.All(_records, r => Assert.Equal(InitiatorInfo.AsUser("admin").ToString(), r.Initiator));
+        }
+
+        [Fact]
+        public async Task TheHostConfiguration_IsShownWithItsFilesAndSources_AndWithoutTheWriteLogins()
+        {
+            var product = await AddProductAsync();
+            Assert.Equal(200, StatusOf(Controller().AddLogName(product.Id, new AddLogNameRequestDto { Name = $"legacy-{Guid.NewGuid():N}"[..20] })));
+
+            var secrets = HostConfigurationComposerTests.Secrets();
+            using var hosts = new HostLogConfigurationService(_model, _valuesCache, HostConfigurationComposerTests.Store(), secrets);
+
+            var result = Controller(hosts: hosts).GetProductLogHosts(product.Id);
+
+            Assert.Equal(200, StatusOf(result));
+            var dto = Assert.IsType<ProductLogHostsDto>(BodyOf(result));
+            Assert.True(dto.State == "composed", dto.Reason);
+            Assert.Equal(hosts.Get(product.Id).Version, dto.Version);
+            Assert.Contains(dto.Files, f => f.Name == "pipeline.json");
+            Assert.Contains(dto.Sources, s => s.SourceId == LogSource.ConventionRootId && s.Kind == "folder" && s.File == "source-root.json");
+            Assert.Empty(dto.Hosts);
+
+            var json = System.Text.Json.JsonSerializer.Serialize(dto);
+            Assert.All(secrets.Values.Values, password => Assert.DoesNotContain(password, json));
+
+            Assert.Equal(404, StatusOf(Controller(hosts: hosts).GetProductLogHosts(Guid.NewGuid())));
+            Assert.Equal("storeOff", Assert.IsType<ProductLogHostsDto>(BodyOf(Controller().GetProductLogHosts(product.Id))).State);
         }
 
         [Fact]
@@ -405,6 +440,7 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Contains(services, d => d.ServiceType == typeof(IHostedService) && d.ImplementationType == typeof(ProductLogsStoreNamesService));
 
             services.Replace(ServiceDescriptor.Singleton(_model));
+            services.Replace(ServiceDescriptor.Singleton<HSMServer.Core.Cache.ITreeValuesCache>(_valuesCache));
             services.Replace(ServiceDescriptor.Singleton(_folders.Object));
             services.Replace(ServiceDescriptor.Singleton(_users.Object));
             services.Replace(ServiceDescriptor.Singleton(_authorization.Object));
@@ -415,6 +451,7 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.False(scope.ServiceProvider.GetRequiredService<ILogStoreNameSource>().IsConfigured);
             Assert.IsType<UnconfiguredLogStore>(scope.ServiceProvider.GetRequiredService<ILogStoreSettings>());
             Assert.NotNull(scope.ServiceProvider.GetRequiredService<ProductLogsAdministrationService>());
+            Assert.Null(scope.ServiceProvider.GetRequiredService<HostLogConfigurationService>().DirectiveFor(new AccessKeyModel(OwnerId, Guid.NewGuid())));
             Assert.NotNull(ActivatorUtilities.CreateInstance<ProductLogsApiController>(scope.ServiceProvider));
             Assert.NotNull(ActivatorUtilities.CreateInstance<ProductLogsMcpTools>(scope.ServiceProvider));
             Assert.NotNull(ActivatorUtilities.CreateInstance<ProductLogsStoreNamesService>(scope.ServiceProvider));
@@ -539,6 +576,7 @@ namespace HSMServer.Core.Tests.Controllers
         [
             new(nameof(ProductLogsApiController.GetProductLogs), false, c => c.GetProductLogs(product)),
             new(nameof(ProductLogsApiController.GetProductLogHostRules), false, c => c.GetProductLogHostRules(product)),
+            new(nameof(ProductLogsApiController.GetProductLogHosts), false, c => c.GetProductLogHosts(product)),
             new(nameof(ProductLogsApiController.GetLogNames), false, c => c.GetLogNames()),
             new(nameof(ProductLogsApiController.GetStoreLogNames), false, c => c.GetStoreLogNames()),
             new(nameof(ProductLogsApiController.GetLogMaskingRules), false, c => c.GetLogMaskingRules()),
@@ -588,15 +626,16 @@ namespace HSMServer.Core.Tests.Controllers
                 .Returns(write ? ApiTokenAuthorization.Allowed : ApiTokenAuthorization.Forbidden);
         }
 
-        private ProductLogsAdministrationService Service(ProductLogsService model = null)
+        private ProductLogsAdministrationService Service(ProductLogsService model = null, HostLogConfigurationService hosts = null)
         {
             var store = new UnconfiguredLogStore();
 
-            return new ProductLogsAdministrationService(model ?? _model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object);
+            return new ProductLogsAdministrationService(model ?? _model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object,
+                hosts ?? _hosts);
         }
 
-        private ProductLogsApiController Controller(ProductLogsService model = null) =>
-            new(Service(model)) { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } } };
+        private ProductLogsApiController Controller(ProductLogsService model = null, HostLogConfigurationService hosts = null) =>
+            new(Service(model, hosts)) { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } } };
 
         private static IHttpContextAccessor HttpOf(ClaimsPrincipal caller) =>
             new HttpContextAccessor { HttpContext = new DefaultHttpContext { User = caller } };

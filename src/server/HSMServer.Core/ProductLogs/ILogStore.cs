@@ -62,16 +62,4 @@ namespace HSMServer.Core.ProductLogs
         public Task<IReadOnlyList<StoreNameValue>> GetNameValuesAsync(LogTenant tenant, TimeSpan window, CancellationToken token) =>
             Task.FromResult<IReadOnlyList<StoreNameValue>>([]);
     }
-
-
-    /// <summary>
-    /// What the host configuration of a product's agents is composed from (step 3): every source in effect for the product, with the
-    /// minimum age before the agent may delete an uploaded file of it (the retention of its log's storage class), and the
-    /// ages for the files under the conventional root, by application and log. The revision changes with any of it.
-    /// </summary>
-    public sealed record AgentLogConfig(string Revision, IReadOnlyList<AgentLogSource> Sources, IReadOnlyList<AgentRetentionRule> ConventionRetention);
-
-    public sealed record AgentLogSource(LogSource Source, bool FromProductType, TimeSpan? MinDeleteAge);
-
-    public sealed record AgentRetentionRule(string Application, string Log, TimeSpan MinDeleteAge);
 }
