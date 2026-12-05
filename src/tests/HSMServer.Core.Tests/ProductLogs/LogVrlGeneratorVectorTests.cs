@@ -293,6 +293,19 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
         [VectorFact]
+        public void FixTagMasking_ReachesATagAtTheStartOfEveryLineOfAMultiLineRecord()
+        {
+            var router = Router();
+
+            RunInVector(new LogRuleSet([new LogMaskingRule { Id = "fix", Kind = LogMaskingKind.FixTags, Tags = [554, 925] }], []),
+                Test("a tag starting a later line is masked, and a value ends at its line",
+                    Line("tts", "gw", "fix", "8=FIX.4.4|554=s-one|10=1\n554=s-two\r\n925=s-three\x01" + "10=2"),
+                    LogVrlGenerator.ClassOutput(router, "standard"),
+                    "!contains(string!(.message), \"s-\")", "starts_with(string!(.message), \"8=FIX.4.4|554=***|10=1\\n554=***\\r\\n925=***\")",
+                    "ends_with(string!(.message), \"10=2\")"));
+        }
+
+        [VectorFact]
         public void ASecretReference_NeverReachesTheHost_AndTextNearOneStaysLiteral()
         {
             // Vector replaces SECRET[backend.key] in the configuration text with the host's secret, string literals

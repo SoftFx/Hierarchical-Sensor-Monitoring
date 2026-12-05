@@ -349,7 +349,9 @@ namespace HSMServer.Core.ProductLogs.Vrl
 
             var (pattern, replacement) = rule.Kind switch
             {
-                LogMaskingKind.FixTags => ($@"(^|[\x01|])({string.Join("|", rule.Tags)})=[^\x01|]*", "${1}${2}=***"),
+                // A tag starts the text, follows a separator, or starts a line of a multi-line record; its value ends at
+                // the next separator or line end.
+                LogMaskingKind.FixTags => ($@"(^|[\x01|\r\n])({string.Join("|", rule.Tags)})=[^\x01|\r\n]*", "${1}${2}=***"),
                 LogMaskingKind.Regex => (rule.Pattern, rule.Replacement),
                 _ => throw new ArgumentOutOfRangeException(nameof(rule), $"Unknown masking kind {rule.Kind}"),
             };
