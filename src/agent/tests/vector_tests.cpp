@@ -1333,11 +1333,33 @@ namespace
         fs::remove_all(base, ec);
     }
 
-    // Everything done as for real, with this user standing in for Administrators: unelevated, the
-    // owner can only be set to the user, and only the granted principals keep access.
+    // The owner this process gives what it creates: the user unelevated, Administrators elevated (the
+    // default for members of Administrators).
+    std::vector<BYTE> DefaultOwnerSid()
+    {
+        HANDLE token = nullptr;
+        std::vector<BYTE> sid;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+            return sid;
+        DWORD size = 0;
+        GetTokenInformation(token, TokenOwner, nullptr, 0, &size);
+        std::vector<BYTE> buffer(size);
+        if (GetTokenInformation(token, TokenOwner, buffer.data(), size, &size))
+        {
+            const PSID owner = reinterpret_cast<TOKEN_OWNER*>(buffer.data())->Owner;
+            sid.resize(GetLengthSid(owner));
+            CopySid(static_cast<DWORD>(sid.size()), sid.data(), owner);
+        }
+        CloseHandle(token);
+        return sid;
+    }
+
+    // Everything done as for real, with the owner this process gives new objects standing in for
+    // Administrators: the files a test writes are owned by it, and unelevated the owner can only be set
+    // to it. Elevated it is Administrators itself, so the run is the production one.
     struct AsThisUser
     {
-        std::vector<BYTE> user = CurrentUserSid();
+        std::vector<BYTE> user = DefaultOwnerSid();
         BYTE system[SECURITY_MAX_SID_SIZE]{};
         vec::StateHardening how;
 
@@ -1345,6 +1367,7 @@ namespace
         {
             DWORD size = sizeof(system);
             CreateWellKnownSid(WinLocalSystemSid, nullptr, system, &size);
+            Check(!user.empty(), "setup: the default owner's SID");
             how.owner_sid = user.data();
             how.granted_sids = { system, user.data() };
         }
