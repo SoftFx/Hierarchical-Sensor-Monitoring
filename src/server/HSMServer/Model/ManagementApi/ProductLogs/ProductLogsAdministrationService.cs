@@ -246,6 +246,21 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public const int MaxPreviewFieldChars = 1024;
 
+        // The body a preview takes, checked before it is bound (BoundedBodyAttribute on the REST and page actions):
+        // - a line: JSON writes a byte of its message in at most 6 bytes (a control character as \u0001) and a UTF-16 unit
+        //   of its application or log in at most 6, plus 256 bytes of keys and punctuation;
+        // - the draft: one the preview accepts passes a save's checks, so its host's transforms are at most
+        //   ProductLogsValidator.MaxHostRulesBytes (256 KiB) and hold the values it carries; at 6 bytes a character, plus
+        //   its keys, 4 MiB holds it with room. The per-field limits alone bound nothing useful (200 rules of 50 steps with
+        //   2000-character patterns are over 100 MB), and a draft over the host budget is refused anyway;
+        // - 64 KiB of the request's own keys and whitespace.
+        // 50 lines of 209,152 bytes, the draft and the rest: 14,717,440 bytes (about 14 MiB), against Kestrel's 50 MiB.
+        public const int MaxPreviewLineJsonBytes = 6 * MaxPreviewLineBytes + 2 * 6 * MaxPreviewFieldChars + 256;
+
+        public const int MaxPreviewDraftJsonBytes = 4 * 1024 * 1024;
+
+        public const long MaxPreviewBodyBytes = (long)MaxPreviewLines * MaxPreviewLineJsonBytes + MaxPreviewDraftJsonBytes + 64 * 1024;
+
         /// <summary>
         /// The whole preview's deadline: the store's read and the lines' evaluation. The rules engine checks it between the
         /// patterns of a line; the line it cuts and those after it are counted (notPreviewed, deadlinePassed), not previewed.

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using HSMServer.Authentication;
+using HSMServer.Filters;
 using HSMServer.Model.ManagementApi;
 using HSMServer.Model.ManagementApi.Alerts;
 using HSMServer.Model.ManagementApi.ProductLogs;
@@ -332,7 +333,9 @@ namespace HSMServer.Controllers
         /// line the answer has the masked message (never the line as sent), the fields the rules produced, the rules that
         /// fired, ruleFailed, maskingFailed, dropped and the storage class. Computed in .NET by mirroring the host's VRL
         /// (engine "dotnet", approximate: true); a rule it cannot evaluate as Vector would is listed in ruleProblems. Nothing
-        /// is stored, cached or logged; the preview is journaled without its lines. Administrators only.
+        /// is stored, cached or logged; the preview is journaled without its lines. Administrators only. The whole preview
+        /// has 20 s: lines past it are counted in notPreviewed, and deadlinePassed says so. A body over about 14 MiB
+        /// (MaxPreviewBodyBytes) is a 413 before it is read.
         /// </summary>
         [HttpPost("logProductTypes/{name}/rules/preview")]
         [ProducesResponseType(typeof(LogRulesPreviewDto), StatusCodes.Status200OK)]
@@ -340,8 +343,10 @@ namespace HSMServer.Controllers
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status413PayloadTooLarge)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status503ServiceUnavailable)]
+        [BoundedBody(ProductLogsAdministrationService.MaxPreviewBodyBytes)]
         public async Task<IActionResult> PreviewLogProductTypeRules(string name, [FromBody] PreviewLogProductTypeRulesRequestDto request,
             CancellationToken token) =>
             (await _service.PreviewProductTypeRulesAsync(name, request, User, token)).ToActionResult();

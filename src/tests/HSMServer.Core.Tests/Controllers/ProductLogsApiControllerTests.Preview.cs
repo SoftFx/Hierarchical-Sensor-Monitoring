@@ -181,6 +181,88 @@ namespace HSMServer.Core.Tests.Controllers
         // === Never the line as it came ===
 
         [Fact]
+        public void TheBody_IsBoundedBeforeBinding_OnTheRestAndThePageActions()
+        {
+            foreach (var action in new[]
+            {
+                typeof(ProductLogsApiController).GetMethod(nameof(ProductLogsApiController.PreviewLogProductTypeRules))!,
+                typeof(ProductLogsController).GetMethod(nameof(ProductLogsController.PreviewProductTypeRules))!,
+            })
+                Assert.Equal(ProductLogsAdministrationService.MaxPreviewBodyBytes, action.GetCustomAttribute<HSMServer.Filters.BoundedBodyAttribute>()?.MaxBytes);
+
+            // The bound as documented: about 14 MiB, under Kestrel's 50 MiB.
+            Assert.Equal(14_717_440, ProductLogsAdministrationService.MaxPreviewBodyBytes);
+        }
+
+        [Fact]
+        public void TheLargestRequestTheLimitsAdmit_FitsTheBound_AndIsPreviewed()
+        {
+            var type = TypeWithRules();
+
+            // Every byte a control character: JSON writes each as \u0001, six bytes, the most it writes for a byte.
+            var line = new LogPreviewLineRequestDto
+            {
+                Message = new string('\u0001', ProductLogsAdministrationService.MaxPreviewLineBytes),
+                Application = new string('\u0001', ProductLogsAdministrationService.MaxPreviewFieldChars),
+                Log = new string('\u0001', ProductLogsAdministrationService.MaxPreviewFieldChars),
+            };
+            var request = new PreviewLogProductTypeRulesRequestDto { Lines = [.. Enumerable.Repeat(line, ProductLogsAdministrationService.MaxPreviewLines)] };
+
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(request, Wire).Length;
+            Assert.InRange(bytes, 1, ProductLogsAdministrationService.MaxPreviewBodyBytes - ProductLogsAdministrationService.MaxPreviewDraftJsonBytes);
+            Assert.InRange(JsonSerializer.SerializeToUtf8Bytes(line, Wire).Length, 1, ProductLogsAdministrationService.MaxPreviewLineJsonBytes);
+
+            Assert.Equal(ProductLogsAdministrationService.MaxPreviewLines, Preview(type, request).Lines.Count);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ABodyOverTheBound_Is413_AndTheActionNeverBindsIt(bool withLength)
+        {
+            var filter = new HSMServer.Filters.BoundedBodyAttribute(1000);
+
+            var (over, overRan) = await RunFilterAsync(filter, new byte[1001], withLength);
+            Assert.False(overRan);
+            var refused = Assert.IsType<ObjectResult>(over.Result);
+            Assert.Equal(413, refused.StatusCode);
+            Assert.Equal(ManagementApiErrors.PayloadTooLargeCode, Assert.IsType<ManagementApiErrorDto>(refused.Value).Error);
+
+            var body = Encoding.UTF8.GetBytes(new string('x', 1000));
+            var (atLimit, atLimitRan) = await RunFilterAsync(filter, body, withLength);
+            Assert.True(atLimitRan);
+            Assert.Null(atLimit.Result);
+            Assert.Equal(body, await ReadAllAsync(atLimit.HttpContext.Request.Body));
+        }
+
+        private static async Task<(Microsoft.AspNetCore.Mvc.Filters.ResourceExecutingContext Context, bool Ran)> RunFilterAsync(
+            HSMServer.Filters.BoundedBodyAttribute filter, byte[] body, bool withLength)
+        {
+            var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            http.Request.Body = new System.IO.MemoryStream(body);
+            http.Request.ContentLength = withLength ? body.Length : null;
+
+            var action = new ActionContext(http, new Microsoft.AspNetCore.Routing.RouteData(), new Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor());
+            var context = new Microsoft.AspNetCore.Mvc.Filters.ResourceExecutingContext(action, [], []);
+            var ran = false;
+
+            await filter.OnResourceExecutionAsync(context, () =>
+            {
+                ran = true;
+                return Task.FromResult(new Microsoft.AspNetCore.Mvc.Filters.ResourceExecutedContext(action, []));
+            });
+
+            return (context, ran);
+        }
+
+        private static async Task<byte[]> ReadAllAsync(System.IO.Stream stream)
+        {
+            using var copy = new System.IO.MemoryStream();
+            await stream.CopyToAsync(copy);
+            return copy.ToArray();
+        }
+
+        [Fact]
         public void TheAnswer_NeverHoldsTheLineAsSent_TheMaskingInForceRunsFirst_AndTheDraftOnlyAddsMasking()
         {
             var type = TypeWithRules(new LogTypeRules { MaskingRules = [PasswordMask("type-password")], ParsingRules = [UserRule()] });

@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using HSMServer.Attributes;
 using HSMServer.Authentication;
+using HSMServer.Filters;
 using HSMServer.Model.ManagementApi;
 using HSMServer.Model.ManagementApi.Alerts;
 using HSMServer.Model.ManagementApi.ProductLogs;
@@ -179,6 +180,7 @@ namespace HSMServer.Controllers
 
         [HttpPost]
         [ValidateAntiForgeryToken]
+        [BoundedBody(ProductLogsAdministrationService.MaxPreviewBodyBytes)]
         public async Task<IActionResult> PreviewProductTypeRules(string name, [FromBody] PreviewLogProductTypeRulesRequestDto request, CancellationToken token) =>
             (await _service.PreviewProductTypeRulesAsync(name, request, CurrentUser, token, Access)).ToActionResult();
     }
