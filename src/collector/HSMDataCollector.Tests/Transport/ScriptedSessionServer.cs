@@ -57,6 +57,8 @@ namespace HSMDataCollector.Tests.Transport
         private int _listFramesBeforeFailure = -1;
         private int _listFailStatus;
         private int _silentRequests;
+        private string _silentListText;
+        private int _silentListFrames;
         private string _holdAckPath;
         private int _acksToHold;
         private int _answerPings = 1;
@@ -200,6 +202,19 @@ namespace HSMDataCollector.Tests.Transport
         {
             lock (_script)
                 _silentRequests = requests;
+        }
+
+        /// <summary>
+        /// The next <paramref name="frames"/> <c>list</c> frames that contain <paramref name="text"/> are recorded and get no
+        /// ack (#2013); 0 lifts it.
+        /// </summary>
+        public void StaySilentOnListContaining(string text, int frames)
+        {
+            lock (_script)
+            {
+                _silentListText = text;
+                _silentListFrames = frames;
+            }
         }
 
         /// <summary>
@@ -490,6 +505,11 @@ namespace HSMDataCollector.Tests.Transport
                 else if (_silentRequests > 0)
                 {
                     _silentRequests--;
+                    status = 0;
+                }
+                else if (op == "list" && _silentListFrames > 0 && text.Contains(_silentListText))
+                {
+                    _silentListFrames--;
                     status = 0;
                 }
                 else if (op == "list" && _listFramesBeforeFailure >= 0)

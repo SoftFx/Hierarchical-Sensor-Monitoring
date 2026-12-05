@@ -4205,7 +4205,7 @@ namespace
         // the build that has a session transport.
         if (action.rfind("session_server_", 0) == 0 || action.rfind("expect_session_", 0) == 0 || action == "create_collector_on_session" ||
             action == "expect_refused_upgrades_at_least" || action == "expect_no_http_requests" || action == "session_http_request" ||
-            action == "expect_directives_received" || action == "expect_directive_received")
+            action == "expect_directives_received" || action == "expect_directive_received" || action == "stop_waits_before_value_loops_for_list")
         {
 #if defined(HSM_COLLECTOR_HTTP)
             auto& server = SessionServer(state);
@@ -4328,6 +4328,39 @@ namespace
             {
                 Require(step.size() >= 2, "session_server_stay_silent requires a count");
                 server.StaySilentFor(ToInt(step[1]));
+                return;
+            }
+
+            if (action == "session_server_stay_silent_on_list")
+            {
+                // text|count (#2013): the next `count` list frames that contain `text` are recorded and get no ack.
+                Require(step.size() >= 3, "session_server_stay_silent_on_list requires a text and a count");
+                server.StaySilentOnListContaining(step[1], ToInt(step[2]));
+                return;
+            }
+
+            if (action == "stop_waits_before_value_loops_for_list")
+            {
+                // text|timeout_ms (#2013): the next stops, right before they join the worker (which still sends),
+                // wait until the server has a list request that contains `text`, at most `timeout_ms`; then a
+                // session_server_stay_silent_on_list still armed is lifted.
+                Require(step.size() >= 3, "stop_waits_before_value_loops_for_list requires a text and a timeout in ms");
+                Require(state.collector.value != nullptr, "stop_waits_before_value_loops_for_list: no collector");
+                auto* const scripted = &server;
+                const std::string text = step[1];
+                const int timeout_ms = ToInt(step[2]);
+                hsm::collector::large_files::test::BeforeWorkerStop(state.collector.value, [scripted, text, timeout_ms] {
+                    const auto seen = [&] {
+                        for (const auto& request : scripted->SessionRequests())
+                            if (request.frame.find("\"op\":\"list\"") != std::string::npos && request.frame.find(text) != std::string::npos)
+                                return true;
+                        return false;
+                    };
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+                    while (!seen() && std::chrono::steady_clock::now() < deadline)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    scripted->StaySilentOnListContaining(text, 0);
+                });
                 return;
             }
 

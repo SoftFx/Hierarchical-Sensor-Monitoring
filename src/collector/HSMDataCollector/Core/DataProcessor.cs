@@ -172,31 +172,43 @@ namespace HSMDataCollector.Core
             // connection is closed before the session.
             // The file queue's drain waits only until the routed values no begin was answered for are back in it (as in the
             // native collector, whose stop gives them back before its drain), not for the close of the file connection.
+            // They are given back only once the file queue's loop is over (#2013): that loop would take one and send it, and
+            // the cancellation of the queue's stop could cut that send after the server had stored it, for the drain to
+            // send the value again.
             // A start rollback clears the queues without counting: there the large files' stop starts only after that, so a
             // value it gives back waits in the file queue for the next Start.
             var largeFiles = LargeFiles;
             var flush = mode.FlushAcceptedWork();
             var routedReleased = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var fileLoopOver = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var largeFilesStop = largeFiles != null && flush
-                ? Task.Run(() => largeFiles.Stop(() => routedReleased.TrySetResult(true)))
+                ? Task.Run(() => largeFiles.Stop(fileLoopOver.Task, () => routedReleased.TrySetResult(true)))
                 : Task.CompletedTask;
 
             if (largeFiles == null || !flush)
                 routedReleased.TrySetResult(true);
 
-            await TryStopPhase(() => SensorStorage.WaitForDynamicStartTasksAsync(), failures).ConfigureAwait(false);
-            await TryStopPhase(() => SensorStorage.StopAsync(), failures).ConfigureAwait(false);
-
-            if (flush)
+            try
             {
-                await StopWithFlushAsync(mode, Task.WhenAny(routedReleased.Task, largeFilesStop), failures).ConfigureAwait(false);
+                await TryStopPhase(() => SensorStorage.WaitForDynamicStartTasksAsync(), failures).ConfigureAwait(false);
+                await TryStopPhase(() => SensorStorage.StopAsync(), failures).ConfigureAwait(false);
+
+                if (flush)
+                {
+                    await StopWithFlushAsync(mode, Task.WhenAny(routedReleased.Task, largeFilesStop), fileLoopOver, failures).ConfigureAwait(false);
+                }
+                else
+                {
+                    await StopWithoutFlushAsync(mode, failures).ConfigureAwait(false);
+
+                    if (largeFiles != null)
+                        largeFilesStop = Task.Run(() => largeFiles.Stop());
+                }
             }
-            else
+            finally
             {
-                await StopWithoutFlushAsync(mode, failures).ConfigureAwait(false);
-
-                if (largeFiles != null)
-                    largeFilesStop = Task.Run(() => largeFiles.Stop());
+                // Set where the file queue's stop ends; here too, so the large files' stop never waits for a stop that failed.
+                fileLoopOver.TrySetResult(true);
             }
 
             await TryStopPhase(() => largeFilesStop, failures).ConfigureAwait(false);
@@ -207,7 +219,7 @@ namespace HSMDataCollector.Core
                 throw new AggregateException("One or more phases of DataProcessor.StopAsync failed; remaining phases completed.", failures);
         }
 
-        private async Task StopWithFlushAsync(ShutdownMode mode, Task routedReleased, List<Exception> failures)
+        private async Task StopWithFlushAsync(ShutdownMode mode, Task routedReleased, TaskCompletionSource<bool> fileLoopOver, List<Exception> failures)
         {
             // Stop all queues so their processing loops exit; items remain in each queue's buffer
             // ready for a bounded flush. Each StopAsync returns whether the loop actually exited
@@ -233,7 +245,18 @@ namespace HSMDataCollector.Core
             await Task.WhenAll(
                 TryStopPhase(async () => dataStopped = await _dataQueue.StopAsync(mode).ConfigureAwait(false), failures),
                 TryStopPhase(async () => priorityStopped = await _priorityQueue.StopAsync(mode).ConfigureAwait(false), failures),
-                TryStopPhase(async () => fileStopped = await _fileQueue.StopAsync(mode).ConfigureAwait(false), failures),
+                TryStopPhase(async () =>
+                {
+                    try
+                    {
+                        fileStopped = await _fileQueue.StopAsync(mode).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        // The loop is over, or did not stop within its bound: the large files' stop may give its values back.
+                        fileLoopOver.TrySetResult(true);
+                    }
+                }, failures),
                 TryStopPhase(async () => commandStopped = await _commandQueue.StopAsync(mode).ConfigureAwait(false), failures)).ConfigureAwait(false);
 
             // One budget for the whole drain (#1659 A7), as in the native collector: a stop must
@@ -286,9 +309,9 @@ namespace HSMDataCollector.Core
                 Volatile.Write(ref _diagnosticsSuppressedFlag, 1);
 
                 // The large files' stop gives the routed values no begin was answered for back to the file queue (as in the
-                // native collector, whose stop does it before its drain): its drain waits for that (the end of the upload
-                // in progress, cut, at most 1 s), not for the close of the file connection. It ran beside the drains above; its failures are collected
-                // where StopAsync awaits it.
+                // native collector, whose stop does it before its drain), once the file queue's loop is over (#2013): its
+                // drain waits for that (the end of the upload in progress, cut, at most 1 s), not for the close of the file
+                // connection. It ran beside the drains above; its failures are collected where StopAsync awaits it.
                 await routedReleased.ConfigureAwait(false);
 
                 if (fileStopped)

@@ -415,6 +415,27 @@ a_routed_value_that_has_not_begun_at_a_stop_goes_in_the_stop_drain|expect_sessio
 a_routed_value_that_has_not_begun_at_a_stop_goes_in_the_stop_drain|expect_session_accepted_contains|list|97,97,97,97,97,97,97,97|0
 a_routed_value_that_has_not_begun_at_a_stop_goes_in_the_stop_drain|expect_file_begins|report.txt|0|0
 a_routed_value_that_has_not_begun_at_a_stop_goes_in_the_stop_drain|expect_routed_file_values_waiting|0|0
+
+# #2013: the stop gives that value back only once the loops that send values are over (managed: the file queue's loop;
+# native: the worker), so the drain is its only sender. Given back while they still ran, a loop would take it and send it;
+# the stop's cancellation would cut that send after the server had stored the frame, and the drain would send it again.
+# The stop is held right before it stops those loops, until a list frame with the value reached the server or for 1 s;
+# the server leaves that frame without an ack, so the cancellation always finds its send in flight.
+
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|session_server_hello|65536|30
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|create_collector_on_session|50|20|5000
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|file_server_accept_upgrades
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|session_server_ack|commands|500
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|create_file_sensor|contract/session/big-file|report|txt
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|start
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|expect_session_requests_containing_at_least|commands|contract/session/big-file"|1|15
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|add_file_value|0|repeat:a:20000|Warning|big
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|expect_routed_file_values_waiting|1|10
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|session_server_stay_silent_on_list|97,97,97,97,97,97,97,97|1
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|stop_waits_before_value_loops_for_list|97,97,97,97,97,97,97,97|1000
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|stop
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|expect_session_requests_containing|list|97,97,97,97,97,97,97,97|1|5
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|expect_routed_file_values_waiting|0|0
 # --- the access key can no longer send ---
 
 a_1008_is_final_until_the_next_start|create_collector_on_session|100|50|10000

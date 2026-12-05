@@ -372,13 +372,14 @@ namespace HSMDataCollector.LargeFiles
         }
 
         /// <summary>Cuts the upload in progress and waits for the thread at most a short bound. Never throws.</summary>
-        internal void Stop() => Stop(null);
+        internal void Stop() => Stop(null, null);
 
         /// <summary>
-        /// The same; <paramref name="released"/> is called once the routed values were given back or dropped (before the
-        /// file connection's close), or at once when there was nothing to stop.
+        /// The same; the routed values no begin was answered for are given back only once <paramref name="giveBackAfter"/>
+        /// has ended (the stop of the file queue's loop, #2013), and <paramref name="released"/> is called once they were
+        /// given back or dropped (before the file connection's close), or at once when there was nothing to stop.
         /// </summary>
-        internal void Stop(Action released)
+        internal void Stop(Task giveBackAfter, Action released)
         {
             lock (_gate)
             {
@@ -400,10 +401,21 @@ namespace HSMDataCollector.LargeFiles
             // A routed upload that was cut discards its part on this connection first (its thread, within the wait below).
             WaitForUpload();
 
+            // A value given back while the file queue's loop still ran could be taken and sent by that loop, its send cut
+            // by the queue's stop after the server had stored it, and sent again by the stop drain (#2013). The stop that
+            // passes this task ends it once that loop is over, whether or not it stopped within its bound.
+            WaitQuietly(giveBackAfter);
+
             ReleaseAllRouted("the collector stopped");
             Released(released);
 
             try { _transport?.Channel.Close("the collector stopped"); }
+            catch (Exception) { }
+        }
+
+        private static void WaitQuietly(Task task)
+        {
+            try { task?.Wait(); }
             catch (Exception) { }
         }
 

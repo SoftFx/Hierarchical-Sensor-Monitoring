@@ -181,7 +181,13 @@ as soon as it is taken, as a queued value does.
   registration, behind another upload, or against a server whose 404/400 had not come yet) goes back to the file queue
   (`DataProcessor.RequeueFile`, taken whatever the collector's state), whose stop drain sends it the ordinary way: a
   `list` frame when it fits, else dropped and counted as before. DataProcessor's stop drains the file queue only after
-  the uploader's stop has given them back. A value given back to a file queue that is not drained (a Dispose after a
+  the uploader's stop has given them back, and the uploader's stop gives them back only once the file queue's loop is
+  over (stopped, or past its stop bound, in which case the file queue is not drained) (#2013): given back while that
+  loop still ran, a value could be taken and sent by it, its send cut by the queue's stop after the server had stored
+  the frame, and sent again by the drain. So the drain is the only sender of a given-back value, and sends it once. The
+  native collector gives them back once its worker is joined (`LargeFiles::StopUploader` before the worker's stop,
+  `LargeFiles::ReleaseRouted` after it). Conformance: `large_file_contract`,
+  `a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only`. A value given back to a file queue that is not drained (a Dispose after a
   failed Start) is dropped at Dispose: one line with the count, counted under the file queue. One whose upload had begun is a dropped file value, as above: a routed upload cut by Stop
   discards its part while the connection is there, otherwise the part expires; one whose `stored` answer was on its way
   is still counted as dropped (Stop over-reports rather than under-reports). The same in the native collector.

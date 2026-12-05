@@ -2621,6 +2621,12 @@ namespace hsm::collector::large_files
 
     void LargeFiles::Stop() noexcept
     {
+        StopUploader();
+        ReleaseRouted();
+    }
+
+    void LargeFiles::StopUploader() noexcept
+    {
 #if defined(HSM_COLLECTOR_LARGE_FILES)
         std::thread thread;
         {
@@ -2660,6 +2666,12 @@ namespace hsm::collector::large_files
             ReleaseThreadToken(impl_->thread_token_.exchange(0));
             (void)token;
         }
+#endif
+    }
+
+    void LargeFiles::ReleaseRouted() noexcept
+    {
+#if defined(HSM_COLLECTOR_LARGE_FILES)
         // Routed sends are values. One no begin was answered for goes back to the value queue, whose stop
         // drain sends it the ordinary way (or drops and counts it when it does not fit a frame): a
         // server without file connections loses nothing it gets today. One whose upload had begun is
