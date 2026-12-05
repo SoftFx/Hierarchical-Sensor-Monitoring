@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using HSMCommon.Model;
 using HSMCommon.TaskResult;
 using HSMDatabase.AccessManager;
@@ -246,7 +247,19 @@ namespace HSMServer.Core.Tests.Infrastructure
                 throw new InvalidOperationException($"Simulated DB failure for {op}");
         }
 
-        public ProductLogsRows<ProductLogsEntity> GetAllProductLogs() => _inner.GetAllProductLogs();
+        // Keys of product-logs rows that read as unreadable (a row the database cannot deserialize): the row stays stored
+        // and the scan reports its key, as the real scan does for a corrupt row.
+        public HashSet<string> UnreadableProductLogsKeys { get; } = new(StringComparer.Ordinal);
+
+        private ProductLogsRows<T> WithUnreadable<T>(ProductLogsRows<T> rows, Func<T, string> keyOf)
+        {
+            var unreadable = rows.Rows.Where(r => UnreadableProductLogsKeys.Contains(keyOf(r))).ToList();
+
+            return new ProductLogsRows<T>([.. rows.Rows.Except(unreadable)], [.. rows.UnreadableKeys, .. unreadable.Select(keyOf)]);
+        }
+
+        public ProductLogsRows<ProductLogsEntity> GetAllProductLogs() =>
+            WithUnreadable(_inner.GetAllProductLogs(), r => "ProductLogs_" + r.ProductId);
 
         public void PutProductLogs(ProductLogsEntity entity)
         {
@@ -260,7 +273,8 @@ namespace HSMServer.Core.Tests.Infrastructure
             _inner.RemoveProductLogs(productId);
         }
 
-        public ProductLogsRows<LogProductTypeEntity> GetAllLogProductTypes() => _inner.GetAllLogProductTypes();
+        public ProductLogsRows<LogProductTypeEntity> GetAllLogProductTypes() =>
+            WithUnreadable(_inner.GetAllLogProductTypes(), r => "LogProductType_" + r.Name);
 
         public void PutLogProductType(LogProductTypeEntity entity)
         {
@@ -286,7 +300,8 @@ namespace HSMServer.Core.Tests.Infrastructure
             _inner.PutLogSettings(entity);
         }
 
-        public ProductLogsRows<FolderLogTenantEntity> GetAllFolderLogTenants() => _inner.GetAllFolderLogTenants();
+        public ProductLogsRows<FolderLogTenantEntity> GetAllFolderLogTenants() =>
+            WithUnreadable(_inner.GetAllFolderLogTenants(), r => "FolderLogTenant_" + r.FolderId);
 
         public void PutFolderLogTenant(FolderLogTenantEntity entity)
         {

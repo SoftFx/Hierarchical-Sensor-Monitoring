@@ -179,12 +179,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // === The masking rules of all types ===
 
         public ManagementReadResult<LogMaskingRulesDto> GetMaskingRules(ClaimsPrincipal caller) =>
-            Read(caller, () =>
-            {
-                var (rules, revision) = _model.GetGlobalMasking();
-
-                return ManagementReadResult<LogMaskingRulesDto>.Ok(new LogMaskingRulesDto { Rules = [.. rules.Select(ProductLogsDtoMapper.ToDto)], Revision = revision });
-            });
+            Read(caller, () => ManagementReadResult<LogMaskingRulesDto>.Ok(MaskingDto()));
 
         public PolicyWriteResult<LogMaskingRulesDto> SetMaskingRules(SetLogMaskingRulesRequestDto request, ClaimsPrincipal caller) =>
             Write(caller, initiator =>
@@ -197,13 +192,22 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
                 var result = _model.SetGlobalMasking(rules, initiator);
 
-                if (!result.Success)
-                    return Fail<LogMaskingRulesDto, IReadOnlyList<LogMaskingRule>>(result);
-
-                var (saved, revision) = _model.GetGlobalMasking();
-
-                return PolicyWriteResult<LogMaskingRulesDto>.Ok(new LogMaskingRulesDto { Rules = [.. saved.Select(ProductLogsDtoMapper.ToDto)], Revision = revision });
+                return result.Success
+                    ? PolicyWriteResult<LogMaskingRulesDto>.Ok(MaskingDto())
+                    : Fail<LogMaskingRulesDto, IReadOnlyList<LogMaskingRule>>(result);
             });
+
+        private LogMaskingRulesDto MaskingDto()
+        {
+            var (rules, revision) = _model.GetGlobalMasking();
+
+            return new LogMaskingRulesDto
+            {
+                Rules = [.. rules.Select(ProductLogsDtoMapper.ToDto)],
+                Revision = revision,
+                UnreadableRows = _model.IsRowUnreadable(ProductLogsService.LogSettingsRowKey) ? [ProductLogsService.LogSettingsRowKey] : null,
+            };
+        }
 
 
         // === Folder tenants ===
@@ -264,11 +268,20 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         private LogProductTypeDto TypeDto(LogProductType type) => ProductLogsDtoMapper.ToDto(type, _model.ProductsOfType(type.Name));
 
-        private FolderLogTenantDto FolderTenantDto(Guid folderId, LogTenant? tenant) => new()
+        // A folder whose stored tenant cannot be read shows no tenant, never the default it would read as.
+        private FolderLogTenantDto FolderTenantDto(Guid folderId, LogTenant? tenant)
         {
-            FolderId = folderId,
-            Tenant = (tenant ?? _store.DefaultTenant).ToString(),
-            IsDefault = tenant is null,
-        };
+            var key = ProductLogsService.FolderTenantRowKey(folderId);
+
+            if (_model.IsRowUnreadable(key))
+                return new FolderLogTenantDto { FolderId = folderId, UnreadableRows = [key] };
+
+            return new FolderLogTenantDto
+            {
+                FolderId = folderId,
+                Tenant = (tenant ?? _store.DefaultTenant).ToString(),
+                IsDefault = tenant is null,
+            };
+        }
     }
 }

@@ -433,6 +433,116 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(ProductLogsOutcome.Conflict, CreateService().GetRuleSet(untyped.Id).Outcome);
         }
 
+        // === A row that failed to read or parse is never replaced or deleted ===
+
+        [Fact]
+        public void UnreadableMaskingRulesOfAllTypes_AreNotOverwritten_AndTheConflictNamesTheRow()
+        {
+            var stored = new LogMaskingRule { Kind = LogMaskingKind.JsonKeys, Keys = ["password"] };
+            Assert.True(CreateService().SetGlobalMasking([stored], Admin).Success);
+            var before = JsonSerializer.Serialize(_databaseCoreManager.DatabaseCore.GetLogSettings());
+
+            _database.ShouldFailProductLogsOp = op => op == nameof(FailingDatabaseCore.GetLogSettings);
+            var service = CreateService();
+            _database.ShouldFailProductLogsOp = null;
+
+            Assert.Contains("LogSettings_", service.UnreadableRows);
+
+            var result = service.SetGlobalMasking([new LogMaskingRule { Kind = LogMaskingKind.JsonKeys, Keys = ["secret"] }], Admin);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+            Assert.Contains("LogSettings_", result.Message);
+            Assert.Equal(before, JsonSerializer.Serialize(_databaseCoreManager.DatabaseCore.GetLogSettings()));
+        }
+
+        [Fact]
+        public void AFolderTenantThatDoesNotParse_IsUnreadable_AndIsNeitherReplacedNorRemoved()
+        {
+            var folder = Guid.NewGuid();
+            var key = "FolderLogTenant_" + folder;
+            _databaseCoreManager.DatabaseCore.PutFolderLogTenant(new FolderLogTenantEntity { FolderId = folder, Tenant = "not a tenant" });
+
+            var service = CreateService();
+
+            Assert.Contains(key, service.UnreadableRows);
+            Assert.True(service.IsRowUnreadable(key));
+
+            foreach (var tenant in new LogTenant?[] { new LogTenant(3, 7), null })
+            {
+                var result = service.SetFolderTenant(folder, tenant, Admin);
+
+                Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+                Assert.Contains(key, result.Message);
+            }
+
+            Assert.Equal("not a tenant", Assert.Single(_databaseCoreManager.DatabaseCore.GetAllFolderLogTenants().Rows, r => r.FolderId == folder).Tenant);
+            Assert.Empty(_records);
+        }
+
+        [Fact]
+        public void AnUnreadableFolderTenant_IsNotReplaced()
+        {
+            var folder = Guid.NewGuid();
+            var key = "FolderLogTenant_" + folder;
+            Assert.True(CreateService().SetFolderTenant(folder, new LogTenant(3, 7), Admin).Success);
+            _database.UnreadableProductLogsKeys.Add(key);
+
+            var service = CreateService();
+            var result = service.SetFolderTenant(folder, new LogTenant(4, 4), Admin);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+            Assert.Contains(key, result.Message);
+            Assert.Equal("3:7", Assert.Single(_databaseCoreManager.DatabaseCore.GetAllFolderLogTenants().Rows, r => r.FolderId == folder).Tenant);
+        }
+
+        [Fact]
+        public void AnUnreadableProductType_IsNeitherReplacedNorRemoved_AndReadsAsUnreadable()
+        {
+            var name = "broken-" + Guid.NewGuid().ToString("N")[..8];
+            var key = "LogProductType_" + name;
+            CreateType(CreateService(), name);
+            _database.UnreadableProductLogsKeys.Add(key);
+
+            var service = CreateService();
+
+            var outcomes = new[]
+            {
+                service.GetProductType(name),
+                service.CreateType(name, null, Admin),
+                service.UpdateTypeDescription(name, "changed", Admin),
+                service.SetTypeSources(name, [], Admin),
+                service.SetTypeRules(name, new LogTypeRules(), null, Admin),
+                service.DeleteType(name, Admin),
+            };
+
+            Assert.All(outcomes, result =>
+            {
+                Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+                Assert.Contains(key, result.Message);
+            });
+            Assert.Contains(_databaseCoreManager.DatabaseCore.GetAllLogProductTypes().Rows, r => r.Name == name);
+        }
+
+        [Fact]
+        public async Task AnUnreadableProductRow_IsNotReplaced_AndTheViewNamesIt()
+        {
+            var a = await AddProductAsync();
+            var key = "ProductLogs_" + a.Id;
+            Assert.True(CreateService().AddLogName(a.Id, Unique("legacy"), null, Admin).Success);
+            var before = JsonSerializer.Serialize(_databaseCoreManager.DatabaseCore.GetAllProductLogs().Rows.Single(r => r.ProductId == a.Id));
+            _database.UnreadableProductLogsKeys.Add(key);
+
+            var service = CreateService();
+
+            Assert.Contains(key, service.GetProduct(a.Id).Value.UnreadableRows);
+
+            var result = service.AddLogName(a.Id, Unique("other"), null, Admin);
+
+            Assert.Equal(ProductLogsOutcome.Conflict, result.Outcome);
+            Assert.Contains(key, result.Message);
+            Assert.Equal(before, JsonSerializer.Serialize(_databaseCoreManager.DatabaseCore.GetAllProductLogs().Rows.Single(r => r.ProductId == a.Id)));
+        }
+
         [Fact]
         public void SetTypeRules_AStaleRevision_IsAConflict()
         {

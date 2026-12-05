@@ -329,6 +329,65 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
 
+        // === Rows that cannot be read ===
+
+        // A read built from a row that failed to read or parse says so by the row's key, instead of answering an empty
+        // list or the default tenant; a write to it is the 409 naming the row.
+        [Fact]
+        public async Task UnreadableRows_ShowInTheReads_AndTheirWritesAre409()
+        {
+            var product = await AddProductAsync();
+            Assert.Equal(200, StatusOf(Controller().AddLogName(product.Id, new AddLogNameRequestDto { Name = $"legacy_{Guid.NewGuid():N}" })));
+            var tenantKey = ProductLogsService.FolderTenantRowKey(_folderId);
+            _databaseCoreManager.DatabaseCore.PutFolderLogTenant(new HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.FolderLogTenantEntity
+            {
+                FolderId = _folderId,
+                Tenant = "not a tenant",
+            });
+
+            var database = new Infrastructure.FailingDatabaseCore(_databaseCoreManager.DatabaseCore, _ => false)
+            {
+                ShouldFailProductLogsOp = op => op == nameof(Infrastructure.FailingDatabaseCore.GetLogSettings),
+            };
+            database.UnreadableProductLogsKeys.Add(ProductLogsService.ProductRowKey(product.Id));
+
+            using var model = new ProductLogsService(database, _valuesCache, _journal.Object, new UnconfiguredLogStore());
+            database.ShouldFailProductLogsOp = null;
+
+            try
+            {
+                var controller = Controller(model);
+
+                var masking = Assert.IsType<LogMaskingRulesDto>(BodyOf(controller.GetLogMaskingRules()));
+                Assert.Equal([ProductLogsService.LogSettingsRowKey], masking.UnreadableRows);
+
+                var tenant = Assert.IsType<FolderLogTenantDto>(BodyOf(controller.GetFolderLogTenant(_folderId)));
+                Assert.Equal([tenantKey], tenant.UnreadableRows);
+                Assert.Null(tenant.Tenant);
+                Assert.False(tenant.IsDefault);
+
+                var logs = Assert.IsType<ProductLogsDto>(BodyOf(controller.GetProductLogs(product.Id)));
+                Assert.Equal([ProductLogsService.ProductRowKey(product.Id)], logs.UnreadableRows);
+
+                var write = controller.SetLogMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [] });
+                Assert.Equal(409, StatusOf(write));
+                Assert.Contains(ProductLogsService.LogSettingsRowKey, ErrorOf(write).Message);
+
+                write = controller.SetFolderLogTenant(_folderId, new SetFolderLogTenantRequestDto());
+                Assert.Equal(409, StatusOf(write));
+                Assert.Contains(tenantKey, ErrorOf(write).Message);
+
+                // Readable rows say nothing about it.
+                Assert.Null(Assert.IsType<LogMaskingRulesDto>(BodyOf(Controller().GetLogMaskingRules())).UnreadableRows);
+                Assert.Null(Assert.IsType<ProductLogsDto>(BodyOf(Controller().GetProductLogs(product.Id))).UnreadableRows);
+            }
+            finally
+            {
+                _databaseCoreManager.DatabaseCore.RemoveFolderLogTenant(_folderId);
+            }
+        }
+
+
         // === The registrations ===
 
         // The surface resolves from the server's own registrations, with no log store configured: the model, the
@@ -480,15 +539,15 @@ namespace HSMServer.Core.Tests.Controllers
                 .Returns(write ? ApiTokenAuthorization.Allowed : ApiTokenAuthorization.Forbidden);
         }
 
-        private ProductLogsAdministrationService Service()
+        private ProductLogsAdministrationService Service(ProductLogsService model = null)
         {
             var store = new UnconfiguredLogStore();
 
-            return new ProductLogsAdministrationService(_model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object);
+            return new ProductLogsAdministrationService(model ?? _model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object);
         }
 
-        private ProductLogsApiController Controller() =>
-            new(Service()) { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } } };
+        private ProductLogsApiController Controller(ProductLogsService model = null) =>
+            new(Service(model)) { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } } };
 
         private static IHttpContextAccessor HttpOf(ClaimsPrincipal caller) =>
             new HttpContextAccessor { HttpContext = new DefaultHttpContext { User = caller } };

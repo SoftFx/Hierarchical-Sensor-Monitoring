@@ -418,8 +418,9 @@ namespace HSMServer.Core.Tests.Swagger
 
             // Product logs (#2037): administrators only on every action, so every action answers
             // the gate's 403. A write can also be a conflict with the state, or a database
-            // write that did not land (409); a body the rules refuse is the field-keyed 422. The
-            // host rules are refused (503) while a row they come from cannot be read.
+            // write that did not land, or a write to a stored row that cannot be read (409); a
+            // body the rules refuse is the field-keyed 422. The host rules and a product type
+            // are refused (503) while a row they come from cannot be read.
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogs))] = [401, 403, 404, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetProductLogType))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.AddLogName))] = [400, 401, 403, 404, 409, 422, 500],
@@ -432,7 +433,7 @@ namespace HSMServer.Core.Tests.Swagger
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogMaskingRules))] = [401, 403, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogMaskingRules))] = [400, 401, 403, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogProductTypes))] = [401, 403, 500],
-            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogProductType))] = [401, 403, 404, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogProductType))] = [401, 403, 404, 500, 503],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.CreateLogProductType))] = [400, 401, 403, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.UpdateLogProductType))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.DeleteLogProductType))] = [401, 403, 404, 409, 500],

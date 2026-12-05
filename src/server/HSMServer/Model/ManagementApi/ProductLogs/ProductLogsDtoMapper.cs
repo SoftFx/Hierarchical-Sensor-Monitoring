@@ -91,6 +91,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 Implicit = s.Implicit,
             })],
             Revision = view.Model.Revision,
+            UnreadableRows = view.UnreadableRows.Count > 0 ? view.UnreadableRows : null,
         };
 
         public static LogSourceDto ToDto(LogSource source) => new()

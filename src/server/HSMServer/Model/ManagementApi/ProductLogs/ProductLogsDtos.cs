@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace HSMServer.Model.ManagementApi.ProductLogs
 {
@@ -31,6 +32,12 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public IReadOnlyList<EffectiveLogSourceDto> EffectiveSources { get; init; }
 
         public long Revision { get; init; }
+
+        // The keys of the stored rows this answer comes from that cannot be read (the product's own, its folder's tenant,
+        // its type): what is shown in their place is not what is stored, and a change to them is refused (409). Absent when
+        // every row reads.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public IReadOnlyList<string> UnreadableRows { get; init; }
     }
 
 
@@ -268,6 +275,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public IReadOnlyList<LogMaskingRuleDto> Rules { get; init; }
 
         public long Revision { get; init; }
+
+        // The stored masking rules cannot be read: Rules is empty in their place, no product gets its host rules, and a
+        // change is refused (409) until the row is repaired. Absent when the row reads.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public IReadOnlyList<string> UnreadableRows { get; init; }
     }
 
 
@@ -336,6 +348,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // No tenant of its own: the shared default.
         public bool IsDefault { get; init; }
+
+        // The stored tenant cannot be read: Tenant is null, and a change is refused (409) until the row is repaired.
+        // Absent when the row reads.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public IReadOnlyList<string> UnreadableRows { get; init; }
     }
 
 

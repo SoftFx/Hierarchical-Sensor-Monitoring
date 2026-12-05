@@ -53,7 +53,14 @@ namespace HSMServer.Core.ProductLogs
 
     /// <summary>The log model of a product as it is in effect.</summary>
     public sealed record ProductLogsView(Guid ProductId, string ProductName, LogTenant Tenant, ProductLogs Model,
-        IReadOnlyList<EffectiveLogSource> EffectiveSources);
+        IReadOnlyList<EffectiveLogSource> EffectiveSources)
+    {
+        /// <summary>
+        /// The stored rows the view comes from that could not be read or parsed (the product's own, its folder's tenant,
+        /// its type): what the view shows in their place is not what is stored, and none of them is overwritten.
+        /// </summary>
+        public IReadOnlyList<string> UnreadableRows { get; init; } = [];
+    }
 
 
     /// <summary>A log name of any product: the first name (its own), an extra one, or one left by a deleted product.</summary>
@@ -75,7 +82,18 @@ namespace HSMServer.Core.ProductLogs
     {
         public const string JournalEnviroment = "Product logs";
 
-        private const string LogSettingsRowKey = "LogSettings_";
+        // The keys of the stored rows, as the database reports a row it cannot read. A row that failed to read or parse is
+        // in _unreadableRows: no write path replaces or removes it, and every view built from it says so.
+        public const string LogSettingsRowKey = "LogSettings_";
+
+        public static string ProductRowKey(Guid productId) => "ProductLogs_" + productId;
+
+        public static string TypeRowKey(string name) => "LogProductType_" + name;
+
+        public static string FolderTenantRowKey(Guid folderId) => "FolderLogTenant_" + folderId;
+
+        private static string UnreadableMessage(string key) =>
+            $"The stored row {key} cannot be read: it is kept as it is, and not replaced or removed until an administrator has repaired or removed it in the database.";
 
         // The journal entity of the settings that belong to no product, type or folder.
         public static readonly Guid GlobalSettingsEntityId = new("8a1d4f3e-2037-4c0b-9a6e-6c0d1f5e2037");
@@ -139,6 +157,13 @@ namespace HSMServer.Core.ProductLogs
             }
         }
 
+        /// <summary>Whether the stored row of this key could not be read or parsed.</summary>
+        public bool IsRowUnreadable(string key)
+        {
+            lock (_lock)
+                return _unreadableRows.Contains(key);
+        }
+
 
         // === Products ===
 
@@ -156,6 +181,9 @@ namespace HSMServer.Core.ProductLogs
                     return ProductLogsResult<ProductLogsView>.NotFound();
 
                 typeName = string.IsNullOrEmpty(typeName) ? null : typeName;
+
+                if (typeName is not null && _unreadableRows.Contains(TypeRowKey(typeName)))
+                    return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(TypeRowKey(typeName)));
 
                 if (typeName is not null && !_types.ContainsKey(typeName))
                     return ProductLogsResult<ProductLogsView>.Invalid("productType", $"There is no product type '{typeName}'.");
@@ -316,6 +344,9 @@ namespace HSMServer.Core.ProductLogs
         {
             lock (_lock)
             {
+                if (_unreadableRows.Contains(ProductRowKey(deletedProductId)))
+                    return ProductLogsResult<IReadOnlyList<string>>.Conflict(UnreadableMessage(ProductRowKey(deletedProductId)));
+
                 if (!_products.TryGetValue(deletedProductId, out var model) || model.OrphanedAt is null)
                     return ProductLogsResult<IReadOnlyList<string>>.NotFound();
 
@@ -352,11 +383,21 @@ namespace HSMServer.Core.ProductLogs
                 return [.. _types.Values.OrderBy(t => t.Name, StringComparer.Ordinal)];
         }
 
+        /// <summary>A type whose stored row cannot be read is a conflict naming the row, never "not found".</summary>
         public ProductLogsResult<LogProductType> GetProductType(string name)
         {
             lock (_lock)
+            {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
                 return name is not null && _types.TryGetValue(name, out var type) ? ProductLogsResult<LogProductType>.Ok(type) : ProductLogsResult<LogProductType>.NotFound();
+            }
         }
+
+        // Under the lock: the conflict of a type whose stored row cannot be read, null otherwise.
+        private ProductLogsResult<LogProductType> UnreadableType(string name) =>
+            name is not null && _unreadableRows.Contains(TypeRowKey(name)) ? ProductLogsResult<LogProductType>.Conflict(UnreadableMessage(TypeRowKey(name))) : null;
 
         public IReadOnlyList<Guid> ProductsOfType(string name)
         {
@@ -378,7 +419,10 @@ namespace HSMServer.Core.ProductLogs
 
             lock (_lock)
             {
-                if (_types.ContainsKey(name) || _unreadableRows.Contains("LogProductType_" + name))
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
+                if (_types.ContainsKey(name))
                     return ProductLogsResult<LogProductType>.Conflict($"The product type '{name}' exists already.");
 
                 var type = new LogProductType { Name = name, Description = description, Revision = 1 };
@@ -397,6 +441,9 @@ namespace HSMServer.Core.ProductLogs
 
             lock (_lock)
             {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
                 if (name is null || !_types.TryGetValue(name, out var current))
                     return ProductLogsResult<LogProductType>.NotFound();
 
@@ -412,6 +459,9 @@ namespace HSMServer.Core.ProductLogs
         {
             lock (_lock)
             {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
                 if (name is null || !_types.TryGetValue(name, out var current))
                     return ProductLogsResult<LogProductType>.NotFound();
 
@@ -443,6 +493,9 @@ namespace HSMServer.Core.ProductLogs
         {
             lock (_lock)
             {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
                 if (name is null || !_types.TryGetValue(name, out var current))
                     return ProductLogsResult<LogProductType>.NotFound();
 
@@ -493,6 +546,9 @@ namespace HSMServer.Core.ProductLogs
 
             lock (_lock)
             {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
                 if (name is null || !_types.TryGetValue(name, out var current))
                     return ProductLogsResult<LogProductType>.NotFound();
 
@@ -544,6 +600,9 @@ namespace HSMServer.Core.ProductLogs
 
             lock (_lock)
             {
+                if (_unreadableRows.Contains(LogSettingsRowKey))
+                    return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Conflict(UnreadableMessage(LogSettingsRowKey));
+
                 var changes = new List<JournalAppender.Change>();
                 AddRuleChange(changes, "Masking rules of all types", _globalMasking, rules);
 
@@ -577,6 +636,7 @@ namespace HSMServer.Core.ProductLogs
 
         // === Folder tenants ===
 
+        /// <summary>The folder's own tenant; null: none, or its stored row cannot be read (<see cref="IsRowUnreadable"/>).</summary>
         public LogTenant? GetFolderTenant(Guid folderId)
         {
             lock (_lock)
@@ -591,6 +651,9 @@ namespace HSMServer.Core.ProductLogs
         {
             lock (_lock)
             {
+                if (_unreadableRows.Contains(FolderTenantRowKey(folderId)))
+                    return ProductLogsResult<LogTenant?>.Conflict(UnreadableMessage(FolderTenantRowKey(folderId)));
+
                 var current = _folderTenants.TryGetValue(folderId, out var stored) ? stored : (LogTenant?)null;
 
                 if (current == tenant)
@@ -710,12 +773,15 @@ namespace HSMServer.Core.ProductLogs
                     return ProductLogsResult<LogRuleSet>.NotFound();
 
                 if (_unreadableRows.Contains(LogSettingsRowKey))
-                    return ProductLogsResult<LogRuleSet>.Conflict("The stored masking rules of all types cannot be read.");
+                    return ProductLogsResult<LogRuleSet>.Conflict(UnreadableMessage(LogSettingsRowKey));
+
+                if (_unreadableRows.Contains(ProductRowKey(productId)))
+                    return ProductLogsResult<LogRuleSet>.Conflict(UnreadableMessage(ProductRowKey(productId)));
 
                 LogProductType type = null;
 
                 if (ModelOf(product).ProductType is { } name && !_types.TryGetValue(name, out type))
-                    return ProductLogsResult<LogRuleSet>.Conflict($"The stored product type '{name}' of the product cannot be read.");
+                    return ProductLogsResult<LogRuleSet>.Conflict($"The stored product type '{name}' of the product cannot be read ({TypeRowKey(name)}).");
 
                 return ProductLogsResult<LogRuleSet>.Ok(new LogRuleSet(_globalMasking, type is null ? [] : [type]));
             }
@@ -764,12 +830,16 @@ namespace HSMServer.Core.ProductLogs
             foreach (var key in products.UnreadableKeys.Concat(types.UnreadableKeys).Concat(tenants.UnreadableKeys))
                 _unreadableRows.Add(key);
 
+            // A row that reads but does not parse is unreadable like one that does not read: kept, never written over.
             foreach (var row in types.Rows)
-                _types[row.Name] = ProductLogsEntityMapper.FromEntity(row);
+                if (TryParseRow(TypeRowKey(row.Name), () => ProductLogsEntityMapper.FromEntity(row), out var type))
+                    _types[row.Name] = type;
 
             foreach (var row in tenants.Rows)
                 if (LogTenant.TryParse(row.Tenant, out var tenant))
                     _folderTenants[row.FolderId] = tenant;
+                else
+                    _unreadableRows.Add(FolderTenantRowKey(row.FolderId));
 
             try
             {
@@ -790,7 +860,9 @@ namespace HSMServer.Core.ProductLogs
 
             foreach (var row in products.Rows)
             {
-                var model = ProductLogsEntityMapper.FromEntity(row);
+                if (!TryParseRow(ProductRowKey(row.ProductId), () => ProductLogsEntityMapper.FromEntity(row), out var model))
+                    continue;
+
                 var product = _cache.GetProduct(model.ProductId);
 
                 _products[model.ProductId] = model;
@@ -816,6 +888,22 @@ namespace HSMServer.Core.ProductLogs
 
             foreach (var key in _unreadableRows)
                 _logger.Error($"The stored row {key} of the log model cannot be read: it is kept as it is and not overwritten");
+        }
+
+        private bool TryParseRow<T>(string key, Func<T> parse, out T value)
+        {
+            try
+            {
+                value = parse();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, $"The stored row {key} of the log model cannot be parsed");
+                _unreadableRows.Add(key);
+                value = default;
+                return false;
+            }
         }
 
         private void ClaimAll(ProductLogs model, ProductModel product = null)
@@ -936,8 +1024,8 @@ namespace HSMServer.Core.ProductLogs
         // Writes a product's model and publishes it; journals the changes. Null when saved, otherwise the reason.
         private string Save(ProductModel product, ProductLogs next, InitiatorInfo initiator, IReadOnlyList<JournalAppender.Change> changes)
         {
-            if (_unreadableRows.Contains("ProductLogs_" + product.Id))
-                return "The stored log model of the product cannot be read; it is not overwritten until an administrator has looked at the database.";
+            if (_unreadableRows.Contains(ProductRowKey(product.Id)))
+                return UnreadableMessage(ProductRowKey(product.Id));
 
             var hadLogs = _products.TryGetValue(product.Id, out var before) && before.HasLogs;
 
@@ -985,8 +1073,8 @@ namespace HSMServer.Core.ProductLogs
         private ProductLogsResult<LogProductType> SaveType(LogProductType current, LogProductType next, InitiatorInfo initiator,
             IReadOnlyList<JournalAppender.Change> changes, bool rulesChanged = true)
         {
-            if (_unreadableRows.Contains("LogProductType_" + next.Name))
-                return ProductLogsResult<LogProductType>.Conflict("The stored product type cannot be read; it is not overwritten.");
+            if (UnreadableType(next.Name) is { } unreadable)
+                return unreadable;
 
             try
             {
@@ -1050,7 +1138,17 @@ namespace HSMServer.Core.ProductLogs
         {
             var model = ModelOf(product);
 
-            return new ProductLogsView(product.Id, product.DisplayName, TenantOf(product), model, EffectiveSources(model));
+            string[] rows =
+            [
+                ProductRowKey(product.Id),
+                .. product.FolderId is { } folder ? [FolderTenantRowKey(folder)] : Array.Empty<string>(),
+                .. model.ProductType is { } type ? [TypeRowKey(type)] : Array.Empty<string>(),
+            ];
+
+            return new ProductLogsView(product.Id, product.DisplayName, TenantOf(product), model, EffectiveSources(model))
+            {
+                UnreadableRows = [.. rows.Where(_unreadableRows.Contains)],
+            };
         }
 
         private IReadOnlyList<EffectiveLogSource> EffectiveSources(ProductLogs model, LogProductType typeOverride = null)
