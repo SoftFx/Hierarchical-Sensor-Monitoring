@@ -837,38 +837,6 @@ namespace HSMServer.Core.ProductLogs
             }
         }
 
-        public AgentLogConfig GetAgentLogConfig(Guid productId)
-        {
-            lock (_lock)
-            {
-                if (!TryGetRoot(productId, out var product))
-                    return null;
-
-                var model = ModelOf(product);
-                var type = model.ProductType is not null && _types.TryGetValue(model.ProductType, out var t) ? t : null;
-
-                var sources = EffectiveSources(model)
-                    .Where(s => s.Source.Enabled)
-                    .Select(s => new AgentLogSource(s.Source, s.FromProductType,
-                        s.Source.Kind == LogSourceKind.Folder ? RetentionOf(type, s.Source.Application ?? "*", s.Source.Log ?? "*") : null))
-                    .ToList();
-
-                var retention = new List<AgentRetentionRule>();
-
-                foreach (var route in type?.ClassRoutes ?? [])
-                    if (_store.RetentionOf(route.Class) is { } age)
-                        retention.Add(new AgentRetentionRule(route.Application, route.Log, age));
-
-                if (_store.RetentionOf(type?.DefaultClass ?? _store.DefaultClass) is { } defaultAge)
-                    retention.Add(new AgentRetentionRule("*", "*", defaultAge));
-
-                var revision = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { sources, retention })))[..16].ToLowerInvariant();
-
-                return new AgentLogConfig(revision, sources, retention);
-            }
-        }
-
-
         // === Internals ===
 
         private void Load()
@@ -1229,17 +1197,6 @@ namespace HSMServer.Core.ProductLogs
 
             return result;
         }
-
-        private TimeSpan? RetentionOf(LogProductType type, string application, string log)
-        {
-            var route = type?.ClassRoutes.FirstOrDefault(r => GlobMatches(r.Application, application) && GlobMatches(r.Log, log));
-
-            return _store.RetentionOf(route?.Class ?? type?.DefaultClass ?? _store.DefaultClass);
-        }
-
-        private static bool GlobMatches(string glob, string value) =>
-            glob == "*" || System.Text.RegularExpressions.Regex.IsMatch(value,
-                "^" + System.Text.RegularExpressions.Regex.Escape(glob).Replace("\\*", ".*").Replace("\\?", ".") + "$");
 
         private LogTenant TenantOf(ProductModel product) => TenantOfFolder(product.FolderId);
 

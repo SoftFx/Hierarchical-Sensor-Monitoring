@@ -820,9 +820,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.True(ok.Success);
             Assert.False(Assert.Single(ok.Value.Model.Sources).DeleteUploaded);
 
-            var config = service.GetAgentLogConfig(a.Id);
-            Assert.Contains(config.Sources, s => s.Source.Path == "C:\\HSM\\Logs");
-            Assert.NotNull(config.Revision);
+            Assert.Contains(service.GetProduct(a.Id).Value.EffectiveSources, s => s.Source.Path == "C:\\HSM\\Logs");
         }
 
         [Fact]
