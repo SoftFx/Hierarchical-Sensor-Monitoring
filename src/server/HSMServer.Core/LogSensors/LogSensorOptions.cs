@@ -48,6 +48,9 @@ namespace HSMServer.Core.LogSensors
         // The batches a product's lane holds while its queue does not answer.
         public int MaxPendingBatches { get; init; } = 60;
 
+        // The most bytes of the state row (LogSensorState_): past it the streams seen longest ago are forgotten, reported.
+        public long MaxStateBytes { get; init; } = 16 * 1024 * 1024;
+
 
         /// <summary>The problems of the options, each naming its key; empty when they are valid.</summary>
         public string[] Problems()

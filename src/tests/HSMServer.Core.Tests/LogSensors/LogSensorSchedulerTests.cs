@@ -287,6 +287,116 @@ namespace HSMServer.Core.Tests.LogSensors
 
 
         [Fact]
+        public async Task AChurnOfProductsTypesAndDefinitions_KeepsTheStateBounded_AndTheRowRoundTrips()
+        {
+            var options = LogSensorOptions.Default with { StreamForgetAfter = TimeSpan.FromMinutes(30), CatchUpHorizon = TimeSpan.FromHours(1) };
+            var round = 0;
+            var churned = Guid.Empty;
+
+            // Every query with lines: a stream per product, and 3 lines for every definition (count, so posted from then on).
+            _client.Answer = (query, _) =>
+            {
+                if (query.Contains("max(_time) last"))
+                    return Rows(StreamRow("gw", "gateway", "main", 1, "2026-12-05T10:04:00Z"), StreamRow($"p{round}", "app", "main", 1, "2026-12-05T10:04:00Z"));
+
+                return query.Contains("level:error")
+                    ? Rows(Row(("product", "gw"), ("application", "gateway"), ("log", "main"), ("v", "3")),
+                           Row(("product", $"p{round}"), ("application", "app"), ("log", "main"), ("v", "3")))
+                    : Rows();
+            };
+
+            // Each round: a new product of a new type with new definitions (the last round's are deleted), and the gateway's
+            // type flips between two types that both have a definition "x".
+            LogSensorInputs inputs = null;
+            var scheduler = new LogSensorScheduler(Store(Target()), _client, null, () => inputs, _values, _stateStore, options, () => _now);
+            var sizes = new List<(int Targets, int Jobs, int Diagnostics, int Cursors, int Streams, int ProductPostings, int StreamPostings)>();
+
+            for (round = 0; round < 40; round++)
+            {
+                churned = Guid.NewGuid();
+                var flip = round % 2 == 0 ? "a" : "b";
+
+                inputs = Inputs([Product(_gateway, "gw", flip), Product(churned, $"p{round}", $"t{round}")],
+                    ("a", [Definition("X", group: LogSensorGroup.Product, id: "x"), Definition("Y", id: "y")]),
+                    ("b", [Definition("X", group: LogSensorGroup.Product, id: "x"), Definition("Y", id: "y")]),
+                    ($"t{round}", [Definition("Errors", group: LogSensorGroup.Product, id: $"e{round}"), Definition("Warnings", id: $"w{round}")]));
+
+                await scheduler.TickAsync();
+                await scheduler.WhenPosted();
+
+                sizes.Add(scheduler.Sizes());
+                _now += TimeSpan.FromMinutes(5);
+            }
+
+            // The churned product posted its sensors: the rounds did create what is to be pruned.
+            Assert.Contains(_values.Posted(churned), v => v.Value.Path.EndsWith("/Errors", StringComparison.Ordinal));
+            Assert.Contains(_values.Posted(churned), v => v.Value.Path.EndsWith("/Warnings", StringComparison.Ordinal));
+
+            // Steady once the time bounds (streams 30 min, cursors of gone jobs 1 h) are reached.
+            Assert.Equal(sizes[20], sizes[39]);
+
+            var last = sizes[39];
+            Assert.Equal(1, last.Targets);
+            Assert.Equal(2, last.Diagnostics);
+            Assert.True(last.Jobs <= 2 + 4, $"jobs {last.Jobs}");
+            Assert.True(last.ProductPostings <= 2, $"product postings {last.ProductPostings}");
+
+            // The gateway keeps only the posting of its current type.
+            var entity = _stateStore.Entity;
+            Assert.Equal(["d/b/x"], entity.Products.Where(p => p.ProductId == _gateway).Select(p => p.Key));
+            Assert.Equal(["d/b/y"], entity.Streams.Single(s => s.ProductId == _gateway).Posting);
+
+            // The row round-trips.
+            var json = System.Text.Json.JsonSerializer.Serialize(entity);
+            Assert.Equal(json, System.Text.Json.JsonSerializer.Serialize(LogSensorState.FromEntity(_stateStore.Read()).ToEntity()));
+
+            var restarted = new LogSensorScheduler(Store(Target()), _client, null, () => inputs, _values, _stateStore, options, () => _now);
+            Assert.Single(restarted.StreamsOf(_gateway));
+        }
+
+        [Fact]
+        public void AProductTypeWhoseSensorsCannotBeRead_KeepsItsPostings_AndAnotherTypesAreDropped()
+        {
+            var state = new LogSensorState();
+            state.ProductPosting.Add((_gateway, LogSensorState.DefinitionKey("gateway", "x")));
+            state.ProductPosting.Add((_gateway, LogSensorState.DefinitionKey("other", "x")));
+            state.ProductPosting.Add((_gateway, LogSensorState.CredentialsKey));
+
+            var products = new[] { Product(_gateway, "gw", "gateway") };
+            var none = new Dictionary<string, LogTypeSensors>();
+
+            Assert.Equal(1, state.Prune(products, none, ["gateway"]));
+            Assert.Equal([LogSensorState.CredentialsKey, "d/gateway/x"], state.ProductPosting.Select(p => p.Key).Order(StringComparer.Ordinal));
+
+            // Readable again, without the definition: it goes; a product whose logs are not in use loses them all.
+            Assert.Equal(1, state.Prune(products, none, []));
+            Assert.Equal(1, state.Prune([], none, []));
+            Assert.Empty(state.ProductPosting);
+        }
+
+        [Fact]
+        public async Task AStateRowOverItsLimit_ForgetsTheStreamsSeenLongestAgo_AndCountsThem()
+        {
+            var options = LogSensorOptions.Default with { MaxStateBytes = 2_000 };
+            var names = Enumerable.Range(0, 30).Select(i => $"log{i:00}").ToList();
+
+            _client.Answer = (query, _) => query.Contains("max(_time) last")
+                ? Rows([.. names.Select(n => StreamRow("gw", "gateway", n, 1, "2026-12-05T10:04:00Z"))])
+                : Rows();
+
+            var scheduler = Scheduler(options: options);
+            await scheduler.TickAsync();
+
+            Assert.True(LogSensorState.Size(_stateStore.Entity) <= options.MaxStateBytes, $"{LogSensorState.Size(_stateStore.Entity)} bytes");
+            Assert.InRange(_stateStore.Entity.Streams.Count, 1, names.Count - 1);
+
+            var counters = scheduler.TakeCounters();
+            Assert.Equal(names.Count - _stateStore.Entity.Streams.Count, counters.StreamsForgotten);
+            Assert.Equal(0, scheduler.TakeCounters().StreamsForgotten);
+        }
+
+
+        [Fact]
         public async Task JobsOf_AProduct_AreTheJobsThatReadItsNames_WithTheirCursorAndLastError()
         {
             var other = Guid.NewGuid();

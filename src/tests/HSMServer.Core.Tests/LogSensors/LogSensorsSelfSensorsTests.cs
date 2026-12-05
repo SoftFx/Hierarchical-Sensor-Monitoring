@@ -60,6 +60,16 @@ namespace HSMServer.Core.Tests.LogSensors
         }
 
         [Fact]
+        public void StreamsForgottenAtTheStateLimit_AreAnErrorOfValuesNotPosted_WithTheirCount()
+        {
+            _node.Post(new LogSensorCounters(0, 0, 0, TimeSpan.Zero, StreamsForgotten: 12), []);
+
+            var value = Last<int>(LogSensorsSelfSensors.ValuesNotPostedName);
+            Assert.Equal((0, SensorStatus.Error), Pair(value));
+            Assert.StartsWith("12 streams or postings were forgotten: the state row reached its size limit", value.Comment);
+        }
+
+        [Fact]
         public void TheSensors_AreCreatedOnce_UnderTheLogStoreNode_WithAlertsWhereValuesAreLostOrLate()
         {
             _node.Post(new LogSensorCounters(0, 0, 0, TimeSpan.Zero), []);

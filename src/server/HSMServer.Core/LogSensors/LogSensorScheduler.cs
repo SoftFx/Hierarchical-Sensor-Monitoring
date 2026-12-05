@@ -22,9 +22,10 @@ namespace HSMServer.Core.LogSensors
 
     /// <summary>
     /// What the scheduler counted since it was last asked (failed queries, windows skipped beyond the catch-up horizon,
-    /// values the products' queues did not add), and how far its slowest job is behind.
+    /// values the products' queues did not add, streams and postings forgotten to keep the state row within its size), and
+    /// how far its slowest job is behind.
     /// </summary>
-    public sealed record LogSensorCounters(long FailedQueries, long SkippedWindows, long ValuesNotPosted, TimeSpan Lag);
+    public sealed record LogSensorCounters(long FailedQueries, long SkippedWindows, long ValuesNotPosted, TimeSpan Lag, long StreamsForgotten = 0);
 
 
     /// <summary>How one class and tenant of the store answered the sensors from logs.</summary>
@@ -76,7 +77,7 @@ namespace HSMServer.Core.LogSensors
 
         private LogSensorState _state;
         private bool _dirty;
-        private long _failedQueries, _skippedWindows, _valuesNotPosted;
+        private long _failedQueries, _skippedWindows, _valuesNotPosted, _streamsForgotten;
         private TimeSpan _lag;
 
 
@@ -116,7 +117,11 @@ namespace HSMServer.Core.LogSensors
                     if (_state.Forget(started - _options.StreamForgetAfter) > 0)
                         _dirty = true;
 
+                    if (_state.Prune(inputs.Products, inputs.TypeSensors, inputs.UnreadableTypes) > 0)
+                        _dirty = true;
+
                     ForgetCursors(jobs, started);
+                    ForgetRuntime(inputs, jobs);
                     results = new LogSensorResults(_state, _options, inputs.TypeSensors);
                 }
 
@@ -167,8 +172,8 @@ namespace HSMServer.Core.LogSensors
         {
             lock (_lock)
             {
-                var counters = new LogSensorCounters(_failedQueries, _skippedWindows, _valuesNotPosted, _lag);
-                _failedQueries = _skippedWindows = _valuesNotPosted = 0;
+                var counters = new LogSensorCounters(_failedQueries, _skippedWindows, _valuesNotPosted, _lag, _streamsForgotten);
+                _failedQueries = _skippedWindows = _valuesNotPosted = _streamsForgotten = 0;
                 return counters;
             }
         }
@@ -571,8 +576,15 @@ namespace HSMServer.Core.LogSensors
                 if (!_dirty || _stateStore is null)
                     return;
 
-                entity = _state.ToEntity();
+                entity = _state.Fit(_options.MaxStateBytes, out var streams, out var postings);
                 _dirty = false;
+
+                if (streams + postings > 0)
+                {
+                    _streamsForgotten += streams + postings;
+                    _logger.Error($"Sensors from logs: the state row reached its limit of {_options.MaxStateBytes} bytes; {streams} streams seen longest ago " +
+                                  $"and {postings} product-level postings are forgotten (their sensors are posted again once their lines are seen)");
+                }
             }
 
             try
@@ -599,6 +611,33 @@ namespace HSMServer.Core.LogSensors
                 _jobs.Remove(key);
                 _dirty = true;
             }
+        }
+
+        // Under the lock: what the scheduler keeps in memory follows the log model, so a churn of products, types or
+        // definitions does not grow it: the diagnostics of products not in use, the classes and tenants no job reads, and
+        // the jobs that are gone with nothing in flight (a job with posts in flight goes at a later tick).
+        private void ForgetRuntime(LogSensorInputs inputs, IReadOnlyList<LogSensorJob> jobs)
+        {
+            var products = inputs.Products.Select(p => p.ProductId).ToHashSet();
+            var live = jobs.Select(j => j.Key).ToHashSet(StringComparer.Ordinal);
+            var targets = jobs.Select(j => j.TargetKey).ToHashSet(StringComparer.Ordinal);
+
+            foreach (var product in _diagnostics.Keys.Where(p => !products.Contains(p)).ToList())
+                _diagnostics.Remove(product);
+
+            foreach (var key in _targets.Keys.Where(k => !targets.Contains(k)).ToList())
+                _targets.Remove(key);
+
+            foreach (var key in _jobs.Where(j => !live.Contains(j.Key) && j.Value.InFlight.Count == 0).Select(j => j.Key).ToList())
+                _jobs.Remove(key);
+        }
+
+        /// <summary>The sizes of what the scheduler keeps in memory. For tests.</summary>
+        internal (int Targets, int Jobs, int Diagnostics, int Cursors, int Streams, int ProductPostings, int StreamPostings) Sizes()
+        {
+            lock (_lock)
+                return (_targets.Count, _jobs.Count, _diagnostics.Count, _state?.Cursors.Count ?? 0, _state?.Streams.Count ?? 0,
+                        _state?.ProductPosting.Count ?? 0, _state?.Streams.Values.Sum(s => s.Posting.Count) ?? 0);
         }
 
         private TimeSpan Lag(IReadOnlyList<LogSensorJob> jobs, DateTime now)

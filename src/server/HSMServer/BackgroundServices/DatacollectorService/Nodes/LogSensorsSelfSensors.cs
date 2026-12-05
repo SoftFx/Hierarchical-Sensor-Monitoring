@@ -62,9 +62,23 @@ namespace HSMServer.BackgroundServices
                 _skipped.AddValue(Count(counters.SkippedWindows), counters.SkippedWindows > 0 ? SensorStatus.Error : SensorStatus.Ok,
                     counters.SkippedWindows > 0 ? "windows older than the catch-up horizon were not read: their values are not posted" : string.Empty);
 
-                _notPosted.AddValue(Count(counters.ValuesNotPosted), counters.ValuesNotPosted > 0 ? SensorStatus.Error : SensorStatus.Ok,
-                    counters.ValuesNotPosted > 0 ? "a product's queue did not add them, or its lane was full; the server log names the sensors" : string.Empty);
+                _notPosted.AddValue(Count(counters.ValuesNotPosted), counters.ValuesNotPosted > 0 || counters.StreamsForgotten > 0 ? SensorStatus.Error : SensorStatus.Ok,
+                    NotPostedComment(counters));
             }
+        }
+
+        internal static string NotPostedComment(LogSensorCounters counters)
+        {
+            var parts = new List<string>(2);
+
+            if (counters.ValuesNotPosted > 0)
+                parts.Add("a product's queue did not add them, or its lane was full; the server log names the sensors");
+
+            if (counters.StreamsForgotten > 0)
+                parts.Add($"{counters.StreamsForgotten} streams or postings were forgotten: the state row reached its size limit, " +
+                          "their sensors are posted again once their lines are seen");
+
+            return string.Join("; ", parts);
         }
 
         // "standard 0:0: Timeout: ...; long 0:0: Unreachable: ...": the classes and tenants whose last query failed.
@@ -94,7 +108,8 @@ namespace HSMServer.BackgroundServices
                 "or half the retention of the class): their values are never posted. Error, with an alert, above 0.", LostAlert, Unit.Count));
             _notPosted = _collector.CreateIntSensor($"{NodeName}/{ValuesNotPostedName}", Options(
                 "The values of the sensors from logs that a product's queue did not add in the last tick, or that its lane dropped while " +
-                "full. Error, with an alert, above 0.", LostAlert, Unit.Count));
+                "full. Error, with an alert, above 0, and also when streams were forgotten because the state row reached its size limit " +
+                "(the comment says how many).", LostAlert, Unit.Count));
         }
 
         private static InstantSensorOptions Options(string description, string alert, Unit? unit = null) => new()

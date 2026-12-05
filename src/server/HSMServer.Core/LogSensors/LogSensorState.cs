@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
 
 namespace HSMServer.Core.LogSensors
@@ -61,6 +62,84 @@ namespace HSMServer.Core.LogSensors
 
             return stale.Count;
         }
+
+        /// <summary>
+        /// Drops the postings nothing owns any more (#2041): the product-level ones of a product whose logs are not in use
+        /// (or that is gone), and, for the products in use, the definitions their type no longer has or that belong to
+        /// another type, in the product-level postings and in their streams' postings. A type whose sensors cannot be read
+        /// keeps its definitions. The streams themselves go by <see cref="Forget"/>. Returns how many entries went.
+        /// </summary>
+        public int Prune(IReadOnlyList<LogSensorProduct> products, IReadOnlyDictionary<string, LogTypeSensors> types, IEnumerable<string> unreadableTypes)
+        {
+            var live = new Dictionary<Guid, string>();
+
+            foreach (var product in products ?? [])
+                live.TryAdd(product.ProductId, product.ProductType);
+
+            var unreadable = (unreadableTypes ?? []).ToHashSet(StringComparer.Ordinal);
+            var keys = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+
+            bool Keeps(string type, string key)
+            {
+                if (key == CredentialsKey)
+                    return true;
+
+                if (type is null)
+                    return false;
+
+                if (unreadable.Contains(type))
+                    return key.StartsWith(DefinitionKey(type, string.Empty), StringComparison.Ordinal);
+
+                if (!keys.TryGetValue(type, out var set))
+                    keys[type] = set = types is not null && types.TryGetValue(type, out var sensors)
+                        ? sensors.Definitions.Select(d => DefinitionKey(type, d.Id)).ToHashSet(StringComparer.Ordinal)
+                        : [];
+
+                return set.Contains(key);
+            }
+
+            var removed = ProductPosting.RemoveWhere(p => !live.TryGetValue(p.Product, out var type) || !Keeps(type, p.Key));
+
+            foreach (var (key, stream) in Streams)
+                if (live.TryGetValue(key.Product, out var type))
+                    removed += stream.Posting.RemoveWhere(k => !Keeps(type, k));
+
+            return removed;
+        }
+
+        /// <summary>
+        /// Keeps the row within <paramref name="maxBytes"/>: forgets the streams seen longest ago, a tenth at a time, then the
+        /// product-level postings, until the row fits; the cursors are kept (without them a restart would post windows
+        /// again). Returns the row to write, and how many streams and postings were forgotten.
+        /// </summary>
+        public LogSensorStateEntity Fit(long maxBytes, out int forgottenStreams, out int forgottenPostings)
+        {
+            forgottenStreams = forgottenPostings = 0;
+            var entity = ToEntity();
+
+            while (Size(entity) > maxBytes && Streams.Count > 0)
+            {
+                var oldest = Streams.OrderBy(s => s.Value.Seen).Take(Math.Max(1, Streams.Count / 10)).Select(s => s.Key).ToList();
+
+                foreach (var key in oldest)
+                    Streams.Remove(key);
+
+                forgottenStreams += oldest.Count;
+                entity = ToEntity();
+            }
+
+            if (Size(entity) > maxBytes && ProductPosting.Count > 0)
+            {
+                forgottenPostings = ProductPosting.Count;
+                ProductPosting.Clear();
+                entity = ToEntity();
+            }
+
+            return entity;
+        }
+
+        /// <summary>The bytes of the row as the configuration database stores it.</summary>
+        public static long Size(LogSensorStateEntity entity) => JsonSerializer.SerializeToUtf8Bytes(entity).LongLength;
 
 
         public LogSensorStateEntity ToEntity() => new()

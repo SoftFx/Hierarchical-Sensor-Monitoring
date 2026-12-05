@@ -235,6 +235,21 @@ namespace HSMServer.Core.Tests.LogSensors
                 },
             };
 
+        [Fact]
+        public async Task AValueForAProductDeletedMeanwhile_IsRefused_AndRecreatesNothing()
+        {
+            var product = await ProductAsync();
+            Assert.Empty(await _values.AddServerValuesAsync(product.Id, [Value(".logs/app/main/Credentials in logs", 1, T0)]));
+
+            // A tick's values queued before the delete reach the product's queue after it.
+            await _valuesCache.RemoveProductAsync(product.Id);
+            var answer = await _values.AddServerValuesAsync(product.Id, [Value(".logs/app/main/Credentials in logs", 2, T0.AddMinutes(15))]);
+
+            Assert.Contains(product.Id.ToString(), answer.Keys);
+            Assert.False(_valuesCache.TryGetProduct(product.Id, out _));
+            Assert.DoesNotContain(_valuesCache.GetProducts(), p => p.Id == product.Id);
+        }
+
         private async Task<ProductModel> ProductAsync(bool inFolder = false)
         {
             var product = await _valuesCache.AddProductAsync($"defaults_{Guid.NewGuid():N}", Guid.Empty);
