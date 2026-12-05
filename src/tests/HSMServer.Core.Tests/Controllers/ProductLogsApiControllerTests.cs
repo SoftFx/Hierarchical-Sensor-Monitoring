@@ -596,6 +596,8 @@ namespace HSMServer.Core.Tests.Controllers
             var services = new ServiceCollection().AddApplicationServices(config.Object);
 
             Assert.Contains(services, d => d.ServiceType == typeof(IHostedService) && d.ImplementationType == typeof(ProductLogsStoreNamesService));
+            Assert.DoesNotContain(services, d => d.ImplementationType == typeof(HSMServer.LogStore.LogSensorsService));
+            Assert.DoesNotContain(services, d => d.ServiceType == typeof(HSMServer.Core.LogSensors.LogSensorScheduler));
 
             services.Replace(ServiceDescriptor.Singleton(_model));
             services.Replace(ServiceDescriptor.Singleton<HSMServer.Core.Cache.ITreeValuesCache>(_valuesCache));
@@ -700,8 +702,16 @@ namespace HSMServer.Core.Tests.Controllers
 
             var services = new ServiceCollection().AddApplicationServices(config.Object);
             services.Replace(ServiceDescriptor.Singleton(_model));
+            services.Replace(ServiceDescriptor.Singleton<HSMServer.Core.Cache.ITreeValuesCache>(_valuesCache));
+            services.Replace(ServiceDescriptor.Singleton(Mock.Of<HSMServer.Core.DataLayer.IDatabaseCore>()));
+
+            // The sensors from logs (#2041) run only with a store.
+            Assert.Contains(services, d => d.ServiceType == typeof(IHostedService) && d.ImplementationType == typeof(HSMServer.LogStore.LogSensorsService));
 
             using var provider = services.BuildServiceProvider();
+
+            var scheduler = provider.GetRequiredService<HSMServer.Core.LogSensors.LogSensorScheduler>();
+            Assert.Equal(HSMServer.Core.LogSensors.LogSensorOptions.Default, scheduler.Options);
 
             var settings = Assert.IsType<HSMServer.Core.LogStore.ConfiguredLogStore>(provider.GetRequiredService<ILogStoreSettings>());
             Assert.Same(settings, provider.GetRequiredService<ILogStoreNameSource>());
