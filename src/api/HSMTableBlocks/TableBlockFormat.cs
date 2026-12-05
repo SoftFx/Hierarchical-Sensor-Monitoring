@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.IO.Hashing;
 using System.Runtime.InteropServices;
+using ColPack.Batches;
 
 namespace HSMTableBlocks
 {

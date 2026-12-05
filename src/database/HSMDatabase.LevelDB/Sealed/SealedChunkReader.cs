@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
+using ColPack.Format;
 using HSMDatabase.AccessManager;
 using HSMDatabase.SealedHistory;
 using LevelDB;

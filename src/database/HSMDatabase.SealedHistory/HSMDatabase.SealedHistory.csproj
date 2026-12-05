@@ -10,12 +10,13 @@
   <ItemGroup>
     <!-- MIT, pure managed port of zstd (no native binaries). -->
     <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
+    <!-- Apache-2.0, the owner's library (ADR-0027): the column coders of sealed chunks and the table batch codec.
+         Pinned: an upgrade is a deliberate PR that the golden chunks and golden table batches must pass unchanged. -->
+    <PackageReference Include="ColPack" Version="0.1.0" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\server\HSMCommon\HSMCommon.csproj" />
-    <!-- The batch codec of table sensors (#1850) takes the column types and the null map bit order of the block format. -->
-    <ProjectReference Include="..\..\api\HSMTableBlocks\HSMTableBlocks.csproj" />
   </ItemGroup>
 
   <ItemGroup>

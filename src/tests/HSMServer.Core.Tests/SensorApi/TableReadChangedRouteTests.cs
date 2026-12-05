@@ -1,3 +1,4 @@
+using ColPack.Batches;
 using HSMCommon.Model;
 using HSMCommon.TaskResult;
 using HSMServer.Core.Cache.UpdateEntities;

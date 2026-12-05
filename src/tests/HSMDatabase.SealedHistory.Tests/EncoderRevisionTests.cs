@@ -1,3 +1,4 @@
+using ColPack.Format;
 using HSMCommon.Model;
 using HSMDatabase.SealedHistory;
 using Xunit;

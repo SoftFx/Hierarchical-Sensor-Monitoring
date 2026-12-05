@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using ColPack.Batches;
 using HSMDatabase.AccessManager.TableBlocks;
 using HSMDatabase.SealedHistory;
 using HSMTableBlocks;

@@ -2,7 +2,7 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
-using System.Numerics;
+using ColPack.Format;
 using HSMCommon.Model;
 using HSMDatabase.SealedHistory.Format;
 using ZstdSharp;
@@ -311,20 +311,6 @@ namespace HSMDatabase.SealedHistory
 
         /// <summary>CRC-32C (Castagnoli) over the header bytes before the checksum field and the stored payload.</summary>
         internal static uint Checksum(ReadOnlySpan<byte> chunk) =>
-            ~Crc32C(Crc32C(uint.MaxValue, chunk.Slice(0, ChecksumOffset)), chunk.Slice(HeaderSize));
-
-        internal static uint Crc32C(uint crc, ReadOnlySpan<byte> data)
-        {
-            while (data.Length >= 8)
-            {
-                crc = BitOperations.Crc32C(crc, BinaryPrimitives.ReadUInt64LittleEndian(data));
-                data = data.Slice(8);
-            }
-
-            foreach (var b in data)
-                crc = BitOperations.Crc32C(crc, b);
-
-            return crc;
-        }
+            ~Crc32C.Update(Crc32C.Update(uint.MaxValue, chunk.Slice(0, ChecksumOffset)), chunk.Slice(HeaderSize));
     }
 }

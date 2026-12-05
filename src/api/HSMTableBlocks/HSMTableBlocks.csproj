@@ -21,6 +21,10 @@
          target-framework support warning on net472 and net8.0 consumers. (CRC-32C needs 11.0.0, whose
          build warns on every net8.0 and net9.0 consumer of the collector package.) -->
     <PackageReference Include="System.IO.Hashing" Version="8.0.0" />
+    <!-- Apache-2.0, the owner's library (ADR-0027): the column types and the null map bit order, shared with the
+         table batches the server stores. The block format takes types 1..3 only; ColPack's String (4) is refused as an
+         unknown type (TableBlockFormat.IsKnownType). -->
+    <PackageReference Include="ColPack" Version="0.1.0" />
   </ItemGroup>
 
   <ItemGroup>

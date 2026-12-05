@@ -1,7 +1,7 @@
 using System.Runtime.CompilerServices;
-using HSMDatabase.SealedHistory;
-using HSMTableBlocks;
+using ColPack.Batches;
 using Xunit;
+using ZstdSharp;
 using static HSMDatabase.SealedHistory.Tests.TableBatchKit;
 
 namespace HSMDatabase.SealedHistory.Tests
@@ -12,18 +12,23 @@ namespace HSMDatabase.SealedHistory.Tests
     /// <list type="bullet">
     /// <item>Every committed set is a decode test, forever: its batches carry the version and revision of their
     /// directory and decode to the fixed inputs.</item>
-    /// <item>Only the set of the current <see cref="TableBatchCodec.FormatVersion"/> and
+    /// <item>Only the set of HSM's <see cref="HsmTableBatchCodec.FormatVersion"/> and ColPack's current
     /// <see cref="TableBatchCodec.EncoderRevision"/> is also an encode test: the encoder writes exactly its bytes.</item>
     /// </list>
-    /// When the encoder's output changes, bump <see cref="TableBatchCodec.EncoderRevision"/> (or the format version when a
-    /// current reader could not decode the new bytes) and run this class with HSM_WRITE_GOLDEN_TABLE_BATCHES=1: it writes
-    /// the new set next to the old ones and refuses to write into a directory that exists.
+    /// The codec is the ColPack package's (ADR-0027); these tests are HSM's guard that an upgrade of the package does not
+    /// change the bytes HSM stores. When they fail after an upgrade, the new package writes other bytes: it must have
+    /// bumped <see cref="TableBatchCodec.EncoderRevision"/> (or the format version), and the new set is written next to
+    /// the old ones by running this class with HSM_WRITE_GOLDEN_TABLE_BATCHES=1, which refuses to write into a directory
+    /// that exists.
     /// </summary>
     public class TableBatchGoldenTests
     {
         private const string Root = "GoldenTableBatches";
 
-        private static string Current => $"format{TableBatchCodec.FormatVersion}-encoder{TableBatchCodec.EncoderRevision}";
+        // The header flag of a batch whose payload is one zstd frame (format 1).
+        private const byte FlagZstd = 0x01;
+
+        private static string Current => $"format{HsmTableBatchCodec.FormatVersion}-encoder{TableBatchCodec.EncoderRevision}";
 
         public static IEnumerable<object[]> Cases => TableBatchGoldenInputs.Names.Select(n => new object[] { n });
 
@@ -40,11 +45,11 @@ namespace HSMDatabase.SealedHistory.Tests
             Assert.True(match.Success, $"'{set}' is not a golden set name");
 
             var bytes = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, Root, set, name + ".htbatch"));
-            var header = TableBatchCodec.ReadHeader(bytes);
+            var header = HsmTableBatchCodec.ReadHeader(bytes);
 
             Assert.Equal(byte.Parse(match.Groups[1].Value), header.FormatVersion);
             Assert.Equal(byte.Parse(match.Groups[2].Value), header.EncoderRevision);
-            AssertSame(TableBatchGoldenInputs.Build(name), TableBatchCodec.Decode(bytes));
+            AssertSame(TableBatchGoldenInputs.Build(name), HsmTableBatchCodec.Decode(bytes));
         }
 
         [Theory]
@@ -52,11 +57,11 @@ namespace HSMDatabase.SealedHistory.Tests
         public void Encoding_the_fixed_input_writes_the_current_set(string name)
         {
             var committed = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, Root, Current, name + ".htbatch"));
-            var encoded = TableBatchCodec.Encode(TableBatchGoldenInputs.Build(name));
-            string bump = $"the encoder output changed: bump TableBatchCodec.EncoderRevision (or the format version) and add a new golden set, do not overwrite {Current}";
+            var encoded = HsmTableBatchCodec.Encode(TableBatchGoldenInputs.Build(name));
+            string bump = $"the encoder output changed (a ColPack upgrade?): the package must bump TableBatchCodec.EncoderRevision (or the format version) and a new golden set is added, do not overwrite {Current}";
 
             Assert.True(committed.AsSpan(0, 44).SequenceEqual(encoded.AsSpan(0, 44)), "header changed; " + bump);
-            Assert.True(TableBatchCodec.ExtractPayload(committed).AsSpan().SequenceEqual(TableBatchCodec.ExtractPayload(encoded)), "the column streams changed; " + bump);
+            Assert.True(Payload(committed).AsSpan().SequenceEqual(Payload(encoded)), "the column streams changed; " + bump);
             Assert.True(committed.AsSpan().SequenceEqual(encoded), "the stored bytes changed while the column streams did not (zstd output changed); " + bump);
         }
 
@@ -68,22 +73,15 @@ namespace HSMDatabase.SealedHistory.Tests
             Assert.Equal(TableBatchGoldenInputs.Names.Order(), Directory.GetFiles(dir, "*.htbatch").Select(Path.GetFileNameWithoutExtension).Order());
 
             var batches = TableBatchGoldenInputs.Names.Select(n => File.ReadAllBytes(Path.Combine(dir, n + ".htbatch"))).ToList();
-            Assert.Contains(batches, b => b[4] == TableBatchCodec.FlagZstd);
+            Assert.Contains(batches, b => b[4] == FlagZstd);
             Assert.Contains(batches, b => b[4] == 0);
 
             var stats = new TableBatchEncodeStats();
             foreach (var name in TableBatchGoldenInputs.Names)
-                TableBatchCodec.Encode(TableBatchGoldenInputs.Build(name), stats);
+                HsmTableBatchCodec.Encode(TableBatchGoldenInputs.Build(name), stats);
 
             Assert.True(stats.TimeRaw > 0 && stats.TimeCoded > 0 && stats.DoubleRaw > 0 && stats.DoubleCoded > 0 && stats.Int64Coded > 0, "the set holds raw and coded streams of every kind");
             Assert.True(stats.ExceptionCells > 0 && stats.NullCells > 0, "the set holds exceptions and nulls");
-        }
-
-        [Fact]
-        public void The_zstd_levels_are_the_ones_the_golden_set_was_written_with()
-        {
-            Assert.True(TableBatchCodec.ZstdLevel == 15 && TableBatchCodec.ChoiceZstdLevel == 1,
-                "the current golden set was written with zstd 15 for the frame and zstd 1 for the choice; another level is a new encoder revision");
         }
 
         [Fact]
@@ -93,7 +91,7 @@ namespace HSMDatabase.SealedHistory.Tests
             Assert.Equal(TableBatchGoldenInputs.Seeds.Count, TableBatchGoldenInputs.Seeds.Values.Distinct().Count());
 
             foreach (var name in TableBatchGoldenInputs.Names)
-                Assert.Equal(TableBatchCodec.Encode(TableBatchGoldenInputs.Build(name)), TableBatchCodec.Encode(TableBatchGoldenInputs.Build(name)));
+                Assert.Equal(HsmTableBatchCodec.Encode(TableBatchGoldenInputs.Build(name)), HsmTableBatchCodec.Encode(TableBatchGoldenInputs.Build(name)));
         }
 
         [Fact]
@@ -104,13 +102,27 @@ namespace HSMDatabase.SealedHistory.Tests
 
             var dir = Path.Combine(SourceDir(), Root, Current);
             if (Directory.Exists(dir))
-                throw new InvalidOperationException($"{dir} exists. A golden set is never overwritten: bump TableBatchCodec.EncoderRevision for a new encoder. " +
+                throw new InvalidOperationException($"{dir} exists. A golden set is never overwritten: a new encoder bumps ColPack's TableBatchCodec.EncoderRevision. " +
                                                     "Delete the directory only if that revision was never released.");
 
             Directory.CreateDirectory(dir);
 
             foreach (var name in TableBatchGoldenInputs.Names)
-                File.WriteAllBytes(Path.Combine(dir, name + ".htbatch"), TableBatchCodec.Encode(TableBatchGoldenInputs.Build(name)));
+                File.WriteAllBytes(Path.Combine(dir, name + ".htbatch"), HsmTableBatchCodec.Encode(TableBatchGoldenInputs.Build(name)));
+        }
+
+        /// <summary>The column types and streams of a verified batch: the stored payload, decompressed when its flag says zstd.</summary>
+        private static byte[] Payload(byte[] batch)
+        {
+            var header = HsmTableBatchCodec.ReadHeader(batch);
+            var stored = batch.AsSpan(TableBatchCodec.HeaderSize);
+            if (!header.Compressed)
+                return stored.ToArray();
+
+            var payload = new byte[header.PayloadLength];
+            using var decompressor = new Decompressor();
+            Assert.Equal(payload.Length, decompressor.Unwrap(stored, payload));
+            return payload;
         }
 
         private static string SourceDir([CallerFilePath] string path = null) => Path.GetDirectoryName(path);
@@ -145,7 +157,7 @@ namespace HSMDatabase.SealedHistory.Tests
             switch (name)
             {
                 case "quotes-full":
-                    return Quotes(seed, TableBatchCodec.MaxRows);
+                    return Quotes(seed, HsmTableBatchCodec.MaxRows);
 
                 case "quotes-nulls":
                     return Quotes(seed, 777, nullPercent: 5, decimals: 2);

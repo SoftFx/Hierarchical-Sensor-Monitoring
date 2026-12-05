@@ -5,6 +5,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using ColPack.Batches;
 using HSMDataCollector.Core;
 using HSMDataCollector.Logging;
 using HSMDataCollector.Options;
@@ -314,7 +315,7 @@ namespace HSMDataCollector.Tables
 
             var schemaColumns = new List<TableSchemaColumn>(columns.Count + 1)
             {
-                new TableSchemaColumn(TableColumn.TimeColumnName, HSMTableBlocks.TableColumnType.Time),
+                new TableSchemaColumn(TableColumn.TimeColumnName, ColPack.Batches.TableColumnType.Time),
             };
 
             foreach (var column in columns)
@@ -322,8 +323,8 @@ namespace HSMDataCollector.Tables
                 if (string.Equals(column.Name, TableColumn.TimeColumnName, StringComparison.Ordinal))
                     throw new ArgumentException($"The column name '{TableColumn.TimeColumnName}' belongs to the time of the row, which every table sensor has first.", "options");
 
-                var type = column.Type == HSMSensorDataObjects.SensorRequests.TableColumnType.Int64 ? HSMTableBlocks.TableColumnType.Int64
-                         : column.Type == HSMSensorDataObjects.SensorRequests.TableColumnType.Double ? HSMTableBlocks.TableColumnType.Double
+                var type = column.Type == HSMSensorDataObjects.SensorRequests.TableColumnType.Int64 ? ColPack.Batches.TableColumnType.Int64
+                         : column.Type == HSMSensorDataObjects.SensorRequests.TableColumnType.Double ? ColPack.Batches.TableColumnType.Double
                          : throw new ArgumentException($"Column '{column.Name}' has the type {column.Type}; a value column is Double or Int64.", "options");
 
                 schemaColumns.Add(new TableSchemaColumn(column.Name, type));
@@ -1062,7 +1063,7 @@ namespace HSMDataCollector.Tables
                             var values = rows.Values(column).Slice(piece.Start, piece.Count);
                             var nulls = NullMap(rows, column, piece.Start, piece.Count);
 
-                            if (sensor.ColumnType(column) == HSMTableBlocks.TableColumnType.Int64)
+                            if (sensor.ColumnType(column) == ColPack.Batches.TableColumnType.Int64)
                                 writer.AddInt64Column(values, nulls);
                             else
                                 writer.AddDoubleColumn(MemoryMarshal.Cast<long, double>(values), nulls);
@@ -1400,7 +1401,7 @@ namespace HSMDataCollector.Tables
                     var data = table.Columns[column + 1];
 
                     cells[column] = data.IsNull(row) ? TableCell.Null
-                        : data.Type == HSMTableBlocks.TableColumnType.Double ? TableCell.FromDouble(data.DoubleValues[row])
+                        : data.Type == ColPack.Batches.TableColumnType.Double ? TableCell.FromDouble(data.DoubleValues[row])
                         : TableCell.FromInt64(data.Int64Values[row]);
                 }
 

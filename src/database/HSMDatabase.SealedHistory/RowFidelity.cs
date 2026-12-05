@@ -1,4 +1,5 @@
 using System;
+using ColPack.Format;
 using HSMCommon.Model;
 using HSMDatabase.SealedHistory.Format;
 

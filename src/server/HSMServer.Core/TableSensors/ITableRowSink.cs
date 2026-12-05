@@ -1,3 +1,4 @@
+using ColPack.Batches;
 using HSMDatabase.AccessManager.TableBlocks;
 using HSMDatabase.SealedHistory;
 

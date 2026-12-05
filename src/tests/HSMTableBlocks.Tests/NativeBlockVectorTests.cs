@@ -1,4 +1,5 @@
 using System.Globalization;
+using ColPack.Batches;
 using HSMTableBlocks;
 using Xunit;
 

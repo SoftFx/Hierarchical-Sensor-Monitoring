@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using ColPack.Batches;
 using ZstdSharp;
 using ZstdSharp.Unsafe;
 

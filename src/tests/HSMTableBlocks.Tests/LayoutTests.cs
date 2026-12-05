@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 using System.Text;
 using HSMTableBlocks;
 using Xunit;
-using T = HSMTableBlocks.TableColumnType;
+using T = ColPack.Batches.TableColumnType;
 
 namespace HSMTableBlocks.Tests
 {
