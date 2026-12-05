@@ -593,7 +593,8 @@ Modules:
   held for 2 s (a burst costs one fetch), fetches `GET
   /api/agent/log-configuration?platform=linux` through the collector (`hsm_collector_server_get`,
   collector 0.17.0: the collector's own address, TLS settings, request timeout, `Key` and extra
-  headers; libcurl only, no HTTP or JSON code of the probe's), at most 16 MiB, checks it with the
+  headers; libcurl only, no HTTP or JSON code of the probe's), at most **4 MiB** (a quarter of the helper's 16, for
+  the memory budget below), checks it with the
   helper's own parser, and writes it atomically to
   `$STATE_DIRECTORY/product-logs/host-configuration.json` (folder 0700, created when missing and
   refused when it is a link or another user's; file `O_EXCL|O_NOFOLLOW` temp, 0600, fsync, rename,
@@ -605,6 +606,15 @@ Modules:
   body over the limit or one that is not a configuration keeps the file in effect and is retried
   after 30 s, doubling to 10 min, at once for a new version; a stop request cancels a transfer within
   about a second. Every failure is a WARN once per reason and shows in `Configuration`.
+  *Memory budget:* the probe runs under `MemoryMax=64M` and resides in 5–20 MiB; a fetch holds the
+  collector's buffer (grown geometrically, up to 2x the body), the copy handed to Rust (made while
+  that buffer lives), then the text and its parsed form: about 5x the body, 20 MiB at 4 MiB, 80 MiB
+  at 16 (an OOM-kill and a crash loop on the same directive, every probe sensor down). The server
+  composes far less: one `pipeline.json` whose rule transforms are capped at 256 KiB per host
+  (`ProductLogsValidator.MaxHostRulesBytes`; 28 KB in the golden contract) plus about 0.5 KB per
+  source, at most 100. A larger one is "not fetched: … larger than 4194304 bytes" in
+  `Configuration`, and the one in effect stays. The server's own guard
+  (`HostConfigurationSchema.MaxConfigurationBytes`) is still 16 MiB.
 - **`Configuration`** always starts with a version (the server's `ParseReport` reads it): `<v>
   applied` from the helper; otherwise Error with, first that applies, (1) `<wanted> not fully
   applied: not fetched: <reason>; tried again in N s; <v> is in effect` (or `nothing is in

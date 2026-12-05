@@ -48,8 +48,24 @@ pub const NOTHING: &str = "none";
 /// Where the configuration is fetched. `platform`: the server keys compositions by platform from
 /// part W2 on (a missing value is linux); a server before it ignores the argument.
 pub const PATH: &str = "/api/agent/log-configuration?platform=linux";
-/// The largest configuration taken: what the helper reads.
-pub const MAX_BYTES: usize = host_config::MAX_BYTES as usize;
+/// The largest configuration the probe fetches: 4 MiB, a quarter of what the helper reads
+/// (`host_config::MAX_BYTES`, the server's guard `HostConfigurationSchema.MaxConfigurationBytes`).
+///
+/// The memory budget: the probe runs under `MemoryMax=64M` and resides in 5–20 MiB. During a fetch
+/// the collector's buffer (`std::string`, grown geometrically: up to 2x the body), the copy handed
+/// to Rust (made while that buffer lives), and then the text with its parsed form are held at
+/// once: about 5x the body at the peak, 20 MiB at this limit, 80 MiB at the helper's 16 (an
+/// OOM-kill, a restart, the same directive again: a crash loop that takes every probe sensor
+/// with it).
+///
+/// What the server composes stays far below: one shared `pipeline.json` whose rules' transforms
+/// are capped at 256 KiB per host (`ProductLogsValidator.MaxHostRulesBytes`; about 28 KB in the
+/// golden `tests/contracts/product-logs/host-configuration.json`), plus one file of about 0.5 KB
+/// per source, at most 100 sources (`MaxSources`). A product needs sources of about 37 KB each,
+/// hundreds of long masks, to reach the limit; such a configuration is refused here
+/// ("not fetched: … larger than 4194304 bytes" in `Configuration`) and the one in effect stays.
+pub const MAX_BYTES: usize = 4 << 20;
+const _: () = assert!(MAX_BYTES < host_config::MAX_BYTES as usize);
 /// The handover file, in [`handover_dir`]; the helper's `--host-configuration` default.
 pub const FILE_NAME: &str = "host-configuration.json";
 /// The folder of the handover file, under the probe's state directory.
@@ -202,6 +218,8 @@ pub struct Fetcher<F> {
     attempted: Option<Wanted>,
     next_attempt: Option<Instant>,
     retry: Duration,
+    /// Why the wanted version is not handed over: the last fetch failed.
+    failure: Option<String>,
     /// The last reason logged, so a repeat is not logged again.
     logged: Option<String>,
 }
@@ -302,11 +320,14 @@ impl<F: Fetch> Fetcher<F> {
             attempted: None,
             next_attempt: None,
             retry: FIRST_RETRY,
+            failure: None,
             logged: None,
         }
     }
 
-    /// One look at the inbox, and at most one fetch.
+    /// One look at the inbox, at most one fetch, and one report: the problem of this step is one
+    /// text (a refused directive first, then the last fetch's failure), so a retry neither flips the
+    /// `Configuration` sensor between two texts nor logs a reason again.
     pub fn step(&mut self, now: Instant, logger: &Logger) {
         let (wanted, changed_at, refused) = {
             let inbox = self.inbox.lock().unwrap_or_else(|p| p.into_inner());
@@ -321,28 +342,44 @@ impl<F: Fetch> Fetcher<F> {
             delivery.wanted = wanted.clone();
             delivery.handed_over.clone()
         };
-        if let Some(reason) = &refused {
-            // Keep what is wanted and in effect; say why the server's latest word is ignored.
-            self.report(Some(reason.clone()), logger);
+        if let Some(wanted) = wanted {
+            self.attempt(wanted, handed_over, changed_at, now, logger);
         }
-        let Some(wanted) = wanted else {
-            return;
+        // A refused directive leaves what is wanted and in effect; it says why the server's
+        // latest word is ignored.
+        let problem = match (refused, &self.failure) {
+            (Some(refused), Some(failure)) => Some(format!("{refused}; {failure}")),
+            (Some(refused), None) => Some(refused),
+            (None, failure) => failure.clone(),
         };
+        self.report(problem, logger);
+    }
+
+    /// Fetch `wanted` when it is not handed over yet, has held for [`DEBOUNCE`] and its backoff is
+    /// over; keeps the failure in `self.failure` until it is handed over or another is wanted.
+    fn attempt(
+        &mut self,
+        wanted: Wanted,
+        handed_over: Option<HandedOver>,
+        changed_at: Option<Instant>,
+        now: Instant,
+        logger: &Logger,
+    ) {
         if handed_over.as_ref().map(|h| h.version.as_str()) == Some(wanted.version())
             || self.settled.as_ref() == Some(&wanted)
         {
-            if refused.is_none() {
-                self.report(None, logger);
-            }
-            return;
-        }
-        if changed_at.is_some_and(|at| now.saturating_duration_since(at) < DEBOUNCE) {
+            self.failure = None;
             return;
         }
         if self.attempted.as_ref() != Some(&wanted) {
+            // Another version: the old one's failure and backoff no longer apply.
             self.attempted = Some(wanted.clone());
             self.next_attempt = None;
             self.retry = FIRST_RETRY;
+            self.failure = None;
+        }
+        if changed_at.is_some_and(|at| now.saturating_duration_since(at) < DEBOUNCE) {
+            return;
         }
         if self.next_attempt.is_some_and(|next| now < next) {
             return;
@@ -352,22 +389,21 @@ impl<F: Fetch> Fetcher<F> {
                 self.settled = Some(wanted);
                 self.next_attempt = None;
                 self.retry = FIRST_RETRY;
-                self.report(None, logger);
+                self.failure = None;
             }
             Err(reason) => {
                 self.next_attempt = Some(now + self.retry);
-                let problem = format!(
+                self.failure = Some(format!(
                     "not fetched: {reason}{RETRY_NOTE}{} s",
                     self.retry.as_secs()
-                );
+                ));
                 self.retry = (self.retry * 2).min(MAX_RETRY);
-                self.report(Some(problem), logger);
             }
         }
     }
 
-    /// Fetch (or, for `none`, make) the configuration and hand it over. One parse only: the probe
-    /// runs under `MemoryMax=64M` and a configuration may be 16 MiB.
+    /// Fetch (or, for `none`, make) the configuration and hand it over. One parse only (see
+    /// [`MAX_BYTES`] for the memory budget).
     fn deliver(&mut self, wanted: &Wanted, logger: &Logger) -> Result<(), String> {
         let (text, version) = match wanted {
             Wanted::Nothing => (
@@ -839,6 +875,41 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_directive_and_a_failing_fetch_make_one_stable_problem() {
+        let mut world = World::new(vec![Ok((503, b"refused".to_vec())); 8]);
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&lines);
+        world.logger = Logger::with_sink(Level::Info, move |line| {
+            sink.lock().unwrap().push(line.to_string())
+        });
+        world.directive("aa01", 0);
+        world.step(2);
+        world.directive("not a version", 3);
+        let mut texts = Vec::new();
+        for secs in 3..700 {
+            world.step(secs);
+            texts.push(world.delivery().problem.expect("a problem every step"));
+        }
+        assert!(world.calls() >= 4, "retried: {}", world.calls());
+        // One text, but for the delay it names.
+        let reasons: std::collections::BTreeSet<_> = texts
+            .iter()
+            .map(|t| t.split(RETRY_NOTE).next().unwrap().to_string())
+            .collect();
+        assert_eq!(reasons.len(), 1, "{reasons:#?}");
+        let reason = reasons.into_iter().next().unwrap();
+        assert!(
+            reason.contains("names no version")
+                && reason.contains("not fetched: the server answered 503: refused"),
+            "{reason}"
+        );
+        // One WARN for the fetch alone, one when the refusal joined it; none per retry.
+        let lines = lines.lock().unwrap().clone();
+        let warnings = lines.iter().filter(|l| l.contains("WARN")).count();
+        assert_eq!(warnings, 2, "{lines:#?}");
+    }
+
+    #[test]
     fn a_new_version_does_not_wait_for_the_backoff_of_the_old_one() {
         let mut world = World::new(vec![Ok((503, Vec::new())), ok("aa03")]);
         world.directive("aa02", 0);
@@ -859,13 +930,13 @@ mod tests {
     fn an_oversize_answer_is_refused_and_a_304_over_the_wanted_handover_changes_nothing() {
         // The collector refuses a body over the limit; the fetcher gets its error.
         let mut world = World::new(vec![
-            Err("server get failed: limit exceeded (4): GET /api/agent/log-configuration: the answer is larger than 16777216 bytes.".into()),
+            Err("server get failed: limit exceeded (4): GET /api/agent/log-configuration: the answer is larger than 4194304 bytes.".into()),
             Ok((304, Vec::new())),
         ]);
         world.directive("aa01", 0);
         world.step(2);
         let problem = world.delivery().problem.unwrap();
-        assert!(problem.contains("larger than 16777216 bytes"), "{problem}");
+        assert!(problem.contains("larger than 4194304 bytes"), "{problem}");
         assert_eq!(world.handover(), None);
         // The wanted version is in place by the time a 304 comes: "not modified" is true.
         write_handover(&world.dir.join(DIR_NAME), &configuration("aa01")).unwrap();
@@ -1050,10 +1121,12 @@ mod chain_tests {
 
     const KEY: &str = "chain-test-access-key";
 
-    /// Answers every request on 127.0.0.1; records the request heads.
+    /// Answers every request on 127.0.0.1 (the configuration with `configuration`); records the
+    /// request heads.
     fn stub(
         stop: Arc<AtomicBool>,
         heads: Arc<Mutex<Vec<String>>>,
+        configuration: String,
     ) -> (u16, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1098,7 +1171,7 @@ mod chain_tests {
                 let path = head.split(' ').nth(1).unwrap_or_default().to_string();
                 heads.lock().unwrap().push(head.clone());
                 let (extra, body) = if path.starts_with("/api/agent/log-configuration") {
-                    (String::new(), super::tests::configuration("aa01"))
+                    (String::new(), configuration.clone())
                 } else if path.contains("/list") && head.contains("X-Agent-Version:") {
                     // The server sends directives only to a client that states its version.
                     (
@@ -1118,20 +1191,16 @@ mod chain_tests {
         (port, worker)
     }
 
-    #[test]
-    fn a_directive_in_a_data_answer_is_fetched_and_handed_over() {
+    /// The stub serves `configuration`; the fetcher steps until `done` or 30 s. Returns the
+    /// delivery and the request heads the stub saw.
+    fn chain(
+        configuration: String,
+        dir: &Path,
+        done: impl Fn(&Delivery) -> bool,
+    ) -> (Delivery, Vec<String>) {
         let stop = Arc::new(AtomicBool::new(false));
         let heads = Arc::new(Mutex::new(Vec::new()));
-        let (port, worker) = stub(Arc::clone(&stop), Arc::clone(&heads));
-        let root = std::env::temp_dir().join(format!("hsm-probe-chain-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        // A Docker end-to-end run names the probe's real handover folder and runs this as hsm-probe,
-        // so the helper binary then reads what this test handed over.
-        let dir = std::env::var_os("HSM_PROBE_CHAIN_HANDOVER")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.join(DIR_NAME));
-
+        let (port, worker) = stub(Arc::clone(&stop), Arc::clone(&heads), configuration);
         let mut options = CollectorOptions::new(KEY, "http://127.0.0.1", port);
         options.allow_plaintext_transport = true;
         options.module = Some("ChainTest".into());
@@ -1140,7 +1209,8 @@ mod chain_tests {
         let collector = Collector::new(&options).unwrap();
         collector.use_http_transport().unwrap();
         // The process-wide stop flag may be set by another test: never cancel here.
-        let (mut fetcher, delivery) = listen(&collector, "9.9.9", || false, dir.clone()).unwrap();
+        let (mut fetcher, delivery) =
+            listen(&collector, "9.9.9", || false, dir.to_path_buf()).unwrap();
         let load = collector
             .double_sensor("Load", &SensorOptions::default())
             .unwrap();
@@ -1148,24 +1218,40 @@ mod chain_tests {
         load.add(1.0).unwrap();
 
         let logger = Logger::new(Level::Error, None);
-        let file = dir.join(FILE_NAME);
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !file.exists() && Instant::now() < deadline {
+        while !done(&delivery.lock().unwrap()) && Instant::now() < deadline {
             fetcher.step(Instant::now(), &logger);
             std::thread::sleep(Duration::from_millis(100));
         }
         collector.stop().unwrap();
         stop.store(true, Ordering::SeqCst);
         worker.join().unwrap();
+        let delivery = delivery.lock().unwrap().clone();
+        let heads = heads.lock().unwrap().clone();
+        (delivery, heads)
+    }
+
+    #[test]
+    fn a_directive_in_a_data_answer_is_fetched_and_handed_over() {
+        let root = std::env::temp_dir().join(format!("hsm-probe-chain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // A Docker end-to-end run names the probe's real handover folder and runs this as hsm-probe,
+        // so the helper binary then reads what this test handed over.
+        let dir = std::env::var_os("HSM_PROBE_CHAIN_HANDOVER")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(DIR_NAME));
+        let (delivery, heads) = chain(super::tests::configuration("aa01"), &dir, |d| {
+            d.handed_over.is_some()
+        });
 
         // SAFETY: geteuid has no preconditions.
         let me = unsafe { libc::geteuid() };
-        let handed = HostConfiguration::read_from(&file, &[me]).expect("the helper takes it");
+        let handed =
+            HostConfiguration::read_from(&dir.join(FILE_NAME), &[me]).expect("the helper takes it");
         assert_eq!(handed.version, "aa01");
-        let delivery = delivery.lock().unwrap().clone();
         assert_eq!(delivery.problem, None);
         assert_eq!(delivery.wanted, Some(Wanted::Version("aa01".into())));
-        let heads = heads.lock().unwrap().clone();
         let get = heads
             .iter()
             .find(|h| h.starts_with("GET /api/agent/log-configuration?platform=linux "))
@@ -1188,6 +1274,30 @@ mod chain_tests {
             data.lines().any(|l| l == "X-Agent-Version: 9.9.9"),
             "{data}"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_configuration_over_the_probes_limit_is_refused_and_named() {
+        assert!(MAX_BYTES < host_config::MAX_BYTES as usize);
+        let root = std::env::temp_dir().join(format!("hsm-probe-chain-big-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dir = root.join(DIR_NAME);
+        // A valid configuration, one byte over the probe's limit (well under the helper's).
+        let small = super::tests::configuration("aa01");
+        let padding = MAX_BYTES + 1 - small.len();
+        let big = small.replacen("\"files\"", &format!("{}\"files\"", " ".repeat(padding)), 1);
+        assert_eq!(big.len(), MAX_BYTES + 1);
+        assert!(HostConfiguration::parse(&big).is_ok());
+        let (delivery, _) = chain(big, &dir, |d| d.problem.is_some());
+        let problem = delivery.problem.expect("refused");
+        assert!(
+            problem.contains(&format!("larger than {MAX_BYTES} bytes")),
+            "{problem}"
+        );
+        assert!(!dir.join(FILE_NAME).exists(), "nothing is handed over");
+        assert_eq!(delivery.handed_over, None);
         fs::remove_dir_all(&root).unwrap();
     }
 }

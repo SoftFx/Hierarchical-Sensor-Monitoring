@@ -1123,7 +1123,7 @@ defence is its input.
   handed over, fetches `GET /api/agent/log-configuration` with its key, over the same address and
   TLS settings as its data, and replaces the file atomically (0600, its own user). `none` hands over
   an empty configuration, which stops Vector. A failed fetch (the server answered 503, no answer, a
-  body over 16 MiB or not a configuration) keeps the file in effect, is retried after 30 s up to
+  body over 4 MiB, the probe's memory budget, or not a configuration) keeps the file in effect, is retried after 30 s up to
   every 10 min, and shows in `…/Configuration`; so does a file the helper cannot read or refuses.
 - **Status**: `/run/hsm-linux-probe-logs/status.json` (`root:hsm-probe` 0640), which the probe posts
   when `productLogs.enabled` is set in its config:
