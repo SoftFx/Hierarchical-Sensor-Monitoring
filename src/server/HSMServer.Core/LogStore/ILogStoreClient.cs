@@ -28,6 +28,14 @@ namespace HSMServer.Core.LogStore
         // of them (VictoriaLogs /select/logsql/streams over every line). The observed stream inventory (#2042) reads them.
         Task<LogStoreResult<LogStoreStreams>> GetStreamsAsync(LogStoreTarget target, DateTime fromUtc, DateTime toUtc, int limit,
                                                               CancellationToken token);
+
+        // A LogsQL query of the tenant's lines (the sensors from logs, #2041): POSTed as a form to /select/logsql/query
+        // (no URL length limit, so long name lists fit), answered as NDJSON, one object per row. At most maxRows rows are
+        // kept; one more makes the answer Truncated. The scope's filters go as extra_filters and extra_stream_filters,
+        // which the store applies to every part of the query. The query decides its own time range; the server sends only
+        // statistics queries and never reads lines.
+        Task<LogStoreResult<LogStoreRows>> QueryAsync(LogStoreTarget target, string query, LogStoreScope scope, int maxRows, TimeSpan timeout,
+                                                      CancellationToken token);
     }
 
 
@@ -85,8 +93,13 @@ namespace HSMServer.Core.LogStore
         Timeout,
         // 401 or 403: the login is wrong or may not read this tenant or path.
         Unauthorized,
-        // Any other non-2xx answer.
+        // Any other non-2xx answer (5xx but 503, a redirect).
         BadStatus,
+        // A 4xx other than 401, 403 and 429: the store refused the request itself (for a query: it does not parse or a
+        // field does not fit). Asking again changes nothing until the request changes.
+        Refused,
+        // 429 or 503: the store is overloaded or starting; asking again later is expected to work.
+        Busy,
         // A 2xx answer that is not what the endpoint returns, or larger than the client reads.
         InvalidResponse,
     }
@@ -118,6 +131,19 @@ namespace HSMServer.Core.LogStore
 
     // Truncated: the store returned as many streams as were asked for, so there may be more.
     public sealed record LogStoreStreams(IReadOnlyList<LogStoreStream> Streams, bool Truncated);
+
+
+    // Filters the store adds to every part of a query (VictoriaLogs extra_filters and extra_stream_filters): the scope a
+    // caller limits a query to, for example the lines of a set of log names. Null or empty: none.
+    public sealed record LogStoreScope(string ExtraFilters, string ExtraStreamFilters)
+    {
+        public static LogStoreScope None { get; } = new(null, null);
+    }
+
+
+    // The rows of a query: each the fields of one NDJSON object, values as text. Truncated: the store answered more than
+    // the rows asked for; only the first are here.
+    public sealed record LogStoreRows(IReadOnlyList<IReadOnlyDictionary<string, string>> Rows, bool Truncated);
 
 
     // vl_rows_dropped_total by reason (too_big_timestamp, too_small_timestamp, too_many_fields, debug, ...) and
