@@ -61,6 +61,7 @@ Over the real log model, cache and configuration database, with a cookie `User` 
   - It is journaled as `50 line(s) from the store`.
   - A type without products reads nothing (`noNames`).
   - A store that never answers is cut at the reader's deadline (`unavailable`, each class `deadline`).
+  - With 2000 long names (more than 16 chunks in each of two classes), the reader sends exactly 16 queries and reports one failure, `2 class(es) not read in full (at most 16 queries per preview)`. **Fail-first:** before the fix it built every chunk first and reported 94 entries, one per chunk left.
   - Without a store the status is `off`.
 - **Fail-first.** These tests fail with any of these changes:
   - the reader logs the store's message;

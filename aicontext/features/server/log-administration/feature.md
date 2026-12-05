@@ -42,6 +42,7 @@ What the hosts would make of lines with a product type's rules, before they are 
   - It reads the names of the type's products (`GetReadableNames`), and per tenant every class with its read login.
   - It sends one query per class and name chunk. A query covers the last 24 hours, newest first, `limit 50`, and asks only for `_time`, `_msg`, application, log, host and the name field.
   - Each query must answer within 5 s. A preview sends at most 16 queries, all within 10 s.
+  - The name chunks are built one at a time, so none is built past the cap. The classes the cap or the deadline cuts are one `failures` entry with their count, such as `2 class(es) not read in full (at most 16 queries per preview)`, never one entry per chunk.
   - It keeps the newest 50 rows of all answers. A line over 32 KB is left out and counted.
   - `store.status` is one of:
     - `ok`;

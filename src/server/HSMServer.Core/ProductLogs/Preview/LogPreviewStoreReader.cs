@@ -30,7 +30,8 @@ namespace HSMServer.Core.ProductLogs.Preview
     /// <summary>
     /// The recent lines a preview read, newest first, at most <see cref="LogPreviewStoreReader.MaxLines"/>; Skipped: lines
     /// longer than <see cref="LogPreviewStoreReader.MaxLineBytes"/>, left out. Failures: the classes that did not answer,
-    /// as "class (tenant): status" (never the store's own message, which may quote what it read).
+    /// as "class (tenant): status" (never the store's own message, which may quote what it read), and at most one entry
+    /// "N class(es) not read in full (why)" for the classes the query cap or the deadline cut.
     /// </summary>
     public sealed record LogPreviewStoreRead(LogPreviewStoreStatus Status, IReadOnlyList<LogPreviewInput> Lines, int Skipped,
         IReadOnlyList<string> Failures)
@@ -55,7 +56,8 @@ namespace HSMServer.Core.ProductLogs.Preview
         // The longest name filter one query carries; more names make more queries.
         public const int MaxScopeBytes = 8 * 1024;
 
-        // The most queries one read sends (tenants x classes x name chunks); the rest are not sent and the read is partial.
+        // The most queries one read sends (tenants x classes x name chunks); the rest are neither built nor sent, and the read
+        // is partial.
         public const int MaxQueries = 16;
 
         public static readonly TimeSpan Window = TimeSpan.FromHours(24);
@@ -95,19 +97,19 @@ namespace HSMServer.Core.ProductLogs.Preview
             if (!_options.IsOn || _client is null || _options.Targets.Count == 0)
                 return new LogPreviewStoreRead(LogPreviewStoreStatus.Off, [], 0, []);
 
-            var reads = new List<(LogStoreTarget Target, LogStoreScope Scope)>();
+            // The classes to read; their name filters are built one at a time, and none past the cap.
+            var classes = new List<(LogStoreTarget Target, IReadOnlyList<string> Names)>();
 
             foreach (var (tenant, tenantNames) in (names ?? new Dictionary<LogTenant, IReadOnlyList<string>>()).OrderBy(p => p.Key.AccountId).ThenBy(p => p.Key.ProjectId))
             {
-                if (tenantNames is null || tenantNames.Count == 0)
+                if (tenantNames is null || !tenantNames.Any(n => n is not null))
                     continue;
 
                 foreach (var target in _options.TargetsOf(tenant.AccountId, tenant.ProjectId))
-                    foreach (var scope in LogSensorQueries.Scopes(target, tenantNames, MaxScopeBytes))
-                        reads.Add((target, scope));
+                    classes.Add((target, tenantNames));
             }
 
-            if (reads.Count == 0)
+            if (classes.Count == 0)
                 return new LogPreviewStoreRead(LogPreviewStoreStatus.NoNames, [], 0, []);
 
             var to = _clock();
@@ -120,24 +122,49 @@ namespace HSMServer.Core.ProductLogs.Preview
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(Deadline);
 
-            for (var i = 0; i < reads.Count; i++)
+            var sent = 0;
+
+            for (var c = 0; c < classes.Count; c++)
             {
-                var (target, scope) = reads[i];
+                var (target, classNames) = classes[c];
                 var where = $"{target.ClassName} ({target.AccountId}:{target.ProjectId})";
+                string cut = null;
 
-                if (i >= MaxQueries)
+                foreach (var scope in LogSensorQueries.EnumerateScopes(target, classNames, MaxScopeBytes))
                 {
-                    failures.Add($"{where}: not read (at most {MaxQueries} queries per preview)");
-                    continue;
+                    if (sent == MaxQueries)
+                        cut = $"at most {MaxQueries} queries per preview";
+                    else if (deadline.IsCancellationRequested)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        cut = $"the preview's deadline of {Deadline.TotalSeconds:0} s passed";
+                    }
+
+                    if (cut is not null)
+                        break;
+
+                    sent++;
+                    await ReadScopeAsync(target, scope, where);
                 }
 
-                if (deadline.IsCancellationRequested)
+                // This class and every one after it are one entry with their count, never one per filter left.
+                if (cut is not null)
                 {
-                    token.ThrowIfCancellationRequested();
-                    failures.Add($"{where}: not read (the preview's deadline of {Deadline.TotalSeconds:0} s passed)");
-                    continue;
+                    failures.Add($"{classes.Count - c} class(es) not read in full ({cut})");
+                    break;
                 }
+            }
 
+            var lines = rows.OrderByDescending(r => r.Time).Take(MaxLines).Select(r => r.Line).ToList();
+            var status = answered == 0 ? LogPreviewStoreStatus.Unavailable
+                       : failures.Count > 0 ? LogPreviewStoreStatus.Partial
+                       : LogPreviewStoreStatus.Ok;
+
+            return new LogPreviewStoreRead(status, lines, skipped, failures);
+
+
+            async Task ReadScopeAsync(LogStoreTarget target, LogStoreScope scope, string where)
+            {
                 LogStoreResult<LogStoreRows> answer;
 
                 try
@@ -148,13 +175,13 @@ namespace HSMServer.Core.ProductLogs.Preview
                 catch (OperationCanceledException) when (!token.IsCancellationRequested)
                 {
                     failures.Add($"{where}: not read (the preview's deadline of {Deadline.TotalSeconds:0} s passed)");
-                    continue;
+                    return;
                 }
 
                 if (!answer.IsOk)
                 {
                     failures.Add($"{where}: {answer.Status}");
-                    continue;
+                    return;
                 }
 
                 answered++;
@@ -179,13 +206,6 @@ namespace HSMServer.Core.ProductLogs.Preview
                     }));
                 }
             }
-
-            var lines = rows.OrderByDescending(r => r.Time).Take(MaxLines).Select(r => r.Line).ToList();
-            var status = answered == 0 ? LogPreviewStoreStatus.Unavailable
-                       : failures.Count > 0 ? LogPreviewStoreStatus.Partial
-                       : LogPreviewStoreStatus.Ok;
-
-            return new LogPreviewStoreRead(status, lines, skipped, failures);
         }
 
 

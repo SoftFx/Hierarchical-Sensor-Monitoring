@@ -411,6 +411,32 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
 
+        [Fact]
+        public async Task FromTheStore_AtMost16QueriesAreSent_AndTheClassesLeftAreOneFailureWithTheirCount()
+        {
+            var client = new Mock<ILogStoreClient>();
+            client.Setup(c => c.QueryAsync(It.IsAny<LogStoreTarget>(), It.IsAny<string>(), It.IsAny<LogStoreScope>(), It.IsAny<int>(),
+                                           It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+                  .ReturnsAsync(LogStoreResult<LogStoreRows>.Ok(new LogStoreRows([], true)));
+
+            // Names enough for far more than 16 name filters in each of the two classes.
+            var names = Enumerable.Range(0, 2000).Select(i => $"product-{i:D4}-{new string('n', 200)}").ToList();
+            var tenant = new LogTenant(0, 0);
+            Assert.True(HSMServer.Core.LogSensors.LogSensorQueries.Scopes(BundledOptions().Targets[0], names, LogPreviewStoreReader.MaxScopeBytes).Count > LogPreviewStoreReader.MaxQueries);
+
+            var read = await new LogPreviewStoreReader(BundledOptions(), client.Object)
+                .ReadAsync(new Dictionary<LogTenant, IReadOnlyList<string>> { [tenant] = names }, CancellationToken.None);
+
+            client.Verify(c => c.QueryAsync(It.IsAny<LogStoreTarget>(), It.IsAny<string>(), It.IsAny<LogStoreScope>(), It.IsAny<int>(),
+                                            It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()), Times.Exactly(LogPreviewStoreReader.MaxQueries));
+
+            // The first class is cut after 16 of its filters and the second is not read: one entry counts both.
+            Assert.Equal(LogPreviewStoreStatus.Partial, read.Status);
+            var failure = Assert.Single(read.Failures);
+            Assert.Equal("2 class(es) not read in full (at most 16 queries per preview)", failure);
+        }
+
+
         private static IReadOnlyDictionary<string, string> Row(DateTime time, string message) => new Dictionary<string, string>
         {
             ["_time"] = time.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'"),
