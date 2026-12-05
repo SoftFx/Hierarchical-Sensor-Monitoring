@@ -19,6 +19,7 @@ Every answer carries the guide (`LogCatalogGuide`): the rules for reading produc
 - **One store per storage class and tenant** holding one of the product's names, with only that tenant's names in its filter. A tenant the store does not write in has no store.
 - **The read gate replaces the addresses, not the shape** (decision D1): `ILogQueryAddresses` gives each class and tenant its `{via, url, ui, auth, unavailable}`; with the bundled store it is the read gate's (`LogGateQueryAddresses`, #2039): a bundled class at `https://<HSM_DOMAIN>/logs/<class>`, vmui beside it, `auth: hsmToken`. Pinned by `TheReadGate_KeepsTheContract`.
 - **A partial answer, never a refusal**: a product whose type row cannot be read still has its names, stores and declared logs; `unreadableRows` names the rows.
+- **Saved queries are the type's, as written** (#2043): `savedQueries` holds the product type's saved queries (name, description, language, query; never their ids) for every reader of the product. A query is written for every product of the type, so the guide's `saved-queries` rule tells the reader to put the store's `filter` in front of it. Each has one link per store of the product, in the order of `stores`: for the bundled store read through the gate, vmui at the gate's `query.ui` (`LogsUiLinks.BuildAt`) over the last hour in the store's tenant, with the store's name filter in front when the query is a plain filter (it passes the log-based sensors' filter check: no pipe, no `_time`, no comment) and the query as written otherwise (the gate still limits it to the reader's names); `url` null for any other store, whose UI is under its own access. HSM never writes an address there that the store entry does not already give.
 - **Nothing is silent**: a store's `observedAt`, `observedTruncated` and `observedUnavailable` say how far `logs[].observed` can be trusted; `observedSkipped` counts the observed applications and logs not shown because their names are not plain names.
 
 ## Primary Workflows
@@ -39,8 +40,8 @@ The answer (`LogCatalogDto`; the MCP result renames `items`/`totalCount`/`pageSi
 |---|---|
 | `readPath` | `store` (readers go straight to the store), `gate` (the bundled store, through HSM's read gate, #2039), `none` (no way to read from outside), `off` (no store) |
 | `storeConfigured`, `observedAt` | Whether a store is configured; when its streams were last read |
-| `guideVersion`, `guide[{id, text}]` | The guide; ids `each-store`, `native-api`, `narrow`, `truncation`, `untrusted`, `secrets`, `retention-duplicates`, `auth`, `parsed-fields` |
-| `items[]` | Per product: `productId`, `productName`, `productType`, `logsInUse`, `tenant` (of its folder), `names[{name, tenant}]` (its own name in its tenant first), `stores[]`, `classRoutes[{application, log, class}]`, `defaultClass`, `logs[{application, log, class, tenant, declared, observed, lines}]`, `observedSkipped`, `fields`, `rulesRevision`, `unreadableRows` |
+| `guideVersion`, `guide[{id, text}]` | The guide; ids `each-store`, `native-api`, `narrow`, `truncation`, `untrusted`, `secrets`, `retention-duplicates`, `auth`, `parsed-fields`, `saved-queries` |
+| `items[]` | Per product: `productId`, `productName`, `productType`, `logsInUse`, `tenant` (of its folder), `names[{name, tenant}]` (its own name in its tenant first), `stores[]`, `classRoutes[{application, log, class}]`, `defaultClass`, `logs[{application, log, class, tenant, declared, observed, lines}]`, `observedSkipped`, `fields`, `savedQueries[{name, description, language, query, links[{class, tenant, url}]}]` (the type's saved queries, #2043; empty without a type), `rulesRevision`, `unreadableRows` (the type's row or its saved queries' row when unreadable) |
 | `stores[]` | `class`, `tenant`, `retentionDays`, `query{via, url, ui, api: "victorialogs", language: "logsql", auth, headers{AccountID, ProjectID}, unavailable}`, `nameField`, `streamFields`, `filter`, `observedAt`, `observedTruncated`, `observedUnavailable` |
 | `fields` | `store` (`_time`, `_msg`, `_stream`, `_stream_id`), `stamped` (the name field, `product_type`, `host`, `application`, `log`), `markers` (`hsm_masking_failed`, `hsm_rule_failed`, `time_adjusted`, `original_time`, `truncated`, `original_bytes`, `parse_skipped`), `parsed[{name, step, application, log}]` (regex groups, set, rename, convert), `dynamic[{application, log, parser}]` (`json`, `logfmt`, `keyValue`) |
 | `page`, `pageSize`, `totalCount`, `totalPages` | The effective paging |
@@ -65,7 +66,7 @@ The golden answer is `tests/contracts/product-logs/log-catalog.json` (regenerate
 
 ## Data Flow
 
-The catalog reads the log model (`ProductLogsService.GetProduct`, `GetProductType`), the store settings (`LogStoreOptions`), the query addresses and the last snapshot of `LogStreamInventory`. Declared logs are the enabled sources with an application and a log (the conventional root and unnamed containers declare none), in the product's tenant, classed by `LogClassRoutes.ClassOf` (the type's routes, then its default class, then the store's). Observed logs come from the inventory under each of the product's names in its tenant; a declared and observed log is one entry with the lines added up.
+The catalog reads the log model (`ProductLogsService.GetProduct`, `GetProductType`, `GetTypeQueries`), the store settings (`LogStoreOptions`), the query addresses and the last snapshot of `LogStreamInventory`. Declared logs are the enabled sources with an application and a log (the conventional root and unnamed containers declare none), in the product's tenant, classed by `LogClassRoutes.ClassOf` (the type's routes, then its default class, then the store's). Observed logs come from the inventory under each of the product's names in its tenant; a declared and observed log is one entry with the lines added up.
 
 The inventory (`aicontext/features/server/log-store/feature.md`, "The observed streams") reads `/select/logsql/streams` of every class and tenant over the last 7 days, at most 10 000 streams each, first a minute after start and then hourly; a failed read keeps the previous one.
 
@@ -88,6 +89,6 @@ See `tests.md`.
 
 ## Known Issues / Limitations
 
-- Saved queries of product types are not in the catalog: they come with step 8.
+- A saved query with pipes opens in vmui as written: the read gate limits it to the reader's names, not to the product's. An existing store's saved-query links are null even when it has a UI (`query.ui`): the reader opens the query there under the store's own access.
 - The observed logs are at most an hour old and cover the last 7 days; a store with more than 10 000 streams in a tenant is cut off (`observedTruncated`).
 - A tenant whose stream fields lack the name field, `application` or `log` cannot be inventoried (`observedUnavailable`); a class and tenant whose first streams read failed has `observedUnavailable` with the status (`the streams could not be read (Refused)`) until a read succeeds.
