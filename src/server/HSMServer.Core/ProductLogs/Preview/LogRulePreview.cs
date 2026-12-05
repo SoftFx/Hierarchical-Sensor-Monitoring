@@ -92,6 +92,9 @@ namespace HSMServer.Core.ProductLogs.Preview
     {
         public const string Engine = "dotnet";
 
+        // The patterns past their time limit a line may cost; at the next, the rest of its rules are not run.
+        public const int MaxTimeoutsPerLine = 3;
+
         public const string MaskingKind = "masking";
         public const string ParsingKind = "parsing";
         public const string ClassRouteKind = "classRoute";
@@ -111,6 +114,10 @@ namespace HSMServer.Core.ProductLogs.Preview
         private readonly string _typeName;
         private readonly Credentials _credentials;
         private readonly LogPreviewScope _rulesScope;
+
+        // The line being run: the request's budget and the patterns that ran past their limit on it.
+        private System.Threading.CancellationToken _budget;
+        private int _lineTimeouts;
 
 
         /// <param name="rules">The masking of all types and the type (with its masking: the saved rules, then the draft's).</param>
@@ -165,10 +172,20 @@ namespace HSMServer.Core.ProductLogs.Preview
         public IReadOnlyList<LogPreviewRuleProblem> Problems => _problems;
 
 
-        /// <summary>The line through the rules. Never throws for a line: a failure is in its notes.</summary>
-        public LogPreviewLine Run(LogPreviewInput input)
+        /// <summary>
+        /// The line through the rules. Never throws for a line: a failure is in its notes. A line whose patterns run past
+        /// their time limit <see cref="MaxTimeoutsPerLine"/> times is shown as its masking failed, with the rest of its rules
+        /// not run. One line at a time: an instance previews one request's lines in turn.
+        /// </summary>
+        /// <param name="budget">The request's: checked before every masking rule, parsing rule, step, glob and class route.</param>
+        /// <exception cref="OperationCanceledException">The budget ran out; the line is not previewed.</exception>
+        public LogPreviewLine Run(LogPreviewInput input, System.Threading.CancellationToken budget = default)
         {
             ArgumentNullException.ThrowIfNull(input);
+
+            budget.ThrowIfCancellationRequested();
+            _budget = budget;
+            _lineTimeouts = 0;
 
             var line = Line(input);
             var hits = new List<LogPreviewRuleHit>();
@@ -177,6 +194,10 @@ namespace HSMServer.Core.ProductLogs.Preview
             try
             {
                 return Evaluate(line, hits, notes);
+            }
+            catch (LineGaveUp)
+            {
+                notes.Add($"Patterns ran past their time limit {MaxTimeoutsPerLine} times on the line; the rest of its rules are not run, and it is shown as its masking failed.");
             }
             catch (RegexMatchTimeoutException)
             {
@@ -242,6 +263,7 @@ namespace HSMServer.Core.ProductLogs.Preview
             }
             else if (_credentials is not null && line.TryGetValue(_options.MessageField, out var masked) && masked is string text)
             {
+                Spend();
                 line[_options.MessageField] = _credentials.Redact(text, out redactions, notes);
             }
 
@@ -253,6 +275,8 @@ namespace HSMServer.Core.ProductLogs.Preview
             {
                 foreach (var rule in _parsing)
                 {
+                    Spend();
+
                     if (!Matches(rule.App, line, "application", notes) || !Matches(rule.LogGlob, line, "log", notes))
                         continue;
 
@@ -281,11 +305,15 @@ namespace HSMServer.Core.ProductLogs.Preview
             if (_type is not null && (_routes.Count > 0 || _type.DefaultClass is not null) && Vrl.ValueEquals(stamp.GetValueOrDefault("product_type"), _type.Name))
             {
                 foreach (var (app, log, name) in _routes)
+                {
+                    Spend();
+
                     if (Matches(app, line, "application", notes) && Matches(log, line, "log", notes))
                     {
                         storageClass = name;
                         break;
                     }
+                }
 
                 storageClass ??= _type.DefaultClass;
             }
@@ -404,6 +432,8 @@ namespace HSMServer.Core.ProductLogs.Preview
 
             foreach (var masking in _masking)
             {
+                Spend();
+
                 if (masking.Scope != LogPreviewScope.All && !ofType)
                     continue;
 
@@ -482,6 +512,8 @@ namespace HSMServer.Core.ProductLogs.Preview
                     return copy;
 
                 case string text when Vrl.TryParseJson(text, out var inner) && (Vrl.IsObject(inner) || Vrl.IsArray(inner)):
+                    Spend();
+
                     if (level < LogVrlGenerator.JsonStringDepth)
                         inner = DecodeStrings(inner, level + 1, plain, ref count);
 
@@ -607,6 +639,8 @@ namespace HSMServer.Core.ProductLogs.Preview
 
             foreach (var step in rule.Steps)
             {
+                Spend();
+
                 try
                 {
                     if (!RunStep(rule, step, scope, line, id))
@@ -616,6 +650,7 @@ namespace HSMServer.Core.ProductLogs.Preview
                 {
                     notes.Add($"A pattern of the rule '{id}' ran past its time limit; the rule is shown as failed.");
                     line[_options.FailureField] = id;
+                    TimedOut();
                 }
             }
 
@@ -860,7 +895,7 @@ namespace HSMServer.Core.ProductLogs.Preview
         }
 
         // A glob as `match((string(.field) ?? ""), regex)`; "*" (null here) matches every line. One past its time limit is no match.
-        private static bool Matches(RustRegex.Compiled glob, SortedDictionary<string, object> line, string field, List<string> notes)
+        private bool Matches(RustRegex.Compiled glob, SortedDictionary<string, object> line, string field, List<string> notes)
         {
             if (glob is null)
                 return true;
@@ -872,9 +907,25 @@ namespace HSMServer.Core.ProductLogs.Preview
             catch (RegexMatchTimeoutException)
             {
                 notes.Add($"A glob over the {field} ran past its time limit; it is taken as no match.");
+                TimedOut();
                 return false;
             }
         }
+
+        // The request's budget, between the patterns of a line.
+        private void Spend() => _budget.ThrowIfCancellationRequested();
+
+        // One more pattern past its limit on the line: at the cap the rest of its rules are not run.
+        private void TimedOut()
+        {
+            if (++_lineTimeouts >= MaxTimeoutsPerLine)
+                throw new LineGaveUp();
+
+            Spend();
+        }
+
+        private sealed class LineGaveUp : Exception;
+
 
         private RustRegex.Compiled Compile(string pattern, out string problem)
         {

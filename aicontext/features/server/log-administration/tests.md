@@ -43,6 +43,7 @@ Over the real log model, cache and configuration database, with a cookie `User` 
   - The rules run in this order: the type's saved masking (although the draft drops it), then the draft's own masking, then the draft's parsing on the masked text. The result is `user=bob password=*** token=[draft]`, with fields `user` and `pw = ***`. The fired rules are `masking/type`, `masking/draft` and `parsing/draft`, and the serialized answer holds no secret.
   - A credential no rule masks is redacted (`redactions: 1`).
   - A pattern .NET cannot read (`(?x)`) is one `ruleProblems` entry with kind, scope and id. The line names the failed rule; the request is not a 500.
+- **The deadline.** A deadline already spent answers no line, `notPreviewed: 2` and `deadlinePassed: true`; one in time answers both lines and `deadlinePassed: false`.
 - **Nothing is logged.** An NLog capture of every logger at Trace (message and exception) sees no line in any of these cases:
   - a masking rule fails every line closed;
   - a step and a parser fail;
@@ -71,6 +72,13 @@ Over the real log model, cache and configuration database, with a cookie `User` 
   - the byte limit is removed.
 
 `Mcp/HsmMcpWireTests.Wire_NoLogOfTheSdk_HoldsAToolsArguments_UnderTheServersTraceLevel` sends a real tools/call of `preview_log_product_type_rules` with a marker line through the in-memory host at Trace. No captured log holds the marker, and no `ModelContextProtocol` log is below Information. A second case adds configuration that asks for `ModelContextProtocol.Server.McpServer` at Trace (for every provider and for the capturing one) and a code filter at Trace: the same holds. **Fail-first:** without the floor in `AddHsmMcpServer`, the SDK's Trace log of the received message holds the line; with a logging filter in its place (the first fix), the configuration case holds it.
+
+`ProductLogs/LogRulePreviewBudgetTests.cs` covers the engine's time:
+- 20 steps whose pattern runs past a 1 ms limit on an 8 MB line: three timeouts are noted, then the line is shown as its masking failed with the rest of its rules not run.
+- 400 steps that each scan the 8 MB line, with a 50 ms budget: the budget stops the line between its steps (`OperationCanceledException`).
+- A budget already spent previews nothing.
+
+**Fail-first:** with the engine as before (a budget it ignores), all three fail: 18 timeouts noted, and the 400 steps ran for 13 s without stopping.
 
 `ProductLogs/RustRegexTests.cs` covers:
 

@@ -50,8 +50,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public ProductLogsAdministrationService(ProductLogsService model, ProductLogsStoreNames storeNames, ILogStoreSettings store,
             ILogStoreNameSource storeSource, IFolderManager folders, IApiTokenAuthorizationService authorization, IUserManager users,
             HostLogConfigurationService hosts = null, LogSensorDryRun dryRun = null, LogSensorScheduler scheduler = null,
-            LogStoreOptions storeOptions = null, ILogQueryAddresses queryAddresses = null, LogPreviewStoreReader previewReader = null)
+            LogStoreOptions storeOptions = null, ILogQueryAddresses queryAddresses = null, LogPreviewStoreReader previewReader = null,
+            TimeSpan? previewDeadline = null)
         {
+            _previewDeadline = previewDeadline ?? PreviewDeadline;
             _storeOptions = storeOptions ?? LogStoreOptions.Off;
             _queryAddresses = queryAddresses ?? new StoreQueryAddresses(_storeOptions);
             _scheduler = scheduler;
@@ -244,8 +246,13 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public const int MaxPreviewFieldChars = 1024;
 
-        /// <summary>The whole preview's deadline: the store's read and the lines' evaluation; lines left past it are counted, not previewed.</summary>
+        /// <summary>
+        /// The whole preview's deadline: the store's read and the lines' evaluation. The rules engine checks it between the
+        /// patterns of a line; the line it cuts and those after it are counted (notPreviewed, deadlinePassed), not previewed.
+        /// </summary>
         public static readonly TimeSpan PreviewDeadline = TimeSpan.FromSeconds(20);
+
+        private readonly TimeSpan _previewDeadline;
 
         /// <summary>
         /// What a type's rules (a draft, or the saved ones) make of pasted lines or of the most recent lines of the type's
@@ -308,13 +315,28 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 draftRules: draft is not null);
             var lines = new List<LogPreviewLineDto>(inputs.Count);
 
-            foreach (var input in inputs)
+            using (var budget = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
-                if (started.Elapsed > PreviewDeadline)
-                    break;
+                var left = _previewDeadline - started.Elapsed;
 
-                token.ThrowIfCancellationRequested();
-                lines.Add(PreviewLineDto(input, preview.Run(input)));
+                if (left > TimeSpan.Zero)
+                    budget.CancelAfter(left);
+                else
+                    budget.Cancel();
+
+                foreach (var input in inputs)
+                {
+                    token.ThrowIfCancellationRequested();
+
+                    try
+                    {
+                        lines.Add(PreviewLineDto(input, preview.Run(input, budget.Token)));
+                    }
+                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                }
             }
 
             _model.JournalRulesPreview(name, fromStore ? "from the store" : "pasted", lines.Count, ChangeSetRecorder.InitiatorOf(caller, _users));
@@ -334,6 +356,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     Problem = p.Problem,
                 })],
                 NotPreviewed = inputs.Count - lines.Count,
+                DeadlinePassed = lines.Count < inputs.Count,
                 Store = store,
             });
         }

@@ -28,7 +28,7 @@ export function renderPreview(summary: HTMLElement, out: HTMLElement, preview: R
     if (preview.store)
         parts.push(storeText(preview.store));
 
-    if (preview.notPreviewed > 0)
+    if (preview.deadlinePassed)
         parts.push(`${preview.notPreviewed} not previewed: the preview ran out of time`);
 
     setText(summary, parts.join('. ') + '.');

@@ -1492,18 +1492,20 @@ namespace HSMServer.Core.Tests.Controllers
 
         private ProductLogsAdministrationService Service(ProductLogsService model = null, HostLogConfigurationService hosts = null,
             HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null,
-            LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null, HSMServer.Core.ProductLogs.Preview.LogPreviewStoreReader previewReader = null)
+            LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null, HSMServer.Core.ProductLogs.Preview.LogPreviewStoreReader previewReader = null,
+            TimeSpan? previewDeadline = null)
         {
             var store = new UnconfiguredLogStore();
 
             return new ProductLogsAdministrationService(model ?? _model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object,
-                hosts ?? _hosts, dryRun, scheduler, storeOptions, addresses, previewReader);
+                hosts ?? _hosts, dryRun, scheduler, storeOptions, addresses, previewReader, previewDeadline);
         }
 
         private ProductLogsApiController Controller(ProductLogsService model = null, HostLogConfigurationService hosts = null,
             HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null,
-            LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null, HSMServer.Core.ProductLogs.Preview.LogPreviewStoreReader previewReader = null) =>
-            new(Service(model, hosts, dryRun, scheduler, storeOptions, addresses, previewReader))
+            LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null, HSMServer.Core.ProductLogs.Preview.LogPreviewStoreReader previewReader = null,
+            TimeSpan? previewDeadline = null) =>
+            new(Service(model, hosts, dryRun, scheduler, storeOptions, addresses, previewReader, previewDeadline))
             {
                 ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } },
             };

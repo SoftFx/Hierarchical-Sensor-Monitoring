@@ -210,6 +210,20 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         [Fact]
+        public void LinesPastTheDeadline_AreCounted_AndTheAnswerSaysTheDeadlinePassed()
+        {
+            var type = TypeWithRules(new LogTypeRules { MaskingRules = [PasswordMask()], ParsingRules = [UserRule()] });
+
+            var inTime = Preview(type, PastedPreview("user=a", "user=b"));
+            Assert.Equal((2, 0, false), (inTime.Lines.Count, inTime.NotPreviewed, inTime.DeadlinePassed));
+
+            // A deadline already spent: the engine's budget stops the first line, and every line is counted, not previewed.
+            var late = Preview(type, PastedPreview("user=a", "user=b"), Controller(previewDeadline: TimeSpan.Zero));
+            Assert.Equal((0, 2, true), (late.Lines.Count, late.NotPreviewed, late.DeadlinePassed));
+            Assert.Contains("\"deadlinePassed\":true", JsonSerializer.Serialize(late, Wire));
+        }
+
+        [Fact]
         public void ACredentialNoRuleMasks_IsRedactedInTheAnswer_AndCounted()
         {
             var type = TypeWithRules(new LogTypeRules

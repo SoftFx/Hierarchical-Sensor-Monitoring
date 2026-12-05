@@ -63,8 +63,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // The rules the preview cannot evaluate as Vector would (a pattern .NET reads otherwise): kind, scope, id, problem.
         public IReadOnlyList<LogPreviewRuleProblemDto> RuleProblems { get; init; } = [];
 
-        // The lines not previewed because the preview's deadline passed.
+        // The lines not previewed because the preview's deadline passed (the line it cut among them).
         public int NotPreviewed { get; init; }
+
+        // The preview's deadline passed: the lines are those done before it, and the rest (NotPreviewed) are not previewed.
+        public bool DeadlinePassed { get; init; }
 
         // How the read of the store went; null for pasted lines.
         public LogPreviewStoreDto Store { get; init; }

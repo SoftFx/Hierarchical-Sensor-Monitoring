@@ -228,6 +228,7 @@ export interface RulesPreview {
     lines: PreviewLine[];
     ruleProblems: { kind: string; scope: string; id: string | null; problem: string }[];
     notPreviewed: number;
+    deadlinePassed: boolean;
     store: { status: string; windowHours: number; skipped: number; failures: string[] } | null;
 }
 
