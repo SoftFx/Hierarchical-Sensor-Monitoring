@@ -109,7 +109,7 @@ chmod 0600 "$tmp/Config/LogStoreSecrets/"*
 run_id="$(date +%s)$$"
 pad="$(printf '%0480d' 0)"
 awk -v m="mbig$run_id" -v pad="$pad" \
-    'BEGIN { for (i = 0; i < 2500; i++) printf "{\"_msg\":\"%s n%d %s\",\"product\":\"p1\"}\n", m, i, pad }' \
+    'BEGIN { for (i = 0; i < 2500; i++) printf "{\"message\":\"%s n%d %s\",\"product\":\"p1\"}\n", m, i, pad }' \
     >"$tmp/run/big.jsonl"
 big_size="$(wc -c <"$tmp/run/big.jsonl" | tr -d ' ')"
 [ "$big_size" -gt 1048576 ] || fail "the big batch is only $big_size bytes"
@@ -153,8 +153,19 @@ expect_status() {
         *) fail "$name: status $got, expected $expected" ;;
     esac
 }
+# A line as a host's Vector sends it: the text in message, the stamped fields beside it.
 line() {
-    printf '{"_msg":"%s","product":"p1","host":"h1","application":"a1","log":"l1"}' "$1"
+    printf '{"message":"%s","product":"p1","host":"h1","application":"a1","log":"l1"}' "$1"
+}
+# The same with a time of its own and a field of high cardinality: line MESSAGE PRODUCT.
+sline() {
+    printf '{"message":"%s","timestamp":"%s","product":"%s","host":"h1","application":"a1","log":"l1","request_id":"%s"}' \
+        "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$1"
+}
+# The values of a field over the tenant's streams (what HSM's name listing reads).
+stream_values() {
+    client curl -s --max-time 30 -H "AccountID: $1" -H "ProjectID: $2" --data-urlencode 'query=*' \
+        --data-urlencode "field=$3" http://logs-short:9428/logs/short/select/logsql/stream_field_values
 }
 # count ACCOUNT PROJECT QUERY: how many lines the store holds in that tenant.
 count() {
@@ -195,6 +206,12 @@ expect_status forged-query '2??' "$(post "$(line "maq$run_id")" -u "tenant-0-0:$
 # Fields beyond the host's own line are not taken.
 expect_status extra-fields '2??' "$(post "$(line "mextra$run_id")" -u "tenant-0-0:$pass00" \
     -H 'VL-Extra-Fields: injected2=yes' "$insert?extra_fields=injected=yes")"
+# The stream, message and time fields are the bundled store's own (ADR-0026 point 2): a host that
+# names none gets them, and what a host names (query arguments or headers) is replaced.
+expect_status no-stream-fields '2??' "$(post "$(sline "msfnone$run_id" "psfnone$run_id")" -u "tenant-0-0:$pass00" "$insert")"
+expect_status other-stream-fields '2??' "$(post "$(sline "msfother$run_id" "psfother$run_id")" -u "tenant-0-0:$pass00" \
+    -H 'VL-Stream-Fields: request_id' -H 'VL-Msg-Field: host' -H 'VL-Time-Field: log' \
+    "$insert?_stream_fields=request_id&_msg_field=product&_time_field=application")"
 # A batch above 1 MB passes whole.
 expect_status big-batch '2??' "$(client curl -sk --max-time 60 -o /dev/null -w '%{http_code}' \
     -u "tenant-0-0:$pass00" -H 'Content-Type: application/stream+json' \
@@ -223,6 +240,21 @@ wait_count 0 0 "ma0$run_id" 1
 wait_count 0 0 "maq$run_id" 1
 wait_count 0 0 "mextra$run_id" 1
 wait_count 0 0 "mbig$run_id" 2500
+# The message field is message whatever the host asked for, and both products are stream values;
+# the host's own choice (request_id) is not a stream field.
+wait_count 0 0 "msfnone$run_id" 1
+wait_count 0 0 "msfother$run_id" 1
+products="$(stream_values 0 0 product)"
+for product in "psfnone$run_id" "psfother$run_id"; do
+    printf '%s' "$products" | grep -F "\"$product\"" >/dev/null \
+        || fail "$product is not a stream value of product: $products"
+done
+for field in host application log; do
+    stream_values 0 0 "$field" | grep -F '"value"' >/dev/null || fail "$field is not a stream field"
+done
+if stream_values 0 0 request_id | grep -F "msfother$run_id" >/dev/null; then
+    fail 'the stream fields a host asked for were taken'
+fi
 expect_none 0 0 "ma7$run_id"
 expect_none 7 0 "ma0$run_id"
 expect_none 7 0 "maq$run_id"

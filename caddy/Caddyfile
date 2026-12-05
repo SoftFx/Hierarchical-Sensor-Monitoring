@@ -120,8 +120,19 @@
 				}
 				request_header AccountID {hsm_logs_account}
 				request_header ProjectID {hsm_logs_project}
-				# Fields the host could add to every line beyond its own: not taken.
-				uri query -extra_fields
+				# The stream, message and time fields are the store's own (ADR-0026 point 2), so
+				# every line's product is a stream value HSM's name listing reads, and no host makes
+				# a field of its choice a stream field. Fields the host could add to every line
+				# beyond its own are not taken. What a host sends in the query or the headers loses.
+				uri query {
+					_stream_fields product,host,application,log
+					_msg_field message
+					_time_field timestamp
+					-extra_fields
+				}
+				request_header -VL-Stream-Fields
+				request_header -VL-Msg-Field
+				request_header -VL-Time-Field
 				request_header -VL-Extra-Fields
 				# The login is Caddy's business; the store does not see it.
 				request_header -Authorization
