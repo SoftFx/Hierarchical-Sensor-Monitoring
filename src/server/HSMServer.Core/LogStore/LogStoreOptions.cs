@@ -71,6 +71,10 @@ namespace HSMServer.Core.LogStore
         // (ADR-0026), so it is never shorter than the store's own -retentionPeriod.
         public TimeSpan? Retention { get; init; }
 
+        // The disk the class's store may take before it drops its oldest days (-retention.maxDiskSpaceUsageBytes), as
+        // set: 50GiB. For display only (the admin page, #2043); null when unknown (an existing store).
+        public string MaxDisk { get; init; }
+
 
         public string Tenant => $"{AccountId}:{ProjectId}";
 

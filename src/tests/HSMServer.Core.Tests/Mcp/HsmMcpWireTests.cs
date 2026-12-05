@@ -136,6 +136,9 @@ namespace HSMServer.Core.Tests.Mcp
             "get_log_product_type_sensors",
             "get_product_log_sensors",
             "set_log_product_type_sensors",
+
+            // The admin page's seams (#2043).
+            "get_log_store",
         ];
 
 
@@ -744,7 +747,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(75, tools.Count);
+                Assert.Equal(76, tools.Count);
 
                 foreach (var tool in tools)
                 {

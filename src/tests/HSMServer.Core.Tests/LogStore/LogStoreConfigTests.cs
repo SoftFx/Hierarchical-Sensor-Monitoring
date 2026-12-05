@@ -259,6 +259,72 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Empty(config.Warnings);
         }
 
+        // The disk cap is shown on the admin page (#2043): compose passes HSM_LOGS_<CLASS>_MAX_DISK to the app with the
+        // value its store runs with.
+        [Fact]
+        public void Bundled_MaxDisk_ComesFromTheComposeVariables_WithTheComposeDefault()
+        {
+            var environment = new Dictionary<string, string>
+            {
+                ["HSM_LOGS_SHORT_MAX_DISK"] = " 20GiB ",
+                ["HSM_LOGS_MODE"] = "bundled",
+            };
+            var config = Bind("""{ "LogStore": { "Mode": "Bundled" } }""");
+
+            Assert.Empty(config.Resolve(Domain, environment.GetValueOrDefault));
+
+            Assert.All(config.Options.Targets.Where(t => t.ClassName == "short"), t => Assert.Equal("20GiB", t.MaxDisk));
+            Assert.All(config.Options.Targets.Where(t => t.ClassName == "long"), t => Assert.Equal("50GiB", t.MaxDisk));
+            Assert.Empty(config.Warnings);
+            Assert.Equal("HSM_LOGS_MY_CLASS_MAX_DISK", LogStoreConfig.MaxDiskVariable("my-class"));
+        }
+
+        [Theory]
+        [InlineData("lots")]
+        [InlineData("50 GiB; rm -rf /")]
+        [InlineData("-1GiB")]
+        public void Bundled_MaxDiskThatIsNoSize_IsUnknownAndWarned_AndLogsStayOn(string value)
+        {
+            var environment = new Dictionary<string, string>
+            {
+                ["HSM_LOGS_LONG_MAX_DISK"] = value,
+                ["HSM_LOGS_MODE"] = "bundled",
+            };
+            var config = Bind("""{ "LogStore": { "Mode": "Bundled" } }""");
+
+            Assert.Empty(config.Resolve(Domain, environment.GetValueOrDefault));
+
+            Assert.True(config.Options.IsOn);
+            Assert.All(config.Options.Targets.Where(t => t.ClassName == "long"), t => Assert.Null(t.MaxDisk));
+            Assert.Contains(config.Warnings, w => w.Contains("HSM_LOGS_LONG_MAX_DISK", StringComparison.Ordinal));
+        }
+
+        [Theory]
+        [InlineData("50GiB")]
+        [InlineData("500MB")]
+        [InlineData("1.5TiB")]
+        [InlineData("1073741824")]
+        public void Bundled_MaxDisk_TakesTheSizesTheStoreTakes(string value)
+        {
+            var environment = new Dictionary<string, string> { ["HSM_LOGS_SHORT_MAX_DISK"] = value, ["HSM_LOGS_MODE"] = "bundled" };
+            var config = Bind("""{ "LogStore": { "Mode": "Bundled", "Bundled": { "Classes": "short" } } }""");
+
+            Assert.Empty(config.Resolve(Domain, environment.GetValueOrDefault));
+
+            Assert.Equal(value, config.Options.Find("short", 0, 0).MaxDisk);
+            Assert.Empty(config.Warnings);
+        }
+
+        [Fact]
+        public void Existing_MaxDisk_IsUnknown()
+        {
+            var config = Bind(ExistingJson);
+
+            Assert.Empty(config.Resolve(Domain, name => name == "HSM_LOGS_SHORT_MAX_DISK" ? "20GiB" : null));
+
+            Assert.All(config.Options.Targets, t => Assert.Null(t.MaxDisk));
+        }
+
         [Fact]
         public void Bundled_PublicUrl_ReplacesTheDomain()
         {

@@ -295,11 +295,14 @@ services:
       # The address of the web UI in alert messages: $link of a File sensor (#1886) is https://<HSM_DOMAIN>/Home/<id>.
       HSM_DOMAIN: '${HSM_DOMAIN:-}'
       # Product logs, bundled store (#2036): the switch (LogStore.Mode = Bundled in Config/appsettings.json takes
-      # effect only with HSM_LOGS_MODE=bundled), and the retention of each class, the same values its store runs
-      # with. HSM tells agents to keep an uploaded log file at least that long.
+      # effect only with HSM_LOGS_MODE=bundled), and the retention and disk cap of each class, the same values its
+      # store runs with. HSM tells agents to keep an uploaded log file at least that long; the disk cap is only shown
+      # (the admin page, #2043).
       HSM_LOGS_MODE: '${HSM_LOGS_MODE:-}'
       HSM_LOGS_SHORT_RETENTION: '${HSM_LOGS_SHORT_RETENTION:-60d}'
       HSM_LOGS_LONG_RETENTION: '${HSM_LOGS_LONG_RETENTION:-365d}'
+      HSM_LOGS_SHORT_MAX_DISK: '${HSM_LOGS_SHORT_MAX_DISK:-50GiB}'
+      HSM_LOGS_LONG_MAX_DISK: '${HSM_LOGS_LONG_MAX_DISK:-50GiB}'
     volumes:
       - ./Logs:/app/Logs
       - ./Config:/app/Config

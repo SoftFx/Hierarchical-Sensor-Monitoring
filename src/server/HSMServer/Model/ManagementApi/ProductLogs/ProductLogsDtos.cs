@@ -33,6 +33,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public long Revision { get; init; }
 
+        // The revision of the product's type (LogProductTypeDto.Revision) this answer was made with; null without a type
+        // or when its row cannot be read. Pass it back as expectedTypeRevision with the product's sources (#2043).
+        public long? ProductTypeRevision { get; init; }
+
         // The keys of the stored rows this answer comes from that cannot be read (the product's own, its folder's tenant,
         // its type): what is shown in their place is not what is stored, and a change to them is refused (409). Absent when
         // every row reads.
@@ -141,6 +145,15 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // Ids of sources of the product's type this product does not read.
         public IReadOnlyList<string> DisabledTypeSourceIds { get; init; }
+
+        // The revision of the product's log model (ProductLogsDto.Revision) the change was made against; a newer stored
+        // one answers 409. The revision counts every change of the model (type, names, sources). Null: no check.
+        public long? ExpectedRevision { get; init; }
+
+        // The revision of the product's type (ProductLogsDto.ProductTypeRevision) the disabled ids were chosen against: a
+        // change of the type since (its sources, rules or description) answers 409, and so does a value for a product
+        // without a type. Null: no check.
+        public long? ExpectedTypeRevision { get; init; }
     }
 
 
@@ -184,6 +197,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     public sealed record SetLogProductTypeSourcesRequestDto
     {
         public IReadOnlyList<LogSourceDto> Sources { get; init; }
+
+        // The revision of the type (LogProductTypeDto.Revision) the change was made against; a newer stored one answers
+        // 409. Null: no check.
+        public long? ExpectedRevision { get; init; }
     }
 
 
@@ -286,6 +303,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     public sealed record SetLogMaskingRulesRequestDto
     {
         public IReadOnlyList<LogMaskingRuleDto> Rules { get; init; }
+
+        // The revision of the masking rules (LogMaskingRulesDto.Revision) the change was made against; a newer stored one
+        // answers 409. Null: no check.
+        public long? ExpectedRevision { get; init; }
     }
 
 

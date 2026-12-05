@@ -92,6 +92,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 Implicit = s.Implicit,
             })],
             Revision = view.Model.Revision,
+            ProductTypeRevision = view.ProductTypeRevision,
             UnreadableRows = view.UnreadableRows.Count > 0 ? view.UnreadableRows : null,
         };
 
