@@ -7,11 +7,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::apply::{Applier, ApplyReport, FileOutcome, Validator, VectorOutcome};
+use crate::apply::{policies_of, Applier, ApplyReport, FileOutcome, Validator, VectorOutcome};
 use crate::deletion::{Deleter, Kept, PassReport};
 use crate::files::{Survey, Undelivered};
 use crate::host_config::{HostConfiguration, SourcePolicy};
 use crate::metrics::MetricsSource;
+use crate::policy::Policy;
 use crate::service::VectorService;
 use crate::status::{
     ConfigurationStatus, LagStatus, SourceState, SourceStatus, Status, VectorStatus,
@@ -24,6 +25,8 @@ use crate::writers::FileId;
 pub struct Settings {
     /// The host configuration the probe writes.
     pub host_configuration: PathBuf,
+    /// The host's policy (`/etc/hsm-linux-probe/logs-policy.json`), read every pass.
+    pub policy: PathBuf,
     /// Who may own it: root and the probe's user.
     pub owners: Vec<u32>,
     /// How often the deletion rule runs.
@@ -89,8 +92,8 @@ pub struct Helper<V, S, M> {
     errors: Counter,
     discarded: Counter,
     deleted_total: u64,
-    /// The configuration applied last and what came of it.
-    applied: Option<(HostConfiguration, ApplyReport, Instant)>,
+    /// The configuration applied last, the policy it was applied within, and what came of it.
+    applied: Option<(HostConfiguration, Policy, ApplyReport, Instant)>,
     /// The last deletion pass and when it ran.
     deletion: Option<(PassReport, Instant)>,
 }
@@ -118,31 +121,46 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         status: &mut Status,
         after_rename: Option<crate::deletion::AfterRename<'_>>,
     ) {
+        // 0. The host's policy. Without a good one nothing is applied and nothing deleted.
+        let policy = match Policy::read_from(&self.settings.policy) {
+            Ok(policy) => Some(policy),
+            Err(error) => {
+                status
+                    .problems
+                    .push(format!("{error}: nothing is applied or deleted"));
+                None
+            }
+        };
+
         // 1. The configuration.
-        match HostConfiguration::read_from(&self.settings.host_configuration, &self.settings.owners)
-        {
-            Ok(configuration) => {
+        match (
+            &policy,
+            HostConfiguration::read_from(&self.settings.host_configuration, &self.settings.owners),
+        ) {
+            (None, _) => {}
+            (Some(policy), Ok(configuration)) => {
                 let due = match &self.applied {
                     None => true,
-                    Some((last, report, at)) => {
+                    Some((last, last_policy, report, at)) => {
                         *last != configuration
+                            || last_policy != policy
                             || (!report.complete()
                                 && mono.saturating_duration_since(*at)
                                     >= self.settings.retry_period)
                     }
                 };
                 if due {
-                    let report = self.applier.apply(&configuration);
-                    self.applied = Some((configuration, report, mono));
+                    let report = self.applier.apply(&configuration, policy);
+                    self.applied = Some((configuration, policy.clone(), report, mono));
                 }
             }
-            Err(error) if not_found(&self.settings.host_configuration) => {
+            (Some(_), Err(error)) if not_found(&self.settings.host_configuration) => {
                 // No configuration yet: nothing is shipped; Vector is left as it is.
                 let _ = error;
             }
-            Err(error) => status.problems.push(error),
+            (Some(_), Err(error)) => status.problems.push(error),
         }
-        if let Some((configuration, report, _)) = &self.applied {
+        if let Some((configuration, _, report, _)) = &self.applied {
             status.configuration = Some(ConfigurationStatus {
                 version: configuration.version.clone(),
                 complete: report.complete(),
@@ -152,7 +170,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         let policies: Vec<SourcePolicy> = self
             .applied
             .as_ref()
-            .map(|(configuration, _, _)| configuration.sources.clone())
+            .map(|(configuration, _, _, _)| policies_of(configuration))
             .unwrap_or_default();
 
         // 2. What is in effect and the files it follows.
@@ -174,7 +192,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         let due = self.deletion.as_ref().is_none_or(|(_, at)| {
             mono.saturating_duration_since(*at) >= self.settings.deletion_period
         });
-        if due && !sources.is_empty() {
+        if let (true, false, Some(policy)) = (due, sources.is_empty(), policy) {
+            self.deleter.policy = policy;
             let report = self
                 .deleter
                 .run(&sources, &policies, &survey, now, after_rename);
@@ -226,7 +245,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                 };
             }
         };
-        if let Some((_, report, _)) = &self.applied {
+        if let Some((_, _, report, _)) = &self.applied {
             for (id, file) in &report.sources {
                 match report.files.get(file) {
                     Some(FileOutcome::Refused {

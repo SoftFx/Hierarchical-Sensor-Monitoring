@@ -1,13 +1,13 @@
 //! Applying a host configuration (ADR-0026 points 15 and 16) with a scripted Vector: what is
-//! staged, validated, moved into place, kept and rolled back, and what the service is asked to do.
-//! The real Vector runs the same steps in `bundled_vector.rs`.
+//! rendered, staged, validated, moved into place, kept and rolled back, and what the service is
+//! asked to do. The real Vector runs the same steps in `vector_host.rs`.
 
 #![cfg(all(target_os = "linux", feature = "helper"))]
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,7 +18,10 @@ use hsm_linux_probe_logs::apply::{
 };
 use hsm_linux_probe_logs::host_config::{ConfigFile, HostConfiguration, Secrets};
 use hsm_linux_probe_logs::metrics::{MetricsSource, VectorMetrics};
+use hsm_linux_probe_logs::policy::Policy;
+use hsm_linux_probe_logs::schema;
 use hsm_linux_probe_logs::service::VectorService;
+use serde_json::{json, Value};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -108,16 +111,17 @@ impl MetricsSource for FakeMetrics {
 
 /// Refuses a set that holds a file containing `INVALID`, a file `needs_<x>` without `<x>.json`,
 /// or a reference to a secret the staged secrets file lacks. Its message repeats every secret
-/// value, which the report must not.
+/// value, which the report must not. It records the name of every file it was shown.
 struct FakeValidator {
     calls: Rc<RefCell<usize>>,
+    seen: Rc<RefCell<Vec<String>>>,
 }
 
 impl Validator for FakeValidator {
     fn validate(&mut self, files: &[PathBuf]) -> Result<(), String> {
         *self.calls.borrow_mut() += 1;
         let base = fs::read_to_string(&files[0]).unwrap();
-        let base: serde_json::Value = serde_json::from_str(&base).unwrap();
+        let base: Value = serde_json::from_str(&base).unwrap();
         let secrets_path = base["secret"]["store"]["path"].as_str().unwrap();
         let secrets: BTreeMap<String, String> =
             serde_json::from_slice(&fs::read(secrets_path).unwrap()).unwrap();
@@ -125,6 +129,7 @@ impl Validator for FakeValidator {
             .iter()
             .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
+        self.seen.borrow_mut().extend(names.iter().cloned());
         for file in &files[1..] {
             let text = fs::read_to_string(file).unwrap();
             let leak = secrets.values().cloned().collect::<Vec<_>>().join(",");
@@ -132,16 +137,21 @@ impl Validator for FakeValidator {
                 return Err(format!("{}: bad VRL near {leak}", file.display()));
             }
             if let Some(start) = text.find("needs_") {
-                let needed = text[start + 6..].split('"').next().unwrap();
+                let needed = text[start + 6..]
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap();
                 if !names.contains(&format!("{needed}.json")) {
                     return Err(format!("input {needed} does not exist"));
                 }
             }
-            if let Some(start) = text.find("SECRET[store.") {
-                let key = text[start + 13..].split(']').next().unwrap();
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("SECRET[store.") {
+                let key = rest[start + 13..].split(']').next().unwrap();
                 if !secrets.contains_key(key) {
                     return Err(format!("secret {key} not found"));
                 }
+                rest = &rest[start + 13..];
             }
         }
         Ok(())
@@ -152,11 +162,17 @@ struct Host {
     dir: PathBuf,
     world: Shared,
     validations: Rc<RefCell<usize>>,
+    seen: Rc<RefCell<Vec<String>>>,
+    policy: Policy,
     applier: Applier<FakeValidator, FakeService, FakeMetrics>,
 }
 
 impl Host {
     fn new() -> Host {
+        Self::with_user(None)
+    }
+
+    fn with_user(vector_user: Option<(u32, u32)>) -> Host {
         let dir = std::env::temp_dir().join(format!(
             "hsm-apply-{}-{}",
             std::process::id(),
@@ -173,14 +189,17 @@ impl Host {
             calls: Vec::new(),
         }));
         let validations = Rc::new(RefCell::new(0));
+        let seen = Rc::new(RefCell::new(Vec::new()));
         let applier = Applier {
             layout: Layout {
                 state_dir: dir.join("hsm-vector"),
                 vector_bin: PathBuf::from("/nonexistent/vector"),
                 metrics_address: "127.0.0.1:59598".into(),
+                vector_user,
             },
             validator: FakeValidator {
                 calls: Rc::clone(&validations),
+                seen: Rc::clone(&seen),
             },
             service: FakeService(Rc::clone(&world)),
             metrics: FakeMetrics(Rc::clone(&world)),
@@ -194,6 +213,8 @@ impl Host {
             dir,
             world,
             validations,
+            seen,
+            policy: Policy::parse(r#"{"sinkHosts": ["logs.example.com"]}"#).unwrap(),
             applier,
         }
     }
@@ -207,7 +228,9 @@ impl Host {
             world.scrapes = 0;
             world.calls.clear();
         }
-        self.applier.apply(configuration)
+        self.seen.borrow_mut().clear();
+        let policy = self.policy.clone();
+        self.applier.apply(configuration, &policy)
     }
 
     fn config(&self, name: &str) -> Option<String> {
@@ -234,11 +257,11 @@ impl Drop for Host {
     }
 }
 
-fn file(name: &str, version: &str, content: &str) -> ConfigFile {
+fn file(name: &str, version: &str, spec: Value) -> ConfigFile {
     ConfigFile {
         name: name.into(),
         version: version.into(),
-        content: content.into(),
+        spec,
     }
 }
 
@@ -246,7 +269,6 @@ fn configuration(version: &str, files: Vec<ConfigFile>) -> HostConfiguration {
     HostConfiguration {
         version: version.into(),
         files,
-        sources: Vec::new(),
         secrets: Secrets(BTreeMap::from([
             ("short_user".into(), "writer".into()),
             ("short_password".into(), "pw-not-real".into()),
@@ -254,7 +276,44 @@ fn configuration(version: &str, files: Vec<ConfigFile>) -> HostConfiguration {
     }
 }
 
-const APP: &str = r#"{"sources": {"app": {"type": "file", "include": ["/var/log/hsm/app/*.log"]}}, "sinks": {"s": {"type": "http", "inputs": ["app"], "auth": {"user": "SECRET[store.short_user]"}}}}"#;
+/// A file source reading `pattern`, shipped by the files sink.
+fn app_with(pattern: &str) -> Value {
+    json!({
+        "sources": {
+            "app": {
+                "type": "file",
+                "include": [pattern],
+                "maxLineBytes": 4096,
+                "retentionSecs": 86400
+            }
+        },
+        "sinks": {
+            "s": {
+                "type": "http",
+                "inputs": ["app"],
+                "uri": "https://logs.example.com/insert/jsonline",
+                "auth": {"strategy": "basic", "user": "SECRET[store.short_user]", "password": "SECRET[store.short_password]"}
+            }
+        }
+    })
+}
+
+fn app() -> Value {
+    app_with("/var/log/hsm/app/*.log")
+}
+
+/// A remap of `app` whose VRL is `source` (the fake validator reads `INVALID` and `needs_<x>`).
+fn remap(id: &str, source: &str) -> Value {
+    json!({"transforms": {id: {"type": "remap", "inputs": ["app"], "source": source}}})
+}
+
+fn rendered(spec: &Value) -> String {
+    schema::render(
+        spec,
+        &Policy::parse(r#"{"sinkHosts": ["logs.example.com"]}"#).unwrap(),
+    )
+    .unwrap()
+}
 
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -263,7 +322,7 @@ fn mode(path: &Path) -> u32 {
 #[test]
 fn the_first_configuration_starts_vector_with_its_files_logins_and_base() {
     let mut host = Host::new();
-    let report = host.apply(&configuration("v1", vec![file("app.json", "r1", APP)]));
+    let report = host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
     assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
     assert_eq!(
         report.files["app.json"],
@@ -274,19 +333,18 @@ fn the_first_configuration_starts_vector_with_its_files_logins_and_base() {
     assert_eq!(report.sources["app"], "app.json");
     assert!(report.complete());
     assert_eq!(host.calls(), vec!["start"]);
-    assert_eq!(host.config("app.json").as_deref(), Some(APP));
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
     assert_eq!(host.config_names(), vec!["00-base.json", "app.json"]);
     let layout = &host.applier.layout;
-    let base: serde_json::Value =
-        serde_json::from_str(&host.config("00-base.json").unwrap()).unwrap();
-    assert_eq!(base["data_dir"], serde_json::json!(layout.data_dir()));
+    let base: Value = serde_json::from_str(&host.config("00-base.json").unwrap()).unwrap();
+    assert_eq!(base["data_dir"], json!(layout.data_dir()));
     assert_eq!(base["api"]["enabled"], false);
     assert_eq!(base["sinks"]["hsm_metrics"]["type"], "prometheus_exporter");
     assert_eq!(base["sinks"]["hsm_metrics"]["address"], "127.0.0.1:59598");
     assert_eq!(base["secret"]["store"]["type"], "file");
     assert_eq!(
         base["secret"]["store"]["path"],
-        serde_json::json!(layout.secrets_file())
+        json!(layout.secrets_file())
     );
     assert_eq!(mode(&layout.secrets_file()), 0o600);
     assert_eq!(mode(&layout.config_dir().join("app.json")), 0o600);
@@ -303,6 +361,136 @@ fn the_first_configuration_starts_vector_with_its_files_logins_and_base() {
     assert_eq!(state.files["app.json"], "r1");
 }
 
+/// With Vector's own user, what Vector reads is root's with Vector's group reading it, and only
+/// the data directory is Vector's.
+#[test]
+fn vectors_group_reads_what_the_helper_writes() {
+    // Our own uid and primary gid: a chown to them always succeeds.
+    let probe = std::env::temp_dir().join(format!("hsm-apply-ids-{}", std::process::id()));
+    fs::write(&probe, b"").unwrap();
+    let (uid, gid) = {
+        let metadata = fs::metadata(&probe).unwrap();
+        (metadata.uid(), metadata.gid())
+    };
+    fs::remove_file(&probe).unwrap();
+    let mut host = Host::with_user(Some((uid, gid)));
+    let report = host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    assert!(report.complete(), "{report:#?}");
+    let layout = &host.applier.layout;
+    for path in [
+        layout.secrets_file(),
+        layout.config_dir().join("app.json"),
+        layout.config_dir().join("00-base.json"),
+        layout.staging_dir().join("secrets.json"),
+    ] {
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(
+            (mode(&path), metadata.gid()),
+            (0o640, gid),
+            "{}",
+            path.display()
+        );
+    }
+    for dir in [
+        layout.state_dir.clone(),
+        layout.config_dir(),
+        layout.staging_dir(),
+    ] {
+        assert_eq!(mode(&dir), 0o750, "{}", dir.display());
+    }
+    assert_eq!(mode(&layout.data_dir()), 0o700);
+    // An existing data directory is never changed.
+    fs::set_permissions(layout.data_dir(), fs::Permissions::from_mode(0o755)).unwrap();
+    host.apply(&configuration("v2", vec![file("app.json", "r1", app())]));
+    assert_eq!(mode(&host.applier.layout.data_dir()), 0o755);
+}
+
+/// What the schema or the policy refuses never reaches `vector validate`, and the last good
+/// version stays.
+#[test]
+fn a_spec_outside_the_schema_is_refused_before_validate() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    let mut exec_secret = app();
+    exec_secret["secret"] = json!({"x": {"type": "exec", "command": ["/bin/touch", "/tmp/x"]}});
+    let report = host.apply(&configuration(
+        "v2",
+        vec![
+            file("app.json", "r2", exec_secret),
+            file(
+                "evil.json",
+                "r2",
+                json!({"sources": {"e": {"type": "exec", "command": ["id"]}}}),
+            ),
+            file(
+                "shadow.json",
+                "r2",
+                app_with("/etc/shadow")
+                    .to_string()
+                    .replace("\"app\"", "\"shadow\"")
+                    .replace("\"s\"", "\"t\"")
+                    .parse()
+                    .unwrap(),
+            ),
+        ],
+    ));
+    for name in ["app.json", "evil.json", "shadow.json"] {
+        assert!(
+            matches!(report.files[name], FileOutcome::Refused { .. }),
+            "{name}: {report:#?}"
+        );
+        if name != "app.json" {
+            assert!(!host.seen.borrow().contains(&name.to_string()), "{name}");
+        }
+    }
+    let FileOutcome::Refused { reason, kept, .. } = &report.files["app.json"] else {
+        unreachable!()
+    };
+    assert!(reason.contains("unknown field `secret`"), "{reason}");
+    assert_eq!(kept.as_deref(), Some("r1"));
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
+    assert_eq!(host.config("evil.json"), None);
+    let FileOutcome::Refused { reason, .. } = &report.files["shadow.json"] else {
+        unreachable!()
+    };
+    assert!(reason.contains("readRoots"), "{reason}");
+}
+
+/// A policy narrowed after a file was applied: Vector stops, the file goes, and a configuration
+/// within the new policy starts it again.
+#[test]
+fn a_file_the_narrowed_policy_no_longer_allows_stops_vector_and_goes() {
+    let mut host = Host::new();
+    let first = configuration(
+        "v1",
+        vec![
+            file("app.json", "r1", app()),
+            file(
+                "other.json",
+                "r1",
+                json!({"sources": {"web": {"type": "journald", "includeUnits": ["nginx.service"]}}}),
+            ),
+        ],
+    );
+    assert!(host.apply(&first).complete());
+    host.policy = Policy::parse(r#"{"sinkHosts": ["store.example.org"]}"#).unwrap();
+    let report = host.apply(&first);
+    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
+    assert_eq!(host.calls(), vec!["stop", "start"]);
+    let FileOutcome::Refused { reason, kept, .. } = &report.files["app.json"] else {
+        panic!("{report:#?}")
+    };
+    assert!(reason.contains("sinkHosts"), "{reason}");
+    assert_eq!(kept, &None);
+    assert_eq!(host.config("app.json"), None);
+    assert!(host.config("other.json").is_some());
+    // Nothing left that runs: stopped, not started.
+    let only_app = configuration("v2", vec![file("app.json", "r1", app())]);
+    host.policy = Policy::default();
+    let _ = host.apply(&only_app);
+    assert_eq!(host.config_names(), vec!["00-base.json"]);
+}
+
 /// Every non-empty login is removed from a refusal, however short, and one that is part of
 /// another does not leave the rest of the longer one behind.
 #[test]
@@ -310,18 +498,16 @@ fn a_refusal_quotes_no_login_however_short() {
     let mut host = Host::new();
     let mut desired = configuration(
         "v1",
-        vec![file(
-            "app.json",
-            "r1",
-            r#"{"transforms": {"x": {"type": "remap", "source": "INVALID"}}}"#,
-        )],
+        vec![
+            file("app.json", "r1", app()),
+            file("x.json", "r1", remap("x", ".x = \"INVALID\"")),
+        ],
     );
     desired.secrets.0.insert("one".into(), "Q".into());
     desired.secrets.0.insert("two".into(), "Q7".into());
     desired.secrets.0.insert("inner".into(), "writ".into());
-    desired.secrets.0.insert("empty".into(), String::new());
     let report = host.apply(&desired);
-    let FileOutcome::Refused { reason, .. } = &report.files["app.json"] else {
+    let FileOutcome::Refused { reason, .. } = &report.files["x.json"] else {
         panic!("{report:#?}");
     };
     for value in ["Q", "Q7", "writer", "writ", "pw-not-real"] {
@@ -333,7 +519,7 @@ fn a_refusal_quotes_no_login_however_short() {
 #[test]
 fn the_same_configuration_again_changes_nothing() {
     let mut host = Host::new();
-    let configuration = configuration("v1", vec![file("app.json", "r1", APP)]);
+    let configuration = configuration("v1", vec![file("app.json", "r1", app())]);
     host.apply(&configuration);
     let report = host.apply(&configuration);
     assert_eq!(report.vector, VectorOutcome::Unchanged);
@@ -343,16 +529,19 @@ fn the_same_configuration_again_changes_nothing() {
 #[test]
 fn a_changed_file_is_reloaded_and_confirmed() {
     let mut host = Host::new();
-    host.apply(&configuration("v1", vec![file("app.json", "r1", APP)]));
-    let changed = APP.replace("app/*.log", "app/*.txt");
-    let report = host.apply(&configuration("v2", vec![file("app.json", "r2", &changed)]));
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    let changed = app_with("/var/log/hsm/app/*.txt");
+    let report = host.apply(&configuration(
+        "v2",
+        vec![file("app.json", "r2", changed.clone())],
+    ));
     assert_eq!(report.vector, VectorOutcome::Reloaded, "{report:#?}");
     assert!(
         host.calls().is_empty(),
         "the folder watch reloads, no call: {:?}",
         host.calls()
     );
-    assert_eq!(host.config("app.json"), Some(changed));
+    assert_eq!(host.config("app.json"), Some(rendered(&changed)));
 }
 
 #[test]
@@ -360,18 +549,21 @@ fn an_invalid_file_is_refused_and_the_last_good_one_stays() {
     let mut host = Host::new();
     host.apply(&configuration(
         "v1",
-        vec![file("app.json", "r1", APP), file("b.json", "r1", "{}")],
+        vec![
+            file("app.json", "r1", app()),
+            file("b.json", "r1", remap("b", ".")),
+        ],
     ));
+    let mut invalid = app();
+    invalid["transforms"] = remap("x", ".x = \"INVALID\"")["transforms"].clone();
+    invalid["sinks"]["s"]["inputs"] = json!(["x"]);
+    let b2 = remap("b", ".b = 2");
     let report = host.apply(&configuration(
         "v2",
         vec![
-            file(
-                "app.json",
-                "r2",
-                r#"{"transforms": {"x": {"type": "remap", "source": "INVALID"}}}"#,
-            ),
-            file("b.json", "r2", r#"{"b": 2}"#),
-            file("new.json", "r2", "not json"),
+            file("app.json", "r2", invalid),
+            file("b.json", "r2", b2.clone()),
+            file("new.json", "r2", json!("not an object")),
         ],
     ));
     match &report.files["app.json"] {
@@ -398,8 +590,8 @@ fn an_invalid_file_is_refused_and_the_last_good_one_stays() {
         }
     );
     assert!(!report.complete());
-    assert_eq!(host.config("app.json").as_deref(), Some(APP));
-    assert_eq!(host.config("b.json").as_deref(), Some(r#"{"b": 2}"#));
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
+    assert_eq!(host.config("b.json"), Some(rendered(&b2)));
     assert_eq!(host.config("new.json"), None);
     let state = AppliedState::read(&host.applier.layout.applied_file());
     assert_eq!(
@@ -418,8 +610,8 @@ fn files_that_need_each_other_are_taken_together() {
     let report = host.apply(&configuration(
         "v1",
         vec![
-            file("a.json", "r1", r#"{"x": "needs_b"}"#),
-            file("b.json", "r1", "{}"),
+            file("a.json", "r1", remap("a", ".x = \"needs_b\"")),
+            file("b.json", "r1", app()),
         ],
     ));
     assert!(report.complete(), "{report:#?}");
@@ -430,7 +622,7 @@ fn files_that_need_each_other_are_taken_together() {
     // b.json cannot go while a.json needs it.
     let report = host.apply(&configuration(
         "v2",
-        vec![file("a.json", "r1", r#"{"x": "needs_b"}"#)],
+        vec![file("a.json", "r1", remap("a", ".x = \"needs_b\""))],
     ));
     assert!(
         matches!(report.files["b.json"], FileOutcome::RemovalRefused { .. }),
@@ -442,11 +634,11 @@ fn files_that_need_each_other_are_taken_together() {
 #[test]
 fn a_reload_that_never_completes_is_followed_by_a_restart() {
     let mut host = Host::new();
-    host.apply(&configuration("v1", vec![file("app.json", "r1", APP)]));
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
     host.world.borrow_mut().reload = Reload::Hang;
     let report = host.apply(&configuration(
         "v2",
-        vec![file("app.json", "r2", &APP.replace("*.log", "*.out"))],
+        vec![file("app.json", "r2", app_with("/var/log/hsm/app/*.out"))],
     ));
     assert_eq!(report.vector, VectorOutcome::Restarted, "{report:#?}");
     assert_eq!(host.calls(), vec!["restart"]);
@@ -456,11 +648,11 @@ fn a_reload_that_never_completes_is_followed_by_a_restart() {
 #[test]
 fn a_reload_vector_refuses_puts_the_last_good_files_back() {
     let mut host = Host::new();
-    host.apply(&configuration("v1", vec![file("app.json", "r1", APP)]));
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
     host.world.borrow_mut().reload = Reload::Refuse;
     let report = host.apply(&configuration(
         "v2",
-        vec![file("app.json", "r2", &APP.replace("*.log", "*.out"))],
+        vec![file("app.json", "r2", app_with("/var/log/hsm/app/*.out"))],
     ));
     assert!(
         matches!(report.vector, VectorOutcome::RolledBack { .. }),
@@ -470,7 +662,7 @@ fn a_reload_vector_refuses_puts_the_last_good_files_back() {
         report.files["app.json"],
         FileOutcome::Refused { .. }
     ));
-    assert_eq!(host.config("app.json").as_deref(), Some(APP));
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
     assert!(
         host.calls().is_empty(),
         "Vector kept running: {:?}",
@@ -485,7 +677,7 @@ fn a_reload_vector_refuses_puts_the_last_good_files_back() {
 #[test]
 fn a_vector_that_does_not_come_up_is_rolled_back_and_restarted() {
     let mut host = Host::new();
-    host.apply(&configuration("v1", vec![file("app.json", "r1", APP)]));
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
     {
         let mut world = host.world.borrow_mut();
         world.reload = Reload::Hang;
@@ -493,21 +685,21 @@ fn a_vector_that_does_not_come_up_is_rolled_back_and_restarted() {
     }
     let report = host.apply(&configuration(
         "v2",
-        vec![file("app.json", "r2", &APP.replace("*.log", "*.out"))],
+        vec![file("app.json", "r2", app_with("/var/log/hsm/app/*.out"))],
     ));
     assert!(
         matches!(report.vector, VectorOutcome::RolledBack { .. }),
         "{report:#?}"
     );
     assert_eq!(host.calls(), vec!["restart", "restart"]);
-    assert_eq!(host.config("app.json").as_deref(), Some(APP));
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
     assert!(host.world.borrow().active);
 }
 
 #[test]
 fn new_logins_alone_are_written_and_reloaded() {
     let mut host = Host::new();
-    let mut configuration = configuration("v1", vec![file("app.json", "r1", APP)]);
+    let mut configuration = configuration("v1", vec![file("app.json", "r1", app())]);
     host.apply(&configuration);
     configuration
         .secrets
@@ -525,7 +717,7 @@ fn new_logins_alone_are_written_and_reloaded() {
 #[test]
 fn logins_that_break_the_set_in_effect_are_refused() {
     let mut host = Host::new();
-    let mut configuration = configuration("v1", vec![file("app.json", "r1", APP)]);
+    let mut configuration = configuration("v1", vec![file("app.json", "r1", app())]);
     host.apply(&configuration);
     configuration.secrets.0.remove("short_user");
     let report = host.apply(&configuration);
@@ -539,7 +731,7 @@ fn logins_that_break_the_set_in_effect_are_refused() {
 #[test]
 fn no_files_stop_vector_and_keep_its_data() {
     let mut host = Host::new();
-    host.apply(&configuration("v1", vec![file("app.json", "r1", APP)]));
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
     let checkpoint = host
         .applier
         .layout
@@ -559,12 +751,13 @@ fn no_files_stop_vector_and_keep_its_data() {
 #[test]
 fn a_bad_configuration_touches_nothing() {
     let mut host = Host::new();
-    host.apply(&configuration("v1", vec![file("app.json", "r1", APP)]));
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
     let before = *host.validations.borrow();
-    let mut bad = configuration("v2", vec![file("../x.json", "r2", "{}")]);
-    bad.files.push(file("app.json", "r2", "{}"));
+    let mut bad = configuration("v2", vec![file("../x.json", "r2", app())]);
+    bad.files
+        .push(file("app.json", "r2", app_with("/var/log/hsm/x/*")));
     let report = host.apply(&bad);
     assert!(matches!(report.vector, VectorOutcome::Failed { .. }));
     assert_eq!(*host.validations.borrow(), before);
-    assert_eq!(host.config("app.json").as_deref(), Some(APP));
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
 }

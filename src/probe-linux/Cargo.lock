@@ -162,6 +162,7 @@ dependencies = [
  "libc",
  "minreq",
  "prometheus-parse",
+ "regex",
  "serde",
  "serde_json",
 ]

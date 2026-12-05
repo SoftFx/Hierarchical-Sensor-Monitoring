@@ -20,6 +20,10 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::Duration;
 
 /// `O_ACCMODE` of `open(2)`: the access mode bits of `fdinfo`'s `flags`.
 const O_ACCMODE: u32 = 0o3;
@@ -80,6 +84,19 @@ fn scan_process(process: &Path, writers: &mut Writers) -> Result<(), String> {
             Err(error) => return Err(format!("cannot list {}: {error}", fd_dir.display())),
         };
         writers.descriptors += 1;
+        // The flags first: only a descriptor open for writing is followed to its file, so a
+        // reader of a hung file system (whose stat would block) is never touched.
+        let info = process.join("fdinfo").join(descriptor.file_name());
+        let text = match fs::read_to_string(&info) {
+            Ok(text) => text,
+            Err(error) if vanished(&error) => continue,
+            Err(error) => return Err(format!("cannot read {}: {error}", info.display())),
+        };
+        let flags = parse_flags(&text)
+            .ok_or_else(|| format!("{} has no readable flags", info.display()))?;
+        if flags & O_ACCMODE == 0 {
+            continue;
+        }
         // Through the link: the file itself, wherever it is now.
         let metadata = match fs::metadata(descriptor.path()) {
             Ok(metadata) => metadata,
@@ -91,22 +108,45 @@ fn scan_process(process: &Path, writers: &mut Writers) -> Result<(), String> {
                 ))
             }
         };
-        if !metadata.is_file() {
-            continue;
-        }
-        let info = process.join("fdinfo").join(descriptor.file_name());
-        let text = match fs::read_to_string(&info) {
-            Ok(text) => text,
-            Err(error) if vanished(&error) => continue,
-            Err(error) => return Err(format!("cannot read {}: {error}", info.display())),
-        };
-        let flags = parse_flags(&text)
-            .ok_or_else(|| format!("{} has no readable flags", info.display()))?;
-        if flags & O_ACCMODE != 0 {
+        if metadata.is_file() {
             writers.open.insert((metadata.dev(), metadata.ino()));
         }
     }
     Ok(())
+}
+
+/// [`scan`] on a thread, given up after `timeout`: a `stat` through a descriptor of a hung
+/// network or FUSE file system blocks and cannot be interrupted. The stuck thread is left, and
+/// `running` stays set until it ends; meanwhile every scan with the same flag fails at once rather
+/// than start another.
+pub fn scan_bounded(
+    proc_root: &Path,
+    timeout: Duration,
+    running: &Arc<AtomicBool>,
+) -> Result<Writers, String> {
+    if running.swap(true, Ordering::SeqCst) {
+        return Err("an earlier writer scan has not finished (a hung file system?)".into());
+    }
+    let (sender, receiver) = mpsc::channel();
+    let root = proc_root.to_path_buf();
+    let flag = Arc::clone(running);
+    let spawned = thread::Builder::new()
+        .name("writer-scan".into())
+        .spawn(move || {
+            let result = scan(&root);
+            flag.store(false, Ordering::SeqCst);
+            let _ = sender.send(result);
+        });
+    if let Err(error) = spawned {
+        running.store(false, Ordering::SeqCst);
+        return Err(format!("cannot start the writer scan: {error}"));
+    }
+    receiver.recv_timeout(timeout).unwrap_or_else(|_| {
+        Err(format!(
+            "the writer scan did not finish within {} s (a hung file system?)",
+            timeout.as_secs()
+        ))
+    })
 }
 
 /// The octal `flags:` line of an `fdinfo` file.
@@ -185,5 +225,36 @@ mod tests {
     #[test]
     fn an_unreadable_proc_fails_the_scan() {
         assert!(scan(Path::new("/nonexistent-proc-root")).is_err());
+    }
+
+    /// A scan that blocks is given up on, and the next one fails at once while it is stuck. A
+    /// FIFO in place of an `fdinfo` file stands in for a hung file system: reading it blocks.
+    #[test]
+    fn a_hung_scan_is_given_up_on() {
+        let running = Arc::new(AtomicBool::new(false));
+        let dir = std::env::temp_dir().join(format!("hsm-writers-hung-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("1/fd")).unwrap();
+        fs::create_dir_all(dir.join("1/fdinfo")).unwrap();
+        let fifo = dir.join("1/fdinfo/3");
+        let name = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: mkfifo with a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink("/dev/null", dir.join("1/fd/3")).unwrap();
+        let started = std::time::Instant::now();
+        let error = scan_bounded(&dir, Duration::from_millis(300), &running).unwrap_err();
+        assert!(error.contains("did not finish"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let error =
+            scan_bounded(Path::new("/proc"), Duration::from_secs(30), &running).unwrap_err();
+        assert!(error.contains("has not finished"), "{error}");
+        // Unblock the stuck reader: open the FIFO for writing and close it.
+        drop(fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while running.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(scan_bounded(Path::new("/proc"), Duration::from_secs(30), &running).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

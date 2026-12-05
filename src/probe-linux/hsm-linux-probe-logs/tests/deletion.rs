@@ -14,9 +14,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use hsm_linux_probe_logs::deletion::{AfterRename, Deleter, Kept, PassReport, SourcePolicy};
+use hsm_linux_probe_logs::deletion::{
+    restore_from_journal, AfterRename, Deleter, JournalEntry, Kept, PassReport, SourcePolicy,
+    JOURNAL_FILE,
+};
 use hsm_linux_probe_logs::files::Survey;
 use hsm_linux_probe_logs::fingerprint::{fingerprint_file, Fingerprint, FingerprintSettings};
+use hsm_linux_probe_logs::policy::Policy;
 use hsm_linux_probe_logs::topology::Topology;
 use serde_json::{json, Value};
 
@@ -33,6 +37,7 @@ struct Host {
     data: PathBuf,
     config: Value,
     policies: Vec<SourcePolicy>,
+    deletion_roots: Vec<PathBuf>,
     /// (source, checksum, position) Vector "wrote".
     positions: Vec<(String, u64, u64)>,
 }
@@ -74,6 +79,7 @@ impl Host {
             }
         });
         Host {
+            deletion_roots: vec![dir.clone()],
             dir,
             root,
             outside,
@@ -153,8 +159,22 @@ impl Host {
         let sources = topology.file_sources();
         let survey = Survey::take(&sources);
         between();
-        let mut deleter = Deleter::new(&self.root, "/proc");
-        deleter.run(&sources, &self.policies, &survey, SystemTime::now(), hook)
+        self.deleter()
+            .run(&sources, &self.policies, &survey, SystemTime::now(), hook)
+    }
+
+    /// The deleter: `root` is the conventional root, and the policy's deletion roots are
+    /// `deletion_roots` (the whole temp folder unless a test narrows it).
+    fn deleter(&self) -> Deleter {
+        let policy = Policy {
+            deletion_roots: self.deletion_roots.clone(),
+            ..Policy::default()
+        };
+        Deleter::new(policy, &self.root, "/proc", self.journal())
+    }
+
+    fn journal(&self) -> PathBuf {
+        self.dir.join(JOURNAL_FILE)
     }
 
     fn run(&mut self) -> PassReport {
@@ -384,8 +404,85 @@ fn outside_the_root_only_when_the_source_says_so() {
     host.delivered(&file);
     assert_eq!(kept(&host.run(), &file), Some(Kept::OutsideRoot));
     assert!(file.exists());
+    // The source's consent is not enough outside the policy's deletion roots.
     host.policies[0].delete_outside_root = true;
+    host.deletion_roots = vec![host.root.clone()];
+    assert_eq!(kept(&host.run(), &file), Some(Kept::OutsideRoot));
+    host.deletion_roots = vec![host.root.clone(), host.outside.clone()];
     assert!(deleted(&host.run(), &file));
+}
+
+/// Retention below the policy's minimum is raised to it, whatever the source says.
+#[test]
+fn the_policy_minimum_retention_wins() {
+    let mut host = Host::new();
+    let file = host.file(
+        &host.app("old.log"),
+        b"an hour old\n",
+        Duration::from_secs(3600),
+    );
+    host.delivered(&file);
+    host.policies[0].retention_secs = 60;
+    assert_eq!(kept(&host.run(), &file), Some(Kept::NotOlderThanRetention));
+    assert!(file.exists());
+}
+
+/// The folder is swapped for a link to another folder between the rename and the unlink (F6 of
+/// the security review): the helper works in the folder it opened, so a file of the same hidden
+/// name in the other folder is never touched, and the journal is empty afterwards.
+#[test]
+fn a_folder_swapped_for_a_link_during_the_delete_sends_nothing_elsewhere() {
+    let mut host = Host::new();
+    let file = host.file(&host.app("old.log"), b"first\nsecond\n", 2 * DAY);
+    host.delivered(&file);
+    let app = host.root.join("app");
+    let moved = host.root.join("app-moved");
+    let elsewhere = host.dir.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let decoy = elsewhere.join(".old.log.hsm-deleting");
+    let mut hook = |_: &Path, hidden: &Path| {
+        assert!(hidden.exists());
+        fs::rename(&app, &moved).unwrap();
+        symlink(&elsewhere, &app).unwrap();
+        fs::write(&decoy, b"not a log of the source\n").unwrap();
+        // The journal names the hidden file while it is hidden.
+        let journal: Vec<JournalEntry> =
+            serde_json::from_slice(&fs::read(host_journal(&app)).unwrap()).unwrap();
+        assert_eq!(journal.len(), 1);
+    };
+    let report = host.run_with(Some(&mut hook));
+    assert!(deleted(&report, &file), "{report:#?}");
+    assert_eq!(fs::read(&decoy).unwrap(), b"not a log of the source\n");
+    assert!(!moved.join("old.log").exists() && !moved.join(".old.log.hsm-deleting").exists());
+    assert!(!host.journal().exists());
+}
+
+/// The journal of a host in the temp folder of `app` (`<dir>/root/app`).
+fn host_journal(app: &Path) -> PathBuf {
+    app.parent().unwrap().parent().unwrap().join(JOURNAL_FILE)
+}
+
+/// A folder that is a link when the delete starts is never opened: the file is kept.
+#[test]
+fn a_folder_that_is_a_link_is_never_deleted_in() {
+    let mut host = Host::new();
+    let real = host.dir.join("real");
+    fs::create_dir_all(&real).unwrap();
+    symlink(&real, host.root.join("linked")).unwrap();
+    host.config["sources"]["app"]["include"] =
+        json!([format!("{}/linked/*.log", host.root.display())]);
+    let file = host.file(
+        &host.root.join("linked/old.log"),
+        b"via a linked folder\n",
+        2 * DAY,
+    );
+    host.delivered(&file);
+    let report = host.run();
+    assert!(
+        matches!(kept(&report, &file), Some(Kept::Error { .. })),
+        "{report:#?}"
+    );
+    assert!(real.join("old.log").exists());
 }
 
 #[test]
@@ -430,13 +527,9 @@ fn a_doubt_of_the_survey_keeps_everything() {
     let topology = Topology::from_files([("app.json", text.as_str())]).unwrap();
     let sources = topology.file_sources();
     let survey = Survey::take(&sources);
-    let report = Deleter::new(&host.root, "/proc").run(
-        &sources,
-        &host.policies,
-        &survey,
-        SystemTime::now(),
-        None,
-    );
+    let report = host
+        .deleter()
+        .run(&sources, &host.policies, &survey, SystemTime::now(), None);
     assert_eq!(kept(&report, &file), Some(Kept::SurveyIncomplete));
     assert!(!report.doubts.is_empty());
     assert!(file.exists());
@@ -623,4 +716,14 @@ fn a_file_that_cannot_go_back_stays_hidden_and_is_reported() {
         fs::read(host.app(".both.log.hsm-deleting")).unwrap(),
         b"old content\n"
     );
+    // The journal still names it; once its name is free, the next start puts it back.
+    assert!(host.journal().exists());
+    fs::remove_file(&file).unwrap();
+    let policy = Policy {
+        deletion_roots: host.deletion_roots.clone(),
+        ..Policy::default()
+    };
+    let messages = restore_from_journal(&host.journal(), &policy);
+    assert_eq!(fs::read(&file).unwrap(), b"old content\n", "{messages:?}");
+    assert!(!host.journal().exists());
 }

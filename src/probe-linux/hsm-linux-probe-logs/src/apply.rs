@@ -3,14 +3,19 @@
 //! Vector does not start at all while an invalid file is in its watched folder, so nothing gets
 //! there unchecked:
 //!
+//! 0. every file's spec is checked against the schema and the host's policy and rendered into
+//!    Vector's JSON by the helper (`crate::schema`); a spec that breaks a rule is refused before
+//!    anything runs, and a file in effect that a narrowed policy no longer allows stops Vector and
+//!    is removed;
 //! 1. the helper writes its own base file (`00-base.json`: the data directory, the API off,
 //!    internal metrics on a loopback `prometheus_exporter` on a non-default port, and the `file`
-//!    secret backend) and the log store's logins into a private staging folder;
+//!    secret backend) and the log store's logins into a staging folder that only root writes;
 //! 2. every changed or new file is tried there on top of the set in effect, and every removed file
 //!    is tried away, each with `vector validate --no-environment --resolve-secrets` (without
-//!    `--resolve-secrets` a reference to a missing secret passes and then stops Vector). A file
-//!    that fails is refused and the last good one stays; files that need one another are tried
-//!    again until nothing changes;
+//!    `--resolve-secrets` a reference to a missing secret passes and then stops Vector), run as
+//!    Vector's user, with a timeout. A file that fails is refused and the last good one stays;
+//!    files that need one another are tried again until nothing changes. What validate printed is
+//!    never passed on: only its error lines, with quoted text removed and the logins redacted;
 //! 3. the logins, the base file and the accepted files are written into place atomically;
 //! 4. Vector's reload is confirmed from its metrics: `vector_reloaded_total` went up. A reload
 //!    Vector refused rolls the files back. A reload not confirmed within the timeout — a sink
@@ -22,7 +27,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -33,6 +40,8 @@ use serde_json::json;
 
 use crate::host_config::{HostConfiguration, Secrets, BASE_FILE};
 use crate::metrics::{MetricsSource, VectorMetrics};
+use crate::policy::Policy;
+use crate::schema;
 use crate::secrets;
 use crate::service::VectorService;
 use crate::topology::Topology;
@@ -40,12 +49,16 @@ use crate::topology::Topology;
 /// Where everything is.
 #[derive(Clone, Debug)]
 pub struct Layout {
-    /// `/var/lib/hsm-vector`: the unit's `StateDirectory=`.
+    /// `/var/lib/hsm-vector` (`data/` is the Vector unit's `StateDirectory=`).
     pub state_dir: PathBuf,
     /// The Vector binary, for `vector validate`.
     pub vector_bin: PathBuf,
     /// `127.0.0.1:<port>` of the metrics exporter.
     pub metrics_address: String,
+    /// Vector's own user (uid, gid), when it is not the helper's: the folders and files the
+    /// helper writes are then root's with Vector's group reading them, and the data directory is
+    /// Vector's. `None` in the tests, where Vector runs as the test.
+    pub vector_user: Option<(u32, u32)>,
 }
 
 impl Layout {
@@ -67,6 +80,9 @@ impl Layout {
     }
     fn staging_set(&self) -> PathBuf {
         self.staging_dir().join("set")
+    }
+    fn group(&self) -> Option<u32> {
+        self.vector_user.map(|(_, gid)| gid)
     }
 }
 
@@ -101,10 +117,31 @@ pub trait Validator {
     fn validate(&mut self, files: &[PathBuf]) -> Result<(), String>;
 }
 
-/// The bundled Vector's `validate`, with an empty environment: nothing in the helper's
-/// environment (`VECTOR_*`) changes what it checks.
+/// The bundled Vector's `validate`, with an empty environment (nothing in the helper's
+/// environment, `VECTOR_*`, changes what it checks), as Vector's user when one is given, and
+/// killed with its process group when it does not finish within `timeout`.
 pub struct VectorValidate {
     pub binary: PathBuf,
+    /// (uid, gid) to run it as.
+    pub run_as: Option<(u32, u32)>,
+    pub timeout: Duration,
+}
+
+impl VectorValidate {
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+}
+
+/// Read a pipe to its end on a thread, keeping the first `limit` bytes (the rest is read and
+/// dropped, so the child never blocks on a full pipe).
+fn drain<R: Read + Send + 'static>(pipe: Option<R>, limit: u64) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = (&mut pipe).take(limit).read_to_end(&mut kept);
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        }
+        kept
+    })
 }
 
 impl Validator for VectorValidate {
@@ -114,30 +151,88 @@ impl Validator for VectorValidate {
             .args(["validate", "--no-environment", "--resolve-secrets"])
             .env_clear()
             .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .stdin(Stdio::null());
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // Its own process group, so a kill takes anything it started too.
+            .process_group(0);
+        if let Some((uid, gid)) = self.run_as {
+            // std drops the supplementary groups (setgroups(0)) before it changes the ids.
+            command.uid(uid).gid(gid);
+        }
         for file in files {
             command.arg("--config-json").arg(file);
         }
-        let output = command
-            .output()
+        let mut child = command
+            .spawn()
             .map_err(|error| format!("cannot run {}: {error}", self.binary.display()))?;
-        if output.status.success() {
-            return Ok(());
+        let stdout = drain(child.stdout.take(), 1 << 20);
+        let stderr = drain(child.stderr.take(), 1 << 20);
+        let deadline = Instant::now() + self.timeout;
+        let kill = |child: &mut std::process::Child| {
+            if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: kill(2) on the process group of our own child.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() >= deadline => {
+                    kill(&mut child);
+                    break None;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                Err(error) => {
+                    kill(&mut child);
+                    return Err(format!("cannot wait for vector validate: {error}"));
+                }
+            }
+        };
+        let mut text = String::from_utf8_lossy(&stdout.join().unwrap_or_default()).into_owned();
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&stderr.join().unwrap_or_default()));
+        match status {
+            None => Err(format!(
+                "vector validate did not finish within {} s and was killed",
+                self.timeout.as_secs()
+            )),
+            Some(status) if status.success() => Ok(()),
+            Some(status) => Err(summary(&text, status.code())),
         }
-        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
-        Err(summary(&text, output.status.code()))
     }
 }
 
-/// The lines of `vector validate` that say what is wrong, short enough for a sensor.
-fn summary(text: &str, code: Option<i32>) -> String {
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('√') && !line.starts_with('~'))
-        .collect();
-    let mut message = lines.join("; ");
+/// What `vector validate` said, without anything it quoted: only its error lines (`x ...` and
+/// `error[E...]: ...`), each quoted text replaced by `…` unless it is a plain lower-case name (a
+/// component id, a secret key), at most six distinct lines. Vector echoes the VRL it refuses, and
+/// a file it was made to read; none of that reaches the status file or the journal.
+pub fn summary(text: &str, code: Option<i32>) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        let line = if let Some(rest) = line.strip_prefix("x ") {
+            rest
+        } else if line.starts_with("error[E") {
+            line
+        } else {
+            continue;
+        };
+        let line = unquote(line);
+        let line = line.trim().trim_end_matches(':').trim().to_string();
+        if !line.is_empty() && !kept.contains(&line) {
+            kept.push(line);
+        }
+        if kept.len() == 6 {
+            break;
+        }
+    }
+    let mut message = if kept.is_empty() {
+        "no error line".to_string()
+    } else {
+        kept.join("; ")
+    };
     if message.chars().count() > 600 {
         message = message.chars().take(600).collect::<String>() + "...";
     }
@@ -145,6 +240,37 @@ fn summary(text: &str, code: Option<i32>) -> String {
         Some(code) => format!("vector validate exited {code}: {message}"),
         None => format!("vector validate was killed: {message}"),
     }
+}
+
+/// Replace quoted text (`"..."`, `'...'`, `` `...` ``) by `…`, unless it is 1-64 of `a-z`, `0-9`,
+/// `_`, `.` and `-`. An unclosed quote drops the rest of the line.
+fn unquote(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find(['"', '\'', '`']) {
+        out.push_str(&rest[..at]);
+        let quote = rest[at..].chars().next().unwrap_or('"');
+        let inner = &rest[at + 1..];
+        match inner.find(quote) {
+            Some(end) => {
+                let quoted = &inner[..end];
+                let name = (1..=64).contains(&quoted.len())
+                    && quoted.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b)
+                    });
+                out.push(quote);
+                out.push_str(if name { quoted } else { "…" });
+                out.push(quote);
+                rest = &inner[end + 1..];
+            }
+            None => {
+                out.push('…');
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// What became of one file.
@@ -259,8 +385,30 @@ fn io_error(what: &str, path: &Path, error: std::io::Error) -> String {
     format!("cannot {what} {}: {error}", path.display())
 }
 
-fn private_dir(path: &Path) -> Result<(), String> {
+/// A folder only its owner (root) writes: 0700, or 0750 with Vector's group reading it.
+fn own_dir(path: &Path, group: Option<u32>) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|error| io_error("create", path, error))?;
+    if let Some(group) = group {
+        std::os::unix::fs::chown(path, None, Some(group))
+            .map_err(|error| io_error("chown", path, error))?;
+    }
+    let mode = if group.is_some() { 0o750 } else { 0o700 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|error| io_error("chmod", path, error))
+}
+
+/// Vector's data directory: Vector's own (its unit's `StateDirectory=` makes it so); created here
+/// only when missing, and never changed once there.
+fn data_dir(path: &Path, user: Option<(u32, u32)>) -> Result<(), String> {
+    let Some((uid, gid)) = user else {
+        return own_dir(path, None);
+    };
+    if fs::symlink_metadata(path).is_ok() {
+        return Ok(());
+    }
+    fs::create_dir(path).map_err(|error| io_error("create", path, error))?;
+    std::os::unix::fs::chown(path, Some(uid), Some(gid))
+        .map_err(|error| io_error("chown", path, error))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .map_err(|error| io_error("chmod", path, error))
 }
@@ -346,7 +494,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
     fn stage(&self, name: &str, text: Option<&str>) -> Result<(), String> {
         let path = self.layout.staging_set().join(name);
         match text {
-            Some(text) => secrets::write_private(&path, text.as_bytes())
+            Some(text) => secrets::write_for(&path, text.as_bytes(), self.layout.group())
                 .map_err(|error| io_error("write", &path, error)),
             None => match fs::remove_file(&path) {
                 Ok(()) => Ok(()),
@@ -356,8 +504,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
         }
     }
 
-    /// Apply `desired`. Never panics on bad input; every refusal is in the report.
-    pub fn apply(&mut self, desired: &HostConfiguration) -> ApplyReport {
+    /// Apply `desired` within `policy`. Never panics on bad input; every refusal is in the report.
+    pub fn apply(&mut self, desired: &HostConfiguration, policy: &Policy) -> ApplyReport {
         let mut report = ApplyReport {
             version: desired.version.clone(),
             files: BTreeMap::new(),
@@ -369,7 +517,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
             report.vector = VectorOutcome::Failed { reason };
             return report;
         }
-        match self.apply_checked(desired, &mut report) {
+        match self.apply_checked(desired, policy, &mut report) {
             Ok(()) => {}
             Err(reason) => {
                 report.vector = VectorOutcome::Failed {
@@ -383,20 +531,22 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
     fn apply_checked(
         &mut self,
         desired: &HostConfiguration,
+        policy: &Policy,
         report: &mut ApplyReport,
     ) -> Result<(), String> {
         let layout = self.layout.clone();
+        let group = layout.group();
         for dir in [
             layout.state_dir.clone(),
             layout.config_dir(),
             layout.staging_dir(),
             layout.staging_set(),
-            layout.data_dir(),
         ] {
-            private_dir(&dir)?;
+            own_dir(&dir, group)?;
         }
+        data_dir(&layout.data_dir(), layout.vector_user)?;
         let applied = AppliedState::read(&layout.applied_file());
-        let current = read_set(&layout.config_dir())?;
+        let mut current = read_set(&layout.config_dir())?;
         let current_secrets = fs::read(layout.secrets_file())
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -408,13 +558,43 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
             != Some(&live_base);
         let secrets_changed = current_secrets.as_ref() != Some(&desired.secrets);
 
+        // Files in effect that the policy no longer allows (it was narrowed since): Vector stops
+        // before anything else, and they go. What the configuration still wants of them is tried
+        // again below like a new file.
+        let mut disallowed: BTreeMap<String, String> = BTreeMap::new();
+        for (name, text) in &current {
+            if let Err(reason) = schema::check_rendered(text, policy) {
+                disallowed.insert(
+                    name.clone(),
+                    format!("no longer allowed by the policy: {reason}"),
+                );
+            }
+        }
+        let mut stopped_for_policy = false;
+        if !disallowed.is_empty() {
+            if self.service.is_active()? {
+                self.service.disable_and_stop()?;
+                stopped_for_policy = true;
+            }
+            for name in disallowed.keys() {
+                let path = layout.config_dir().join(name);
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_error("remove", &path, error)),
+                }
+                current.remove(name);
+            }
+        }
+
         // Staging: the base pointing at the staged logins, the logins, the set in effect.
         let staged_secrets = layout.staging_dir().join("secrets.json");
-        secrets::write(&staged_secrets, &desired.secrets)
+        secrets::write(&staged_secrets, &desired.secrets, group)
             .map_err(|error| io_error("write", &staged_secrets, error))?;
-        secrets::write_private(
+        secrets::write_for(
             &layout.staging_dir().join(BASE_FILE),
             base_file(&layout, &staged_secrets).as_bytes(),
+            group,
         )
         .map_err(|error| io_error("write", &layout.staging_dir().join(BASE_FILE), error))?;
         for name in read_set(&layout.staging_set())?.into_keys() {
@@ -424,44 +604,52 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
             self.stage(name, Some(text))?;
         }
 
+        // Each file's spec, checked and rendered: a refusal here never reaches `vector validate`.
+        let rendered: BTreeMap<&str, (&crate::host_config::ConfigFile, Result<String, String>)> =
+            desired
+                .files
+                .iter()
+                .map(|file| {
+                    (
+                        file.name.as_str(),
+                        (file, schema::render(&file.spec, policy)),
+                    )
+                })
+                .collect();
+        let text_of = |name: &str| -> Option<&str> {
+            rendered
+                .get(name)
+                .and_then(|(_, text)| text.as_ref().ok())
+                .map(String::as_str)
+        };
+
         // Try every change on top of the set, until nothing more can be taken.
-        let wanted: BTreeMap<&str, &crate::host_config::ConfigFile> = desired
-            .files
-            .iter()
-            .map(|file| (file.name.as_str(), file))
-            .collect();
         let mut candidate = current.clone();
-        let mut pending: BTreeSet<String> = wanted
+        let mut reasons: BTreeMap<String, String> = rendered
             .iter()
-            .filter(|(name, file)| current.get(**name) != Some(&file.content))
-            .map(|(name, _)| (*name).to_string())
+            .filter_map(|(name, (_, text))| {
+                text.as_ref()
+                    .err()
+                    .map(|reason| ((*name).to_string(), reason.clone()))
+            })
+            .collect();
+        let mut pending: BTreeSet<String> = rendered
+            .iter()
+            .filter_map(|(name, (_, text))| {
+                let text = text.as_ref().ok()?;
+                (current.get(*name) != Some(text)).then(|| (*name).to_string())
+            })
             .chain(
                 current
                     .keys()
-                    .filter(|name| !wanted.contains_key(name.as_str()))
+                    .filter(|name| !rendered.contains_key(name.as_str()))
                     .cloned(),
             )
             .collect();
-        let mut reasons: BTreeMap<String, String> = BTreeMap::new();
         loop {
             let mut progress = false;
             for name in pending.clone() {
-                let new = wanted.get(name.as_str()).map(|file| file.content.as_str());
-                if let Some(text) = new {
-                    if let Err(error) = serde_json::from_str::<serde_json::Value>(text)
-                        .map_err(|error| error.to_string())
-                        .and_then(|value| {
-                            value
-                                .is_object()
-                                .then_some(())
-                                .ok_or_else(|| "not a JSON object".to_string())
-                        })
-                    {
-                        reasons.insert(name.clone(), format!("not a JSON object: {error}"));
-                        pending.remove(&name);
-                        continue;
-                    }
-                }
+                let new = text_of(&name);
                 self.stage(&name, new)?;
                 match self.validate_staging(&desired.secrets) {
                     Ok(()) => {
@@ -509,9 +697,12 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
 
         // Outcomes per file.
         let version_of = |name: &str| applied.files.get(name).cloned();
-        for (name, file) in &wanted {
+        for (name, (file, _)) in &rendered {
+            let text = text_of(name);
             let outcome = match reasons.get(*name) {
-                Some(reason) if candidate.get(*name) != Some(&file.content) => {
+                Some(reason)
+                    if text.is_none() || candidate.get(*name).map(String::as_str) != text =>
+                {
                     FileOutcome::Refused {
                         version: file.version.clone(),
                         reason: redact(reason, &desired.secrets),
@@ -526,9 +717,15 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
             };
             report.files.insert((*name).to_string(), outcome);
         }
+        for name in disallowed.keys() {
+            report
+                .files
+                .entry(name.clone())
+                .or_insert(FileOutcome::Removed);
+        }
         for name in current
             .keys()
-            .filter(|name| !wanted.contains_key(name.as_str()))
+            .filter(|name| !rendered.contains_key(name.as_str()))
         {
             let outcome = if candidate.contains_key(name) {
                 FileOutcome::RemovalRefused {
@@ -552,12 +749,12 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
         let before = self.metrics.scrape().ok();
         let was_active = self.service.is_active()?;
         if secrets_written {
-            secrets::write(&layout.secrets_file(), &desired.secrets)
+            secrets::write(&layout.secrets_file(), &desired.secrets, group)
                 .map_err(|error| io_error("write", &layout.secrets_file(), error))?;
         }
         if base_changed {
             let path = layout.config_dir().join(BASE_FILE);
-            secrets::write_private(&path, live_base.as_bytes())
+            secrets::write_for(&path, live_base.as_bytes(), group)
                 .map_err(|error| io_error("write", &path, error))?;
         }
         self.write_set(&current, &candidate)?;
@@ -588,6 +785,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
         report.vector = if !should_run {
             if was_active {
                 self.service.disable_and_stop()?;
+                VectorOutcome::Stopped
+            } else if stopped_for_policy {
                 VectorOutcome::Stopped
             } else {
                 VectorOutcome::Unchanged
@@ -627,9 +826,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
                     self.write_set(&candidate, &current)?;
                     if secrets_written {
                         if let Some(old) = &current_secrets {
-                            secrets::write(&layout.secrets_file(), old).map_err(|error| {
-                                io_error("write", &layout.secrets_file(), error)
-                            })?;
+                            secrets::write(&layout.secrets_file(), old, group).map_err(
+                                |error| io_error("write", &layout.secrets_file(), error),
+                            )?;
                         }
                         report.secrets = Some(Err(reason.clone()));
                     }
@@ -666,7 +865,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {
         for (name, text) in to {
             if from.get(name) != Some(text) {
                 let path = config.join(name);
-                secrets::write_private(&path, text.as_bytes())
+                secrets::write_for(&path, text.as_bytes(), self.layout.group())
                     .map_err(|error| io_error("write", &path, error))?;
             }
         }
@@ -762,19 +961,55 @@ fn mark_rolled_back(
     }
 }
 
-/// Source id -> file name, for every `file`, `docker_logs` or other source a sent file defines.
+/// Source id -> file name, for every source a sent file's spec names (refused or not).
 fn sources_of(desired: &HostConfiguration) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for file in &desired.files {
-        if let Ok(serde_json::Value::Object(object)) =
-            serde_json::from_str::<serde_json::Value>(&file.content)
-        {
-            if let Some(serde_json::Value::Object(sources)) = object.get("sources") {
-                for id in sources.keys() {
-                    out.insert(id.clone(), file.name.clone());
-                }
+        if let Some(serde_json::Value::Object(sources)) = file.spec.get("sources") {
+            for id in sources.keys() {
+                out.insert(id.clone(), file.name.clone());
             }
         }
     }
     out
+}
+
+/// What the deletion rule needs of every `file` source of the configuration's specs that parse.
+pub fn policies_of(desired: &HostConfiguration) -> Vec<crate::host_config::SourcePolicy> {
+    desired
+        .files
+        .iter()
+        .filter_map(|file| schema::FileSpec::parse(&file.spec).ok())
+        .flat_map(|spec| spec.policies())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Real `vector validate` output (0.63) for a remap that read /etc/shadow and for VRL that
+    /// quoted a literal: none of the quoted text survives.
+    #[test]
+    fn the_summary_keeps_error_lines_and_drops_what_vector_quoted() {
+        let shadow = "\u{221a} Loaded [\"/x/bad2.json\"]\n\nTransform errors\n----------------\nx Transform \"t\": \nerror[E203]: syntax error\n  \u{250c}\u{2500} :1:5\n  \u{2502}\n1 \u{2502} root:*:20714:0:99999:7:::\n  \u{2502}     ^\n  \u{2502}     unexpected syntax token: \"Colon\"\n  = see language documentation at https://vrl.dev\n\nerror[E203]: syntax error\n2 \u{2502} daemon:*:20714:0:99999:7:::\n";
+        assert_eq!(
+            summary(shadow, Some(78)),
+            "vector validate exited 78: Transform \"t\"; error[E203]: syntax error"
+        );
+        let literal = "x Transform \"t\": \nerror[E203]: syntax error\n1 \u{2502} .a = \"TOPSECRET-LITERAL\" +++ ((vrl\nx invalid type: string \"TOPSECRET-LITERAL\", expected u64\nx unknown field `rout`, expected one of `route`, `reroute_unmatched`\nx Error while retrieving secret from backend \"store\": secret for key 'nobody' was not retrieved.\nx unclosed \"quote TOPSECRET";
+        let short = summary(literal, Some(78));
+        assert!(!short.contains("TOPSECRET"), "{short}");
+        assert!(
+            short.contains("invalid type: string \"…\", expected u64"),
+            "{short}"
+        );
+        assert!(short.contains("unknown field `rout`"), "{short}");
+        assert!(short.contains("key 'nobody'"), "{short}");
+        assert!(short.ends_with("unclosed …"), "{short}");
+        assert_eq!(
+            summary("garbage only", None),
+            "vector validate was killed: no error line"
+        );
+    }
 }

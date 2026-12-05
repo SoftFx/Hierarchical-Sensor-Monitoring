@@ -99,12 +99,20 @@ pub fn parse_checkpoints(json: &[u8], path: &Path) -> Result<Vec<Checkpoint>, Ch
         .collect())
 }
 
+/// The largest checkpoint file read: about 100 bytes a followed file.
+const MAX_CHECKPOINT_BYTES: u64 = 64 << 20;
+
 /// The checkpoints of the source whose data subdirectory is `source_dir`. A source that has not
-/// written its file yet has none.
+/// written its file yet has none. Vector owns its data directory and the reader is root, so the
+/// file is opened without following a link or blocking, and must be a regular file of a sane size.
 pub fn read_source_checkpoints(source_dir: &Path) -> Result<Vec<Checkpoint>, CheckpointError> {
     let path = source_dir.join(CHECKPOINT_FILE_NAME);
-    match fs::read(&path) {
-        Ok(json) => parse_checkpoints(&json, &path),
+    #[cfg(unix)]
+    let read = crate::policy::read_regular(&path, MAX_CHECKPOINT_BYTES).map(|(_, text)| text);
+    #[cfg(not(unix))]
+    let read = fs::read_to_string(&path);
+    match read {
+        Ok(json) => parse_checkpoints(json.as_bytes(), &path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(CheckpointError::Io { path, error }),
     }
@@ -156,7 +164,7 @@ impl CheckpointIndex {
         for entry in dirs {
             let source = entry.file_name().to_string_lossy().into_owned();
             let dir = entry.path();
-            if !dir.join(CHECKPOINT_FILE_NAME).exists() {
+            if fs::symlink_metadata(dir.join(CHECKPOINT_FILE_NAME)).is_err() {
                 continue;
             }
             index.add(&source, &read_source_checkpoints(&dir)?);
@@ -345,6 +353,45 @@ mod tests {
         let result = CheckpointIndex::read(&data);
         fs::remove_dir_all(&data).unwrap();
         assert!(result.is_err());
+    }
+
+    /// Vector owns its data directory: a checkpoint file that is a link, a FIFO or a device is
+    /// refused, never followed or waited on by the root helper.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkpoint_file_that_is_no_regular_file_is_refused() {
+        let data = std::env::temp_dir().join(format!("hsm-logs-ckpt-odd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        let secret = data.join("secret.json");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(&secret, r#"{"version":"1","checkpoints":[]}"#).unwrap();
+        for (dir, make) in [
+            (
+                "files_link",
+                Box::new(|path: &Path| std::os::unix::fs::symlink(&secret, path).unwrap())
+                    as Box<dyn Fn(&Path)>,
+            ),
+            (
+                "files_device",
+                Box::new(|path: &Path| std::os::unix::fs::symlink("/dev/zero", path).unwrap()),
+            ),
+            (
+                "files_fifo",
+                Box::new(|path: &Path| {
+                    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+                    // SAFETY: mkfifo reads a NUL-terminated path.
+                    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+                }),
+            ),
+        ] {
+            let source = data.join(dir);
+            fs::create_dir_all(&source).unwrap();
+            make(&source.join(CHECKPOINT_FILE_NAME));
+            let result = read_source_checkpoints(&source);
+            assert!(result.is_err(), "{dir}: {result:?}");
+            fs::remove_dir_all(&source).unwrap();
+        }
+        fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

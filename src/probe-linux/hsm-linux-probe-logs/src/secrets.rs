@@ -14,15 +14,28 @@ use crate::host_config::Secrets;
 
 /// Write `bytes` to `path` atomically with mode 0600.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_for(path, bytes, None)
+}
+
+/// Write `bytes` to `path` atomically: mode 0600, or 0640 with group `group` (Vector's, which
+/// reads the file but may not change it).
+pub fn write_for(path: &Path, bytes: &[u8], group: Option<u32>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
     let temp = temp_name(path)?;
     let _ = fs::remove_file(&temp);
     let written = (|| {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(if group.is_some() { 0o640 } else { 0o600 })
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temp)?;
+        if let Some(group) = group {
+            // SAFETY: fchown on a descriptor this function owns; -1 keeps the owner.
+            if unsafe { libc::fchown(file.as_raw_fd(), u32::MAX, group) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temp, path)?;
@@ -52,9 +65,9 @@ pub fn render(secrets: &Secrets) -> Vec<u8> {
     serde_json::to_vec_pretty(&secrets.0).unwrap_or_else(|_| b"{}".to_vec())
 }
 
-/// Write the logins to `path` (0600, atomically).
-pub fn write(path: &Path, secrets: &Secrets) -> io::Result<()> {
-    write_private(path, &render(secrets))
+/// Write the logins to `path` (0600, or 0640 for Vector's group; atomically).
+pub fn write(path: &Path, secrets: &Secrets, group: Option<u32>) -> io::Result<()> {
+    write_for(path, &render(secrets), group)
 }
 
 #[cfg(test)]
@@ -74,9 +87,18 @@ mod tests {
             ("short_user".to_string(), "writer".to_string()),
             ("short_password".to_string(), "p\"w".to_string()),
         ]));
-        write(&path, &secrets).unwrap();
+        write(&path, &secrets, None).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        // For Vector's group (here: our own primary group, which we may chown to).
+        use std::os::unix::fs::MetadataExt;
+        let gid = fs::metadata(&dir).unwrap().gid();
+        write(&path, &secrets, Some(gid)).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(
+            (metadata.permissions().mode() & 0o777, metadata.gid()),
+            (0o640, gid)
+        );
         let back: BTreeMap<String, String> =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(back, secrets.0);

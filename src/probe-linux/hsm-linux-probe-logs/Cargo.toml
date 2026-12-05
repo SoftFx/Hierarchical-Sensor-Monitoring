@@ -18,13 +18,17 @@ required-features = ["helper"]
 [features]
 default = ["helper"]
 # The helper itself. The probe reads only the status file (`status`) and builds without it.
-helper = ["dep:glob", "dep:minreq", "dep:prometheus-parse"]
+helper = ["dep:glob", "dep:minreq", "dep:prometheus-parse", "dep:regex"]
+# Tests only (`packaging/build-deb.sh` runs the real-Vector tests with it): a sink may also post
+# plain HTTP to 127.0.0.1, the tests' receiver. A helper built with it refuses to run.
+insecure-test-sinks = ["helper"]
 
 [dependencies]
 crc = { workspace = true }
 glob = { workspace = true, optional = true }
 minreq = { workspace = true, optional = true }
 prometheus-parse = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

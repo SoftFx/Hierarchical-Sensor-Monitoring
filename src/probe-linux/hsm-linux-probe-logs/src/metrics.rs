@@ -14,6 +14,13 @@
 //! * `vector_uptime_seconds` — a Vector that restarted.
 //!
 //! A counter that Vector has not incremented yet is not exported at all; it reads as 0.
+//!
+//! Any local user can listen on a loopback port that is free, and Vector's `prometheus_exporter`
+//! listens on TCP only (its `address` is a socket address; there is no unix socket). So before it
+//! trusts an answer the helper checks that every listening socket on the port belongs to Vector's
+//! main process ([`check_listener_owner`]: the socket inodes of `/proc/net/tcp` and `tcp6` against
+//! the descriptors of `/proc/<MainPID>/fd`). A squatter that took the port while Vector was down
+//! then gets no request at all.
 
 use prometheus_parse::{Scrape, Value};
 
@@ -37,14 +44,95 @@ pub trait MetricsSource {
     fn scrape(&self) -> Result<VectorMetrics, String>;
 }
 
-/// `GET http://<address>/metrics`.
+/// The pid that must own the metrics listener (Vector's main process), when there is one.
+pub type OwnerPid = Box<dyn Fn() -> Result<u32, String> + Send>;
+
+/// `GET http://<address>/metrics`, after the listener is checked to be `owner`'s.
 pub struct HttpMetrics {
     pub address: String,
     pub timeout_secs: u64,
+    /// `None` only where nothing else can listen (none in production).
+    pub owner: Option<OwnerPid>,
+}
+
+/// Every socket listening on TCP `port` (IPv4 or IPv6, any address) belongs to process `pid`,
+/// and there is at least one.
+#[cfg(target_os = "linux")]
+pub fn check_listener_owner(
+    proc_root: &std::path::Path,
+    port: u16,
+    pid: u32,
+) -> Result<(), String> {
+    let mut inodes = std::collections::BTreeSet::new();
+    for table in ["net/tcp", "net/tcp6"] {
+        let path = proc_root.join(table);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if table == "net/tcp6" && error.kind() == std::io::ErrorKind::NotFound => {
+                continue
+            }
+            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        };
+        // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode ...
+        for line in text.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (Some(local), Some(state), Some(inode)) =
+                (fields.get(1), fields.get(3), fields.get(9))
+            else {
+                continue;
+            };
+            let listening_on_port = *state == "0A"
+                && local
+                    .rsplit_once(':')
+                    .and_then(|(_, hex)| u16::from_str_radix(hex, 16).ok())
+                    == Some(port);
+            if listening_on_port {
+                inodes.insert(inode.to_string());
+            }
+        }
+    }
+    if inodes.is_empty() {
+        return Err(format!("nothing listens on port {port}"));
+    }
+    let fd_dir = proc_root.join(pid.to_string()).join("fd");
+    let mut owned = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(&fd_dir)
+        .map_err(|error| format!("cannot list {}: {error}", fd_dir.display()))?
+        .flatten()
+    {
+        if let Ok(target) = std::fs::read_link(entry.path()) {
+            if let Some(inode) = target
+                .to_str()
+                .and_then(|target| target.strip_prefix("socket:["))
+                .and_then(|rest| rest.strip_suffix(']'))
+            {
+                owned.insert(inode.to_string());
+            }
+        }
+    }
+    if inodes.is_subset(&owned) {
+        Ok(())
+    } else {
+        Err(format!(
+            "a socket listening on port {port} is not Vector's (pid {pid}): not scraped"
+        ))
+    }
 }
 
 impl MetricsSource for HttpMetrics {
     fn scrape(&self) -> Result<VectorMetrics, String> {
+        if let Some(owner) = &self.owner {
+            let pid = owner()?;
+            let port = self
+                .address
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok())
+                .ok_or_else(|| format!("{}: no port", self.address))?;
+            #[cfg(target_os = "linux")]
+            check_listener_owner(std::path::Path::new("/proc"), port, pid)?;
+            #[cfg(not(target_os = "linux"))]
+            let _ = (pid, port);
+        }
         let url = format!("http://{}/metrics", self.address);
         let response = minreq::get(&url)
             .with_timeout(self.timeout_secs)
@@ -149,6 +237,29 @@ vector_http_client_responses_total{component_id=\"class_short\",host=\"h\",statu
             }
         );
         assert_eq!(parse("").unwrap(), VectorMetrics::default());
+    }
+
+    /// A listener of this process passes for this process and for no other; a squatter's
+    /// listener is never sent a request.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_owners_listener_is_scraped() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proc_root = std::path::Path::new("/proc");
+        check_listener_owner(proc_root, port, std::process::id()).unwrap();
+        let error = check_listener_owner(proc_root, port, 1).unwrap_err();
+        assert!(error.contains("not Vector's"), "{error}");
+        let squatted = HttpMetrics {
+            address: format!("127.0.0.1:{port}"),
+            timeout_secs: 1,
+            owner: Some(Box::new(|| Ok(1))),
+        };
+        assert!(squatted.scrape().unwrap_err().contains("not Vector's"));
+        drop(listener);
+        assert!(check_listener_owner(proc_root, port, std::process::id())
+            .unwrap_err()
+            .contains("nothing listens"));
     }
 
     #[test]

@@ -6,9 +6,15 @@
 //! journal). SIGTERM ends it between two passes, never inside a delete.
 //!
 //! ```text
-//! hsm-linux-probe-logs [--host-configuration <path>] [--status <path>] [--state-dir <path>]
-//!                      [--vector <path>] [--metrics-address <ip:port>] [--root <path>] [--once]
+//! hsm-linux-probe-logs [--host-configuration <path>] [--policy <path>] [--status <path>]
+//!                      [--state-dir <path>] [--vector <path>] [--metrics-address <ip:port>]
+//!                      [--once]
+//! hsm-linux-probe-logs [--policy <path>] --write-unit-drop-in <path>
 //! ```
+//!
+//! `--write-unit-drop-in` writes the helper unit's `ReadWritePaths=` for the policy's deletion
+//! roots (the package's postinst runs it; run it again, then `systemctl daemon-reload`, after
+//! editing the policy) and exits.
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
@@ -30,9 +36,12 @@ mod linux {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use hsm_linux_probe_logs::apply::{Applier, Layout, Timeouts, VectorValidate};
-    use hsm_linux_probe_logs::deletion::{restore_hidden, Deleter, CONVENTIONAL_ROOT};
+    use hsm_linux_probe_logs::deletion::{
+        restore_from_journal, Deleter, CONVENTIONAL_ROOT, JOURNAL_FILE,
+    };
     use hsm_linux_probe_logs::helper::{Helper, Settings};
     use hsm_linux_probe_logs::metrics::{HttpMetrics, DEFAULT_ADDRESS};
+    use hsm_linux_probe_logs::policy::{self, Policy};
     use hsm_linux_probe_logs::service::Systemd;
     use hsm_linux_probe_logs::status::{write_atomic, Status, DEFAULT_PATH};
 
@@ -42,6 +51,8 @@ mod linux {
     const DEFAULT_VECTOR: &str = "/usr/lib/hsm-linux-probe/vector/vector";
     /// The probe's user, which writes the host configuration.
     const PROBE_USER: &str = "hsm-probe";
+    /// Vector's own user (the package creates it); `vector validate` runs as it too.
+    const VECTOR_USER: &str = "hsm-vector";
     const PASS: Duration = Duration::from_secs(30);
     const TICK: Duration = Duration::from_millis(500);
 
@@ -53,23 +64,25 @@ mod linux {
 
     struct Args {
         host_configuration: PathBuf,
+        policy: PathBuf,
         status: PathBuf,
         state_dir: PathBuf,
         vector: PathBuf,
         metrics_address: String,
-        root: PathBuf,
         once: bool,
+        write_unit_drop_in: Option<PathBuf>,
     }
 
     fn parse_args() -> Result<Args, String> {
         let mut args = Args {
             host_configuration: PathBuf::from(DEFAULT_HOST_CONFIGURATION),
+            policy: PathBuf::from(policy::DEFAULT_PATH),
             status: PathBuf::from(DEFAULT_PATH),
             state_dir: PathBuf::from(DEFAULT_STATE_DIR),
             vector: PathBuf::from(DEFAULT_VECTOR),
             metrics_address: DEFAULT_ADDRESS.to_string(),
-            root: PathBuf::from(CONVENTIONAL_ROOT),
             once: false,
+            write_unit_drop_in: None,
         };
         let mut list = std::env::args().skip(1);
         while let Some(arg) = list.next() {
@@ -86,7 +99,8 @@ mod linux {
                     }
                     args.metrics_address = address;
                 }
-                "--root" => args.root = value(&arg)?.into(),
+                "--policy" => args.policy = value(&arg)?.into(),
+                "--write-unit-drop-in" => args.write_unit_drop_in = Some(value(&arg)?.into()),
                 "--once" => args.once = true,
                 "--version" => {
                     println!("hsm-linux-probe-logs {}", env!("CARGO_PKG_VERSION"));
@@ -98,8 +112,8 @@ mod linux {
         Ok(args)
     }
 
-    /// The uid of a user, from the user database.
-    fn uid_of(user: &str) -> Option<u32> {
+    /// The uid and primary gid of a user, from the user database.
+    fn user_of(user: &str) -> Option<(u32, u32)> {
         let name = CString::new(user).ok()?;
         // SAFETY: getpwnam reads a NUL-terminated name; the result is read at once, before any
         // other call can reuse its static buffer (the helper is single-threaded here).
@@ -108,7 +122,31 @@ mod linux {
             None
         } else {
             // SAFETY: a non-null result points to a valid passwd record.
-            Some(unsafe { (*entry).pw_uid })
+            Some(unsafe { ((*entry).pw_uid, (*entry).pw_gid) })
+        }
+    }
+
+    /// `--write-unit-drop-in`: the helper unit's writable deletion roots, from the policy.
+    fn write_unit_drop_in(policy_path: &std::path::Path, path: &std::path::Path) -> ExitCode {
+        let policy = match Policy::read_from(policy_path) {
+            Ok(policy) => policy,
+            Err(error) => {
+                eprintln!("hsm-linux-probe-logs: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Some(folder) = path.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        match write_atomic(path, &policy.unit_drop_in()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!(
+                    "hsm-linux-probe-logs: cannot write {}: {error}",
+                    path.display()
+                );
+                ExitCode::FAILURE
+            }
         }
     }
 
@@ -131,6 +169,21 @@ mod linux {
                 return ExitCode::from(2);
             }
         };
+        if cfg!(feature = "insecure-test-sinks") {
+            eprintln!(
+                "hsm-linux-probe-logs: built with insecure-test-sinks (plain HTTP sinks), for tests only"
+            );
+            return ExitCode::from(2);
+        }
+        if let Some(path) = &args.write_unit_drop_in {
+            return write_unit_drop_in(&args.policy, path);
+        }
+        let Some(vector_user) = user_of(VECTOR_USER) else {
+            eprintln!(
+                "hsm-linux-probe-logs: user {VECTOR_USER} does not exist (the package creates it)"
+            );
+            return ExitCode::from(2);
+        };
         // SAFETY: the handler only stores to an atomic.
         let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         unsafe {
@@ -138,44 +191,64 @@ mod linux {
             libc::signal(libc::SIGINT, handler);
         }
         let mut owners = vec![0];
-        owners.extend(uid_of(PROBE_USER));
+        owners.extend(user_of(PROBE_USER).map(|(uid, _)| uid));
         let layout = Layout {
             state_dir: args.state_dir.clone(),
             vector_bin: args.vector.clone(),
             metrics_address: args.metrics_address.clone(),
+            vector_user: Some(vector_user),
         };
         let applier = Applier {
             validator: VectorValidate {
                 binary: layout.vector_bin.clone(),
+                run_as: Some(vector_user),
+                timeout: VectorValidate::DEFAULT_TIMEOUT,
             },
             service: Systemd::default(),
             metrics: HttpMetrics {
                 address: layout.metrics_address.clone(),
                 timeout_secs: 5,
+                owner: Some(Box::new(|| Systemd::default().main_pid())),
             },
             layout,
             timeouts: Timeouts::default(),
         };
         let settings = Settings {
             host_configuration: args.host_configuration.clone(),
+            policy: args.policy.clone(),
             owners,
             deletion_period: Duration::from_secs(300),
             retry_period: Duration::from_secs(300),
         };
-        let mut helper = Helper::new(applier, Deleter::new(&args.root, "/proc"), settings);
+        let journal = args.state_dir.join(JOURNAL_FILE);
+        // The policy at start, for the journal; every pass reads it again.
+        let start_policy = Policy::read_from(&args.policy);
+        let deleter = Deleter::new(
+            start_policy.clone().unwrap_or_default(),
+            CONVENTIONAL_ROOT,
+            "/proc",
+            &journal,
+        );
+        let mut helper = Helper::new(applier, deleter, settings);
         eprintln!(
-            "hsm-linux-probe-logs {}: {} -> {} (Vector state {}, metrics {}, root {})",
+            "hsm-linux-probe-logs {}: {} -> {} (policy {}, Vector state {}, metrics {})",
             env!("CARGO_PKG_VERSION"),
             args.host_configuration.display(),
             args.status.display(),
+            args.policy.display(),
             args.state_dir.display(),
             args.metrics_address,
-            args.root.display()
         );
-        if let Ok(topology) = helper.applier.topology_in_effect() {
-            for message in restore_hidden(&topology.file_sources()) {
-                eprintln!("hsm-linux-probe-logs: {message}");
+        match &start_policy {
+            Ok(policy) => {
+                for message in restore_from_journal(&journal, policy) {
+                    eprintln!("hsm-linux-probe-logs: {message}");
+                }
             }
+            Err(error) => eprintln!(
+                "hsm-linux-probe-logs: {error}; {} is left for a start with a good policy",
+                journal.display()
+            ),
         }
         let mut last_problems: Vec<String> = Vec::new();
         loop {

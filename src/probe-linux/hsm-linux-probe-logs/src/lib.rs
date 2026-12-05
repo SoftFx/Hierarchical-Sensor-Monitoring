@@ -12,8 +12,14 @@
 //! * [`topology`] — what the agent reads of the configuration in effect;
 //! * `files` — the log files the sources follow, their fingerprints and read positions;
 //! * `writers` — which files a process holds open for writing (`/proc`);
-//! * `deletion` — the deletion rule of points 11 and 12 and its safe delete;
+//! * `deletion` — the deletion rule of points 11 and 12 and its safe delete, inside folders opened
+//!   without following links (`folder`) and with a journal of the names it hides;
 //! * [`host_config`] — the host configuration the helper applies (its input from the probe);
+//! * `schema` — the structure of each of its files, which the helper checks and renders into
+//!   Vector's JSON itself (a fixed set of components, no Vector configuration from outside);
+//! * [`policy`] — the host's own limits (`/etc/hsm-linux-probe/logs-policy.json`, root's): the
+//!   sink hosts, the folders read and the folders deleted in; the host configuration only narrows
+//!   them;
 //! * `secrets` — the log store's write logins in Vector's `file` secret backend;
 //! * `apply` — base file, staging, `vector validate`, the move into place, the reload check and
 //!   the restart when a reload does not complete (point 15);
@@ -27,8 +33,12 @@
 pub mod checkpoints;
 pub mod fingerprint;
 pub mod host_config;
+pub mod policy;
 pub mod status;
 pub mod topology;
+
+#[cfg(feature = "helper")]
+pub mod schema;
 
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod apply;
@@ -36,6 +46,8 @@ pub mod apply;
 pub mod deletion;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod files;
+#[cfg(all(target_os = "linux", feature = "helper"))]
+pub mod folder;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod helper;
 #[cfg(feature = "helper")]

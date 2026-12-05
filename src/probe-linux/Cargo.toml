@@ -28,6 +28,8 @@ glob = "0.3"
 # from libraries, no protocol code of our own.
 minreq = { version = "2", default-features = false }
 prometheus-parse = "0.2"
+# The product logs helper's schema checks (component ids, sink URIs, denied VRL functions).
+regex = "1"
 
 [profile.release]
 # A long-running daemon on a 4-core host: optimize for size/locality, and keep panics
