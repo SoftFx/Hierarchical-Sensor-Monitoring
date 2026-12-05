@@ -1187,6 +1187,7 @@ namespace HSMServer.Core.Tests.Controllers
             return
             [
                 new(nameof(ProductLogsAdministrationService.GetProduct), false, () => service.GetProduct(product, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetProducts), false, () => service.GetProducts(caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetHostRules), false, () => service.GetHostRules(product, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetHosts), false, () => service.GetHosts(product, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductSensors), false, () => service.GetProductSensors(product, caller, access).ToActionResult()),

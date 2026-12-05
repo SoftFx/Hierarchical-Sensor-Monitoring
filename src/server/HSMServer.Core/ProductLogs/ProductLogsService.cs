@@ -76,6 +76,13 @@ namespace HSMServer.Core.ProductLogs
 
 
     /// <summary>
+    /// A root product as the admin page lists it (#2043): its folder, its product type and whether its logs are in use (a
+    /// type, a name beyond its own, or a source). Unreadable: its stored row cannot be read, so the rest is not what is stored.
+    /// </summary>
+    public sealed record ProductLogsSummary(Guid ProductId, string ProductName, Guid? FolderId, string ProductType, bool HasLogs, bool Unreadable);
+
+
+    /// <summary>
     /// The log model of products (#2037, ADR-0026): the product type and log names of each root product, the log sources of
     /// products and product types, the parsing, masking and class rules of each type, the masking rules of all types and
     /// the tenant of each folder. Kept in memory, stored in rows of its own (see <see cref="ProductLogsEntity"/>), changed
@@ -191,6 +198,23 @@ namespace HSMServer.Core.ProductLogs
         {
             lock (_lock)
                 return TryGetRoot(productId, out var product) ? ProductLogsResult<ProductLogsView>.Ok(ViewOf(product)) : ProductLogsResult<ProductLogsView>.NotFound();
+        }
+
+        /// <summary>Every root product with its type and whether its logs are in use, ordered by name (the admin page's picker, #2043).</summary>
+        public IReadOnlyList<ProductLogsSummary> GetProducts()
+        {
+            lock (_lock)
+                return [.. _cache.GetProducts()
+                    .Where(p => p.IsRoot)
+                    .Select(p =>
+                    {
+                        _products.TryGetValue(p.Id, out var model);
+
+                        return new ProductLogsSummary(p.Id, p.DisplayName, p.FolderId, model?.ProductType, model?.HasLogs ?? false,
+                            IsRowUnreadable(ProductRowKey(p.Id)));
+                    })
+                    .OrderBy(p => p.ProductName, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(p => p.ProductId)];
         }
 
         public ProductLogsResult<ProductLogsView> SetProductType(Guid productId, string typeName, InitiatorInfo initiator)

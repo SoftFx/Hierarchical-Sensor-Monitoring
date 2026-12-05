@@ -49,6 +49,9 @@
         ProductInfoViewModel => LogsUiLinks.ForProduct(Model.RootProductId),
         _ => Array.Empty<HSMServer.LogStore.LogsUiLink>(),
     };
+
+    // The product's page on the product logs administration page (#2043), for administrators only.
+    var administerLogs = Model is SensorInfoViewModel or ProductInfoViewModel && UserRoleHelper.IsProductLogsPageAllowed(user);
 }
 
 
@@ -112,7 +115,7 @@
         <div id='update_@Model.EncodedId' class='d-flex my-1 time-ago-div'>updated @Model.LastUpdateTime.GetTimeAgo()</div>
     </div>
 
-    @if (logLinks.Count > 0)
+    @if (logLinks.Count > 0 || administerLogs)
     {
         <div id="logLinks_@Model.EncodedId" class="d-flex align-items-center gap-2 my-1 small">
             <i class="fa-solid fa-scroll" title="Logs of the product"></i>
@@ -120,6 +123,11 @@
             @foreach (var link in logLinks)
             {
                 <a href="@link.Url" target="_blank" rel="noopener" title="Open the @link.Class logs of the product in VictoriaLogs">@link.Class</a>
+            }
+            @if (administerLogs)
+            {
+                <a id="administerLogs_@Model.EncodedId" class="ms-2" asp-controller="@ViewConstants.ProductLogsController" asp-action="@ViewConstants.IndexAction"
+                   asp-route-tab="products" asp-route-product="@Model.RootProductId" title="Log names, sources and hosts of the product">Administer logs</a>
             }
         </div>
     }

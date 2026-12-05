@@ -66,6 +66,20 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // === A product ===
 
+        /// <summary>Every root product with its folder, type and whether its logs are in use (the admin page's picker, #2043).</summary>
+        public ManagementReadResult<IReadOnlyList<ProductLogsListItemDto>> GetProducts(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read<IReadOnlyList<ProductLogsListItemDto>>(caller, access, () =>
+                ManagementReadResult<IReadOnlyList<ProductLogsListItemDto>>.Ok([.. _model.GetProducts().Select(p => new ProductLogsListItemDto
+                {
+                    ProductId = p.ProductId,
+                    ProductName = p.ProductName,
+                    FolderId = p.FolderId,
+                    FolderName = p.FolderId is Guid folderId && _folders.TryGetValue(folderId, out var folder) ? folder?.Name : null,
+                    ProductType = p.ProductType,
+                    LogsInUse = p.HasLogs,
+                    Unreadable = p.Unreadable,
+                })]));
+
         public ManagementReadResult<ProductLogsDto> GetProduct(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
             Read(caller, access, () => ToRead(_model.GetProduct(productId), ProductLogsDtoMapper.ToDto));
 
