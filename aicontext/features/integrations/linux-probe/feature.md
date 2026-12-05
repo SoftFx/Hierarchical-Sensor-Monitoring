@@ -627,7 +627,8 @@ Modules:
   The release helper refuses to run if built with the test-only feature `insecure-test-sinks`
   (plain HTTP to 127.0.0.1 for the tests' receiver). Tests: `tests/deletion.rs` (each condition
   alone, a writer opening during the check, a line appended during it, a reopen after the rename,
-  policy narrowing, a folder that is a link, a folder swapped during the delete, the journal), `tests/
+  policy narrowing, a folder that is a link, a folder swapped during the delete, the journal; root
+  only, see below), `tests/
   apply.rs` (fakes; a spec outside the schema never reaches the validator, group ownership, a
   narrowed policy, a source refused by the policy or by Vector leaving the shared pipeline running,
   a pipeline with no source left refused and removed), `src/prune.rs`, `tests/contract.rs` (the
@@ -646,8 +647,16 @@ Modules:
   even with its folder swapped for a link), `src/files.rs` (no file reached through a link, a
   linked folder or a linked root is surveyed, a FIFO swapped under a matched name never blocks the
   survey), `src/view.rs` (who can replace a folder, a root that is a link refused and a missing one
-  skipped, mountinfo escapes, and where mounting is allowed a view that follows no link and goes
-  away cleanly), `src/service.rs` (stale unit), `src/metrics.rs` (another uid's peer never read).
+  skipped, mountinfo escapes, and as root a view that follows no link and goes away cleanly),
+  `src/service.rs` (stale unit), `src/metrics.rs` (another uid's peer never read), `src/writers.rs`
+  (this process's descriptors through a `/proc` of its own; as root the whole `/proc`).
+  *Root-only tests* (CI runs `cargo test` as a user other than root): what needs root is
+  `#[ignore]`d with the reason — every test of `tests/deletion.rs` (the writer check reads every
+  process's `/proc/<pid>/fd` and a refused one fails the scan, so as another user a "file kept"
+  test would pass for the wrong reason), the view's mount test and the whole-`/proc` writer scan —
+  and the probe-linux job's step "Test what needs root" runs them through `sudo` with
+  `HSM_ROOT_TESTS=1` (a test that cannot mount then fails rather than skips); `build-deb.sh` runs
+  them too (`--include-ignored`, root in its container, where the mount test says it skipped).
   A systemd-as-PID-1 run of the package (by hand, not CI) confirmed Vector's uid, capabilities and
   docker group, that it reads a root 0600 file and the journal, that `hsm-vector` gets "Access
   denied" stopping a unit, the helper's write sandbox and seccomp, and that the folder and deletion

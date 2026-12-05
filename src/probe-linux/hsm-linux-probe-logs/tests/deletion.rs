@@ -2,6 +2,12 @@
 //! read positions written the way Vector writes them. Each condition is broken alone and must keep
 //! the file; with all of them holding the file goes. The real Vector writes the positions in
 //! `bundled_vector.rs` (`a_delivered_file_is_deleted_and_nothing_else`).
+//!
+//! Every test needs root: the writer check reads every process's `/proc/<pid>/fd`, and a process
+//! whose descriptors are refused fails the scan, so as another user every file would be kept and a
+//! test that expects a file kept would pass for the wrong reason. They are `#[ignore]`d for a plain
+//! `cargo test` and run as root by the probe-linux CI job's root step and by `build-deb.sh`
+//! (`--include-ignored` in its root container).
 
 #![cfg(all(target_os = "linux", feature = "helper"))]
 
@@ -272,6 +278,7 @@ impl Drop for Holder {
 }
 
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn a_delivered_old_file_is_deleted() {
     let mut host = Host::new();
     let file = host.file(&host.app("old.log"), b"first\nsecond\n", 2 * DAY);
@@ -285,6 +292,7 @@ fn a_delivered_old_file_is_deleted() {
 }
 
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn condition_1_the_read_position_must_be_the_size_in_one_source() {
     let mut host = Host::new();
     let unread = host.file(&host.app("unread.log"), b"never read\n", 2 * DAY);
@@ -315,6 +323,7 @@ fn condition_1_the_read_position_must_be_the_size_in_one_source() {
 /// Codex: a fingerprint two files share is never taken as delivered, even when the position
 /// equals the size of one of them.
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn condition_2_a_repeated_fingerprint_is_never_delivered() {
     let mut host = Host::new();
     let a = host.file(&host.app("a.log"), b"same banner\nA\n", 2 * DAY);
@@ -327,6 +336,7 @@ fn condition_2_a_repeated_fingerprint_is_never_delivered() {
 }
 
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn condition_3_a_file_younger_than_the_retention_stays() {
     let mut host = Host::new();
     let file = host.file(
@@ -349,6 +359,7 @@ fn condition_3_a_file_younger_than_the_retention_stays() {
 }
 
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn condition_4_a_writer_keeps_the_file_and_a_reader_does_not() {
     let mut host = Host::new();
     let written = host.file(&host.app("written.log"), b"held for writing\n", 2 * DAY);
@@ -365,6 +376,7 @@ fn condition_4_a_writer_keeps_the_file_and_a_reader_does_not() {
 }
 
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn condition_5_a_sink_that_acknowledges_early_blocks_deletion() {
     let mut host = Host::new();
     host.config["sinks"]["class_short"]["buffer"] = json!({"type": "disk", "max_size": 268435488});
@@ -379,6 +391,7 @@ fn condition_5_a_sink_that_acknowledges_early_blocks_deletion() {
 }
 
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn condition_6_a_line_as_long_as_the_limit_keeps_the_file() {
     let mut host = Host::new();
     let mut content = b"short first line\n".to_vec();
@@ -398,6 +411,7 @@ fn condition_6_a_line_as_long_as_the_limit_keeps_the_file() {
 }
 
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn outside_the_root_only_when_the_source_says_so() {
     let mut host = Host::new();
     let file = host.file(&host.outside.join("app.log"), b"outside\n", 2 * DAY);
@@ -414,6 +428,7 @@ fn outside_the_root_only_when_the_source_says_so() {
 
 /// Retention below the policy's minimum is raised to it, whatever the source says.
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn the_policy_minimum_retention_wins() {
     let mut host = Host::new();
     let file = host.file(
@@ -431,6 +446,7 @@ fn the_policy_minimum_retention_wins() {
 /// the security review): the helper works in the folder it opened, so a file of the same hidden
 /// name in the other folder is never touched, and the journal is empty afterwards.
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn a_folder_swapped_for_a_link_during_the_delete_sends_nothing_elsewhere() {
     let mut host = Host::new();
     let file = host.file(&host.app("old.log"), b"first\nsecond\n", 2 * DAY);
@@ -465,6 +481,7 @@ fn host_journal(app: &Path) -> PathBuf {
 /// A folder that is a link is never surveyed (Vector's view does not follow it) and never
 /// deleted in.
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn a_folder_that_is_a_link_is_never_deleted_in() {
     let mut host = Host::new();
     let real = host.dir.join("real");
@@ -485,6 +502,7 @@ fn a_folder_that_is_a_link_is_never_deleted_in() {
 }
 
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn links_are_never_deleted() {
     let mut host = Host::new();
     let target = host.file(&host.dir.join("target.txt"), b"via a link\n", 2 * DAY);
@@ -502,6 +520,7 @@ fn links_are_never_deleted() {
 }
 
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn without_a_policy_or_with_a_different_line_limit_nothing_goes() {
     let mut host = Host::new();
     let file = host.file(&host.app("old.log"), b"old\n", 2 * DAY);
@@ -514,6 +533,7 @@ fn without_a_policy_or_with_a_different_line_limit_nothing_goes() {
 }
 
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn a_doubt_of_the_survey_keeps_everything() {
     let mut host = Host::new();
     let file = host.file(&host.app("old.log"), b"old\n", 2 * DAY);
@@ -538,6 +558,7 @@ fn a_doubt_of_the_survey_keeps_everything() {
 /// A writer that opens the file between the first writer scan and the delete: the file is put
 /// back under its name, whole.
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn a_writer_that_opens_the_file_during_the_check_keeps_it() {
     let mut host = Host::new();
     let file = host.file(&host.app("reopened.log"), b"first\n", 2 * DAY);
@@ -556,6 +577,7 @@ fn a_writer_that_opens_the_file_during_the_check_keeps_it() {
 
 /// A writer that appended a line during the check: put back, the line kept.
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn a_line_written_during_the_check_keeps_the_file() {
     let mut host = Host::new();
     let file = host.file(&host.app("appended.log"), b"first\n", 2 * DAY);
@@ -572,6 +594,7 @@ fn a_line_written_during_the_check_keeps_the_file() {
 /// The re-check after the rename compares size and change time each on its own: a line appended
 /// with the change time put back, and a rewrite in place of the same length, both keep the file.
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn the_re_check_compares_size_and_change_time_separately() {
     let mut host = Host::new();
     let appended = host.file(&host.app("same-time.log"), b"first\n", 2 * DAY);
@@ -608,6 +631,7 @@ fn the_re_check_compares_size_and_change_time_separately() {
 /// against the ctime the rename itself left). The age is never taken from ctime: both files are
 /// as old as their modification time says.
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn a_rewrite_in_place_with_the_modification_time_put_back_keeps_the_file() {
     let mut host = Host::new();
     let before = host.file(&host.app("before.log"), b"header\nold body\n", 2 * DAY);
@@ -647,6 +671,7 @@ fn a_rewrite_in_place_with_the_modification_time_put_back_keeps_the_file() {
 /// Another file put in place of the hidden one, of the same size and change time, is not the
 /// file that was checked: nothing is unlinked.
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn the_re_check_compares_the_inode() {
     let mut host = Host::new();
     let file = host.file(&host.app("replaced.log"), b"checked\n", 2 * DAY);
@@ -675,6 +700,7 @@ fn the_re_check_compares_the_inode() {
 /// A writer that opens the old path after the rename creates a new file: the old one goes, the
 /// new one is untouched.
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn a_writer_reopening_the_path_after_the_rename_gets_a_new_file() {
     let mut host = Host::new();
     let file = host.file(&host.app("rotated.log"), b"old content\n", 2 * DAY);
@@ -693,6 +719,7 @@ fn a_writer_reopening_the_path_after_the_rename_gets_a_new_file() {
 /// Both at once: the old file is held and its name is taken by a new file. It cannot go back,
 /// so it stays under its hidden name and the report says where.
 #[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn a_file_that_cannot_go_back_stays_hidden_and_is_reported() {
     let mut host = Host::new();
     let file = host.file(&host.app("both.log"), b"old content\n", 2 * DAY);

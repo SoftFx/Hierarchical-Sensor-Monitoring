@@ -161,6 +161,7 @@ pub fn parse_flags(fdinfo: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
+    use std::path::PathBuf;
 
     #[test]
     fn flags_are_octal() {
@@ -178,11 +179,33 @@ mod tests {
         (metadata.dev(), metadata.ino())
     }
 
-    /// This process's own descriptors: a read one is no writer, a write or read-write one is, and
-    /// a file renamed after it was opened is still found by its inode.
-    #[test]
-    fn only_descriptors_open_for_writing_count() {
-        let dir = std::env::temp_dir().join(format!("hsm-writers-{}", std::process::id()));
+    /// A `/proc` with this process only (a link to its real entry): any user may scan it. The
+    /// whole `/proc` needs root (`CAP_SYS_PTRACE` for other users' descriptors), and a refused
+    /// process fails the scan by design.
+    fn own_proc(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("hsm-own-proc-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir");
+        let pid = std::process::id().to_string();
+        std::os::unix::fs::symlink(Path::new("/proc").join(&pid), root.join(&pid)).expect("link");
+        root
+    }
+
+    struct Opened {
+        dir: PathBuf,
+        read: FileId,
+        write: FileId,
+        both: FileId,
+        renamed: FileId,
+        _files: Vec<fs::File>,
+    }
+
+    /// A read descriptor, a write one, a read-write one, and a write one whose file was renamed
+    /// after it was opened.
+    fn open_files(name: &str) -> Opened {
+        let dir =
+            std::env::temp_dir().join(format!("hsm-writers-{name}-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let (read, write, both, renamed) = (
             dir.join("read.log"),
@@ -193,33 +216,69 @@ mod tests {
         for path in [&read, &write, &both, &renamed] {
             fs::write(path, b"line\n").expect("write");
         }
-        let _reader = fs::File::open(&read).expect("open read");
-        let _writer = OpenOptions::new()
-            .append(true)
-            .open(&write)
-            .expect("open write");
-        let _both = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&both)
-            .expect("open rw");
-        let _renamed_writer = OpenOptions::new()
-            .append(true)
-            .open(&renamed)
-            .expect("open renamed");
+        let files = vec![
+            fs::File::open(&read).expect("open read"),
+            OpenOptions::new()
+                .append(true)
+                .open(&write)
+                .expect("open write"),
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&both)
+                .expect("open rw"),
+            OpenOptions::new()
+                .append(true)
+                .open(&renamed)
+                .expect("open renamed"),
+        ];
         let renamed_id = id(&renamed);
         fs::rename(&renamed, dir.join(".renamed.hidden")).expect("rename");
+        Opened {
+            read: id(&read),
+            write: id(&write),
+            both: id(&both),
+            renamed: renamed_id,
+            dir,
+            _files: files,
+        }
+    }
 
-        let writers = scan(Path::new("/proc")).expect("scan");
-        assert!(!writers.holds(id(&read)), "a read descriptor is no writer");
-        assert!(writers.holds(id(&write)));
-        assert!(writers.holds(id(&both)));
+    fn assert_found(writers: &Writers, opened: &Opened) {
         assert!(
-            writers.holds(renamed_id),
+            !writers.holds(opened.read),
+            "a read descriptor is no writer"
+        );
+        assert!(writers.holds(opened.write));
+        assert!(writers.holds(opened.both));
+        assert!(
+            writers.holds(opened.renamed),
             "the inode is followed through a rename"
         );
         assert!(writers.descriptors > 0);
-        fs::remove_dir_all(&dir).expect("rm");
+    }
+
+    /// This process's own descriptors: a read one is no writer, a write or read-write one is, and
+    /// a file renamed after it was opened is still found by its inode.
+    #[test]
+    fn only_descriptors_open_for_writing_count() {
+        let opened = open_files("own");
+        let proc_root = own_proc("own");
+        let writers = scan(&proc_root).expect("scan");
+        assert_found(&writers, &opened);
+        fs::remove_dir_all(&proc_root).expect("rm");
+        fs::remove_dir_all(&opened.dir).expect("rm");
+    }
+
+    /// The scan the helper runs: every process of the host, which takes root (`CAP_SYS_PTRACE`
+    /// for other users' descriptors; without it the scan fails, so nothing is deleted).
+    #[test]
+    #[ignore = "needs root (other users' /proc/<pid>/fd); CI: the probe-linux job's root step"]
+    fn every_process_is_scanned_as_root() {
+        let opened = open_files("all");
+        let writers = scan(Path::new("/proc")).expect("scan");
+        assert_found(&writers, &opened);
+        fs::remove_dir_all(&opened.dir).expect("rm");
     }
 
     #[test]
@@ -245,8 +304,8 @@ mod tests {
         let error = scan_bounded(&dir, Duration::from_millis(300), &running).unwrap_err();
         assert!(error.contains("did not finish"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(5));
-        let error =
-            scan_bounded(Path::new("/proc"), Duration::from_secs(30), &running).unwrap_err();
+        let own = own_proc("hung");
+        let error = scan_bounded(&own, Duration::from_secs(30), &running).unwrap_err();
         assert!(error.contains("has not finished"), "{error}");
         // Unblock the stuck reader: open the FIFO for writing and close it.
         drop(fs::OpenOptions::new().write(true).open(&fifo).unwrap());
@@ -254,7 +313,8 @@ mod tests {
         while running.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(scan_bounded(Path::new("/proc"), Duration::from_secs(30), &running).is_ok());
+        assert!(scan_bounded(&own, Duration::from_secs(30), &running).is_ok());
         fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&own).unwrap();
     }
 }

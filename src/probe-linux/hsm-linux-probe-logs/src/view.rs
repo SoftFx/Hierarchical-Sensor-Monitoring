@@ -71,7 +71,17 @@ fn open_folder(dirfd: RawFd, name: &CStr) -> io::Result<OwnedFd> {
 
 /// Why a user other than root could replace `child` in `parent`, if one could.
 pub fn replaceable(parent: &libc::stat, child: &libc::stat) -> Option<&'static str> {
-    if parent.st_uid != 0 {
+    replaceable_trusting(parent, child, &[0])
+}
+
+/// [`replaceable`] with `trusted` standing for root: the tests add their own uid, so the rule is
+/// checked on folders a user other than root can make.
+fn replaceable_trusting(
+    parent: &libc::stat,
+    child: &libc::stat,
+    trusted: &[u32],
+) -> Option<&'static str> {
+    if !trusted.contains(&parent.st_uid) {
         return Some("the folder above it is not root's");
     }
     if parent.st_mode & 0o022 == 0 {
@@ -80,7 +90,7 @@ pub fn replaceable(parent: &libc::stat, child: &libc::stat) -> Option<&'static s
     if parent.st_mode & libc::S_ISVTX == 0 {
         return Some("the folder above it is writable by others");
     }
-    if child.st_uid != 0 {
+    if !trusted.contains(&child.st_uid) {
         return Some("it is not root's, in a sticky folder others write");
     }
     None
@@ -89,6 +99,11 @@ pub fn replaceable(parent: &libc::stat, child: &libc::stat) -> Option<&'static s
 /// Open `root` as a folder no user but root can replace (see the module): `Ok(None)` when it does
 /// not exist, `Err(why)` when it is not such a folder.
 pub fn open_root(root: &Path) -> Result<Option<OwnedFd>, String> {
+    open_root_trusting(root, &[0])
+}
+
+/// [`open_root`] with `trusted` standing for root (see [`replaceable_trusting`]).
+fn open_root_trusting(root: &Path, trusted: &[u32]) -> Result<Option<OwnedFd>, String> {
     if !is_plain_absolute(root) || root == Path::new("/") {
         return Err("not a plain absolute folder below /".into());
     }
@@ -109,7 +124,7 @@ pub fn open_root(root: &Path) -> Result<Option<OwnedFd>, String> {
         };
         let child_stat =
             fstat(child.as_raw_fd()).map_err(|error| format!("{}: {error}", walked.display()))?;
-        if let Some(why) = replaceable(&stat, &child_stat) {
+        if let Some(why) = replaceable_trusting(&stat, &child_stat, trusted) {
             return Err(format!(
                 "another user could replace {}: {why}",
                 walked.display()
@@ -360,30 +375,35 @@ mod tests {
     }
 
     /// Third review, finding 3: a root whose path is a link (an app user's `rmdir logs; ln -s
-    /// /etc logs`) or that does not exist is never opened.
+    /// /etc logs`) or that does not exist is never opened, and one in a folder of a user other
+    /// than root is refused. Runs as any user: the test's own uid stands for root where the
+    /// folders it can make are concerned.
     #[test]
     fn a_root_that_is_a_link_is_refused_and_a_missing_one_skipped() {
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let trusted = [0, me];
         let dir = scratch("roots");
         fs::create_dir_all(dir.join("real")).unwrap();
         std::os::unix::fs::symlink("/etc", dir.join("logs")).unwrap();
         std::os::unix::fs::symlink(dir.join("real"), dir.join("up")).unwrap();
-        let error = open_root(&dir.join("logs")).unwrap_err();
+        let error = open_root_trusting(&dir.join("logs"), &trusted).unwrap_err();
         assert!(error.contains("is a link"), "{error}");
-        let error = open_root(&dir.join("up/inner")).unwrap_err();
+        let error = open_root_trusting(&dir.join("up/inner"), &trusted).unwrap_err();
         assert!(error.contains("is a link"), "{error}");
-        assert!(open_root(&dir.join("missing/inner")).unwrap().is_none());
+        assert!(open_root_trusting(&dir.join("missing/inner"), &trusted)
+            .unwrap()
+            .is_none());
         assert!(open_root(Path::new("/var/../etc")).is_err());
+        assert!(open_root_trusting(&dir.join("real"), &trusted)
+            .unwrap()
+            .is_some());
         // The temp folder of a user other than root is someone else's to change.
-        let real = open_root(&dir.join("real"));
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
-            assert!(real.unwrap().is_some());
+        if me == 0 {
             std::os::unix::fs::chown(&dir, Some(65534), None).unwrap();
-            let error = open_root(&dir.join("real")).unwrap_err();
-            assert!(error.contains("not root's"), "{error}");
-        } else {
-            assert!(real.is_err());
         }
+        let error = open_root(&dir.join("real")).unwrap_err();
+        assert!(error.contains("another user could replace"), "{error}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -394,10 +414,17 @@ mod tests {
         assert_eq!(unescape("/x\\"), "/x\\");
     }
 
+    /// `HSM_ROOT_TESTS=1` (the probe-linux CI job's root step): a test that cannot do what it
+    /// needs fails instead of saying it skipped.
+    fn must_run() -> bool {
+        std::env::var_os("HSM_ROOT_TESTS").is_some_and(|value| value == "1")
+    }
+
     /// Where a mount is possible (root with CAP_SYS_ADMIN): the view binds a safe root that follows
     /// no link, leaves an unsafe one out, and is taken away without touching the root.
     #[test]
-    fn a_view_binds_safe_roots_without_links_and_goes_away_cleanly() {
+    #[ignore = "needs root with CAP_SYS_ADMIN (mount); CI: the probe-linux job's root step"]
+    fn a_view_binds_safe_roots_without_links_and_goes_away_cleanly_as_root() {
         let dir = scratch("prepare");
         let logs = dir.join("logs");
         fs::create_dir_all(logs.join("app")).unwrap();
@@ -412,12 +439,14 @@ mod tests {
         let notes = match prepare(&view_dir, ViewKind::Read, &policy) {
             Ok(notes) => notes,
             Err(error) => {
+                assert!(!must_run(), "{error}");
                 eprintln!("SKIPPED: {error}");
                 fs::remove_dir_all(&dir).unwrap();
                 return;
             }
         };
         if notes.iter().any(|note| note.contains("cannot bind")) {
+            assert!(!must_run(), "no mount here: {notes:?}");
             eprintln!("SKIPPED: no mount here: {notes:?}");
             clear(&view_dir, ViewKind::Read);
             fs::remove_dir_all(&dir).unwrap();
@@ -425,10 +454,11 @@ mod tests {
         }
         let bound = view_dir.join("read").join(logs.strip_prefix("/").unwrap());
         // Ancestors of a temp folder are root's only when the tests run as root.
-        if notes
+        let logs_bound = notes
             .iter()
-            .all(|note| !note.contains(logs.to_str().unwrap()))
-        {
+            .all(|note| !note.contains(logs.to_str().unwrap()));
+        assert!(logs_bound || !must_run(), "{notes:?}");
+        if logs_bound {
             assert_eq!(fs::read(bound.join("app/a.log")).unwrap(), b"line\n");
             let error = fs::read(bound.join("app/link.log")).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(libc::ELOOP), "{error}");
