@@ -120,39 +120,68 @@ $base = @{
 } | ConvertTo-Json -Depth 5
 [IO.File]::WriteAllText((Join-Path $config '00-smoke.json'), $base)
 
-# Why HsmVector did not start: its configuration, every folder on the way to what it reads and
-# writes, the SCM's events, and Vector's own output, run as NT SERVICE\HsmVector through a cmd.exe
-# wrapper (the SCM gives up on the wrapper after 30 s; Vector has printed by then).
+# Why HsmVector did not start. Vector in service mode drops the error of its start-up silently
+# (vector_windows.rs: a failed prepare_start returns without a status, so the SCM sees 1067), so:
+# its configuration, the ACLs on the way to what it reads and writes, the SCM's events, Vector's own
+# console output as NT SERVICE\HsmVector, and one start per suspect with that suspect removed.
 function Show-StartDiagnostics() {
     Write-Host '--- diagnostics: HsmVector did not start ---'
     foreach ($q in 'qc', 'qprivs', 'qsidtype', 'queryex') { sc.exe $q $service | Out-String | Write-Host }
     $paths = @()
     $p = Join-Path $installed 'bin\vector.exe'
     while ($p) { $paths += $p; $p = Split-Path -Parent $p }
-    $paths += @($config, (Join-Path $config '00-smoke.json'), $data)
+    $paths += @($state, $config, (Join-Path $config '00-smoke.json'), $data)
     foreach ($path in $paths) { icacls $path 2>&1 | Out-String | Write-Host }
     Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 7000, 7009, 7023, 7024, 7034, 7038, 7041; StartTime = (Get-Date).AddMinutes(-15) } -ErrorAction SilentlyContinue |
-        Format-List TimeCreated, Id, Message | Out-String | Write-Host
-    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 1, 2; StartTime = (Get-Date).AddMinutes(-15) } -ErrorAction SilentlyContinue |
-        Format-List TimeCreated, Id, ProviderName, Message | Out-String | Write-Host
+        Where-Object { $_.Message -match 'HSM Log Shipper|HsmVector' } | Format-List TimeCreated, Id, Message | Out-String | Write-Host
 
-    $console = Join-Path $data 'vector-console.log'
     $exe = Join-Path $installed 'bin\vector.exe'
-    $wrapped = "`"$env:SystemRoot\System32\cmd.exe`" /c `"`"$exe`" --config-dir `"$config`" --threads 2 > `"$console`" 2>&1`""
-    sc.exe config $service binPath= $wrapped | Out-String | Write-Host
-    sc.exe start $service | Out-String | Write-Host
-    Start-Sleep -Seconds 15
-    Write-Host "--- Vector's own output as NT SERVICE\HsmVector ($console) ---"
-    if (Test-Path $console) { Get-Content -LiteralPath $console -Raw | Write-Host } else { Write-Host '(no output file: cmd.exe could not write data\ or did not run)' }
-    Get-Process -Name vector -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-
-    Write-Host '--- the same registration as LocalSystem, for comparison ---'
     $original = "`"$exe`" --config-dir `"$config`" --watch-config --threads 2"
-    sc.exe config $service binPath= $original obj= LocalSystem | Out-String | Write-Host
-    try { Start-Service -Name $service; Start-Sleep -Seconds 3; Write-Host "as LocalSystem: $(Get-State)" }
-    catch { Write-Host "as LocalSystem it does not start either: $($_.Exception.Message)" }
-    Stop-Service -Name $service -Force -ErrorAction SilentlyContinue
+    $account = "NT SERVICE\$service"
+    function Try-Start([string] $label) {
+        try {
+            Start-Service -Name $service -ErrorAction Stop
+            Start-Sleep -Seconds 5
+            Write-Host "EXPERIMENT ${label}: $(Get-State)"
+        }
+        catch { Write-Host "EXPERIMENT ${label}: does not start ($($_.Exception.Message)); $((sc.exe queryex $service | Select-String 'WIN32_EXIT_CODE') -join '')" }
+        Stop-Service -Name $service -Force -ErrorAction SilentlyContinue
+        Get-Process -Name vector -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+    }
+
+    # Vector's console output as the account: the first vector.exe takes the SCM's control pipe (and
+    # waits there), so the second one cannot and falls back to the console, printing what fails.
+    $first = Join-Path $data 'vector-first.log'
+    $console = Join-Path $data 'vector-console.log'
+    $cmd = "`"$env:SystemRoot\System32\cmd.exe`""
+    $wrapped = "$cmd /c `"start `"`" /b `"$exe`" --version > `"$first`" 2>&1 & ping -n 4 127.0.0.1 > nul & `"$exe`" --config-dir `"$config`" --watch-config --threads 2 > `"$console`" 2>&1`""
+    sc.exe config $service binPath= $wrapped | Out-Null
+    sc.exe start $service | Out-Null
+    Start-Sleep -Seconds 20
+    foreach ($log in $first, $console) {
+        Write-Host "--- $log ---"
+        if (Test-Path $log) { Get-Content -LiteralPath $log -Raw | Write-Host } else { Write-Host '(none)' }
+    }
+    $wrapper = (Get-CimInstance Win32_Service -Filter "Name='$service'").ProcessId
+    if ($wrapper) { Stop-Process -Id $wrapper -Force -ErrorAction SilentlyContinue }
+    Get-Process -Name vector -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3
+
+    sc.exe config $service binPath= "`"$exe`" --config-dir `"$config`" --threads 2" | Out-Null
+    Try-Start 'without --watch-config'
+    sc.exe config $service binPath= $original | Out-Null
+
+    icacls $state /grant "${account}:(OI)(CI)M" | Out-Null
+    Try-Start 'with modify on the state dir'
+    icacls $state /remove:g $account | Out-Null
+
+    sc.exe privs $service 'SeChangeNotifyPrivilege/SeCreateGlobalPrivilege/SeImpersonatePrivilege/SeIncreaseWorkingSetPrivilege' | Out-Null
+    Try-Start 'with SeChangeNotify, SeCreateGlobal, SeImpersonate, SeIncreaseWorkingSet'
+    sc.exe privs $service 'SeChangeNotifyPrivilege' | Out-Null
+
+    sc.exe config $service obj= LocalSystem | Out-Null
+    Try-Start 'as LocalSystem'
 }
 
 try {
