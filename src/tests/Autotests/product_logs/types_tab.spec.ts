@@ -210,6 +210,41 @@ test.describe('Product logs page: product types', () => {
     await expect(page.locator('#plQueryLinks img')).toHaveCount(0);
   });
 
+  test('An editor is locked while its save is in flight, so the answer replaces nothing typed meanwhile', async ({ adminPage: page }) => {
+    await openType(page, 'sensors');
+
+    // The save is held until the test releases it; the answer then replaces the draft with what the server saved.
+    let release: () => void = () => {};
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const sensorsSave = (url: URL) => url.pathname === '/ProductLogs/SetProductTypeSensors';
+    await page.route(sensorsSave, async route => { await released; await route.continue(); });
+
+    await page.locator('#plSensor0_description').fill('Sent with the save');
+    await page.locator('#plSensorsSave').click();
+
+    await expect(page.locator('#plSensor0_description')).toBeDisabled();
+    await expect(page.locator('#plSensor0_name')).toBeDisabled();
+    await expect(page.locator('#plSensorsSave')).toBeDisabled();
+    await expect(page.locator('#plAddSensor')).toBeDisabled();
+    await expect(page.locator('#plSensorsCard')).toHaveAttribute('aria-busy', 'true');
+
+    release();
+    await expect(page.locator('#plSensorsResult')).toContainText('Saved');
+    await page.unroute(sensorsSave);
+
+    // Unlocked again, holding what was sent and nothing else: no edit was taken while the request was out.
+    await expect(page.locator('#plSensor0_description')).toBeEnabled();
+    await expect(page.locator('#plSensor0_description')).toHaveValue('Sent with the save');
+    await expect(page.locator('#plSensorsSave')).toBeEnabled();
+    await expect(page.locator('#plSensorsDirty')).toBeHidden();
+    await expect(page.locator('#plSensorsCard')).not.toHaveAttribute('aria-busy', 'true');
+
+    // What is typed after the answer stays in the draft.
+    await page.locator('#plSensor0_description').fill('Typed after the answer');
+    await expect(page.locator('#plSensorsDirty')).toBeVisible();
+    await expect(page.locator('#plSensor0_description')).toHaveValue('Typed after the answer');
+  });
+
   test('Markup in a rule value and a query name is shown as text', async ({ adminPage: page }) => {
     const seen = alerts(page);
 

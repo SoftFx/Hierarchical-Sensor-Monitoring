@@ -11,7 +11,7 @@
 import * as api from './api';
 import { ClassRoute, HostRules, LogSource, LogStore, MaskingRule, MaskingRules, PageData, ParsingRule, ProductQueryLinks, ProductType, SavedQuery,
     SensorDefinition, TypeQueries, TypeSensors } from './api';
-import { byId, clear, el, setText, show } from './dom';
+import { byId, clear, el, setEnabled, setText, show, whileSaving } from './dom';
 import { clearErrors, reportFailure, Scope, showBanner, showSummary, unreadableText } from './errors';
 import { hasLocalErrors, linesOf } from './fields';
 import { ListOptions } from './lists';
@@ -298,8 +298,8 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         if (anyDirty() && !window.confirm('The open type has unsaved changes. Drop them?'))
             return;
 
-        const result = await api.post<ProductType>('CreateProductType', {},
-            { name: nameInput.value.trim(), description: descriptionInput.value.trim() || null });
+        const result = await whileSaving(card, () => api.post<ProductType>('CreateProductType', {},
+            { name: nameInput.value.trim(), description: descriptionInput.value.trim() || null }));
 
         if (api.failed(result))
             return reportFailure(card, result, summary);
@@ -321,7 +321,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         const previous = type.revision;
         const token = selection;
         const value = byId<HTMLInputElement>('plTypeDescription').value.trim();
-        const result = await api.post<ProductType>('UpdateProductType', { name: type.name }, { description: value || null });
+        const result = await whileSaving(card, () => api.post<ProductType>('UpdateProductType', { name: type.name }, { description: value || null }));
 
         if (token !== selection)
             return;
@@ -343,7 +343,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
             return;
 
         const token = selection;
-        const result = await api.post<ProductType>('DeleteProductType', { name: type.name });
+        const result = await whileSaving(byId('plTypeHeaderCard'), () => api.post<ProductType>('DeleteProductType', { name: type.name }));
 
         if (token !== selection)
             return;
@@ -409,7 +409,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         else
             renderDrops(drops, rules.items.parsingRules, rulesOptions('plDrop', 'parsingRules'));
 
-        byId<HTMLButtonElement>('plAddDrop').disabled = state.raw;
+        setEnabled(byId<HTMLButtonElement>('plAddDrop'), !state.raw);
     }
 
     function storeNote(): string {
@@ -531,13 +531,13 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
 
         const token = selection;
         const base = rules.base;
-        const result = await api.post<ProductType>('SetProductTypeRules', { name: type.name }, {
+        const result = await whileSaving(rulesScope, () => api.post<ProductType>('SetProductTypeRules', { name: type.name }, {
             parsingRules: rules.items.parsingRules,
             maskingRules: rules.items.maskingRules,
             classRoutes: rules.items.classRoutes,
             defaultClass: rules.items.defaultClass,
             expectedRevision: base,
-        });
+        }));
 
         if (token !== selection)
             return;
@@ -636,8 +636,8 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
 
         const token = selection;
         const base = sources.base;
-        const result = await api.post<ProductType>('SetProductTypeSources', { name: type.name },
-            { sources: sourcesForWrite(sources.items), expectedRevision: base });
+        const result = await whileSaving(card, () => api.post<ProductType>('SetProductTypeSources', { name: type.name },
+            { sources: sourcesForWrite(sources.items), expectedRevision: base }));
 
         if (token !== selection)
             return;
@@ -720,7 +720,8 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         if (!window.confirm('The masking of all types applies to the hosts of every product. Save it?'))
             return;
 
-        const result = await api.post<MaskingRules>('SetMaskingRules', {}, { rules: globalMasking.items, expectedRevision: globalMasking.base });
+        const result = await whileSaving(card, () =>
+            api.post<MaskingRules>('SetMaskingRules', {}, { rules: globalMasking.items, expectedRevision: globalMasking.base }));
 
         if (api.failed(result)) {
             if (result.status === 409)
@@ -797,8 +798,8 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         show(outcome, true);
         setText(outcome, 'Saving: the store checks each filter first…');
 
-        const result = await api.post<TypeSensors>('SetProductTypeSensors', { name: type.name },
-            { sensors: sensorsForWrite(sensors.items), expectedRevision: sensors.base });
+        const result = await whileSaving(card, () => api.post<TypeSensors>('SetProductTypeSensors', { name: type.name },
+            { sensors: sensorsForWrite(sensors.items), expectedRevision: sensors.base }));
 
         if (token !== selection)
             return;
@@ -881,8 +882,8 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         show(outcome, true);
         setText(outcome, 'Saving: the store checks each query first…');
 
-        const result = await api.post<TypeQueries>('SetProductTypeQueries', { name: type.name },
-            { queries: queriesForWrite(queries.items), expectedRevision: queries.base });
+        const result = await whileSaving(card, () => api.post<TypeQueries>('SetProductTypeQueries', { name: type.name },
+            { queries: queriesForWrite(queries.items), expectedRevision: queries.base }));
 
         if (token !== selection)
             return;

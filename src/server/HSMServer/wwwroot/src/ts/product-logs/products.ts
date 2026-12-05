@@ -4,7 +4,7 @@
 
 import * as api from './api';
 import { ApiFail, FolderTenant, LogSource, PageData, ProductHosts, ProductListItem, ProductLogs, ProductType } from './api';
-import { button, byId, cell, clear, el, noteRow, setText, show, time } from './dom';
+import { button, byId, cell, clear, el, noteRow, setEnabled, setText, show, time, whileSaving } from './dom';
 import { clearErrors, reportFailure, showBanner, showSummary, unreadableText } from './errors';
 import { hasLocalErrors } from './fields';
 import { describe, newSource, renderSourceList, sourcesForWrite } from './sources';
@@ -273,23 +273,27 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         if (state.dirty && !window.confirm('Setting the type drops the unsaved changes of the sources. Go on?'))
             return;
 
+        const productId = state.product.productId;
         const value = byId<HTMLSelectElement>('plProductType').value;
         const token = selection;
-        const result = await api.post<ProductLogs>('SetProductType', { productId: state.product.productId }, { productType: value || null });
 
-        void refreshList();
+        await whileSaving([typeCard, sourcesCard], async () => {
+            const result = await api.post<ProductLogs>('SetProductType', { productId }, { productType: value || null });
 
-        if (token !== selection)
-            return;
+            void refreshList();
 
-        if (api.failed(result))
-            return reportFailure(typeCard, result, summary);
+            if (token !== selection)
+                return;
 
-        clearErrors(typeCard, summary);
-        setDirty(false);
+            if (api.failed(result))
+                return reportFailure(typeCard, result, summary);
 
-        if (await setProduct(result.data, token, false))
-            void loadHosts();
+            clearErrors(typeCard, summary);
+            setDirty(false);
+
+            if (await setProduct(result.data, token, false))
+                void loadHosts();
+        });
     });
 
 
@@ -304,14 +308,14 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         input.value = '';
 
         if (!folderId) {
-            input.disabled = true;
-            saveButton.disabled = true;
+            setEnabled(input, false);
+            setEnabled(saveButton, false);
             setText(note, `The product is in no folder: its lines go to ${state.product?.tenant ?? 'the default tenant'}.`);
             return;
         }
 
-        input.disabled = false;
-        saveButton.disabled = false;
+        setEnabled(input, true);
+        setEnabled(saveButton, true);
 
         const token = selection;
         const result = await api.get<FolderTenant>('FolderTenant', { folderId });
@@ -339,16 +343,19 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
 
         const tenant = byId<HTMLInputElement>('plFolderTenant').value.trim();
         const token = selection;
-        const result = await api.post<FolderTenant>('SetFolderTenant', { folderId }, { tenant: tenant || null });
 
-        if (token !== selection)
-            return;
+        await whileSaving(typeCard, async () => {
+            const result = await api.post<FolderTenant>('SetFolderTenant', { folderId }, { tenant: tenant || null });
 
-        if (api.failed(result))
-            return reportFailure(typeCard, result, summary);
+            if (token !== selection)
+                return;
 
-        clearErrors(typeCard, summary);
-        await loadProduct(true);
+            if (api.failed(result))
+                return reportFailure(typeCard, result, summary);
+
+            clearErrors(typeCard, summary);
+            await loadProduct(true);
+        });
     });
 
 
@@ -407,8 +414,9 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         const nameInput = byId<HTMLInputElement>('plNewName');
         const tenantInput = byId<HTMLInputElement>('plNewNameTenant');
         const token = selection;
-        const result = await api.post<ProductLogs>('AddLogName', { productId: state.product.productId },
-            { name: nameInput.value.trim(), tenant: tenantInput.value.trim() || null });
+        const productId = state.product.productId;
+        const result = await whileSaving(namesCard, () => api.post<ProductLogs>('AddLogName', { productId },
+            { name: nameInput.value.trim(), tenant: tenantInput.value.trim() || null }));
 
         void refreshList();
 
@@ -497,37 +505,42 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         if (hasLocalErrors(sourcesCard))
             return showSummary(summary, 'Correct the marked fields first: they are not in the draft.', []);
 
+        const productId = state.product.productId;
         const sources = sourcesForWrite(state.draft);
         const token = selection;
-        const result = await api.post<ProductLogs>('SetProductSources', { productId: state.product.productId }, {
-            sources,
-            disabledTypeSourceIds: [...state.disabled],
-            expectedRevision: state.baseRevision,
-            expectedTypeRevision: state.baseTypeRevision,
-        });
 
-        if (token !== selection) {
-            void refreshList();
-            return;
-        }
+        // The answer replaces the draft once setProduct has read the type: the lock lasts until then.
+        await whileSaving([typeCard, sourcesCard], async () => {
+            const result = await api.post<ProductLogs>('SetProductSources', { productId }, {
+                sources,
+                disabledTypeSourceIds: [...state.disabled],
+                expectedRevision: state.baseRevision,
+                expectedTypeRevision: state.baseTypeRevision,
+            });
 
-        if (api.failed(result)) {
-            if (result.status === 409) {
-                clearErrors(sourcesCard, summary);
-                setText(byId('plSourcesConflictText'), `Changed by someone else: ${result.message} Your draft is kept below.`);
-                show(byId('plSourcesConflict'), true);
+            if (token !== selection) {
+                void refreshList();
                 return;
             }
 
-            return reportFailure(sourcesCard, result, summary);
-        }
+            if (api.failed(result)) {
+                if (result.status === 409) {
+                    clearErrors(sourcesCard, summary);
+                    setText(byId('plSourcesConflictText'), `Changed by someone else: ${result.message} Your draft is kept below.`);
+                    show(byId('plSourcesConflict'), true);
+                    return;
+                }
 
-        clearErrors(sourcesCard, summary);
-        setDirty(false);
-        void refreshList();
+                return reportFailure(sourcesCard, result, summary);
+            }
 
-        if (await setProduct(result.data, token, false))
-            void loadHosts();
+            clearErrors(sourcesCard, summary);
+            setDirty(false);
+            void refreshList();
+
+            if (await setProduct(result.data, token, false))
+                void loadHosts();
+        });
     });
 
     byId('plSourcesReload').addEventListener('click', async () => {
