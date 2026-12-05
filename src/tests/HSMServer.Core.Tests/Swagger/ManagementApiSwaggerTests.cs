@@ -447,6 +447,9 @@ namespace HSMServer.Core.Tests.Swagger
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogSensors))] = [401, 403, 404, 500, 503],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogProductTypeSensors))] = [401, 403, 404, 500, 503],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeSensors))] = [400, 401, 403, 404, 409, 422, 500],
+            // The saved queries of a product type (#2043).
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogProductTypeQueries))] = [401, 403, 404, 500, 503],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeQueries))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetFolderLogTenant))] = [401, 403, 404, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetFolderLogTenant))] = [400, 401, 403, 404, 409, 422, 500],
 

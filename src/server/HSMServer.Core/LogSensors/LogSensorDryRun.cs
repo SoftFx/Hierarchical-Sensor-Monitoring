@@ -10,8 +10,9 @@ using NLog;
 namespace HSMServer.Core.LogSensors
 {
     /// <summary>
-    /// What the store's check of the log-based sensors found: the queries it refused (keyed <c>sensors[i].filter</c>), and the
-    /// names of the sensors it could not check (the store away, busy or slow, or past the check's deadline), saved unchecked.
+    /// What the store's check of the log-based sensors (or the saved queries) found: the queries it refused (keyed
+    /// <c>sensors[i].filter</c>, or <c>queries[i].query</c>), and the names of those it could not check (the store away, busy
+    /// or slow, or past the check's deadline), saved unchecked.
     /// </summary>
     public sealed record LogSensorDryRunResult(IDictionary<string, string[]> Refused, IReadOnlyList<string> Unchecked);
 
@@ -23,7 +24,8 @@ namespace HSMServer.Core.LogSensors
     /// <see cref="Deadline"/>, so a slow store holds the save for that long at most. A query the store refuses (400: a filter
     /// it cannot parse, a field it cannot take a statistic of) makes the save a 422 under <c>sensors[i].filter</c>. Any other
     /// failure, or no answer by the deadline, does not block the save: the sensor is saved unchecked, the answer names it, and
-    /// its runs report the store's answer then.
+    /// its runs report the store's answer then. The saved queries of a type (#2043) take the same check
+    /// (<see cref="CheckQueriesAsync"/>).
     /// </summary>
     public sealed class LogSensorDryRun
     {
@@ -56,9 +58,31 @@ namespace HSMServer.Core.LogSensors
 
 
         /// <summary>The refused queries and the sensors not checked; both empty when every query was accepted.</summary>
-        public async Task<LogSensorDryRunResult> CheckAsync(IReadOnlyList<LogSensorDefinition> definitions, CancellationToken token)
+        public Task<LogSensorDryRunResult> CheckAsync(IReadOnlyList<LogSensorDefinition> definitions, CancellationToken token) =>
+            RunAsync(definitions, d => d.Name, (target, d, from, to) => LogSensorQueries.Definition(target.NameField, d, from, to),
+                     i => $"sensors[{i}].filter", "The log store refused the query of this sensor: ", "log-based sensor", "Sensors from logs", token);
+
+        /// <summary>
+        /// The same check of the saved queries of a type (#2043), under the same scope, window, parallel limit and deadline:
+        /// each query is sent as written with one row at most (<see cref="SavedQueryProbe"/>); a query the store refuses is
+        /// keyed <c>queries[i].query</c>, and the names of those it could not check are in <c>Unchecked</c>.
+        /// </summary>
+        public Task<LogSensorDryRunResult> CheckQueriesAsync(IReadOnlyList<HSMServer.Core.ProductLogs.LogSavedQuery> queries, CancellationToken token) =>
+            RunAsync(queries, q => q.Name, (_, q, _, _) => SavedQueryProbe(q.Query),
+                     i => $"queries[{i}].query", "The log store refused this query: ", "saved query", "Product logs", token);
+
+        /// <summary>
+        /// A saved query as the check sends it: as written, then <c>| limit 1</c> on a line of its own (a comment on the
+        /// query's last line ends there), so that even a query that returns lines returns one at most; the scope reads none.
+        /// </summary>
+        public static string SavedQueryProbe(string query) => query + "\n| limit 1";
+
+
+        private async Task<LogSensorDryRunResult> RunAsync<T>(IReadOnlyList<T> items, Func<T, string> nameOf,
+            Func<LogStoreTarget, T, DateTime, DateTime, string> queryOf, Func<int, string> keyOf, string refusedPrefix, string what,
+            string logPrefix, CancellationToken token) where T : class
         {
-            if (!_options.IsOn || _client is null || _options.Targets.Count == 0 || definitions is null)
+            if (!_options.IsOn || _client is null || _options.Targets.Count == 0 || items is null)
                 return new LogSensorDryRunResult(new Dictionary<string, string[]>(), []);
 
             var target = _options.Targets[0];
@@ -76,7 +100,7 @@ namespace HSMServer.Core.LogSensors
             deadline.CancelAfter(Deadline);
             var slots = new SemaphoreSlim(Parallel);
 
-            async Task CheckOneAsync(int i, LogSensorDefinition definition)
+            async Task CheckOneAsync(int i, T item)
             {
                 try
                 {
@@ -84,7 +108,7 @@ namespace HSMServer.Core.LogSensors
 
                     try
                     {
-                        var answer = await _client.QueryAsync(target, LogSensorQueries.Definition(target.NameField, definition, from, to),
+                        var answer = await _client.QueryAsync(target, queryOf(target, item, from, to),
                                                               scope with { Start = from, End = to }, 1, Timeout, deadline.Token);
 
                         if (answer.Status == LogStoreCallStatus.Refused)
@@ -92,7 +116,7 @@ namespace HSMServer.Core.LogSensors
                         else if (answer.IsOk)
                             answered[i] = null;
                         else
-                            _logger.Warn($"Sensors from logs: the log-based sensor '{definition.Name}' could not be checked ({answer.Status}: {answer.Message}); it is saved unchecked");
+                            _logger.Warn($"{logPrefix}: the {what} '{nameOf(item)}' could not be checked ({answer.Status}: {answer.Message}); it is saved unchecked");
                     }
                     finally
                     {
@@ -103,15 +127,15 @@ namespace HSMServer.Core.LogSensors
                 {
                     // Never thrown out of a check: one past the deadline is not awaited.
                     if (ex is not OperationCanceledException)
-                        _logger.Warn(ex, $"Sensors from logs: the check of the log-based sensor '{definition.Name}' failed; it is saved unchecked");
+                        _logger.Warn(ex, $"{logPrefix}: the check of the {what} '{nameOf(item)}' failed; it is saved unchecked");
                 }
             }
 
             var checks = new List<Task>();
 
-            for (var i = 0; i < definitions.Count; i++)
-                if (definitions[i] is { } definition)
-                    checks.Add(CheckOneAsync(i, definition));
+            for (var i = 0; i < items.Count; i++)
+                if (items[i] is { } item)
+                    checks.Add(CheckOneAsync(i, item));
 
             // The deadline holds even for a client that does not stop when asked to.
             var all = Task.WhenAll(checks);
@@ -126,19 +150,19 @@ namespace HSMServer.Core.LogSensors
             var refused = new Dictionary<string, string[]>(StringComparer.Ordinal);
             var notChecked = new List<string>();
 
-            for (var i = 0; i < definitions.Count; i++)
+            for (var i = 0; i < items.Count; i++)
             {
-                if (definitions[i] is not { } definition)
+                if (items[i] is not { } item)
                     continue;
 
                 if (!snapshot.TryGetValue(i, out var message))
-                    notChecked.Add(definition.Name);
+                    notChecked.Add(nameOf(item));
                 else if (message is not null)
-                    refused[$"sensors[{i}].filter"] = [$"The log store refused the query of this sensor: {message}"];
+                    refused[keyOf(i)] = [refusedPrefix + message];
             }
 
             if (!all.IsCompleted)
-                _logger.Warn($"Sensors from logs: the store did not answer the check of {notChecked.Count} log-based sensors within {Deadline.TotalSeconds:0} s; they are saved unchecked");
+                _logger.Warn($"{logPrefix}: the store did not answer the check of {notChecked.Count} {what}s within {Deadline.TotalSeconds:0} s; they are saved unchecked");
 
             return new LogSensorDryRunResult(refused, notChecked);
         }

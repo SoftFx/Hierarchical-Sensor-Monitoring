@@ -98,7 +98,9 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
         private ProductLogCatalogDto Build(ProductLogsView view, LogStreamInventory.Snapshot observed)
         {
             LogProductType type = null;
+            LogTypeQueries queries = null;
             var typeUnreadable = false;
+            var queriesUnreadable = false;
 
             if (view.Model.ProductType is { } name)
             {
@@ -106,9 +108,15 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
 
                 type = found.Success ? found.Value : null;
                 typeUnreadable = !found.Success;
+
+                // The saved queries of the type (#2043): their own row may be the one that cannot be read.
+                var saved = _model.GetTypeQueries(name);
+
+                queries = saved.Success ? saved.Value : null;
+                queriesUnreadable = _model.IsRowUnreadable(ProductLogsService.TypeQueriesRowKey(name));
             }
 
-            return LogCatalogBuilder.Build(view, type, typeUnreadable, _store, _addresses, observed);
+            return LogCatalogBuilder.Build(view, type, typeUnreadable, _store, _addresses, observed, queries, queriesUnreadable);
         }
     }
 }

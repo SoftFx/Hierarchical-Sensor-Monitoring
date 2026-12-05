@@ -13,6 +13,8 @@ Product logs are administered through `ProductLogsAdministrationService` (`aicon
 2. **`expectedRevision` on every whole-list write**, so two administrators editing the same list do not overwrite each other: the page keeps the draft on a 409.
 3. **A read of the store's setup** (`GET /api/v1/logs/store`, `get_log_store`), so the page can show the storage classes, their retention and disk cap without reading the settings file.
 
+Step 8.2 added the saved queries of a product type (`GET`/`PUT /api/v1/logProductTypes/{name}/queries`, `get_log_product_type_queries` / `set_log_product_type_queries`), on the same seam, with `expectedRevision`, the store's dry run and the journal of the log-based sensors; the log catalog gives them to readers. Their rules are in `aicontext/features/server/product-logs/feature.md` ("Saved queries").
+
 Step 8.3 added the page itself: one page with six tabs (Products, Names, Product types, Store, Hosts, Deletion). Products and Names work; the other four say they are coming.
 
 ### The Products tab
@@ -52,7 +54,7 @@ Step 8.3 added the page itself: one page with six tabs (Products, Names, Product
 - **The page answers the REST envelopes.** Each action is one service call rendered by `ToActionResult`, so its 403, 404, 409, 422 and 503 carry the same `error`, `message` and `details` keys as `/api/v1` (rule 4: no logic in the controller).
 - **Data from outside is text.** Log names, store names (any holder of a write login can write any name), source paths and descriptions reach the page as JSON only: the initial data is a `<script type="application/json">` block serialized by System.Text.Json with its default encoder (`<` and `>` are `\u003C` and `\u003E`), and the scripts render with `textContent`, text nodes and `setAttribute` (`dom.ts` refuses `on*`, `style` and non-relative URLs). Links are relative paths with `encodeURIComponent`; there is no iframe.
 - **The journal names the person.** Writes through the cookie seam are journaled with the web user's name, the way token writes name the token's owner (`ChangeSetRecorder.InitiatorOf` reads both).
-- **A stale revision changes nothing.** The whole-list writes are a type's rules, sources and log-based sensors, a product's sources, and the masking rules of all types. `ProductLogsService` compares `expectedRevision` with the stored revision under its lock. A difference is the 409 the type's rules already answered ("changed meanwhile … read it again"). Absent means no check.
+- **A stale revision changes nothing.** The whole-list writes are a type's rules, sources, log-based sensors and saved queries, a product's sources, and the masking rules of all types. `ProductLogsService` compares `expectedRevision` with the stored revision under its lock. A difference is the 409 the type's rules already answered ("changed meanwhile … read it again"). Absent means no check.
   - The revisions are those the reads already return. A product's is the revision of its whole log model: a change of its type or names also makes a sources draft stale.
   - A product's sources also take `expectedTypeRevision`: its `disabledTypeSourceIds` name sources of its type, and a change of the type (its sources, rules or description) advances only the type's revision. `GET products/{id}/logs` returns `productTypeRevision` for the page to echo back. A product without a type refuses any value (409); absent means no check.
 - **The store read never carries an address, a login, a user part or a secret.** `LogStoreDtoMapper` builds the answer field by field from `LogStoreOptions`; a target's addresses and logins have no field to land in. `deletionAvailable` is false until deletion by filter (step 8.7).
@@ -64,6 +66,7 @@ Step 8.3 added the page itself: one page with six tabs (Products, Names, Product
 | `IProductLogsAccess`, `TokenProductLogsAccess`, `CookieAdminAccess` | `src/server/HSMServer/Model/ManagementApi/ProductLogs/ProductLogsAccess.cs` | The seam; the twins are internal, for the page's controller in the same assembly |
 | `expectedRevision?` on `SetProductLogSourcesRequestDto`, `SetLogProductTypeSourcesRequestDto`, `SetLogMaskingRulesRequestDto` | `ProductLogsDtos.cs`; MCP `set_product_log_sources`, `set_log_product_type_sources`, `set_log_masking_rules` | Optional and additive; joins the existing ones on the type's rules and sensors |
 | `expectedTypeRevision?` on `SetProductLogSourcesRequestDto`; `productTypeRevision` on `ProductLogsDto` | `ProductLogsDtos.cs`; MCP `set_product_log_sources`, `get_product_logs` | Optional and additive: the type's revision the disabled ids were chosen against |
+| `GET` / `PUT /api/v1/logProductTypes/{name}/queries`, MCP `get_log_product_type_queries` / `set_log_product_type_queries` | `ProductLogsApiController`, `ProductLogsMcpTools`, `LogSavedQueriesDtos.cs` | Step 8.2: the type's saved queries, `{queries, expectedRevision?}`; 422 by item and for a query the store refuses, `unchecked` for those it could not check in time, 409 for a stale revision, 503/409 for an unreadable row |
 | `GET /api/v1/logs/store`, MCP `get_log_store` | `ProductLogsApiController.GetLogStore`, `ProductLogsMcpTools.GetLogStore`, `LogStoreDtos.cs` | Read rights. `{mode, readPath, defaultClass, classes[{name, retentionDays, maxDisk, nameField, streamFields, tenants[{tenant, streamFields}], deletionAvailable}]}` |
 | `GET /ProductLogs?tab=&product=` | `ProductLogsController.Index`, `Views/ProductLogs/Index.cshtml`, `ProductLogsPageViewModel` | The page; `tab` is one of `products`, `names`, `types`, `store`, `hosts`, `deletion` (anything else opens `products`); `product` selects a root product (an unknown id selects nothing) |
 | Page reads (GET): `Products`, `Product?productId`, `Hosts?productId`, `ProductTypes`, `ProductType?name`, `FolderTenant?folderId`, `Names?orphaned`, `StoreNames` | `ProductLogsController` | Cookie and administrator; the DTOs of `/api/v1`. `Products` answers `ProductLogsListItemDto[]` `{productId, productName, folderId, folderName, productType, logsInUse, unreadable}` |
@@ -117,13 +120,14 @@ The matrix is in `tests.md` next to this file. In `src/tests/HSMServer.Core.Test
   - A stale `expectedRevision` on each whole-list write is the rules' 409 and changes nothing; a matching one saves; an absent one is not checked. The MCP twins take it.
   - A product's disabled type sources saved after its type's sources changed (`expectedTypeRevision`) are the same 409; matching revisions save; an `expectedTypeRevision` for a product without a type is 409. The MCP twin takes it.
   - `logs/store` off, bundled and existing, never with an address, login or secret. Its MCP twin. `AddApplicationServices` gives the service the store's options and read path.
+  - The saved queries of a type (step 8.2) are in both authorization tables and take the seam; their own tests are listed in `aicontext/features/server/product-logs/tests.md`.
 - `LogStore/LogStoreConfigTests.cs`: the disk cap.
-- `Swagger/ManagementApiSwaggerTests.cs`: the status codes of `logs/store`.
+- `Swagger/ManagementApiSwaggerTests.cs`: the status codes of `logs/store` and of the saved queries.
+- `Mcp/HsmMcpServerRegistrationTests.cs`, `Mcp/HsmMcpWireTests.cs`: the tool count (78) and names.
 - `Controllers/ProductLogsControllerTests.cs` and `Views/EncodedOutputViewTests.cs`: the page (see `tests.md`).
 
 ## Known Issues / Limitations
 
-- The Product types, Store, Hosts and Deletion tabs are placeholders: rules preview, saved queries, volumes, hosts across products and deletion by filter are later steps.
+- The Product types, Store, Hosts and Deletion tabs are placeholders: rules preview, the saved-query editor, volumes, hosts across products and deletion by filter are later steps (the saved queries have their backend, step 8.2).
 - `GetProducts` (the picker) has no REST route or MCP tool.
-
 - A product's revision covers its whole log model, so a sources draft is refused after a change of the product's names or type too. The page then reads the product again.

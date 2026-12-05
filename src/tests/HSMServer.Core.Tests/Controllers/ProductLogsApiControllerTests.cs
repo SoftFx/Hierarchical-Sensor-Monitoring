@@ -1025,6 +1025,185 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
 
+        // === Saved queries of a type (#2043) ===
+
+        [Fact]
+        public async Task TypeQueries_AreSetAndGiven_JournaledUnderTheType_AndTheTypeRevisionStays()
+        {
+            var (_, type) = await WorldAsync();
+            var typeRevision = _model.GetProductType(type).Value.Revision;
+
+            Assert.Equal(0, Assert.IsType<LogTypeQueriesDto>(BodyOf(Controller().GetLogProductTypeQueries(type))).Revision);
+
+            var set = await Controller().SetLogProductTypeQueries(type, new SetLogProductTypeQueriesRequestDto
+            {
+                Queries =
+                [
+                    SavedQuery("Errors"),
+                    new LogSavedQueryDto { Id = "fills", Name = "Order fills", Description = "Fills by venue", Language = "LogsQL", Query = "msg:\"order filled\" | stats by (venue) count()" },
+                ],
+                ExpectedRevision = 0,
+            }, default);
+
+            Assert.Equal(200, StatusOf(set));
+            var dto = Assert.IsType<LogTypeQueriesDto>(BodyOf(set));
+            Assert.Equal((type, 1L), (dto.ProductType, dto.Revision));
+            Assert.Equal(["query-1", "fills"], dto.Queries.Select(q => q.Id));
+            Assert.All(dto.Queries, q => Assert.Equal("logsql", q.Language));
+            Assert.Equal("Fills by venue", dto.Queries[1].Description);
+            Assert.Null(dto.Unchecked);
+
+            Assert.Equal(System.Text.Json.JsonSerializer.Serialize(dto),
+                System.Text.Json.JsonSerializer.Serialize(Assert.IsType<LogTypeQueriesDto>(BodyOf(Controller().GetLogProductTypeQueries(type)))));
+            Assert.Equal(typeRevision, _model.GetProductType(type).Value.Revision);
+
+            var record = Assert.Single(_records);
+            Assert.Equal($"product type {type}", record.Path);
+            Assert.Equal("Saved queries", record.PropertyName);
+            Assert.Contains("Order fills", record.NewValue);
+            Assert.Equal(InitiatorInfo.AsUser("admin").ToString(), record.Initiator);
+
+            var stale = await Controller().SetLogProductTypeQueries(type, new SetLogProductTypeQueriesRequestDto { Queries = [], ExpectedRevision = 0 }, default);
+            Assert.Equal(409, StatusOf(stale));
+            Assert.Contains("changed meanwhile", ErrorOf(stale).Message);
+            Assert.Equal(2, _model.GetTypeQueries(type).Value.Queries.Count);
+
+            Assert.Empty(Assert.IsType<LogTypeQueriesDto>(BodyOf(await Controller().SetLogProductTypeQueries(type,
+                new SetLogProductTypeQueriesRequestDto { Queries = [], ExpectedRevision = 1 }, default))).Queries);
+        }
+
+        [Fact]
+        public async Task TypeQueriesThatDoNotCheck_Are422_UnderTheKeyOfTheirItem_BeforeTheStoreIsAsked()
+        {
+            var (_, type) = await WorldAsync();
+            var queries = new List<string>();
+
+            async Task<ManagementApiErrorDto> RefusedAsync(params LogSavedQueryDto[] items)
+            {
+                var result = await Controller(dryRun: DryRun(LogStoreCallStatus.Ok, queries))
+                    .SetLogProductTypeQueries(type, new SetLogProductTypeQueriesRequestDto { Queries = items }, default);
+                Assert.Equal(422, StatusOf(result));
+                return ErrorOf(result);
+            }
+
+            Assert.Contains("queries[1].name", (await RefusedAsync(SavedQuery("Errors"), SavedQuery("errors"))).Details.Keys);
+            Assert.Contains("queries[0].name", (await RefusedAsync(SavedQuery("a/b"))).Details.Keys);
+            Assert.Contains("queries[0].query", (await RefusedAsync(SavedQuery("A", "x:SECRET[store.short_password]"))).Details.Keys);
+            Assert.Contains("queries[0].query", (await RefusedAsync(SavedQuery("A", new string('x', 4097)))).Details.Keys);
+            Assert.Contains("queries[0].language", (await RefusedAsync(SavedQuery("A") with { Language = "promql" })).Details.Keys);
+            Assert.Contains("queries", (await RefusedAsync([.. Enumerable.Range(0, 51).Select(i => SavedQuery($"Q{i}"))])).Details.Keys);
+            Assert.Empty(queries);
+
+            Assert.Equal(404, StatusOf(await Controller().SetLogProductTypeQueries(UniqueType(), new SetLogProductTypeQueriesRequestDto { Queries = [] }, default)));
+            Assert.Equal(404, StatusOf(Controller().GetLogProductTypeQueries(UniqueType())));
+
+            Assert.Equal(0, _model.GetTypeQueries(type).Value.Revision);
+            Assert.Empty(_records);
+        }
+
+        [Fact]
+        public async Task AQueryTheStoreRefuses_Is422UnderItsQuery_AndAStoreThatCannotBeAsked_DoesNotBlockTheSave()
+        {
+            var (_, type) = await WorldAsync();
+            var queries = new List<string>();
+            var request = new SetLogProductTypeQueriesRequestDto { Queries = [SavedQuery("Errors"), SavedQuery("Slow", "latency:>500 # slow ones")] };
+
+            var refused = await Controller(dryRun: DryRun(LogStoreCallStatus.Refused, queries)).SetLogProductTypeQueries(type, request, default);
+
+            Assert.Equal(422, StatusOf(refused));
+            Assert.Equal(["queries[0].query", "queries[1].query"], ErrorOf(refused).Details.Keys.Order());
+            Assert.Contains("cannot parse", string.Join(" ", (string[])ErrorOf(refused).Details["queries[0].query"]));
+            Assert.Equal(0, _model.GetTypeQueries(type).Value.Revision);
+
+            // Each query as written, then one row at most on a line of its own (past a trailing comment).
+            Assert.Equal(["latency:>500 # slow ones\n| limit 1", "level:error | stats count()\n| limit 1"], queries.Order(StringComparer.Ordinal));
+
+            Assert.Equal(200, StatusOf(await Controller(dryRun: DryRun(LogStoreCallStatus.Unreachable)).SetLogProductTypeQueries(type, request, default)));
+            Assert.Equal(200, StatusOf(await Controller(dryRun: DryRun(LogStoreCallStatus.Busy)).SetLogProductTypeQueries(type,
+                request with { Queries = [SavedQuery("Errors")] }, default)));
+            Assert.Equal(200, StatusOf(await Controller(dryRun: DryRun(LogStoreCallStatus.Ok)).SetLogProductTypeQueries(type, request, default)));
+            Assert.Equal(3, _model.GetTypeQueries(type).Value.Revision);
+        }
+
+        [Fact]
+        public async Task ASlowStore_HoldsTheSaveOfQueriesForTheCheckDeadlineAtMost_AndTheAnswerNamesTheQueriesSavedUnchecked()
+        {
+            var (_, type) = await WorldAsync();
+            var scopes = new ConcurrentQueue<LogStoreScope>();
+
+            // The store answers "fast" at once; every other query in 2 s, whatever the token says.
+            var client = new Mock<ILogStoreClient>();
+            client.Setup(c => c.QueryAsync(It.IsAny<LogStoreTarget>(), It.IsAny<string>(), It.IsAny<LogStoreScope>(), It.IsAny<int>(),
+                                           It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+                  .Returns<LogStoreTarget, string, LogStoreScope, int, TimeSpan, CancellationToken>(async (_, query, scope, rows, _, _) =>
+                  {
+                      Assert.Equal(1, rows);
+                      scopes.Enqueue(scope);
+
+                      if (!query.StartsWith("fast"))
+                          await Task.Delay(TimeSpan.FromSeconds(2));
+
+                      return LogStoreResult<LogStoreRows>.Ok(new LogStoreRows([], false));
+                  });
+
+            var dryRun = new HSMServer.Core.LogSensors.LogSensorDryRun(BundledOptions(), client.Object, deadline: TimeSpan.FromMilliseconds(500));
+            var items = new[] { SavedQuery("Fast", "fast") }.Concat(Enumerable.Range(0, 49).Select(i => SavedQuery($"Slow {i:00}"))).ToList();
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var saved = await Controller(dryRun: dryRun).SetLogProductTypeQueries(type, new SetLogProductTypeQueriesRequestDto { Queries = items }, default);
+            watch.Stop();
+
+            Assert.Equal(200, StatusOf(saved));
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"{watch.Elapsed}");
+            Assert.Equal(items.Skip(1).Select(q => q.Name), Assert.IsType<LogTypeQueriesDto>(BodyOf(saved)).Unchecked);
+            Assert.Equal(1, _model.GetTypeQueries(type).Value.Revision);
+
+            // At most four at a time, each scoped to a name no product has, over one minute.
+            Assert.InRange(scopes.Count, 1, HSMServer.Core.LogSensors.LogSensorDryRun.Parallel + 1);
+            Assert.All(scopes, s => Assert.Contains(HSMServer.Core.LogSensors.LogSensorDryRun.NoProductName, s.ExtraStreamFilters ?? s.ExtraFilters));
+            Assert.All(scopes, s => Assert.Equal(TimeSpan.FromMinutes(1), (s.End - s.Start).GetValueOrDefault()));
+        }
+
+        [Fact]
+        public async Task UnreadableTypeQueries_AreA503ToRead_AndA409ToWrite_NamingTheRow()
+        {
+            var (_, type) = await WorldAsync();
+            Assert.Equal(200, StatusOf(await Controller().SetLogProductTypeQueries(type, new SetLogProductTypeQueriesRequestDto { Queries = [SavedQuery("Errors")] }, default)));
+            var key = ProductLogsService.TypeQueriesRowKey(type);
+
+            var database = new Infrastructure.FailingDatabaseCore(_databaseCoreManager.DatabaseCore, _ => false);
+            database.UnreadableProductLogsKeys.Add(key);
+            using var model = new ProductLogsService(database, _valuesCache, _journal.Object, new UnconfiguredLogStore());
+            _records.Clear();
+
+            var read = Controller(model).GetLogProductTypeQueries(type);
+            Assert.Equal(503, StatusOf(read));
+            Assert.Contains(key, ErrorOf(read).Message);
+
+            var write = await Controller(model).SetLogProductTypeQueries(type, new SetLogProductTypeQueriesRequestDto { Queries = [] }, default);
+            Assert.Equal(409, StatusOf(write));
+            Assert.Contains(key, ErrorOf(write).Message);
+
+            Assert.Empty(_records);
+            Assert.Single(_databaseCoreManager.DatabaseCore.GetAllLogTypeQueries().Rows, r => r.TypeName == type);
+        }
+
+        [Fact]
+        public async Task TheTypeQueriesMcpTools_RenderTheSameService()
+        {
+            var (_, type) = await WorldAsync();
+            var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
+
+            var set = await tools.SetLogProductTypeQueries(type, [SavedQuery("Errors")], expectedRevision: 0);
+            Assert.Equal(("Errors", "logsql"), (Assert.Single(set.Queries).Name, set.Queries[0].Language));
+            Assert.Equal(1, tools.GetLogProductTypeQueries(type).Revision);
+
+            await Assert.ThrowsAsync<McpException>(() => tools.SetLogProductTypeQueries(type, [SavedQuery("Errors")], expectedRevision: 0));
+            await Assert.ThrowsAsync<McpException>(() => tools.SetLogProductTypeQueries(type, [SavedQuery("a/b")]));
+            Assert.Throws<McpException>(() => tools.GetLogProductTypeQueries(UniqueType()));
+        }
+
+
         // === The registrations ===
 
         // The surface resolves from the server's own registrations, with no log store configured: the model, the
@@ -1208,6 +1387,7 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.GetLogProductType), false, c => c.GetLogProductType(type)),
             new(nameof(ProductLogsApiController.GetFolderLogTenant), false, c => c.GetFolderLogTenant(_folderId)),
             new(nameof(ProductLogsApiController.GetLogProductTypeSensors), false, c => c.GetLogProductTypeSensors(type)),
+            new(nameof(ProductLogsApiController.GetLogProductTypeQueries), false, c => c.GetLogProductTypeQueries(type)),
 
             new(nameof(ProductLogsApiController.SetProductLogType), true, c => c.SetProductLogType(product, new SetProductLogTypeRequestDto { ProductType = type })),
             new(nameof(ProductLogsApiController.AddLogName), true, c => c.AddLogName(product, new AddLogNameRequestDto { Name = $"legacy_{Guid.NewGuid():N}" })),
@@ -1224,6 +1404,10 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.SetLogProductTypeSensors), true, c => c.SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto
             {
                 Sensors = [CountSensor("Errors")],
+            }, default).GetAwaiter().GetResult()),
+            new(nameof(ProductLogsApiController.SetLogProductTypeQueries), true, c => c.SetLogProductTypeQueries(type, new SetLogProductTypeQueriesRequestDto
+            {
+                Queries = [SavedQuery("Errors")],
             }, default).GetAwaiter().GetResult()),
         ];
 
@@ -1249,6 +1433,7 @@ namespace HSMServer.Core.Tests.Controllers
                 new(nameof(ProductLogsAdministrationService.GetProductType), false, () => service.GetProductType(type, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetFolderTenant), false, () => service.GetFolderTenant(_folderId, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductTypeSensors), false, () => service.GetProductTypeSensors(type, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetProductTypeQueries), false, () => service.GetProductTypeQueries(type, caller, access).ToActionResult()),
 
                 new(nameof(ProductLogsAdministrationService.SetProductType), true, () => service.SetProductType(product, new SetProductLogTypeRequestDto { ProductType = type }, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.AddLogName), true, () => service.AddLogName(product, new AddLogNameRequestDto { Name = $"legacy_{Guid.NewGuid():N}" }, caller, access).ToActionResult()),
@@ -1262,6 +1447,8 @@ namespace HSMServer.Core.Tests.Controllers
                 new(nameof(ProductLogsAdministrationService.SetProductTypeRules), true, () => service.SetProductTypeRules(type, new SetLogProductTypeRulesRequestDto(), caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.SetProductTypeSensorsAsync), true, () => service.SetProductTypeSensorsAsync(type,
                     new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, caller, default, access).GetAwaiter().GetResult().ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.SetProductTypeQueriesAsync), true, () => service.SetProductTypeQueriesAsync(type,
+                    new SetLogProductTypeQueriesRequestDto { Queries = [SavedQuery("Errors")] }, caller, default, access).GetAwaiter().GetResult().ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.SetFolderTenant), true, () => service.SetFolderTenant(_folderId, new SetFolderLogTenantRequestDto { Tenant = "3:7" }, caller, access).ToActionResult()),
                 // Last: the type is in use by the product above.
                 new(nameof(ProductLogsAdministrationService.DeleteProductType), true, () => service.DeleteProductType(type, caller, access).ToActionResult()),
@@ -1284,6 +1471,7 @@ namespace HSMServer.Core.Tests.Controllers
             _model.GetProduct(product).Value.Model.Revision,
             _model.GetProductType(type) is { Success: true } found ? found.Value.Revision.ToString() : "none",
             _model.GetTypeSensors(type) is { Success: true } sensors ? sensors.Value.Revision.ToString() : "none",
+            _model.GetTypeQueries(type) is { Success: true } queries ? queries.Value.Revision.ToString() : "none",
             _model.GetProductTypes().Count,
             _model.GetGlobalMasking().Revision,
             _model.GetFolderTenant(_folderId)?.ToString() ?? "default",
@@ -1314,6 +1502,8 @@ namespace HSMServer.Core.Tests.Controllers
             {
                 ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } },
             };
+
+        private static LogSavedQueryDto SavedQuery(string name, string query = "level:error | stats count()") => new() { Name = name, Query = query };
 
         private static LogSensorDefinitionDto CountSensor(string name, string filter = "level:error") => new()
         {

@@ -95,6 +95,9 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
 
         public LogCatalogFieldsDto Fields { get; init; }
 
+        [Description("The saved queries of the product type: LogsQL queries written for every product of the type. Run links[].query on its store: the query limited to this product, as filter (query), the parentheses around the part before the first '|'.")]
+        public List<LogCatalogSavedQueryDto> SavedQueries { get; init; } = [];
+
         [Description("The revision of the product type's rules; null without a type.")]
         public long? RulesRevision { get; init; }
 
@@ -109,6 +112,44 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
 
         [Description("The tenant (AccountID:ProjectID) the lines under this name are in.")]
         public string Tenant { get; init; }
+    }
+
+
+    [Description("A saved query of the product type, and where it opens in the store's web UI.")]
+    public sealed record LogCatalogSavedQueryDto
+    {
+        public string Name { get; init; }
+
+        public string Description { get; init; }
+
+        [Description("The query language: logsql.")]
+        public string Language { get; init; }
+
+        [Description("The query as the administrator saved it: not limited to this product. Run links[].query instead; composed by hand it is the store's filter (query), the parentheses around the part before the first '|' outside quotes, never the filter and the query side by side (an 'or' in the query would take in other products' lines).")]
+        public string Query { get; init; }
+
+        [Description("One per store of the product, in the order of stores: the query in the store's web UI, over the last hour.")]
+        public List<LogCatalogQueryLinkDto> Links { get; init; } = [];
+    }
+
+
+    public sealed record LogCatalogQueryLinkDto
+    {
+        public string Class { get; init; }
+
+        public string Tenant { get; init; }
+
+        public const string ProductScope = "product";
+        public const string TypeScope = "type";
+
+        [Description("The saved query to run on this store: its filter (query), the parentheses around the part before the first '|' outside quotes, so it reads only this product's lines (scope 'product'). As written when it cannot be limited (scope 'type').")]
+        public string Query { get; init; }
+
+        [Description("'product': query reads only this product's lines. 'type': the query has a comment before its first '|', parentheses that do not pair, or a union or join pipe, so it is given as written and its results can hold other products' lines.")]
+        public string Scope { get; init; }
+
+        [Description("The store's web UI (vmui) with the query, behind HSM's read gate; null when the store is not HSM's bundled one.")]
+        public string Url { get; init; }
     }
 
 

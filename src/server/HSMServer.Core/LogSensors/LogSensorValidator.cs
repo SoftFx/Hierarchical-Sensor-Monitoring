@@ -193,36 +193,10 @@ namespace HSMServer.Core.LogSensors
             if (filter.Any(c => char.IsControl(c) && c is not '\n' and not '\r' and not '\t'))
                 return "No control characters.";
 
-            var outside = new StringBuilder(filter.Length);
-            char quote = '\0';
+            var text = OutsideQuotes(filter);
 
-            for (var i = 0; i < filter.Length; i++)
-            {
-                var c = filter[i];
-
-                if (quote == '\0')
-                {
-                    if (c is '"' or '\'' or '`')
-                    {
-                        quote = c;
-                        outside.Append(' ');
-                    }
-                    else
-                        outside.Append(c);
-
-                    continue;
-                }
-
-                if (c == '\\' && quote != '`')
-                    i++;
-                else if (c == quote)
-                    quote = '\0';
-            }
-
-            if (quote != '\0')
+            if (text is null)
                 return "A quoted string is not closed.";
-
-            var text = outside.ToString();
 
             if (text.Contains('|'))
                 return "A filter only: no pipe ('|') outside quotes. The server takes the statistic itself.";
@@ -236,9 +210,46 @@ namespace HSMServer.Core.LogSensors
             return CheckParentheses(text);
         }
 
+        /// <summary>
+        /// The text outside quoted strings, as VictoriaLogs reads them (see <see cref="CheckFilter"/>): each quoted string
+        /// reads as one space. <paramref name="index"/>, when given, gets the position in the text of each character of the
+        /// answer. Null when a quoted string is not closed.
+        /// </summary>
+        internal static string OutsideQuotes(string text, List<int> index = null)
+        {
+            var outside = new StringBuilder(text.Length);
+            char quote = '\0';
+
+            for (var i = 0; i < text.Length; i++)
+            {
+                var c = text[i];
+
+                if (quote == '\0')
+                {
+                    if (c is '"' or '\'' or '`')
+                    {
+                        quote = c;
+                        outside.Append(' ');
+                    }
+                    else
+                        outside.Append(c);
+
+                    index?.Add(i);
+                    continue;
+                }
+
+                if (c == '\\' && quote != '`')
+                    i++;
+                else if (c == quote)
+                    quote = '\0';
+            }
+
+            return quote == '\0' ? outside.ToString() : null;
+        }
+
         // The parentheses outside quotes: never more closed than opened, all closed at the end. The bounds of a range filter
         // (range[1, 5), range(1, 5]) are one unit: they may pair a bracket with a parenthesis.
-        private static string CheckParentheses(string text)
+        internal static string CheckParentheses(string text)
         {
             var depth = 0;
 
