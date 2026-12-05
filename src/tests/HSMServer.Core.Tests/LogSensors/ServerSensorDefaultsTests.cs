@@ -237,6 +237,26 @@ namespace HSMServer.Core.Tests.LogSensors
             };
 
         [Fact]
+        public async Task ABlockedSensor_AndAPathOfAnotherType_AreAnsweredSoTheCallerCanTellThemApart()
+        {
+            var product = await ProductAsync();
+            Assert.Empty(await _values.AddServerValuesAsync(product.Id, [Value(".logs/app/main/Errors", 1, T0)]));
+
+            // A decimal at the path of an integer sensor (a definition switched from count to avg).
+            var mismatch = await _values.AddServerValuesAsync(product.Id,
+                [new ServerSensorValue(new ApiValues.DoubleSensorValue { Path = ".logs/app/main/Errors", Value = 1.5, Time = T0.AddMinutes(5) }, "avg", null, Initiator)]);
+            Assert.True(ServerValueAnswers.IsPathConflict(mismatch[".logs/app/main/Errors"]), mismatch[".logs/app/main/Errors"]);
+            Assert.False(ServerValueAnswers.IsBlocked(mismatch[".logs/app/main/Errors"]));
+
+            var sensor = Sensor(product, ".logs/app/main/Errors");
+            Assert.True((await _valuesCache.UpdateSensorAsync(new SensorUpdate { Id = sensor.Id, State = SensorState.Blocked, Initiator = HSMServer.Core.TableOfChanges.InitiatorInfo.System })).IsOk);
+
+            var blocked = await _values.AddServerValuesAsync(product.Id, [Value(".logs/app/main/Errors", 2, T0.AddMinutes(10))]);
+            Assert.True(ServerValueAnswers.IsBlocked(blocked[".logs/app/main/Errors"]), blocked[".logs/app/main/Errors"]);
+            Assert.False(ServerValueAnswers.IsPathConflict(blocked[".logs/app/main/Errors"]));
+        }
+
+        [Fact]
         public async Task AValueForAProductDeletedMeanwhile_IsRefused_AndRecreatesNothing()
         {
             var product = await ProductAsync();

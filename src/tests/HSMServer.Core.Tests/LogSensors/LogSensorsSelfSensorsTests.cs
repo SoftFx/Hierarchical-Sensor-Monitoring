@@ -70,6 +70,16 @@ namespace HSMServer.Core.Tests.LogSensors
         }
 
         [Fact]
+        public void ValuesForBlockedSensors_KeepValuesNotPostedOk_AndAreNamedInItsComment()
+        {
+            _node.Post(new LogSensorCounters(0, 0, 0, TimeSpan.Zero, ValuesBlocked: 4), []);
+
+            var value = Last<int>(LogSensorsSelfSensors.ValuesNotPostedName);
+            Assert.Equal((0, SensorStatus.Ok), Pair(value));
+            Assert.StartsWith("4 values went to sensors a user blocked", value.Comment);
+        }
+
+        [Fact]
         public void AStateRowOverItsLimitWithLiveCursorsOnly_IsAnErrorOfValuesNotPosted()
         {
             _node.Post(new LogSensorCounters(0, 0, 0, TimeSpan.Zero, StateOverLimit: 1), []);

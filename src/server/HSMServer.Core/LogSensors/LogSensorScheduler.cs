@@ -23,10 +23,11 @@ namespace HSMServer.Core.LogSensors
     /// <summary>
     /// What the scheduler counted since it was last asked (failed queries, windows skipped beyond the catch-up horizon,
     /// values the products' queues did not add, streams and postings forgotten to keep the state row within its size, saves
-    /// of a state row the cursors of live jobs alone keep over its size), and how far its slowest job is behind.
+    /// of a state row the cursors of live jobs alone keep over its size, values for sensors a user blocked: not lost), and how
+    /// far its slowest job is behind.
     /// </summary>
     public sealed record LogSensorCounters(long FailedQueries, long SkippedWindows, long ValuesNotPosted, TimeSpan Lag, long StreamsForgotten = 0,
-        long StateOverLimit = 0);
+        long StateOverLimit = 0, long ValuesBlocked = 0);
 
 
     /// <summary>How one class and tenant of the store answered the sensors from logs.</summary>
@@ -57,7 +58,8 @@ namespace HSMServer.Core.LogSensors
 
         public const string DiagnosticDescription =
             "Whether the sensors from logs of this product ran: false while a class or tenant of the store its logs are in cannot be read, its " +
-            "product type's sensors cannot be read, or it has more streams than are posted. The comment says what is wrong.";
+            "product type's sensors cannot be read, it has more streams than are posted, or a path of its sensors holds something else (a sensor " +
+            "of another type, a table sensor, an alias) so their values are not added. The comment says what is wrong and where.";
 
         private static readonly Logger _logger = LogManager.GetLogger("LogSensors");
 
@@ -78,7 +80,14 @@ namespace HSMServer.Core.LogSensors
 
         private LogSensorState _state;
         private bool _dirty;
-        private long _failedQueries, _skippedWindows, _valuesNotPosted, _streamsForgotten, _stateOverLimit;
+        private long _failedQueries, _skippedWindows, _valuesNotPosted, _streamsForgotten, _stateOverLimit, _valuesBlocked;
+
+        // Per product, the paths whose values were refused because the path holds something else (another type, a table
+        // sensor, an alias), with the answer and when: named by the product's diagnostic until a value is added there again,
+        // or none was refused there for ConflictForgetAfter (the sensor is no longer posted).
+        private readonly Dictionary<Guid, Dictionary<string, (string Reason, DateTime Seen)>> _conflicts = [];
+        private const int MaxConflictsPerProduct = 20;
+        private static readonly TimeSpan ConflictForgetAfter = TimeSpan.FromHours(6);
         private bool _overLogged;
 
         // The jobs of the last tick: a cursor of another job may be forgotten to keep the state row within its size.
@@ -178,8 +187,8 @@ namespace HSMServer.Core.LogSensors
         {
             lock (_lock)
             {
-                var counters = new LogSensorCounters(_failedQueries, _skippedWindows, _valuesNotPosted, _lag, _streamsForgotten, _stateOverLimit);
-                _failedQueries = _skippedWindows = _valuesNotPosted = _streamsForgotten = _stateOverLimit = 0;
+                var counters = new LogSensorCounters(_failedQueries, _skippedWindows, _valuesNotPosted, _lag, _streamsForgotten, _stateOverLimit, _valuesBlocked);
+                _failedQueries = _skippedWindows = _valuesNotPosted = _streamsForgotten = _stateOverLimit = _valuesBlocked = 0;
                 return counters;
             }
         }
@@ -348,7 +357,7 @@ namespace HSMServer.Core.LogSensors
                 }
 
                 foreach (var (productId, list) in values)
-                    _lanes.Enqueue(productId, new ServerValuesBatch(window.To, list, outcome => Posted(job.Key, state, pending, list, outcome)), token);
+                    _lanes.Enqueue(productId, new ServerValuesBatch(window.To, list, outcome => Posted(job.Key, productId, state, pending, list, outcome)), token);
             }
         }
 
@@ -384,18 +393,70 @@ namespace HSMServer.Core.LogSensors
             }
         }
 
-        private void Posted(string jobKey, JobState state, Pending pending, List<ServerSensorValue> values, ServerValuesOutcome outcome)
+        // A value refused for a sensor a user blocked is deliberate, not lost: counted apart. One refused because its path holds
+        // something else is a configuration to fix there: named by the product's diagnostic, not counted as lost either. Any
+        // other value not added (a whole batch that failed or was dropped included) is lost.
+        private void Posted(string jobKey, Guid productId, JobState state, Pending pending, List<ServerSensorValue> values, ServerValuesOutcome outcome)
         {
-            var notPosted = values.Count(v => outcome.ErrorOf(v.Value.Path) is not null);
+            var lost = new List<(string Path, string Reason)>();
+            var blocked = 0;
+            var conflicts = new List<(string Path, string Reason)>();
+            var added = new List<string>();
 
-            if (notPosted > 0)
-                LogOnce($"posted|{jobKey}|{outcome.Failure ?? outcome.NotAdded?.Values.FirstOrDefault()}",
-                        $"Sensors from logs: {notPosted} values of {jobKey} for the window ending {pending.End:O} were not added: " +
-                        $"{outcome.Failure ?? string.Join("; ", outcome.NotAdded.Take(3).Select(p => $"{p.Key}: {p.Value}"))} (logged once per reason)");
+            foreach (var value in values)
+            {
+                var path = value.Value.Path;
+
+                switch (outcome.ErrorOf(path))
+                {
+                    case null:
+                        added.Add(path);
+                        break;
+                    case var reason when outcome.Failure is null && ServerValueAnswers.IsBlocked(reason):
+                        blocked++;
+                        break;
+                    case var reason when outcome.Failure is null && ServerValueAnswers.IsPathConflict(reason):
+                        conflicts.Add((path, reason));
+                        break;
+                    case var reason:
+                        lost.Add((path, reason));
+                        break;
+                }
+            }
+
+            if (lost.Count > 0)
+                LogOnce($"posted|{jobKey}|{outcome.Failure ?? lost[0].Reason}",
+                        $"Sensors from logs: {lost.Count} values of {jobKey} for the window ending {pending.End:O} were not added: " +
+                        $"{outcome.Failure ?? string.Join("; ", lost.Take(3).Select(p => $"{p.Path}: {p.Reason}"))} (logged once per reason)");
+
+            foreach (var (path, reason) in conflicts)
+                LogOnce($"conflict|{productId}|{path}|{reason}",
+                        $"Sensors from logs: the values of {path} of product {productId} are not added: {reason} Rename the log-based sensor, " +
+                        "or move or remove what holds the path (logged once per path and reason)");
 
             lock (_lock)
             {
-                _valuesNotPosted += notPosted;
+                _valuesNotPosted += lost.Count;
+                _valuesBlocked += blocked;
+
+                if (conflicts.Count > 0 || (added.Count > 0 && _conflicts.ContainsKey(productId)))
+                {
+                    if (!_conflicts.TryGetValue(productId, out var paths))
+                        _conflicts[productId] = paths = new Dictionary<string, (string, DateTime)>(StringComparer.Ordinal);
+
+                    foreach (var path in added)
+                        paths.Remove(path);
+
+                    var now = _clock();
+
+                    foreach (var (path, reason) in conflicts)
+                        if (paths.Count < MaxConflictsPerProduct || paths.ContainsKey(path))
+                            paths[path] = (reason, now);
+
+                    if (paths.Count == 0)
+                        _conflicts.Remove(productId);
+                }
+
                 pending.Remaining--;
                 Commit(jobKey, state);
             }
@@ -532,6 +593,13 @@ namespace HSMServer.Core.LogSensors
                         if (_jobs.TryGetValue(job.Key, out var state) && state.LastError is not null)
                             problems.Add($"the store refuses the query of the log-based sensor '{job.Definition.Name}': {state.LastError}");
 
+                    if (_conflicts.TryGetValue(product.ProductId, out var conflicts))
+                        foreach (var (path, conflict) in conflicts.OrderBy(c => c.Key, StringComparer.Ordinal).Take(3))
+                            problems.Add($"{path} is not posted: {conflict.Reason.TrimEnd('.')}; rename the log-based sensor, or move or remove what holds the path");
+
+                    if (conflicts?.Count > 3)
+                        problems.Add($"{conflicts.Count - 3} more paths are not posted for the same reason (the server log names them)");
+
                     if (results.Excess.TryGetValue(product.ProductId, out var excess))
                         problems.Add($"{excess} streams are not posted: the product has the most streams it may have ({_options.MaxStreamsPerProduct})");
                 }
@@ -659,6 +727,17 @@ namespace HSMServer.Core.LogSensors
 
             foreach (var product in _diagnostics.Keys.Where(p => !products.Contains(p)).ToList())
                 _diagnostics.Remove(product);
+
+            var now = _clock();
+
+            foreach (var (product, paths) in _conflicts.ToList())
+            {
+                foreach (var path in paths.Where(p => now - p.Value.Seen > ConflictForgetAfter).Select(p => p.Key).ToList())
+                    paths.Remove(path);
+
+                if (!products.Contains(product) || paths.Count == 0)
+                    _conflicts.Remove(product);
+            }
 
             foreach (var key in _targets.Keys.Where(k => !targets.Contains(k)).ToList())
                 _targets.Remove(key);

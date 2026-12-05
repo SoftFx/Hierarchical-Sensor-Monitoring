@@ -69,7 +69,7 @@ namespace HSMServer.BackgroundServices
 
         internal static string NotPostedComment(LogSensorCounters counters)
         {
-            var parts = new List<string>(3);
+            var parts = new List<string>(4);
 
             if (counters.ValuesNotPosted > 0)
                 parts.Add("a product's queue did not add them, or its lane was full; the server log names the sensors");
@@ -77,6 +77,9 @@ namespace HSMServer.BackgroundServices
             if (counters.StreamsForgotten > 0)
                 parts.Add($"{counters.StreamsForgotten} streams or postings were forgotten: the state row reached its size limit, " +
                           "their sensors are posted again once their lines are seen");
+
+            if (counters.ValuesBlocked > 0)
+                parts.Add($"{counters.ValuesBlocked} values went to sensors a user blocked: not lost, and not counted");
 
             if (counters.StateOverLimit > 0)
                 parts.Add("the state row is over its size limit with only the cursors of live jobs left: it is written whole, the server log " +
@@ -112,7 +115,8 @@ namespace HSMServer.BackgroundServices
                 "or half the retention of the class): their values are never posted. Error, with an alert, above 0.", LostAlert, Unit.Count));
             _notPosted = _collector.CreateIntSensor($"{NodeName}/{ValuesNotPostedName}", Options(
                 "The values of the sensors from logs that a product's queue did not add in the last tick, or that its lane dropped while " +
-                "full. Error, with an alert, above 0, and also when streams were forgotten because the state row reached its size limit, " +
+                "full; values for sensors a user blocked are not counted (the comment says how many), nor values at a path that holds a sensor " +
+                "of another type (the product's .logs/Log sensors names it). Error, with an alert, above 0, and also when streams were forgotten because the state row reached its size limit, " +
                 "or when the cursors of live jobs alone keep it over that limit (the comment says which).", LostAlert, Unit.Count));
         }
 

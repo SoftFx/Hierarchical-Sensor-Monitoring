@@ -68,6 +68,26 @@ namespace HSMServer.Core.Cache
 
 
     /// <summary>
+    /// The reasons of <see cref="IServerSensorValues"/> that a caller tells apart: a sensor a user blocked (deliberate, not a
+    /// loss), and a path that holds something else than the value's sensor (another type, a table sensor, an alias): a
+    /// configuration to fix at that path.
+    /// </summary>
+    public static class ServerValueAnswers
+    {
+        public const string Blocked = "The sensor is blocked.";
+
+        internal const string PathHolds = "The path holds a ";
+
+        internal const string PathIsAlias = "The path is an alias of ";
+
+        public static bool IsBlocked(string answer) => answer == Blocked;
+
+        public static bool IsPathConflict(string answer) =>
+            answer is not null && (answer.StartsWith(PathHolds, StringComparison.Ordinal) || answer.StartsWith(PathIsAlias, StringComparison.Ordinal));
+    }
+
+
+    /// <summary>
     /// The <see cref="IServerSensorValues"/> of the server: a small adapter over the cache, so that the container that owns
     /// the cache does not track it a second time under this interface (the cache is disposed once).
     /// </summary>

@@ -56,7 +56,7 @@ namespace HSMServer.Core.Cache
                             // may be in another product) and never displaced by a sensor of the server.
                             if (TryPeekAlias(request.ProductId, add.Path, out var moved))
                             {
-                                request.Response[add.Path] = $"The path is an alias of the moved sensor '{moved.RootProductName}{moved.Path}'; it is left as it is.";
+                                request.Response[add.Path] = $"{ServerValueAnswers.PathIsAlias}the moved sensor '{moved.RootProductName}{moved.Path}'; it is left as it is.";
                                 continue;
                             }
 
@@ -77,13 +77,13 @@ namespace HSMServer.Core.Cache
 
                 if (sensor is TableSensorModel)
                 {
-                    request.Response[add.Path] = "The path holds a table sensor; it is left as it is.";
+                    request.Response[add.Path] = $"{ServerValueAnswers.PathHolds}table sensor; it is left as it is.";
                     continue;
                 }
 
                 if (sensor.Type != type)
                 {
-                    request.Response[add.Path] = $"The path holds a {sensor.Type} sensor, the value is {type}; it is left as it is.";
+                    request.Response[add.Path] = $"{ServerValueAnswers.PathHolds}{sensor.Type} sensor, the value is {type}; it is left as it is.";
                     continue;
                 }
 
@@ -97,7 +97,7 @@ namespace HSMServer.Core.Cache
                 }
 
                 if (!AddValueToSensor(sensor, add.Path, add.BaseValue))
-                    request.Response[add.Path] = sensor.State == SensorState.Blocked ? "The sensor is blocked." : "The sensor rejected the value.";
+                    request.Response[add.Path] = sensor.State == SensorState.Blocked ? ServerValueAnswers.Blocked : "The sensor rejected the value.";
             }
         }
     }

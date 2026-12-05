@@ -285,7 +285,7 @@ namespace HSMServer.Core.Tests.LogSensors
         public async Task ValuesTheProductsQueueDidNotAdd_AreCounted_AndTheCursorStillMoves()
         {
             _client.Answer = (query, _) => query.Contains("max(_time) last") ? Rows(StreamRow("gw", "gateway", "main", 7, "2026-12-05T10:04:00Z")) : Rows();
-            _values.Refuse = path => path.EndsWith("/Lines") ? "The path holds a Double sensor" : null;
+            _values.Refuse = path => path.EndsWith("/Lines") ? "The sensor rejected the value." : null;
             var scheduler = Scheduler();
 
             await scheduler.TickAsync();
@@ -293,6 +293,55 @@ namespace HSMServer.Core.Tests.LogSensors
 
             Assert.Equal(1, scheduler.TakeCounters().ValuesNotPosted);
             Assert.Equal(T0.Date.AddHours(10).AddMinutes(5), scheduler.CursorOf(StreamsJob));
+        }
+
+        [Fact]
+        public async Task ValuesForABlockedSensor_AreNotLost_ButCountedApart()
+        {
+            _client.Answer = (query, _) => query.Contains("max(_time) last") ? Rows(StreamRow("gw", "gateway", "main", 7, "2026-12-05T10:04:00Z")) : Rows();
+            _values.Refuse = path => path == ".logs/gateway/main/Lines" ? ServerValueAnswers.Blocked : null;
+            var scheduler = Scheduler();
+
+            await scheduler.TickAsync();
+            await scheduler.WhenPosted();
+
+            var counters = scheduler.TakeCounters();
+            Assert.Equal((0L, 1L), (counters.ValuesNotPosted, counters.ValuesBlocked));
+            Assert.Contains(_values.Posted(_gateway), v => v.Value.Path == ".logs/gateway/main/Last line");
+        }
+
+        [Fact]
+        public async Task AValueAtAPathOfAnotherType_IsNamedByTheProductsDiagnostic_UntilItIsAddedAgain()
+        {
+            const string path = ".logs/gateway/main/Lines";
+            _client.Answer = (query, _) => query.Contains("max(_time) last") ? Rows(StreamRow("gw", "gateway", "main", 7, "2026-12-05T10:04:00Z")) : Rows();
+            _values.Refuse = p => p == path ? "The path holds a Double sensor, the value is Integer; it is left as it is." : null;
+            var scheduler = Scheduler();
+
+            await scheduler.TickAsync();
+            await scheduler.WhenPosted();
+            Assert.Equal(0, scheduler.TakeCounters().ValuesNotPosted);
+
+            // The next tick's diagnostic names the path and what to do.
+            _now += TimeSpan.FromMinutes(5);
+            await scheduler.TickAsync();
+            await scheduler.WhenPosted();
+
+            var diagnostic = _values.Posted(_gateway).Last(v => v.Value.Path == ".logs/Log sensors");
+            Assert.False(((BoolSensorValue)diagnostic.Value).Value);
+            Assert.Contains(path + " is not posted: The path holds a Double sensor, the value is Integer", diagnostic.Value.Comment);
+            Assert.Contains("rename the log-based sensor", diagnostic.Value.Comment);
+
+            // Fixed at the path: the value is added, and the diagnostic is clear again.
+            _values.Refuse = null;
+            _now += TimeSpan.FromMinutes(5);
+            await scheduler.TickAsync();
+            await scheduler.WhenPosted();
+            _now += TimeSpan.FromMinutes(5);
+            await scheduler.TickAsync();
+            await scheduler.WhenPosted();
+
+            Assert.True(((BoolSensorValue)_values.Posted(_gateway).Last(v => v.Value.Path == ".logs/Log sensors").Value).Value);
         }
 
         [Fact]
