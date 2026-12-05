@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using HSMServer.Core.ProductLogs;
+using HSMServer.Core.ProductLogs.Host;
 
 namespace HSMServer.Model.ManagementApi.ProductLogs
 {
@@ -357,7 +358,58 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             return true;
         }
 
-        internal const string TenantMessage = "A tenant is written AccountID:ProjectID, two whole numbers, for example 0:1.";
+        private static readonly Dictionary<HostCompositionOutcome, string> CompositionStates = new()
+        {
+            [HostCompositionOutcome.Composed] = "composed",
+            [HostCompositionOutcome.StoreOff] = "storeOff",
+            [HostCompositionOutcome.NothingToSend] = "nothingToSend",
+            [HostCompositionOutcome.Refused] = "refused",
+        };
+
+        // The write logins (the secrets) are not shown.
+        public static ProductLogHostsDto ToDto(HostLogStates states)
+        {
+            var composition = states.Composition;
+
+            return new ProductLogHostsDto
+            {
+                ProductId = states.ProductId,
+                State = CompositionStates[composition.Outcome],
+                Version = composition.Version,
+                Reason = composition.Reason,
+                Files = composition.Configuration?.Files.Select(f => new ProductLogHostFileDto { Name = f.Name, Version = f.Version }).ToList() ?? [],
+                Sources = [.. composition.Sources.Select(s => new ProductLogHostSourceDto
+                {
+                    SourceId = s.SourceId,
+                    Kind = SourceKinds[s.Kind],
+                    FromProductType = s.FromProductType,
+                    ComponentId = s.ComponentId,
+                    File = s.Included ? s.FileName : null,
+                    Skipped = s.Skipped,
+                })],
+                Deliveries = [.. states.Deliveries.Select(d => new ProductLogHostDeliveryDto { KeyName = d.KeyName, Version = d.Version, At = d.At, From = d.From })],
+                Hosts = [.. states.Hosts.Select(h => new ProductLogHostStateDto
+                {
+                    Host = h.Host,
+                    Version = h.Version,
+                    Applied = h.Applied,
+                    Current = h.Version is not null && h.Version == composition.Version,
+                    Problem = h.Problem,
+                    Status = h.Status.ToString(),
+                    At = h.At,
+                    Sources = [.. h.Sources.Select(s => new ProductLogHostSourceStateDto
+                    {
+                        ComponentId = s.ComponentId,
+                        SourceId = s.SourceId,
+                        State = s.State,
+                        Detail = s.Detail,
+                        At = s.At,
+                    })],
+                })],
+            };
+        }
+
+        internal const string TenantMessage ="A tenant is written AccountID:ProjectID, two whole numbers, for example 0:1.";
 
 
         private static bool TryParse<T>(Dictionary<T, string> names, string text, out T value) where T : struct

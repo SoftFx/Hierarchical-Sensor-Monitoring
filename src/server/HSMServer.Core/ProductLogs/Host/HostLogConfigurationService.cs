@@ -31,8 +31,8 @@ namespace HSMServer.Core.ProductLogs.Host
     public sealed record HostConfigurationAnswer(HostConfigurationAnswerStatus Status, HostConfiguration Configuration, string Message);
 
 
-    /// <summary>The last time a key fetched its host configuration (the version sent).</summary>
-    public sealed record HostConfigurationDelivery(Guid KeyId, Guid ProductId, string Version, DateTime At, string From);
+    /// <summary>The last time a key fetched its host configuration (the version sent). In memory: gone after a restart.</summary>
+    public sealed record HostConfigurationDelivery(Guid KeyId, string KeyName, Guid ProductId, string Version, DateTime At, string From);
 
 
     /// <summary>What an agent reports through its sensors (<c>Product logs/Configuration</c>, <c>Product logs/Sources/&lt;id&gt;</c>).</summary>
@@ -165,7 +165,7 @@ namespace HSMServer.Core.ProductLogs.Host
             switch (composition.Outcome)
             {
                 case HostCompositionOutcome.Composed:
-                    _deliveries[key.Id] = new HostConfigurationDelivery(key.Id, key.ProductId, composition.Version, _time.GetUtcNow().UtcDateTime, from);
+                    _deliveries[key.Id] = new HostConfigurationDelivery(key.Id, key.DisplayName, key.ProductId, composition.Version, _time.GetUtcNow().UtcDateTime, from);
                     return new(HostConfigurationAnswerStatus.Ok, composition.Configuration, null);
 
                 case HostCompositionOutcome.Refused:

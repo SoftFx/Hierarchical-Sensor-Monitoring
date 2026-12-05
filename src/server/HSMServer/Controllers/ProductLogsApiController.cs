@@ -119,6 +119,20 @@ namespace HSMServer.Controllers
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status503ServiceUnavailable)]
         public IActionResult GetProductLogHostRules(Guid productId) => _service.GetHostRules(productId, User).ToActionResult();
 
+        /// <summary>
+        /// The host configuration of the product's agents (#2038): its state, version and files, what became of each source,
+        /// the keys that fetched it since the server started, and the version each host reports as applied or refused. The
+        /// write logins are not shown. Administrators only.
+        /// </summary>
+        [HttpGet("products/{productId:guid}/logs/hosts")]
+        [ProducesResponseType(typeof(ProductLogHostsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status503ServiceUnavailable)]
+        public IActionResult GetProductLogHosts(Guid productId) => _service.GetHosts(productId, User).ToActionResult();
+
 
         /// <summary>
         /// Every log name: each product's own name, the names products were given or kept, and the names deleted products

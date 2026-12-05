@@ -375,4 +375,100 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public JsonObject Transforms { get; init; }
     }
+
+
+    /// <summary>
+    /// The host configuration of the product's agents (#2038) and what the agents do with it: its state and version, the
+    /// files with their versions, what became of each source, the keys that fetched it, and what each host reports. The
+    /// write logins are not shown.
+    /// </summary>
+    public sealed record ProductLogHostsDto
+    {
+        public Guid ProductId { get; init; }
+
+        // composed, storeOff, nothingToSend or refused.
+        public string State { get; init; }
+
+        public string Version { get; init; }
+
+        // Why it is not composed.
+        public string Reason { get; init; }
+
+        public IReadOnlyList<ProductLogHostFileDto> Files { get; init; } = [];
+
+        public IReadOnlyList<ProductLogHostSourceDto> Sources { get; init; } = [];
+
+        // Since the server started.
+        public IReadOnlyList<ProductLogHostDeliveryDto> Deliveries { get; init; } = [];
+
+        public IReadOnlyList<ProductLogHostStateDto> Hosts { get; init; } = [];
+    }
+
+    public sealed record ProductLogHostFileDto
+    {
+        public string Name { get; init; }
+
+        public string Version { get; init; }
+    }
+
+    public sealed record ProductLogHostSourceDto
+    {
+        public string SourceId { get; init; }
+
+        public string Kind { get; init; }
+
+        public bool FromProductType { get; init; }
+
+        public string ComponentId { get; init; }
+
+        public string File { get; init; }
+
+        // Why the source is not in the configuration.
+        public string Skipped { get; init; }
+    }
+
+    public sealed record ProductLogHostDeliveryDto
+    {
+        public string KeyName { get; init; }
+
+        public string Version { get; init; }
+
+        public DateTime At { get; init; }
+
+        public string From { get; init; }
+    }
+
+    public sealed record ProductLogHostStateDto
+    {
+        // The path of the agent's sensors under the product.
+        public string Host { get; init; }
+
+        public string Version { get; init; }
+
+        public bool Applied { get; init; }
+
+        // The version is the one the server composes now.
+        public bool Current { get; init; }
+
+        public string Problem { get; init; }
+
+        public string Status { get; init; }
+
+        public DateTime At { get; init; }
+
+        public IReadOnlyList<ProductLogHostSourceStateDto> Sources { get; init; } = [];
+    }
+
+    public sealed record ProductLogHostSourceStateDto
+    {
+        public string ComponentId { get; init; }
+
+        public string SourceId { get; init; }
+
+        public string State { get; init; }
+
+        public string Detail { get; init; }
+
+        public DateTime At { get; init; }
+    }
 }
