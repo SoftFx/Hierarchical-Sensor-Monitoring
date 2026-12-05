@@ -370,31 +370,41 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // The write logins (the secrets) are not shown.
         public static ProductLogHostsDto ToDto(HostLogStates states)
         {
-            var composition = states.Composition;
-
             return new ProductLogHostsDto
             {
                 ProductId = states.ProductId,
-                State = CompositionStates[composition.Outcome],
-                Version = composition.Version,
-                Reason = composition.Reason,
-                Files = composition.Configuration?.Files.Select(f => new ProductLogHostFileDto { Name = f.Name, Version = f.Version }).ToList() ?? [],
-                Sources = [.. composition.Sources.Select(s => new ProductLogHostSourceDto
+                Platforms = [.. states.Compositions.OrderBy(p => p.Key).Select(p => new ProductLogHostPlatformDto
                 {
-                    SourceId = s.SourceId,
-                    Kind = SourceKinds[s.Kind],
-                    FromProductType = s.FromProductType,
-                    ComponentId = s.ComponentId,
-                    File = s.Included ? s.FileName : null,
-                    Skipped = s.Skipped,
+                    Platform = p.Key.Name(),
+                    State = CompositionStates[p.Value.Outcome],
+                    Version = p.Value.Version,
+                    Reason = p.Value.Reason,
+                    Files = p.Value.Configuration?.Files.Select(f => new ProductLogHostFileDto { Name = f.Name, Version = f.Version }).ToList() ?? [],
+                    Sources = [.. p.Value.Sources.Select(s => new ProductLogHostSourceDto
+                    {
+                        SourceId = s.SourceId,
+                        Kind = SourceKinds[s.Kind],
+                        FromProductType = s.FromProductType,
+                        ComponentId = s.ComponentId,
+                        File = s.Included ? s.FileName : null,
+                        Skipped = s.Skipped,
+                    })],
                 })],
-                Deliveries = [.. states.Deliveries.Select(d => new ProductLogHostDeliveryDto { KeyName = d.KeyName, Version = d.Version, At = d.At, From = d.From })],
+                Deliveries = [.. states.Deliveries.Select(d => new ProductLogHostDeliveryDto
+                {
+                    KeyName = d.KeyName,
+                    Platform = d.Platform.Name(),
+                    Version = d.Version,
+                    At = d.At,
+                    From = d.From,
+                })],
                 Hosts = [.. states.Hosts.Select(h => new ProductLogHostStateDto
                 {
                     Host = h.Host,
+                    Platform = h.Platform?.Name(),
                     Version = h.Version,
                     Applied = h.Applied,
-                    Current = h.Version is not null && h.Version == composition.Version,
+                    Current = h.Version is not null && h.Platform is { } platform && h.Version == states.Compositions[platform].Version,
                     Problem = h.Problem,
                     Status = h.Status.ToString(),
                     At = h.At,

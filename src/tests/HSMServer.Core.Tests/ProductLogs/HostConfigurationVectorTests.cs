@@ -179,6 +179,62 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // The Windows configuration's VRL (#2040, part W2) in Vector 0.63: the stamp takes the application and the log from the
+        // last parts of the path with either separator, and drops a file line's trailing CR before the masking. The Windows
+        // sources themselves do not run in Linux Vector: each is replaced by a stand-in, the lines are inserted at the stamps.
+        [VectorFact]
+        public void TheWindowsConfiguration_StampsAndMasksLines()
+        {
+            var composition = HostConfigurationComposerWindowsTests.Compose();
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+
+            var whole = Base();
+
+            foreach (var file in composition.Configuration.Files)
+            {
+                var spec = file.Spec.DeepClone().AsObject();
+
+                // Stand-ins for the file and windows_event_log sources, which the Linux image cannot run.
+                if (spec["sources"] is JsonObject sources)
+                    foreach (var id in sources.Select(p => p.Key).ToList())
+                        sources[id] = new JsonObject { ["type"] = "file", ["include"] = new JsonArray("/tmp/none/*.log"), ["maxLineBytes"] = 1024 };
+
+                foreach (var (section, table) in Render(spec))
+                {
+                    whole[section] ??= new JsonObject();
+
+                    foreach (var (id, component) in table!.AsObject())
+                        whole[section]![id] = component!.DeepClone();
+                }
+            }
+
+            whole["tests"] = new JsonArray(
+                Test("a line under the conventional root, CR LF", "stamp-root",
+                    new JsonObject { ["message"] = "8=FIX.4.4|554=hunter2|58=x\r", ["file"] = "C:\\ProgramData\\HSM\\logs\\api\\main\\a.log" },
+                    $"{HostConfigurationComposer.RouterId}.short",
+                    ".application == \"api\"", ".log == \"main\"", ".message == \"8=FIX.4.4|554=***|58=x\"", "!contains(string!(.message), \"hunter2\")"),
+                Test("mixed separators", "stamp-root",
+                    new JsonObject { ["message"] = "x", ["file"] = "C:\\ProgramData\\HSM\\logs/audit/trail/a.log" },
+                    $"{HostConfigurationComposer.RouterId}.long", ".application == \"audit\"", ".log == \"trail\""),
+                Test("a path too short names nothing", "stamp-root",
+                    new JsonObject { ["message"] = "x", ["file"] = "a.log" },
+                    $"{HostConfigurationComposer.RouterId}.short", ".application == \"\"", ".log == \"\""),
+                Test("a folder source's line loses its CR only at the end", "stamp-win-folder",
+                    new JsonObject { ["message"] = "a\rb\r", ["file"] = "C:\\Logs\\Gateway\\x.log" },
+                    $"{HostConfigurationComposer.RouterId}.short", ".message == \"a\\rb\"", ".application == \"api\"", ".log == \"win\""),
+                Test("an event keeps its text", "stamp-events",
+                    new JsonObject { ["message"] = "first\r\nsecond\r\n", ["channel"] = "Application", ["event_id"] = 1000 },
+                    $"{HostConfigurationComposer.RouterId}.short", ".message == \"first\\r\\nsecond\\r\\n\"", ".application == \"windows\"", ".log == \"events\""));
+
+            Run(folder =>
+            {
+                File.WriteAllText(Path.Combine(folder, "vector.json"), whole.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                return "test /w/vector.json";
+            }, composition.Configuration);
+        }
+
+
         private static HostConfiguration Composed()
         {
             var composition = HostConfigurationComposerTests.Compose();
