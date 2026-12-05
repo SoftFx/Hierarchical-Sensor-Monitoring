@@ -72,6 +72,30 @@ namespace HSMServer.Core.LogSensors
             return result;
         }
 
+        /// <summary>
+        /// Against the type's current definitions: a sensor that keeps its name keeps its kind of value. A count posts integers
+        /// and every other statistic decimals, to the same path; the sensors already created there keep their type and would
+        /// refuse every value of the other kind, so such a change is refused under <c>sensors[i].stat</c> and the sensor must
+        /// be renamed (a new name makes new sensors). Whether the id stays or changes.
+        /// </summary>
+        public static void CheckValueKinds(IReadOnlyList<LogSensorDefinition> current, IReadOnlyList<LogSensorDefinition> definitions,
+            ProductLogsValidator.Errors errors)
+        {
+            var kinds = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var definition in current ?? [])
+                if (definition?.Name is not null)
+                    kinds.TryAdd(definition.Name, definition.IsInteger);
+
+            for (var i = 0; i < (definitions?.Count ?? 0); i++)
+                if (definitions[i] is { Name: not null } definition && kinds.TryGetValue(definition.Name, out var integer) && integer != definition.IsInteger)
+                    errors.Add($"sensors[{i}].stat",
+                        $"The sensor '{definition.Name}' posts {Kind(integer)} values and would now post {Kind(definition.IsInteger)} ones; its sensors " +
+                        "keep their type and would refuse them. Rename it: a new name makes new sensors.");
+        }
+
+        private static string Kind(bool integer) => integer ? "integer (count)" : "decimal";
+
         public static void Check(IReadOnlyList<LogSensorDefinition> definitions, ProductLogsValidator.Errors errors)
         {
             var ids = new HashSet<string>(StringComparer.Ordinal);

@@ -266,6 +266,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             if (!current.Success)
                 return Fail<LogTypeSensorsDto, LogTypeSensors>(current);
 
+            LogSensorValidator.CheckValueKinds(current.Value.Definitions, normalized, shape);
+
+            if (shape.Any)
+                return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Invalid, shape.ToDictionary());
+
             if (_dryRun is not null && normalized.Count > 0)
             {
                 var refused = await _dryRun.CheckAsync(normalized, token);

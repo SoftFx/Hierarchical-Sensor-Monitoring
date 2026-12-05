@@ -516,6 +516,25 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         [Fact]
+        public async Task ASensorKeepingItsNameWithAnotherKindOfValue_Is422UnderItsStat_BeforeTheStoreIsAsked()
+        {
+            var (_, type) = await WorldAsync();
+            Assert.Equal(200, StatusOf(await Controller().SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, default)));
+
+            var queries = new List<string>();
+            var average = CountSensor("Errors") with { Stat = "avg", Field = "latency" };
+            var refused = await Controller(dryRun: DryRun(LogStoreCallStatus.Ok, queries))
+                .SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto { Sensors = [average] }, default);
+
+            Assert.Equal(422, StatusOf(refused));
+            Assert.Contains("Rename it", string.Join(" ", (string[])ErrorOf(refused).Details["sensors[0].stat"]));
+            Assert.Empty(queries);
+
+            Assert.Equal(200, StatusOf(await Controller().SetLogProductTypeSensors(type,
+                new SetLogProductTypeSensorsRequestDto { Sensors = [average with { Name = "Latency" }] }, default)));
+        }
+
+        [Fact]
         public async Task AQueryTheStoreRefuses_Is422UnderItsFilter_AndAStoreThatCannotBeAsked_DoesNotBlockTheSave()
         {
             var (_, type) = await WorldAsync();

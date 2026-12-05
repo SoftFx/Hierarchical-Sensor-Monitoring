@@ -888,6 +888,11 @@ namespace HSMServer.Core.ProductLogs
                     return ProductLogsResult<LogTypeSensors>.Conflict(
                         $"The log-based sensors of the product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read them again.");
 
+                LogSensorValidator.CheckValueKinds(current.Definitions, normalized, errors);
+
+                if (errors.Any)
+                    return ProductLogsResult<LogTypeSensors>.Invalid(errors.ToDictionary());
+
                 var changes = new List<JournalAppender.Change>();
                 AddRuleChange(changes, "Log-based sensors", current.Definitions, normalized);
 

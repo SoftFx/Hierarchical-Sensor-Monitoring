@@ -1032,6 +1032,35 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
         [Fact]
+        public void ASensorKeepingItsName_CannotChangeItsKindOfValue_ButARenamedOneCan()
+        {
+            var service = CreateService();
+            var name = Unique("sensors").Replace('_', '-')[..24];
+            CreateType(service, name);
+            Assert.True(service.SetTypeSensors(name, [CountSensor("Errors", "errors")], null, Admin).Success);
+
+            var average = CountSensor("Errors", "errors") with { Stat = LogSensorStat.Avg, Field = "latency" };
+
+            // The same id, or a new one with the same name (any case): its sensors hold integers, the average is a decimal.
+            foreach (var changed in new[] { average, average with { Id = "latency" }, average with { Id = "latency", Name = "ERRORS" } })
+            {
+                var refused = service.SetTypeSensors(name, [changed], null, Admin);
+
+                Assert.Equal(ProductLogsOutcome.Invalid, refused.Outcome);
+                var message = Assert.Single(refused.Errors["sensors[0].stat"]);
+                Assert.Contains("'" + changed.Name + "'", message);
+                Assert.Contains("Rename it", message);
+            }
+
+            Assert.Equal(1, service.GetTypeSensors(name).Value.Revision);
+
+            // Renamed, it makes new sensors; and a decimal statistic may change into another one.
+            Assert.True(service.SetTypeSensors(name, [average with { Name = "Latency" }], null, Admin).Success);
+            Assert.True(service.SetTypeSensors(name, [average with { Name = "Latency", Stat = LogSensorStat.Max }], null, Admin).Success);
+            Assert.Equal(3, service.GetTypeSensors(name).Value.Revision);
+        }
+
+        [Fact]
         public void TypeSensors_OfAnUnknownType_AreNotFound_AndInvalidOnes_AreRefusedByItem()
         {
             var service = CreateService();
