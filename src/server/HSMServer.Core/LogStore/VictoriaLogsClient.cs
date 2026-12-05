@@ -120,9 +120,16 @@ namespace HSMServer.Core.LogStore
             const string dropped = "vl_rows_dropped_total";
             const string tooLong = "vl_too_long_lines_skipped_total";
 
+            const string freeDisk = "vl_free_disk_space_bytes";
+            const string totalDisk = "vl_total_disk_space_bytes";
+            const string dataSize = "vl_data_size_bytes";
+            const string readOnly = "vl_storage_is_read_only";
+
             var byReason = new SortedDictionary<string, long>(StringComparer.Ordinal);
             long skipped = 0;
             var found = false;
+            long? free = null, total = null, stored = null;
+            var isReadOnly = false;
 
             foreach (var raw in text.Split('\n'))
             {
@@ -138,7 +145,7 @@ namespace HSMServer.Core.LogStore
 
                 var name = line[..nameEnd];
 
-                if (name != dropped && name != tooLong)
+                if (name is not (dropped or tooLong or freeDisk or totalDisk or dataSize or readOnly))
                     continue;
 
                 var labelsEnd = line[nameEnd] == '{' ? line.IndexOf('}', nameEnd) : nameEnd - 1;
@@ -150,6 +157,23 @@ namespace HSMServer.Core.LogStore
 
                 if (!double.TryParse(valueText, NumberStyles.Float, CultureInfo.InvariantCulture, out var value))
                     continue;
+
+                // One data volume per instance; series of several paths or types are added up.
+                switch (name)
+                {
+                    case freeDisk:
+                        free = (free ?? 0) + (long)value;
+                        continue;
+                    case totalDisk:
+                        total = (total ?? 0) + (long)value;
+                        continue;
+                    case dataSize:
+                        stored = (stored ?? 0) + (long)value;
+                        continue;
+                    case readOnly:
+                        isReadOnly |= value > 0;
+                        continue;
+                }
 
                 found = true;
 
@@ -165,7 +189,13 @@ namespace HSMServer.Core.LogStore
                 byReason[reason] = (byReason.TryGetValue(reason, out var sum) ? sum : 0) + (long)value;
             }
 
-            return new LogStoreDropCounters(byReason, skipped, found);
+            return new LogStoreDropCounters(byReason, skipped, found)
+            {
+                FreeDiskBytes = free,
+                TotalDiskBytes = total,
+                StoredBytes = stored,
+                ReadOnly = isReadOnly,
+            };
         }
 
         private static string LabelValue(string labels, string name)

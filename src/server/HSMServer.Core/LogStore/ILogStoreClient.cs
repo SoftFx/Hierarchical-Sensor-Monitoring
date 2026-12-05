@@ -110,8 +110,21 @@ namespace HSMServer.Core.LogStore
     // vl_rows_dropped_total by reason (too_big_timestamp, too_small_timestamp, too_many_fields, debug, ...) and
     // vl_too_long_lines_skipped_total, as counted since the instance started. Found: the answer held at least one of
     // them (false means /metrics of something that is not VictoriaLogs, or of a version without them).
+    // The same answer also gives the instance's disk (#2038): the free and total space of its data volume
+    // (vl_free_disk_space_bytes, vl_total_disk_space_bytes), what its data takes (vl_data_size_bytes, storage and
+    // indexdb added up), and whether the storage turned read-only (vl_storage_is_read_only, a full disk: the store then
+    // answers 429 to every write). Null when the answer does not have it.
     public sealed record LogStoreDropCounters(IReadOnlyDictionary<string, long> RowsDroppedByReason, long TooLongLinesSkipped, bool Found)
     {
+        public long? FreeDiskBytes { get; init; }
+
+        public long? TotalDiskBytes { get; init; }
+
+        public long? StoredBytes { get; init; }
+
+        public bool ReadOnly { get; init; }
+
+
         public long Total
         {
             get
