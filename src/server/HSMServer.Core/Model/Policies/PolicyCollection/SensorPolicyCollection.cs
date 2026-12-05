@@ -461,8 +461,8 @@ namespace HSMServer.Core.Model.Policies
                             if (policy.TemplateId != null && !initiator.IsForceUpdate && !initiator.IsTemplateApply)
                                 continue;
 
-                            // A collector's list reconciles the collector's own alerts, never the server's default of large files.
-                            if (initiator.Type == InitiatorType.DataCollector && !initiator.IsForceUpdate && IsUntouchedLargeFileAlert(id))
+                            // A collector's list reconciles the collector's own alerts, never a default alert the server added.
+                            if (initiator.Type == InitiatorType.DataCollector && !initiator.IsForceUpdate && IsUntouchedServerDefaultAlert(id))
                                 continue;
 
                             RemovePolicy(id, initiator);
@@ -649,8 +649,8 @@ namespace HSMServer.Core.Model.Policies
         /// </summary>
         internal static InitiatorInfo LargeFileAlertOwner { get; } = InitiatorInfo.AsSystemInfo(LargeFileAlertOwnerInfo);
 
-        // The default alert of large files untouched since the server added it.
-        private bool IsUntouchedLargeFileAlert(Guid policyId) =>
+        // A default alert the server added (of large files, or of a server-posted sensor), untouched since.
+        private bool IsUntouchedServerDefaultAlert(Guid policyId) =>
             AlertChangeTable[policyId.ToString()].Initiator is { Type: InitiatorType.System, Info: LargeFileAlertOwnerInfo or ServerDefaultAlertOwnerInfo };
 
         public override IEnumerator<Policy> GetEnumerator() => _storage.Values.GetEnumerator();
