@@ -76,6 +76,66 @@ case "${HSM_CERTIFICATE:-}" in
 
 export HSM_TLS_SNIPPET
 
+# Product logs, bundled store (ADR-0026 points 6 and 24, #2036). The write logins are files that
+# HSM writes into Config/LogStoreSecrets (mounted at $HSM_LOG_SECRETS): logs-<class>-<account>-<project>
+# holds the password of the login tenant-<account>-<project>, which may write into that class and
+# tenant only. For each class the entrypoint writes the basic_auth accounts and the login-to-tenant
+# map that the hsm-logs-write snippet imports, and selects that snippet; a class without logins
+# gets hsm-logs-off, so a deployment without a store has no log route at all. Rerun by a restart
+# or by the entrypoint-wrapped reload, which is how a login added later is picked up.
+HSM_LOG_SECRETS="${HSM_LOG_SECRETS:-/run/hsm-log-secrets}"
+HSM_CADDY_RUN="${HSM_CADDY_RUN:-/run/hsm-caddy}"
+mkdir -p "$HSM_CADDY_RUN"
+
+logs_class() {
+    class="$1"
+    users="$HSM_CADDY_RUN/logs-$class-users.caddy"
+    tenants="$HSM_CADDY_RUN/logs-$class-tenants.caddy"
+    : >"$users.tmp"
+    : >"$tenants.tmp"
+    logins=0
+    for file in "$HSM_LOG_SECRETS"/logs-"$class"-*; do
+        [ -f "$file" ] || continue
+        rest="${file##*/logs-$class-}"
+        account="${rest%%-*}"
+        project="${rest#*-}"
+        case "$account" in ''|*[!0-9]*) continue ;; esac
+        case "$project" in ''|*[!0-9]*) continue ;; esac
+        # A tenant is two uint32 numbers; anything longer the store refuses.
+        if [ "${#account}" -gt 10 ] || [ "${#project}" -gt 10 ] \
+            || [ "$account" -gt 4294967295 ] || [ "$project" -gt 4294967295 ]; then
+            printf 'hsm-caddy: %s is not a tenant of uint32 numbers; skipped\n' "${file##*/}" >&2
+            continue
+        fi
+        password="$(cat "$file")"
+        password="${password%"${password##*[![:space:]]}"}"
+        if [ -z "$password" ]; then
+            printf 'hsm-caddy: %s is empty; skipped\n' "${file##*/}" >&2
+            continue
+        fi
+        # From stdin, not --plaintext, so the password is never in a process's arguments; hash-password reads one line.
+        hash="$(printf '%s\n' "$password" | caddy hash-password --algorithm bcrypt --bcrypt-cost 8)" \
+            || fail "could not hash the write login ${file##*/}"
+        printf 'tenant-%s-%s %s\n' "$account" "$project" "$hash" >>"$users.tmp"
+        printf 'tenant-%s-%s %s %s\n' "$account" "$project" "$account" "$project" >>"$tenants.tmp"
+        logins=$((logins + 1))
+    done
+    mv -f "$users.tmp" "$users"
+    mv -f "$tenants.tmp" "$tenants"
+    if [ "$logins" -gt 0 ]; then
+        printf 'hsm-caddy: product logs class %s: %s write login(s)\n' "$class" "$logins" >&2
+        logs_snippet=hsm-logs-write
+    else
+        logs_snippet=hsm-logs-off
+    fi
+}
+
+logs_class short
+HSM_LOGS_SNIPPET_SHORT="$logs_snippet"
+logs_class long
+HSM_LOGS_SNIPPET_LONG="$logs_snippet"
+export HSM_LOGS_SNIPPET_SHORT HSM_LOGS_SNIPPET_LONG
+
 # Compatibility with customised Caddyfiles copied from a pre-2.11.4-4 image: the docs of
 # those releases told operators to keep `import {$HSM_VL_SNIPPET}` in their copies, and
 # an unset variable expands to nothing, leaving a bare `import` that Caddy refuses to

@@ -218,6 +218,71 @@ if grep -F '"http_basic"' "$tmp/vl-compat-old-caddyfile.json" >/dev/null; then
     exit 1
 fi
 
+# Product logs, bundled store (#2036, ADR-0026 points 6 and 24). Without write logins there is
+# no log route at all: nothing under /logs/, no store upstream, no basic auth.
+logs_fail() {
+    echo "product logs route: $*" >&2
+    exit 1
+}
+for no_logs_json in "$tmp/self-signed.json" "$tmp/no-vl-routes.json"; do
+    for needle in '"dial":"logs-short:9428"' '"dial":"logs-long:9428"' '"/logs/' '"http_basic"' '"handler":"map"'; do
+        if grep -F "$needle" "$no_logs_json" >/dev/null; then
+            logs_fail "$(basename "$no_logs_json") without write logins contains $needle"
+        fi
+    done
+done
+
+# With logins for the short class only: the route of that class exists on both sites and is
+# exactly the write gate; the long class stays closed. Badly named or empty secret files are
+# skipped, and no password reaches the adapted configuration.
+log_secrets="$tmp/log-secrets"
+mkdir -p "$log_secrets"
+printf 'pw-short-0-0-not-for-network-use\n' >"$log_secrets/logs-short-0-0"
+printf 'pw-short-7-3-not-for-network-use' >"$log_secrets/logs-short-7-3"
+printf 'pw-bad-name-not-for-network-use\n' >"$log_secrets/logs-short-abc-0"
+printf 'pw-too-big-not-for-network-use\n' >"$log_secrets/logs-short-4294967296-0"
+printf 'pw-other-class-not-for-network-use\n' >"$log_secrets/logs-other-1-1"
+printf '  \n' >"$log_secrets/logs-short-5-0"
+chmod -R a+rX "$log_secrets"
+docker run --rm -e HSM_DOMAIN=hsm.example.com -e HSM_CERTIFICATE=self-signed \
+    -v "$log_secrets:/run/hsm-log-secrets:ro" \
+    "$image" caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile \
+    >"$tmp/logs-short.json" 2>"$tmp/logs-short.err"
+logs_json="$tmp/logs-short.json"
+grep -F 'product logs class short: 2 write login(s)' "$tmp/logs-short.err" >/dev/null \
+    || logs_fail "the entrypoint did not report 2 logins for the short class: $(cat "$tmp/logs-short.err")"
+grep -F 'logs-short-4294967296-0 is not a tenant of uint32 numbers' "$tmp/logs-short.err" >/dev/null \
+    || logs_fail 'an out-of-range tenant was not reported'
+grep -F 'logs-short-5-0 is empty' "$tmp/logs-short.err" >/dev/null \
+    || logs_fail 'an empty secret file was not reported'
+expect_count "$logs_json" 2 '"dial":"logs-short:9428"'
+expect_count "$logs_json" 0 '"dial":"logs-long:9428"'
+expect_count "$logs_json" 2 '"match":[{"method":["POST"],"path":["/logs/short/insert/jsonline"]}]'
+expect_count "$logs_json" 2 '"match":[{"path":["/logs/short/*"]}]'
+expect_count "$logs_json" 2 '"handler":"static_response","status_code":404'
+expect_count "$logs_json" 2 '"http_basic"'
+expect_count "$logs_json" 2 '"hash":{"algorithm":"bcrypt"}'
+expect_count "$logs_json" 2 '"username":"tenant-0-0"'
+expect_count "$logs_json" 2 '"username":"tenant-7-3"'
+expect_count "$logs_json" 0 '"username":"tenant-5-0"'
+expect_count "$logs_json" 0 'tenant-4294967296-0'
+expect_count "$logs_json" 0 'tenant-1-1'
+expect_count "$logs_json" 0 'tenant-abc'
+expect_count "$logs_json" 2 '"defaults":["refused","refused"],"destinations":["{hsm_logs_account}","{hsm_logs_project}"],"handler":"map","mappings":[{"input":"tenant-0-0","outputs":[0,0]},{"input":"tenant-7-3","outputs":[7,3]}],"source":"{http.auth.user.id}"'
+expect_count "$logs_json" 2 '"set":{"Accountid":["{hsm_logs_account}"]}'
+expect_count "$logs_json" 2 '"set":{"Projectid":["{hsm_logs_project}"]}'
+expect_count "$logs_json" 2 '"query":{"delete":["extra_fields"]}'
+expect_count "$logs_json" 2 '"delete":["VL-Extra-Fields"]'
+expect_count "$logs_json" 2 '"delete":["Authorization"]'
+# The batch of a host is up to 1 MB and a single event may be larger: no body limit at all.
+expect_count "$logs_json" 0 'max_size'
+expect_count "$logs_json" 0 '"request_body"'
+if grep -F 'not-for-network-use' "$logs_json" >/dev/null; then
+    logs_fail 'a write password reached the adapted configuration'
+fi
+# The log route sits before the app handler of each site and the app upstreams are untouched.
+expect_count "$logs_json" 2 '"dial":"app:443"'
+
 # `caddy validate` loads and provisions the TLS issuer and DNS provider, but does not
 # request a certificate. Network isolation keeps these checks offline and prevents DNS/CA calls.
 validate_dns_provider() {

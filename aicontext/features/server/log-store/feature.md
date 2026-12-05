@@ -1,0 +1,97 @@
+# Feature: Product logs: the store connection
+
+> Owner: server | Last reviewed: 2026-12-05 | Canonical: yes
+> Scope: where product logs are stored and how HSM reaches the store (#2036, step 1 of epic #2034, ADR-0026 points 5, 6, 20, 23, 24): the `LogStore` settings section, the write and read addresses, logins and tenants of each storage class, the bundled store in compose (VictoriaLogs per class behind HSM's Caddy), and the read client (health, the names found, the store's drop counters). The log model that uses it is `aicontext/features/server/product-logs/feature.md` (#2037); the plan is `docs/initiatives/product-logs.md`.
+
+---
+
+## Overview
+
+HSM does not carry log lines (ADR-0026, point 4): Vector on each host sends them straight to VictoriaLogs. HSM knows the store for two reasons: to tell the hosts where and with which login to write (step 3 composes it into the host configuration), and to read the store itself (the names found, health, what the store dropped). This feature is that knowledge and the read client.
+
+Off by default. A server without the `LogStore` section, or with `"Mode": "Off"`, has no store: every log feature is off, no request is made, and the bundled compose services do not run. That is also the state of every server before this feature.
+
+## Settings: the `LogStore` section of `Config/appsettings.json`
+
+`Mode`: `Off` (default), `Existing` or `Bundled`. The section never holds a password: a login names a file in `Config/LogStoreSecrets/` (`LogStoreSecretFolder`: a name is letters, digits, `_` and `-`, so no path can be formed; trailing whitespace of the file is dropped).
+
+### Existing: a VictoriaLogs that already runs elsewhere
+
+```json
+"LogStore": {
+  "Mode": "Existing",
+  "Existing": {
+    "AllowUntrustedCertificate": false,
+    "Classes": [
+      {
+        "Name": "short",
+        "WriteUrl": "https://logs.example.com",
+        "ReadUrl": "",
+        "NameField": "product",
+        "Retention": "60d",
+        "Write": { "User": "hsm-writer", "PasswordSecret": "short-write" },
+        "Read": { "User": "hsm-reader", "PasswordSecret": "short-read" },
+        "Tenants": [
+          { "AccountId": 0, "ProjectId": 0, "StreamFields": "product,host,application,log" },
+          { "AccountId": 7, "ProjectId": 0, "StreamFields": "service",
+            "Write": { "User": "tenant-7", "PasswordSecret": "short-write-7" } }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- A class is a store address: `WriteUrl` is where hosts post (`/insert/jsonline` is appended), `ReadUrl` where HSM reads (empty: `WriteUrl`). Both are absolute http(s) addresses with an optional path prefix, no query and no login.
+- Its proxy decides who may write which tenant. The settings model that as class → tenants → write login: a tenant's `Write`/`Read` replace the class's, so a proxy that chooses the tenant by login is described with one write login per tenant (ADR-0026, point 24). An agent receives only the logins of its folder's tenant (step 3).
+- `StreamFields` (comma-separated) are exactly the stream fields the tenant's lines already use (ADR-0026, point 2); `NameField` holds the log name (point 1).
+- `Retention` as the store's `-retentionPeriod` (`60d`, `1y`, `4w`; a bare number counts months): agents keep an uploaded file at least that long. Empty or unreadable: unknown (an unreadable value is a startup warning, not an error).
+- The hosts' sinks to an existing store send compressed bodies (zstd; ADR-0026, point 5). That is the host configuration's business (step 3); nothing of it is configured here.
+- `AllowUntrustedCertificate`: HSM's reads skip certificate verification (a store with its own CA). The hosts' setting is their own.
+
+### Bundled: VictoriaLogs in the HSM compose deployment
+
+```json
+"LogStore": { "Mode": "Bundled", "Bundled": { "Classes": "short,long", "Tenants": "0:0", "PublicUrl": "" } }
+```
+
+Plus `COMPOSE_PROFILES=product-logs` in `.env` (`aicontext/architecture/docker.md`, "Product logs"). For each class and tenant:
+
+| | |
+|---|---|
+| Write address | `https://<HSM_DOMAIN>/logs/<class>` (`PublicUrl` replaces `https://<HSM_DOMAIN>`) |
+| Write login | user `tenant-<account>-<project>`, password in `Config/LogStoreSecrets/logs-<class>-<account>-<project>` (`LogStoreConfig.BundledWriteLogin`) |
+| Read address | `http://logs-<class>:9428/logs/<class>`, inside the compose network, no login |
+| Stream fields, name field | `product,host,application,log`; `product` |
+| Retention | `HSM_LOGS_<CLASS>_RETENTION` (compose passes the short and long values to the app as well as to the stores); without it 60d for `short`, 365d for `long`, unknown for other classes |
+
+- **HSM creates the write logins** at startup, before it listens (`LogStoreStartup.Prepare`): a missing file gets 24 random bytes, base64url, mode 0600 on Linux, written through a temporary file and moved without overwrite, so a file the operator wrote is kept. Each creation is logged with the advice to restart Caddy.
+- **HSM's Caddy is the write gate** (`caddy/Caddyfile`, snippet `hsm-logs-write`): the entrypoint reads `Config/LogStoreSecrets` (mounted read-only), hashes each `logs-<class>-<a>-<p>` with bcrypt (cost 8: the passwords are long and random) into the basic-auth accounts of the class and maps each user to its tenant. The route of a class admits only `POST /logs/<class>/insert/jsonline` (every other path under `/logs/<class>/` answers 404), checks the login, **sets `AccountID`/`ProjectID` to the login's tenant** (a host's own headers or query arguments are replaced or ignored, so a login of tenant A cannot write into tenant B), drops the query argument `extra_fields` and the `VL-Extra-Fields` and `Authorization` headers, and has no body limit (a host's batch is up to 1 MB, a single event may be larger: ADR-0026, point 6). A class without login files has no route at all (`hsm-logs-off`): its path goes to the app like any other.
+- A login added while Caddy runs (a tenant added to `Tenants`) is loaded by `docker compose restart caddy` or the entrypoint-wrapped reload; both cut every proxied WebSocket.
+- `Classes` must name compose services `logs-<class>`; the repo's compose file has `short` and `long`.
+
+### Validation and fallback
+
+`LogStoreConfig.Bind` never throws and `Resolve` collects every problem; any problem switches logs off with one `Error` line at startup naming them, and the server starts. Checked: class names (`^[a-z][a-z0-9-]{0,31}$`), field names (no `=`, `}` or `,`), addresses, duplicate classes, tenants and stream fields, a `:` in a user, secret names, tenants as two uint32 numbers, an address for the bundled store. A value of the wrong type (`"Mode": "bundeld"`, `"AccountId": "x"`) cannot be bound: the section is then written back exactly as the file held it (`UnboundSection`), so `ServerConfig`'s resave on every start never replaces an operator's typo with the defaults. The binder skips a list entry it cannot convert without a word; `FindDroppedEntry` notices it, so that entry is kept too.
+
+Downgrade: an older server does not know the section and drops it on its resave; re-enter it after upgrading again. The secret files and the store data stay.
+
+## The read client (`ILogStoreClient`, `VictoriaLogsClient`)
+
+A typed `HttpClient` (`AddLogStore`); each call has its own timeout (health 5 s, queries 30 s); answers above 8 MB are refused. The tenant goes in the `AccountID`/`ProjectID` headers, the read login as basic auth. Expected failures are a status, never an exception: `MissingSecret`, `Unreachable`, `Timeout`, `Unauthorized` (401/403), `BadStatus`, `InvalidResponse`. No message holds a password.
+
+- `GetHealthAsync`: bundled: `/health`, then a read of the last minute's field names (address, login and tenant together); existing: the read only (a proxy may not route `/health`).
+- `GetFieldValuesAsync` / `GetNameValuesAsync`: the values of a field with their line counts (`stream_field_values` when the field is a stream field of the tenant, else `field_values`), `Truncated` when as many came back as were asked for. `GetTenantNameValuesAsync` adds up the classes of a tenant; one class that cannot be read fails the answer, so a name never looks gone because its store was away.
+- `GetDropCountersAsync`: `/metrics` of the class's instance: `vl_rows_dropped_total` by `reason` and `vl_too_long_lines_skipped_total`, the lines the store answered 200 for and then dropped (ADR-0026, point 20). Per instance, not per tenant. An existing store's proxy must let the read login reach `/metrics`.
+
+At startup, with a store configured, `LogStoreStartupCheck` reports each class and tenant once after 10 s: reachable or why not, latency, drops so far. The diagnostic sensors come with step 3.
+
+### What the log model reads (#2037)
+
+`LogStoreOptions` answers what `ILogStoreSettings` / `ILogStoreNameSource` of step 2 ask, so the adapter that replaces `UnconfiguredLogStore` only forwards: `DefaultTenant` (the first tenant, `0:0` without a store), `Classes` (`StorageClasses`), `DefaultClass` (the first class), `RetentionOf(class)`, `Tenants`, `IsOn` (`IsConfigured`); `GetTenantNameValuesAsync` over the window is `GetNameValuesAsync(tenant, window)`, a failure turned into an exception (the listing logs it and goes on with the next tenant).
+
+## Tests
+
+- `src/tests/HSMServer.Core.Tests/LogStore/`: `LogStoreConfigTests` (defaults, existing and bundled targets, one login per class and tenant, retention, every validation error, the unbound section written back), `VictoriaLogsClientTests` (requests, headers, login, statuses, size limit, timeouts, drop counter parsing, the tenant's names over its classes), `LogStoreSecretFolderTests` (names, trimming, generation, mode 0600), `LogStoreRetentionTests`.
+- `caddy/test.sh`: without logins the adapted configuration has no log route; with logins exactly the gate above on both sites, bad file names and empty files skipped, no password in the configuration.
+- `caddy/test-log-store.sh`: the real `docker-compose.yml` with the profile, the Caddy image under test, the stores and a stub app: a line posted with the login is found in its tenant; no login, a wrong password, another tenant's password and an unknown user get 401; forged tenant headers or query arguments lose in both directions; `extra_fields` and `VL-Extra-Fields` are dropped; a batch above 1 MB passes whole; GET, select, metrics, health and other insert APIs answer 404; the class without logins falls through to the app; the drop counters are on `/metrics`.

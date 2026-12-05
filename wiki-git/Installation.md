@@ -13,7 +13,7 @@ HSM Server is distributed as a Docker image. This page covers all deployment met
 
 ## Method 1 — Docker Compose (recommended)
 
-The supported compose file runs HSM behind the ready-made hsmonitoring/hsm-caddy:2.11.4-9 image. You do not build Caddy or its DNS modules locally. Caddy terminates TLS and forwards requests to HSM, which remains reachable only inside the compose network.
+The supported compose file runs HSM behind the ready-made hsmonitoring/hsm-caddy:2.11.4-10 image. You do not build Caddy or its DNS modules locally. Caddy terminates TLS and forwards requests to HSM, which remains reachable only inside the compose network.
 
 Pull requests build and test without publishing. The trusted-master CI workflow publishes only after its checks pass. Versioned image tags are immutable: a Caddy source, configuration, or module update requires a new workflow version and matching compose image tag. The workflow refuses to overwrite an existing version; latest moves only when a new version publishes. After merge, wait for the successful master workflow before deploying a newly introduced tag.
 
@@ -240,6 +240,17 @@ This is the supported setup, the same file as [`docker-compose.yml`](https://git
 #     -t hsmonitoring/hierarchical_sensor_monitoring:latest \
 #     -f docker_scripts/HSMserver/Dockerfile.healthcheck docker_scripts/HSMserver
 #
+# PRODUCT LOGS (optional, ADR-0026): the bundled log store runs only with the product-logs
+# profile; without it this file starts exactly app and caddy. See .env.example.
+
+# The bundled log store's instances (below) differ only in their class, retention and disk cap.
+x-hsm-log-store: &hsm-log-store
+  image: 'victoriametrics/victoria-logs:v1.55.0'
+  restart: unless-stopped
+  profiles: ['product-logs']
+  # The image has no shell, so there is no healthcheck; HSM reads /health of each class.
+  mem_limit: '${HSM_LOGS_MEMORY_LIMIT:-2g}'
+
 services:
   app:
     image: 'hsmonitoring/hierarchical_sensor_monitoring:latest'
@@ -283,6 +294,10 @@ services:
       Oidc__ClientSecret: '${HSM_OIDC_CLIENT_SECRET:-}'
       # The address of the web UI in alert messages: $link of a File sensor (#1886) is https://<HSM_DOMAIN>/Home/<id>.
       HSM_DOMAIN: '${HSM_DOMAIN:-}'
+      # Product logs, bundled store (#2036): the retention of each class, the same values its store runs with. HSM
+      # tells agents to keep an uploaded log file at least that long.
+      HSM_LOGS_SHORT_RETENTION: '${HSM_LOGS_SHORT_RETENTION:-60d}'
+      HSM_LOGS_LONG_RETENTION: '${HSM_LOGS_LONG_RETENTION:-365d}'
     volumes:
       - ./Logs:/app/Logs
       - ./Config:/app/Config
@@ -294,7 +309,7 @@ services:
       - '${HSM_LARGE_FILES:-./LargeFiles}:/app/LargeFiles'
 
   caddy:
-    image: 'hsmonitoring/hsm-caddy:2.11.4-9'
+    image: 'hsmonitoring/hsm-caddy:2.11.4-10'
     container_name: hsm-caddy
     restart: unless-stopped
     depends_on:
@@ -320,6 +335,46 @@ services:
       # Finished large file archives, read-only: Caddy serves one only when HSM answers a
       # checked download with an instruction naming it (#1885).
       - '${HSM_LARGE_FILES:-./LargeFiles}/archives:/srv/hsm-archives:ro'
+      # Product logs, bundled store (#2036): the write logins HSM keeps, read-only. Caddy opens the
+      # write route of a class only when this folder holds logins for it; without a store it is empty.
+      - ./Config/LogStoreSecrets:/run/hsm-log-secrets:ro
+
+  # Product logs, bundled store (ADR-0026, #2036): one VictoriaLogs per storage class, started only
+  # with COMPOSE_PROFILES=product-logs in .env and LogStore.Mode = Bundled in Config/appsettings.json.
+  # Not published: hosts write through Caddy (/logs/<class>/insert/jsonline, a write login per
+  # class and tenant), HSM reads inside this network. Retention and disk cap are read at start:
+  # change them in .env and run `docker compose up -d`, which recreates the instance.
+  logs-short:
+    <<: *hsm-log-store
+    container_name: hsm-logs-short
+    command:
+      - '-storageDataPath=/vl'
+      - '-http.pathPrefix=/logs/short'
+      - '-retentionPeriod=${HSM_LOGS_SHORT_RETENTION:-60d}'
+      - '-retention.maxDiskSpaceUsageBytes=${HSM_LOGS_SHORT_MAX_DISK:-50GiB}'
+      - '-inmemoryDataFlushInterval=1s'
+      - '-search.maxQueryLen=${HSM_LOGS_MAX_QUERY_LEN:-256KiB}'
+      - '-search.maxQueryDuration=${HSM_LOGS_MAX_QUERY_DURATION:-30s}'
+      - '-search.maxConcurrentRequests=${HSM_LOGS_MAX_CONCURRENT_QUERIES:-4}'
+      - '-search.maxQueueDuration=10s'
+    volumes:
+      - '${HSM_LOGS_DATA:-./LogStore}/short:/vl'
+
+  logs-long:
+    <<: *hsm-log-store
+    container_name: hsm-logs-long
+    command:
+      - '-storageDataPath=/vl'
+      - '-http.pathPrefix=/logs/long'
+      - '-retentionPeriod=${HSM_LOGS_LONG_RETENTION:-365d}'
+      - '-retention.maxDiskSpaceUsageBytes=${HSM_LOGS_LONG_MAX_DISK:-50GiB}'
+      - '-inmemoryDataFlushInterval=1s'
+      - '-search.maxQueryLen=${HSM_LOGS_MAX_QUERY_LEN:-256KiB}'
+      - '-search.maxQueryDuration=${HSM_LOGS_MAX_QUERY_DURATION:-30s}'
+      - '-search.maxConcurrentRequests=${HSM_LOGS_MAX_CONCURRENT_QUERIES:-4}'
+      - '-search.maxQueueDuration=10s'
+    volumes:
+      - '${HSM_LOGS_DATA:-./LogStore}/long:/vl'
 ```
 
 What must stay as it is, if you ever adapt it:
@@ -335,7 +390,9 @@ What must stay as it is, if you ever adapt it:
 | persist_config off and no Caddy access log | Expanded configuration is not persisted, and request headers that may contain HSM access keys are not recorded. |
 | ./CaddyData:/data | Keeps ACME accounts and certificates across restarts and updates. |
 | ./CaddyCertificates:/certs:ro | Supplies custom PEM files without allowing the container to modify them. |
-| Pinned hsmonitoring/hsm-caddy:2.11.4-9 | Provides Caddy 2.11.4 with Cloudflare v0.2.4 and dynv6 DNS modules; forwards every site to the app's single 443 listener (#1590); passes the client Host header to HSM so login redirects stay client-reachable; supports the stub-zone DNS-01 override (#1585); serves large file archives on HSM's answer from a read-only view of the archives folder (#1885); users do not build locally. |
+| Pinned hsmonitoring/hsm-caddy:2.11.4-10 | Provides Caddy 2.11.4 with Cloudflare v0.2.4 and dynv6 DNS modules; forwards every site to the app's single 443 listener (#1590); passes the client Host header to HSM so login redirects stay client-reachable; supports the stub-zone DNS-01 override (#1585); serves large file archives on HSM's answer from a read-only view of the archives folder (#1885); opens the product-logs write route of a storage class only when HSM has created write logins for it (#2036); users do not build locally. |
+| ./Config/LogStoreSecrets:/run/hsm-log-secrets:ro | Product logs, bundled store only: the write logins HSM generates, one per storage class and tenant. Empty without a store, so Caddy has no log route. |
+| logs-short, logs-long (profile product-logs) | Optional bundled log store (#2036): one VictoriaLogs per storage class, started only with `COMPOSE_PROFILES=product-logs` in `.env`. Not published: hosts write through Caddy at `/logs/<class>/insert/jsonline` with a write login; HSM reads inside the compose network. Retention, disk cap and query limits come from `.env` (see `.env.example`). |
 | Published ports 80, 443 | 443 is the one address for everything (web UI, ingestion, downloads); 80 serves the ACME HTTP-01 challenge and the redirect to HTTPS. Downloaded agent bundles point at 443. |
 
 ### Internal DNS name

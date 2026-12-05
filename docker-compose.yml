@@ -46,6 +46,17 @@
 #     -t hsmonitoring/hierarchical_sensor_monitoring:latest \
 #     -f docker_scripts/HSMserver/Dockerfile.healthcheck docker_scripts/HSMserver
 #
+# PRODUCT LOGS (optional, ADR-0026): the bundled log store runs only with the product-logs
+# profile; without it this file starts exactly app and caddy. See .env.example.
+
+# The bundled log store's instances (below) differ only in their class, retention and disk cap.
+x-hsm-log-store: &hsm-log-store
+  image: 'victoriametrics/victoria-logs:v1.55.0'
+  restart: unless-stopped
+  profiles: ['product-logs']
+  # The image has no shell, so there is no healthcheck; HSM reads /health of each class.
+  mem_limit: '${HSM_LOGS_MEMORY_LIMIT:-2g}'
+
 services:
   app:
     image: 'hsmonitoring/hierarchical_sensor_monitoring:latest'
@@ -89,6 +100,10 @@ services:
       Oidc__ClientSecret: '${HSM_OIDC_CLIENT_SECRET:-}'
       # The address of the web UI in alert messages: $link of a File sensor (#1886) is https://<HSM_DOMAIN>/Home/<id>.
       HSM_DOMAIN: '${HSM_DOMAIN:-}'
+      # Product logs, bundled store (#2036): the retention of each class, the same values its store runs with. HSM
+      # tells agents to keep an uploaded log file at least that long.
+      HSM_LOGS_SHORT_RETENTION: '${HSM_LOGS_SHORT_RETENTION:-60d}'
+      HSM_LOGS_LONG_RETENTION: '${HSM_LOGS_LONG_RETENTION:-365d}'
     volumes:
       - ./Logs:/app/Logs
       - ./Config:/app/Config
@@ -100,7 +115,7 @@ services:
       - '${HSM_LARGE_FILES:-./LargeFiles}:/app/LargeFiles'
 
   caddy:
-    image: 'hsmonitoring/hsm-caddy:2.11.4-9'
+    image: 'hsmonitoring/hsm-caddy:2.11.4-10'
     container_name: hsm-caddy
     restart: unless-stopped
     depends_on:
@@ -126,3 +141,43 @@ services:
       # Finished large file archives, read-only: Caddy serves one only when HSM answers a
       # checked download with an instruction naming it (#1885).
       - '${HSM_LARGE_FILES:-./LargeFiles}/archives:/srv/hsm-archives:ro'
+      # Product logs, bundled store (#2036): the write logins HSM keeps, read-only. Caddy opens the
+      # write route of a class only when this folder holds logins for it; without a store it is empty.
+      - ./Config/LogStoreSecrets:/run/hsm-log-secrets:ro
+
+  # Product logs, bundled store (ADR-0026, #2036): one VictoriaLogs per storage class, started only
+  # with COMPOSE_PROFILES=product-logs in .env and LogStore.Mode = Bundled in Config/appsettings.json.
+  # Not published: hosts write through Caddy (/logs/<class>/insert/jsonline, a write login per
+  # class and tenant), HSM reads inside this network. Retention and disk cap are read at start:
+  # change them in .env and run `docker compose up -d`, which recreates the instance.
+  logs-short:
+    <<: *hsm-log-store
+    container_name: hsm-logs-short
+    command:
+      - '-storageDataPath=/vl'
+      - '-http.pathPrefix=/logs/short'
+      - '-retentionPeriod=${HSM_LOGS_SHORT_RETENTION:-60d}'
+      - '-retention.maxDiskSpaceUsageBytes=${HSM_LOGS_SHORT_MAX_DISK:-50GiB}'
+      - '-inmemoryDataFlushInterval=1s'
+      - '-search.maxQueryLen=${HSM_LOGS_MAX_QUERY_LEN:-256KiB}'
+      - '-search.maxQueryDuration=${HSM_LOGS_MAX_QUERY_DURATION:-30s}'
+      - '-search.maxConcurrentRequests=${HSM_LOGS_MAX_CONCURRENT_QUERIES:-4}'
+      - '-search.maxQueueDuration=10s'
+    volumes:
+      - '${HSM_LOGS_DATA:-./LogStore}/short:/vl'
+
+  logs-long:
+    <<: *hsm-log-store
+    container_name: hsm-logs-long
+    command:
+      - '-storageDataPath=/vl'
+      - '-http.pathPrefix=/logs/long'
+      - '-retentionPeriod=${HSM_LOGS_LONG_RETENTION:-365d}'
+      - '-retention.maxDiskSpaceUsageBytes=${HSM_LOGS_LONG_MAX_DISK:-50GiB}'
+      - '-inmemoryDataFlushInterval=1s'
+      - '-search.maxQueryLen=${HSM_LOGS_MAX_QUERY_LEN:-256KiB}'
+      - '-search.maxQueryDuration=${HSM_LOGS_MAX_QUERY_DURATION:-30s}'
+      - '-search.maxConcurrentRequests=${HSM_LOGS_MAX_CONCURRENT_QUERIES:-4}'
+      - '-search.maxQueueDuration=10s'
+    volumes:
+      - '${HSM_LOGS_DATA:-./LogStore}/long:/vl'
