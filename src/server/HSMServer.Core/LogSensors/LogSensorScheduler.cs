@@ -258,7 +258,11 @@ namespace HSMServer.Core.LogSensors
                 if (target.NextAttempt > started || state.NextAttempt > started)
                     return;
 
-                var cursor = state.InFlight.Count > 0 ? state.InFlight[^1].End : _state.Cursors.TryGetValue(job.Key, out var end) ? end : (DateTime?)null;
+                // The later of the last window in flight and the saved cursor: a skip moves the cursor past windows still in flight.
+                DateTime? cursor = _state.Cursors.TryGetValue(job.Key, out var end) ? end : null;
+
+                if (state.InFlight.Count > 0 && (cursor is null || state.InFlight[^1].End > cursor))
+                    cursor = state.InFlight[^1].End;
 
                 windows = LogSensorPlanner.Windows(cursor, started, job.Period, job.Window, _options.Settle, LogSensorPlanner.Horizon(job.Target, _options),
                     _options.MaxWindowsPerJobPerTick, out var skipped, out var skippedTo);
@@ -397,13 +401,19 @@ namespace HSMServer.Core.LogSensors
             }
         }
 
-        // Under the lock: the cursor moves over the windows at the head whose values were all handed over.
+        // Under the lock: the cursor moves over the windows at the head whose values were all handed over; never backwards,
+        // past a skip beyond the catch-up horizon made while they were in flight.
         private void Commit(string jobKey, JobState state)
         {
             while (state.InFlight.Count > 0 && state.InFlight[0].Remaining <= 0)
             {
-                _state.Cursors[jobKey] = state.InFlight[0].End;
+                var end = state.InFlight[0].End;
                 state.InFlight.RemoveAt(0);
+
+                if (_state.Cursors.TryGetValue(jobKey, out var current) && current >= end)
+                    continue;
+
+                _state.Cursors[jobKey] = end;
                 _dirty = true;
             }
         }

@@ -123,6 +123,42 @@ namespace HSMServer.Core.Tests.LogSensors
         }
 
         [Fact]
+        public async Task ASkipWhileWindowsAreInFlight_IsNotUndoneByTheirPosts_NorCountedAgain()
+        {
+            var gate = new TaskCompletionSource();
+            _values.Gate = gate.Task;
+            _client.Answer = (query, _) => query.Contains("max(_time) last") ? Rows(StreamRow("gw", "gateway", "main", 7, "2026-12-05T10:04:00Z")) : Rows();
+            var scheduler = Scheduler(options: LogSensorOptions.Default with { CatchUpHorizon = TimeSpan.FromHours(1), TickBudget = TimeSpan.FromMilliseconds(50) });
+
+            // The window ending 10:05 is in flight: its product's queue does not answer.
+            await scheduler.TickAsync();
+            Assert.Null(scheduler.CursorOf(StreamsJob));
+
+            // Three hours on, the windows beyond the horizon are skipped while it is still in flight; the store refuses the
+            // streams query (backing off only that job), so no later window is in flight behind it.
+            var answer = _client.Answer;
+            _client.Answer = (query, _) => query.Contains("max(_time) last") ? LogStoreResult<LogStoreRows>.Fail(LogStoreCallStatus.Refused, "busy") : Rows();
+            _now += TimeSpan.FromHours(3);
+            await scheduler.TickAsync();
+            _client.Answer = answer;
+            var skipped = scheduler.TakeCounters().SkippedWindows;
+            Assert.True(skipped > 0);
+
+            gate.SetResult();
+            await scheduler.WhenPosted();
+
+            // Its post does not take the cursor back before the skip (12:00, an hour before the latest window), so the next
+            // tick skips nothing again.
+            Assert.Equal(T0.Date.AddHours(12), scheduler.CursorOf(StreamsJob));
+
+            // A minute on (past the job's 30 s backoff, the same latest windows): the windows after the skip are read.
+            _now += TimeSpan.FromMinutes(1);
+            await scheduler.TickAsync();
+            Assert.Equal(0, scheduler.TakeCounters().SkippedWindows);
+            Assert.Contains(_client.Calls, c => c.Query.StartsWith("_time:[2026-12-05T12:00:00Z,2026-12-05T12:05:00Z)", StringComparison.Ordinal));
+        }
+
+        [Fact]
         public async Task AClassAndTenantThatCannotBeRead_BacksOff_From30SecondsUpTo15Minutes()
         {
             _client.Answer = (_, _) => LogStoreResult<LogStoreRows>.Fail(LogStoreCallStatus.Unreachable, "connection refused");
@@ -582,8 +618,14 @@ namespace HSMServer.Core.Tests.LogSensors
 
             public void Clear() => _posted.Clear();
 
-            public Task<Dictionary<string, string>> AddServerValuesAsync(Guid productId, IReadOnlyList<ServerSensorValue> values, CancellationToken token = default)
+            // While set, the products' queues do not answer: the windows stay in flight.
+            public Task Gate { get; set; }
+
+            public async Task<Dictionary<string, string>> AddServerValuesAsync(Guid productId, IReadOnlyList<ServerSensorValue> values, CancellationToken token = default)
             {
+                if (Gate is { } gate)
+                    await gate;
+
                 var answer = new Dictionary<string, string>();
 
                 foreach (var value in values)
@@ -594,7 +636,7 @@ namespace HSMServer.Core.Tests.LogSensors
                         _posted.Enqueue((productId, value));
                 }
 
-                return Task.FromResult(answer);
+                return answer;
             }
         }
 
