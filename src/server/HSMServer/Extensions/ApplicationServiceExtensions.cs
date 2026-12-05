@@ -76,6 +76,8 @@ namespace HSMServer.ServiceExtensions
                     .AddSingleton(provider => new HSMServer.Core.ProductLogs.ProductLogsService(
                         provider.GetRequiredService<IDatabaseCore>(), provider.GetRequiredService<ITreeValuesCache>(),
                         provider.GetRequiredService<IJournalService>(), provider.GetRequiredService<HSMServer.Core.ProductLogs.ILogStoreSettings>()))
+                    // The names a reader reads through the read gate (#2039).
+                    .AddSingleton<HSMServer.Core.ProductLogs.ILogReadableNames>(provider => provider.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>())
                     // The host log configuration of the agents (#2038); AddLogStore registers the options and the secret folder.
                     .AddSingleton(HostLogConfiguration)
                     .AddSingleton<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames>()

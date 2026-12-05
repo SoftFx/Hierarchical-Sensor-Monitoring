@@ -1,5 +1,8 @@
 using HSMServer.Core.LogStore;
 using HSMServer.ServerConfiguration;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using NLog;
@@ -120,9 +123,16 @@ namespace HSMServer.LogStore
             services.AddSingleton(options);
             services.AddSingleton<ILogStoreSecrets>(_ => new LogStoreSecretFolder(SecretsFolder));
 
-            // The log catalog (#2042): the addresses readers are given (step 4 replaces them with the read gate's) and the
-            // streams found in the store.
-            services.AddSingleton<ILogQueryAddresses>(_ => new StoreQueryAddresses(options));
+            // The log catalog (#2042): the addresses readers are given and the streams found in the store. The bundled store
+            // is read through HSM's read gate (#2039), which exists only for it; an existing store keeps its own access.
+            if (options.Mode == LogStoreMode.Bundled)
+            {
+                services.AddSingleton<ILogQueryAddresses>(_ => new LogGateQueryAddresses(options));
+                services.AddSingleton<LogReadGateService>();
+            }
+            else
+                services.AddSingleton<ILogQueryAddresses>(_ => new StoreQueryAddresses(options));
+
             services.AddSingleton<LogStreamInventory>();
 
             // Each call has its own timeout (VictoriaLogsClient); the client's own is off.
@@ -137,6 +147,34 @@ namespace HSMServer.LogStore
             }
 
             return services;
+        }
+
+        /// <summary>
+        /// The read gate's endpoint (#2039), <c>GET /logs-gate?class=&lt;class&gt;[&amp;tenants=1]</c>, mapped only for the
+        /// bundled store. Anonymous at the routing level, because the gate itself answers who reads (302, 401, 403); out of
+        /// the OpenAPI document, because only HSM's Caddy calls it. Caddy answers 404 for the path on its public sites.
+        /// </summary>
+        public static IEndpointRouteBuilder MapLogReadGate(this IEndpointRouteBuilder endpoints)
+        {
+            if (endpoints.ServiceProvider.GetService<LogStoreOptions>() is not { Mode: LogStoreMode.Bundled })
+                return endpoints;
+
+            endpoints.MapGet(LogReadGateService.EndpointPath, AnswerLogReadGateAsync)
+                     .AllowAnonymous()
+                     .ExcludeFromDescription();
+
+            return endpoints;
+        }
+
+        private static async Task AnswerLogReadGateAsync(HttpContext context)
+        {
+            var answer = await context.RequestServices.GetRequiredService<LogReadGateService>().AnswerAsync(context);
+
+            context.Response.StatusCode = answer.Status;
+            context.Response.Headers.CacheControl = "no-store";
+
+            foreach (var (name, value) in answer.Headers)
+                context.Response.Headers[name] = value;
         }
     }
 

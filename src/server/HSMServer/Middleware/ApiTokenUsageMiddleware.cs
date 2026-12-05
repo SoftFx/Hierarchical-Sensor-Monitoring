@@ -248,8 +248,12 @@ namespace HSMServer.Middleware
                 return true;
             }
 
+            // The read gate of product logs (#2039) takes the same tokens: a token reading
+            // logs through it is counted as a REST request. The gate puts the token
+            // principal on the request itself (it authenticates the scheme on its own),
+            // so the attribution after next() finds it.
             isMcp = false;
-            return false;
+            return LegacyBearerGuardMiddleware.IsLogReadGatePath(path);
         }
     }
 }

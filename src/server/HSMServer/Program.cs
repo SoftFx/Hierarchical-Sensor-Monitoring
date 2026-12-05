@@ -185,6 +185,9 @@ try
        // theirs (#1392 review, round 4).
        .ExcludeFromDescription();
 
+    // The read gate of the bundled log store (#2039): Caddy's forward_auth target, mapped only when the store is bundled.
+    HSMServer.LogStore.LogStoreStartup.MapLogReadGate(app);
+
     app.MapControllerRoute(
         name: "Account",
         pattern: "{controller=Account}/{action}",
