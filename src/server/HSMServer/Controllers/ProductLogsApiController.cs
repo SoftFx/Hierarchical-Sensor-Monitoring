@@ -36,8 +36,10 @@ namespace HSMServer.Controllers
         /// </summary>
         [HttpGet("products/{productId:guid}/logs")]
         [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult GetProductLogs(Guid productId) => _service.GetProduct(productId, User).ToActionResult();
 
         /// <summary>
@@ -46,10 +48,13 @@ namespace HSMServer.Controllers
         /// </summary>
         [HttpPut("products/{productId:guid}/logs/type")]
         [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult SetProductLogType(Guid productId, [FromBody] SetProductLogTypeRequestDto request) =>
             _service.SetProductType(productId, request, User).ToActionResult();
 
@@ -59,10 +64,13 @@ namespace HSMServer.Controllers
         /// </summary>
         [HttpPost("products/{productId:guid}/logs/names")]
         [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult AddLogName(Guid productId, [FromBody] AddLogNameRequestDto request) =>
             _service.AddLogName(productId, request, User).ToActionResult();
 
@@ -72,9 +80,13 @@ namespace HSMServer.Controllers
         /// </summary>
         [HttpDelete("products/{productId:guid}/logs/names")]
         [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult RemoveLogName(Guid productId, [FromQuery] string name, [FromQuery] string tenant = null) =>
             _service.RemoveLogName(productId, name, tenant, User).ToActionResult();
 
@@ -84,10 +96,13 @@ namespace HSMServer.Controllers
         /// </summary>
         [HttpPut("products/{productId:guid}/logs/sources")]
         [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult SetProductLogSources(Guid productId, [FromBody] SetProductLogSourcesRequestDto request) =>
             _service.SetProductSources(productId, request, User).ToActionResult();
 
@@ -97,8 +112,11 @@ namespace HSMServer.Controllers
         /// </summary>
         [HttpGet("products/{productId:guid}/logs/hostRules")]
         [ProducesResponseType(typeof(ProductLogHostRulesDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status503ServiceUnavailable)]
         public IActionResult GetProductLogHostRules(Guid productId) => _service.GetHostRules(productId, User).ToActionResult();
 
 
@@ -108,7 +126,10 @@ namespace HSMServer.Controllers
         /// </summary>
         [HttpGet("logs/names")]
         [ProducesResponseType(typeof(IReadOnlyList<LogNameListItemDto>), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult GetLogNames([FromQuery] bool orphaned = false) => _service.GetLogNames(orphaned, User).ToActionResult();
 
         /// <summary>
@@ -116,9 +137,11 @@ namespace HSMServer.Controllers
         /// </summary>
         [HttpDelete("logs/names/orphaned/{productId:guid}")]
         [ProducesResponseType(typeof(ReleasedLogNamesDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult ReleaseOrphanedLogNames(Guid productId) => _service.ReleaseOrphanedNames(productId, User).ToActionResult();
 
         /// <summary>
@@ -127,21 +150,28 @@ namespace HSMServer.Controllers
         /// </summary>
         [HttpGet("logs/storeNames")]
         [ProducesResponseType(typeof(StoreLogNamesDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult GetStoreLogNames() => _service.GetStoreNames(User).ToActionResult();
 
         /// <summary>The masking rules of all product types: they run on every host first. Administrators only.</summary>
         [HttpGet("logs/maskingRules")]
         [ProducesResponseType(typeof(LogMaskingRulesDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult GetLogMaskingRules() => _service.GetMaskingRules(User).ToActionResult();
 
         /// <summary>Replaces the masking rules of all product types. Administrators only.</summary>
         [HttpPut("logs/maskingRules")]
         [ProducesResponseType(typeof(LogMaskingRulesDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult SetLogMaskingRules([FromBody] SetLogMaskingRulesRequestDto request) =>
             _service.SetMaskingRules(request, User).ToActionResult();
 
@@ -149,14 +179,18 @@ namespace HSMServer.Controllers
         /// <summary>The product types. Administrators only.</summary>
         [HttpGet("logProductTypes")]
         [ProducesResponseType(typeof(IReadOnlyList<LogProductTypeDto>), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult GetLogProductTypes() => _service.GetProductTypes(User).ToActionResult();
 
         /// <summary>A product type with its sources and rules, and the products of the type. Administrators only.</summary>
         [HttpGet("logProductTypes/{name}")]
         [ProducesResponseType(typeof(LogProductTypeDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult GetLogProductType(string name) => _service.GetProductType(name, User).ToActionResult();
 
         /// <summary>
@@ -164,9 +198,12 @@ namespace HSMServer.Controllers
         /// </summary>
         [HttpPost("logProductTypes")]
         [ProducesResponseType(typeof(LogProductTypeDto), StatusCodes.Status201Created)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult CreateLogProductType([FromBody] CreateLogProductTypeRequestDto request)
         {
             var result = _service.CreateProductType(request, User);
@@ -179,18 +216,24 @@ namespace HSMServer.Controllers
         /// <summary>Changes the description of a product type. Administrators only.</summary>
         [HttpPatch("logProductTypes/{name}")]
         [ProducesResponseType(typeof(LogProductTypeDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult UpdateLogProductType(string name, [FromBody] UpdateLogProductTypeRequestDto request) =>
             _service.UpdateProductType(name, request, User).ToActionResult();
 
         /// <summary>Deletes a product type no product has. Administrators only.</summary>
         [HttpDelete("logProductTypes/{name}")]
         [ProducesResponseType(StatusCodes.Status204NoContent)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult DeleteLogProductType(string name)
         {
             var result = _service.DeleteProductType(name, User);
@@ -201,10 +244,13 @@ namespace HSMServer.Controllers
         /// <summary>Replaces the log sources every product of the type reads. Administrators only.</summary>
         [HttpPut("logProductTypes/{name}/sources")]
         [ProducesResponseType(typeof(LogProductTypeDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult SetLogProductTypeSources(string name, [FromBody] SetLogProductTypeSourcesRequestDto request) =>
             _service.SetProductTypeSources(name, request, User).ToActionResult();
 
@@ -216,10 +262,13 @@ namespace HSMServer.Controllers
         /// </summary>
         [HttpPut("logProductTypes/{name}/rules")]
         [ProducesResponseType(typeof(LogProductTypeDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult SetLogProductTypeRules(string name, [FromBody] SetLogProductTypeRulesRequestDto request) =>
             _service.SetProductTypeRules(name, request, User).ToActionResult();
 
@@ -227,8 +276,10 @@ namespace HSMServer.Controllers
         /// <summary>The log tenant of a folder's products (AccountID:ProjectID). Administrators only.</summary>
         [HttpGet("folders/{folderId:guid}/logTenant")]
         [ProducesResponseType(typeof(FolderLogTenantDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult GetFolderLogTenant(Guid folderId) => _service.GetFolderTenant(folderId, User).ToActionResult();
 
         /// <summary>
@@ -237,10 +288,13 @@ namespace HSMServer.Controllers
         /// </summary>
         [HttpPut("folders/{folderId:guid}/logTenant")]
         [ProducesResponseType(typeof(FolderLogTenantDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult SetFolderLogTenant(Guid folderId, [FromBody] SetFolderLogTenantRequestDto request) =>
             _service.SetFolderTenant(folderId, request, User).ToActionResult();
     }

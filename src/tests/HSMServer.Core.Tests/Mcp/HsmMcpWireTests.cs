@@ -105,6 +105,28 @@ namespace HSMServer.Core.Tests.Mcp
             "update_sensor_policy",
             "update_sensor_ttl_policy",
             "update_telegram_bot",
+
+            // Product logs (#2037).
+            "add_product_log_name",
+            "create_log_product_type",
+            "delete_log_product_type",
+            "get_folder_log_tenant",
+            "get_log_masking_rules",
+            "get_log_product_type",
+            "get_product_log_host_rules",
+            "get_product_logs",
+            "list_log_names",
+            "list_log_product_types",
+            "list_store_log_names",
+            "release_orphaned_log_names",
+            "remove_product_log_name",
+            "set_folder_log_tenant",
+            "set_log_masking_rules",
+            "set_log_product_type_rules",
+            "set_log_product_type_sources",
+            "set_product_log_sources",
+            "set_product_log_type",
+            "update_log_product_type",
         ];
 
 
@@ -687,7 +709,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(50, tools.Count);
+                Assert.Equal(70, tools.Count);
 
                 foreach (var tool in tools)
                 {
