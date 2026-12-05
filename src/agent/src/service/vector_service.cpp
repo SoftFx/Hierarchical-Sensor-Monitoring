@@ -312,8 +312,11 @@ namespace hsm::agent::vector
                           StartTypeName(saved.start_type) + (saved.running ? ", running)" : ", stopped)"));
         else if (!host.scm.SaveSuspension(kServiceName, saved, error))
             return false;
-        // An automatic service found stopped may be inside a failure-restart delay: it is to run.
-        const bool start_after = saved.running || saved.start_type == StartType::Automatic;
+        // An automatic service found stopped may be inside a failure-restart delay: it is to run. A
+        // disabled one is never started, even if it was still running when it was disabled: the SCM
+        // refuses it, and the administrator's choice stands.
+        const bool start_after = saved.start_type != StartType::Disabled &&
+                                 (saved.running || saved.start_type == StartType::Automatic);
 
         // Put back what the suspension changed; the record goes only when all of it worked.
         const auto restore = [&]() {
@@ -395,7 +398,9 @@ namespace hsm::agent::vector
         if (state.exists)
         {
             installed = VectorFolderFromCommandLine(state.command_line);
-            if (state.running && !host.scm.Stop(kServiceName, host.stop_timeout, error))
+            // Without failure actions, so a Vector that exits non-zero on the stop is not restarted.
+            if (state.running && (!host.scm.ClearFailureActions(kServiceName, error) ||
+                                  !host.scm.Stop(kServiceName, host.stop_timeout, error)))
                 return false;
             if (!host.scm.Delete(kServiceName, error))
                 return false;

@@ -23,6 +23,7 @@ namespace hsm { namespace agent { const char* BuildTimestamp(); } }
 #include "agent/apply_update.hpp"
 #include "agent/config.hpp"
 #include "agent/event_log.hpp"
+#include "agent/exit_codes.hpp"
 #include "agent/file_logger.hpp"
 #include "agent/logging.hpp"
 #include "agent/paths.hpp"
@@ -89,16 +90,16 @@ namespace
         return hsm::agent::vector::HardenVectorState(path, error);
     }
 
-    // The agent's Vector (#2040), after the agent's own service step. A failure is reported and makes
-    // the command fail; the agent's service stays as installed.
-    int RunVectorStep(bool install, const std::wstring& vector_from)
+    // The agent's Vector (#2040), after the agent's own service step. A failure is reported and gives
+    // the command its own exit code (exit_codes.hpp); the agent's service stays as installed.
+    bool RunVectorStep(bool install, const std::wstring& vector_from)
     {
         namespace vec = hsm::agent::vector;
         const std::wstring exe = hsm::agent::CurrentExePath();
         if (exe.empty())
         {
             std::cerr << "hsm-agent: cannot resolve the executable path for Vector\n";
-            return 1;
+            return false;
         }
         const vec::VectorLayout layout = vec::DefaultVectorLayout(exe);
         auto scm = vec::MakeWindowsServiceManager();
@@ -112,11 +113,8 @@ namespace
         for (const auto& line : log)
             std::cout << "hsm-agent: " << line << '\n';
         if (!ok)
-        {
             std::cerr << "hsm-agent: Vector: " << error << '\n';
-            return 1;
-        }
-        return 0;
+        return ok;
     }
 
     int RunConsole(const std::wstring& config_path)
@@ -213,7 +211,7 @@ int wmain(int argc, wchar_t** argv)
         for (const auto& acl_error : acl_errors)
             std::cerr << "hsm-agent: warning: " << acl_error << '\n';
         const int rc = InstallService();
-        return rc != 0 ? rc : RunVectorStep(/*install=*/true, vector_from);
+        return AgentAndVectorExitCode(rc, rc != 0 || RunVectorStep(/*install=*/true, vector_from));
     }
     if (!vector_from.empty())
     {
@@ -225,9 +223,9 @@ int wmain(int argc, wchar_t** argv)
         // Vector first, so removing the agent leaves no Vector behind. The agent's own service is
         // removed even when that fails (the uninstall script deletes the exe afterwards); the error
         // and the exit code say what is left.
-        const int vector_rc = IsElevated() ? RunVectorStep(/*install=*/false, L"") : 0;
+        const bool vector_ok = !IsElevated() || RunVectorStep(/*install=*/false, L"");
         const int rc = UninstallService();
-        return rc != 0 ? rc : vector_rc;
+        return AgentAndVectorExitCode(rc, vector_ok);
     }
     if (mode == L"--apply-update")
         return RunApplyUpdate();

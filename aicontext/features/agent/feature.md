@@ -409,7 +409,8 @@ service had.
   - then the state directory is secured, the bundle folder replaces `<agent dir>\vector\` (copied to
     `vector.new`, swapped in via `vector.old`), the service is brought to the spec (failure actions
     back), the saved start type restored, and it is started if it was running **or its start type is
-    automatic** (an automatic service found stopped is waiting out a failure-restart delay);
+    automatic** (an automatic service found stopped is waiting out a failure-restart delay), but never
+    when the saved start type is disabled (an administrator's choice, and the SCM refuses the start);
   - the record is deleted once all that succeeded. An update killed half-way leaves the service
     disabled and the record in place: the next `--install` finds the record and restores what it says,
     not the disabled state it sees.
@@ -420,9 +421,16 @@ service had.
     administrator's fix restores it from the record.
 - `vector.old` is the only copy of the previous Vector during the swap: it is deleted only once `vector\`
   is in place, and a failed move back is reported with where the previous copy is. The data and config
-  folders are never emptied. A failure makes `--install` exit non-zero after the agent's own service is
-  registered. Without Vector in the bundle or beside the exe nothing is done.
-- `--uninstall` stops and deletes `HsmVector`, deletes the Vector folder the service was registered with
+  folders are never emptied. Without Vector in the bundle or beside the exe nothing is done.
+- **Exit codes** (`include/agent/exit_codes.hpp`): `--install` and `--uninstall` return 1 when the
+  agent's own service step fails, and **3** (`kExitVectorStepFailed`) when it succeeded and only the
+  Vector step failed. The install script (`install-hsmagent-service.cmd`, and the copy the server
+  generates, `AgentInstallerBundle.BuildInstallScript`) aborts on any other non-zero code, but on 3 it
+  still starts HSMAgent, then says the Vector step failed and exits 3: metrics do not stop because the
+  log shipper, not in use yet, could not be installed (a loose `%ProgramData%\HSM`, a handle held in a
+  state dir that must be rebuilt, a stop timeout).
+- `--uninstall` clears the failure actions of a running `HsmVector` before stopping it (so it is not
+  restarted if it exits non-zero), stops and deletes it, deletes the Vector folder the service was registered with
   (`...\vector` of its quoted `...\vector\bin\vector.exe`; never the folder beside an exe run from an
   agent bundle, and none when no service is registered), its `vector.old` and `vector.new` siblings, and
   the config folder; it keeps the data folder (a reinstall does not re-send every file still on the
@@ -565,7 +573,7 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   lane (`agent-release.yml`) runs the identical smoke step. The exe is also staged into the server
   image by `server-build.yml` (copied into `wwwroot/agent/` before publish) so the download serves a
   real bundle.
-- **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 50 cases): the
+- **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 51 cases): the
   fingerprint and checkpoint cases of the Rust crate, plus reads that stop once decided, an open file
   that can still be renamed, deleted and replaced the way Vector does (`FILE_SHARE_DELETE`), and a
   junction among the sources that is not followed; the lifecycle against a fake SCM that enforces the
@@ -573,7 +581,8 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   starting; Reconfigure opens with `SERVICE_START`; an update saves the record, disables the service
   and clears its failure actions before the stop, so nothing can start it during the swap, replaces
   after the stop, then restores spec, start type and running state and deletes the record, keeping
-  config and data; a stopped manual service stays stopped, a stopped automatic one is started; an
+  config and data; a stopped manual service stays stopped, a stopped automatic one is started, a
+  running one an administrator disabled is stopped and stays disabled, not started; an
   install killed after the disable is finished by the next one, which restores automatic and starts;
   an unsafe state dir leaves the service stopped and disabled with the record kept; a failed stop or
   reconfigure restores everything; an interrupted swap keeps `vector.old` and is undone even when the

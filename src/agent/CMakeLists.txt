@@ -115,7 +115,8 @@ if(HSM_AGENT_BUILD_TESTS)
             agent_retired_port_verdict_follows_the_probes
             agent_retired_port_notices_name_the_fix
             agent_retired_port_watcher_confirms_and_throttles
-            agent_retired_port_move_keeps_the_file_as_it_is_now)
+            agent_retired_port_move_keeps_the_file_as_it_is_now
+            agent_install_exit_code_keeps_vector_failures_apart)
         add_test(NAME ${name} COMMAND hsm_agent_tests ${name})
     endforeach()
 
@@ -173,6 +174,7 @@ if(HSM_AGENT_BUILD_TESTS)
                 vector_service_folder_comes_from_the_service_command_line
                 vector_service_state_dir_comes_from_the_known_folder
                 vector_service_stopped_automatic_service_is_started_after_the_update
+                vector_service_disabled_running_service_is_not_started_after_the_update
                 vector_service_killed_update_is_finished_by_the_next_install
                 vector_service_unsafe_state_dir_leaves_vector_stopped_and_disabled
                 vector_service_interrupted_swap_is_undone_before_looking_for_vector

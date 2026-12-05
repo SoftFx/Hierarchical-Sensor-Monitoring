@@ -853,6 +853,22 @@ namespace
         Check(rig.scm.running && rig.scm.start_type == vec::StartType::Automatic, "running, automatic");
     }
 
+    // An administrator disabled a running Vector (it runs until stopped): the update keeps it disabled
+    // and does not start it, which the SCM would refuse on every install with the record kept.
+    void DisabledRunningServiceIsNotStartedAfterTheUpdate()
+    {
+        Rig rig;
+        WriteFile(rig.layout.Executable(), "old vector");
+        rig.Registered(true, vec::StartType::Disabled);
+        std::string error;
+        const bool ok = rig.Install(&rig.bundle, error);
+        Check(ok, "update: " + error);
+        Check(Joined(rig.scm.calls) == kSuspend + ",stop,reconfigure,start-type=disabled,clear-record",
+              "stopped, swapped, left disabled: " + Joined(rig.scm.calls));
+        Check(!rig.scm.running && rig.scm.start_type == vec::StartType::Disabled && !rig.scm.record,
+              "stopped, disabled, no record");
+    }
+
     void FailedStopReplacesNothing()
     {
         Rig rig;
@@ -1031,7 +1047,8 @@ namespace
 
         ok = rig.Uninstall(error);
         Check(ok, "uninstall: " + error);
-        Check(Joined(rig.scm.calls) == "query,stop,delete", "stop then delete: " + Joined(rig.scm.calls));
+        Check(Joined(rig.scm.calls) == "query,clear-actions,stop,delete",
+              "failure actions cleared, stopped, deleted: " + Joined(rig.scm.calls));
         Check(!rig.scm.exists, "service gone");
         Check(!fs::exists(rig.layout.install_dir), "binary and licences gone");
         Check(!fs::exists(old_copy) && !fs::exists(staging), "the .old and .new folders gone");
@@ -1971,6 +1988,7 @@ namespace
             { "vector_service_folder_comes_from_the_service_command_line", VectorFolderComesFromTheServiceCommandLine },
             { "vector_service_state_dir_comes_from_the_known_folder", StateDirComesFromTheKnownFolder },
             { "vector_service_stopped_automatic_service_is_started_after_the_update", StoppedAutomaticServiceIsStartedAfterTheUpdate },
+            { "vector_service_disabled_running_service_is_not_started_after_the_update", DisabledRunningServiceIsNotStartedAfterTheUpdate },
             { "vector_service_killed_update_is_finished_by_the_next_install", KilledUpdateIsFinishedByTheNextInstall },
             { "vector_service_unsafe_state_dir_leaves_vector_stopped_and_disabled", UnsafeStateDirectoryLeavesVectorStoppedAndDisabled },
             { "vector_service_interrupted_swap_is_undone_before_looking_for_vector", InterruptedSwapIsUndoneBeforeLookingForVector },

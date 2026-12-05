@@ -3,6 +3,7 @@
 // every CI lane can run them; the data-dir DACL tests (#1279) are compiled on Windows only.
 
 #include "agent/config.hpp"
+#include "agent/exit_codes.hpp"
 #include "agent/launch_hint.hpp"
 #include "agent/retired_port.hpp"
 
@@ -328,6 +329,19 @@ namespace
         Check(contains(L"Logs: %ProgramData%\\HSM Agent\\logs"), "log location");
         Check(contains(L"README.txt"), "points at the bundle README");
         Check(std::wstring(hsm::agent::kLaunchHintTitle) == L"HSM Agent", "message box title");
+    }
+
+    // #2040: a failed Vector step has its own exit code, so the install scripts still start HSMAgent
+    // (metrics do not stop for the log shipper) and only a failure of the agent's own step aborts them.
+    void InstallExitCodeKeepsVectorFailuresApart()
+    {
+        using hsm::agent::AgentAndVectorExitCode;
+        using hsm::agent::kExitVectorStepFailed;
+        Check(kExitVectorStepFailed == 3, "the documented code the scripts test for");
+        Check(AgentAndVectorExitCode(0, true) == 0, "both steps succeeded");
+        Check(AgentAndVectorExitCode(0, false) == kExitVectorStepFailed, "agent installed, Vector failed");
+        Check(AgentAndVectorExitCode(1, true) == 1, "the agent's own failure");
+        Check(AgentAndVectorExitCode(1, false) == 1, "the agent's own failure wins");
     }
 
     // --- Retired server ports (#1655) ---------------------------------------------------------------
@@ -1201,6 +1215,7 @@ namespace
             { "agent_retired_port_notices_name_the_fix", RetiredPortNoticesNameTheFix },
             { "agent_retired_port_watcher_confirms_and_throttles", RetiredPortWatcherConfirmsAndThrottles },
             { "agent_retired_port_move_keeps_the_file_as_it_is_now", RetiredPortMoveKeepsTheFileAsItIsNow },
+            { "agent_install_exit_code_keeps_vector_failures_apart", InstallExitCodeKeepsVectorFailuresApart },
 #ifdef _WIN32
             { "agent_dir_acl_is_protected_system_and_admins_only", DirAclIsProtectedSystemAndAdminsOnly },
             { "agent_dir_acl_admin_reads_and_rewrites_config", DirAclAdminReadsAndRewritesConfig },

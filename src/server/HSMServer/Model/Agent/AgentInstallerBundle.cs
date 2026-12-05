@@ -37,6 +37,13 @@ namespace HSMServer.Model.Agent
         /// </summary>
         public const string VectorFolder = "vector";
 
+        /// <summary>
+        /// Exit code of <c>hsm-agent.exe --install</c> when the agent's service is installed and only the
+        /// Vector step failed (<c>kExitVectorStepFailed</c> in <c>src/agent/include/agent/exit_codes.hpp</c>):
+        /// the install script starts HSMAgent anyway and then exits with it.
+        /// </summary>
+        public const string VectorStepFailedExitCode = "3";
+
         /// <summary>Directory under wwwroot the server build stages the pinned agent exe + version.txt into.</summary>
         public const string StagingFolder = "agent";
         public const string VersionFileName = "version.txt";
@@ -181,16 +188,23 @@ namespace HSMServer.Model.Agent
                 ")",
                 "",
                 ":: The agent's Vector (product logs, #2040): a bundle with a vector\\ folder installs or updates it",
-                ":: beside the agent (service HsmVector, not started until the server configures it).",
+                ":: beside the agent (service HsmVector, not started until the server configures it). Exit code 3 means",
+                ":: the agent's service is installed and only the Vector step failed: HSMAgent is started all the same",
+                ":: (metrics do not wait for the log shipper), and the script ends with code 3 after saying so.",
                 "set \"VECTOR_FROM=\"",
                 "if exist \"%~dp0" + VectorFolder + "\\bin\\vector.exe\" set VECTOR_FROM=--vector-from \"%~dp0" + VectorFolder + "\"",
                 "\"%INSTALL_DIR%\\" + ExeName + "\" --install %VECTOR_FROM%",
-                "if %errorlevel% neq 0 (",
+                "set \"INSTALL_RC=%errorlevel%\"",
+                "if %INSTALL_RC% neq 0 if %INSTALL_RC% neq " + VectorStepFailedExitCode + " (",
                 "  echo HSM Agent --install failed. & pause & exit /b 1",
                 ")",
                 "sc start HSMAgent",
                 "if %errorlevel% neq 0 (",
                 "  echo HSM Agent failed to start. & pause & exit /b 1",
+                ")",
+                "if %INSTALL_RC% equ " + VectorStepFailedExitCode + " (",
+                "  echo HSM Agent installed and started, but installing its Vector failed ^(see the error above^); run this script again once it is fixed.",
+                "  pause & exit /b " + VectorStepFailedExitCode,
                 ")",
                 "echo HSM Agent installed and started.",
                 "pause",
