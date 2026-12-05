@@ -286,15 +286,32 @@ fn read_set(dir: &Path) -> Result<BTreeMap<String, String>, String> {
     Ok(set)
 }
 
-/// Remove every secret value from a message (`vector validate` resolved them).
+/// Remove every non-empty secret value from a message (`vector validate` resolved them), however
+/// short. One pass from left to right, the longest value first at each position, so a value that
+/// is part of another never leaves the rest of the longer one behind, and the marker put in is
+/// never searched again.
 fn redact(message: &str, secrets: &Secrets) -> String {
-    let mut message = message.to_string();
-    for value in secrets.0.values() {
-        if value.len() >= 3 {
-            message = message.replace(value.as_str(), "***");
+    let mut values: Vec<&str> = secrets
+        .0
+        .values()
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .collect();
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    let mut redacted = String::with_capacity(message.len());
+    let mut rest = message;
+    'next: while let Some(first) = rest.chars().next() {
+        for value in &values {
+            if let Some(after) = rest.strip_prefix(value) {
+                redacted.push_str("***");
+                rest = after;
+                continue 'next;
+            }
         }
+        redacted.push(first);
+        rest = &rest[first.len_utf8()..];
     }
-    message
+    redacted
 }
 
 impl<V: Validator, S: VectorService, M: MetricsSource> Applier<V, S, M> {

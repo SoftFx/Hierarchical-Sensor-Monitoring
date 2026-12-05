@@ -303,6 +303,33 @@ fn the_first_configuration_starts_vector_with_its_files_logins_and_base() {
     assert_eq!(state.files["app.json"], "r1");
 }
 
+/// Every non-empty login is removed from a refusal, however short, and one that is part of
+/// another does not leave the rest of the longer one behind.
+#[test]
+fn a_refusal_quotes_no_login_however_short() {
+    let mut host = Host::new();
+    let mut desired = configuration(
+        "v1",
+        vec![file(
+            "app.json",
+            "r1",
+            r#"{"transforms": {"x": {"type": "remap", "source": "INVALID"}}}"#,
+        )],
+    );
+    desired.secrets.0.insert("one".into(), "Q".into());
+    desired.secrets.0.insert("two".into(), "Q7".into());
+    desired.secrets.0.insert("inner".into(), "writ".into());
+    desired.secrets.0.insert("empty".into(), String::new());
+    let report = host.apply(&desired);
+    let FileOutcome::Refused { reason, .. } = &report.files["app.json"] else {
+        panic!("{report:#?}");
+    };
+    for value in ["Q", "Q7", "writer", "writ", "pw-not-real"] {
+        assert!(!reason.contains(value), "{value} leaked: {reason}");
+    }
+    assert!(reason.contains("bad VRL near"), "{reason}");
+}
+
 #[test]
 fn the_same_configuration_again_changes_nothing() {
     let mut host = Host::new();
