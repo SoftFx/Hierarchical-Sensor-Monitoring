@@ -75,7 +75,7 @@ Versions tested: Vector 0.63.0, VictoriaLogs v1.55.0, Caddy 2.11.4.
     3. the file was last changed longer ago than the period the server sent (the retention of the log's storage class);
     4. no process holds the file open for writing:
        - on Linux a scan of `/proc/*/fd`, matched by device and inode, that counts only descriptors `/proc/<pid>/fdinfo/<n>` shows open for writing (`O_WRONLY` or `O_RDWR`), because Vector itself keeps a read descriptor on every file it follows and a plain scan would never let a file go (step 0 did not see this because Vector ran in another container);
-       - on Windows an open with `GENERIC_READ | DELETE` access that shares read and delete only (`FILE_SHARE_READ | FILE_SHARE_DELETE`), which fails while any writer holds the file and is not disturbed by Vector's own handle;
+       - on Windows an open with `GENERIC_READ | DELETE` access that shares read only (`FILE_SHARE_READ`), which fails while any writer holds the file and is not disturbed by Vector's own handle (it only reads); while it is held, nobody can rename the file out of the deletion root between the checks and the delete (#2040, W2 step 3: read and delete were shared at first, which let a rename through);
     5. the files sink is the one of point 7, written by the agent;
     6. no line in the file is longer than the source's `max_line_bytes` (4 MiB). The file source discards such a line, once without a log line or a count, and its read position moves past it, so condition 1 alone would let a line go that the store never had. The agent scans the file before deleting it; if a line is too long it keeps the file and reports the source's state as "line too long", and the file stays until an administrator acts;
 

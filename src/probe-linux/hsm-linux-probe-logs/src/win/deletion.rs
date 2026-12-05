@@ -5,10 +5,13 @@
 //!
 //! 1. the file is opened beneath its deletion root without following a link
 //!    ([`crate::win::handles`]), with `DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES |
-//!    SYNCHRONIZE` and a share mode of read and delete only. A process that holds it open for
-//!    writing (or without sharing delete) makes the open fail with a sharing violation: a writer,
-//!    the file is kept (condition 4). While the handle is open, nobody can open it for writing;
-//!    Vector's own handle reads and shares delete, so it never stands in the way;
+//!    SYNCHRONIZE` and a share mode of read only. A process that holds it open for writing or
+//!    with `DELETE` (or without sharing read) makes the open fail with a sharing violation: the
+//!    file is kept (condition 4). While the handle is open nobody can open the file for writing,
+//!    nor with `DELETE`, which a rename needs: the file cannot be moved out of the root between
+//!    the checks and the delete. NTFS refuses to rename a folder with an open file below it, so
+//!    its folders cannot be moved either (both checked by the tests). Vector's own handle only
+//!    reads, and shares read, write and delete, so it never stands in the way;
 //! 2. through that handle: the same file (`FILE_ID_INFO`), one link, the size the survey saw and
 //!    so Vector's read position, the same modification time and still older than the retention
 //!    (never less than the policy's minimum), the same fingerprint, no line at least
@@ -35,7 +38,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfoEx, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_READ_DATA,
-    FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_READ,
 };
 
 use crate::files::{has_line_of_at_least, FileId, Survey, SurveyedFile};
@@ -47,9 +50,17 @@ use crate::rule::{check_survey, Kept, PassReport};
 use crate::topology::FileSource;
 use crate::win::handles::{final_path, open_file_beneath, open_root, Facts, OpenError};
 
-/// A test seam: called with the open file's path after the open and before the checks through
-/// the handle.
-pub type AfterOpen<'a> = &'a mut dyn FnMut(&Path);
+/// Where a [`Hook`] is called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The file is open; nothing is checked through the handle yet.
+    Opened,
+    /// Every check passed; the delete is next.
+    Checked,
+}
+
+/// A test seam: called with the open file's path at each [`Stage`].
+pub type Hook<'a> = &'a mut dyn FnMut(Stage, &Path);
 
 type ScanKey = (FileId, u64, SystemTime, (i64, i64), u64);
 
@@ -79,7 +90,7 @@ impl WinDeleter {
         policies: &[SourcePolicy],
         survey: &Survey,
         now: SystemTime,
-        mut after_open: Option<AfterOpen<'_>>,
+        mut hook: Option<Hook<'_>>,
     ) -> PassReport {
         let mut report = PassReport::default();
         if !survey.doubts.is_empty() {
@@ -145,15 +156,7 @@ impl WinDeleter {
                     })
                     .clone()
                     .map_err(|message| Kept::Error { message })?;
-                self.delete(
-                    file,
-                    source,
-                    policy,
-                    &root,
-                    &real_root,
-                    now,
-                    &mut after_open,
-                )
+                self.delete(file, source, policy, &root, &real_root, now, &mut hook)
             });
             match verdict {
                 Ok(()) => report
@@ -180,29 +183,25 @@ impl WinDeleter {
         root: &Path,
         real_root: &str,
         now: SystemTime,
-        after_open: &mut Option<AfterOpen<'_>>,
+        hook: &mut Option<Hook<'_>>,
     ) -> Result<(), Kept> {
         let error = |what: &str, error: &dyn std::fmt::Display| Kept::Error {
             message: format!("{what} {}: {error}", file.path.display()),
         };
-        let mut handle = match open_file_beneath(
-            root,
-            &file.path,
-            DELETE | FILE_READ_DATA,
-            FILE_SHARE_READ | FILE_SHARE_DELETE,
-        ) {
-            Ok(handle) => handle,
-            Err(OpenError::Sharing) => return Err(Kept::OpenForWriting),
-            Err(OpenError::NotFound) => return Err(Kept::ChangedDuringDelete),
-            Err(OpenError::Link(link)) => {
-                return Err(Kept::DeletionBlocked {
-                    why: format!("{} is a link", link.display()),
-                })
-            }
-            Err(other) => return Err(error("cannot open", &other)),
-        };
-        if let Some(hook) = after_open.as_mut() {
-            hook(&file.path);
+        let mut handle =
+            match open_file_beneath(root, &file.path, DELETE | FILE_READ_DATA, FILE_SHARE_READ) {
+                Ok(handle) => handle,
+                Err(OpenError::Sharing) => return Err(Kept::OpenForWriting),
+                Err(OpenError::NotFound) => return Err(Kept::ChangedDuringDelete),
+                Err(OpenError::Link(link)) => {
+                    return Err(Kept::DeletionBlocked {
+                        why: format!("{} is a link", link.display()),
+                    })
+                }
+                Err(other) => return Err(error("cannot open", &other)),
+            };
+        if let Some(hook) = hook.as_mut() {
+            hook(Stage::Opened, &file.path);
         }
         let facts = Facts::of(&handle).map_err(|e| error("cannot stat", &e))?;
         if facts.directory || facts.id() != file.id {
@@ -261,6 +260,9 @@ impl WinDeleter {
         if !platform::is_under(Path::new(&real), Path::new(real_root), PathFlavor::Windows) {
             return Err(Kept::FinalPathOutsideRoot { path: real });
         }
+        if let Some(hook) = hook.as_mut() {
+            hook(Stage::Checked, &file.path);
+        }
         posix_delete(&handle)
     }
 }
@@ -310,7 +312,7 @@ mod tests {
     use serde_json::json;
     use std::fs::{self, File, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_WRITE};
 
     const DAY: Duration = Duration::from_secs(86_400);
 
@@ -324,8 +326,15 @@ mod tests {
 
     impl Host {
         fn new(name: &str) -> Host {
+            Host::at(name, &["app"])
+        }
+
+        /// The source's folder at `logs\<folders>`.
+        fn at(name: &str, folders: &[&str]) -> Host {
             let dir = scratch(name);
-            let app = dir.join("logs").join("app");
+            let app = folders
+                .iter()
+                .fold(dir.join("logs"), |path, name| path.join(name));
             fs::create_dir_all(&app).unwrap();
             Host {
                 data: dir.join("data"),
@@ -382,7 +391,7 @@ mod tests {
             .unwrap();
         }
 
-        fn run(&self, after_open: Option<AfterOpen<'_>>) -> PassReport {
+        fn run(&self, hook: Option<Hook<'_>>) -> PassReport {
             let sources = [self.source()];
             let survey = Survey::take(&sources, std::slice::from_ref(&self.dir));
             assert!(survey.doubts.is_empty(), "{:?}", survey.doubts);
@@ -398,7 +407,7 @@ mod tests {
                 max_line_bytes: FingerprintSettings::default().max_line_bytes as u64,
                 delete_outside_root: true,
             }];
-            WinDeleter::new(policy).run(&sources, &policies, &survey, SystemTime::now(), after_open)
+            WinDeleter::new(policy).run(&sources, &policies, &survey, SystemTime::now(), hook)
         }
     }
 
@@ -484,29 +493,81 @@ mod tests {
         fs::remove_dir_all(&host.dir).unwrap();
     }
 
-    /// The file moved out of the deletion root after the survey (here: between the open and the
-    /// checks): its final path says so, and it is kept.
+    /// Try to move `from` to `to` at both stages of a delete, by both kinds of rename (POSIX
+    /// semantics first, as `std` does, and `MoveFileExW`): the moves that succeeded.
+    fn moves_while_held(host: &Host, from: &Path, to: &Path) -> (PassReport, Vec<String>) {
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let mut moved = Vec::new();
+        let mut hook = |stage: Stage, _: &Path| {
+            if fs::rename(from, to).is_ok() {
+                moved.push(format!("{stage:?}: std rename"));
+                fs::rename(to, from).unwrap();
+            }
+            let (a, b) = (
+                crate::win::handles::wide(from.as_os_str()),
+                crate::win::handles::wide(to.as_os_str()),
+            );
+            // SAFETY: two NUL-terminated wide strings that live across the call.
+            if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } != 0 {
+                moved.push(format!("{stage:?}: MoveFileExW"));
+                fs::rename(to, from).unwrap();
+            }
+            // The last chance: leave it moved after the checks, as an attacker would.
+            if stage == Stage::Checked {
+                let _ = fs::rename(from, to);
+            }
+        };
+        let report = host.run(Some(&mut hook));
+        (report, moved)
+    }
+
+    /// While the delete holds the file, nobody can rename it out of the deletion root (the
+    /// handle does not share delete, and a rename needs it): the file goes from its own place.
     #[test]
-    fn a_file_whose_final_path_left_the_root_is_kept() {
+    fn the_held_file_cannot_be_renamed_out_of_the_root() {
         let host = Host::new("moved");
         let file = host.file("moved.log", b"first line\n");
         host.delivered(&[&file]);
         let elsewhere = host.dir.join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
         let moved = elsewhere.join("moved.log");
-        let mut hook = |path: &Path| fs::rename(path, &moved).unwrap();
-        let report = host.run(Some(&mut hook));
-        match kept(&report, &file) {
-            Some(Kept::FinalPathOutsideRoot { path }) => {
-                assert!(
-                    path.to_lowercase().ends_with(r"elsewhere\moved.log"),
-                    "{path}"
-                )
-            }
-            other => panic!("{other:?} {report:?}"),
-        }
-        assert!(moved.exists());
+        let (report, moves) = moves_while_held(&host, &file, &moved);
+        assert!(moves.is_empty(), "renamed while held: {moves:?} {report:?}");
+        assert_eq!(
+            report.deleted,
+            vec![("app".to_string(), file.clone())],
+            "{report:?}"
+        );
+        assert!(!file.exists() && !moved.exists());
         fs::remove_dir_all(&host.dir).unwrap();
+    }
+
+    /// Nor can a folder above it be renamed out of the root while the file is held: NTFS refuses
+    /// to rename a folder with an open file below it (checked here for the parent and the
+    /// grandparent, by both kinds of rename).
+    #[test]
+    fn the_held_files_folders_cannot_be_renamed_out_of_the_root() {
+        for (name, moving) in [("parent", 2), ("grandparent", 1)] {
+            let host = Host::at(&format!("moved-{name}"), &["app", "deep"]);
+            let file = host.file("inner.log", b"first line\n");
+            host.delivered(&[&file]);
+            let elsewhere = host.dir.join("elsewhere");
+            fs::create_dir_all(&elsewhere).unwrap();
+            let folder = host.app.ancestors().nth(2 - moving).unwrap().to_path_buf();
+            let target = elsewhere.join(folder.file_name().unwrap());
+            let (report, moves) = moves_while_held(&host, &folder, &target);
+            assert!(
+                moves.is_empty(),
+                "{name} renamed while held: {moves:?} {report:?}"
+            );
+            assert_eq!(
+                report.deleted,
+                vec![("app".to_string(), file.clone())],
+                "{report:?}"
+            );
+            assert!(!file.exists() && !target.exists());
+            fs::remove_dir_all(&host.dir).unwrap();
+        }
     }
 
     /// A second name, made before the survey or between the open and the delete: kept.
@@ -521,7 +582,11 @@ mod tests {
         assert_eq!(kept(&report, &file), Some(Kept::HardLinked), "{report:?}");
         fs::remove_file(&other).unwrap();
 
-        let mut hook = |path: &Path| fs::hard_link(path, &other).unwrap();
+        let mut hook = |stage: Stage, path: &Path| {
+            if stage == Stage::Opened {
+                fs::hard_link(path, &other).unwrap()
+            }
+        };
         let report = host.run(Some(&mut hook));
         assert_eq!(kept(&report, &file), Some(Kept::HardLinked), "{report:?}");
         assert!(file.exists() && other.exists());

@@ -7,6 +7,12 @@
  * the status a pass returned into the values of the product logs sensors (the table is the golden
  * tests/contracts/product-logs/sensors.json). A handle is used from one thread at a time.
  *
+ * Re-entry: hsm_logs_pass calls the hsm_logs_host_t callbacks. A callback may call
+ * hsm_logs_readings, hsm_logs_sensor_table and hsm_logs_free, but a call of hsm_logs_pass on a
+ * handle that is in a pass (from a callback, or from another thread) returns NULL with an error
+ * and does nothing; hsm_logs_close on it only marks it, and the running pass closes it when it
+ * returns (the handle must not be used after that pass).
+ *
  * Every function returns an error instead of throwing or aborting: a panic inside the library is
  * caught at the boundary. Every string it returns is UTF-8, NUL-terminated, and freed with
  * hsm_logs_free.
@@ -101,7 +107,8 @@ char* hsm_logs_sensor_table(char** error);
 /* Frees a string this library returned. NULL is ignored. */
 void hsm_logs_free(char* text);
 
-/* Closes a handle. NULL is ignored. */
+/* Closes a handle. NULL is ignored. Called from a callback during a pass on the same handle, the
+ * close happens when that pass returns. */
 void hsm_logs_close(hsm_logs_t* logs);
 
 #ifdef __cplusplus

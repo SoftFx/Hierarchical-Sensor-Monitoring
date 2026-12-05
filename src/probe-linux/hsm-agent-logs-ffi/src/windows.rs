@@ -1,6 +1,8 @@
+use std::cell::UnsafeCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime};
 
 use hsm_linux_probe_logs::sensors::{
@@ -13,8 +15,25 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 /// `hsm_logs_t`: one host's product logs between passes.
+///
+/// A pass calls the host's callbacks, and a callback may call back into the library. Only a pass
+/// takes the agent mutably, and only after it set `busy`: a pass entered while another runs
+/// (re-entered from a callback, or from another thread) is refused without touching the agent, and
+/// a close during a pass only sets `close_after_pass`, which the running pass acts on when it
+/// returns.
 pub struct HsmLogs {
-    agent: WindowsAgent,
+    busy: AtomicBool,
+    close_after_pass: AtomicBool,
+    agent: UnsafeCell<WindowsAgent>,
+}
+
+/// Clears `busy` when the pass ends, a panic included.
+struct Busy<'a>(&'a AtomicBool);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Runs `body`, turning an `Err` or a panic into `None` with `*error` set.
@@ -80,9 +99,26 @@ pub unsafe extern "C" fn hsm_logs_open(
             return Err("host is NULL".into());
         }
         let agent = WindowsAgent::open(&layout, *host)?;
-        Ok(Box::into_raw(Box::new(HsmLogs { agent })))
+        Ok(Box::into_raw(Box::new(HsmLogs {
+            busy: AtomicBool::new(false),
+            close_after_pass: AtomicBool::new(false),
+            agent: UnsafeCell::new(agent),
+        })))
     })
     .unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: handles freed on this thread.
+    static DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Drop for HsmLogs {
+    fn drop(&mut self) {
+        DROPS.with(|drops| drops.set(drops.get() + 1));
+    }
 }
 
 #[cfg(test)]
@@ -92,8 +128,8 @@ thread_local! {
 }
 
 /// # Safety
-/// `logs` came from [`hsm_logs_open`] and is not used by another thread; `handover_path` is a
-/// NUL-terminated string; `error` is NULL or writable.
+/// `logs` came from [`hsm_logs_open`] and is not closed; `handover_path` is a NUL-terminated
+/// string; `error` is NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn hsm_logs_pass(
     logs: *mut HsmLogs,
@@ -101,14 +137,28 @@ pub unsafe extern "C" fn hsm_logs_pass(
     wall_ms: i64,
     error: *mut *mut c_char,
 ) -> *mut c_char {
-    guarded(error, || {
-        let logs = logs.as_mut().ok_or("logs is NULL")?;
+    let mut ran = false;
+    let status = guarded(error, || {
+        // Shared until `busy` is ours: a re-entered call never makes a second `&mut`.
+        let handle = logs.as_ref().ok_or("logs is NULL")?;
         let handover = text(handover_path, "handover_path")?;
+        if handle.busy.swap(true, Ordering::Acquire) {
+            return Err(
+                "hsm_logs_pass: the handle is in a pass already (called from a callback, \
+                        or from another thread): not run"
+                    .into(),
+            );
+        }
+        ran = true;
+        let _busy = Busy(&handle.busy);
         #[cfg(test)]
         if PANIC_IN_PASS.with(|flag| flag.replace(false)) {
             panic!("injected");
         }
-        let status = logs.agent.pass(
+        // SAFETY: `busy` was false and is ours until `_busy` drops: no other reference to the
+        // agent exists, and a re-entered pass returns above without making one.
+        let agent = &mut *handle.agent.get();
+        let status = agent.pass(
             Path::new(handover),
             SystemTime::now(),
             Instant::now(),
@@ -116,7 +166,12 @@ pub unsafe extern "C" fn hsm_logs_pass(
         );
         Ok(into_c(status.render()))
     })
-    .unwrap_or(std::ptr::null_mut())
+    .unwrap_or(std::ptr::null_mut());
+    // A close a callback asked for during this pass happens now that the pass is over.
+    if ran && (*logs).close_after_pass.load(Ordering::Acquire) {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(logs))));
+    }
+    status
 }
 
 /// `delivery_json`, as the header describes it.
@@ -255,12 +310,19 @@ pub unsafe extern "C" fn hsm_logs_free(text: *mut c_char) {
 }
 
 /// # Safety
-/// `logs` is NULL or came from [`hsm_logs_open`] and is not closed yet.
+/// `logs` is NULL or came from [`hsm_logs_open`] and is not closed yet. During a pass on it (a
+/// callback closing it) the close is deferred to the end of that pass.
 #[no_mangle]
 pub unsafe extern "C" fn hsm_logs_close(logs: *mut HsmLogs) {
-    if !logs.is_null() {
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(logs))));
+    if logs.is_null() {
+        return;
     }
+    // During a pass (a callback closing the handle): the pass frees it when it returns.
+    if (*logs).busy.load(Ordering::Acquire) {
+        (*logs).close_after_pass.store(true, Ordering::Release);
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(logs))));
 }
 
 #[cfg(test)]
@@ -401,6 +463,10 @@ mod tests {
     }
 
     fn open(dir: &Path) -> *mut HsmLogs {
+        open_with(dir, host())
+    }
+
+    fn open_with(dir: &Path, host: HostCallbacks) -> *mut HsmLogs {
         let layout = json!({
             "programData": dir.join("pd").display().to_string(),
             "stateDir": dir.join("state").display().to_string(),
@@ -408,7 +474,6 @@ mod tests {
         })
         .to_string();
         let layout = CString::new(layout).unwrap();
-        let host = host();
         let mut error = std::ptr::null_mut();
         let logs = unsafe { hsm_logs_open(layout.as_ptr(), &host, &mut error) };
         assert!(error.is_null(), "{}", take(error));
@@ -545,6 +610,111 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&table).unwrap(),
             sensors::table(&WINDOWS)
+        );
+    }
+
+    /// What the re-entering callback did: the host's context.
+    struct Reentry {
+        logs: *mut HsmLogs,
+        handover: CString,
+        close: bool,
+        entered: bool,
+        inner: Option<Result<String, String>>,
+        /// Handles freed on this thread right after the callback's close.
+        drops_at_close: Option<usize>,
+    }
+
+    /// `query_state` that calls back into the library on the handle in the middle of its pass.
+    unsafe extern "C" fn reentering_query(
+        context: *mut c_void,
+        state: *mut ServiceState,
+        _: *mut c_char,
+        _: usize,
+    ) -> i32 {
+        let reentry = &mut *(context as *mut Reentry);
+        *state = ServiceState {
+            exists: 1,
+            running: 0,
+            start_type: START_MANUAL,
+        };
+        if reentry.entered {
+            return 0;
+        }
+        reentry.entered = true;
+        if reentry.close {
+            hsm_logs_close(reentry.logs);
+            reentry.drops_at_close = Some(DROPS.with(|drops| drops.get()));
+            return 0;
+        }
+        let mut error = std::ptr::null_mut();
+        let status = hsm_logs_pass(reentry.logs, reentry.handover.as_ptr(), 3, &mut error);
+        reentry.inner = Some(if status.is_null() {
+            Err(take(error))
+        } else {
+            Ok(take(status))
+        });
+        0
+    }
+
+    fn reentering(dir: &Path, close: bool) -> Box<Reentry> {
+        let mut reentry = Box::new(Reentry {
+            logs: std::ptr::null_mut(),
+            handover: CString::new(dir.join("handover.json").display().to_string()).unwrap(),
+            close,
+            entered: false,
+            inner: None,
+            drops_at_close: None,
+        });
+        let mut host = host();
+        host.context = &mut *reentry as *mut Reentry as *mut c_void;
+        host.query_state = Some(reentering_query);
+        reentry.logs = open_with(dir, host);
+        reentry
+    }
+
+    /// A callback that calls `hsm_logs_pass` on the handle in a pass gets an error, and the
+    /// outer pass goes on.
+    #[test]
+    fn a_pass_re_entered_from_a_callback_is_refused() {
+        let dir = scratch("reenter");
+        let mut reentry = reentering(&dir, false);
+        let handover = reentry.handover.clone();
+        let mut error = std::ptr::null_mut();
+        let status = unsafe { hsm_logs_pass(reentry.logs, handover.as_ptr(), 1, &mut error) };
+        assert!(error.is_null());
+        assert_eq!(Status::parse(&take(status)).unwrap().wall_ms, 1);
+        match reentry.inner.take() {
+            Some(Err(message)) => assert!(message.contains("in a pass"), "{message}"),
+            other => panic!("the inner pass ran: {other:?}"),
+        }
+        // The handle is free again afterwards.
+        reentry.entered = true;
+        let status = unsafe { hsm_logs_pass(reentry.logs, handover.as_ptr(), 2, &mut error) };
+        assert_eq!(Status::parse(&take(status)).unwrap().wall_ms, 2);
+        unsafe { hsm_logs_close(reentry.logs) };
+    }
+
+    /// A callback that closes the handle in a pass: the close waits for the pass to return,
+    /// which then frees the handle.
+    #[test]
+    fn a_close_from_a_callback_waits_for_the_pass() {
+        let dir = scratch("close");
+        let reentry = reentering(&dir, true);
+        let before = DROPS.with(|drops| drops.get());
+        let mut error = std::ptr::null_mut();
+        let status =
+            unsafe { hsm_logs_pass(reentry.logs, reentry.handover.as_ptr(), 1, &mut error) };
+        assert!(error.is_null());
+        assert_eq!(
+            reentry.drops_at_close,
+            Some(before),
+            "not freed inside the pass"
+        );
+        assert_eq!(Status::parse(&take(status)).unwrap().wall_ms, 1);
+        assert_eq!(
+            DROPS.with(|drops| drops.get()),
+            before + 1,
+            "freed once, after the pass"
         );
     }
 }

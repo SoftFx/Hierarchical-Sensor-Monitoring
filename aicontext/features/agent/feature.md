@@ -527,7 +527,9 @@ every entry point catches a panic and returns an error). **Not wired into `hsm-a
   id); size, times, link count and the fingerprint come from one handle. A name reached through a link
   under a read root turns deletion off for its whole source (Vector follows it, the agent does not).
 - **Delete** (`win/deletion.rs`): one handle with `DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES |
-  SYNCHRONIZE` sharing read and delete only, so any writer makes the open a sharing violation (kept);
+  SYNCHRONIZE` sharing read only, so any writer (or another holder of `DELETE`) makes the open a
+  sharing violation (kept), and while it is held nobody can rename the file out of the root (a rename
+  needs `DELETE`; NTFS also refuses to rename a folder with an open file below it, checked by the tests);
   through it the same id, one link, the surveyed size and mtime, age over retention (never under the
   policy minimum), the same fingerprint, no line of at least `max_line_bytes`, not read-only, and a
   final path (`GetFinalPathNameByHandleW`) under the deletion root's own final path; then
