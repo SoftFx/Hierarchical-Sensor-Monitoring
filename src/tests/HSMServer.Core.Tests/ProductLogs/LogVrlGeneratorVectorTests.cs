@@ -71,30 +71,10 @@ namespace HSMServer.Core.Tests.ProductLogs
                 ],
             };
 
-            var options = new LogVrlOptions { DefaultClass = "standard" };
-            var stages = LogVrlGenerator.All(rules, "in", options);
-            var router = LogVrlGenerator.ClassRouter(Classes, stages.OutputId, options);
-
-            var transforms = LogVrlGenerator.ToTransforms(stages);
-
-            foreach (var component in router.Components)
-                transforms[component.Id] = component.Definition.DeepClone();
-
             var note = "{{ .host }}\" + \"x";
+            var router = Router();
 
-            var config = new JsonObject
-            {
-                ["sources"] = new JsonObject { ["in"] = new JsonObject { ["type"] = "demo_logs", ["format"] = "shuffle", ["lines"] = new JsonArray("x") } },
-                ["transforms"] = transforms,
-                ["sinks"] = new JsonObject
-                {
-                    ["out"] = new JsonObject
-                    {
-                        ["type"] = "blackhole",
-                        ["inputs"] = new JsonArray([.. Classes.Select(c => (JsonNode)LogVrlGenerator.ClassOutput(router, c)), $"{router.OutputId}._unmatched"]),
-                    },
-                },
-                ["tests"] = new JsonArray(
+            RunInVector(rules,
                     Test("a parsed JSON field cannot change whose line it is; JSON keys are masked before parsing",
                         Line("tts", "webapp", "main", """{"product":"evil","host":"evil","log":"evil","level":"info","apiKey":"k-123"}"""),
                         LogVrlGenerator.ClassOutput(router, "long"),
@@ -117,8 +97,59 @@ namespace HSMServer.Core.Tests.ProductLogs
                         LogVrlGenerator.ClassOutput(router, "standard"),
                         ".product == \"real\"", ".lvl == \"INFO\""),
 
+                    // The masking remap reroutes a line it fails on to this component (no rule can make the masking
+                    // fail, so the line is put where the reroute puts it): it goes on with a marker, never its text.
+                    TestAt("hsm_logs_mask_failed", "a line whose masking failed is stored with a marker instead of its text, and not parsed",
+                        Line("tts", "webapp", "main", """{"apiKey":"raw-secret","level":"info"}"""),
+                        LogVrlGenerator.ClassOutput(router, "long"),
+                        ".message == \"[masking failed]\"", ".hsm_masking_failed == true", ".product == \"real\"",
+                        ".product_type == \"tts\"", "!exists(.apiKey)", "!exists(.hsm_rule_failed)", "!exists(.note)"),
+
                     DropTest("a Drop step drops the line", Line("tts", "webapp", "main", """{"level":"trace"}"""),
-                        [.. Classes.Select(c => LogVrlGenerator.ClassOutput(router, c))])),
+                        [.. Classes.Select(c => LogVrlGenerator.ClassOutput(router, c))]));
+        }
+
+        [VectorFact]
+        public void NoRulesAtAll_StillMakeAConfigurationVectorRuns()
+        {
+            var router = Router();
+
+            RunInVector(new LogRuleSet([], []),
+                Test("a line passes unchanged to the store's default class",
+                    Line("tts", "web", "main", "plain line"),
+                    LogVrlGenerator.ClassOutput(router, "standard"),
+                    ".message == \"plain line\"", ".product == \"real\"", "!exists(.hsm_masking_failed)"));
+        }
+
+
+        private static readonly LogVrlOptions Options = new() { DefaultClass = "standard" };
+
+        // The router as RunInVector builds it: its ids do not depend on the rules.
+        private static VrlStage Router() => LogVrlGenerator.ClassRouter(Classes, "x", Options);
+
+        private static void RunInVector(LogRuleSet rules, params JsonObject[] tests)
+        {
+            var stages = LogVrlGenerator.All(rules, "in", Options);
+            var router = LogVrlGenerator.ClassRouter(Classes, stages.OutputId, Options);
+
+            var transforms = LogVrlGenerator.ToTransforms(stages);
+
+            foreach (var component in router.Components)
+                transforms[component.Id] = component.Definition.DeepClone();
+
+            var config = new JsonObject
+            {
+                ["sources"] = new JsonObject { ["in"] = new JsonObject { ["type"] = "demo_logs", ["format"] = "shuffle", ["lines"] = new JsonArray("x") } },
+                ["transforms"] = transforms,
+                ["sinks"] = new JsonObject
+                {
+                    ["out"] = new JsonObject
+                    {
+                        ["type"] = "blackhole",
+                        ["inputs"] = new JsonArray([.. Classes.Select(c => (JsonNode)LogVrlGenerator.ClassOutput(router, c)), $"{router.OutputId}._unmatched"]),
+                    },
+                },
+                ["tests"] = new JsonArray([.. tests]),
             };
 
             var folder = Path.Combine(Path.GetTempPath(), "hsm-vrl-" + Guid.NewGuid().ToString("N"));
@@ -149,10 +180,13 @@ namespace HSMServer.Core.Tests.ProductLogs
             ["message"] = message,
         };
 
-        private static JsonObject Test(string name, JsonObject line, string output, params string[] conditions) => new()
+        private static JsonObject Test(string name, JsonObject line, string output, params string[] conditions) =>
+            TestAt("hsm_logs_mask", name, line, output, conditions);
+
+        private static JsonObject TestAt(string insertAt, string name, JsonObject line, string output, params string[] conditions) => new()
         {
             ["name"] = name,
-            ["inputs"] = new JsonArray(new JsonObject { ["insert_at"] = "hsm_logs_mask", ["type"] = "log", ["log_fields"] = line }),
+            ["inputs"] = new JsonArray(new JsonObject { ["insert_at"] = insertAt, ["type"] = "log", ["log_fields"] = line }),
             ["outputs"] = new JsonArray(new JsonObject
             {
                 ["extract_from"] = output,

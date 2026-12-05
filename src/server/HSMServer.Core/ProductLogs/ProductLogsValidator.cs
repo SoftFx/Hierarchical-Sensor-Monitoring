@@ -41,6 +41,7 @@ namespace HSMServer.Core.ProductLogs
 
         public static readonly IReadOnlySet<string> ReservedFields = new HashSet<string>(
             StampedFields.Concat([LogVrlOptions.DefaultMessageField, LogVrlOptions.DefaultTimeField, LogVrlOptions.DefaultFailureField,
+                LogVrlOptions.DefaultMaskingFailedField,
                 "_msg", "_time", "_stream", "_stream_id", "_stream_fields"]),
             StringComparer.Ordinal);
 

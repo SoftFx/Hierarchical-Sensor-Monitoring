@@ -13,10 +13,10 @@ namespace HSMServer.Core.Model
         CanAddSensors = 4,
         CanReadSensorData = 8,
 
-        // May ship the product's logs: the agent holding the key gets the host log configuration
-        // and what it needs to write to the log store (#2037). Granted by administrators only and
-        // never part of FullPermissions: a new default key does not send logs until an
-        // administrator (or the agent's shipping switch, step 5) grants it. A server that
+        // Only an agent whose key has it receives the host log configuration, which carries the
+        // log store's write logins (#2037). Granted by administrators only and never part of
+        // FullPermissions: a new default key gets no log configuration until an administrator
+        // (or the agent's shipping switch, step 5) grants it. A server that
         // predates the flag keeps the bit as it loads it and drops it only when an
         // administrator re-permissions the key there.
         CanSendLogs = 16,

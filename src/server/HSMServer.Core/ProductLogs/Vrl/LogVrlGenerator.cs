@@ -14,10 +14,18 @@ namespace HSMServer.Core.ProductLogs.Vrl
         public const string DefaultMessageField = "message";
         public const string DefaultTimeField = "timestamp";
         public const string DefaultFailureField = "hsm_rule_failed";
+        public const string DefaultMaskingFailedField = "hsm_masking_failed";
+        public const string DefaultMaskingFailedMessage = "[masking failed]";
 
 
         // The field of the raw line: masked by the masking rules, parsed by default, never written by a rule.
         public string MessageField { get; init; } = DefaultMessageField;
+
+        // The field (true) and the message text a line gets when its masking failed: the raw text is replaced, never
+        // passed on, and the line is still stored, so the failure is counted and seen.
+        public string MaskingFailedField { get; init; } = DefaultMaskingFailedField;
+
+        public string MaskingFailedMessage { get; init; } = DefaultMaskingFailedMessage;
 
         // The field a Timestamp step writes the parsed time to.
         public string TimeField { get; init; } = DefaultTimeField;
@@ -38,9 +46,16 @@ namespace HSMServer.Core.ProductLogs.Vrl
 
 
     /// <summary>
-    /// The components of one stage and the id of the last one, which the next stage takes as its input.
+    /// The components of one stage and the outputs the next stage takes as its inputs.
     /// </summary>
-    public sealed record VrlStage(IReadOnlyList<VectorComponent> Components, string OutputId);
+    public sealed record VrlStage(IReadOnlyList<VectorComponent> Components, IReadOnlyList<string> Outputs)
+    {
+        public VrlStage(IReadOnlyList<VectorComponent> components, string outputId) : this(components, [outputId]) { }
+
+
+        /// <summary>The output of a stage that has one (every stage but masking, which has two).</summary>
+        public string OutputId => Outputs.Count == 1 ? Outputs[0] : throw new InvalidOperationException("The stage has several outputs: take Outputs.");
+    }
 
 
     /// <summary>Everything the transforms are generated from: the masking rules of all types and every product type.</summary>
@@ -60,8 +75,10 @@ namespace HSMServer.Core.ProductLogs.Vrl
     /// class into the metadata <c>%hsm_class</c>), and the class router, whose output per class feeds that class's sink.
     ///
     /// Masking comes first and nothing but the masking stage may take the source as its input: no buffer and no sink
-    /// sees a line before it is masked. The masking stage drops a line it fails on (it cannot fail on a string message;
-    /// a message that is not a string is masked as its JSON text) rather than pass it on unmasked.
+    /// sees a line before it is masked. A line the masking fails on (it cannot fail on a string message; a message that
+    /// is not a string is masked as its JSON text) leaves the masking remap by its <c>dropped</c> output into a second
+    /// component, which replaces the message with a fixed marker and sets the marker field: the raw text never goes on,
+    /// and the line is not silently lost either: it is stored, so the failure is counted and seen. Parsing skips it.
     ///
     /// The three guards that keep a rule from setting the fields that say whose line it is:
     /// 1. the validator refuses a step that writes one of them, a regex group named after one included;
@@ -75,17 +92,22 @@ namespace HSMServer.Core.ProductLogs.Vrl
         public const string StampMetadata = "%hsm_stamp";
         public const string ClassMetadata = "%hsm_class";
 
+        // The application and log of a line, as a glob of a rule reads them (an absent one is empty).
+        private const string AppExpression = "(string(.application) ?? \"\")";
+        private const string LogExpression = "(string(.log) ?? \"\")";
 
-        public static VrlStage Masking(LogRuleSet rules, string inputId, LogVrlOptions options = null)
+
+        public static VrlStage Masking(LogRuleSet rules, string inputId, LogVrlOptions options = null) =>
+            Masking(rules, [inputId], options);
+
+        public static VrlStage Masking(LogRuleSet rules, IReadOnlyList<string> inputIds, LogVrlOptions options = null)
         {
             options ??= new();
 
             var vrl = new StringBuilder();
 
             // The snapshot: the stamped fields as the line arrived with them.
-            vrl.Append(StampMetadata).Append(" = {");
-            vrl.Append(string.Join(", ", ProductLogsValidator.StampedFields.Order(StringComparer.Ordinal).Select(f => $"{Str(f)}: {Path(f)}")));
-            vrl.AppendLine("}");
+            AppendStampSnapshot(vrl);
 
             var message = Path(options.MessageField);
 
@@ -105,25 +127,43 @@ namespace HSMServer.Core.ProductLogs.Vrl
             vrl.AppendLine("}");
 
             var id = options.IdPrefix + "mask";
+            var failedId = options.IdPrefix + "mask_failed";
 
-            // A line the masking failed on is dropped, never passed on as it came: an unmasked credential does not leave the host.
-            return new VrlStage([Remap(id, inputId, vrl.ToString(), dropOnAbort: true, dropOnError: true)], id);
+            // A line the masking failed on is never passed on as it came: the remap reroutes it, as it arrived, to its
+            // "dropped" output, and the component after it replaces the message before anything else sees the line.
+            var mask = Remap(id, inputIds, vrl.ToString(), dropOnAbort: true, dropOnError: true);
+            mask.Definition["reroute_dropped"] = true;
+
+            var failed = new StringBuilder();
+
+            AppendStampSnapshot(failed);
+            failed.AppendLine($"{message} = {Str(options.MaskingFailedMessage)}");
+            failed.AppendLine($"{Path(options.MaskingFailedField)} = true");
+
+            return new VrlStage([mask, Remap(failedId, [id + ".dropped"], failed.ToString(), dropOnAbort: false)], [id, failedId]);
         }
 
-        public static VrlStage Parsing(LogRuleSet rules, string inputId, LogVrlOptions options = null)
+        public static VrlStage Parsing(LogRuleSet rules, string inputId, LogVrlOptions options = null) =>
+            Parsing(rules, [inputId], options);
+
+        public static VrlStage Parsing(LogRuleSet rules, IReadOnlyList<string> inputIds, LogVrlOptions options = null)
         {
             options ??= new();
 
             var vrl = new StringBuilder();
 
-            vrl.AppendLine($"hsm_app = string({Path("application")}) ?? \"\"");
-            vrl.AppendLine($"hsm_log = string({Path("log")}) ?? \"\"");
 
-            AppendTypeDispatch(vrl, rules.Types.Where(t => t.ParsingRules.Count > 0), "", (type, indent) =>
+            var typed = rules.Types.Where(t => t.ParsingRules.Count > 0).ToList();
+
+            // A line whose masking failed carries a marker, not its text: there is nothing to parse.
+            if (typed.Count > 0)
+                vrl.AppendLine($"if {Path(options.MaskingFailedField)} != true {{");
+
+            AppendTypeDispatch(vrl, typed, "  ", (type, indent) =>
             {
                 foreach (var rule in type.ParsingRules)
                 {
-                    vrl.AppendLine($"{indent}if {GlobMatch("hsm_app", rule.Application)} && {GlobMatch("hsm_log", rule.Log)} {{");
+                    vrl.AppendLine($"{indent}if {GlobMatch(AppExpression, rule.Application)} && {GlobMatch(LogExpression, rule.Log)} {{");
 
                     foreach (var step in rule.Steps)
                         AppendStep(vrl, step, rule.Id ?? "", indent + "  ", options);
@@ -131,6 +171,9 @@ namespace HSMServer.Core.ProductLogs.Vrl
                     vrl.AppendLine($"{indent}}}");
                 }
             });
+
+            if (typed.Count > 0)
+                vrl.AppendLine("}");
 
             var parseId = options.IdPrefix + "parse";
 
@@ -145,19 +188,20 @@ namespace HSMServer.Core.ProductLogs.Vrl
 
             return new VrlStage(
             [
-                Remap(parseId, inputId, vrl.ToString(), dropOnAbort: true),
-                Remap(restampId, parseId, restamp.ToString(), dropOnAbort: false),
+                Remap(parseId, inputIds, vrl.ToString(), dropOnAbort: true),
+                Remap(restampId, [parseId], restamp.ToString(), dropOnAbort: false),
             ], restampId);
         }
 
-        public static VrlStage ClassRoutes(LogRuleSet rules, string inputId, LogVrlOptions options = null)
+        public static VrlStage ClassRoutes(LogRuleSet rules, string inputId, LogVrlOptions options = null) =>
+            ClassRoutes(rules, [inputId], options);
+
+        public static VrlStage ClassRoutes(LogRuleSet rules, IReadOnlyList<string> inputIds, LogVrlOptions options = null)
         {
             options ??= new();
 
             var vrl = new StringBuilder();
 
-            vrl.AppendLine($"hsm_app = string({Path("application")}) ?? \"\"");
-            vrl.AppendLine($"hsm_log = string({Path("log")}) ?? \"\"");
 
             AppendTypeDispatch(vrl, rules.Types.Where(t => t.ClassRoutes.Count > 0 || t.DefaultClass is not null), "", (type, indent) =>
             {
@@ -166,7 +210,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
                 foreach (var route in type.ClassRoutes)
                 {
                     vrl.Append(first ? indent : " else ");
-                    vrl.Append($"if {GlobMatch("hsm_app", route.Application)} && {GlobMatch("hsm_log", route.Log)} {{ {ClassMetadata} = {Str(route.Class)} }}");
+                    vrl.Append($"if {GlobMatch(AppExpression, route.Application)} && {GlobMatch(LogExpression, route.Log)} {{ {ClassMetadata} = {Str(route.Class)} }}");
                     first = false;
                 }
 
@@ -181,7 +225,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
 
             var id = options.IdPrefix + "route";
 
-            return new VrlStage([Remap(id, inputId, vrl.ToString(), dropOnAbort: false)], id);
+            return new VrlStage([Remap(id, inputIds, vrl.ToString(), dropOnAbort: false)], id);
         }
 
         /// <summary>
@@ -223,7 +267,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
         public static VrlStage All(LogRuleSet rules, string inputId, LogVrlOptions options = null)
         {
             var masking = Masking(rules, inputId, options);
-            var parsing = Parsing(rules, masking.OutputId, options);
+            var parsing = Parsing(rules, masking.Outputs, options);
             var routes = ClassRoutes(rules, parsing.OutputId, options);
 
             return new VrlStage([.. masking.Components, .. parsing.Components, .. routes.Components], routes.OutputId);
@@ -314,7 +358,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
                         };
 
                         var reserved = string.Join(", ", ProductLogsValidator.ReservedFields
-                            .Concat([options.MessageField, options.TimeField, options.FailureField])
+                            .Concat([options.MessageField, options.TimeField, options.FailureField, options.MaskingFailedField])
                             .Distinct().Order(StringComparer.Ordinal).Select(Str));
 
                         vrl.AppendLine($"{indent}hsm_p, hsm_err = {parse}");
@@ -384,11 +428,18 @@ namespace HSMServer.Core.ProductLogs.Vrl
             }
         }
 
-        private static VectorComponent Remap(string id, string inputId, string source, bool dropOnAbort, bool dropOnError = false) =>
+        private static void AppendStampSnapshot(StringBuilder vrl)
+        {
+            vrl.Append(StampMetadata).Append(" = {");
+            vrl.Append(string.Join(", ", ProductLogsValidator.StampedFields.Order(StringComparer.Ordinal).Select(f => $"{Str(f)}: {Path(f)}")));
+            vrl.AppendLine("}");
+        }
+
+        private static VectorComponent Remap(string id, IReadOnlyList<string> inputIds, string source, bool dropOnAbort, bool dropOnError = false) =>
             new(id, new JsonObject
             {
                 ["type"] = "remap",
-                ["inputs"] = new JsonArray(inputId),
+                ["inputs"] = new JsonArray([.. inputIds.Select(i => (JsonNode)i)]),
                 // The same text on every platform, so a revision does not depend on where the server runs.
                 ["source"] = source.Replace("\r\n", "\n"),
                 ["drop_on_abort"] = dropOnAbort,

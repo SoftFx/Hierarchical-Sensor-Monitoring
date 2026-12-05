@@ -45,21 +45,39 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var stage = LogVrlGenerator.All(SampleRules(), "some_source");
 
-            Assert.Equal(["hsm_logs_mask", "hsm_logs_parse", "hsm_logs_restamp", "hsm_logs_route"], stage.Components.Select(c => c.Id));
+            Assert.Equal(["hsm_logs_mask", "hsm_logs_mask_failed", "hsm_logs_parse", "hsm_logs_restamp", "hsm_logs_route"], stage.Components.Select(c => c.Id));
             Assert.Equal("hsm_logs_route", stage.OutputId);
 
-            var inputs = stage.Components.Select(c => c.Definition["inputs"]!.AsArray().Single()!.GetValue<string>()).ToList();
+            var inputs = stage.Components.Select(c => string.Join(",", c.Definition["inputs"]!.AsArray().Select(i => i!.GetValue<string>()))).ToList();
 
-            Assert.Equal(["some_source", "hsm_logs_mask", "hsm_logs_parse", "hsm_logs_restamp"], inputs);
+            Assert.Equal(["some_source", "hsm_logs_mask.dropped", "hsm_logs_mask,hsm_logs_mask_failed", "hsm_logs_parse", "hsm_logs_restamp"], inputs);
         }
 
         [Fact]
-        public void TheMaskingStage_DropsALineItFailsOn_RatherThanPassItOnUnmasked()
+        public void ALineTheMaskingFailsOn_GoesOnWithAMarker_NeverWithItsText()
         {
-            var mask = LogVrlGenerator.Masking(SampleRules(), "in").Components.Single();
+            var stage = LogVrlGenerator.Masking(SampleRules(), "in");
+            var mask = stage.Components[0];
+            var failed = stage.Components[1];
 
+            // Not passed on as it came (drop_on_error), not lost either (rerouted to the component that marks it).
             Assert.True(mask.Definition["drop_on_error"]!.GetValue<bool>());
+            Assert.True(mask.Definition["reroute_dropped"]!.GetValue<bool>());
+            Assert.Equal(["hsm_logs_mask", "hsm_logs_mask_failed"], stage.Outputs);
+
             Assert.Contains("%hsm_stamp = {", Source(mask));
+            Assert.Contains("%hsm_stamp = {", Source(failed));
+            Assert.Contains(".message = \"[masking failed]\"", Source(failed));
+            Assert.Contains(".hsm_masking_failed = true", Source(failed));
+            Assert.Throws<InvalidOperationException>(() => stage.OutputId);
+        }
+
+        [Fact]
+        public void ALineWhoseMaskingFailed_IsNotParsed()
+        {
+            var parse = Source(LogVrlGenerator.Parsing(SampleRules(), "in").Components.First());
+
+            Assert.StartsWith("if .hsm_masking_failed != true {", parse);
         }
 
         [Fact]
@@ -107,7 +125,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var parse = Source(LogVrlGenerator.Parsing(SampleRules(), "in").Components.First());
 
-            Assert.Contains(@"match(hsm_app, r'^web.*$')", parse);
+            Assert.Contains(@"match((string(.application) ?? """"), r'^web.*$')", parse);
         }
 
         [Fact]
@@ -163,7 +181,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var stage = LogVrlGenerator.All(new LogRuleSet([], []), "in");
 
-            Assert.Equal(4, stage.Components.Count);
+            Assert.Equal(5, stage.Components.Count);
             Assert.DoesNotContain("hsm_type", Source(stage.Components[0]));
         }
 
