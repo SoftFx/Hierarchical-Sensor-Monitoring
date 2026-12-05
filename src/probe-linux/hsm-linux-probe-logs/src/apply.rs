@@ -13,7 +13,8 @@
 //! 2. every changed or new file is tried there on top of the set in effect, and every removed file
 //!    is tried away, each with `vector validate --no-environment --resolve-secrets` (without
 //!    `--resolve-secrets` a reference to a missing secret passes and then stops Vector), run as
-//!    Vector's user, with a timeout. A file that fails is refused and the last good one stays;
+//!    its own user (`hsm-vector-validate`, never Vector's: the running Vector must not reach the
+//!    validate process through `/proc/<pid>/root`), with a timeout. A file that fails is refused and the last good one stays;
 //!    files that need one another are tried again until nothing changes. What validate printed is
 //!    never passed on: only its error lines, with quoted text removed and the logins redacted;
 //! 3. the logins, the base file and the accepted files are written into place atomically;
@@ -153,7 +154,8 @@ pub trait Validator {
 }
 
 /// The bundled Vector's `validate`, with an empty environment (nothing in the helper's
-/// environment, `VECTOR_*`, changes what it checks), as Vector's user when one is given, and
+/// environment, `VECTOR_*`, changes what it checks), as the given user (`hsm-vector-validate`,
+/// a uid of its own so the running Vector cannot reach it through `/proc/<pid>/root`), and
 /// killed with its process group when it does not finish within `timeout`.
 pub struct VectorValidate {
     pub binary: PathBuf,
