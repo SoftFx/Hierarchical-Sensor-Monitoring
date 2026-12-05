@@ -48,7 +48,9 @@ test.describe('Product logs page: names and sources', () => {
 
     productId = await productIdOf(page, productName);
 
-    await page.getByRole('link', { name: productName, exact: true }).click();
+    // The product's page in the tree, opened by its own address; the link sits next to the vmui links.
+    await page.goto(`/Home/${productId}`);
+    await page.locator('#jstree[aria-busy="false"]').waitFor({ timeout: 15000 });
     await page.locator(`a[id^="administerLogs_"]`).first().click();
 
     await expect(page).toHaveURL(new RegExp(`/ProductLogs(/Index)?\\?tab=products&product=${productId}`));
