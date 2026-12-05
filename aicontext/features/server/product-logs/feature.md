@@ -1,7 +1,7 @@
 # Feature: Product logs: the server model and rules
 
 > Owner: server | Last reviewed: 2026-12-05 | Canonical: yes
-> Scope: what HSM keeps about the logs of products and how administrators change it (#2037, step 2 of epic #2034, ADR-0026): the product type and log names of a product, the log sources of products and product types, the masking, parsing and class-routing rules of each type, the masking rules of all types, the log tenant of a folder, the names found in the store, the `canSendLogs` key permission, and the Vector transforms the rules make for the host configuration. The plan is `docs/initiatives/product-logs.md`.
+> Scope: what HSM keeps about the logs of products and how administrators change it (#2037, step 2 of epic #2034, ADR-0026): the product type and log names of a product, the log sources of products and product types, the masking, parsing and class-routing rules of each type, the masking rules of all types, the log tenant of a folder, the names found in the store, the `canSendLogs` key permission, and the Vector transforms the rules make for the host configuration; and (#2038, step 3) the host configuration composed from them, its delivery to the agents and the state the hosts report. The plan is `docs/initiatives/product-logs.md`.
 
 ---
 
@@ -47,6 +47,8 @@ Everything is administered by HSM administrators only, through `/api/v1` and `/m
 | 6 | Release the names a deleted product left | Administrator |
 | 7 | Read the transforms a product's rules make for its hosts, with their revision | Administrator; step 3 |
 | 8 | Grant `canSendLogs` to the key of a product's agent | Administrator |
+| 9 | Compose a product's host configuration; tell its agents the version (`log-configuration:<version>`); give it to an agent that asks with its key | Server (step 3) |
+| 10 | Read a product's host configuration, the keys that fetched it and the version each host applied or refused | Administrator |
 
 ## API / Public Contracts
 
@@ -60,6 +62,7 @@ All under `api/v1`, `ProductLogsApiController`, administrators only on every act
 | `DELETE products/{id}/logs/names?name=&tenant=` | `remove_product_log_name` | Without a tenant, in every tenant |
 | `PUT products/{id}/logs/sources` | `set_product_log_sources` | `{sources, disabledTypeSourceIds}`; kinds `folder`, `windowsEventLog`, `journal`, `containers` |
 | `GET products/{id}/logs/hostRules` | `get_product_log_host_rules` | `{productId, revision, transforms}`: the Vector transforms of the masking, parsing and class-routing stages |
+| `GET products/{id}/logs/hosts` | `get_product_log_hosts` | `{productId, state, version, reason, files[{name, version}], sources[{sourceId, kind, fromProductType, componentId, file, skipped}], deliveries[{keyName, version, at, from}], hosts[{host, version, applied, current, problem, status, at, sources[{componentId, sourceId, state, detail, at}]}]}`; `state` is `composed`, `storeOff`, `nothingToSend` or `refused` (with `reason`). No write login is shown; deliveries are kept in memory since the server started |
 | `GET logs/names?orphaned=` | `list_log_names` | Every log name with its product; `orphaned` for deleted products |
 | `DELETE logs/names/orphaned/{productId}` | `release_orphaned_log_names` | `{productId, released}` |
 | `GET logs/storeNames` | `list_store_log_names` | The last hourly listing: `{isConfigured, listedAt, names[{tenant, name, lines, productId}]}` |
@@ -87,6 +90,12 @@ All under `api/v1`, `ProductLogsApiController`, administrators only on every act
 | `src/server/HSMServer/Model/ManagementApi/ProductLogs/ProductLogsStoreNames.cs` | The hourly listing of the store's names (`ProductLogsStoreNamesService`) and its last result |
 | `src/server/HSMServer/Controllers/ProductLogsApiController.cs`, `src/server/HSMServer/Mcp/ProductLogsMcpTools.cs` | The two transports |
 | `src/server/HSMServer/Extensions/ApplicationServiceExtensions.cs` (`AddProductLogs`) | Registrations with the unconfigured store |
+| `src/server/HSMServer.Core/ProductLogs/Host/HostConfigurationComposer.cs` | Step 3: a product's sources, rules and the store's classes in its tenant to the host configuration |
+| `src/server/HSMServer.Core/ProductLogs/Host/HostConfigurationSchema.cs` | The mirror of the Linux agent's root helper checks (`schema.rs`, `policy.rs`): ids, VRL deny-list and size, secret keys and values, file names |
+| `src/server/HSMServer.Core/ProductLogs/Host/HostConfiguration.cs` | The configuration (`{version, files[{name, version, spec}], secrets}`), its JSON, the outcome of a composition and what became of each source |
+| `src/server/HSMServer.Core/ProductLogs/Host/HostLogConfigurationService.cs` | The per-product cache, the directive's argument, the key-authenticated answer, the deliveries and the reported states |
+| `src/server/HSMServer/SensorApi/AgentDirectives.cs`, `src/server/HSMServer/Controllers/AgentController.cs` (`GetLogConfiguration`) | The `log-configuration` directive and `GET /api/agent/log-configuration` |
+| `tests/contracts/product-logs/host-configuration.json` | The golden host configuration (fake secrets): the contract with the agent's helper |
 
 ## Data Flow
 
@@ -102,13 +111,29 @@ The generated transforms, in the order the host runs them (ids with the default 
 
 The hourly listing (`ProductLogsStoreNamesService`, a hosted service) asks the store for the values of the name field in each tenant over the last 7 days, attaches each value equal to a product's name to that product (`store` origin), keeps the result for `GET logs/storeNames` and logs a failure. A tenant the store cannot list is logged and skipped. The service also makes the model load at startup, so the names it reserves are claimed before a product can be created or renamed.
 
+### The host configuration (step 3, #2038)
+
+**Shape.** The structure the Linux agent's root helper takes (`{version, files[{name, version, spec}], secrets}`, the helper's `schema.rs`; Windows sources come with step 5's W2 and are skipped here). `HostConfigurationComposer.Compose` is a pure function of the product's input (`ProductLogsService.GetHostInput`: name, type, folder tenant, sources in effect, the masking of all types plus its type's rules), the store setting and the write logins:
+
+- One file per enabled source, `source-<key>.json` (`root` and `containers` for the conventions; otherwise the source id made safe, with a hash when it changed), holding the source `src-<key>` (`file`, `journald` or `docker_logs`) and its stamp remap `stamp-<key>`, which sets `product`, `product_type`, `host` (the line's own when the source gives one, else the host name) and `application`/`log` (from the convention root's path `/var/log/hsm/<application>/<log>/`, a container's name and stream, or the source's settings). Folder sources read at most 4 MiB a line (the guard cuts it) and carry the retention of their class as the age before the agent may delete a delivered file (the convention root: the longest class the type reaches; at least one day, the helper's floor, or the source is skipped). A source the helper would refuse (a Windows path, an event log channel, a fingerprint setting it does not take) is skipped with its reason; the rest still ship.
+- `pipeline.json`, shared by every source: the masking, `mask_failed`, parsing, `restamp` and class stages of `LogVrlGenerator` (prefix `logs_`; masking drops on error and reroutes to `mask_failed`, so a line a rule fails on never leaves with its text; a stage with an empty program, such as parsing without parsing rules, is left out and its readers read its inputs), then the guard `logs_guard` (ADR-0026, point 9: the store's name field where it is not `product`; more than 900 flattened fields keeps the stamped fields and the message; a time older than half the class's retention or more than a day ahead becomes the time it was read, with `original_time` and `time_adjusted`; an event above 240 KiB has its message cut to 32 768 characters, with `truncated` and `original_bytes`), the router `logs_class` (one output per class, and per class for container output) and one `http` sink per class (`store-<class>`, memory buffer; `store-<class>-containers`, disk buffer): `<write address>/insert/jsonline` with the class's stream fields and `message`/`timestamp`, zstd, the tenant in `AccountID`/`ProjectID`, basic auth as `SECRET[store.<class>_user]` / `SECRET[store.<class>_password]`. The helper renders acknowledgements, retries and the buffer sizes (point 7).
+- `secrets`: `<class>_user` and `<class>_password` of each class the product reaches, in the tenant of the product's folder only. Nothing else; the HSM access key is not an input.
+
+**Versions.** A file's version is a hash of its spec; the configuration's version is a hash of the file names and versions and the secrets (SHA-256, 16 hex). A rule change changes `pipeline.json` only; a login rotation changes the configuration's version only. The same input gives the same JSON byte for byte.
+
+**Checks.** `HostConfigurationSchema` mirrors the helper's refusals (component ids, the VRL deny-list and 64 KiB, at most 64 components, secret keys and values, file names; the deny-list is compared with `schema.rs` when that file is in the repository) and checks every file before it ships. The composer refuses the whole configuration (no version, nothing sent) while a row it needs cannot be read (masking of all types, the product's row, its type, its folder tenant: `GetHostInput` answers 409 naming the row), or a class it reaches has no target in the tenant, no https write address, no write login, an unreadable or unusable password file, unknown retention, or a name field or stream fields the helper would refuse. One extension beyond the helper's schema today: remap specs carry `dropOnAbort`, `dropOnError` and `rerouteDropped` (open with the helper).
+
+**Delivery.** `HostLogConfigurationService` keeps each product's composition for 15 s and drops it at once after `RulesChanged`, `SourcesChanged` or a product change; a rotated write login (read from its file) reaches the agents within 15 s. The existing directive channel carries the version: `AgentDirectives.For(agentVersion, product, key)` ends with `log-configuration:<version>` for a key with `canSendLogs` whose product's logs are in use, `log-configuration:none` for a key without it (or blocked, expired) or a product whose logs are not in use, and no such directive while no store is configured or the composition is refused (the agent keeps the last good one). Both transports send it: the `X-Hsm-Directive` headers of every data answer, and the collector session's pushes (checked every 15 s, all of them every 5 minutes). An agent that sees a version it has not applied fetches `GET /api/agent/log-configuration` with its access key in the `Key` header (as `/api/agent/exe`): 200 with the JSON (`Cache-Control: no-store`), 401 for no product key, 403 for a key without `canSendLogs` (or blocked, expired), 404 when there is nothing to send, 503 with the reason while refused. The write logins travel only in that answer. Each 200 is recorded per key (version, time, address), in memory.
+
+**State.** The Linux agent reports through its own sensors (`<module>/Product logs/Configuration`: `<version> applied` or `<version> not fully applied: <problem>`; `.../Product logs/Sources/<component id>`: the source's state, the detail in the comment). `GetStates` reads them from the product's tree and `GET products/{id}/logs/hosts` shows them next to the version the server composes now (`current`).
+
 ## Storage / Persistence
 
 Configuration database (LevelDB), rows of their own: `ProductLogs_<productId>`, `LogProductType_<type name>`, `FolderLogTenant_<folderId>` and one `LogSettings_` row (the masking rules of all types). JSON values; additive. A server that predates the feature ignores them.
 
 ## UI / Operator Visibility
 
-No page yet (step 8). Changes are in the Journal under the kind `productLogs`; the transforms are visible through `hostRules`; the store listing through `logs/storeNames`. Failures of the listing and of following a product's rename or deletion are in the server log.
+No page yet (step 8). Changes are in the Journal under the kind `productLogs`; the transforms are visible through `hostRules`; the host configuration, its deliveries and the hosts' states through `logs/hosts`; the store listing through `logs/storeNames`. Failures of the listing and of following a product's rename or deletion are in the server log. The store's own diagnostic sensors are in the self-monitoring product under `Log store/<class>` (`aicontext/features/server/log-store/feature.md`).
 
 ## Dependencies
 
@@ -121,7 +146,12 @@ See `tests.md`.
 
 ## Known Issues / Limitations
 
-- The generator is not wired into anything yet: step 3 composes it with the sources and sinks. The name field is written as `product` in the transforms; ADR-0026 makes it a store-connection setting, which step 3 must apply.
+- The name field is written as `product` by the rules; the guard of the host configuration moves it to the store's name field where that differs.
+- No agent reads the `log-configuration` directive yet: the Linux agent takes it in step 5. Until then the configuration is fetched by nobody, and `logs/hosts` shows no host.
+- `pipeline.json` is shared: a source the helper's host policy refuses (outside its read roots, or a sink host it does not allow), which the server cannot see, makes the helper keep its last good pipeline. The server checks everything else the helper checks.
+- The remap flags (`dropOnAbort`, `dropOnError`, `rerouteDropped`) are not in the helper's schema yet; until it takes them it refuses `pipeline.json` (open with the agent's step).
+- Deliveries are in memory: after a restart `logs/hosts` lists no key until the agents fetch again.
+- `ProductLogsService.GetAgentLogConfig` (step 2's draft of the host input, with per-source delete ages) is not used by the composer, which computes the ages itself.
 - No rule preview and no `rules/test` operation: both come with step 8. The server checks rules statically only; whether a rule set compiles and runs is checked by `vector validate` on each host (step 5) and by the tests that run Vector (`HSM_VECTOR_TESTS=1`).
 - A masking failure is caused only by a `jsonKeys` rule meeting a masked key whose value nests more than three deep (proven in Vector); the general marker path is proven by inserting a line at the marker component.
 - The list of product types (`GET logProductTypes`) leaves out a type whose row cannot be read; reading it by name answers the 503 naming the row. An unreadable row is repaired outside HSM: the server never writes over it.
