@@ -46,6 +46,9 @@ namespace HSMServer.Core.Tests.LogSensors
 
         private static int Int(ServerSensorValue value) => ((IntSensorValue)value.Value).Value;
 
+        private static IReadOnlyDictionary<string, string> CredentialRow(string name, string application, string log, long lines) =>
+            Row(("product", name), ("application", application), ("log", log), ("lines", lines.ToString()));
+
 
         // === Streams ===
 
@@ -103,6 +106,41 @@ namespace HSMServer.Core.Tests.LogSensors
                 .Streams(Job(), Window, [StreamRow("gw", application, log, 1)], Ui);
 
             Assert.Contains(path, ByPath(values, _gateway).Keys);
+        }
+
+        [Fact]
+        public void ASuffixedStream_SurvivesARestart_AsOneStream_UnderItsSuffixedPath()
+        {
+            var latency = Definition("api", LogSensorStat.Avg, "latency", LogSensorGroup.Product);
+            Results(null, latency).Credentials(Job(LogSensorJobKind.Credentials), Window, [CredentialRow("gw", "api", "main", 2)], Ui);
+
+            // The state as a restart reads it back.
+            var restored = LogSensorState.FromEntity(System.Text.Json.JsonSerializer.Deserialize<HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.LogSensorStateEntity>(
+                System.Text.Json.JsonSerializer.Serialize(_state.ToEntity())));
+            Assert.Equal(_state.Streams.Keys, restored.Streams.Keys);
+
+            var next = new LogSensorWindow(Window.From.AddMinutes(15), Window.To.AddMinutes(15));
+            var values = new LogSensorResults(restored, LogSensorOptions.Default,
+                    new Dictionary<string, LogTypeSensors> { ["gateway"] = new LogTypeSensors("gateway", [latency], 1) })
+                .Credentials(Job(LogSensorJobKind.Credentials), next, [], Ui);
+
+            Assert.Single(restored.Streams);
+            Assert.Equal([".logs/api (application)/main/Credentials in logs"], ByPath(values, _gateway).Keys);
+            Assert.Equal(0, Int(ByPath(values, _gateway)[".logs/api (application)/main/Credentials in logs"]));
+        }
+
+        [Fact]
+        public void AProductLevelSensorNamedLikeAStreamsApplication_MovesTheStream_WithoutASecondOne()
+        {
+            Results().Credentials(Job(LogSensorJobKind.Credentials), Window, [CredentialRow("gw", "api", "main", 2)], Ui);
+
+            var next = new LogSensorWindow(Window.From.AddMinutes(15), Window.To.AddMinutes(15));
+            var values = Results(null, Definition("api", LogSensorStat.Avg, "latency", LogSensorGroup.Product))
+                .Credentials(Job(LogSensorJobKind.Credentials), next, [CredentialRow("gw", "api", "main", 1)], Ui);
+
+            Assert.Single(_state.Streams);
+            Assert.Equal([".logs/api (application)/main/Credentials in logs"], ByPath(values, _gateway).Keys);
+            Assert.Equal(1, Int(ByPath(values, _gateway)[".logs/api (application)/main/Credentials in logs"]));
         }
 
         [Fact]

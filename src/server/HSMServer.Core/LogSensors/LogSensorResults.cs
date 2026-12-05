@@ -31,8 +31,9 @@ namespace HSMServer.Core.LogSensors
         private readonly LogSensorOptions _options;
         private readonly IReadOnlyDictionary<string, LogTypeSensors> _types;
 
-        // Streams over the cap of a product in this tick, and the product's own sensor names (for the application suffix).
+        // Streams over the cap of a product in this tick, and the product type of each job's owners (for the application suffix).
         private readonly Dictionary<Guid, int> _excess = [];
+        private readonly Dictionary<LogSensorJob, Dictionary<Guid, string>> _ownerTypes = new(ReferenceEqualityComparer.Instance);
 
 
         public LogSensorResults(LogSensorState state, LogSensorOptions options, IReadOnlyDictionary<string, LogTypeSensors> types)
@@ -87,14 +88,14 @@ namespace HSMServer.Core.LogSensors
                     if (stream.Last > state.LastLine)
                         state.LastLine = stream.Last;
 
-                    Add(values, key.Item1, Int(StreamPath(key, LogSensorPaths.LinesName), stream.Lines, window.To,
+                    Add(values, key.Item1, Int(StreamPath(job, key, LogSensorPaths.LinesName), stream.Lines, window.To,
                         Comment($"Lines {Window(window)}", job, ui, stream.Product.ProductId, stream.Application, stream.Log, null, window)),
                         $"Lines of this stream (application and log) stored in each {Minutes(job.Period)} window; posted only for a window with lines.",
                         Unit.Count);
                 }
 
                 if (stream.Failures > 0)
-                    Add(values, key.Item1, Int(StreamPath(key, LogSensorPaths.RuleFailuresName), stream.Failures, window.To,
+                    Add(values, key.Item1, Int(StreamPath(job, key, LogSensorPaths.RuleFailuresName), stream.Failures, window.To,
                         Comment($"Lines a parsing rule or the masking failed on {Window(window)}", job, ui, stream.Product.ProductId, stream.Application, stream.Log,
                             "hsm_rule_failed:* OR hsm_masking_failed:true", window)),
                         "Lines of this stream a parsing rule or the masking failed on (they carry hsm_rule_failed or hsm_masking_failed), per window; " +
@@ -113,7 +114,7 @@ namespace HSMServer.Core.LogSensors
 
                 Add(values, key.Product, new TimeSpanSensorValue
                 {
-                    Path = StreamPath(key, LogSensorPaths.LastLineName),
+                    Path = StreamPath(job, key, LogSensorPaths.LastLineName),
                     Value = window.To - state.LastLine,
                     Time = window.To,
                     Comment = $"The last line at {state.LastLine:yyyy-MM-dd HH:mm:ss} UTC.",
@@ -159,7 +160,7 @@ namespace HSMServer.Core.LogSensors
                     continue;
 
                 var lines = counts.TryGetValue(key, out var count) ? count.Lines : 0;
-                var value = Int(StreamPath(key, LogSensorPaths.CredentialsName), lines, window.To,
+                var value = Int(StreamPath(job, key, LogSensorPaths.CredentialsName), lines, window.To,
                     Comment($"Lines {Window(window)} that still look like credentials after masking (no value is read)", job, ui, key.Product,
                         state.Application, state.Log, null, window));
 
@@ -248,7 +249,7 @@ namespace HSMServer.Core.LogSensors
 
                 foreach (var (key, state) in InScope(job))
                     if (state.Posting.Contains(postingKey))
-                        Add(values, key.Product, DefinitionValue(job, window, StreamPath(key, definition.Name),
+                        Add(values, key.Product, DefinitionValue(job, window, StreamPath(job, key, definition.Name),
                             perStream.TryGetValue(key, out var stream) ? stream.Value : 0, ui, key.Product, state.Application, state.Log));
 
                 return values;
@@ -256,7 +257,7 @@ namespace HSMServer.Core.LogSensors
 
             foreach (var (key, stream) in perStream)
                 if (Stream(job, stream.Product, key, stream.Application, stream.Log) is { } state)
-                    Add(values, key.Product, DefinitionValue(job, window, StreamPath(key, definition.Name), stream.Value, ui, key.Product, state.Application, state.Log));
+                    Add(values, key.Product, DefinitionValue(job, window, StreamPath(job, key, definition.Name), stream.Value, ui, key.Product, state.Application, state.Log));
 
             return values;
         }
@@ -357,29 +358,53 @@ namespace HSMServer.Core.LogSensors
         }
 
         /// <summary>
-        /// The key of a stream: the product and the path segments of its application and log; an application whose segment
-        /// is the name of a product-level sensor of the product gets " (application)".
+        /// The key of a stream: the product and the path segments of its application and log, as the state keeps it (and
+        /// rebuilds it after a restart). The " (application)" of a path is not in it: see <see cref="StreamPath"/>.
         /// </summary>
-        public (Guid Product, string Application, string Log) StreamKey(LogSensorProduct product, string application, string log)
+        public static (Guid Product, string Application, string Log) StreamKey(LogSensorProduct product, string application, string log) =>
+            (product.ProductId, LogSensorPaths.Segment(application), LogSensorPaths.Segment(log));
+
+        /// <summary>
+        /// The path of a stream's sensor: an application whose segment is the name of a product-level sensor of the
+        /// product's type now (or <c>Log sensors</c>) gets " (application)", so the stream's node never takes the place of
+        /// the product's own sensor. Decided when the path is built, so the stream stays one in the state when the type's
+        /// sensors change.
+        /// </summary>
+        private string StreamPath(LogSensorJob job, (Guid Product, string Application, string Log) key, string name)
         {
-            var segment = LogSensorPaths.Segment(application);
+            var application = key.Application;
 
-            if (IsProductLevelName(product, segment))
-                segment = LogSensorPaths.Segment(segment + LogSensorPaths.ApplicationSuffix);
+            if (IsProductLevelName(ProductTypeOf(job, key.Product), application))
+                application = LogSensorPaths.Segment(application + LogSensorPaths.ApplicationSuffix);
 
-            return (product.ProductId, segment, LogSensorPaths.Segment(log));
+            return LogSensorPaths.Stream(application, key.Log, name);
         }
 
-        private bool IsProductLevelName(LogSensorProduct product, string segment)
+        // The product type of a product the job reads; the owners are indexed once per job.
+        private string ProductTypeOf(LogSensorJob job, Guid productId)
+        {
+            if (!_ownerTypes.TryGetValue(job, out var types))
+            {
+                types = [];
+
+                foreach (var owner in job.Owners.Values)
+                    types.TryAdd(owner.ProductId, owner.ProductType);
+
+                _ownerTypes[job] = types;
+            }
+
+            return types.GetValueOrDefault(productId);
+        }
+
+        private bool IsProductLevelName(string productType, string segment)
         {
             if (string.Equals(segment, LogSensorPaths.DiagnosticName, StringComparison.OrdinalIgnoreCase))
                 return true;
 
-            return product.ProductType is not null && _types.TryGetValue(product.ProductType, out var sensors) &&
+            return productType is not null && _types.TryGetValue(productType, out var sensors) &&
                    sensors.Definitions.Any(d => d.Group == LogSensorGroup.Product && string.Equals(d.Name, segment, StringComparison.OrdinalIgnoreCase));
         }
 
-        private static string StreamPath((Guid Product, string Application, string Log) key, string name) => LogSensorPaths.Stream(key.Application, key.Log, name);
 
         private static void Add(Dictionary<Guid, List<ServerSensorValue>> values, Guid productId, SensorValueBase value, string description, Unit? unit,
             ServerSensorDefaults defaults = null) =>
