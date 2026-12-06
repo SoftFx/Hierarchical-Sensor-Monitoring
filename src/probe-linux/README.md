@@ -1155,7 +1155,7 @@ src/probe-linux/
                        the snapshot; its library (stat parser, scan, reaper walk, snapshot format,
                        clocks) is shared with the probe
   hsm-linux-probe-logs/ product logs (#2040): Vector's file fingerprint and checkpoint reader, tested
-                       against the bundled Vector (tests/bundled_vector.rs); the root helper
+                       against the bundled Vector on Linux and Windows (tests/bundled_vector.rs); the root helper
                        hsm-linux-probe-logs (configuration apply, deletion, status; tests/apply.rs,
                        tests/deletion.rs, tests/vector_host.rs against the real Vector); platform.rs
                        (Linux or Windows path rules, a runtime value), apply/ (the portable applier;

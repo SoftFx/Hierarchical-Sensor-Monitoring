@@ -500,21 +500,12 @@ that writes it is LocalSystem), so:
   included, is an error.
 
 
-**Fingerprint and checkpoints** (`include/agent/vector_fingerprint.hpp`, `vector_checkpoints.hpp`, the C++
-twin of `src/probe-linux/hsm-linux-probe-logs`): CRC-64/ECMA-182 of the first `lines` lines including the
-newline (a CRLF line keeps its CR), after `ignored_header_bytes`, within `max_line_bytes` (a full window
-without enough newlines is checksummed as it is); no fingerprint for a file under two bytes, a file shorter
-than its header, or a window that ends before the `lines`-th newline; a gzip file is `Compressed` and never
-deleted. `checkpoints.json` is read only as version `"1"` with `first_lines_checksum` /
-`first_line_checksum` / `dev_inode` fingerprints, checksums and positions as exact unsigned 64-bit
-integers (nlohmann/json; a negative, fractional or larger number is refused); anything else is an error and
-`CheckpointIndex::Read` fails as a whole, so the deletion rule (a later part) deletes nothing; a source
-folder that is a junction or other reparse point is skipped, not followed. Files are opened with
-`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (`SharedReadFile`), so an open log file can still
-be rotated or deleted and Vector can still rename `checkpoints.new.json` over `checkpoints.json`;
-`FingerprintHandle` fingerprints through a handle already open. The fingerprint reads in 8 KiB chunks and
-stops at the first `lines` newline(s) or the gzip magic, never more than `ignored_header_bytes +
-max_line_bytes`. The reader is not called by the agent yet.
+**Fingerprint and checkpoints.** The agent has no reader of its own: Vector's fingerprint and
+`checkpoints.json` are read by the shared Rust crate linked into the exe (`fingerprint.rs`,
+`checkpoints.rs` of `src/probe-linux/hsm-linux-probe-logs`, the Windows layer below; the rules are in
+`aicontext/features/integrations/linux-probe/feature.md`). ADR-0026 point 13's check against the
+pinned Vector is that crate's `tests/bundled_vector.rs`, run against the pinned `vector.exe` by the CI
+and release lanes (**Tests** below).
 
 ## Product logs: the Windows layer (#2040, part W2 step 3)
 
@@ -567,7 +558,13 @@ the SCM callbacks.
   table against it (step 4).
 - **Tests**: `cargo test -p hsm-linux-probe-logs -p hsm-agent-logs-ffi` on Windows (CI:
   `product-logs-windows.yml`); with `HSM_VECTOR_BIN=<vector.exe>` and `--include-ignored`,
-  `tests/windows_vector.rs` runs the real Vector for Windows.
+  `tests/windows_vector.rs` runs the real Vector for Windows, and `tests/bundled_vector.rs` (ADR-0026
+  point 13) runs it over plain, CRLF, duplicate-first-line, too-short, `lines: 2`, header-skip and
+  over-long files and requires every checkpoint to be one the agent predicts, at the file's size. The
+  agent lanes (`agent-windows-build.yml`, `agent-release.yml`) run `bundled_vector.rs` against the
+  pinned `vector.exe` they fetch; without the binary the test fails, not skips. With the newline dropped
+  from the checksum it fails with 8 mismatches. A junction in Vector's data folder is not a source
+  (`checkpoints.rs`, Windows).
 
 ## Product logs: Vector's account and the folders' security (#2040, part W2 step 4)
 
@@ -664,7 +661,7 @@ place, a Vector grant on `staging` refused, a file in `metrics`' place refused, 
 the logs root (junction refused; the release changes the root only: a folder, a file and a junction's
 target below keep their descriptors byte for byte — with the earlier walk this failed) and the policy file (written once, content kept, hard link and folder
 refused); the production entry point refused unelevated (1307); the callbacks against a fake SCM.
-`hsm_agent_vector_tests` (52 cases) adds the account in the spec, the LocalSystem conversion and the
+`hsm_agent_vector_tests` (31 cases) adds the account in the spec, the LocalSystem conversion and the
 uninstall's deletions; its elevated case checks the zone descriptors and an HsmVector-owned file
 accepted in `data`, refused in `staging`. `tests/product_logs_smoke.ps1` (with
 `hsm_agent_vector_smoke_tool`, a scratch `%ProgramData%` and the service `HsmVectorSmoke`): unelevated,
@@ -817,11 +814,8 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   real bundle.
 - **Product logs runtime (#2040, W2 step 5):** `hsm_agent_logs_tests`, 14 cases, listed in its section
   above.
-- **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 52 cases; the step-4
-  cases are listed in its section above, with `hsm_agent_vector_acl_tests`): the
-  fingerprint and checkpoint cases of the Rust crate, plus reads that stop once decided, an open file
-  that can still be renamed, deleted and replaced the way Vector does (`FILE_SHARE_DELETE`), and a
-  junction among the sources that is not followed; the lifecycle against a fake SCM that enforces the
+- **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 31 cases; the step-4
+  cases are listed in its section above, with `hsm_agent_vector_acl_tests`): the lifecycle against a fake SCM that enforces the
   documented access rights and can "kill" the install after any call (fresh install registers without
   starting; Reconfigure opens with `SERVICE_START`; an update saves the record, disables the service
   and clears its failure actions before the stop, so nothing can start it during the swap, replaces
@@ -844,12 +838,9 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   others, and any on `HSM`, are refused; an entry deleted or delete-pending mid-walk is skipped while a
   real access denial is an error; what is created after a fresh, in-place or rebuilt hardening inherits
   the ACEs and every DACL is marked auto-inherited; elevated only, skipped otherwise: owner and DACLs exactly as
-  described, explicit ACEs gone, a rebuild under Administrators). `vector_bundled_checkpoints_match_the_agent`
-  runs the real pinned `vector.exe` (`-DHSM_VECTOR_BIN=`) over plain, CRLF, duplicate-first-line,
-  too-short, `lines: 2`, header-skip and over-long files and requires every checkpoint to be one the
-  agent predicts, at the file's size; without the binary it is skipped, and the CI and release lanes set
-  `-DHSM_VECTOR_REQUIRED=ON` so a skip fails. With the newline dropped from the checksum it fails with 8
-  mismatches. `tests/vector_service_smoke.ps1` (CI and release, elevated runner only) registers the
+  described, explicit ACEs gone, a rebuild under Administrators). The fingerprint and checkpoints
+  against the real pinned `vector.exe` are the Rust crate's `tests/bundled_vector.rs`, which the CI and
+  release lanes run (see the Windows layer's **Tests**). `tests/vector_service_smoke.ps1` (CI and release, elevated runner only) registers the
   service from the fetched folder, checks `sc qc` (`NT SERVICE\HsmVector`) / `sc qprivs` / `sc qsidtype` /
   `sc qfailure` / the owner and ACL of `HSM`, the state dir, `config` and `data` (HsmVector's grants),
   `HSM\logs` and the policy file, starts it with a minimal configuration, updates it while running (start type,

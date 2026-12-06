@@ -4,9 +4,11 @@ name: HSM Agent build (Windows)
 # (epic #1167). The agent links the in-tree collector with the libcurl HTTP transport, so it builds
 # only on Windows with vcpkg (curl). The lane:
 #   - configures + builds src/agent in Release with warnings-as-errors,
+#   - runs the ctest suite,
 #   - fetches the Vector release pinned in src/vector/vector.pin (product logs, #2040) and runs the
-#     ctest suite with it, so the agent's fingerprint + checkpoint reader is checked against the
-#     very vector.exe it ships (ADR-0026 point 13),
+#     Rust test tests/bundled_vector.rs of src/probe-linux/hsm-linux-probe-logs against it, so the
+#     agent's fingerprint + checkpoint reader is checked against the very vector.exe it ships
+#     (ADR-0026 point 13),
 #   - stages the publishable bundle payload (hsm-agent.exe + vector\ + config.json template + install scripts)
 #     and uploads it as an artifact. The server's per-product download (W6/W7) consumes hsm-agent.exe
 #     (wiring the artifact into the server image is the release step, W9). The exe is unsigned here;
@@ -99,15 +101,23 @@ jobs:
           cmake -S src/agent -B build/agent
           -DHSM_AGENT_WERROR=ON
           -DHSM_COLLECTOR_WERROR=ON
-          -DHSM_VECTOR_BIN=${{ steps.vector.outputs.dir }}/bin/vector.exe
-          -DHSM_VECTOR_REQUIRED=ON
           -DCMAKE_TOOLCHAIN_FILE=${{ env.VCPKG_ROOT }}/scripts/buildsystems/vcpkg.cmake
 
       - name: Build
         run: cmake --build build/agent --config Release --parallel
 
-      - name: Test (config parser, Vector reader against the pinned vector.exe)
+      - name: Test
         run: ctest --test-dir build/agent -C Release --output-on-failure
+
+      # ADR-0026 point 13: the agent's fingerprint and checkpoint reader (the Rust layer linked into
+      # hsm-agent.exe) against the checkpoints that very vector.exe writes. The test fails, not skips,
+      # without HSM_VECTOR_BIN.
+      - name: Test the fingerprint against the pinned vector.exe
+        working-directory: src/probe-linux
+        env:
+          HSM_VECTOR_BIN: ${{ steps.vector.outputs.dir }}/bin/vector.exe
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/agent/cargo
+        run: cargo test --locked -p hsm-linux-probe-logs --test bundled_vector -- --include-ignored
 
       # Bare launch (#1559): with no arguments and no SCM the exe prints one stderr line and exits 2. A
       # person double-clicking it also gets a message box, but only on an interactive launch: here
