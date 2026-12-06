@@ -93,6 +93,14 @@ namespace hsm::agent::vector
         return "O:" + who.owner + "D:PAI" + Full(who, "OICI");
     }
 
+    std::string StateDirSddl(const AclPrincipals& who)
+    {
+        std::string out = StateRootSddl(who);
+        if (!who.vector.empty())
+            out += Ace("A", "", Hex(rights::kReadExecute), who.vector);
+        return out;
+    }
+
     std::string ZoneFolderSddl(StateZone zone, const AclPrincipals& who)
     {
         const char* vector_rights = VectorRights(zone);

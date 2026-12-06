@@ -125,7 +125,8 @@ namespace hsm::agent::vector
             std::vector<BYTE> vector_bytes; // the Vector service's SID, when computed here
             PSID vector = nullptr;
             AclPrincipals principals;
-            Descriptor top;                // HSM and HSM\vector: protected, inheritable
+            Descriptor top;                // HSM: protected, inheritable
+            Descriptor state;              // HSM\vector: the same, plus Vector's read of the folder itself
             Descriptor folder[kZones];     // a folder directly in vector, by its zone
             Descriptor entry_dir[kZones];  // a folder further down
             Descriptor entry_file[kZones]; // a file in vector or further down
@@ -181,7 +182,7 @@ namespace hsm::agent::vector
                     error = "ConvertSidToStringSid failed (error " + std::to_string(GetLastError()) + ")";
                     return false;
                 }
-                if (!top.Build(StateRootSddl(principals), error) || !logs.Build(LogsRootSddl(principals), error) ||
+                if (!top.Build(StateRootSddl(principals), error) || !state.Build(StateDirSddl(principals), error) || !logs.Build(LogsRootSddl(principals), error) ||
                     !policy.Build(PolicyFileSddl(principals), error))
                     return false;
                 for (const StateZone zone : { StateZone::Private, StateZone::Read, StateZone::Write })
@@ -440,7 +441,8 @@ namespace hsm::agent::vector
         }
 
         // HSM or HSM\vector: created with its final security when missing (`created` set), else opened.
-        bool OpenTopDirectory(Context& ctx, const fs::path& path, FileHandle& handle, bool& created, std::string& error)
+        bool OpenTopDirectory(Context& ctx, const fs::path& path, const Descriptor& descriptor, FileHandle& handle, bool& created,
+                              std::string& error)
         {
             created = false;
             handle.h = Open(path, CheckAccess(ctx.how.apply));
@@ -452,7 +454,7 @@ namespace hsm::agent::vector
                 error = Failed(path, "opening", code);
                 return false;
             }
-            SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), ctx.top.sd, FALSE };
+            SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), descriptor.sd, FALSE };
             if (CreateDirectoryW(path.c_str(), ctx.how.apply ? &attributes : nullptr))
                 created = true;
             else if (GetLastError() != ERROR_ALREADY_EXISTS)
@@ -669,7 +671,7 @@ namespace hsm::agent::vector
                         "Close it (restart the machine if unsure) and install again";
                 return false;
             }
-            SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), ctx.top.sd, FALSE };
+            SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), ctx.state.sd, FALSE };
             if (!CreateDirectoryW(state.c_str(), &attributes))
             {
                 error = Failed(state, "creating it anew", GetLastError());
@@ -687,7 +689,7 @@ namespace hsm::agent::vector
                     error = Failed(state, "opening it anew", GetLastError()) + "; the previous one is in " + Utf8(aside);
                     return false;
                 }
-                if (!Apply(state, created.h, ctx.top, error))
+                if (!Apply(state, created.h, ctx.state, error))
                 {
                     error += "; the previous one is in " + Utf8(aside);
                     return false;
@@ -833,7 +835,7 @@ namespace hsm::agent::vector
         {
             FileHandle handle;
             bool created = false;
-            if (!OpenTopDirectory(ctx, root, handle, created, error) || !CheckTopDirectory(ctx, root, handle.h, error))
+            if (!OpenTopDirectory(ctx, root, ctx.top, handle, created, error) || !CheckTopDirectory(ctx, root, handle.h, error))
                 return false;
             if (how.apply && !created)
             {
@@ -856,7 +858,7 @@ namespace hsm::agent::vector
         // HSM\vector and everything in it: checked first, then secured in place or rebuilt.
         FileHandle state;
         bool created = false;
-        if (!OpenTopDirectory(ctx, state_dir, state, created, error) || !CheckTopDirectory(ctx, state_dir, state.h, error))
+        if (!OpenTopDirectory(ctx, state_dir, ctx.state, state, created, error) || !CheckTopDirectory(ctx, state_dir, state.h, error))
             return false;
         Exposure exposure = Exposure::None;
         if (how.apply && !created)
@@ -882,7 +884,7 @@ namespace hsm::agent::vector
             if (!Rebuild(ctx, state_dir, error))
                 return false;
         }
-        else if (!Apply(state_dir, state.h, ctx.top, error))
+        else if (!Apply(state_dir, state.h, ctx.state, error))
             return false;
         if (!SecureChildren(ctx, state_dir, std::nullopt, error))
             return false;

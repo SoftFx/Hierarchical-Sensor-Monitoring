@@ -82,6 +82,9 @@ if (-not $elevated) {
 
 # --- 2. install ------------------------------------------------------------------------------------
 if (Get-Service -Name $Service -ErrorAction SilentlyContinue) { throw "setup: $Service already exists on this machine" }
+# Under %ProgramData%, not %TEMP%: Vector expands its --config-dir as a glob, which opens every folder
+# on the way, and a profile folder is not one the account may open.
+$temp = $env:ProgramData
 $pd = New-Scratch 'admin'
 $install = Join-Path (New-Scratch 'bin') 'vector'
 $root = Join-Path $pd 'HSM'
@@ -112,6 +115,7 @@ try {
         if ($actual -ne $expected) { throw "$path is $actual, expected $expected" }
         Write-Host "$path ok: $actual"
     }
+    Assert-Descriptor $state 'state-dir'
     Assert-Descriptor (Join-Path $state 'config') 'zone-read'
     Assert-Descriptor (Join-Path $state 'shared') 'zone-read'
     Assert-Descriptor (Join-Path $state 'data') 'zone-write'

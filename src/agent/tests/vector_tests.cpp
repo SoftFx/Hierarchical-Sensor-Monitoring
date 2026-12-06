@@ -1769,6 +1769,8 @@ namespace
         const auto entry = [&](vec::StateZone zone, bool is_dir) { return Normalize(vec::ZoneEntrySddl(zone, who, is_dir)); };
         const std::string top = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
         Check(Normalize(vec::StateRootSddl(who)) == top, "the builder's root: " + Normalize(vec::StateRootSddl(who)));
+        const std::string vector_dir = Normalize(vec::StateDirSddl(who));
+        Check(vector_dir == Normalize(top + "(A;;0x1200a9;;;" + who.vector + ")"), "the builder's HSM\\vector: " + vector_dir);
 
         const fs::path base = ScratchDir("state-harden");
         // A missing root and state directory are created with their final security, and so is every
@@ -1778,7 +1780,7 @@ namespace
         std::string error;
         Check(vec::HardenVectorState(fresh, error), "fresh: " + error);
         Check(Sddl(fresh.parent_path()) == top, "HSM: " + Sddl(fresh.parent_path()));
-        Check(Sddl(fresh) == top, "vector: " + Sddl(fresh));
+        Check(Sddl(fresh) == vector_dir, "vector: " + Sddl(fresh));
         for (const auto& name : vec::StateFolders())
             Check(Sddl(fresh / name) == folder(vec::ZoneOf(name)), "fresh " + fs::path(name).u8string() + ": " + Sddl(fresh / name));
 
@@ -1805,7 +1807,7 @@ namespace
         Check(SetOwnerSid(opened, who.vector), "setup: a file HsmVector owns in data");
         Check(vec::HardenVectorState(state, error), "existing: " + error);
         Check(Sddl(state.parent_path()) == top, "HSM: " + Sddl(state.parent_path()));
-        Check(Sddl(state) == top, "vector: " + Sddl(state));
+        Check(Sddl(state) == vector_dir, "vector: " + Sddl(state));
         Check(Sddl(state / "config") == folder(vec::StateZone::Read), "config: " + Sddl(state / "config"));
         Check(Sddl(state / "data") == folder(vec::StateZone::Write), "data: " + Sddl(state / "data"));
         Check(Sddl(state / "data" / "files_a") == entry(vec::StateZone::Write, true), "data\\files_a: " + Sddl(state / "data" / "files_a"));
@@ -1825,7 +1827,7 @@ namespace
         Check(_wsystem((L"icacls \"" + (state / "config").wstring() + L"\" /grant *S-1-5-32-545:(AD,WD) >nul").c_str()) == 0,
               "setup: Users may add to config");
         Check(vec::HardenVectorState(state, error), "rebuilt: " + error);
-        Check(Sddl(state) == top, "vector after the rebuild: " + Sddl(state));
+        Check(Sddl(state) == vector_dir, "vector after the rebuild: " + Sddl(state));
         Check(Sddl(state / "config") == folder(vec::StateZone::Read), "config after the rebuild: " + Sddl(state / "config"));
         Check(Sddl(state / "config" / "00-base.json") == entry(vec::StateZone::Read, false), "00-base.json after the rebuild");
         Check(ReadFile(state / "config" / "00-base.json") == "{}", "and its content");
@@ -1833,6 +1835,7 @@ namespace
         // The uninstall takes the grants back: no ACE for HsmVector is left in what stays.
         std::vector<std::string> notes;
         Check(vec::ReleaseVectorState(state, vec::kServiceName, notes, error), "released: " + error);
+        Check(!Contains(Sddl(state), who.vector), "vector without HsmVector: " + Sddl(state));
         Check(!Contains(Sddl(state / "data"), who.vector) && !Contains(Sddl(opened), who.vector),
               "data without HsmVector: " + Sddl(state / "data") + " " + Sddl(opened));
         std::error_code ec;

@@ -587,7 +587,8 @@ Administrators, `VS` = `NT SERVICE\HsmVector`:
 
 | Folder | DACL | Vector |
 |---|---|---|
-| `HSM`, `HSM\vector` | `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` | nothing (traverse only, through `SeChangeNotifyPrivilege`) |
+| `HSM` | `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` | nothing (traverse only, through `SeChangeNotifyPrivilege`; `%ProgramData%` lets every account open it) |
+| `HSM\vector` | + `(A;;0x1200a9;;;VS)`, on the folder itself, not inherited | read and execute of the folder: Vector expands `--config-dir` as a glob, which opens every folder on the way, and does not start without it (1067 in the first elevated CI run; modify or read and execute on this folder alone let it run, list and read attributes without the rest did not). It sees the names in the folder, nothing in `staging`, `handover` or `applied.json` |
 | `config`, `shared` | + `(A;OICI;0x1200a9;;;VS)` | read and execute: the configuration, the logins (`shared\secrets.json`, the `file` secret backend) |
 | `data`, `metrics` | + `(A;OICI;0x1301bf;;;VS)` | modify (no `WRITE_DAC`, `WRITE_OWNER`, delete of the folder itself): read positions, buffers, its internal metrics |
 | `staging`, `handover`, `applied.json` | inherited SY + BA only | nothing: the candidate configuration and its logins before validation, the host configuration the agent fetched, what the last pass applied |
@@ -618,7 +619,9 @@ O:BA D:PAI (D;;0x4;;;VS) (A;OICI;FA;;;SY) (A;OICI;FA;;;BA) (A;;0x1200ad;;;AU) (A
 - `--install` sets the root's own DACL only (a handle that follows no link); folders created before
   keep what they inherited then.
 - Read roots outside this folder are never given an ACL by the agent (an administrator grants
-  `NT SERVICE\HsmVector` read where a product logs).
+  `NT SERVICE\HsmVector` read where a product logs). Vector expands each `include` as a glob, so the
+  account must be able to open every folder on the path, not only the last one (a folder under a user
+  profile is not reachable).
 
 **`%ProgramData%\HSM\logs-policy.json`**, written by `--install` only when missing, from the Windows
 defaults (`WindowsPolicyExample`: `sinkHosts` empty, `readRoots` and `deletionRoots` the conventional

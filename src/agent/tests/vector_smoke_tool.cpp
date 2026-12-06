@@ -10,7 +10,7 @@
 //   hsm_agent_vector_smoke_tool uninstall <program data> <install dir> <service>
 //       InstallVector / UninstallVector with the real SCM, the state directory <program data>\HSM\vector.
 //       Elevated.
-//   hsm_agent_vector_smoke_tool sddl <policy|logs|zone-read|zone-write|zone-private> <service>
+//   hsm_agent_vector_smoke_tool sddl <policy|logs|state-dir|zone-read|zone-write|zone-private> <service>
 //       The production descriptor for NT SERVICE\<service>.
 //
 // Exit codes: 0 done, 1 failed (the reason on stderr), 2 usage.
@@ -44,7 +44,7 @@ namespace
         std::cerr << "usage: hsm_agent_vector_smoke_tool prepare-as-user <program data> <service>\n"
                      "       hsm_agent_vector_smoke_tool install <program data> <install dir> <service> <vector folder> [restricted]\n"
                      "       hsm_agent_vector_smoke_tool uninstall <program data> <install dir> <service>\n"
-                     "       hsm_agent_vector_smoke_tool sddl <policy|logs|zone-read|zone-write|zone-private> <service>\n";
+                     "       hsm_agent_vector_smoke_tool sddl <policy|logs|state-dir|zone-read|zone-write|zone-private> <service>\n";
         return 2;
     }
 
@@ -126,6 +126,8 @@ namespace
             std::cout << vec::PolicyFileSddl(who) << '\n';
         else if (which == "logs")
             std::cout << vec::LogsRootSddl(who) << '\n';
+        else if (which == "state-dir")
+            std::cout << vec::StateDirSddl(who) << '\n';
         else if (which == "zone-read")
             std::cout << vec::ZoneFolderSddl(vec::StateZone::Read, who) << '\n';
         else if (which == "zone-write")

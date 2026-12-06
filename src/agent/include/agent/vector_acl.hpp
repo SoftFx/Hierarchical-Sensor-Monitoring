@@ -76,8 +76,16 @@ namespace hsm::agent::vector
     /// config, shared, data, metrics, staging, handover.
     const std::vector<std::wstring>& StateFolders();
 
-    /// `HSM` and `HSM\vector`: "O:<owner>D:PAI(A;OICI;FA;;;<full>)...".
+    /// `HSM`: "O:<owner>D:PAI(A;OICI;FA;;;<full>)...".
     std::string StateRootSddl(const AclPrincipals& who);
+
+    /// `HSM\vector`: the same plus `(A;;0x1200a9;;;<vector>)`, read and execute on the folder itself and
+    /// nothing inherited (no entry in it gets it; `applied.json` stays SYSTEM + Administrators only).
+    /// Vector does not start without it: it expands its `--config-dir` as a glob (config/loading), which
+    /// opens every folder on the way, and the grants on its own folders do not reach their parent. Found
+    /// by the CI smoke: 1067 as the account; modify or read-and-execute on this folder alone let it run,
+    /// list and read attributes without the rest did not.
+    std::string StateDirSddl(const AclPrincipals& who);
 
     /// A zone folder itself (`config`, `data`, ...). Read and Write: protected, the full principals
     /// and Vector's ACE explicit and inheritable. Private, or without a Vector SID: inherited from

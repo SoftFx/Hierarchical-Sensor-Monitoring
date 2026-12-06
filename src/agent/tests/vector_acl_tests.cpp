@@ -215,7 +215,10 @@ namespace
     {
         const vec::AclPrincipals who = Production();
         const std::string v = who.vector;
-        Check(vec::StateRootSddl(who) == "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", "HSM and vector: " + vec::StateRootSddl(who));
+        Check(vec::StateRootSddl(who) == "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", "HSM: " + vec::StateRootSddl(who));
+        // Vector reads HSM\vector itself, nothing below it inherits that (it expands --config-dir as a glob).
+        Check(vec::StateDirSddl(who) == "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;" + v + ")",
+              "HSM\\vector: " + vec::StateDirSddl(who));
         Check(vec::ZoneFolderSddl(vec::StateZone::Read, who) ==
                   "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;" + v + ")",
               "config and shared: Vector reads: " + vec::ZoneFolderSddl(vec::StateZone::Read, who));
@@ -245,7 +248,7 @@ namespace
         Check(vec::LogsRootSddl(none) == "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ad;;;AU)(A;OICIIO;FA;;;CO)",
               "the uninstall's HSM\\logs: " + vec::LogsRootSddl(none));
         // Every one is SDDL Windows takes.
-        for (const auto& sddl : { vec::StateRootSddl(who), vec::ZoneFolderSddl(vec::StateZone::Read, who),
+        for (const auto& sddl : { vec::StateRootSddl(who), vec::StateDirSddl(who), vec::ZoneFolderSddl(vec::StateZone::Read, who),
                  vec::ZoneEntrySddl(vec::StateZone::Write, who, false), vec::LogsRootSddl(who), vec::PolicyFileSddl(who) })
             Check(!Contains(Normalize(sddl), "bad SDDL"), "Windows parses " + sddl);
         Check(vec::rights::kReadExecute == (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE), "RX is FILE_GENERIC_READ | FILE_GENERIC_EXECUTE");
@@ -457,7 +460,9 @@ namespace
             Check(Sddl(state / name) == Normalize(vec::ZoneFolderSddl(vec::ZoneOf(name), as.who)),
                   "fresh " + Narrow(name) + ": " + Sddl(state / name) + " expected " +
                       Normalize(vec::ZoneFolderSddl(vec::ZoneOf(name), as.who)));
-        Check(Sddl(state) == Normalize(vec::StateRootSddl(as.who)), "vector: " + Sddl(state));
+        Check(Sddl(state) == Normalize(vec::StateDirSddl(as.who)), "vector: " + Sddl(state));
+        Check(Sddl(state.parent_path()) == Normalize(vec::StateRootSddl(as.who)), "HSM: " + Sddl(state.parent_path()));
+        Check(!Contains(Sddl(state / "staging"), kHsmVectorSmokeSid), "the folder's grant is not inherited: " + Sddl(state / "staging"));
 
         // The agent's files: the logins readable by Vector, the staged copy and applied.json not.
         WriteFile(state / "shared" / "secrets.json", "{}");
@@ -506,6 +511,7 @@ namespace
         for (const auto& name : vec::StateFolders())
             Check(!Contains(Sddl(state / name), kHsmVectorSmokeSid), "released " + Narrow(name) + ": " + Sddl(state / name));
         Check(!Contains(Sddl(state / "data" / "files_a" / "checkpoints.json"), kHsmVectorSmokeSid), "released data file");
+        Check(!Contains(Sddl(state), kHsmVectorSmokeSid), "released vector: " + Sddl(state));
         Check(ReadFile(state / "data" / "files_a" / "checkpoints.json") == "{}", "kept");
         std::error_code ec;
         fs::remove_all(base, ec);
