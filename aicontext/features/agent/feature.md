@@ -270,7 +270,10 @@ backwards counts as elapsed; an unreadable record counts as none. If the record 
 agent does not update (a failure would not back off across the restart). This replaces the in-memory
 60 s debounce as the guard against a stop/start loop; the debounce still paces directive wake-ups.
 
-On next startup, `AgentRuntime::Run()` deletes `hsm-agent.old.exe` (next to the running exe).
+`AgentRuntime::Run()` deletes `hsm-agent.old.exe` (next to the running exe) only after it has reported
+`RUNNING`, so a new binary that fails before that cannot remove its own rollback target. While the
+helper still runs, the delete fails anyway (the helper's image is that file); the leftover goes at the
+next start, or before the next update's swap.
 
 **Switches:** per machine only — `update.enabled: false` in the machine's `config.json` (or
 `allowUntrustedCertificate: true`, which disables it as a side effect). There is no server-wide

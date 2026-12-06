@@ -392,12 +392,12 @@ namespace hsm::agent
         // The service must end up running, whatever failed. Start() is a no-op success when it still
         // runs; each attempt waits for RUNNING, so a start that collides with an exiting process
         // gets another chance.
-        const auto start_again = [&]() {
+        const auto start_again = [&](const char* running = "the previous version") {
             for (int attempt = 1; attempt <= kStartAttempts; ++attempt)
             {
                 if (service.Start() && service.WaitUntilRunning(kHealthGateMs))
                 {
-                    info("HSMAgent is running on the previous version");
+                    info(std::string("HSMAgent is running on ") + running);
                     return;
                 }
             }
@@ -484,8 +484,10 @@ namespace hsm::agent
             // Move the new binary out of the way first: a mapped image can be renamed while an exiting
             // (or, below, still running) process holds it, but not replaced.
             const bool moved_out = Move(files.exe, files.new_exe);
+            bool restored = true;
             if (!Move(files.old_exe, files.exe))
             {
+                restored = false;
                 error("rollback: cannot restore " + Narrow(files.exe) + " (error " + LastError() + ")");
                 if (moved_out)
                     Move(files.new_exe, files.exe); // some binary is better than none
@@ -503,7 +505,7 @@ namespace hsm::agent
             }
             if (!deleted)
                 error("could not delete the failed binary " + Narrow(files.new_exe) + " (error " + LastError() + ")");
-            start_again();
+            start_again(restored ? "the previous version" : "the new version, as the previous binary could not be restored");
             return 1;
         }
 

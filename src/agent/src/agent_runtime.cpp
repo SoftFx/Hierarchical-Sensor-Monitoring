@@ -211,14 +211,6 @@ namespace hsm::agent
         try
         {
 #ifdef _WIN32
-            // If a previous self-update succeeded, clean up the old binary now that the new
-            // service is confirmed running (this is the first Run() call after the swap).
-            const std::wstring old_exe = OldExePath();
-            if (GetFileAttributesW(old_exe.c_str()) != INVALID_FILE_ATTRIBUTES)
-                DeleteFileW(old_exe.c_str());
-#endif
-
-#ifdef _WIN32
             // Create the UpdateChecker before the collector so the directive callback can reference
             // it by address. The thread is not started until updater.Start() below.
             UpdateChecker updater(
@@ -435,6 +427,14 @@ namespace hsm::agent
                 on_started();
 
 #ifdef _WIN32
+            // hsm-agent.old.exe is the rollback target of the --apply-update helper, so it goes only
+            // once this run has reported RUNNING. While the helper still runs (its health gate, a
+            // rollback) the delete fails anyway: the helper's own image is that file. A leftover is
+            // removed at the next start, or by the next update before its swap.
+            const std::wstring old_exe = OldExePath();
+            if (GetFileAttributesW(old_exe.c_str()) != INVALID_FILE_ATTRIBUTES)
+                DeleteFileW(old_exe.c_str());
+
             updater.Start();
 #endif
 
