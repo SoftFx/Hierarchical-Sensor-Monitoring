@@ -739,7 +739,10 @@ Modules:
   changes applied with the old port squatted, and the FIFO swap did not stop the helper.
 Its test `tests/bundled_vector.rs` (`#[ignore]`, needs `HSM_VECTOR_BIN`) runs the real binary over
 files covering every fingerprint rule and requires every checkpoint to be one the agent predicts,
-at the file's size; `build-deb.sh` runs it against the binary it packages (ADR-0026 point 13).
+at the file's size; `build-deb.sh` runs it against the binary it packages (ADR-0026 point 13). The
+same test runs on Windows against the pinned `vector.exe` in the Windows agent's CI and release lanes
+(`agent-windows-build.yml`, `agent-release.yml`): the Windows agent links this crate and has no reader
+of its own.
 `smoke-deb.sh` checks the binary's version against the pin, that it is static, its components
 (`file`, `docker_logs`, `journald`, `remap`, `route`, `filter`, `http`, `internal_metrics`,
 `socket`), that `vector validate --no-environment` accepts a configuration of the

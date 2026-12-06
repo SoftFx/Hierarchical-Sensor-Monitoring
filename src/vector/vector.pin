@@ -6,7 +6,8 @@
 #
 # Read by: src/probe-linux/packaging/fetch-vector.sh (the Linux agent's .deb) and
 # src/agent/packaging/fetch-vector.ps1 (the Windows agent: agent-windows-build.yml and
-# agent-release.yml run src/agent's bundled-Vector test against the binary it fetches).
+# agent-release.yml run src/probe-linux/hsm-linux-probe-logs/tests/bundled_vector.rs against the
+# binary it fetches).
 #
 # Format: KEY=VALUE lines, no quotes, no spaces; '#' starts a comment line. The SHA-256 values are
 # those of the release's own vector-<version>-SHA256SUMS, checked again by the fetch.

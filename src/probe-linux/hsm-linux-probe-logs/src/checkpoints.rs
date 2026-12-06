@@ -355,6 +355,34 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// A junction in the data directory is no source: the index reads nothing through it.
+    #[cfg(all(windows, feature = "helper"))]
+    #[test]
+    fn a_junction_in_the_data_directory_is_not_a_source() {
+        let root = crate::win::handles::tests::scratch("ckpt-junction");
+        let data = root.join("data");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(data.join("files_a")).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(
+            data.join("files_a").join(CHECKPOINT_FILE_NAME),
+            r#"{"version":"1","checkpoints":[{"fingerprint":{"first_lines_checksum":7},"position":70}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            elsewhere.join(CHECKPOINT_FILE_NAME),
+            r#"{"version":"1","checkpoints":[{"fingerprint":{"first_lines_checksum":9},"position":90}]}"#,
+        )
+        .unwrap();
+        crate::win::handles::tests::junction(&data.join("files_linked"), &elsewhere);
+        let index = CheckpointIndex::read(&data);
+        fs::remove_dir(data.join("files_linked")).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let index = index.unwrap();
+        assert_eq!(index.sources(), ["files_a"]);
+        assert!(index.positions(9).is_empty());
+    }
+
     /// Vector owns its data directory: a checkpoint file that is a link, a FIFO or a device is
     /// refused, never followed or waited on by the root helper.
     #[cfg(unix)]

@@ -47,16 +47,19 @@ The portable config parser (`hsm_agent_config`) and its unit tests build on ever
 curl; only the `hsm-agent` executable is Windows + HTTP gated.
 
 **Vector (product logs, #2040).** The agent ships the Vector release pinned in
-[`src/vector/vector.pin`](../vector/vector.pin). Fetch it (SHA-256 checked, any other refused) and run
-the reader's test against that very binary:
+[`src/vector/vector.pin`](../vector/vector.pin). The agent reads Vector's fingerprint and checkpoints
+through the shared Rust layer linked into the exe (`src/probe-linux/hsm-linux-probe-logs`). Fetch the
+pinned Vector (SHA-256 checked, any other refused) and run that layer's test against that very binary,
+as the CI and release lanes do (ADR-0026 point 13):
 
 ```powershell
 pwsh src/agent/packaging/fetch-vector.ps1 $env:TEMP\hsm-vector   # last line: the vector folder
-cmake -S src/agent -B <build> ... -DHSM_VECTOR_BIN=<that folder>\bin\vector.exe -DHSM_VECTOR_REQUIRED=ON
+cd src/probe-linux
+$env:HSM_VECTOR_BIN = "<that folder>\bin\vector.exe"
+cargo test --locked -p hsm-linux-probe-logs --test bundled_vector -- --include-ignored
 ```
 
-Without `HSM_VECTOR_BIN` the test `vector_bundled_checkpoints_match_the_agent` is skipped. Copy the
-fetched folder to `packaging\vector\` (git-ignored) to make `packaging\` a bundle with Vector.
+Copy the fetched folder to `packaging\vector\` (git-ignored) to make `packaging\` a bundle with Vector.
 On a deep checkout path vcpkg's nested build folders can exceed `MAX_PATH`; use a short build folder.
 
 ## Run

@@ -6,15 +6,23 @@
 //! `ignored_header_bytes`, and a first line longer than `max_line_bytes`. Once Vector has read
 //! everything, every checkpoint it wrote must be one the agent predicts, at the file's size.
 //!
-//! `#[ignore]`d because it needs that binary: `packaging/build-deb.sh` runs it against the binary
-//! it packages (`cargo test -p hsm-linux-probe-logs -- --include-ignored`), so a package whose
-//! Vector the agent does not understand is never built. Run by hand:
+//! The same code reads the checkpoints on both agents, so the test runs on both systems against
+//! each one's pinned Vector (`src/vector/vector.pin`). `#[ignore]`d because it needs that binary:
+//!
+//! * Linux: `packaging/build-deb.sh` runs it against the binary it packages
+//!   (`cargo test -p hsm-linux-probe-logs -- --include-ignored`), so a package whose Vector the
+//!   agent does not understand is never built.
+//! * Windows: `agent-windows-build.yml` and `agent-release.yml` run it against the `vector.exe`
+//!   that `src/agent/packaging/fetch-vector.ps1` fetches, so an agent release whose Vector the
+//!   agent does not understand is never published.
+//!
+//! Run by hand:
 //!
 //! ```bash
-//! HSM_VECTOR_BIN=/path/to/vector cargo test -p hsm-linux-probe-logs -- --include-ignored
+//! HSM_VECTOR_BIN=/path/to/vector cargo test -p hsm-linux-probe-logs --test bundled_vector -- --include-ignored
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -219,7 +227,7 @@ fn mismatches(
 }
 
 #[test]
-#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; build-deb.sh and the agent lanes run it"]
 fn the_agent_reads_the_checkpoints_of_the_bundled_vector() {
     let vector = std::env::var_os("HSM_VECTOR_BIN")
         .map(PathBuf::from)
@@ -268,25 +276,34 @@ fn the_agent_reads_the_checkpoints_of_the_bundled_vector() {
 
     let log_path = root.join("vector.log");
     let log = fs::File::create(&log_path).unwrap();
-    let vector_process = VectorProcess(
-        Command::new(&vector)
-            .arg("--config")
-            .arg(&config_path)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .expect("start Vector"),
-    );
+    let mut command = Command::new(&vector);
+    command
+        .arg("--config")
+        .arg(&config_path)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    // An environment of its own: on Windows only what the system itself needs.
+    #[cfg(windows)]
+    for name in ["SystemRoot", "SystemDrive", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut vector_process = VectorProcess(command.spawn().expect("start Vector"));
 
     let started = Instant::now();
     let problems = loop {
-        let problems = match CheckpointIndex::read(&root.join("data")) {
+        let mut problems = match CheckpointIndex::read(&root.join("data")) {
             Ok(index) => mismatches(&index, &predicted),
             Err(error) => vec![error.to_string()],
         };
         if problems.is_empty() || started.elapsed() > DEADLINE {
+            break problems;
+        }
+        if let Ok(Some(status)) = vector_process.0.try_wait() {
+            problems.push(format!("Vector exited early ({status})"));
             break problems;
         }
         thread::sleep(Duration::from_millis(250));
