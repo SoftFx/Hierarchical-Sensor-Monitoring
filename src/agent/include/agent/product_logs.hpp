@@ -24,7 +24,8 @@
 ///    (`hsm_logs_readings`, with the delivery: wanted, handed over, problem) and posts them, the
 ///    sensors registered from the shared table (`hsm_logs_sensor_table`, the golden
 ///    `tests/contracts/product-logs/sensors.json`). A status older than 90 s is not posted (passes
-///    fail): `Vector running` turns to Timeout.
+///    fail): `Vector running` turns to Timeout. A counter whose post failed keeps its increments for
+///    the next post ([`PostBaselines`]).
 ///
 /// The state directory is prepared (`PrepareVectorState`: zones, the handover folder, `HSM\logs`,
 /// the policy file) only while HsmVector is stopped: when the worker starts and finds it stopped, and
@@ -242,13 +243,43 @@ namespace hsm::agent::logs
     };
     bool ParseSensorTable(const std::string& json, SensorTable& out, std::string& error);
 
+    /// What a post did not deliver.
+    struct PostResult
+    {
+        /// Path -> why, for every reading that was not posted. A source past the cap is not a failure.
+        std::map<std::string, std::string> failed;
+        /// "path: why; ..." ("" when everything was posted).
+        std::string Text() const;
+    };
+
     /// Where the readings go: the collector in the agent, a recorder in the tests.
     class ReadingsSink
     {
     public:
         virtual ~ReadingsSink() = default;
-        /// Empty on success, else what failed (one line).
-        virtual std::string Post(const std::vector<Reading>& readings) = 0;
+        virtual PostResult Post(const std::vector<Reading>& readings) = 0;
+    };
+
+    /// The statuses the readings are measured from (rule 8: no counter increment is lost to a failed
+    /// post). `Errors` and `Discarded events` are the change of a total since a previous status. Every
+    /// reading is measured from the last status posted, except one whose post failed: it keeps the status
+    /// it was measured from, so its next post covers the failed interval too. Per reading, because the
+    /// collector posts sensor by sensor.
+    class PostBaselines
+    {
+    public:
+        /// The readings of `status` to post now (`delivery`: as `ReadingsJson`).
+        bool Readings(const std::string& status, const std::string* delivery, std::vector<Reading>& out,
+                      std::string& error);
+        /// After a post of `readings`, measured from `status`: what was delivered moves on to `status`.
+        void Posted(const std::string& status, const std::vector<Reading>& readings, const PostResult& result);
+        /// No status to measure from (after an outage the totals start again from the next good one).
+        void Reset();
+
+    private:
+        std::optional<std::string> last_;
+        /// Path -> the older status a reading whose post failed is still measured from.
+        std::map<std::string, std::string> held_;
     };
 
     /// The collector's sensors, registered at their first value from `table` (at most
@@ -334,7 +365,7 @@ namespace hsm::agent::logs
         std::optional<std::uint64_t> last_post_;
         std::string status_;
         std::uint64_t status_at_ = 0;
-        std::optional<std::string> posted_;
+        PostBaselines baselines_;
         std::string last_problems_;
         /// The last reason logged per kind of failure.
         std::map<std::string, std::string> failures_;

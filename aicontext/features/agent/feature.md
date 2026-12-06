@@ -710,7 +710,11 @@ its root helper do between them, in one process:
   the shared table (`hsm_logs_sensor_table`, the golden `tests/contracts/product-logs/sensors.json`: type,
   description, TTL, alerts); a path not in the table is refused; at most 100 `Sources/<id>` sensors (past
   the cap a new source gets none, logged once). A status older than 90 s is not posted (the passes are
-  failing), so `Vector running` turns to Timeout.
+  failing), so `Vector running` turns to Timeout. `Errors` and `Discarded events` are the change of a
+  total since a previous status: each reading is measured from the last status posted, except one whose
+  post failed, which stays measured from its older status, so the next good post carries the failed
+  interval's increments (rule 8; per sensor, as the collector posts). The Linux probe advances its
+  previous status whether or not the post succeeded (the same loss there, not fixed in this step).
 - **Preparation while Vector is stopped.** `PrepareVectorState` (zones, `handover`, `HSM\logs`, the policy
   file) walks the state directory, so it runs only while HsmVector is stopped: when the worker starts and
   the service is stopped (or missing), and inside the `start` and `restart` callbacks right before Vector
@@ -732,13 +736,15 @@ the build machine and in CI (`agent-windows-build.yml` caches the registry and t
 
 **Version:** agent 0.8.0 (the product-logs release). The native collector did not change.
 
-**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 13 cases, the real library linked):
+**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 14 cases, the real library linked):
 the directive and its debounce, a failed fetch keeping what is in effect with the back-off, the 304 rule,
 `none`; the fetch through a real collector against a loopback HTTP server (path, key, `X-Agent-Platform`,
 `X-Agent-Version`, a 304, a body past 4 MiB refused); the handover write (a stale temp file not reused,
 replaced under a reader sharing delete, kept when a holder does not share delete, a missing folder, a
 junction refused); the delivery JSON the library reads; the table equal to the golden; the sensors
-registered from it (alert, cap); a whole run against a fake SCM and clock (open, prepare, fetch, handover,
+registered from it (alert, cap); a failed post of `Errors` whose increments come with the next good post
+while `Discarded events`, posted, is not repeated (fail-first: with the baseline moved on regardless, 2
+instead of 7); a whole run against a fake SCM and clock (open, prepare, fetch, handover,
 passes, posts); preparation only while Vector is stopped; disabled makes nothing; a library error
 reported, not thrown. Fail-first: with the 304 accepted unconditionally, the stale temp file reused, no
 debounce, or the plain `MoveFileExW` replace, the matching case fails. `agent_tests` adds
@@ -809,7 +815,7 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   lane (`agent-release.yml`) runs the identical smoke step. The exe is also staged into the server
   image by `server-build.yml` (copied into `wwwroot/agent/` before publish) so the download serves a
   real bundle.
-- **Product logs runtime (#2040, W2 step 5):** `hsm_agent_logs_tests`, 13 cases, listed in its section
+- **Product logs runtime (#2040, W2 step 5):** `hsm_agent_logs_tests`, 14 cases, listed in its section
   above.
 - **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 52 cases; the step-4
   cases are listed in its section above, with `hsm_agent_vector_acl_tests`): the

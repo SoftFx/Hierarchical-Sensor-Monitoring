@@ -454,7 +454,7 @@ namespace
     {
         std::vector<std::vector<logs::Reading>>* posts;
         explicit RecordingSink(std::vector<std::vector<logs::Reading>>* p) : posts(p) {}
-        std::string Post(const std::vector<logs::Reading>& readings) override
+        logs::PostResult Post(const std::vector<logs::Reading>& readings) override
         {
             posts->push_back(readings);
             return {};
@@ -621,7 +621,7 @@ namespace
         readings[3].string_value = "ok";
         readings[4].path = "Product logs/Unknown";
         readings[4].type = logs::Reading::Type::Int;
-        const std::string failed = sink->Post(readings);
+        const std::string failed = sink->Post(readings).Text();
         Check(failed.find("Product logs/Unknown: not in the sensor table") != std::string::npos, "an unknown path is refused: " + failed);
         Check(failed.find("Vector running") == std::string::npos && failed.find("Oldest") == std::string::npos &&
                   failed.find("Sources") == std::string::npos,
@@ -649,6 +649,56 @@ namespace
         Check(registrations.find("Product logs/Sources/second") == std::string::npos, "the one past the cap is not");
         sink.reset();
         collector.Stop();
+    }
+
+    // A post that fails keeps the counter increments of its interval: the next good post carries them
+    // (rule 8). Per reading: the collector posts sensor by sensor, so a counter delivered is not repeated.
+    void FailedPostKeepsItsCounterIncrements()
+    {
+        const json base = json::parse(StatusOfOnePass());
+        const auto at = [&base](std::uint64_t errors, std::uint64_t discarded) {
+            json status = base;
+            status["vector"]["errorsTotal"] = errors;
+            status["vector"]["discardedEventsTotal"] = discarded;
+            return status.dump();
+        };
+        const auto value = [](const std::vector<logs::Reading>& readings, const std::string& name) -> long long {
+            for (const auto& reading : readings)
+                if (reading.path == "Product logs/" + name)
+                    return reading.int_value;
+            return -1;
+        };
+        logs::PostBaselines baselines;
+        std::vector<logs::Reading> readings;
+        std::string error;
+
+        const std::string first = at(10, 4);
+        Check(baselines.Readings(first, nullptr, readings, error), "read: ", error);
+        CheckEq(value(readings, "Errors"), -1LL, "no counter before a previous status");
+        baselines.Posted(first, readings, {});
+
+        const std::string second = at(15, 5);
+        Check(baselines.Readings(second, nullptr, readings, error), "read: ", error);
+        CheckEq(value(readings, "Errors"), 5LL, "errors of the first interval");
+        CheckEq(value(readings, "Discarded events"), 1LL, "discarded of the first interval");
+        logs::PostResult failed;
+        failed.failed["Product logs/Errors"] = "the queue is full";
+        baselines.Posted(second, readings, failed);
+
+        const std::string third = at(17, 8);
+        Check(baselines.Readings(third, nullptr, readings, error), "read: ", error);
+        CheckEq(value(readings, "Errors"), 7LL, "the failed interval's 5 errors come with the next post's 2");
+        CheckEq(value(readings, "Discarded events"), 3LL, "a counter that was posted is not repeated");
+        baselines.Posted(third, readings, {});
+
+        const std::string fourth = at(18, 8);
+        Check(baselines.Readings(fourth, nullptr, readings, error), "read: ", error);
+        CheckEq(value(readings, "Errors"), 1LL, "back to one interval once delivered");
+        CheckEq(value(readings, "Discarded events"), 0LL, "and the other one");
+
+        baselines.Reset();
+        Check(baselines.Readings(fourth, nullptr, readings, error), "read: ", error);
+        CheckEq(value(readings, "Errors"), -1LL, "after a reset the totals start again");
     }
 
     // --- The worker ---------------------------------------------------------------------------------
@@ -785,6 +835,7 @@ namespace
             { "product_logs_delivery_json_is_what_the_library_reads", DeliveryJsonIsWhatTheLibraryReads },
             { "product_logs_sensor_table_is_the_golden", SensorTableIsTheGolden },
             { "product_logs_sensors_register_from_the_table", SensorsRegisterFromTheTable },
+            { "product_logs_failed_post_keeps_its_counter_increments", FailedPostKeepsItsCounterIncrements },
             { "product_logs_worker_runs_passes_and_posts_the_sensors", WorkerRunsPassesAndPostsTheSensors },
             { "product_logs_worker_prepares_only_while_vector_is_stopped", WorkerPreparesOnlyWhileVectorIsStopped },
             { "product_logs_disabled_runs_nothing", DisabledRunsNothing },

@@ -89,11 +89,11 @@ namespace hsm::agent::logs
                     hsm_sensor_release(sensor);
             }
 
-            std::string Post(const std::vector<Reading>& readings) override
+            PostResult Post(const std::vector<Reading>& readings) override
             {
-                std::string problems;
-                const auto fail = [&problems](const std::string& path, const std::string& why) {
-                    problems += (problems.empty() ? "" : "; ") + path + ": " + why;
+                PostResult posted;
+                const auto fail = [&posted](const std::string& path, const std::string& why) {
+                    posted.failed[path] = why;
                 };
                 for (const auto& reading : readings)
                 {
@@ -130,7 +130,7 @@ namespace hsm::agent::logs
                     if (result != HSM_RESULT_OK)
                         fail(reading.path, CollectorError(collector_, result));
                 }
-                return problems;
+                return posted;
             }
 
         private:

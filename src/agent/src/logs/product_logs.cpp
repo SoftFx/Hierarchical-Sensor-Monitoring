@@ -827,27 +827,96 @@ namespace hsm::agent::logs
         {
             // Passes fail: nothing is posted, so `Vector running` turns to Timeout; totals after the
             // outage are measured from the next good status.
-            posted_.reset();
+            baselines_.Reset();
             Report("post", "the last good pass is " + std::to_string((now - status_at_) / 1000) + " s old: nothing is posted");
             return;
         }
         const std::string delivery = DeliveryJson(fetcher_.delivery());
         std::string error;
-        auto readings_json = ReadingsJson(status_, posted_ ? &*posted_ : nullptr, &delivery, error);
         std::vector<Reading> readings;
-        if (!readings_json || !ParseReadings(*readings_json, readings, error))
+        if (!baselines_.Readings(status_, &delivery, readings, error))
         {
             Report("post", "the sensors are not posted: " + error);
             return;
         }
-        posted_ = status_;
         if (!sink_)
             return;
-        const std::string failed = sink_->Post(readings);
-        if (!failed.empty())
-            Report("post", "the sensors are not posted: " + failed);
+        const PostResult result = sink_->Post(readings);
+        // Only what was delivered moves on (rule 8): a failed counter's next post covers this interval.
+        baselines_.Posted(status_, readings, result);
+        if (!result.failed.empty())
+            Report("post", "the sensors are not posted: " + result.Text());
         else
             Recovered("post");
+    }
+
+    // --- What the readings are measured from ---------------------------------------------------------------
+
+    std::string PostResult::Text() const
+    {
+        std::string text;
+        for (const auto& [path, why] : failed)
+            text += (text.empty() ? "" : "; ") + path + ": " + why;
+        return text;
+    }
+
+    bool PostBaselines::Readings(const std::string& status, const std::string* delivery, std::vector<Reading>& out,
+                                 std::string& error)
+    {
+        out.clear();
+        auto text = ReadingsJson(status, last_ ? &*last_ : nullptr, delivery, error);
+        if (!text || !ParseReadings(*text, out, error))
+            return false;
+        // A reading whose last post failed is measured again from the status it was measured from then.
+        std::map<std::string, std::vector<Reading>> from_older;
+        for (auto& reading : out)
+        {
+            const auto held = held_.find(reading.path);
+            if (held == held_.end())
+                continue;
+            auto older = from_older.find(held->second);
+            if (older == from_older.end())
+            {
+                std::vector<Reading> readings;
+                std::string ignored;
+                auto older_text = ReadingsJson(status, &held->second, delivery, ignored);
+                if (!older_text || !ParseReadings(*older_text, readings, ignored))
+                    readings.clear();
+                older = from_older.emplace(held->second, std::move(readings)).first;
+            }
+            for (const auto& candidate : older->second)
+                if (candidate.path == reading.path)
+                {
+                    reading = candidate;
+                    break;
+                }
+        }
+        return true;
+    }
+
+    void PostBaselines::Posted(const std::string& status, const std::vector<Reading>& readings, const PostResult& result)
+    {
+        // A reading not delivered stays measured from where it was; everything else, and a held reading
+        // the status no longer has, moves on.
+        std::map<std::string, std::string> held;
+        for (const auto& reading : readings)
+        {
+            if (result.failed.find(reading.path) == result.failed.end())
+                continue;
+            const auto older = held_.find(reading.path);
+            if (older != held_.end())
+                held.emplace(reading.path, older->second);
+            else if (last_)
+                held.emplace(reading.path, *last_);
+        }
+        held_ = std::move(held);
+        last_ = status;
+    }
+
+    void PostBaselines::Reset()
+    {
+        last_.reset();
+        held_.clear();
     }
 
     // --- The callbacks the pass calls (its own thread: this worker's) -----------------------------------
