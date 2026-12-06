@@ -111,6 +111,8 @@ try {
         if ($sddl -notmatch '^(?<head>O:.*?D:[A-Z]*)(?<aces>(\([^)]*\))*)$') { return $sddl }
         $head = $Matches['head']
         $aces = @([regex]::Matches($Matches['aces'], '\(([^)]*)\)') | ForEach-Object { $_.Groups[1].Value })
+        # Only plain allow and deny ACEs are regrouped; any other type (object, callback, audit) is compared as written.
+        if (@($aces | Where-Object { -not ($_.StartsWith('A;') -or $_.StartsWith('D;')) }).Count -gt 0) { return $sddl }
         $firstAllow = [array]::FindIndex([string[]] $aces, [Predicate[string]] { param($a) -not $a.StartsWith('D;') })
         if ($firstAllow -ge 0 -and @($aces | Select-Object -Skip $firstAllow | Where-Object { $_.StartsWith('D;') }).Count -gt 0) {
             return "$sddl (a deny ACE after an allow ACE)"
