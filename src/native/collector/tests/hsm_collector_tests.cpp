@@ -1917,6 +1917,25 @@ namespace
             return true;
         }
 
+        if (action == "expect_file_close_code")
+        {
+            // code|timeout_s: the last close frame a file connection of the collector sent carries this code.
+            args(2);
+            FileScriptOf(state, action);
+            auto& server = SessionServer(state);
+            const int expected = ToInt(step[1]);
+            const auto last = [&] {
+                const auto codes = server.SideCloseCodes();
+                return codes.empty() ? 0 : codes.back();
+            };
+            PollLargeFiles(state, [&] { return last() == expected; }, step[2]);
+            std::string seen;
+            for (const int code : server.SideCloseCodes())
+                seen += (seen.empty() ? "" : ",") + std::to_string(code);
+            RequireLarge(last() == expected, "expect_file_close_code: the file connections sent [" + seen + "], expected " + step[1] + " last");
+            return true;
+        }
+
         if (action == "expect_refused_file_upgrades_at_least")
         {
             args(2);
