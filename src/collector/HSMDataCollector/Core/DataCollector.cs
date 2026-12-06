@@ -340,6 +340,12 @@ namespace HSMDataCollector.Core
 
         internal Tables.TablePipeline TablePipeline => _dataProcessor.Tables;
 
+        /// <summary>For tests (#2013): awaited by a stop with a drain right before the loops of the value queues are stopped.</summary>
+        internal Func<Task> BeforeQueueLoopsStopForTests
+        {
+            set => _dataProcessor.BeforeQueueLoopsStopForTests = value;
+        }
+
         public Task<ConnectionResult> TestConnection() => _dataSender.TestConnectionAsync().AsTask();
 
         public IDataCollector AddNLog(LoggerOptions options = null)

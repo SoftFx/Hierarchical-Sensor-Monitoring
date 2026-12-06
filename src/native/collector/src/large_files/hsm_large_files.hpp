@@ -248,8 +248,17 @@ namespace hsm::collector::large_files
         /// Cuts the upload in progress and joins the uploader. Bounded: blocking reads are cancelled
         /// (Windows) and the thread's priority is raised. Then routed sends no begin was answered for go
         /// back to the value queue (before its stop drain); one whose upload had begun is dropped, said
-        /// and counted. Idempotent.
+        /// and counted. Idempotent. StopUploader, then ReleaseRouted.
         void Stop() noexcept;
+        /// The first half of Stop: the upload in progress cut and the uploader joined; then a routed send whose
+        /// upload had begun is dropped, said and counted (before the collector folds its drops for the final
+        /// overflow bar). Idempotent.
+        void StopUploader() noexcept;
+        /// The second half of Stop: the routed sends back to the value queue, or dropped. A collector's stop
+        /// calls it once its worker is joined (#2013): a value given back while the worker still ran could be
+        /// sent by it, its send cancelled by the worker's stop after the server had stored it, and sent again
+        /// by the stop drain. Idempotent.
+        void ReleaseRouted() noexcept;
         /// Stop, then every handed-over file not settled becomes CANCELLED (counted and said) and every
         /// watch STOPPED. Idempotent.
         void Dispose(const std::function<void(bool, const std::string&)>& report, const std::function<void()>& count_lost) noexcept;
@@ -271,6 +280,8 @@ namespace hsm::collector::large_files
 
     private:
         void MakeThread();
+        // Takes the routed sends whose upload had begun (begun_only) or all of them, and drops or gives each back.
+        void ReleaseRoutedOf(bool begun_only) noexcept;
 
         struct Impl;
         std::unique_ptr<Impl> impl_;
