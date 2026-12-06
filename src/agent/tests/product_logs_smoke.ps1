@@ -180,7 +180,10 @@ try {
     }
     $owner = (Get-Acl -LiteralPath $out).GetOwner([Security.Principal.SecurityIdentifier]).Value
     if ($owner -ne $sid) { throw "metrics\smoke-out.log is owned by $owner, not $Service ($sid)" }
-    if (-not (Get-ChildItem -LiteralPath (Join-Path $state 'data') -Recurse -File)) { throw "Vector wrote nothing (its checkpoints) to data\" }
+    # Vector writes its checkpoints on a timer, after the line it copied: wait for them.
+    $checkpointDeadline = (Get-Date).AddSeconds(20)
+    while (-not (Get-ChildItem -LiteralPath (Join-Path $state 'data') -Recurse -File) -and (Get-Date) -lt $checkpointDeadline) { Start-Sleep -Milliseconds 500 }
+    if (-not (Get-ChildItem -LiteralPath (Join-Path $state 'data') -Recurse -File)) { throw "Vector wrote nothing (its checkpoints) to data\ within 20 s of copying the line" }
     Write-Host "Vector as NT SERVICE\$Service read HSM\logs and shared\, wrote metrics\ and data\: ok"
     Stop-Service -Name $Service
 
