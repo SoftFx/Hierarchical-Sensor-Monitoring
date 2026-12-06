@@ -155,10 +155,10 @@ function Show-StartDiagnostics() {
     Stop-Service -Name $service -Force -ErrorAction SilentlyContinue
 }
 
-function Test-VectorCopies([int] $seconds) {
+function Test-VectorCopies([int] $seconds, [string] $text = 'vector service smoke') {
     $deadline = (Get-Date).AddSeconds($seconds)
     while ((Get-Date) -lt $deadline) {
-        if ((Test-Path $out) -and ((Get-Content -LiteralPath $out -Raw) -match 'vector service smoke')) { return $true }
+        if ((Test-Path $out) -and ((Get-Content -LiteralPath $out -Raw) -match $text)) { return $true }
         if ((Get-State) -eq 'Stopped') { return $false }
         Start-Sleep -Milliseconds 500
     }
@@ -185,8 +185,10 @@ Write-Host "Vector as NT SERVICE\HsmVector read HSM\logs and shared\, wrote metr
 Stop-Service -Name $service
 Remove-Item -LiteralPath $out -Force
 sc.exe sidtype $service restricted | Out-Null
+# A new line: the read position in data\ is past the first one.
+Add-Content -LiteralPath (Join-Path $app 'app.log') -Value ('restricted sid line ' + ('y' * 300)) -Encoding ascii
 $ran = $false
-try { Start-Service -Name $service -ErrorAction Stop; $ran = Test-VectorCopies 30 } catch { }
+try { Start-Service -Name $service -ErrorAction Stop; $ran = Test-VectorCopies 30 'restricted sid line' } catch { }
 Write-Host "EXPERIMENT write-restricted SID: $(Get-State); copied the HSM\logs line to metrics\: $ran"
 Stop-Service -Name $service -Force -ErrorAction SilentlyContinue
 sc.exe sidtype $service unrestricted | Out-Null
