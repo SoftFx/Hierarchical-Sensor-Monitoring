@@ -279,6 +279,7 @@ namespace HSMServer.ServerConfiguration
 
                 var write = ToLogin(storageClass.Write, $"{at}.{nameof(ExistingLogStoreClassConfig.Write)}", errors);
                 var read = ToLogin(storageClass.Read, $"{at}.{nameof(ExistingLogStoreClassConfig.Read)}", errors);
+                var delete = ToLogin(storageClass.Delete, $"{at}.{nameof(ExistingLogStoreClassConfig.Delete)}", errors);
 
                 var tenants = storageClass.Tenants ?? [];
 
@@ -296,6 +297,7 @@ namespace HSMServer.ServerConfiguration
                     var streamFields = SplitFields(tenant.StreamFields, $"{tenantAt}.{nameof(LogStoreTenantConfig.StreamFields)}", errors);
                     var tenantWrite = tenant.Write is null ? write : ToLogin(tenant.Write, $"{tenantAt}.{nameof(LogStoreTenantConfig.Write)}", errors);
                     var tenantRead = tenant.Read is null ? read : ToLogin(tenant.Read, $"{tenantAt}.{nameof(LogStoreTenantConfig.Read)}", errors);
+                    var tenantDelete = tenant.Delete is null ? delete : ToLogin(tenant.Delete, $"{tenantAt}.{nameof(LogStoreTenantConfig.Delete)}", errors);
 
                     if (writeUri is null || readUri is null)
                         continue;
@@ -311,6 +313,7 @@ namespace HSMServer.ServerConfiguration
                         NameField = storageClass.NameField,
                         ReadUri = readUri,
                         Read = tenantRead,
+                        Delete = tenantDelete,
                         QueryUri = queryUri,
                         UiUri = uiUri,
                         IsBundled = false,
@@ -537,6 +540,10 @@ namespace HSMServer.ServerConfiguration
 
         public LogStoreLoginConfig Read { get; set; }
 
+        // Optional (#2043, step 8.7): the login HSM deletes lines by filter with, through ReadUrl's /delete endpoints (the
+        // store needs -delete.enable). None: the class's lines cannot be deleted from HSM (deletionAvailable false).
+        public LogStoreLoginConfig Delete { get; set; }
+
         public List<LogStoreTenantConfig> Tenants { get; set; }
     }
 
@@ -555,6 +562,8 @@ namespace HSMServer.ServerConfiguration
         public LogStoreLoginConfig Write { get; set; }
 
         public LogStoreLoginConfig Read { get; set; }
+
+        public LogStoreLoginConfig Delete { get; set; }
     }
 
 

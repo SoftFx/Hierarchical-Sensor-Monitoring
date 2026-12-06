@@ -694,7 +694,7 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(["short", "long"], store.Classes.Select(c => c.Name));
 
             var shortClass = store.Classes[0];
-            Assert.Equal((60d, "50GiB", "product", false), (shortClass.RetentionDays, shortClass.MaxDisk, shortClass.NameField, shortClass.DeletionAvailable));
+            Assert.Equal((60d, "50GiB", "product", true), (shortClass.RetentionDays, shortClass.MaxDisk, shortClass.NameField, shortClass.DeletionAvailable));
             Assert.Equal(LogStoreOptions.BundledStreamFields, shortClass.StreamFields);
             Assert.Equal(["0:0", "7:3"], shortClass.Tenants.Select(t => t.Tenant));
             Assert.All(shortClass.Tenants, t => Assert.Equal(LogStoreOptions.BundledStreamFields, t.StreamFields));
@@ -746,7 +746,7 @@ namespace HSMServer.Core.Tests.Controllers
                 Assert.DoesNotContain(target.WriteUri.Host, json);
                 Assert.DoesNotContain(target.ReadUri.Host, json);
 
-                foreach (var login in new[] { target.Write, target.Read }.Where(l => l is not null))
+                foreach (var login in new[] { target.Write, target.Read, target.Delete }.Where(l => l is not null))
                 {
                     Assert.DoesNotContain(login.User, json);
                     Assert.DoesNotContain(login.PasswordSecret, json);
@@ -1391,6 +1391,7 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.GetFolderLogTenant), false, c => c.GetFolderLogTenant(_folderId)),
             new(nameof(ProductLogsApiController.GetLogProductTypeSensors), false, c => c.GetLogProductTypeSensors(type)),
             new(nameof(ProductLogsApiController.GetLogProductTypeQueries), false, c => c.GetLogProductTypeQueries(type)),
+            new(nameof(ProductLogsApiController.GetLogDeletions), false, c => c.GetLogDeletions(default).GetAwaiter().GetResult()),
 
             new(nameof(ProductLogsApiController.SetProductLogType), true, c => c.SetProductLogType(product, new SetProductLogTypeRequestDto { ProductType = type })),
             new(nameof(ProductLogsApiController.AddLogName), true, c => c.AddLogName(product, new AddLogNameRequestDto { Name = $"legacy_{Guid.NewGuid():N}" })),
@@ -1405,6 +1406,9 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.SetLogProductTypeRules), true, c => c.SetLogProductTypeRules(type, new SetLogProductTypeRulesRequestDto())),
             new(nameof(ProductLogsApiController.PreviewLogProductTypeRules), false, c => c.PreviewLogProductTypeRules(type, PastedPreview(), default).GetAwaiter().GetResult()),
             new(nameof(ProductLogsApiController.SetFolderLogTenant), true, c => c.SetFolderLogTenant(_folderId, new SetFolderLogTenantRequestDto { Tenant = "3:7" })),
+            new(nameof(ProductLogsApiController.PreviewLogDeletion), true, c => c.PreviewLogDeletion(new LogDeletionRequestDto { ProductId = product }, default).GetAwaiter().GetResult()),
+            new(nameof(ProductLogsApiController.RunLogDeletion), true, c => c.RunLogDeletion(new RunLogDeletionRequestDto { ProductId = product }, default).GetAwaiter().GetResult()),
+            new(nameof(ProductLogsApiController.StopLogDeletion), true, c => c.StopLogDeletion("1", "short", default).GetAwaiter().GetResult()),
             new(nameof(ProductLogsApiController.SetLogProductTypeSensors), true, c => c.SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto
             {
                 Sensors = [CountSensor("Errors")],
@@ -1442,6 +1446,7 @@ namespace HSMServer.Core.Tests.Controllers
                 new(nameof(ProductLogsAdministrationService.GetProductTypeSensors), false, () => service.GetProductTypeSensors(type, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductTypeQueries), false, () => service.GetProductTypeQueries(type, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductQueryLinks), false, () => service.GetProductQueryLinks(product, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetLogDeletionsAsync), false, () => service.GetLogDeletionsAsync(caller, default, access).GetAwaiter().GetResult().ToActionResult()),
 
                 new(nameof(ProductLogsAdministrationService.SetProductType), true, () => service.SetProductType(product, new SetProductLogTypeRequestDto { ProductType = type }, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.AddLogName), true, () => service.AddLogName(product, new AddLogNameRequestDto { Name = $"legacy_{Guid.NewGuid():N}" }, caller, access).ToActionResult()),
@@ -1460,6 +1465,12 @@ namespace HSMServer.Core.Tests.Controllers
                 new(nameof(ProductLogsAdministrationService.SetProductTypeQueriesAsync), true, () => service.SetProductTypeQueriesAsync(type,
                     new SetLogProductTypeQueriesRequestDto { Queries = [SavedQuery("Errors")] }, caller, default, access).GetAwaiter().GetResult().ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.SetFolderTenant), true, () => service.SetFolderTenant(_folderId, new SetFolderLogTenantRequestDto { Tenant = "3:7" }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.PreviewLogDeletionAsync), true, () => service.PreviewLogDeletionAsync(
+                    new LogDeletionRequestDto { ProductId = product }, caller, default, access).GetAwaiter().GetResult().ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.RunLogDeletionAsync), true, () => service.RunLogDeletionAsync(
+                    new RunLogDeletionRequestDto { ProductId = product }, caller, default, access).GetAwaiter().GetResult().ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.StopLogDeletionAsync), true, () => service.StopLogDeletionAsync("short", "1", caller, default, access)
+                    .GetAwaiter().GetResult().ToActionResult()),
                 // Last: the type is in use by the product above.
                 new(nameof(ProductLogsAdministrationService.DeleteProductType), true, () => service.DeleteProductType(type, caller, access).ToActionResult()),
             ];
@@ -1498,19 +1509,19 @@ namespace HSMServer.Core.Tests.Controllers
         private ProductLogsAdministrationService Service(ProductLogsService model = null, HostLogConfigurationService hosts = null,
             HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null,
             LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null, HSMServer.Core.ProductLogs.Preview.LogPreviewStoreReader previewReader = null,
-            TimeSpan? previewDeadline = null, LogStoreUsage usage = null)
+            TimeSpan? previewDeadline = null, LogStoreUsage usage = null, LogStoreDeletions deletions = null)
         {
             var store = new UnconfiguredLogStore();
 
             return new ProductLogsAdministrationService(model ?? _model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object,
-                hosts ?? _hosts, dryRun, scheduler, storeOptions, addresses, previewReader, previewDeadline, usage);
+                hosts ?? _hosts, dryRun, scheduler, storeOptions, addresses, previewReader, previewDeadline, usage, deletions);
         }
 
         private ProductLogsApiController Controller(ProductLogsService model = null, HostLogConfigurationService hosts = null,
             HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null,
             LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null, HSMServer.Core.ProductLogs.Preview.LogPreviewStoreReader previewReader = null,
-            TimeSpan? previewDeadline = null, LogStoreUsage usage = null) =>
-            new(Service(model, hosts, dryRun, scheduler, storeOptions, addresses, previewReader, previewDeadline, usage))
+            TimeSpan? previewDeadline = null, LogStoreUsage usage = null, LogStoreDeletions deletions = null) =>
+            new(Service(model, hosts, dryRun, scheduler, storeOptions, addresses, previewReader, previewDeadline, usage, deletions))
             {
                 ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } },
             };

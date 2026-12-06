@@ -94,6 +94,10 @@ namespace HSMServer.ServiceExtensions
                     // The Store tab's disk samples, lines per day and volumes (#2043, step 8.6); off without a store.
                     .AddSingleton(provider => new HSMServer.Core.LogStore.LogStoreUsage(
                         provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetService<HSMServer.Core.LogStore.ILogStoreClient>()))
+                    // Deletion by filter (#2043, step 8.7): its tokens and the deletions started since the server started.
+                    .AddSingleton(provider => new HSMServer.Core.LogStore.LogStoreDeletions(
+                        provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetService<HSMServer.Core.LogStore.ILogStoreClient>(),
+                        provider.GetService<HSMServer.Core.LogStore.ILogStoreDeleteClient>()))
                     .AddScoped<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService>()
                     // The log catalog (#2042): every viewer of a product reads it. Without AddLogStore it sees no store.
                     .AddScoped(provider => new HSMServer.Model.ManagementApi.LogCatalog.LogCatalogReadService(

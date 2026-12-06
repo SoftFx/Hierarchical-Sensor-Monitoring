@@ -138,6 +138,55 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Equal(2, options.TargetsOf(0, 0).Count);
             Assert.Single(options.TargetsOf(7, 2));
             Assert.Empty(options.TargetsOf(1, 1));
+
+            // Without a delete login an existing store cannot be deleted from.
+            Assert.All(options.Targets, t => Assert.Null(t.Delete));
+            Assert.All(options.Targets, t => Assert.False(t.CanDelete));
+        }
+
+        [Fact]
+        public void Existing_DeleteLogin_PerClassAndTenant()
+        {
+            var config = Bind("""
+                {
+                  "LogStore": {
+                    "Mode": "Existing",
+                    "Existing": {
+                      "Classes": [
+                        {
+                          "Name": "short",
+                          "WriteUrl": "https://logs.example.com",
+                          "Delete": { "User": "deleter", "PasswordSecret": "short-delete" },
+                          "Tenants": [
+                            { "AccountId": 0, "ProjectId": 0 },
+                            { "AccountId": 7, "ProjectId": 2,
+                              "Delete": { "User": "deleter-7", "PasswordSecret": "short-delete-7-2" } }
+                          ]
+                        },
+                        { "Name": "long", "WriteUrl": "https://long.example.com", "Tenants": [ { "AccountId": 0, "ProjectId": 0 } ] }
+                      ]
+                    }
+                  }
+                }
+                """);
+
+            Assert.Empty(config.Resolve(Domain));
+
+            var options = config.Options;
+            Assert.Equal(new LogStoreLogin("deleter", "short-delete"), options.Find("short", 0, 0).Delete);
+            Assert.True(options.Find("short", 0, 0).CanDelete);
+            Assert.Equal(new LogStoreLogin("deleter-7", "short-delete-7-2"), options.Find("short", 7, 2).Delete);
+            Assert.Null(options.Find("long", 0, 0).Delete);
+            Assert.False(options.Find("long", 0, 0).CanDelete);
+        }
+
+        [Fact]
+        public void Existing_DeleteLogin_BadSecretName_SwitchesLogsOff()
+        {
+            var config = Bind("""{ "LogStore": { "Mode": "Existing", "Existing": { "Classes": [ { "Name": "short", "WriteUrl": "https://a", "Delete": { "User": "d", "PasswordSecret": "../x" }, "Tenants": [ { } ] } ] } } }""");
+
+            Assert.Contains(config.Resolve(Domain), e => e.Contains("is not a secret file name"));
+            Assert.False(config.Options.IsOn);
         }
 
         [Theory]
@@ -213,6 +262,10 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.True(long73.IsBundled);
             Assert.Equal(LogStoreOptions.BundledStreamFields, long73.StreamFields);
             Assert.Equal(LogStoreOptions.BundledNameField, long73.NameField);
+
+            // The bundled stores run with -delete.enable and are reached inside the compose network: no login.
+            Assert.Null(long73.Delete);
+            Assert.All(options.Targets, t => Assert.True(t.CanDelete));
 
             // Every class and tenant has its own login: a host given one can write into that tenant only.
             Assert.Equal(4, options.Targets.Select(t => t.Write).Distinct().Count());

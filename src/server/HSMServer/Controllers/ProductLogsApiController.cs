@@ -235,6 +235,77 @@ namespace HSMServer.Controllers
         public IActionResult GetLogHosts(Guid? productId = null, string platform = null, string state = null, int? offset = null, int? limit = null) =>
             _service.GetLogHosts(productId, platform, state, offset, limit, User).ToActionResult();
 
+        /// <summary>
+        /// Step 1 of a deletion of stored lines by filter: counts what it would delete and answers the token that confirms it.
+        /// Give exactly one of productId (the product's log names, each in its tenant) or name (one value of the name field,
+        /// in tenant or every tenant); optionally storageClass, application and log (exact), the window from/to (from omitted:
+        /// the oldest line; to omitted: now) and extra, a LogsQL filter (at most 4 KB, no '|' even inside quotes, no SECRET[,
+        /// no _time, no '#', balanced quotes and parentheses). The server builds the filter: names AND application AND log
+        /// AND _time AND (extra), per class and tenant, and counts its lines with the class's read login (the total and the
+        /// largest 100 groups by name, application and log). The answer carries the window as rounded (send it back), the
+        /// filter of each task and confirmationToken, valid for this user for 10 minutes and once; none when a class could
+        /// not be counted (its status says why) or there is nothing to delete. Nothing is deleted. A class of an existing
+        /// store without a delete login answers 409. Administrators with write rights only.
+        /// </summary>
+        [HttpPost("logs/deletions/preview")]
+        [ProducesResponseType(typeof(LogDeletionPreviewDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public async Task<IActionResult> PreviewLogDeletion([FromBody] LogDeletionRequestDto request, CancellationToken token) =>
+            (await _service.PreviewLogDeletionAsync(request, User, token)).ToActionResult();
+
+        /// <summary>
+        /// Step 2: runs a deletion previewed with logs/deletions/preview. Send the same request, with from and to as the
+        /// preview answered them, and its confirmationToken. The server builds the filter again; a token of another filter,
+        /// window, class or user, an expired one or one already used is refused (422 under confirmationToken). Each class and
+        /// tenant starts one task in the store, which deletes in the background; the answer has each task's id, or the status
+        /// of a call the store refused (409 when none started). Each task is journaled: who, class, tenant, task, the lines
+        /// counted at the preview and the filter. Deleted lines cannot be restored. Administrators with write rights only.
+        /// </summary>
+        [HttpPost("logs/deletions")]
+        [ProducesResponseType(typeof(LogDeletionRunDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public async Task<IActionResult> RunLogDeletion([FromBody] RunLogDeletionRequestDto request, CancellationToken token) =>
+            (await _service.RunLogDeletionAsync(request, User, token)).ToActionResult();
+
+        /// <summary>
+        /// The deletions the store runs now, per storage class and of the class's own tenants, with their filter as the store
+        /// normalized it, and those this server started since it started (recent; the journal keeps every one). A class
+        /// without deletion (an existing store without a delete login) says so and the store is not asked. Administrators only.
+        /// </summary>
+        [HttpGet("logs/deletions")]
+        [ProducesResponseType(typeof(LogDeletionsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public async Task<IActionResult> GetLogDeletions(CancellationToken token) =>
+            (await _service.GetLogDeletionsAsync(User, token)).ToActionResult();
+
+        /// <summary>
+        /// Stops a running deletion of a storage class (?storageClass=). 404 unless the id is among the class's running tasks
+        /// in one of its tenants. Lines already deleted stay deleted. Journaled. Administrators with write rights only.
+        /// </summary>
+        [HttpDelete("logs/deletions/{id}")]
+        [ProducesResponseType(typeof(LogDeletionStoppedDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public async Task<IActionResult> StopLogDeletion(string id, [FromQuery] string storageClass, CancellationToken token) =>
+            (await _service.StopLogDeletionAsync(storageClass, id, User, token)).ToActionResult();
+
         /// <summary>The masking rules of all product types: they run on every host first. Administrators only.</summary>
         [HttpGet("logs/maskingRules")]
         [ProducesResponseType(typeof(LogMaskingRulesDto), StatusCodes.Status200OK)]

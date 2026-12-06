@@ -47,7 +47,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public IReadOnlyList<LogStoreTenantDto> Tenants { get; init; } = [];
 
-        // Deletion of lines by filter (step 8.7); not offered yet, so always false.
+        // Lines of the class can be deleted by filter (step 8.7, D4): always in the bundled store; in an existing one where a
+        // tenant has a delete login (each tenant says so in Tenants).
         public bool DeletionAvailable { get; init; }
 
         // The last sample of the class's instance (every 5 minutes); null before the first or while no store is configured.
@@ -188,6 +189,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public string Tenant { get; init; }
 
         public IReadOnlyList<string> StreamFields { get; init; } = [];
+
+        // The tenant's lines can be deleted by filter: the bundled store, or an existing one with a delete login for it.
+        public bool DeletionAvailable { get; init; }
     }
 
 
@@ -224,8 +228,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             MaxDisk = targets[0].MaxDisk,
             NameField = targets[0].NameField,
             StreamFields = [.. targets[0].StreamFields],
-            Tenants = [.. targets.Select(t => new LogStoreTenantDto { Tenant = t.Tenant, StreamFields = [.. t.StreamFields] })],
-            DeletionAvailable = false,
+            Tenants = [.. targets.Select(t => new LogStoreTenantDto { Tenant = t.Tenant, StreamFields = [.. t.StreamFields], DeletionAvailable = t.CanDelete })],
+            DeletionAvailable = targets.Any(t => t.CanDelete),
             Disk = disk is null ? null : new LogStoreDiskDto
             {
                 SampledAt = disk.At,

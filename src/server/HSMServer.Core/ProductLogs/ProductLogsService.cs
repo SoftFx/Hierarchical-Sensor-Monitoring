@@ -1279,6 +1279,28 @@ namespace HSMServer.Core.ProductLogs
                 Journal(TypeEntityId(name), null, $"product type {name}", initiator, [new(RulesPreviewJournalProperty, "", $"{lines} line(s) {source}")]);
         }
 
+        /// <summary>
+        /// Journals a deletion of stored lines by filter (#2043, step 8.7, D4): one record per task, what it deleted with
+        /// (class, tenant, task id or the failed call's status, the lines counted at the preview, the filter), never a line.
+        /// A product's deletion is on the product's entity; one of a store name on the settings of all products.
+        /// </summary>
+        public const string LogDeletionJournalProperty = "Log deletion";
+
+        public const string LogDeletionStopJournalProperty = "Log deletion stopped";
+
+        public void JournalLogDeletion(Guid? productId, string property, IReadOnlyList<string> values, InitiatorInfo initiator)
+        {
+            ArgumentNullException.ThrowIfNull(values);
+
+            lock (_lock)
+            {
+                var product = productId is { } id && TryGetRoot(id, out var root) ? root : null;
+
+                Journal(product?.Id ?? GlobalSettingsEntityId, product?.Id, product?.DisplayName ?? "product logs", initiator,
+                    [.. values.Select(v => new JournalAppender.Change(property, "", v))]);
+            }
+        }
+
         private static bool SameMasking(LogMaskingRule a, LogMaskingRule b) =>
             a is not null && b is not null && a.Id == b.Id && a.Kind == b.Kind && a.Pattern == b.Pattern && a.Replacement == b.Replacement
             && (a.Tags ?? []).SequenceEqual(b.Tags ?? []) && (a.Keys ?? []).SequenceEqual(b.Keys ?? [], StringComparer.Ordinal);

@@ -147,6 +147,9 @@ namespace HSMServer.Core.Tests.Mcp
             "get_log_volumes",
             "list_log_hosts",
 
+            // Deletion by filter: the preview only, without a token (#2043, step 8.7).
+            "preview_log_deletion",
+
             // The saved queries of a product type (#2043).
             "get_log_product_type_queries",
             "set_log_product_type_queries",
@@ -820,7 +823,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(81, tools.Count);
+                Assert.Equal(82, tools.Count);
 
                 foreach (var tool in tools)
                 {

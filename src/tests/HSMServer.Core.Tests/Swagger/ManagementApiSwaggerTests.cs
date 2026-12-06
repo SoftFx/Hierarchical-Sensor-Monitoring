@@ -446,6 +446,11 @@ namespace HSMServer.Core.Tests.Swagger
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeSources))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeRules))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.PreviewLogProductTypeRules))] = [400, 401, 403, 404, 413, 500, 503],
+            // Deletion by filter (#2043, step 8.7).
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.PreviewLogDeletion))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.RunLogDeletion))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogDeletions))] = [401, 403, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.StopLogDeletion))] = [401, 403, 404, 409, 500],
             // The sensors from logs (#2041).
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogSensors))] = [401, 403, 404, 500, 503],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogProductTypeSensors))] = [401, 403, 404, 500, 503],
