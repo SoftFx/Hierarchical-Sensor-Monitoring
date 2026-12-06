@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Instant, SystemTime};
 
+use hsm_linux_probe_logs::host_config::HostConfiguration;
 use hsm_linux_probe_logs::sensors::{
     self, source_path, Delivery, HandedOver, Readings, SensorStatus, Wanted, WINDOWS,
 };
@@ -324,6 +325,20 @@ pub unsafe extern "C" fn hsm_logs_readings(
         };
         let readings = Readings::on(&WINDOWS, &status, previous.as_ref(), delivery.as_ref());
         Ok(into_c(readings_json(&readings).to_string()))
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `configuration` is a NUL-terminated string; `error` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn hsm_logs_host_configuration_version(
+    configuration: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    guarded(error, || {
+        let configuration = HostConfiguration::parse(text(configuration, "configuration")?)?;
+        Ok(into_c(configuration.version))
     })
     .unwrap_or(std::ptr::null_mut())
 }
@@ -664,6 +679,40 @@ mod tests {
             serde_json::from_str::<Value>(&table).unwrap(),
             sensors::table(&WINDOWS)
         );
+    }
+
+    /// The agent checks what it fetched the way a pass reads it, before it hands it over.
+    #[test]
+    fn a_host_configuration_is_checked_as_a_pass_reads_it() {
+        let check = |text: &str| {
+            let text = CString::new(text).unwrap();
+            let mut error = std::ptr::null_mut();
+            let version = unsafe { hsm_logs_host_configuration_version(text.as_ptr(), &mut error) };
+            if version.is_null() {
+                Err(take(error))
+            } else {
+                assert!(error.is_null());
+                Ok(take(version))
+            }
+        };
+        // What the agent hands over for `log-configuration:none`: the empty configuration.
+        assert_eq!(check(r#"{"version":"none"}"#).unwrap(), "none");
+        let golden = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../tests/contracts/product-logs/host-configuration.windows.json"),
+        )
+        .unwrap();
+        let version = HostConfiguration::parse(&golden).unwrap().version;
+        assert_eq!(check(&golden).unwrap(), version);
+        assert!(check("{").unwrap_err().contains("not a host configuration"));
+        assert!(check(r#"{"version":"1","other":2}"#)
+            .unwrap_err()
+            .contains("unknown field"));
+        let mut error = std::ptr::null_mut();
+        assert!(
+            unsafe { hsm_logs_host_configuration_version(std::ptr::null(), &mut error) }.is_null()
+        );
+        assert_eq!(take(error), "configuration is NULL");
     }
 
     /// What the re-entering callback did: the host's context.
