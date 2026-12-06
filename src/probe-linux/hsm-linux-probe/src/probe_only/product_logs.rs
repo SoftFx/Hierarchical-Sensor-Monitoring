@@ -76,11 +76,62 @@ pub fn register<'c>(
         collector,
         status_path: status.to_path_buf(),
         delivery,
-        previous: None,
+        baselines: Baselines::default(),
         sensors: Sensors::default(),
         failures: FailureLog::default(),
         cap_logged: false,
     }))
+}
+
+/// The statuses the counters are measured from (rule 8: no increment is lost to a failed post),
+/// as the Windows agent's `PostBaselines`. `Errors` and `Discarded events` are the change of a
+/// total since a previous status: each is measured from the last status posted, except a counter
+/// whose post failed, which stays measured from its older status, so its next post covers the
+/// failed interval too. Per counter, because the collector posts sensor by sensor.
+#[derive(Default)]
+struct Baselines {
+    last: Option<Status>,
+    /// Counter -> the older status a counter whose post failed is still measured from.
+    held: HashMap<&'static str, Status>,
+}
+
+impl Baselines {
+    /// The readings of `status` to post now (`Readings::of`, the held counters from their status).
+    fn readings(&self, status: &Status, delivery: Option<&sensors::Delivery>) -> Readings {
+        let mut readings = Readings::of(status, self.last.as_ref(), delivery);
+        if let Some(older) = self.held.get(ERRORS) {
+            readings.errors = Readings::of(status, Some(older), delivery).errors;
+        }
+        if let Some(older) = self.held.get(DISCARDED_EVENTS) {
+            readings.discarded = Readings::of(status, Some(older), delivery).discarded;
+        }
+        readings
+    }
+
+    /// After a post of `readings`, measured from `status`; `failed`: the sensors not posted. A
+    /// counter not delivered stays where it was; everything else moves on to `status`.
+    fn posted(&mut self, status: Status, readings: &Readings, failed: &[&'static str]) {
+        let mut held = HashMap::new();
+        for (name, value) in [
+            (ERRORS, readings.errors),
+            (DISCARDED_EVENTS, readings.discarded),
+        ] {
+            if value.is_none() || !failed.contains(&name) {
+                continue;
+            }
+            if let Some(older) = self.held.remove(name).or_else(|| self.last.clone()) {
+                held.insert(name, older);
+            }
+        }
+        self.held = held;
+        self.last = Some(status);
+    }
+
+    /// Totals after an outage are measured from the next good status.
+    fn reset(&mut self) {
+        self.last = None;
+        self.held.clear();
+    }
 }
 
 #[derive(Default)]
@@ -99,7 +150,7 @@ struct ProductLogs<'c> {
     status_path: PathBuf,
     /// What the probe hands the helper (`log_configuration`), shown in `Configuration`.
     delivery: Option<SharedDelivery>,
-    previous: Option<Status>,
+    baselines: Baselines,
     sensors: Sensors<'c>,
     failures: FailureLog,
     cap_logged: bool,
@@ -127,9 +178,12 @@ impl ProductLogs<'_> {
         Ok(status)
     }
 
-    fn post(&mut self, readings: &Readings, logger: &Logger) {
+    /// Posts `readings`; returns the numeric sensors (`Undelivered bytes`, `Errors`, `Discarded
+    /// events`) that were not posted, what [`Baselines::posted`] needs.
+    fn post(&mut self, readings: &Readings, logger: &Logger) -> Vec<&'static str> {
         let collector = self.collector;
         let mut problems = Vec::new();
+        let mut failed = Vec::new();
         if self.sensors.running.is_none() {
             let options = SensorOptions::default()
                 .with_ttl(RUNNING_TTL)
@@ -177,6 +231,7 @@ impl ProductLogs<'_> {
                     Ok(sensor) => *slot = Some(sensor),
                     Err(error) => {
                         problems.push(format!("{name}: {error}"));
+                        failed.push(name);
                         continue;
                     }
                 }
@@ -184,6 +239,7 @@ impl ProductLogs<'_> {
             if let Some(sensor) = slot {
                 if let Err(error) = sensor.add(value) {
                     problems.push(format!("{name}: {error}"));
+                    failed.push(name);
                 }
             }
         }
@@ -250,6 +306,7 @@ impl ProductLogs<'_> {
         } else {
             self.failures.failed(logger, WHAT, &problems.join("; "));
         }
+        failed
     }
 }
 
@@ -295,13 +352,14 @@ impl Source for ProductLogs<'_> {
                     .delivery
                     .as_ref()
                     .map(|shared| shared.lock().unwrap_or_else(|p| p.into_inner()).clone());
-                let readings = Readings::of(&status, self.previous.as_ref(), delivery.as_ref());
-                self.post(&readings, logger);
-                self.previous = Some(status);
+                let readings = self.baselines.readings(&status, delivery.as_ref());
+                let failed = self.post(&readings, logger);
+                // Only what was delivered moves on (rule 8).
+                self.baselines.posted(status, &readings, &failed);
             }
             Err(error) => {
                 // Totals after an outage are measured from the next good status.
-                self.previous = None;
+                self.baselines.reset();
                 self.failures.failed(logger, WHAT, &error);
             }
         }
@@ -351,7 +409,7 @@ mod tests {
             collector: &collector,
             status_path: file.clone(),
             delivery: None,
-            previous: None,
+            baselines: Baselines::default(),
             sensors: Sensors::default(),
             failures: FailureLog::default(),
             cap_logged: false,
@@ -370,5 +428,57 @@ mod tests {
         std::fs::write(&file, "{").unwrap();
         assert!(source.read(2_000_000_000).is_err(), "broken");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A post that fails keeps the counter increments of its interval: the next good post carries
+    /// them (rule 8); a counter that was posted is not repeated. The Windows agent's
+    /// `product_logs_failed_post_keeps_its_counter_increments`.
+    #[test]
+    fn a_failed_post_keeps_its_counter_increments() {
+        let at = |errors: u64, discarded: u64| {
+            let mut status = status(errors, true);
+            status.vector.discarded_events_total = discarded;
+            status
+        };
+        let mut baselines = Baselines::default();
+
+        let first = at(10, 4);
+        let readings = baselines.readings(&first, None);
+        assert_eq!(readings.errors, None, "no counter before a previous status");
+        baselines.posted(first, &readings, &[]);
+
+        let second = at(15, 5);
+        let readings = baselines.readings(&second, None);
+        assert_eq!((readings.errors, readings.discarded), (Some(5), Some(1)));
+        baselines.posted(second, &readings, &[ERRORS]);
+
+        let third = at(17, 8);
+        let readings = baselines.readings(&third, None);
+        assert_eq!(
+            readings.errors,
+            Some(7),
+            "the failed interval's 5 errors come with the next post's 2"
+        );
+        assert_eq!(
+            readings.discarded,
+            Some(3),
+            "a counter that was posted is not repeated"
+        );
+        baselines.posted(third, &readings, &[]);
+
+        let fourth = at(18, 8);
+        let readings = baselines.readings(&fourth, None);
+        assert_eq!(
+            (readings.errors, readings.discarded),
+            (Some(1), Some(0)),
+            "back to one interval once delivered"
+        );
+
+        baselines.reset();
+        let readings = baselines.readings(&fourth, None);
+        assert_eq!(
+            readings.errors, None,
+            "after a reset the totals start again"
+        );
     }
 }

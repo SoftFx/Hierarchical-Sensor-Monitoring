@@ -581,7 +581,10 @@ Modules:
   at `i32::MAX`), `Oldest undelivered` (Int s, Instant alert > 3600 hourly, warning icon), `Errors` and
   `Discarded events` (per-minute deltas; none after a helper restart), `Configuration` (String, Error
   when incomplete), `Sources/<id>` (String state, detail in the comment, at most 100). A status older
-  than 90 s posts nothing.
+  than 90 s posts nothing. A counter whose post failed (registration or add) keeps its increments: it
+  stays measured from the status it was measured from then, so the next good post carries the failed
+  interval too, while a counter that was posted moves on (rule 8; per counter, the same as the Windows
+  agent's `PostBaselines`); a stale or unreadable status resets both.
 - **Fetch and handover (part L3).** With `productLogs.enabled` the probe states `X-Agent-Version`
   (its own version) and `X-Agent-Platform: linux` on every request to the server (before Start,
   `hsm_collector_set_extra_request_header`), which is what makes the server send it directives at

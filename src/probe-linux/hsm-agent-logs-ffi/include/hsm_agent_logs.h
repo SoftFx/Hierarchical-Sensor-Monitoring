@@ -105,6 +105,14 @@ char* hsm_logs_pass(hsm_logs_t* logs, const char* handover_path, int64_t wall_ms
 char* hsm_logs_readings(const char* status_json, const char* previous_status_json,
                         const char* delivery_json, char** error);
 
+/*
+ * Checks configuration (UTF-8 JSON) as a host configuration, the way hsm_logs_pass reads the
+ * handover file, and returns its version; NULL with *error set when a pass would refuse it. The
+ * agent checks what it fetched before it hands it over, so a refused answer never replaces the
+ * handover in place. Needs no handle.
+ */
+char* hsm_logs_host_configuration_version(const char* configuration, char** error);
+
 /* The sensor table (the golden tests/contracts/product-logs/sensors.json), JSON. */
 char* hsm_logs_sensor_table(char** error);
 

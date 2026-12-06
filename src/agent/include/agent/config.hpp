@@ -67,6 +67,13 @@ namespace hsm::agent
         bool update_enabled = true;
         int update_check_period_hours = 24; ///< poll interval; must be >= 1
 
+        // productLogs.* — product logs (#2040, part W2 step 5). Off by default (owner decision
+        // 2026-12-05). On: the agent fetches its host log configuration from the server on the
+        // `log-configuration` directive, applies it to its Vector (HsmVector), deletes delivered files
+        // and posts the `Product logs/*` sensors. Off: nothing of it runs and HsmVector is left as the
+        // install left it.
+        bool product_logs_enabled = false;
+
         /// True once `computer_name` should be replaced by the resolved machine name.
         bool ComputerNameIsAuto() const;
     };

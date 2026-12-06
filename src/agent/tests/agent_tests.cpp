@@ -150,7 +150,8 @@ namespace
             "sensors": { "computer": false, "system": true, "disk": false, "network": true, "module": false, "process": true },
             "periods": { "collectMs": 5000 },
             "productVersion": "2.3.4.5",
-            "update": { "enabled": false, "checkPeriodHours": 48 }
+            "update": { "enabled": false, "checkPeriodHours": 48 },
+            "productLogs": { "enabled": true }
         })");
 
         const std::string path = (std::filesystem::temp_directory_path() / "hsm_agent_roundtrip.json").string();
@@ -175,6 +176,7 @@ namespace
         CheckEq(reparsed.collect_period_ms, original.collect_period_ms, "collect period round-trips");
         Check(reparsed.update_enabled == original.update_enabled, "update enabled round-trips");
         CheckEq(reparsed.update_check_period_hours, original.update_check_period_hours, "update period round-trips");
+        Check(reparsed.product_logs_enabled, "productLogs.enabled round-trips");
 
         std::error_code rm;
         std::filesystem::remove(path, rm);
@@ -290,6 +292,21 @@ namespace
         // 1194 h * 3600000 overflows DWORD — must be rejected.
         ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": 9000 } })", "overflow period");
         ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": "on" })", "non-object update");
+    }
+
+    // productLogs (#2040, part W2 step 5): off unless the config says so (owner decision 2026-12-05).
+    void ProductLogsConfigIsOffByDefault()
+    {
+        const auto def = ParseOk(R"({ "server": { "address": "h", "accessKey": "k" } })");
+        Check(!def.product_logs_enabled, "product logs off by default");
+        Check(!ParseOk(R"({ "server": { "address": "h", "accessKey": "k" }, "productLogs": {} })").product_logs_enabled,
+              "an empty productLogs is off");
+        Check(ParseOk(R"({ "server": { "address": "h", "accessKey": "k" }, "productLogs": { "enabled": true } })")
+                  .product_logs_enabled,
+              "productLogs.enabled true");
+        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "productLogs": true })", "non-object productLogs");
+        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "productLogs": { "enabled": "yes" } })",
+                     "non-bool productLogs.enabled");
     }
 
     // Guards the sensor-group directive name<->field mapping (#1198): a typo (e.g. "disk" pointing at
@@ -1208,6 +1225,7 @@ namespace
             { "agent_topcpu_rejects_bad_config", TopCpuRejectsBadConfig },
             { "agent_update_config_parses_and_defaults", UpdateConfigParsesAndDefaults },
             { "agent_update_config_rejects_bad_period", UpdateConfigRejectsBadPeriod },
+            { "agent_product_logs_config_is_off_by_default", ProductLogsConfigIsOffByDefault },
             { "agent_sensor_group_flag_maps_names", SensorGroupFlagMapsNames },
             { "agent_launch_hint_message_guides_the_operator", LaunchHintMessageGuidesTheOperator },
             { "agent_retired_port_names_only_the_old_two", RetiredPortNamesOnlyTheOldTwo },

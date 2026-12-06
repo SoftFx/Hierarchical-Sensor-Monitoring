@@ -18,6 +18,12 @@ on:
     paths:
       - 'src/agent/**'
       - 'src/vector/**'
+      # The product logs library linked into the agent and the contract its sensors are checked against.
+      - 'src/probe-linux/Cargo.toml'
+      - 'src/probe-linux/Cargo.lock'
+      - 'src/probe-linux/hsm-agent-logs-ffi/**'
+      - 'src/probe-linux/hsm-linux-probe-logs/**'
+      - 'tests/contracts/product-logs/**'
       - '.github/workflows/agent-windows-build.yml'
   pull_request:
     # ready_for_review so the lane runs when a draft is marked ready.
@@ -25,6 +31,12 @@ on:
     paths:
       - 'src/agent/**'
       - 'src/vector/**'
+      # The product logs library linked into the agent and the contract its sensors are checked against.
+      - 'src/probe-linux/Cargo.toml'
+      - 'src/probe-linux/Cargo.lock'
+      - 'src/probe-linux/hsm-agent-logs-ffi/**'
+      - 'src/probe-linux/hsm-linux-probe-logs/**'
+      - 'tests/contracts/product-logs/**'
       - '.github/workflows/agent-windows-build.yml'
   workflow_dispatch:
 
@@ -52,6 +64,28 @@ jobs:
         run: |
           $dir = (& src/agent/packaging/fetch-vector.ps1 "$env:RUNNER_TEMP/hsm-vector" | Select-Object -Last 1)
           "dir=$dir" >> $env:GITHUB_OUTPUT
+
+      # The product logs library (#2040, part W2 step 5) is Rust, linked into hsm-agent.exe: the agent
+      # CMake runs `cargo build --release --target x86_64-pc-windows-msvc` with a static CRT. Its
+      # registry and target folder are cached by Cargo.lock, so an unchanged library is not rebuilt.
+      - name: Set up the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache the Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            build/agent/cargo
+          key: agent-cargo-${{ runner.os }}-${{ hashFiles('src/probe-linux/Cargo.lock') }}-${{ hashFiles('src/probe-linux/hsm-agent-logs-ffi/**', 'src/probe-linux/hsm-linux-probe-logs/**') }}
+          restore-keys: |
+            agent-cargo-${{ runner.os }}-${{ hashFiles('src/probe-linux/Cargo.lock') }}-
 
       - name: Configure (Release, HTTP transport on)
         # The agent CMake forces HSM_COLLECTOR_HTTP=ON on Windows AND the x64-windows-static triplet +
