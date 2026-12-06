@@ -181,7 +181,7 @@ in a one-line PR. Server releases in between keep shipping the previous pin.
 
 **No server switch for self-update (#1812).** A server offers its staged agent to every agent that
 reports an older version: `GET /api/agent/version` answers `updateEnabled: true` always (the field
-stays for wire compatibility, agents up to 0.6.0 refuse a manifest without it) and the
+stays for wire compatibility, agents up to 0.6.6 refuse a manifest without it) and the
 `update-available:<staged>` directive is sent whenever the staged agent is newer than the agent's
 `X-Agent-Version`. The former `Agent.AutoUpdateEnabled` setting is gone; a settings file that still
 has it loads as before (the binder ignores keys without a property) and the next settings save drops

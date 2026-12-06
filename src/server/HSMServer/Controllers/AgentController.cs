@@ -206,7 +206,7 @@ namespace HSMServer.Controllers
             {
                 version,
                 sha256,
-                // Wire compatibility: agents up to 0.6.0 fail to parse a manifest without it.
+                // Wire compatibility: agents up to 0.6.6 fail to parse a manifest without it.
                 updateEnabled = true,
             });
         }

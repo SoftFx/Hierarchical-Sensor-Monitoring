@@ -201,7 +201,7 @@ Server-driven auto-upgrade of the running Windows service. The server exposes:
   procedure in `src/agent/CLAUDE.md`.
   `updateEnabled` is always `true` since #1812 (the server-wide `Agent.AutoUpdateEnabled` setting is
   gone; a settings file that still has the key loads as before). The field stays because agents up to
-  0.6.0 refuse a manifest without it; an agent still honours `false` from an older server.
+  0.6.6 refuse a manifest without it; an agent still honours `false` from an older server.
 - `GET /api/agent/exe` — Key-header auth (agent's own access key), returns the binary stream with
   `X-Agent-Sha256` response header.
 
