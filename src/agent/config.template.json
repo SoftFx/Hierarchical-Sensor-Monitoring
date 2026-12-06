@@ -33,5 +33,9 @@
   "update": {
     "enabled": true,
     "checkPeriodHours": 24
+  },
+
+  "productLogs": {
+    "enabled": false
   }
 }

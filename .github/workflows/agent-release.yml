@@ -71,6 +71,16 @@ jobs:
           $dir = (& src/agent/packaging/fetch-vector.ps1 "$env:RUNNER_TEMP/hsm-vector" | Select-Object -Last 1)
           "dir=$dir" >> $env:GITHUB_OUTPUT
 
+      # The product logs library (#2040, part W2 step 5) is Rust, linked into hsm-agent.exe: the agent
+      # CMake runs `cargo build --locked --release --target x86_64-pc-windows-msvc` with a static CRT.
+      # A release builds it from a clean target folder (the build lane caches it, this one does not).
+      - name: Set up the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          rustup default stable
+          rustc --version
+          cargo --version
+
       - name: Configure (Release, HTTP transport on)
         # x64-windows-static + static CRT are forced by src/agent/CMakeLists.txt, so the produced
         # hsm-agent.exe is a self-contained single binary. VCPKG_BINARY_SOURCES=clear for the same

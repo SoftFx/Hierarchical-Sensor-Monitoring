@@ -1,0 +1,827 @@
+// Product logs runtime tests (#2040, part W2 step 5): the agent's worker over the shared Rust library
+// (linked for real), name-dispatched like the other agent suites.
+//
+//   - the directive, the debounce, the fetch, its failures and back-off, a 304, `none`
+//     (the Linux probe's log_configuration rules, against a scripted server);
+//   - the real fetch through the collector against a loopback HTTP server (path, headers, limit);
+//   - the handover write: atomic, a stale temp never reused, a failed replace keeps the file in place;
+//   - the delivery JSON as the library reads it;
+//   - the sensor table is the golden one, and the collector registers the sensors from it;
+//   - a whole run in-process: preparation, open, fetch, handover, passes, readings, posts;
+//   - disabled: nothing is made; an error of the library is reported, never thrown.
+
+#include "agent/product_logs.hpp"
+
+#include "http_capture_server.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+namespace
+{
+    namespace fs = std::filesystem;
+    namespace logs = hsm::agent::logs;
+    namespace hc = hsm::collector;
+    using json = nlohmann::json;
+
+    int g_failures = 0;
+
+    void Check(bool condition, const std::string& what)
+    {
+        if (!condition)
+        {
+            ++g_failures;
+            std::cerr << "FAILED: " << what << '\n';
+        }
+    }
+
+    // The detail is taken by reference and read only after the call: an argument such as
+    // `"..." + error` would be built before the checked call fills `error` (the order of
+    // argument evaluation is unspecified, and MSVC goes right to left).
+    void Check(bool condition, const std::string& what, const std::string& detail)
+    {
+        if (!condition)
+        {
+            ++g_failures;
+            std::cerr << "FAILED: " << what << detail << '\n';
+        }
+    }
+
+    template <typename A, typename B>
+    void CheckEq(const A& actual, const B& expected, const std::string& what)
+    {
+        if (!(actual == expected))
+        {
+            ++g_failures;
+            std::cerr << "FAILED: " << what << "\n  expected: " << expected << "\n  actual:   " << actual << '\n';
+        }
+    }
+
+    std::string ReadFile(const fs::path& path)
+    {
+        std::ifstream in(path, std::ios::binary);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        return ss.str();
+    }
+
+    void WriteFile(const fs::path& path, const std::string& text)
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << text;
+    }
+
+    // A fresh folder under the long name of %TEMP% (the library refuses 8.3 names).
+    fs::path Scratch(const std::string& name)
+    {
+        wchar_t buffer[MAX_PATH * 2];
+        const fs::path temp = fs::temp_directory_path();
+        const DWORD n = GetLongPathNameW(temp.c_str(), buffer, static_cast<DWORD>(std::size(buffer)));
+        const fs::path base = n > 0 && n < std::size(buffer) ? fs::path(buffer) : temp;
+        const fs::path dir = base / ("hsm-agent-logs-" + name + "-" + std::to_string(GetCurrentProcessId()));
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir);
+        return dir;
+    }
+
+    std::string Golden(const char* name)
+    {
+        return ReadFile(fs::path(HSM_REPO_ROOT) / "tests" / "contracts" / "product-logs" / name);
+    }
+
+    std::string GoldenVersion()
+    {
+        return json::parse(Golden("host-configuration.windows.json")).at("version").get<std::string>();
+    }
+
+    struct Logged
+    {
+        std::vector<std::pair<hc::LogLevel, std::string>> lines;
+        logs::LogFn Fn()
+        {
+            return [this](hc::LogLevel level, const std::string& line) { lines.emplace_back(level, line); };
+        }
+        int Count(const std::string& part) const
+        {
+            int n = 0;
+            for (const auto& [level, line] : lines)
+                if (line.find(part) != std::string::npos)
+                    ++n;
+            return n;
+        }
+    };
+
+    // Answers from a script; counts the fetches.
+    struct Script
+    {
+        std::vector<logs::Answer> answers;
+        int calls = 0;
+        logs::FetchFn Fn()
+        {
+            return [this] {
+                ++calls;
+                if (answers.empty())
+                {
+                    logs::Answer none;
+                    none.error = "no more answers";
+                    return none;
+                }
+                logs::Answer next = answers.front();
+                answers.erase(answers.begin());
+                return next;
+            };
+        }
+    };
+
+    logs::Answer Http(int status, std::string body)
+    {
+        logs::Answer answer;
+        answer.ok = true;
+        answer.status = status;
+        answer.body = std::move(body);
+        return answer;
+    }
+
+    struct FetchWorld
+    {
+        fs::path dir;
+        fs::path file;
+        logs::Inbox inbox;
+        Script script;
+        Logged logged;
+        std::unique_ptr<logs::Fetcher> fetcher;
+
+        explicit FetchWorld(const std::string& name, std::vector<logs::Answer> answers = {})
+        {
+            dir = Scratch(name);
+            fs::create_directories(dir / "handover");
+            file = dir / "handover" / "host-configuration.json";
+            script.answers = std::move(answers);
+            Make();
+        }
+        void Make() { fetcher = std::make_unique<logs::Fetcher>(inbox, script.Fn(), file, logged.Fn()); }
+        void Directive(const std::string& payload, std::uint64_t at_ms) { inbox.Receive(logs::kDirective, payload, at_ms); }
+        bool Step(std::uint64_t at_ms) { return fetcher->Step(at_ms); }
+        std::string Problem() const { return fetcher->delivery().problem.value_or(""); }
+        ~FetchWorld()
+        {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    };
+
+    // --- The directive and the fetch -----------------------------------------------------------------
+
+    void DirectiveIsParsedAndDebounced()
+    {
+        Check(!logs::ParseDirective("update-available", "1.2.3"), "another directive is not ours");
+        auto ok = logs::ParseDirective(logs::kDirective, " rules-7.a_b ");
+        Check(ok && ok->ok && ok->value == "rules-7.a_b", "a version, trimmed");
+        auto nothing = logs::ParseDirective(logs::kDirective, "none");
+        Check(nothing && nothing->ok && nothing->value == "none", "none");
+        for (const char* bad : { "", "a b", "v/1", "x\r\ny", "\xC3\xA9" })
+        {
+            auto refused = logs::ParseDirective(logs::kDirective, bad);
+            Check(refused && !refused->ok && refused->value.find("names no version") != std::string::npos,
+                  std::string("refused: ") + bad);
+        }
+        Check(!logs::ParseDirective(logs::kDirective, std::string(65, 'a'))->ok, "65 characters are too many");
+
+        // The server's repeats do not restart the debounce; another version does.
+        FetchWorld world("debounce", { Http(200, Golden("host-configuration.windows.json")) });
+        world.Directive(GoldenVersion(), 1000);
+        world.Step(1500);
+        world.Directive(GoldenVersion(), 2500);
+        world.Step(2999);
+        CheckEq(world.script.calls, 0, "nothing fetched within 2 s of the directive");
+        Check(world.Step(3000), "fetched and handed over 2 s after the first directive, the repeat ignored");
+        CheckEq(world.script.calls, 1, "one fetch");
+        CheckEq(ReadFile(world.file), Golden("host-configuration.windows.json"), "the handover is the answer, byte for byte");
+        const auto& handed = world.fetcher->delivery().handed_over;
+        Check(handed && handed->version == GoldenVersion() && handed->at_mono_ns != 0, "handed over now");
+        Check(!world.Step(60000), "the same directive again changes nothing");
+        CheckEq(world.script.calls, 1, "and fetches nothing");
+        CheckEq(world.Problem(), std::string(), "no problem");
+
+        // A new agent over the same folder: the handover in place counts.
+        world.Make();
+        Check(world.fetcher->delivery().handed_over && world.fetcher->delivery().handed_over->at_mono_ns == 0,
+              "a handover found at start is handed over, its time unknown");
+        world.Directive(GoldenVersion(), 70000);
+        Check(!world.Step(90000), "and is not fetched again");
+        CheckEq(world.script.calls, 1, "no fetch after a restart");
+    }
+
+    void FailedFetchKeepsWhatIsInEffectAndBacksOff()
+    {
+        const std::string good = Golden("host-configuration.windows.json");
+        FetchWorld world("backoff", { Http(503, "busy\r\nnow"), Http(200, "{\"version\":\"9\",\"other\":1}"),
+                                      logs::Answer{ false, 0, {}, "GET /api/agent/log-configuration failed: timeout." } });
+        std::string seeded;
+        Check(logs::WriteHandover(world.file, "{\"version\":\"old\"}", seeded), "seed: ", seeded);
+        world.Make();
+        world.Directive("9", 0);
+        world.Step(2000);
+        CheckEq(world.Problem(), std::string("not fetched: the server answered 503: busy??now; tried again in 30 s"),
+                "a 503 is reported with its reason, control characters replaced");
+        CheckEq(ReadFile(world.file), std::string("{\"version\":\"old\"}"), "what is in effect stays");
+        world.Step(31999);
+        CheckEq(world.script.calls, 1, "no retry before 30 s");
+        world.Step(32000);
+        CheckEq(world.script.calls, 2, "retried after 30 s");
+        Check(world.Problem().find("the server's answer is refused: not a host configuration") == 0 ||
+                  world.Problem().find("not fetched: the server's answer is refused") == 0,
+              "an answer that is not a host configuration is refused: " + world.Problem());
+        Check(world.Problem().find("tried again in 60 s") != std::string::npos, "the back-off doubles: " + world.Problem());
+        CheckEq(ReadFile(world.file), std::string("{\"version\":\"old\"}"), "a refused answer replaces nothing");
+        CheckEq(world.logged.Count("is not handed over"), 2, "each distinct reason is logged once");
+        world.Step(92000);
+        CheckEq(world.script.calls, 3, "retried after 60 s more");
+        Check(world.Problem().find("timeout") != std::string::npos, "no answer is a failure too");
+        world.Step(100000);
+        CheckEq(world.script.calls, 3, "and backs off 120 s");
+
+        // Another version: at once (after its debounce), the back-off forgotten.
+        world.script.answers = { Http(200, good) };
+        world.Directive(GoldenVersion(), 101000);
+        world.Step(103000);
+        CheckEq(world.script.calls, 4, "another version is fetched at once");
+        CheckEq(world.Problem(), std::string(), "and the problem goes");
+        CheckEq(world.logged.Count("is handed over"), 1, "the recovery is logged once");
+
+        // A refused directive leaves what is wanted, and says why.
+        world.Directive("bad version!", 200000);
+        world.Step(200000);
+        Check(world.Problem().find("names no version") != std::string::npos, "a refused directive is the problem");
+        Check(world.fetcher->delivery().wanted == GoldenVersion(), "what is wanted stays");
+    }
+
+    void NotModifiedCountsOnlyWhenTheHandoverHoldsTheVersion()
+    {
+        FetchWorld world("not-modified", { Http(304, ""), Http(304, "") });
+        world.Directive("v2", 0);
+        Check(!world.Step(2000), "a 304 with nothing in place hands nothing over");
+        Check(world.Problem().find("unexpected 304 from the server: no handover of v2 is in place") != std::string::npos,
+              "and is a failure: " + world.Problem());
+        Check(!fs::exists(world.file), "nothing written");
+
+        // The file in place holds the wanted version (written behind the fetcher's back).
+        std::string error;
+        Check(logs::WriteHandover(world.file, "{\"version\":\"v3\"}", error), "seed: ", error);
+        world.Directive("v3", 40000);
+        Check(!world.Step(42000), "a 304 over the wanted version is no new handover (no extra pass)");
+        CheckEq(world.Problem(), std::string(), "and no problem");
+        Check(world.fetcher->delivery().handed_over && world.fetcher->delivery().handed_over->version == "v3" &&
+                  world.fetcher->delivery().handed_over->at_mono_ns == 0,
+              "handed over, its time unknown");
+        CheckEq(world.script.calls, 2, "two fetches");
+    }
+
+    void NothingHandsOverTheEmptyConfiguration()
+    {
+        FetchWorld world("none");
+        world.Directive("none", 0);
+        Check(world.Step(2000), "none is handed over without a fetch");
+        CheckEq(world.script.calls, 0, "no fetch");
+        std::string error;
+        CheckEq(logs::HostConfigurationVersion(ReadFile(world.file), error).value_or("?"), std::string("none"),
+                "the empty configuration, which a pass reads");
+    }
+
+    // The real fetch: through the collector, to a loopback server.
+    void FetchThroughTheCollectorAgainstAFakeServer()
+    {
+        const auto make = [](int port) {
+            hc::CollectorOptions options;
+            options.access_key = "logs-key";
+            options.server_address = "http://127.0.0.1";
+            options.port = port;
+            options.allow_plaintext_transport = true;
+            options.extra_request_headers.push_back({ "X-Agent-Version", "0.8.0" });
+            options.extra_request_headers.push_back({ "X-Agent-Platform", logs::kPlatform });
+            return std::make_unique<hc::Collector>(options);
+        };
+        {
+            const std::string body = Golden("host-configuration.windows.json");
+            hsm::test::HttpCaptureServer server(200, {}, {}, body);
+            auto collector = make(server.Port());
+            const logs::Answer answer = logs::FetchThroughCollector(collector->handle(), {});
+            Check(answer.ok && answer.status == 200 && answer.body == body, "a 200 brings the body: ", answer.error);
+            const auto& request = server.Request();
+            CheckEq(request.method + " " + request.path, std::string("GET /api/agent/log-configuration?platform=windows"),
+                    "the GET asks for the Windows configuration");
+            const std::string headers = "\r\n" + request.headers + "\r\n";
+            Check(headers.find("\r\nKey: logs-key\r\n") != std::string::npos, "the key travels");
+            Check(headers.find("\r\nX-Agent-Platform: windows\r\n") != std::string::npos, "X-Agent-Platform: windows");
+            Check(headers.find("\r\nX-Agent-Version: 0.8.0\r\n") != std::string::npos, "X-Agent-Version");
+        }
+        {
+            hsm::test::HttpCaptureServer server(304, {}, {}, "");
+            auto collector = make(server.Port());
+            const logs::Answer answer = logs::FetchThroughCollector(collector->handle(), {});
+            Check(answer.ok && answer.status == 304, "a 304 is an answer the fetcher judges");
+        }
+        {
+            hsm::test::HttpCaptureServer server(200, {}, {}, std::string(logs::kMaxBytes + 1, 'x'));
+            auto collector = make(server.Port());
+            const logs::Answer answer = logs::FetchThroughCollector(collector->handle(), {});
+            Check(!answer.ok && answer.error.find("4194304") != std::string::npos, "a body past 4 MiB is refused: ", answer.error);
+        }
+    }
+
+    // --- The handover write ---------------------------------------------------------------------------
+
+    void HandoverWriteIsAtomic()
+    {
+        const fs::path dir = Scratch("handover");
+        const fs::path file = dir / "host-configuration.json";
+        const fs::path temp = dir / ".host-configuration.json.tmp";
+        std::string error;
+
+        // A stale temp file is deleted, never reused.
+        WriteFile(temp, "planted");
+        HANDLE planted = CreateFileW(temp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                     OPEN_EXISTING, 0, nullptr);
+        FILE_ID_INFO before{};
+        GetFileInformationByHandleEx(planted, FileIdInfo, &before, sizeof(before));
+        CloseHandle(planted);
+        Check(logs::WriteHandover(file, "{\"version\":\"1\"}", error), "written: ", error);
+        CheckEq(ReadFile(file), std::string("{\"version\":\"1\"}"), "the content");
+        Check(!fs::exists(temp), "no temp file left");
+        HANDLE written = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        FILE_ID_INFO after{};
+        GetFileInformationByHandleEx(written, FileIdInfo, &after, sizeof(after));
+        CloseHandle(written);
+        Check(std::memcmp(&before.FileId, &after.FileId, sizeof(before.FileId)) != 0, "the planted temp file is not the new file");
+
+        // A reader that shares delete (as a pass reads it) does not stop the replace.
+        HANDLE reader = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, 0, nullptr);
+        Check(logs::WriteHandover(file, "{\"version\":\"2\"}", error), "replaced under a reader: ", error);
+        CloseHandle(reader);
+        CheckEq(ReadFile(file), std::string("{\"version\":\"2\"}"), "the new content");
+
+        // A replace that fails (a holder that does not share delete) keeps the file in place, whole.
+        HANDLE holder = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        Check(!logs::WriteHandover(file, "{\"version\":\"3\"}", error), "the replace fails while held");
+        CloseHandle(holder);
+        Check(error.find("cannot replace") != std::string::npos, "and says so: ", error);
+        CheckEq(ReadFile(file), std::string("{\"version\":\"2\"}"), "the file in place is untouched");
+        Check(!fs::exists(temp), "the temp file is removed");
+
+        // A missing folder is not created; a junction is not followed.
+        Check(!logs::WriteHandover(dir / "missing" / "host-configuration.json", "{}", error) &&
+                  error.find("is missing") != std::string::npos,
+              "a missing folder: ", error);
+        fs::create_directories(dir / "target");
+        const std::wstring command = L"cmd /c mklink /J \"" + (dir / L"link").wstring() + L"\" \"" + (dir / L"target").wstring() + L"\" >nul";
+        _wsystem(command.c_str());
+        Check(!logs::WriteHandover(dir / "link" / "host-configuration.json", "{}", error) &&
+                  error.find("reparse point") != std::string::npos,
+              "a junction is refused: ", error);
+        Check(fs::is_empty(dir / "target"), "nothing written behind it");
+        std::error_code ec;
+        fs::remove(dir / "link", ec);
+        fs::remove_all(dir, ec);
+    }
+
+    // --- The library ------------------------------------------------------------------------------------
+
+    // A fake HsmVector for hsm_logs_open: exists, its state as `running` says; counts the calls.
+    struct FakeVector
+    {
+        bool running = false;
+        std::map<std::string, int> calls;
+        hsm_logs_host_t Host()
+        {
+            hsm_logs_host_t host{};
+            host.context = this;
+            host.query_state = [](void* c, hsm_logs_service_state_t* state, char*, size_t) -> int32_t {
+                auto& self = *static_cast<FakeVector*>(c);
+                ++self.calls["query"];
+                state->exists = 1;
+                state->running = self.running ? 1 : 0;
+                state->start_type = HSM_LOGS_START_MANUAL;
+                return 0;
+            };
+            host.start = [](void* c, char*, size_t) -> int32_t {
+                auto& self = *static_cast<FakeVector*>(c);
+                ++self.calls["start"];
+                self.running = true;
+                return 0;
+            };
+            host.stop = [](void* c, char*, size_t) -> int32_t {
+                auto& self = *static_cast<FakeVector*>(c);
+                ++self.calls["stop"];
+                self.running = false;
+                return 0;
+            };
+            host.set_start_type = [](void* c, int32_t, char*, size_t) -> int32_t {
+                ++static_cast<FakeVector*>(c)->calls["set_start_type"];
+                return 0;
+            };
+            host.restart = [](void* c, char*, size_t) -> int32_t {
+                ++static_cast<FakeVector*>(c)->calls["restart"];
+                return 0;
+            };
+            return host;
+        }
+    };
+
+    // Records what would be posted.
+    struct RecordingSink : logs::ReadingsSink
+    {
+        std::vector<std::vector<logs::Reading>>* posts;
+        explicit RecordingSink(std::vector<std::vector<logs::Reading>>* p) : posts(p) {}
+        std::string Post(const std::vector<logs::Reading>& readings) override
+        {
+            posts->push_back(readings);
+            return {};
+        }
+    };
+
+    struct WorkerWorld
+    {
+        fs::path dir;
+        FakeVector vector;
+        Script script;
+        Logged logged;
+        int prepared = 0;
+        bool prepare_ok = true;
+        std::uint64_t now = 0;
+        std::vector<std::vector<logs::Reading>> posts;
+        std::unique_ptr<logs::ProductLogsWorker> worker;
+
+        explicit WorkerWorld(const std::string& name, std::string layout = {})
+        {
+            dir = Scratch(name);
+            fs::create_directories(dir / "pd");
+            fs::create_directories(dir / "state" / "handover");
+            logs::WorkerDeps deps;
+            deps.fetch = script.Fn();
+            deps.make_sink = [this](const logs::SensorTable&) { return std::make_unique<RecordingSink>(&posts); };
+            deps.prepare = [this](std::string& error) {
+                ++prepared;
+                if (!prepare_ok)
+                    error = "a junction at HSM\\vector\\data";
+                return prepare_ok;
+            };
+            deps.host = vector.Host();
+            deps.layout_json = layout.empty() ? json{ { "programData", (dir / "pd").u8string() },
+                                                      { "stateDir", (dir / "state").u8string() },
+                                                      { "vectorBin", (dir / "vector.exe").u8string() } }
+                                                    .dump()
+                                              : layout;
+            deps.handover_file = dir / "state" / "handover" / "host-configuration.json";
+            deps.log = logged.Fn();
+            deps.now_ms = [this] { return now; };
+            deps.wall_ms = [this] { return static_cast<std::int64_t>(1700000000000 + now); };
+            worker = std::make_unique<logs::ProductLogsWorker>(std::move(deps));
+        }
+        void At(std::uint64_t ms)
+        {
+            now = ms;
+            worker->Step();
+        }
+        const logs::Reading* Find(const std::vector<logs::Reading>& readings, const std::string& name) const
+        {
+            for (const auto& reading : readings)
+                if (reading.path == "Product logs/" + name)
+                    return &reading;
+            return nullptr;
+        }
+        ~WorkerWorld()
+        {
+            worker.reset();
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    };
+
+    std::string StatusOfOnePass()
+    {
+        WorkerWorld world("status");
+        world.At(0);
+        return world.worker->last_status();
+    }
+
+    void DeliveryJsonIsWhatTheLibraryReads()
+    {
+        const std::string status = StatusOfOnePass();
+        Check(!status.empty(), "a pass gave a status");
+        logs::Delivery delivery;
+        delivery.wanted = "rules-8";
+        delivery.handed_over = logs::HandedOver{ "rules-7", 5 };
+        delivery.problem = "the server answered 403";
+        const std::string text = logs::DeliveryJson(delivery);
+        CheckEq(text, std::string(R"({"handedOver":{"atMonoNs":5,"version":"rules-7"},"problem":"the server answered 403","wanted":"rules-8"})"),
+                "camelCase, as the header says");
+        std::string error;
+        auto readings_json = logs::ReadingsJson(status, nullptr, &text, error);
+        Check(readings_json.has_value(), "the library takes it: ", error);
+        std::vector<logs::Reading> readings;
+        Check(logs::ParseReadings(readings_json.value_or("[]"), readings, error), "readings: ", error);
+        const logs::Reading* configuration = nullptr;
+        for (const auto& reading : readings)
+            if (reading.path == "Product logs/Configuration")
+                configuration = &reading;
+        Check(configuration && configuration->error &&
+                  configuration->string_value == "rules-8 not fully applied: the server answered 403; nothing is in effect",
+              "the Configuration sensor names the wanted version and why");
+        const std::string empty = logs::DeliveryJson(logs::Delivery{});
+        CheckEq(empty, std::string("{}"), "nothing fetched yet");
+        Check(logs::ReadingsJson(status, nullptr, &empty, error).has_value(), "is read too");
+        const std::string wrong = R"({"handed_over":{"version":"x"}})";
+        Check(!logs::ReadingsJson(status, nullptr, &wrong, error) && error.find("unknown field") != std::string::npos,
+              "a key the library does not know is refused (so the names above are checked): ", error);
+    }
+
+    void SensorTableIsTheGolden()
+    {
+        std::string error;
+        const auto table_json = logs::SensorTableJson(error);
+        Check(table_json.has_value(), "the library renders the table: ", error);
+        CheckEq(json::parse(table_json.value_or("{}")), json::parse(Golden("sensors.json")),
+                "the table the agent registers from is tests/contracts/product-logs/sensors.json");
+        logs::SensorTable table;
+        Check(logs::ParseSensorTable(table_json.value_or("{}"), table, error), "parsed: ", error);
+        CheckEq(table.root, std::string("Product logs"), "root");
+        CheckEq(table.period_secs, 60, "posted every minute");
+        CheckEq(table.stale_secs, 90, "stale after 90 s");
+        std::vector<std::string> paths;
+        for (const auto& sensor : table.sensors)
+        {
+            paths.push_back(sensor.path);
+            CheckEq(sensor.path, table.root + "/" + sensor.name, "a path is root/name");
+        }
+        const std::vector<std::string> expected = { "Product logs/Vector running", "Product logs/Undelivered bytes",
+                                                    "Product logs/Oldest undelivered", "Product logs/Errors",
+                                                    "Product logs/Discarded events", "Product logs/Configuration" };
+        Check(paths == expected, "the six sensors, in order");
+        bool is_source = false;
+        Check(table.SpecFor("Product logs/Sources/app", is_source) == &table.source && is_source, "a source's path");
+        Check(table.SpecFor("Product logs/Sources/a/b", is_source) == nullptr, "not a nested one");
+        Check(table.SpecFor("Product logs/Other", is_source) == nullptr, "nor anything else");
+        const auto* oldest = table.SpecFor("Product logs/Oldest undelivered", is_source);
+        Check(oldest && oldest->alert && oldest->alert->target == "3600" && oldest->unit == 1011, "the alert above 3600 s");
+        const auto* running = table.SpecFor("Product logs/Vector running", is_source);
+        Check(running && running->ttl_secs == 300 && running->aggregate_data, "Vector running: TTL 5 min, aggregated");
+        Check(!logs::ParseSensorTable("{\"root\":1}", table, error), "a broken table is refused");
+    }
+
+    void SensorsRegisterFromTheTable()
+    {
+        std::string error;
+        logs::SensorTable table;
+        logs::ParseSensorTable(logs::SensorTableJson(error).value_or("{}"), table, error);
+        table.max_sources = 1;
+        hc::CollectorOptions options;
+        options.access_key = "k";
+        options.server_address = "https://127.0.0.1";
+        options.module = "HSM Agent";
+        hc::Collector collector(options);
+        collector.Start();
+        Logged logged;
+        auto sink = logs::MakeCollectorSink(collector.handle(), table, logged.Fn());
+        std::vector<logs::Reading> readings(5);
+        readings[0].path = "Product logs/Vector running";
+        readings[0].type = logs::Reading::Type::Bool;
+        readings[0].bool_value = true;
+        readings[1].path = "Product logs/Oldest undelivered";
+        readings[1].type = logs::Reading::Type::Int;
+        readings[1].int_value = 12;
+        readings[2].path = "Product logs/Sources/app";
+        readings[2].type = logs::Reading::Type::String;
+        readings[2].string_value = "line too long";
+        readings[2].error = true;
+        readings[2].comment = "C:\\ProgramData\\HSM\\logs\\app\\a.log";
+        readings[3].path = "Product logs/Sources/second";
+        readings[3].type = logs::Reading::Type::String;
+        readings[3].string_value = "ok";
+        readings[4].path = "Product logs/Unknown";
+        readings[4].type = logs::Reading::Type::Int;
+        const std::string failed = sink->Post(readings);
+        Check(failed.find("Product logs/Unknown: not in the sensor table") != std::string::npos, "an unknown path is refused: " + failed);
+        Check(failed.find("Vector running") == std::string::npos && failed.find("Oldest") == std::string::npos &&
+                  failed.find("Sources") == std::string::npos,
+              "the others post: " + failed);
+        CheckEq(logged.Count("the cap; new ones get none"), 1, "a source past the cap gets no sensor, logged once");
+        sink->Post(readings);
+        CheckEq(logged.Count("the cap; new ones get none"), 1, "and not logged again");
+
+        // Registrations leave through the collector's worker: wait for the three expected.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (hsm_collector_registration_count(collector.handle()) < 3 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::string registrations;
+        for (size_t i = 0; i < hsm_collector_registration_count(collector.handle()); ++i)
+        {
+            const char* text = nullptr;
+            if (hsm_collector_get_registration_json(collector.handle(), i, &text) == HSM_RESULT_OK && text != nullptr)
+                registrations += std::string(text) + "\n";
+        }
+        Check(registrations.find("Product logs/Oldest undelivered") != std::string::npos &&
+                  registrations.find("log lines waiting $value s for the log store") != std::string::npos,
+              "Oldest undelivered is registered with its alert: " + registrations.substr(0, 2000));
+        Check(registrations.find("Product logs/Vector running") != std::string::npos, "Vector running is registered");
+        Check(registrations.find("Product logs/Sources/app") != std::string::npos, "the first source is registered");
+        Check(registrations.find("Product logs/Sources/second") == std::string::npos, "the one past the cap is not");
+        sink.reset();
+        collector.Stop();
+    }
+
+    // --- The worker ---------------------------------------------------------------------------------
+
+    void WorkerRunsPassesAndPostsTheSensors()
+    {
+        WorkerWorld world("run");
+        world.script.answers = { Http(200, Golden("host-configuration.windows.json")) };
+        world.At(0);
+        Check(world.worker->ready(), "opened");
+        CheckEq(world.prepared, 1, "HsmVector stopped: the state directory is prepared at the start");
+        Check(!world.worker->last_status().empty(), "the first pass ran");
+        Check(world.posts.size() == 1, "the first post at once");
+
+        world.worker->OnDirective(logs::kDirective, GoldenVersion());
+        world.worker->OnDirective("update-available", "9.9.9");
+        world.At(1000);
+        CheckEq(world.script.calls, 0, "within the debounce");
+        world.At(2000);
+        CheckEq(world.script.calls, 1, "fetched after 2 s");
+        const std::string status = world.worker->last_status();
+        const json parsed = json::parse(status);
+        CheckEq(parsed.value("wallMs", 0LL), 1700000002000LL, "a pass ran on the new handover at once, with the agent's wall clock");
+        Check(parsed.contains("configuration") && parsed["configuration"].value("version", "") == GoldenVersion(),
+              "it took the handed-over version: " + status.substr(0, 400));
+
+        world.At(32000);
+        CheckEq(json::parse(world.worker->last_status()).value("wallMs", 0LL), 1700000032000LL, "and again 30 s after that pass");
+        world.At(60000);
+        Check(world.posts.size() == 2, "posted again after a minute");
+        const auto& last = world.posts.back();
+        const auto* running = world.Find(last, "Vector running");
+        Check(running && running->type == logs::Reading::Type::Bool, "Vector running is posted");
+        const auto* configuration = world.Find(last, "Configuration");
+        Check(configuration && configuration->string_value.rfind(GoldenVersion(), 0) == 0,
+              "Configuration names the version first: " + (configuration ? configuration->string_value : std::string("none")));
+        Check(world.Find(last, "Errors") != nullptr, "the second post has the counters");
+
+        // Passes stop giving a status (the handle closed under it): after 90 s nothing is posted.
+        world.worker->Stop();
+        CheckEq(world.worker->ready(), false, "stopped: the handle is closed");
+    }
+
+    void WorkerPreparesOnlyWhileVectorIsStopped()
+    {
+        {
+            WorkerWorld world("prepare-running");
+            world.vector.running = true;
+            world.At(0);
+            CheckEq(world.prepared, 0, "HsmVector runs: no walk of its state directory");
+            Check(world.worker->ready(), "the passes run on what the install prepared");
+            Check(world.logged.Count("HsmVector runs") == 1, "and the log says why");
+        }
+        {
+            WorkerWorld world("prepare-refused");
+            world.prepare_ok = false;
+            world.script.answers = { Http(200, Golden("host-configuration.windows.json")) };
+            world.worker->OnDirective(logs::kDirective, GoldenVersion());
+            world.At(0);
+            world.At(5000);
+            Check(!world.worker->ready(), "a state directory that must not be used stops everything");
+            CheckEq(world.script.calls, 0, "nothing fetched into it");
+            Check(!fs::exists(world.dir / "state" / "handover" / "host-configuration.json"), "nothing handed over");
+            CheckEq(world.logged.Count("the state directory must not be used"), 1, "logged once");
+            world.prepare_ok = true;
+            world.At(30000);
+            Check(world.worker->ready(), "tried again after 30 s");
+            CheckEq(world.logged.Count("prepare works again"), 1, "and the recovery logged");
+        }
+    }
+
+    void DisabledRunsNothing()
+    {
+        // productLogs.enabled false: no worker, so nothing fetches, prepares, starts Vector or posts.
+        // MakeAgentProductLogs returns before it touches the collector, the SCM or the disk.
+        Logged logged;
+        Check(logs::MakeAgentProductLogs(false, nullptr, fs::path(L"C:\\nowhere\\hsm-agent.exe"), logged.Fn()) == nullptr,
+              "disabled: no worker");
+        Check(logged.lines.empty(), "and nothing logged");
+        // The directive is only recorded, never acted on, by a worker that is not started.
+        WorkerWorld world("not-started");
+        world.script.answers = { Http(200, Golden("host-configuration.windows.json")) };
+        world.worker->OnDirective(logs::kDirective, GoldenVersion());
+        world.worker->Stop();
+        CheckEq(world.script.calls, 0, "no fetch");
+        CheckEq(world.prepared, 0, "no preparation");
+        Check(world.vector.calls.empty(), "no SCM call");
+        Check(world.posts.empty(), "no post");
+    }
+
+    void LibraryErrorIsReportedNotThrown()
+    {
+        // An 8.3 name the library refuses at open: reported once per reason, retried, never thrown.
+        WorkerWorld world("ffi-error", R"({"programData": "C:\\PROGRA~3", "stateDir": "C:\\x", "vectorBin": "C:\\v.exe"})");
+        world.worker->OnDirective(logs::kDirective, "v1");
+        try
+        {
+            world.At(0);
+            world.At(30000);
+        }
+        catch (...)
+        {
+            Check(false, "an error of the library crossed into the agent");
+        }
+        Check(!world.worker->ready(), "not opened");
+        CheckEq(world.logged.Count("product logs: cannot open: "), 1, "reported once");
+        Check(world.logged.Count("PROGRA~3") == 1, "with the library's reason");
+        for (const auto& [level, line] : world.logged.lines)
+            if (line.find("cannot open") != std::string::npos)
+                Check(level == hc::LogLevel::Error, "at Error level (the Event Log)");
+        CheckEq(world.script.calls, 0, "nothing fetched without a handle");
+
+        std::string error;
+        Check(!logs::ReadingsJson("{", nullptr, nullptr, error) && !error.empty(), "a broken status is an error: ", error);
+        Check(!logs::HostConfigurationVersion(std::string("{\"version\":\"1\"}\0x", 18), error) &&
+                  error.find("NUL") != std::string::npos,
+              "a NUL in an answer is refused before the library sees it");
+        std::vector<logs::Reading> readings;
+        Check(!logs::ParseReadings("[{\"path\":\"p\",\"type\":\"double\",\"value\":1,\"status\":\"ok\"}]", readings, error),
+              "an unknown reading type is refused");
+    }
+
+    using TestFn = void (*)();
+    const std::map<std::string, TestFn>& Tests()
+    {
+        static const std::map<std::string, TestFn> tests = {
+            { "product_logs_directive_is_parsed_and_debounced", DirectiveIsParsedAndDebounced },
+            { "product_logs_failed_fetch_keeps_what_is_in_effect_and_backs_off", FailedFetchKeepsWhatIsInEffectAndBacksOff },
+            { "product_logs_not_modified_counts_only_when_the_handover_holds_the_version",
+              NotModifiedCountsOnlyWhenTheHandoverHoldsTheVersion },
+            { "product_logs_nothing_hands_over_the_empty_configuration", NothingHandsOverTheEmptyConfiguration },
+            { "product_logs_fetch_through_the_collector_against_a_fake_server", FetchThroughTheCollectorAgainstAFakeServer },
+            { "product_logs_handover_write_is_atomic", HandoverWriteIsAtomic },
+            { "product_logs_delivery_json_is_what_the_library_reads", DeliveryJsonIsWhatTheLibraryReads },
+            { "product_logs_sensor_table_is_the_golden", SensorTableIsTheGolden },
+            { "product_logs_sensors_register_from_the_table", SensorsRegisterFromTheTable },
+            { "product_logs_worker_runs_passes_and_posts_the_sensors", WorkerRunsPassesAndPostsTheSensors },
+            { "product_logs_worker_prepares_only_while_vector_is_stopped", WorkerPreparesOnlyWhileVectorIsStopped },
+            { "product_logs_disabled_runs_nothing", DisabledRunsNothing },
+            { "product_logs_library_error_is_reported_not_thrown", LibraryErrorIsReportedNotThrown },
+        };
+        return tests;
+    }
+} // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc < 2)
+    {
+        for (const auto& [name, fn] : Tests())
+            std::cout << name << '\n';
+        return 0;
+    }
+    const auto it = Tests().find(argv[1]);
+    if (it == Tests().end())
+    {
+        std::cerr << "unknown test: " << argv[1] << '\n';
+        return 2;
+    }
+    try
+    {
+        it->second();
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "FAILED: unexpected exception: " << e.what() << '\n';
+        return 1;
+    }
+    if (g_failures != 0)
+    {
+        std::cerr << g_failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "ok\n";
+    return 0;
+}

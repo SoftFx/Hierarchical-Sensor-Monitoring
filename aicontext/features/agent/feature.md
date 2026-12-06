@@ -177,6 +177,10 @@ defaults. Maps onto `CollectorOptions` + runtime group gates:
 - `periods.collectMs` → `package_collect_period_ms`. `productVersion` → module-sensor version.
 - `topCpu.{enabled=false,periodMs=60000,minPercent=1.0,count=10}` — opt-in "top processes by CPU"
   (issue #1175). Validated only when enabled (period/count > 0, minPercent ≥ 0).
+- `productLogs.{enabled=false}` — product logs (#2040, part W2 step 5): when true the agent fetches its
+  host configuration, applies it to Vector, deletes delivered files and posts `Product logs/*` (see
+  "Product logs: the runtime"). Off by default: nothing of it runs, the `log-configuration` directive is
+  ignored.
 - `update.{enabled=true,checkPeriodHours=24}` — self-update channel (epic #1174). When enabled the
   agent periodically polls `GET <server>/api/agent/version` and self-updates when the server advertises
   a newer version AND its global `AutoUpdateEnabled` flag is true. `enabled=false` opts this machine out
@@ -519,8 +523,9 @@ shared Rust crate `src/probe-linux/hsm-linux-probe-logs` (the Linux helper's alg
 `files::Survey`, `rule`, `report`) with its Windows layer `src/win/`, linked into the agent as the
 static library `hsm-agent-logs-ffi` (C ABI `include/hsm_agent_logs.h`: `hsm_logs_open`,
 `hsm_logs_pass`, `hsm_logs_readings`, `hsm_logs_sensor_table`, `hsm_logs_free`, `hsm_logs_close`;
-every entry point catches a panic and returns an error). **Not wired into `hsm-agent.exe` yet** (step 5;
-step 4 made the folders and the SCM callbacks, below).
+`hsm_logs_host_configuration_version`; every entry point catches a panic and returns an error). Linked
+into `hsm-agent.exe` and run by the product-logs worker since step 5 (below); step 4 made the folders and
+the SCM callbacks.
 
 - **Opens** (`win/handles.rs`): a file below a read or deletion root is opened name by name with
   `NtCreateFile` relative to the previous folder's handle and `FILE_OPEN_REPARSE_POINT`; any reparse
@@ -576,8 +581,8 @@ ADR-0026 point 18 as amended 2026-12-05. `include/agent/vector_acl.hpp` (the des
 privilege from its token) and an **unrestricted** service SID type (needed for the virtual account; a
 write-restricted SID is the experiment of the elevated smoke, not shipped). It may read the Application and
 System Event Logs through their default channel DACLs, which give read to service logons (`SU`); Security
-is not readable, and `eventLogChannels` is empty by default (not yet run on a machine: step 5 wires the
-first Event Log source). A new service is created, then given the SID type, the privileges and
+is not readable, and `eventLogChannels` is empty by default (an Event Log source has not yet run on a
+machine: the elevated end-to-end smoke is step 7). A new service is created, then given the SID type, the privileges and
 the account (`ChangeServiceConfigW`, no password); an update (`Reconfigure`) does the same, so a W1
 LocalSystem Vector becomes `NT SERVICE\HsmVector` in place by the next `--install`.
 
@@ -642,14 +647,13 @@ of `VS`'s read ACE left below are inert: they name the SID of a deleted service,
 (only a service registered again under that name, by an administrator, would run with it, and the
 install grants it that read anyway); the uninstall's output says so.
 
-**SCM callbacks** (`MakeLogsHost`, for `hsm_logs_open`; not called by `hsm-agent.exe` until step 5):
+**SCM callbacks** (`MakeLogsHost`, for `hsm_logs_open`; called by the product-logs worker since step 5,
+which wraps `start` and `restart` to prepare the state directory first, below):
 `query_state` (a missing service is success with `exists` 0; a pending state counts as running),
 `start` (refuses a missing or disabled service; waits up to 30 s for `SERVICE_RUNNING`, and a service
 that stops again is a failure), `stop` (`StopAndWait`, 75 s), `set_start_type` (automatic or manual;
 disabled is refused: that is an administrator's choice), `restart` (stop, then start and wait). They
 never throw: every failure is a non-zero return with the reason in the caller's buffer, cut to fit.
-
-**Version:** agent 0.7.1 (the product-logs release is 0.8.0).
 
 **Tests.** `tests/vector_acl_tests.cpp` (`hsm_agent_vector_acl_tests`, 13 cases): every descriptor
 compared as SDDL with the tables above; `ZoneOf`; the service SID; the policy example; Windows' own
@@ -670,6 +674,76 @@ the folders prepared as this account and `tests/windows_agent_state.rs` run over
 copying a line from `HSM\logs` to `metrics` with a login from `shared`, the write-restricted experiment
 (reported), and the uninstall leaving no `VS` ACE on `data` and the logs root and nothing below it changed. `tests/vector_service_smoke.ps1` (CI, elevated)
 checks the account, privileges, SID type and zone grants of the real `HsmVector`.
+
+## Product logs: the runtime (#2040, part W2 step 5)
+
+`include/agent/product_logs.hpp`, `src/logs/product_logs.cpp` (the worker, the fetcher, the handover
+write), `src/logs/product_logs_collector.cpp` (the collector side: the fetch, the sensors). With
+`productLogs.enabled` (off by default, below) the agent does on Windows what the Linux agent's probe and
+its root helper do between them, in one process:
+
+- **Directive.** `log-configuration:<version>` (or `:none`) is recorded on the collector's thread (no
+  I/O, one short lock); any other directive goes where it went before. Every request of the agent carries
+  `X-Agent-Platform: windows` (also with product logs off: the header only names the platform), so the
+  server composes the Windows configuration.
+- **Fetch** (on the worker's own thread, mirroring `log_configuration.rs`): once the directive has held
+  for 2 s, `GET /api/agent/log-configuration?platform=windows` through the collector
+  (`hsm_collector_server_get`: its address, TLS settings, key, `X-Agent-Version`, `X-Agent-Platform`), at
+  most 4 MiB, cancelled when the agent stops. The body is checked the way a pass reads it
+  (`hsm_logs_host_configuration_version`) and must carry the wanted version; `none` is the empty
+  configuration `{"version":"none"}`. On any failure what is in effect stays, and the fetch is tried again
+  after 30 s, doubling to 10 min, or at once when another version comes. The server sends no ETag and the
+  agent makes no conditional request; a 304 (a proxy's) counts only when the handover in place holds the
+  wanted version. A problem is logged once per distinct reason (Error, so the Event Log has it) and its
+  recovery once (Info).
+- **Handover** (`WriteHandover`): `%ProgramData%\HSM\vector\handover\host-configuration.json` is written
+  atomically: a stale temp file is deleted, never reused (so the new one gets the folder's inherited DACL),
+  a new one is created (`CREATE_NEW`, write-through), flushed, then renamed over the file through its own
+  handle with POSIX semantics (`FileRenameInfoEx`), so a reader holding the old file with delete sharing
+  does not stop it; `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` where that is not supported. The folder
+  must exist (made with its DACL by the install or the preparation below) and not be a reparse point.
+- **Pass.** `hsm_logs_pass` (the shared crate: apply, survey, delete, Vector's state; time from
+  `GetTickCount64`) runs at once on a new handover and every 30 s otherwise, with the delivery as JSON
+  (wanted, handed over with its monotonic time, problem).
+- **Sensors.** Every 60 s the latest status becomes the `Product logs/*` values (`hsm_logs_readings`)
+  and is posted through the agent's collector. Each sensor is registered the first time it is posted, from
+  the shared table (`hsm_logs_sensor_table`, the golden `tests/contracts/product-logs/sensors.json`: type,
+  description, TTL, alerts); a path not in the table is refused; at most 100 `Sources/<id>` sensors (past
+  the cap a new source gets none, logged once). A status older than 90 s is not posted (the passes are
+  failing), so `Vector running` turns to Timeout.
+- **Preparation while Vector is stopped.** `PrepareVectorState` (zones, `handover`, `HSM\logs`, the policy
+  file) walks the state directory, so it runs only while HsmVector is stopped: when the worker starts and
+  the service is stopped (or missing), and inside the `start` and `restart` callbacks right before Vector
+  starts (`restart` becomes stop, prepare, start). With HsmVector running at the worker's start, the
+  install's preparation is trusted. A preparation that fails blocks everything (nothing is fetched,
+  written or applied into a directory declared unsafe) and is tried again every 30 s. Not covered: a start
+  of HsmVector by someone else (an administrator) during the walk.
+- **Isolation.** Nothing throws out of the worker: a failure of the library (an FFI error, a panic it
+  caught) or of the agent's code is logged once per reason and the next step goes on; the library is
+  opened again every 30 s until it opens. The worker starts after the self-update checker and stops
+  before the collector; its stop waits for a pass in progress.
+
+**Build.** The library is Rust, linked into `hsm-agent.exe` (no second exe): the agent's CMake runs
+`cargo build --locked --release -p hsm-agent-logs-ffi --target x86_64-pc-windows-msvc` with
+`-Ctarget-feature=+crt-static` into `build/<agent>/cargo`, so the agent needs a Rust toolchain (msvc) on
+the build machine and in CI (`agent-windows-build.yml` caches the registry and the target folder,
+`agent-release.yml` builds clean). The exe stays self-contained (no CRT DLL); it grows from 2.1 MB to
+5.4 MB (5.1 MB with LTO in the library, not enabled).
+
+**Version:** agent 0.8.0 (the product-logs release). The native collector did not change.
+
+**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 13 cases, the real library linked):
+the directive and its debounce, a failed fetch keeping what is in effect with the back-off, the 304 rule,
+`none`; the fetch through a real collector against a loopback HTTP server (path, key, `X-Agent-Platform`,
+`X-Agent-Version`, a 304, a body past 4 MiB refused); the handover write (a stale temp file not reused,
+replaced under a reader sharing delete, kept when a holder does not share delete, a missing folder, a
+junction refused); the delivery JSON the library reads; the table equal to the golden; the sensors
+registered from it (alert, cap); a whole run against a fake SCM and clock (open, prepare, fetch, handover,
+passes, posts); preparation only while Vector is stopped; disabled makes nothing; a library error
+reported, not thrown. Fail-first: with the 304 accepted unconditionally, the stale temp file reused, no
+debounce, or the plain `MoveFileExW` replace, the matching case fails. `agent_tests` adds
+`agent_product_logs_config_is_off_by_default`. Not yet run for real: the agent with Vector and a server
+on a machine (step 7, the elevated end-to-end smoke).
 
 ## Logging
 
@@ -735,6 +809,8 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   lane (`agent-release.yml`) runs the identical smoke step. The exe is also staged into the server
   image by `server-build.yml` (copied into `wwwroot/agent/` before publish) so the download serves a
   real bundle.
+- **Product logs runtime (#2040, W2 step 5):** `hsm_agent_logs_tests`, 13 cases, listed in its section
+  above.
 - **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 52 cases; the step-4
   cases are listed in its section above, with `hsm_agent_vector_acl_tests`): the
   fingerprint and checkpoint cases of the Rust crate, plus reads that stop once decided, an open file

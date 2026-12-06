@@ -9,6 +9,8 @@
 #                             by the exe and the Windows-only ACL tests.
 #   hsm_agent_vector  STATIC  product logs (#2040; WIN32 only): Vector's fingerprint + checkpoint
 #                             reader and the lifecycle of the agent's Vector service.
+#   hsm_agent_logs_ffi IMPORTED the shared Rust product logs crate as a static library (cargo).
+#   hsm_agent_logs    STATIC  the product logs runtime (#2040 W2 step 5; WIN32 only).
 #   hsm_agent_tests   EXE     name-dispatched config unit tests (+ the ACL tests on Windows).
 #   hsm_agent_vector_tests EXE  the hsm_agent_vector tests, incl. the one against the pinned vector.exe.
 #   hsm-agent         EXE     the Windows service executable (WIN32 only). Pulls the collector with
@@ -24,7 +26,7 @@ if(CMAKE_HOST_WIN32 AND NOT DEFINED VCPKG_TARGET_TRIPLET)
     set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "vcpkg triplet for the self-contained agent build")
 endif()
 
-project(HsmAgent VERSION 0.7.1 LANGUAGES CXX)
+project(HsmAgent VERSION 0.8.0 LANGUAGES CXX)
 
 if(MSVC)
     # Static CRT (/MT) to match the static triplet — the exe must run on a clean machine with no VC++
@@ -77,13 +79,64 @@ if(WIN32)
         src/service/vector_state_acl.cpp
         src/service/vector_acl.cpp
         src/service/vector_logs_host.cpp)
-    # The C ABI of the shared product logs layer (#2040 W2): its header only, for the SCM callbacks
-    # (vector_logs_host.cpp). The static library itself is linked in step 5.
+    # The C ABI of the shared product logs layer (#2040 W2): its header, for the SCM callbacks
+    # (vector_logs_host.cpp); the static library is hsm_agent_logs_ffi below.
     target_include_directories(hsm_agent_vector PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/../probe-linux/hsm-agent-logs-ffi/include)
     target_compile_features(hsm_agent_vector PUBLIC cxx_std_17)
     target_link_libraries(hsm_agent_vector PUBLIC advapi32 hsm_agent_paths PRIVATE nlohmann_json::nlohmann_json)
     hsm_agent_set_warnings(hsm_agent_vector)
+
+    # Product logs (#2040, part W2 step 5): the shared Rust crate (src/probe-linux/hsm-linux-probe-logs
+    # and its C ABI hsm-agent-logs-ffi), built by cargo as a static library and linked into
+    # hsm-agent.exe: self-update ships one exe, so there is no helper beside it.
+    #   - Always cargo's release profile (the workspace's: opt-level 2, panic = unwind, which every
+    #     entry point's catch_unwind relies on), whatever the C++ configuration.
+    #   - The static CRT (+crt-static), as the agent's /MT: the library then asks for libcmt, the CRT
+    #     the Release exe links anyway. A Debug exe links libcmtd, so it drops the release CRT's names.
+    #   - Only for the msvc target and only for this build (an environment variable, not
+    #     .cargo/config.toml): a plain `cargo test` of the workspace is left as it is.
+    #   - Its own target dir under the build tree, so it does not rebuild the workspace's target\.
+    #   - cargo runs on every build (a no-op when nothing changed): it tracks the Rust sources itself.
+    find_program(HSM_CARGO cargo HINTS "$ENV{CARGO_HOME}/bin" "$ENV{USERPROFILE}/.cargo/bin" REQUIRED)
+    set(_hsm_logs_workspace ${CMAKE_CURRENT_SOURCE_DIR}/../probe-linux)
+    set(_hsm_logs_target_dir ${CMAKE_CURRENT_BINARY_DIR}/cargo)
+    set(_hsm_logs_lib ${_hsm_logs_target_dir}/x86_64-pc-windows-msvc/release/hsm_agent_logs_ffi.lib)
+    add_custom_target(hsm_agent_logs_ffi_build
+        COMMAND ${CMAKE_COMMAND} -E env
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Ctarget-feature=+crt-static"
+            ${HSM_CARGO} build --locked --release
+                --manifest-path ${_hsm_logs_workspace}/Cargo.toml
+                -p hsm-agent-logs-ffi
+                --target x86_64-pc-windows-msvc
+                --target-dir ${_hsm_logs_target_dir}
+        BYPRODUCTS ${_hsm_logs_lib}
+        COMMENT "cargo: hsm-agent-logs-ffi (static CRT)"
+        VERBATIM USES_TERMINAL)
+    add_library(hsm_agent_logs_ffi STATIC IMPORTED GLOBAL)
+    set_target_properties(hsm_agent_logs_ffi PROPERTIES
+        IMPORTED_LOCATION ${_hsm_logs_lib}
+        INTERFACE_INCLUDE_DIRECTORIES ${_hsm_logs_workspace}/hsm-agent-logs-ffi/include)
+    # What Rust's std needs (`cargo rustc -- --print native-static-libs`); windows-sys links its own
+    # imports (raw-dylib).
+    target_link_libraries(hsm_agent_logs_ffi INTERFACE kernel32 ntdll userenv ws2_32 dbghelp
+        $<$<CONFIG:Debug>:-NODEFAULTLIB:libcmt.lib>)
+    add_dependencies(hsm_agent_logs_ffi hsm_agent_logs_ffi_build)
+
+    # The collector (libcurl HTTP transport): the exe's transport, and the product logs fetch.
+    set(HSM_COLLECTOR_HTTP ON CACHE BOOL "Build the libcurl HTTP transport" FORCE)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../native/collector ${CMAKE_CURRENT_BINARY_DIR}/collector)
+
+    # Product logs runtime (part W2 step 5): the worker that fetches the host configuration, hands it
+    # over, runs the passes and posts the Product logs sensors.
+    add_library(hsm_agent_logs STATIC
+        src/logs/product_logs.cpp
+        src/logs/product_logs_collector.cpp)
+    target_include_directories(hsm_agent_logs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(hsm_agent_logs PUBLIC cxx_std_17)
+    target_link_libraries(hsm_agent_logs PUBLIC hsm_agent_vector hsm_agent_logs_ffi hsm_collector_cpp
+        PRIVATE nlohmann_json::nlohmann_json)
+    hsm_agent_set_warnings(hsm_agent_logs)
 endif()
 
 # The pinned vector.exe (src/vector/vector.pin, fetched by packaging/fetch-vector.ps1) the real-Vector
@@ -114,6 +167,7 @@ if(HSM_AGENT_BUILD_TESTS)
             agent_topcpu_rejects_bad_config
             agent_update_config_parses_and_defaults
             agent_update_config_rejects_bad_period
+            agent_product_logs_config_is_off_by_default
             agent_sensor_group_flag_maps_names
             agent_launch_hint_message_guides_the_operator
             agent_retired_port_names_only_the_old_two
@@ -223,6 +277,33 @@ if(HSM_AGENT_BUILD_TESTS)
             set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
 
+        # Product logs, part W2 step 5 (#2040): the runtime over the real Rust library (fetch, handover,
+        # passes, readings, sensors), unelevated.
+        add_executable(hsm_agent_logs_tests tests/product_logs_tests.cpp)
+        target_link_libraries(hsm_agent_logs_tests PRIVATE hsm_agent_logs nlohmann_json::nlohmann_json ws2_32)
+        # The collector's loopback HTTP server (tests/http_capture_server.hpp) and the golden files.
+        target_include_directories(hsm_agent_logs_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../native/collector/tests)
+        target_compile_definitions(hsm_agent_logs_tests PRIVATE
+            HSM_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../.." _WINSOCK_DEPRECATED_NO_WARNINGS)
+        hsm_agent_set_warnings(hsm_agent_logs_tests)
+        foreach(name IN ITEMS
+                product_logs_directive_is_parsed_and_debounced
+                product_logs_failed_fetch_keeps_what_is_in_effect_and_backs_off
+                product_logs_not_modified_counts_only_when_the_handover_holds_the_version
+                product_logs_nothing_hands_over_the_empty_configuration
+                product_logs_fetch_through_the_collector_against_a_fake_server
+                product_logs_handover_write_is_atomic
+                product_logs_delivery_json_is_what_the_library_reads
+                product_logs_sensor_table_is_the_golden
+                product_logs_sensors_register_from_the_table
+                product_logs_worker_runs_passes_and_posts_the_sensors
+                product_logs_worker_prepares_only_while_vector_is_stopped
+                product_logs_disabled_runs_nothing
+                product_logs_library_error_is_reported_not_thrown)
+            add_test(NAME ${name} COMMAND hsm_agent_logs_tests ${name})
+            set_tests_properties(${name} PROPERTIES TIMEOUT 120)
+        endforeach()
+
         # The driver of tests/product_logs_smoke.ps1 (not a test itself, not shipped).
         add_executable(hsm_agent_vector_smoke_tool tests/vector_smoke_tool.cpp)
         target_link_libraries(hsm_agent_vector_smoke_tool PRIVATE hsm_agent_vector)
@@ -239,9 +320,8 @@ endif()
 
 # --- Windows service executable ------------------------------------------------------------------
 if(WIN32)
-    # The agent must reach a real server, so the collector is built with the libcurl HTTP transport.
-    set(HSM_COLLECTOR_HTTP ON CACHE BOOL "Build the libcurl HTTP transport" FORCE)
-    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../native/collector ${CMAKE_CURRENT_BINARY_DIR}/collector)
+    # The agent must reach a real server, so the collector (added above) is built with the libcurl
+    # HTTP transport.
 
     # Regenerate build_timestamp.cpp on every build so --version always shows the real build time.
     # Using add_custom_target(ALL) ensures the cmake script runs each time; writing a new file
@@ -272,7 +352,7 @@ if(WIN32)
         src/service/windows_service.cpp
         "${TIMESTAMP_CPP}"
     )
-    target_link_libraries(hsm-agent PRIVATE hsm_agent_vector)
+    target_link_libraries(hsm-agent PRIVATE hsm_agent_vector hsm_agent_logs)
     add_dependencies(hsm-agent hsm_agent_timestamp)
     # winhttp: WinHTTP for self-update HTTP (epic #1174); bcrypt: SHA-256 via Windows CNG;
     # user32: the interactive-launch message box + window-station check (#1559)

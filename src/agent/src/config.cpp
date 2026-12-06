@@ -553,6 +553,17 @@ namespace hsm::agent
                 return false;
         }
 
+        if (const JsonValue* logs = root.Find("productLogs"))
+        {
+            if (logs->type != JsonValue::Type::Object)
+            {
+                error = "'productLogs' must be an object";
+                return false;
+            }
+            if (!ReadBool(*logs, "enabled", out.product_logs_enabled, error))
+                return false;
+        }
+
         // Required-field validation (epic: blank key/address must refuse to start).
         if (out.server_address.empty())
         {
@@ -683,6 +694,9 @@ namespace hsm::agent
             << "  \"update\": {\n"
             << "    \"enabled\": " << b(c.update_enabled) << ",\n"
             << "    \"checkPeriodHours\": " << c.update_check_period_hours << "\n"
+            << "  },\n"
+            << "  \"productLogs\": {\n"
+            << "    \"enabled\": " << b(c.product_logs_enabled) << "\n"
             << "  },\n"
             // productVersion MUST be mirrored here (the parser reads it): omitting it would reset an
             // operator-set value to the default on the first directive-driven rewrite.
