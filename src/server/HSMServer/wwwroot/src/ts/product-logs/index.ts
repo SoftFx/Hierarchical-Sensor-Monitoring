@@ -1,11 +1,14 @@
 // The product logs administration page (#2043): reads the page's JSON block, starts its tabs and keeps the address in
 // step with the open tab, product, type and section, so ?tab=products&product=<id>, ?tab=names and
-// ?tab=types&type=<name>&section=rules|sources|masking|sensors|queries deep-link. Runs only on that page.
+// ?tab=types&type=<name>&section=rules|sources|masking|sensors|queries, ?tab=store and
+// ?tab=hosts&product=<id>&platform=<p>&state=<s> deep-link. Runs only on that page.
 
 import { PageData } from './api';
 import { byId } from './dom';
+import { HostsTab, initHosts } from './hosts';
 import { initNames, NamesTab } from './names';
 import { initProducts } from './products';
+import { initStore } from './store';
 import { initTypes, TypesTab } from './types';
 
 function start(): void {
@@ -18,6 +21,7 @@ function start(): void {
     let currentTab = data.tab || 'products';
     let currentProduct: string | null = data.productId ?? null;
     let types: TypesTab | null = null;
+    let hosts: HostsTab | null = null;
 
     function syncAddress(): void {
         const query = [`tab=${encodeURIComponent(currentTab)}`];
@@ -30,6 +34,19 @@ function start(): void {
 
             if (type)
                 query.push(`type=${encodeURIComponent(type)}`, `section=${encodeURIComponent(section)}`);
+        }
+
+        if (currentTab === 'hosts' && hosts) {
+            const { productId, platform, state } = hosts.filters();
+
+            if (productId)
+                query.push(`product=${encodeURIComponent(productId)}`);
+
+            if (platform)
+                query.push(`platform=${encodeURIComponent(platform)}`);
+
+            if (state)
+                query.push(`state=${encodeURIComponent(state)}`);
         }
 
         window.history.replaceState(null, '', `/ProductLogs?${query.join('&')}`);
@@ -56,12 +73,27 @@ function start(): void {
 
     types = initTypes(data, products, syncAddress);
 
+    const openProduct = (productId: string): void => {
+        showTab('products');
+        products.select(productId);
+    };
+
+    // Read each time the tab opens; the volumes only when asked on the tab.
+    const store = initStore(openProduct);
+    hosts = initHosts(data, products, openProduct, syncAddress);
+
     function opened(tab: string): void {
         if (tab === 'names')
             void names.load();
 
         if (tab === 'types')
             void types.load();
+
+        if (tab === 'store')
+            void store.load();
+
+        if (tab === 'hosts')
+            void hosts.load();
     }
 
     document.querySelectorAll<HTMLElement>('#plTabs [data-pl-tab]').forEach(trigger =>

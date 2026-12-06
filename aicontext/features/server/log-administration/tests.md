@@ -1,8 +1,8 @@
 # Tests: product logs administration page
 
-> Owner: server | Last reviewed: 2026-12-05 | Canonical: yes
+> Owner: server | Last reviewed: 2026-12-06 | Canonical: yes
 
-The page of #2043 (step 8.3: the shell, Products and Names; step 8.4: the Product types tab; step 8.5: the rules preview) and the seams of step 8.1. The seams' own matrix is in `feature.md` (Tests); this file covers the page.
+The page of #2043 (step 8.3: the shell, Products and Names; step 8.4: the Product types tab; step 8.5: the rules preview; step 8.6: the Store and Hosts tabs) and the seams of step 8.1. The seams' own matrix is in `feature.md` (Tests); this file covers the page.
 
 ## Controller (`Controllers/ProductLogsControllerTests.cs`)
 
@@ -97,6 +97,38 @@ Over the real log model, cache and configuration database, with a cookie `User` 
 
 The credentials redaction, the one intended difference, has its own test: the preview redacts the value and Vector keeps it.
 
+## The Store and Hosts tabs (step 8.6)
+
+`LogStore/LogStoreUsageTests.cs` runs `LogStoreUsage` over a fake store client and clock:
+
+- **The queries.** Volumes are one query per tenant of the class, `stats by ("<name field>", application, log) count() lines, sum_len(_msg) bytes | sort by (bytes desc) | limit 1001`, with the window's `Start`/`End` and `maxRows` 1000; the window is `1h`, `24h` or `7d` only. The lines per day are `stats by (_time:1d) count()` over the retention plus a day, added up over the tenants, with the oldest day that has a line; a class without a known retention goes back 400 days.
+- **Cache and single flight.** An answer is kept 10 minutes per class and window, then read again; a failed one is not kept. Three callers of the same read share one query per tenant. A class runs one read at a time (`MaxInFlight` 1) while another class is not held up. A caller that gives up does not cancel the read the others share.
+- **Deadline and bounds.** A read past its deadline is `timeout` ("not read within 0.2 s") and its class answers the next read. 1001 rows of a tenant are cut to 1000 with `truncated`. A tenant the store refuses is `7:0: Refused`, without the store's message. With the store off nothing is asked.
+
+`LogStore/LogStoreSensorsTests.EachClassesSample_IsKeptForTheStoreTab_AndAFailureByItsStatusOnly`: each class's sample reaches `LogStoreUsage`, a failure by its status only.
+
+`Controllers/ProductLogsApiControllerTests.StoreHosts.cs`, over the real log model:
+
+- `logs/store` shows each class's last disk sample, and with `hits` its lines per day and oldest day, without the store's message.
+- `logs/volumes` links each name to the product that reads it in its tenant (a name `<img src=x onerror=alert(1)>…` attached to none has no product); a window that is not one of three is 400 under `window` and asks the store nothing; with no store the answer is empty and the window a day.
+- `get_log_store` (with `includeHits`) and `get_log_volumes` answer what the service does, and refuse a token that is not an administrator's.
+- `logs/hosts` lists the hosts of two products with platform, versions, state, problem and skipped sources, filtered by product, platform and state and paged; `list_log_hosts` is its twin. A platform, state, offset or limit out of bounds is 400 on its key; without a host configuration service it is 503.
+
+`ProductLogsApiControllerTests` and `ProductLogsControllerTests` hold the new actions in their operations tables (admin only, GETs change nothing) and the service's seam table. `ProductLogsControllerTests` also opens `?tab=hosts&platform=&state=` (an unknown value is dropped) and answers the page reads' 400 keys as REST.
+
+**Fail-first.** With each change below, the named tests fail (red, then restored):
+
+- volumes not shared (`CallersAskingForTheSameRead…`); no gate per class (`OneQueryOfAClass…`); no cache (`AnAnswer_IsKept…`, `TheStore_ShowsEachClassesLastDiskSample…`); no deadline (`AReadPastItsDeadline…`); the store's message in a failure (`ATenantTheStoreRefuses…`, `TheStore_Shows…`);
+- the admin check dropped from the volumes and hosts reads (`ACallerWhoIsNotAnAdministrator…`, `AViewerPastTheAttribute…`, `TheVolumesAndStoreMcpTools…`); names mapped without their tenant (`TheVolumes_GiveEachNameItsProduct…`); no row cap (`TheRowsOfATenant_AreBounded…`, `TheVolumes_AreOneServerBuiltQuery…`).
+
+## Playwright: `product_logs/store_hosts.spec.ts`
+
+Against a local server with no log store: the store's and the hosts' answers are played back with `page.route`.
+
+- **Store.** The classes show retention, max disk, the disk sample and the oldest day kept. No `Volumes` request is made until **Load volumes**; then the rows show, a store name `<img src=x onerror=alert(1)>…` as text (no `img` element, no alert), its product a link, and the window sent is the one chosen.
+- **Hosts.** `?tab=hosts&platform=linux&state=behind` opens the tab with those filters and sends them (offset 0); a host and its problem with markup show as text; Next asks for offset 100; changing a filter starts at offset 0 again and moves the address.
+- **The server itself.** Without a store the Store tab and Load volumes say the store is not configured; `AllHosts?limit=501` and `Volumes?window=2h` are 400 under their keys; the Hosts tab says no host matches and the Products tab's own hosts table stays empty.
+
 ## Playwright: `product_logs/rules_preview.spec.ts`
 
 The spec is serial; it creates one type and deletes it at the end.
@@ -111,6 +143,7 @@ The spec is serial; it creates one type and deletes it at the end.
 ## Views (`Views/EncodedOutputViewTests.cs`)
 
 - `Views/ProductLogs/Index.cshtml` renders a product, folder and type named `<img src=x onerror=alert(1)>` plus `</script><script>alert(2)</script>`: no `<img src=x`, one `</script>` only (the block's own), the antiforgery input, and the JSON block parses back to the exact name. The type to open (`typeName`, the same markup) and the section are in the block the same way, and the Product types pane is markup of the view only.
+- The Store and Hosts panes (step 8.6) are markup of the view only, with no "coming"; only Deletion still says it. `?tab=hosts` carries a known platform in the JSON block and drops an unknown state. No id of the page is used twice. **Fail-first:** with the Hosts tab's first ids (`plHosts`, `plHostsBanner`, already the Products tab's per-product hosts table) the test fails; Playwright had shown the tab writing into the hidden Products table.
 - `Views/Home/_MetaInfo.cshtml` of a product shows `administerLogs_<id>` to an administrator and not to a viewer.
 
 ## REST twin (`Controllers/ProductLogsApiControllerTests.cs`)

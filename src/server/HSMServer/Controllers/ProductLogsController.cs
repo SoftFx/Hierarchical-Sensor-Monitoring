@@ -39,7 +39,7 @@ namespace HSMServer.Controllers
 
 
         [HttpGet]
-        public IActionResult Index(string tab = null, Guid? product = null, string type = null, string section = null)
+        public IActionResult Index(string tab = null, Guid? product = null, string type = null, string section = null, string platform = null, string state = null)
         {
             var products = _service.GetProducts(CurrentUser, Access);
 
@@ -51,7 +51,7 @@ namespace HSMServer.Controllers
             if (!types.Success)
                 return types.ToActionResult();
 
-            return View(new ProductLogsPageViewModel(tab, product, products.Value, [.. types.Value.Select(t => t.Name)], type, section));
+            return View(new ProductLogsPageViewModel(tab, product, products.Value, [.. types.Value.Select(t => t.Name)], type, section, platform, state));
         }
 
 
@@ -82,7 +82,18 @@ namespace HSMServer.Controllers
         public IActionResult StoreNames() => _service.GetStoreNames(CurrentUser, Access).ToActionResult();
 
         [HttpGet]
-        public IActionResult Store() => _service.GetStore(CurrentUser, Access).ToActionResult();
+        public async Task<IActionResult> Store(bool hits = false, CancellationToken token = default) =>
+            (await _service.GetStoreAsync(hits, CurrentUser, token, Access)).ToActionResult();
+
+        // === Reads of the store and hosts tabs (step 8.6) ===
+
+        [HttpGet]
+        public async Task<IActionResult> Volumes(string window = null, CancellationToken token = default) =>
+            (await _service.GetVolumesAsync(window, CurrentUser, token, Access)).ToActionResult();
+
+        [HttpGet]
+        public IActionResult AllHosts(Guid? productId = null, string platform = null, string state = null, int? offset = null, int? limit = null) =>
+            _service.GetLogHosts(productId, platform, state, offset, limit, CurrentUser, Access).ToActionResult();
 
         [HttpGet]
         public IActionResult MaskingRules() => _service.GetMaskingRules(CurrentUser, Access).ToActionResult();

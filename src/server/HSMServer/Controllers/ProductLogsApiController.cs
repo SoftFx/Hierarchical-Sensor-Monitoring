@@ -192,14 +192,48 @@ namespace HSMServer.Controllers
         /// The store of product logs as this server is set up for it: the mode (off, existing, bundled), how readers outside
         /// HSM reach it (readPath: store, gate, none, off), the default class, and each storage class with its retention in
         /// days, its disk cap, its tenants with their stream fields, its name field and whether lines can be deleted by
-        /// filter. No address, login or secret. Administrators only.
+        /// filter; per class also the last sample of its disk (every 5 minutes). With hits=true, each class's lines per UTC day
+        /// over its retention and the oldest day it keeps, read from the store and kept for 10 minutes. No address, login or
+        /// secret. Administrators only.
         /// </summary>
         [HttpGet("logs/store")]
         [ProducesResponseType(typeof(LogStoreDto), StatusCodes.Status200OK)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
-        public IActionResult GetLogStore() => _service.GetStore(User).ToActionResult();
+        public async Task<IActionResult> GetLogStore(bool hits = false, CancellationToken token = default) =>
+            (await _service.GetStoreAsync(hits, User, token)).ToActionResult();
+
+        /// <summary>
+        /// The volumes of the store over a window (1h, 24h or 7d; default 24h): per storage class, the lines and the bytes of
+        /// the message per log name, application and log, largest first (at most 1000 per tenant: truncated), with the product
+        /// each name belongs to. Read from the store only when asked, kept for 10 minutes per class and window, one query of a
+        /// class at a time; a class the store did not answer for says so by its status. Administrators only.
+        /// </summary>
+        [HttpGet("logs/volumes")]
+        [ProducesResponseType(typeof(LogVolumesDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public async Task<IActionResult> GetLogVolumes(string window = null, CancellationToken token = default) =>
+            (await _service.GetVolumesAsync(window, User, token)).ToActionResult();
+
+        /// <summary>
+        /// The hosts of every product that report their host configuration: product, host, platform, the version reported
+        /// and the one composed now, whether it was applied (state: current, behind, notApplied, unknown), the problem, the
+        /// sources the platform's configuration leaves out, and when the host last reported. Filtered by productId, platform
+        /// (linux, windows, unknown) and state; paged by offset and limit (1 to 500, default 100). Administrators only.
+        /// </summary>
+        [HttpGet("logs/hosts")]
+        [ProducesResponseType(typeof(LogHostsListDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status503ServiceUnavailable)]
+        public IActionResult GetLogHosts(Guid? productId = null, string platform = null, string state = null, int? offset = null, int? limit = null) =>
+            _service.GetLogHosts(productId, platform, state, offset, limit, User).ToActionResult();
 
         /// <summary>The masking rules of all product types: they run on every host first. Administrators only.</summary>
         [HttpGet("logs/maskingRules")]

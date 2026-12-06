@@ -96,7 +96,7 @@ At startup, with a store configured, `LogStoreStartupCheck` reports each class a
 
 ### Diagnostic sensors (#2038)
 
-With a store configured, `LogStoreSensorsService` samples each class's instance every 5 minutes (first after a minute), through the first tenant of the class and its read login, into the self-monitoring product (`LogStoreSensors`, created on a class's first sample):
+With a store configured, `LogStoreSensorsService` samples each class's instance every 5 minutes (first after a minute), through the first tenant of the class and its read login, into the self-monitoring product (`LogStoreSensors`, created on a class's first sample). Each class's last sample is also kept in memory by `LogStoreUsage` for the Store tab of the administration page and `logs/store` (`disk`; a failure by its status only; `aicontext/features/server/log-administration/feature.md`):
 
 | Sensor | Value | Status and alert |
 |---|---|---|

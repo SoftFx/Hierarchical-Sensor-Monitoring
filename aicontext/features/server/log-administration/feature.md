@@ -1,7 +1,7 @@
 # Feature: Product logs: the administration page
 
-> Owner: server | Last reviewed: 2026-12-05 | Canonical: yes
-> Scope: the web page administrators use to run product logs (#2043, step 8 of epic #2034) and the backend seams it stands on. Step 8.1 added the seams; step 8.3 the page with its Products and Names tabs; step 8.4 the Product types tab; step 8.5 the rules preview. The other tabs come in steps 8.6 and 8.7 (the plan is in the comments of issue #2043).
+> Owner: server | Last reviewed: 2026-12-06 | Canonical: yes
+> Scope: the web page administrators use to run product logs (#2043, step 8 of epic #2034) and the backend seams it stands on. Step 8.1 added the seams; step 8.3 the page with its Products and Names tabs; step 8.4 the Product types tab; step 8.5 the rules preview; step 8.6 the Store and Hosts tabs. The Deletion tab comes in step 8.7 (the plan is in the comments of issue #2043).
 
 ---
 
@@ -15,7 +15,7 @@ Product logs are administered through `ProductLogsAdministrationService` (`aicon
 
 Step 8.2 added the saved queries of a product type (`GET`/`PUT /api/v1/logProductTypes/{name}/queries`, `get_log_product_type_queries` / `set_log_product_type_queries`), on the same seam, with `expectedRevision`, the store's dry run and the journal of the log-based sensors; the log catalog gives them to readers. Their rules are in `aicontext/features/server/product-logs/feature.md` ("Saved queries").
 
-Step 8.3 added the page itself: one page with six tabs (Products, Names, Product types, Store, Hosts, Deletion). Step 8.4 made the Product types tab work; Store, Hosts and Deletion say they are coming.
+Step 8.3 added the page itself: one page with six tabs (Products, Names, Product types, Store, Hosts, Deletion). Step 8.4 made the Product types tab work and step 8.6 the Store and Hosts tabs; Deletion says it is coming.
 
 ### The Products tab
 
@@ -108,6 +108,25 @@ What the hosts would make of lines with a product type's rules, before they are 
 - **Drafts and revisions.** Every section is a whole-list draft with the revision it was read at, sent back as `expectedRevision`. A 409 shows "Changed by someone else" with the server's message and a Reload; the draft stays until the administrator reloads. The rules, the sources and the description share the type's revision: after one of them is saved, another dirty draft's base moves on only when the answer is exactly one revision after the base it was saved against. A 422 maps each key to the field that carries it; a type's rules write marks fields in both the Rules section and the type's masking. Picking a type advances a selection generation, as on the Products tab, and drops answers for the type picked before; switching with a dirty draft asks first.
 - **An editor is locked while its write is out.** A save (or Create, Set, Add, Delete) disables the fields and buttons of its editor (`aria-busy` on it) until the answer is applied, on both tabs (`whileSaving` in `dom.ts`): the answer replaces the draft, so an edit typed meanwhile would be lost, and a second click cannot send the write twice. Only the controls the lock disabled are enabled again; a control the page itself enables or disables meanwhile (the folder tenant of a product without a folder, Add of what is not kept in raw JSON) goes through `setEnabled` and ends as the page asked.
 
+### The Store tab (step 8.6)
+
+- Each storage class: its retention, its max disk (`HSM_LOGS_<CLASS>_MAX_DISK`, the bundled store only), the last disk sample of its instance and its lines per day.
+  - The disk sample is the one `LogStoreSensorsService` took for the class's sensors (stored, free and total bytes, read-only); the tab reads no disk itself. Before the first sample it says "not sampled yet"; an instance that did not answer shows its status only, never the store's message.
+  - The lines per day are `Store?hits=true` (`GET logs/store?hits=true`, `get_log_store` with `includeHits`): one query per tenant of the class, `stats by (_time:1d) count()`, over the retention plus a day (at most 400 days). The oldest day kept is the first day with a line. The tab shows the settings at once and the lines when they come.
+- **Volumes** are read only when the administrator asks: a window (1h, 24h, 7d) and **Load volumes**, which is `Volumes?window` (`GET logs/volumes`, `get_log_volumes`). Per class and tenant one query, `stats by (<name field>, application, log) count(), sum_len(_msg)`, largest first. Each name the store holds is linked to the product that reads it in that tenant (its names, or its own display name in its own tenant); a name no product reads says so. A filter narrows the rows by name, product, application and log.
+- Every store read of the tab goes through `LogStoreUsage`, a singleton:
+  - The server builds the LogsQL; the window is one of three values, so nothing the caller sends reaches the query.
+  - An answer is kept for 10 minutes. Callers asking for the same read meanwhile share one query. A class runs one of its reads at a time, so a burst of different windows queues instead of stampeding the store.
+  - A read has its own deadline (30 s), which a caller leaving does not cancel: the next caller gets its answer. A read past it answers `timeout`; a failed or timed-out read is not kept.
+  - At most 1000 rows per tenant (`truncated` when there were more). A failure names the tenant and the store's status, never the store's message (it can carry a query or an address).
+
+### The Hosts tab (step 8.6)
+
+- Every host that reports its log configuration, across products and platforms, one row each: host, product (a link to it on the Products tab), platform, the version it reports and the current one of its platform, its state, its problem, the sources its platform's configuration skips (with the reason) and when it last reported. It is `AllHosts` (`GET logs/hosts`, `list_log_hosts`).
+- The state: `current` (it applied the version composed now), `behind` (it applied another version, or one of no known platform), `notApplied` (it reported a version it did not apply), `unknown` (no version).
+- Filters by product, platform (`linux`, `windows`, `unknown`) and state, a page of 100 at a time with Previous and Next; the filters are in the address (`?tab=hosts&product=&platform=&state=`).
+- Only hosts that reported are listed: a product without reporting hosts has no row.
+
 ### Errors on the page
 
 - A 400 or 422 maps each `details` key to the elements of the card that carry the same `data-error-key` (`sources[0].include`, `name`, `tenant`, `productType`, `disabledTypeSourceIds`); they get `is-invalid` and the message under them. A key no field carries goes to the product's error summary.
@@ -128,6 +147,7 @@ What the hosts would make of lines with a product type's rules, before they are 
 - **A stale revision changes nothing.** The whole-list writes are a type's rules, sources, log-based sensors and saved queries, a product's sources, and the masking rules of all types. `ProductLogsService` compares `expectedRevision` with the stored revision under its lock. A difference is the 409 the type's rules already answered ("changed meanwhile … read it again"). Absent means no check.
   - The revisions are those the reads already return. A product's is the revision of its whole log model: a change of its type or names also makes a sources draft stale.
   - A product's sources also take `expectedTypeRevision`: its `disabledTypeSourceIds` name sources of its type, and a change of the type (its sources, rules or description) advances only the type's revision. `GET products/{id}/logs` returns `productTypeRevision` for the page to echo back. A product without a type refuses any value (409); absent means no check.
+- **The Store and Hosts reads change nothing and are bounded.** Volumes and lines per day are server-built queries, shared, cached for 10 minutes, one per class at a time, under a deadline and a row cap (`LogStoreUsage`); the hosts list is paged (at most 500 rows). An invalid `window`, `platform`, `state`, `offset` or `limit` is a 400 with that key.
 - **The store read never carries an address, a login, a user part or a secret.** `LogStoreDtoMapper` builds the answer field by field from `LogStoreOptions`; a target's addresses and logins have no field to land in. `deletionAvailable` is false until deletion by filter (step 8.7).
 
 ## API / Public Contracts
@@ -138,12 +158,15 @@ What the hosts would make of lines with a product type's rules, before they are 
 | `expectedRevision?` on `SetProductLogSourcesRequestDto`, `SetLogProductTypeSourcesRequestDto`, `SetLogMaskingRulesRequestDto` | `ProductLogsDtos.cs`; MCP `set_product_log_sources`, `set_log_product_type_sources`, `set_log_masking_rules` | Optional and additive; joins the existing ones on the type's rules and sensors |
 | `expectedTypeRevision?` on `SetProductLogSourcesRequestDto`; `productTypeRevision` on `ProductLogsDto` | `ProductLogsDtos.cs`; MCP `set_product_log_sources`, `get_product_logs` | Optional and additive: the type's revision the disabled ids were chosen against |
 | `GET` / `PUT /api/v1/logProductTypes/{name}/queries`, MCP `get_log_product_type_queries` / `set_log_product_type_queries` | `ProductLogsApiController`, `ProductLogsMcpTools`, `LogSavedQueriesDtos.cs` | Step 8.2: the type's saved queries, `{queries, expectedRevision?}`; 422 by item and for a query the store refuses, `unchecked` for those it could not check in time, 409 for a stale revision, 503/409 for an unreadable row |
-| `GET /api/v1/logs/store`, MCP `get_log_store` | `ProductLogsApiController.GetLogStore`, `ProductLogsMcpTools.GetLogStore`, `LogStoreDtos.cs` | Read rights. `{mode, readPath, defaultClass, classes[{name, retentionDays, maxDisk, nameField, streamFields, tenants[{tenant, streamFields}], deletionAvailable}]}` |
+| `GET /api/v1/logs/store`, MCP `get_log_store` | `ProductLogsApiController.GetLogStore`, `ProductLogsMcpTools.GetLogStore`, `LogStoreDtos.cs` | Read rights. `{mode, readPath, defaultClass, classes[{name, retentionDays, maxDisk, nameField, streamFields, tenants[{tenant, streamFields}], deletionAvailable, disk, hits?}]}`. Step 8.6: `disk` `{sampledAt, available, status, freeBytes, totalBytes, storedBytes, readOnly}` is the class's last sample (null before it); `?hits=true` (MCP `includeHits`) adds `hits` `{status, from, to, computedAt, oldestDay, totalLines, days[{day, lines}], failures}` |
+| `GET /api/v1/logs/volumes?window=1h\|24h\|7d`, MCP `get_log_volumes` | `ProductLogsApiController.GetLogVolumes`, `ProductLogsMcpTools.GetLogVolumes`, `LogStoreDtos.cs`, `LogStoreUsage` | Step 8.6. Read rights; `window` defaults to 24h, anything else is 400 (`window`). `{window, mode, classes[{name, status, from, to, computedAt, truncated, failures, volumes[{tenant, name, application, log, lines, bytes, productId, productName}]}]}`; `status` is `ok`, `off`, `partial`, `unavailable` or `timeout` |
+| `GET /api/v1/logs/hosts?productId=&platform=&state=&offset=&limit=`, MCP `list_log_hosts` | `ProductLogsApiController.GetLogHosts`, `ProductLogsMcpTools.ListLogHosts`, `LogHostsDtos.cs` | Step 8.6. Read rights; `limit` 1 to 500 (default 100). `{total, offset, limit, hosts[{productId, productName, host, platform, version, currentVersion, applied, state, configuration, problem, status, skippedSources[{sourceId, reason}], lastSeen}]}`; 503 when the server serves no host configuration |
 | `GET /ProductLogs?tab=&product=` | `ProductLogsController.Index`, `Views/ProductLogs/Index.cshtml`, `ProductLogsPageViewModel` | The page; `tab` is one of `products`, `names`, `types`, `store`, `hosts`, `deletion` (anything else opens `products`); `product` selects a root product (an unknown id selects nothing) |
 | Page reads (GET): `Products`, `Product?productId`, `Hosts?productId`, `ProductTypes`, `ProductType?name`, `FolderTenant?folderId`, `Names?orphaned`, `StoreNames` | `ProductLogsController` | Cookie and administrator; the DTOs of `/api/v1`. `Products` answers `ProductLogsListItemDto[]` `{productId, productName, folderId, folderName, productType, logsInUse, unreadable}` |
 | Page writes (POST, antiforgery): `SetProductType`, `AddLogName`, `RemoveLogName` (`{name, tenant}` in the body), `SetProductSources`, `SetFolderTenant`, `ReleaseOrphanedNames` | `ProductLogsController` | The request DTOs of `/api/v1` with the ids in the query |
 | `GET /ProductLogs?tab=types&type=&section=` | `ProductLogsController.Index`, `ProductLogsPageViewModel.TypeName`, `Section` | Step 8.4: `type` opens a type (only one of the types, compared exactly); `section` is one of `rules`, `sources`, `masking`, `sensors`, `queries` (anything else opens `rules`) |
 | Page reads of the types tab (GET): `Store`, `MaskingRules`, `ProductTypeSensors?name`, `ProductTypeQueries?name`, `ProductQueryLinks?productId`, `HostRules?productId` | `ProductLogsController` | The service's reads; `ProductQueryLinks` is page-only (`GetProductQueryLinks`, no REST route or MCP tool: readers have the log catalog). It answers `ProductQueryLinksDto` `{productId, productType, queries[{id, name, links[{class, tenant, query, scope, path}]}], unreadableRows?}`, built by `LogCatalogBuilder` as the catalog gives the product's readers; `path` is `LogsUiLinks.Build` (`/logs/<class>/select/vmui/#/?query=…`, the last hour), null for a store other than the bundled one |
+| `GET /ProductLogs?tab=hosts&product=&platform=&state=`; page reads (GET) `Store?hits`, `Volumes?window`, `AllHosts?productId&platform&state&offset&limit` | `ProductLogsController`, `ProductLogsPageViewModel.HostPlatform`, `HostState` | Step 8.6: the filters of the Hosts tab (a value the list does not know is dropped); the reads are the service's, with the REST 400 keys |
 | `POST /api/v1/logProductTypes/{name}/rules/preview`, MCP `preview_log_product_type_rules`, page `PreviewProductTypeRules?name` (POST, antiforgery) | `ProductLogsApiController`, `ProductLogsMcpTools`, `ProductLogsController`, `LogRulesPreviewDtos.cs` | Step 8.5. Request `{rules?, lines?, fromStore}`. Answer `{engine, approximate, productType, source, lines[{application, log, product, host, message, fields, rules[{kind, scope, id, count}], ruleFailed, maskingFailed, dropped, class, redactions, notes}], ruleProblems[{kind, scope, id, problem}], notPreviewed, deadlinePassed, store{status, windowHours, skipped, failures}}`. 400 for a refused request or draft, 404 for an unknown type, 413 (`payload_too_large`) for a body over `MaxPreviewBodyBytes` before it is bound, 503 for an unreadable row |
 | Page writes of the types tab (POST, antiforgery): `CreateProductType`, `UpdateProductType?name`, `DeleteProductType?name`, `SetProductTypeSources?name`, `SetProductTypeRules?name`, `SetMaskingRules`, `SetProductTypeSensors?name`, `SetProductTypeQueries?name` | `ProductLogsController` | The request DTOs of `/api/v1`; the same 422 keys and 409 as REST. `CreateProductType` answers 200 with the type (REST: 201), `DeleteProductType` 200 with it (REST: 204) |
 
@@ -163,13 +186,15 @@ The fields of `logs/store`:
 |---|---|
 | `src/server/HSMServer/Model/ManagementApi/ProductLogs/ProductLogsAccess.cs` | The access seam and its two implementations |
 | `src/server/HSMServer/Model/ManagementApi/ProductLogs/ProductLogsAdministrationService.cs` | Takes the seam on every method; `GetStore` |
-| `src/server/HSMServer/Model/ManagementApi/ProductLogs/LogStoreDtos.cs` | The store's wire shape and its mapper |
+| `src/server/HSMServer/Model/ManagementApi/ProductLogs/LogStoreDtos.cs` | The store's wire shape and its mapper; the disk, hits and volumes shapes (step 8.6) |
+| `src/server/HSMServer.Core/LogStore/LogStoreUsage.cs` | Step 8.6: the last disk sample per class, and the store reads of the Store tab (lines per day, volumes): their queries, cache, single flight, gate per class, deadline and row cap |
+| `src/server/HSMServer/Model/ManagementApi/ProductLogs/LogHostsDtos.cs` | Step 8.6: the hosts list of all products |
 | `src/server/HSMServer.Core/ProductLogs/ProductLogsService.cs` | The revision checks of the whole-list writes |
 | `src/server/HSMServer/ServerConfiguration/Sections/LogStoreConfig.cs` | `MaxDiskVariable`, the disk cap read for display |
 | `src/server/HSMServer/Controllers/ProductLogsController.cs` | The page and its JSON actions |
 | `src/server/HSMServer/Model/ProductLogsPage/ProductLogsPageViewModel.cs` | The tab, the selected product and the initial JSON |
-| `src/server/HSMServer/Views/ProductLogs/Index.cshtml` | The tab shell, the Products and Names panes, the placeholders |
-| `src/server/HSMServer/wwwroot/src/ts/product-logs/` | `api.ts` (fetch, antiforgery header, envelope), `dom.ts` (text-only helpers, the `/logs/` link check), `errors.ts` (422 keys to fields, banners), `fields.ts` (labelled fields with their 422 keys; whole numbers only), `lists.ts`, `sources.ts` (the source cards of both tabs), `masking.ts`, `rules.ts`, `sensors.ts` (sensors, saved queries and their links), `products.ts`, `names.ts`, `types.ts` (the Product types tab), `index.ts` (tabs, deep links); imported by `wwwroot/src/index.js` |
+| `src/server/HSMServer/Views/ProductLogs/Index.cshtml` | The tab shell, the panes (Store and Hosts since step 8.6; the Hosts tab's ids are `plAllHosts*`, as `plHosts*` are the Products tab's), the Deletion placeholder |
+| `src/server/HSMServer/wwwroot/src/ts/product-logs/` | `api.ts` (fetch, antiforgery header, envelope), `dom.ts` (text-only helpers, the `/logs/` link check), `errors.ts` (422 keys to fields, banners), `fields.ts` (labelled fields with their 422 keys; whole numbers only), `lists.ts`, `sources.ts` (the source cards of both tabs), `masking.ts`, `rules.ts`, `sensors.ts` (sensors, saved queries and their links), `products.ts`, `names.ts`, `types.ts` (the Product types tab), `store.ts` and `hosts.ts` (step 8.6), `index.ts` (tabs, deep links); imported by `wwwroot/src/index.js` |
 | `src/server/HSMServer/Model/ManagementApi/ProductLogs/LogSavedQueriesDtos.cs` | `ProductQueryLinksDto` and the page's link mapping (`ToPageLink`) |
 | `src/server/HSMServer.Core/ProductLogs/Preview/LogRulePreview.cs`, `RustRegex.cs`, `VrlValues.cs`, `VrlTimestampParser.cs` | The preview's engine: the generated VRL mirrored in .NET, the Rust-to-.NET pattern translation, VRL values (JSON encoding, conversions, key-value), chrono's timestamp parsing |
 | `src/server/HSMServer.Core/ProductLogs/Preview/LogPreviewStoreReader.cs` | The bounded read of recent lines for a preview |
@@ -203,13 +228,16 @@ The matrix is in `tests.md` next to this file. In `src/tests/HSMServer.Core.Test
   - The saved queries of a type (step 8.2) are in both authorization tables and take the seam; their own tests are listed in `aicontext/features/server/product-logs/tests.md`.
 - `LogStore/LogStoreConfigTests.cs`: the disk cap.
 - `Swagger/ManagementApiSwaggerTests.cs`: the status codes of `logs/store` and of the saved queries.
-- `Mcp/HsmMcpServerRegistrationTests.cs`, `Mcp/HsmMcpWireTests.cs`: the tool count (79) and names; the SDK logs no tool argument under the server's Trace level.
+- `Mcp/HsmMcpServerRegistrationTests.cs`, `Mcp/HsmMcpWireTests.cs`: the tool count (81) and names; the SDK logs no tool argument under the server's Trace level.
+- `LogStore/LogStoreUsageTests.cs`, `Controllers/ProductLogsApiControllerTests.StoreHosts.cs`, `LogStore/LogStoreSensorsTests.cs`: the Store and Hosts tabs' backend (step 8.6, see `tests.md`).
 - `Controllers/ProductLogsApiControllerTests.Preview.cs`, `ProductLogs/LogRulePreviewParityTests.cs`, `ProductLogs/RustRegexTests.cs`: the rules preview (see `tests.md`).
 - `Controllers/ProductLogsControllerTests.cs` and `Views/EncodedOutputViewTests.cs`: the page, its Product types tab included (see `tests.md`).
 
 ## Known Issues / Limitations
 
-- The Store, Hosts and Deletion tabs are placeholders: volumes and hosts across products (8.6) and deletion by filter (8.7) are later steps.
+- The Deletion tab is a placeholder: deletion by filter is step 8.7.
+- The Store tab's volumes and lines per day are kept for 10 minutes: a line written meanwhile shows after that. The disk sample is as old as the store sensors' last period.
+- The hosts list is built from each product's host states in memory on every read, then filtered and paged; it is not indexed.
 - The rules preview is an approximation of Vector (decision 14: no Vector in the server). Besides the refused constructs above, the known differences are:
   - .NET matches UTF-16 code units, so a pattern that counts characters outside the Basic Multilingual Plane may differ.
   - Unicode classes and case folding follow .NET's tables.

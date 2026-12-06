@@ -45,14 +45,16 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         private readonly LogStoreOptions _storeOptions;
         private readonly ILogQueryAddresses _queryAddresses;
         private readonly LogPreviewStoreReader _previewReader;
+        private readonly LogStoreUsage _usage;
 
 
         public ProductLogsAdministrationService(ProductLogsService model, ProductLogsStoreNames storeNames, ILogStoreSettings store,
             ILogStoreNameSource storeSource, IFolderManager folders, IApiTokenAuthorizationService authorization, IUserManager users,
             HostLogConfigurationService hosts = null, LogSensorDryRun dryRun = null, LogSensorScheduler scheduler = null,
             LogStoreOptions storeOptions = null, ILogQueryAddresses queryAddresses = null, LogPreviewStoreReader previewReader = null,
-            TimeSpan? previewDeadline = null)
+            TimeSpan? previewDeadline = null, LogStoreUsage usage = null)
         {
+            _usage = usage;
             _previewDeadline = previewDeadline ?? PreviewDeadline;
             _storeOptions = storeOptions ?? LogStoreOptions.Off;
             _queryAddresses = queryAddresses ?? new StoreQueryAddresses(_storeOptions);
@@ -190,7 +192,173 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         /// cap, tenants, name and stream fields. Never an address, a login or a secret.
         /// </summary>
         public ManagementReadResult<LogStoreDto> GetStore(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
-            Read(caller, access, () => ManagementReadResult<LogStoreDto>.Ok(LogStoreDtoMapper.ToDto(_storeOptions, _queryAddresses.ReadPath)));
+            Read(caller, access, () => ManagementReadResult<LogStoreDto>.Ok(LogStoreDtoMapper.ToDto(_storeOptions, _queryAddresses.ReadPath, DiskOf)));
+
+        /// <summary>
+        /// <see cref="GetStore"/>, and with includeHits each class's lines per day and the oldest day it keeps (the Store tab,
+        /// #2043 step 8.6): read from the store with the class's read login, kept for 10 minutes, one query of a class at a
+        /// time (<see cref="LogStoreUsage"/>). A class the store did not answer for says so by its status alone.
+        /// </summary>
+        public async Task<ManagementReadResult<LogStoreDto>> GetStoreAsync(bool includeHits, ClaimsPrincipal caller, CancellationToken token,
+            IProductLogsAccess access = null)
+        {
+            if (!AccessOf(caller, access).CanRead)
+                return ManagementReadResult<LogStoreDto>.Fail(ManagementReadOutcome.Forbidden, message: NotAdminMessage);
+
+            Dictionary<string, LogStoreClassHits> hits = null;
+
+            if (includeHits && _usage is not null)
+                hits = (await Task.WhenAll(_storeOptions.Classes.Select(name => _usage.GetHitsAsync(name, token))))
+                    .ToDictionary(h => h.ClassName, StringComparer.Ordinal);
+
+            return ManagementReadResult<LogStoreDto>.Ok(LogStoreDtoMapper.ToDto(_storeOptions, _queryAddresses.ReadPath, DiskOf, hits));
+        }
+
+        private LogStoreDiskSample DiskOf(string className) => _usage?.DiskOf(className);
+
+        /// <summary>
+        /// The volumes of the store over a window (D5: only when an administrator asks): per class, the lines and bytes of the
+        /// message per log name, application and log, largest first, and the product each name belongs to. The queries are
+        /// the server's own; nothing of the request but the window's choice reaches them. Kept for 10 minutes per class and
+        /// window, one query of a class at a time, each read within its deadline (<see cref="LogStoreUsage"/>).
+        /// </summary>
+        public async Task<ManagementReadResult<LogVolumesDto>> GetVolumesAsync(string window, ClaimsPrincipal caller, CancellationToken token,
+            IProductLogsAccess access = null)
+        {
+            if (!AccessOf(caller, access).CanRead)
+                return ManagementReadResult<LogVolumesDto>.Fail(ManagementReadOutcome.Forbidden, message: NotAdminMessage);
+
+            if (!LogStoreUsage.TryParseWindow(string.IsNullOrEmpty(window) ? "24h" : window, out var length))
+                return ManagementReadResult<LogVolumesDto>.Fail(ManagementReadOutcome.ValidationFailed,
+                    new Dictionary<string, string[]> { ["window"] = ["One of 1h, 24h, 7d."] });
+
+            var classes = _usage is null || !_storeOptions.IsOn
+                ? []
+                : await Task.WhenAll(_storeOptions.Classes.Select(name => _usage.GetVolumesAsync(name, length, token)));
+
+            var products = _model.ProductsOfStoreNames(classes.SelectMany(c => c.Volumes).Select(v => (v.Tenant, v.Name)));
+
+            return ManagementReadResult<LogVolumesDto>.Ok(new LogVolumesDto
+            {
+                Window = LogStoreUsage.NameOf(length),
+                Mode = LogStoreDtoMapper.ModeOf(_storeOptions),
+                Classes = [.. classes.Select(c => new LogClassVolumesDto
+                {
+                    Name = c.ClassName,
+                    Status = LogStoreDtoMapper.StatusOf(c.Status),
+                    From = c.FromUtc,
+                    To = c.ToUtc,
+                    ComputedAt = c.ComputedAt,
+                    Truncated = c.Truncated,
+                    Failures = c.Failures,
+                    Volumes = [.. c.Volumes.Select(v =>
+                    {
+                        var product = products.TryGetValue((v.Tenant, v.Name), out var found) ? found : ((Guid, string)?)null;
+
+                        return new LogVolumeDto
+                        {
+                            Tenant = v.Tenant.ToString(),
+                            Name = v.Name,
+                            Application = v.Application,
+                            Log = v.Log,
+                            Lines = v.Lines,
+                            Bytes = v.Bytes,
+                            ProductId = product?.Item1,
+                            ProductName = product?.Item2,
+                        };
+                    })],
+                })],
+            });
+        }
+
+
+        // === Hosts of all products (#2043, step 8.6, D6) ===
+
+        public const int MaxHostsPage = 500;
+
+        public const int DefaultHostsPage = 100;
+
+        // The values of ?state= and ?platform= of the hosts list.
+        public static readonly IReadOnlyList<string> HostStates = ["current", "behind", "notApplied", "unknown"];
+
+        public static readonly IReadOnlyList<string> HostPlatformFilters = ["linux", "windows", "unknown"];
+
+        /// <summary>
+        /// Every product's hosts that report their host configuration, in one list ordered by product and host: the version
+        /// each reports against the one composed now for its platform, whether it applied it and why not, the sources its
+        /// platform's configuration leaves out, and when it last reported. Filtered by product, platform (unknown: the host's
+        /// version is no platform's) and state, and paged (at most <see cref="MaxHostsPage"/> rows); Total counts the rows the
+        /// filters match.
+        /// </summary>
+        public ManagementReadResult<LogHostsListDto> GetLogHosts(Guid? productId, string platform, string state, int? offset, int? limit,
+            ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () =>
+            {
+                var errors = new Dictionary<string, string[]>();
+
+                if (!string.IsNullOrEmpty(platform) && !HostPlatformFilters.Contains(platform, StringComparer.Ordinal))
+                    errors["platform"] = [$"One of {string.Join(", ", HostPlatformFilters)}."];
+
+                if (!string.IsNullOrEmpty(state) && !HostStates.Contains(state, StringComparer.Ordinal))
+                    errors["state"] = [$"One of {string.Join(", ", HostStates)}."];
+
+                if (offset is < 0)
+                    errors["offset"] = ["Zero or more."];
+
+                if (limit is < 1 or > MaxHostsPage)
+                    errors["limit"] = [$"From 1 to {MaxHostsPage}."];
+
+                if (errors.Count > 0)
+                    return ManagementReadResult<LogHostsListDto>.Fail(ManagementReadOutcome.ValidationFailed, errors);
+
+                if (_hosts is null)
+                    return ManagementReadResult<LogHostsListDto>.Fail(ManagementReadOutcome.Unavailable, message: "The host configuration is not served by this server.");
+
+                var rows = new List<LogHostsListItemDto>();
+
+                foreach (var product in _model.GetProducts().Where(p => productId is null || p.ProductId == productId))
+                {
+                    var states = _hosts.GetStates(product.ProductId);
+
+                    foreach (var host in states.Hosts)
+                    {
+                        var composition = host.Platform is { } hostPlatform && states.Compositions.TryGetValue(hostPlatform, out var found) ? found : null;
+                        var current = host.Version is not null && composition?.Version == host.Version;
+
+                        rows.Add(new LogHostsListItemDto
+                        {
+                            ProductId = product.ProductId,
+                            ProductName = product.ProductName,
+                            Host = host.Host,
+                            Platform = host.Platform?.Name(),
+                            Version = host.Version,
+                            CurrentVersion = composition?.Version,
+                            Applied = host.Applied,
+                            State = host.Version is null ? "unknown" : !host.Applied ? "notApplied" : current ? "current" : "behind",
+                            Configuration = composition is null ? null : ProductLogsDtoMapper.CompositionStates[composition.Outcome],
+                            Problem = host.Problem,
+                            Status = host.Status.ToString(),
+                            SkippedSources = composition is null ? [] : [.. composition.Sources.Where(s => s.Skipped is not null)
+                                .Select(s => new LogHostSkippedSourceDto { SourceId = s.SourceId, Reason = s.Skipped })],
+                            LastSeen = host.At,
+                        });
+                    }
+                }
+
+                var matched = rows.Where(r => string.IsNullOrEmpty(platform) || (r.Platform ?? "unknown") == platform)
+                                  .Where(r => string.IsNullOrEmpty(state) || r.State == state)
+                                  .ToList();
+                var skip = offset ?? 0;
+                var take = limit ?? DefaultHostsPage;
+
+                return ManagementReadResult<LogHostsListDto>.Ok(new LogHostsListDto
+                {
+                    Total = matched.Count,
+                    Offset = skip,
+                    Limit = take,
+                    Hosts = [.. matched.Skip(skip).Take(take)],
+                });
+            });
 
 
         // === Product types ===

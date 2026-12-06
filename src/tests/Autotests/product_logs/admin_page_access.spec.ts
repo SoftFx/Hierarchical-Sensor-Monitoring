@@ -14,10 +14,10 @@ test.describe('Product logs page: access', () => {
     await expect(page.locator('#pl-tab-products')).toHaveClass(/active/);
     await expect(page.locator('#plProductSelect')).toBeVisible();
 
-    // The tabs of later steps are there and say so.
-    await page.locator('#pl-tab-store').click();
-    await expect(page.locator('#pl-pane-store')).toContainText('coming');
-    await expect(page).toHaveURL(/tab=store/);
+    // The tab of a later step is there and says so.
+    await page.locator('#pl-tab-deletion').click();
+    await expect(page.locator('#pl-pane-deletion')).toContainText('coming');
+    await expect(page).toHaveURL(/tab=deletion/);
   });
 
   test('?tab=names opens the Names tab', async ({ adminPage: page }) => {

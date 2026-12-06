@@ -434,6 +434,8 @@ namespace HSMServer.Core.Tests.Swagger
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetStoreLogNames))] = [401, 403, 500],
             // The store as the server is set up for it (#2043).
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogStore))] = [401, 403, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogVolumes))] = [400, 401, 403, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogHosts))] = [400, 401, 403, 500, 503],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogMaskingRules))] = [401, 403, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogMaskingRules))] = [400, 401, 403, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogProductTypes))] = [401, 403, 500],

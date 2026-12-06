@@ -677,7 +677,7 @@ namespace HSMServer.Core.Tests.Controllers
         [Fact]
         public void TheStore_WhileNoneIsConfigured_IsOff()
         {
-            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller().GetLogStore()));
+            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller().GetLogStore().GetAwaiter().GetResult()));
 
             Assert.Equal(("off", "off", (string)null), (store.Mode, store.ReadPath, store.DefaultClass));
             Assert.Empty(store.Classes);
@@ -688,7 +688,7 @@ namespace HSMServer.Core.Tests.Controllers
         {
             var options = BundledStoreOptions();
 
-            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller(storeOptions: options, addresses: new LogGateQueryAddresses(options)).GetLogStore()));
+            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller(storeOptions: options, addresses: new LogGateQueryAddresses(options)).GetLogStore().GetAwaiter().GetResult()));
 
             Assert.Equal(("bundled", "gate", "short"), (store.Mode, store.ReadPath, store.DefaultClass));
             Assert.Equal(["short", "long"], store.Classes.Select(c => c.Name));
@@ -708,7 +708,7 @@ namespace HSMServer.Core.Tests.Controllers
         {
             var options = ExistingOptions();
 
-            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller(storeOptions: options, addresses: new StoreQueryAddresses(options)).GetLogStore()));
+            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller(storeOptions: options, addresses: new StoreQueryAddresses(options)).GetLogStore().GetAwaiter().GetResult()));
 
             Assert.Equal(("existing", "store", "short"), (store.Mode, store.ReadPath, store.DefaultClass));
 
@@ -727,11 +727,11 @@ namespace HSMServer.Core.Tests.Controllers
             var options = BundledStoreOptions();
             var tools = new ProductLogsMcpTools(Service(storeOptions: options, addresses: new LogGateQueryAddresses(options)), HttpOf(_caller));
 
-            Assert.Equal(System.Text.Json.JsonSerializer.Serialize(BodyOf(Controller(storeOptions: options, addresses: new LogGateQueryAddresses(options)).GetLogStore())),
-                System.Text.Json.JsonSerializer.Serialize(tools.GetLogStore()));
+            Assert.Equal(System.Text.Json.JsonSerializer.Serialize(BodyOf(Controller(storeOptions: options, addresses: new LogGateQueryAddresses(options)).GetLogStore().GetAwaiter().GetResult())),
+                System.Text.Json.JsonSerializer.Serialize(tools.GetLogStore().GetAwaiter().GetResult()));
 
             Admit(read: false, write: false);
-            Assert.Throws<McpException>(() => tools.GetLogStore());
+            Assert.Throws<McpException>(() => tools.GetLogStore().GetAwaiter().GetResult());
         }
 
         private static void AssertNoAddressLoginOrSecret(LogStoreDto store, LogStoreOptions options)
@@ -1382,7 +1382,9 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.GetProductLogSensors), false, c => c.GetProductLogSensors(product)),
             new(nameof(ProductLogsApiController.GetLogNames), false, c => c.GetLogNames()),
             new(nameof(ProductLogsApiController.GetStoreLogNames), false, c => c.GetStoreLogNames()),
-            new(nameof(ProductLogsApiController.GetLogStore), false, c => c.GetLogStore()),
+            new(nameof(ProductLogsApiController.GetLogStore), false, c => c.GetLogStore(hits: true).GetAwaiter().GetResult()),
+            new(nameof(ProductLogsApiController.GetLogVolumes), false, c => c.GetLogVolumes("7d").GetAwaiter().GetResult()),
+            new(nameof(ProductLogsApiController.GetLogHosts), false, c => c.GetLogHosts(product, "linux", "current", 0, 10)),
             new(nameof(ProductLogsApiController.GetLogMaskingRules), false, c => c.GetLogMaskingRules()),
             new(nameof(ProductLogsApiController.GetLogProductTypes), false, c => c.GetLogProductTypes()),
             new(nameof(ProductLogsApiController.GetLogProductType), false, c => c.GetLogProductType(type)),
@@ -1430,6 +1432,9 @@ namespace HSMServer.Core.Tests.Controllers
                 new(nameof(ProductLogsAdministrationService.GetLogNames), false, () => service.GetLogNames(false, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetStoreNames), false, () => service.GetStoreNames(caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetStore), false, () => service.GetStore(caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetStoreAsync), false, () => service.GetStoreAsync(true, caller, default, access).GetAwaiter().GetResult().ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetVolumesAsync), false, () => service.GetVolumesAsync("1h", caller, default, access).GetAwaiter().GetResult().ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.GetLogHosts), false, () => service.GetLogHosts(null, null, null, null, null, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetMaskingRules), false, () => service.GetMaskingRules(caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductTypes), false, () => service.GetProductTypes(caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductType), false, () => service.GetProductType(type, caller, access).ToActionResult()),
@@ -1493,19 +1498,19 @@ namespace HSMServer.Core.Tests.Controllers
         private ProductLogsAdministrationService Service(ProductLogsService model = null, HostLogConfigurationService hosts = null,
             HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null,
             LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null, HSMServer.Core.ProductLogs.Preview.LogPreviewStoreReader previewReader = null,
-            TimeSpan? previewDeadline = null)
+            TimeSpan? previewDeadline = null, LogStoreUsage usage = null)
         {
             var store = new UnconfiguredLogStore();
 
             return new ProductLogsAdministrationService(model ?? _model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object,
-                hosts ?? _hosts, dryRun, scheduler, storeOptions, addresses, previewReader, previewDeadline);
+                hosts ?? _hosts, dryRun, scheduler, storeOptions, addresses, previewReader, previewDeadline, usage);
         }
 
         private ProductLogsApiController Controller(ProductLogsService model = null, HostLogConfigurationService hosts = null,
             HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null,
             LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null, HSMServer.Core.ProductLogs.Preview.LogPreviewStoreReader previewReader = null,
-            TimeSpan? previewDeadline = null) =>
-            new(Service(model, hosts, dryRun, scheduler, storeOptions, addresses, previewReader, previewDeadline))
+            TimeSpan? previewDeadline = null, LogStoreUsage usage = null) =>
+            new(Service(model, hosts, dryRun, scheduler, storeOptions, addresses, previewReader, previewDeadline, usage))
             {
                 ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } },
             };
