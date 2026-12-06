@@ -1,7 +1,7 @@
 # Feature: Product logs: the administration page
 
 > Owner: server | Last reviewed: 2026-12-05 | Canonical: yes
-> Scope: the web page administrators use to run product logs (#2043, step 8 of epic #2034) and the backend seams it stands on. Step 8.1 added the seams; step 8.3 the page with its Products and Names tabs; step 8.4 the Product types tab. The other tabs come in steps 8.5 to 8.7 (the plan is in the comments of issue #2043).
+> Scope: the web page administrators use to run product logs (#2043, step 8 of epic #2034) and the backend seams it stands on. Step 8.1 added the seams; step 8.3 the page with its Products and Names tabs; step 8.4 the Product types tab; step 8.5 the rules preview. The other tabs come in steps 8.6 and 8.7 (the plan is in the comments of issue #2043).
 
 ---
 
@@ -31,6 +31,63 @@ Step 8.3 added the page itself: one page with six tabs (Products, Names, Product
 - **Hosts** (`logs/hosts`): one row per platform (linux, windows) with its configuration's state (and the reason when it is not composed), version, files and the sources it skipped with why; then each host with its platform, its version (current for its platform or not), whether it applied it, its problem and the state of each of its sources. A 503 (no host configuration served) shows as a banner in the card.
 
 - **One product at a time.** Picking a product clears the panel until the new one is read, and advances a selection generation. Every async step (the product, its type, its folder tenant, its hosts, and the answer of each write) captures the generation before it awaits and drops its answer when it changed, so a slow answer for the product picked before never lands on the one picked after, and a save always goes to the product on the page. Two answers for the same product apply in revision order. The product list and the Names tab drop a load that a newer one overtook.
+
+### The rules preview (step 8.5)
+
+What the hosts would make of lines with a product type's rules, before they are saved: the Preview card of the rules section, `POST /api/v1/logProductTypes/{name}/rules/preview` and the MCP tool `preview_log_product_type_rules`, all on `ProductLogsAdministrationService.PreviewProductTypeRulesAsync`.
+
+- **Input.** `rules` is the draft in the shape of `PUT .../rules` (`expectedRevision` ignored; null previews the saved rules). Exactly one of `lines` (at most 50, each `message` at most 32 KB in UTF-8, `application` and `log` at most 1024 characters) and `fromStore: true`. A refused request is 400 with field keys (`lines`, `lines[i].message`, and the keys a save of the draft would answer); its messages name the limit, never the line.
+- **The rules that run** (`ProductLogsService.GetPreviewRules`): the masking of all types and the type's saved masking always, then the draft's masking rules that are not among the saved ones (scope `draft`). A draft can add masking but never take the masking in force away from what the preview shows. The draft's parsing rules, class routes and default class replace the saved ones. The draft is checked as a save checks it. An unreadable type row or masking row is a 503, since a preview without them could show what they mask.
+- **From the store** (`LogPreviewStoreReader`, ADR-0026 point 4 as amended by D1):
+  - It reads the names of the type's products (`GetReadableNames`), and per tenant every class with its read login.
+  - It sends one query per class and name chunk. A query covers the last 24 hours, newest first, `limit 50`, and asks only for `_time`, `_msg`, application, log, host and the name field.
+  - Each query must answer within 5 s. A preview sends at most 16 queries, all within 10 s.
+  - The name chunks are built one at a time, so none is built past the cap. The classes the cap or the deadline cuts are one `failures` entry with their count, such as `2 class(es) not read in full (at most 16 queries per preview)`, never one entry per chunk.
+  - It keeps the newest 50 rows of all answers. A line over 32 KB is left out and counted.
+  - `store.status` is one of:
+    - `ok`;
+    - `off`: no store;
+    - `noNames`: no product of the type has names;
+    - `partial`;
+    - `unavailable`.
+  - A class that did not answer is listed by its status only, never by the store's message, which may quote what it read.
+  - A store line is already masked by the rules in force when it was written. It can show what a draft adds, not what a new masking rule would have caught at the time.
+- **The engine** (`LogRulePreview`, D2) is a .NET twin of `LogVrlGenerator`, step by step, in the host's order:
+  1. The masking. A failure fails the line closed with the marker, as the host does.
+  2. The preview's own credentials check (`CredentialPatterns`). What still looks like a credential is redacted and counted in `redactions`. The host does not run this check.
+  3. The parsing, on the masked text.
+  4. The restamp.
+  5. The class routes.
+  - **Patterns.** `RustRegex` translates them: `(?P<` becomes `(?<`, `$` becomes `\z` outside multi-line mode, and POSIX classes and flags are mapped. They run with `RegexOptions.NonBacktracking` and a 250 ms timeout.
+  - **Time.** A pattern past its timeout is noted on the line (a masking rule fails the line closed, a step fails its rule, a glob is no match). At the third on one line (`MaxTimeoutsPerLine`), the rest of the line's rules are not run and it is shown as its masking failed. The whole preview's 20 s deadline is the engine's budget: it is checked before every masking rule, parsing rule, step, glob, class route and JSON string the masking decodes, so a line costs at most one pattern's timeout past it.
+  - **Refused constructs.** A construct the two engines would read differently is refused and listed in `ruleProblems` with the rule's kind, scope and id. These are `(?x)`, `(?U)`, `\Z`, `\<`, nested or set-operation classes, an astral code point, and `.` or a negated class under `(?-u)` (which Vector refuses). A masking rule with a problem fails its lines closed; a parsing rule with one is marked failed.
+  - The answer says `engine: "dotnet", approximate: true`.
+  - Every rule whose application and log match a line runs, in order. The page's text said "the first rule" before; the generated VRL never did that.
+- **The answer**, per line:
+  - `message`: masked, never the line as sent;
+  - `fields`: what the rules produced;
+  - `rules[{kind, scope, id, count}]`;
+  - `ruleFailed`, `maskingFailed`, `dropped`, `class`, `redactions`, `notes`.
+
+  Besides the lines, `notPreviewed` counts the lines left when the whole preview's 20 s deadline passed (the line it cut among them), and `deadlinePassed` says it passed. The lines answered are those done before it.
+- **The body is bounded before it is bound.** `[BoundedBody(MaxPreviewBodyBytes)]` on the REST and page actions refuses a larger body with 413 `payload_too_large`, and the action never runs. A Content-Length over it is refused at once; a chunked body is read into memory up to it. The bound is 14,717,440 bytes (about 14 MiB, against Kestrel's 50 MiB):
+  - 50 lines of at most 209,152 bytes of JSON each: a message byte takes at most 6 (a control character written as `\u0001`), a UTF-16 unit of the application or log at most 6, and 256 bytes of keys;
+  - 4 MiB for the draft. A draft the preview accepts passes a save's checks, so its host's transforms are at most 256 KiB (`MaxHostRulesBytes`) and hold the values it carries; the per-field limits alone bound nothing useful (200 rules of 50 steps with 2000-character patterns are over 100 MB);
+  - 64 KiB for the rest.
+
+  The MCP tool is not covered: `/mcp` carries every tool's JSON-RPC body under Kestrel's limit.
+- **Nothing is kept.**
+  - Administrators only. It is a read, so a read-only administrator token may preview.
+  - `Cache-Control: no-store`: both controllers carry `[ResponseCache(NoStore = true)]`.
+  - Journaled as a read: `Rules preview`, with `N line(s) pasted` or `from the store`, never a line.
+  - No line is logged at any level.
+  - The request and answer types are classes whose `ToString` names the type and counts only, because MVC writes action arguments at Trace.
+  - `AddHsmMcpServer` floors the `ModelContextProtocol` log categories at Information (`McpLogFloor`). Below it the SDK writes whole JSON-RPC messages, tool arguments included, through its "...Sensitive" log variants (a wire test shows it). The floor is not a logging filter: it wraps the application's `ILoggerFactory`, so an SDK logger is never enabled below Information, and no configuration (a more specific category, a provider's own level) turns it back on.
+- **The page.** The Preview card under "What is not kept" works as follows:
+  - It takes pasted lines (one per row, with one application and log for all of them) or "Recent lines from the store".
+  - It sends the draft on the page, saved or not. When the JSON editor is open, it sends the editor's text.
+  - It locks the rules editor while the request is out (`whileSaving`).
+  - The results are text only: each line's message and fields in `<pre>` through `textContent`, the fired rules, and badges for not kept, class, masking failed, rule failed and redactions. Rule problems appear in a warning.
 
 ### The Names tab
 
@@ -87,6 +144,7 @@ Step 8.3 added the page itself: one page with six tabs (Products, Names, Product
 | Page writes (POST, antiforgery): `SetProductType`, `AddLogName`, `RemoveLogName` (`{name, tenant}` in the body), `SetProductSources`, `SetFolderTenant`, `ReleaseOrphanedNames` | `ProductLogsController` | The request DTOs of `/api/v1` with the ids in the query |
 | `GET /ProductLogs?tab=types&type=&section=` | `ProductLogsController.Index`, `ProductLogsPageViewModel.TypeName`, `Section` | Step 8.4: `type` opens a type (only one of the types, compared exactly); `section` is one of `rules`, `sources`, `masking`, `sensors`, `queries` (anything else opens `rules`) |
 | Page reads of the types tab (GET): `Store`, `MaskingRules`, `ProductTypeSensors?name`, `ProductTypeQueries?name`, `ProductQueryLinks?productId`, `HostRules?productId` | `ProductLogsController` | The service's reads; `ProductQueryLinks` is page-only (`GetProductQueryLinks`, no REST route or MCP tool: readers have the log catalog). It answers `ProductQueryLinksDto` `{productId, productType, queries[{id, name, links[{class, tenant, query, scope, path}]}], unreadableRows?}`, built by `LogCatalogBuilder` as the catalog gives the product's readers; `path` is `LogsUiLinks.Build` (`/logs/<class>/select/vmui/#/?query=…`, the last hour), null for a store other than the bundled one |
+| `POST /api/v1/logProductTypes/{name}/rules/preview`, MCP `preview_log_product_type_rules`, page `PreviewProductTypeRules?name` (POST, antiforgery) | `ProductLogsApiController`, `ProductLogsMcpTools`, `ProductLogsController`, `LogRulesPreviewDtos.cs` | Step 8.5. Request `{rules?, lines?, fromStore}`. Answer `{engine, approximate, productType, source, lines[{application, log, product, host, message, fields, rules[{kind, scope, id, count}], ruleFailed, maskingFailed, dropped, class, redactions, notes}], ruleProblems[{kind, scope, id, problem}], notPreviewed, deadlinePassed, store{status, windowHours, skipped, failures}}`. 400 for a refused request or draft, 404 for an unknown type, 413 (`payload_too_large`) for a body over `MaxPreviewBodyBytes` before it is bound, 503 for an unreadable row |
 | Page writes of the types tab (POST, antiforgery): `CreateProductType`, `UpdateProductType?name`, `DeleteProductType?name`, `SetProductTypeSources?name`, `SetProductTypeRules?name`, `SetMaskingRules`, `SetProductTypeSensors?name`, `SetProductTypeQueries?name` | `ProductLogsController` | The request DTOs of `/api/v1`; the same 422 keys and 409 as REST. `CreateProductType` answers 200 with the type (REST: 201), `DeleteProductType` 200 with it (REST: 204) |
 
 The fields of `logs/store`:
@@ -113,6 +171,10 @@ The fields of `logs/store`:
 | `src/server/HSMServer/Views/ProductLogs/Index.cshtml` | The tab shell, the Products and Names panes, the placeholders |
 | `src/server/HSMServer/wwwroot/src/ts/product-logs/` | `api.ts` (fetch, antiforgery header, envelope), `dom.ts` (text-only helpers, the `/logs/` link check), `errors.ts` (422 keys to fields, banners), `fields.ts` (labelled fields with their 422 keys; whole numbers only), `lists.ts`, `sources.ts` (the source cards of both tabs), `masking.ts`, `rules.ts`, `sensors.ts` (sensors, saved queries and their links), `products.ts`, `names.ts`, `types.ts` (the Product types tab), `index.ts` (tabs, deep links); imported by `wwwroot/src/index.js` |
 | `src/server/HSMServer/Model/ManagementApi/ProductLogs/LogSavedQueriesDtos.cs` | `ProductQueryLinksDto` and the page's link mapping (`ToPageLink`) |
+| `src/server/HSMServer.Core/ProductLogs/Preview/LogRulePreview.cs`, `RustRegex.cs`, `VrlValues.cs`, `VrlTimestampParser.cs` | The preview's engine: the generated VRL mirrored in .NET, the Rust-to-.NET pattern translation, VRL values (JSON encoding, conversions, key-value), chrono's timestamp parsing |
+| `src/server/HSMServer.Core/ProductLogs/Preview/LogPreviewStoreReader.cs` | The bounded read of recent lines for a preview |
+| `src/server/HSMServer/Model/ManagementApi/ProductLogs/LogRulesPreviewDtos.cs` | The preview's wire shapes |
+| `src/server/HSMServer/wwwroot/src/ts/product-logs/preview.ts` | The pasted lines and the text-only rendering of the answer |
 
 ## Storage / Persistence
 
@@ -141,12 +203,23 @@ The matrix is in `tests.md` next to this file. In `src/tests/HSMServer.Core.Test
   - The saved queries of a type (step 8.2) are in both authorization tables and take the seam; their own tests are listed in `aicontext/features/server/product-logs/tests.md`.
 - `LogStore/LogStoreConfigTests.cs`: the disk cap.
 - `Swagger/ManagementApiSwaggerTests.cs`: the status codes of `logs/store` and of the saved queries.
-- `Mcp/HsmMcpServerRegistrationTests.cs`, `Mcp/HsmMcpWireTests.cs`: the tool count (78) and names.
+- `Mcp/HsmMcpServerRegistrationTests.cs`, `Mcp/HsmMcpWireTests.cs`: the tool count (79) and names; the SDK logs no tool argument under the server's Trace level.
+- `Controllers/ProductLogsApiControllerTests.Preview.cs`, `ProductLogs/LogRulePreviewParityTests.cs`, `ProductLogs/RustRegexTests.cs`: the rules preview (see `tests.md`).
 - `Controllers/ProductLogsControllerTests.cs` and `Views/EncodedOutputViewTests.cs`: the page, its Product types tab included (see `tests.md`).
 
 ## Known Issues / Limitations
 
-- The Store, Hosts and Deletion tabs are placeholders: the rules preview (8.5), volumes and hosts across products (8.6) and deletion by filter (8.7) are later steps.
+- The Store, Hosts and Deletion tabs are placeholders: volumes and hosts across products (8.6) and deletion by filter (8.7) are later steps.
+- The rules preview is an approximation of Vector (decision 14: no Vector in the server). Besides the refused constructs above, the known differences are:
+  - .NET matches UTF-16 code units, so a pattern that counts characters outside the Basic Multilingual Plane may differ.
+  - Unicode classes and case folding follow .NET's tables.
+  - Upper and lower case use the invariant mapping (no `ß` to `SS`).
+  - A timestamp without an offset is read as UTC, while a host reads it in Vector's time zone.
+  - `\b` stays Unicode under `(?-u)`.
+  - Edge cases of `keyValue` escapes.
+
+  The credentials check is the preview's own, and each line says what it did (`redactions`).
+- A pasted line cannot end with a CR on the page (a text area's line break); REST and MCP take any line.
 - `GetProducts` (the picker) and `GetProductQueryLinks` have no REST route or MCP tool.
 - The structured step editor covers the step kinds and members of today's model; anything else (a new member, a kind the page does not know) is edited as JSON.
 - A product's revision covers its whole log model, so a sources draft is refused after a change of the product's names or type too. The page then reads the product again.

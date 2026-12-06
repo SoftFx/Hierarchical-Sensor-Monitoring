@@ -66,6 +66,12 @@ Do not log raw:
 
 Prefer redaction, hashes, counts, and short summaries.
 
+The MCP SDK writes whole JSON-RPC messages (tool arguments and results) at
+Trace and Debug. `AddHsmMcpServer` floors every `ModelContextProtocol`
+category at Information by wrapping the application's `ILoggerFactory`
+(`src/server/HSMServer/Mcp/McpLogFloor.cs`, #2043), so no `Logging:LogLevel`
+entry or provider level in configuration can turn that logging back on.
+
 ## Anti-Spam
 
 - Avoid unbounded logs inside polling, retry, queue, and per-sensor loops.

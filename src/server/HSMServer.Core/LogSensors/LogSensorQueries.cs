@@ -102,34 +102,42 @@ namespace HSMServer.Core.LogSensors
         /// one of its own): the stream form as extra_stream_filters when the name field is a stream field, the field form as
         /// extra_filters otherwise. In ordinal order, each name once; none for no names.
         /// </summary>
-        public static IReadOnlyList<LogStoreScope> Scopes(LogStoreTarget target, IEnumerable<string> names, int maxFilterBytes)
+        public static IReadOnlyList<LogStoreScope> Scopes(LogStoreTarget target, IEnumerable<string> names, int maxFilterBytes) =>
+            [.. EnumerateScopes(target, names, maxFilterBytes)];
+
+        /// <summary>
+        /// <see cref="Scopes"/> one at a time: a scope is built only when it is asked for, so a caller that stops early
+        /// builds no more filters than it reads.
+        /// </summary>
+        public static IEnumerable<LogStoreScope> EnumerateScopes(LogStoreTarget target, IEnumerable<string> names, int maxFilterBytes)
         {
             ArgumentNullException.ThrowIfNull(target);
 
-            var ordered = (names ?? []).Where(n => n is not null).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
-            var scopes = new List<LogStoreScope>();
-            var chunk = new List<string>();
-            string last = null;
+            return Enumerate(target, (names ?? []).Where(n => n is not null).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal), maxFilterBytes);
 
-            foreach (var name in ordered)
+            static IEnumerable<LogStoreScope> Enumerate(LogStoreTarget target, IEnumerable<string> ordered, int maxFilterBytes)
             {
-                chunk.Add(name);
-                var filter = LogsQlFilter.NameFilter(target.NameField, target.StreamFields, chunk);
+                var chunk = new List<string>();
+                string last = null;
 
-                if (Encoding.UTF8.GetByteCount(filter) > maxFilterBytes && chunk.Count > 1)
+                foreach (var name in ordered)
                 {
-                    scopes.Add(ScopeOf(last));
-                    chunk = [name];
-                    filter = LogsQlFilter.NameFilter(target.NameField, target.StreamFields, chunk);
+                    chunk.Add(name);
+                    var filter = LogsQlFilter.NameFilter(target.NameField, target.StreamFields, chunk);
+
+                    if (Encoding.UTF8.GetByteCount(filter) > maxFilterBytes && chunk.Count > 1)
+                    {
+                        yield return ScopeOf(last);
+                        chunk = [name];
+                        filter = LogsQlFilter.NameFilter(target.NameField, target.StreamFields, chunk);
+                    }
+
+                    last = filter;
                 }
 
-                last = filter;
+                if (last is not null)
+                    yield return ScopeOf(last);
             }
-
-            if (last is not null)
-                scopes.Add(ScopeOf(last));
-
-            return scopes;
         }
 
         private static LogStoreScope ScopeOf(string filter) =>
