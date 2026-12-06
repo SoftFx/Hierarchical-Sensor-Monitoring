@@ -205,7 +205,7 @@ jobs:
       # released must install, ship and delete product logs end to end.
       - name: Product logs end-to-end smoke
         shell: pwsh
-        timeout-minutes: 30
+        timeout-minutes: 40
         run: |
           $exe = (Get-ChildItem -Recurse -Path build/agent -Filter hsm-agent.exe | Select-Object -First 1).FullName
           $tool = (Get-ChildItem -Recurse -Path build/agent -Filter hsm_agent_vector_smoke_tool.exe | Select-Object -First 1).FullName

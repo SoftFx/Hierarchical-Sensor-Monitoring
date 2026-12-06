@@ -422,21 +422,25 @@ try {
     Ok "$($lines.Count) lines in the store, application smoke-app, log main, product gateway-eu, tenant 7:0"
 
     Step 'deletion'
-    Wait-Until "delivered.log deleted by the agent" 180 {
+    # The deletion rule runs at most once per deletion period (300 s, deletion_period_secs), the
+    # first time when the configuration is applied, before these files existed: the next pass can
+    # be a whole period away. Each wait covers one period and slack.
+    $deletionWait = 420
+    Wait-Until "delivered.log deleted by the agent" $deletionWait {
         foreach ($position in Get-Checkpoints) { $seenPositions[$position] = $true }
         -not (Get-ChildItem -LiteralPath $appLog -Filter 'delivered.log' -Force)
     } | Out-Null
     $reader.Dispose(); $reader = $null
     if (-not $seenPositions.ContainsKey([int64] $sizes.delivered)) { throw "no read position at delivered.log's size ($($sizes.delivered)) was seen; positions: $($seenPositions.Keys -join ', ')" }
     Ok "delivered.log gone while a reader sharing delete still held it (POSIX delete); a read position at its size ($($sizes.delivered)) was seen"
-    # Two more passes (every 30 s) with the writer open.
-    Start-Sleep -Seconds 65
+    # The deletion pass that took delivered.log saw held.log too, read to its size (both files were
+    # in the store before it) and with its writer open.
     foreach ($position in Get-Checkpoints) { $seenPositions[$position] = $true }
     if (-not (Test-Path -LiteralPath $held)) { throw "held.log was deleted while its writer held it open" }
     if (-not $seenPositions.ContainsKey([int64] $sizes.held)) { throw "no read position at held.log's size ($($sizes.held)); positions: $($seenPositions.Keys -join ', ')" }
     Ok "held.log kept while its writer is open, read to its size ($($sizes.held))"
     $writer.Dispose(); $writer = $null
-    Wait-Until 'held.log deleted once its writer closed' 120 { -not (Test-Path -LiteralPath $held) } | Out-Null
+    Wait-Until 'held.log deleted once its writer closed' $deletionWait { -not (Test-Path -LiteralPath $held) } | Out-Null
     Ok 'held.log deleted after its writer closed'
     if (-not (Test-Path -LiteralPath $fresh)) { throw "fresh.log, within its retention, was deleted" }
     Ok 'fresh.log (within its retention) kept'

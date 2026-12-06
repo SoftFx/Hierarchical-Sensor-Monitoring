@@ -274,7 +274,7 @@ jobs:
       # staging is uploaded unchanged.
       - name: Product logs end-to-end smoke
         shell: pwsh
-        timeout-minutes: 30
+        timeout-minutes: 40
         run: |
           $tool = (Get-ChildItem -Recurse -Path build/agent -Filter hsm_agent_vector_smoke_tool.exe | Select-Object -First 1).FullName
           & src/agent/tests/product_logs_e2e_smoke.ps1 -Bundle staging -SddlTool $tool
