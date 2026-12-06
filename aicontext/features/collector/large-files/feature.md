@@ -63,7 +63,7 @@ placed as `CreateFileSensor` places it (under the computer and module by default
 
 Stop and Dispose do not wait for an upload: they cut it (the socket is aborted, the file handle closed) and wait for the
 thread at most a second. An idle file connection is closed (1000) before the session; one that carries an upload is aborted with it (the server logs a connection ended without a close handshake), and a routed upload first discards its part. Final refusals are forgotten at Start.
-What an upload tells its owner (the result of a hand-over, a watch's `FilesStored`) is told only once that upload is no
+What an upload tells its owner (the result of a hand-over, a watch's `FilesStored` and `FilesNotSent`) is told only once that upload is no
 longer the one in progress (its file handle is closed too), so a host that stops the collector as soon as it learns a
 file is stored finds nothing to cut: the file connection is closed with 1000. Before 5.0.1 the result could come a
 moment earlier, and such a stop aborted the connection. The native collector has always told it after its upload is

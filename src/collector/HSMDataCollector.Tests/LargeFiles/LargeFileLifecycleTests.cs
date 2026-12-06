@@ -208,6 +208,37 @@ namespace HSMDataCollector.Tests.LargeFiles
         }
 
         [Fact]
+        public void A_stop_on_a_not_sent_count_of_a_watch_closes_the_file_connection_politely()
+        {
+            using (var h = new LargeFileHarness(Piece))
+            {
+                h.WriteFile("a.dmp", 100);
+                h.Store.AnswerBeginNext(FileAnswer.With(422));
+
+                h.Start();
+
+                Thread stopping = null;
+                var seen = false;
+                var watch = h.Service.Watch("dumps", h.Folder, "*.dmp", new LargeFileOptions { SettleTime = TimeSpan.FromSeconds(5) });
+
+                h.Timings.UploadEndingHook = () =>
+                {
+                    if (stopping == null)
+                        stopping = StopIfToldDuringUpload(h, () => watch.FilesNotSent > 0, () => seen = true);
+                };
+
+                Assert.True(h.AdvanceUntil(() => watch.FilesNotSent == 1, 30));
+
+                h.Service.Stop();
+                stopping?.Join(Wait);
+
+                Assert.False(seen, "the not-sent count of the watch was out while its upload could still be cut");
+                Assert.Equal(0, h.Transport.FakeChannel.Aborts);
+                Assert.Equal(1, h.Transport.FakeChannel.Closes);
+            }
+        }
+
+        [Fact]
         public void The_same_file_handed_over_twice_while_pending_gets_the_same_task()
         {
             using (var h = new LargeFileHarness(Piece))

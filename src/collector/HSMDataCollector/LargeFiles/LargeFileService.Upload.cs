@@ -93,6 +93,7 @@ namespace HSMDataCollector.LargeFiles
             // hearing it does not cut a finished upload's connection.
             internal LargeFileResult Result;
             internal bool Stored;
+            internal int NotSent;
 
             internal LargeFileWatch Watch => Work.Watch;
             internal bool IsHanded => Work.Handed != null;
@@ -197,6 +198,9 @@ namespace HSMDataCollector.LargeFiles
 
                     if (job.Stored)
                         job.Watch.CountStored();
+
+                    for (var i = 0; i < job.NotSent; i++)
+                        job.Watch?.CountNotSent();
                 }
             }
         }
@@ -1347,7 +1351,7 @@ namespace HSMDataCollector.LargeFiles
 
             if (count)
             {
-                job.Watch?.CountNotSent();
+                job.NotSent++;
                 CountNotSent();
             }
 
@@ -1364,7 +1368,7 @@ namespace HSMDataCollector.LargeFiles
             if (tries != InUseReportAfter)
                 return;
 
-            job.Watch?.CountNotSent();
+            job.NotSent++;
             CountNotSent();
             Report($"The large file {job.Path} is held open by another program and has not been sent after {tries} tries; it is taken when it is released.");
         }

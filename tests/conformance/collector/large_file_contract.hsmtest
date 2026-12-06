@@ -310,7 +310,9 @@ a_server_without_file_connections_keeps_the_file|session_server_drop_sessions
 a_server_without_file_connections_keeps_the_file|expect_large_file_result|a.dmp|stored|30
 
 # A host that stops the collector as soon as a hand-over is stored stops a collector whose upload is over: the file
-# connection is closed with 1000, not cut. The result is given only once the upload can no longer be cut.
+# connection is closed with 1000, not cut. The result is given only once the upload can no longer be cut. This case pins
+# the portable behaviour; it has no seam to hold the race open, so the deterministic guards are the drivers' own tests
+# (managed: LargeFileLifecycleTests.A_stop_on_*).
 a_stop_on_a_stored_result_closes_the_file_connection_with_1000|create_collector_on_session|100|50|10000
 a_stop_on_a_stored_result_closes_the_file_connection_with_1000|file_server_accept_upgrades
 a_stop_on_a_stored_result_closes_the_file_connection_with_1000|start
