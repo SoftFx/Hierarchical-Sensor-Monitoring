@@ -216,6 +216,61 @@ mod tests {
         checked
     }
 
+    /// Sets the owner and DACL of `path` to those of `text` (SDDL), the DACL protected.
+    fn set_descriptor(path: &Path, text: &str) {
+        use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
+        use windows_sys::Win32::Security::{
+            GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        };
+        let sddl_text = wide(OsStr::new(text));
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated SDDL string; the descriptor is freed below.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_text.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "bad SDDL");
+        let mut owner = std::ptr::null_mut();
+        let mut owner_defaulted = 0;
+        let mut present = 0;
+        let mut dacl = std::ptr::null_mut();
+        let mut dacl_defaulted = 0;
+        // SAFETY: a valid descriptor; the out pointers point into it.
+        unsafe {
+            assert_ne!(
+                GetSecurityDescriptorOwner(descriptor, &mut owner, &mut owner_defaulted),
+                0
+            );
+            assert_ne!(
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut dacl_defaulted),
+                0
+            );
+        }
+        let name = wide(path.as_os_str());
+        // SAFETY: a NUL-terminated path; owner and DACL live in the descriptor until it is freed.
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner,
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: allocated by the conversion with LocalAlloc.
+        unsafe { LocalFree(descriptor) };
+        assert_eq!(status, 0, "SetNamedSecurityInfoW {text}");
+    }
+
     /// The owner and DACL rules, on descriptors written as SDDL: no elevation needed.
     #[test]
     fn only_system_and_administrators_may_own_or_change_it() {
@@ -291,16 +346,9 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "icacls {args:?}");
         };
-        icacls(&["/setowner", "*S-1-5-32-544"]);
-        icacls(&[
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:F",
-            "/grant:r",
-            "*S-1-5-32-544:F",
-            "/grant:r",
-            "*S-1-5-32-545:R",
-        ]);
+        // The exact owner and protected DACL: a file in a folder that passes nothing on gets its
+        // creator's default DACL as explicit ACEs, which /inheritance:r would not remove.
+        set_descriptor(&path, "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)");
         let policy = read_policy(&path, platform(&dir)).unwrap();
         assert_eq!(policy.sink_hosts, vec!["logs.example.com".to_string()]);
         icacls(&["/grant", "*S-1-5-32-545:W"]);

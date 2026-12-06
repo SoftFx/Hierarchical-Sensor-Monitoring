@@ -1,6 +1,6 @@
 # Feature: HSM Agent (Windows service)
 
-> Owner: agent | Last reviewed: 2026-12-05 | Canonical: yes
+> Owner: agent | Last reviewed: 2026-12-06 | Canonical: yes
 > Scope: The standalone **HSM Agent** product (`src/agent/`) — an always-on Windows service that hosts the native collector and streams this computer's metrics to an HSM server with zero client-side configuration. This feature owns the service host, config, and logging; it owns NO wire behavior (that all lives in `collector/` + `integrations/native-collector`).
 
 ---
@@ -561,8 +561,10 @@ the SCM callbacks.
   `tests/windows_vector.rs` runs the real Vector for Windows, and `tests/bundled_vector.rs` (ADR-0026
   point 13) runs it over plain, CRLF, duplicate-first-line, too-short, `lines: 2`, header-skip and
   over-long files and requires every checkpoint to be one the agent predicts, at the file's size. The
-  agent lanes (`agent-windows-build.yml`, `agent-release.yml`) run `bundled_vector.rs` against the
-  pinned `vector.exe` they fetch; without the binary the test fails, not skips. With the newline dropped
+  agent lanes (`agent-windows-build.yml`, `agent-release.yml`) run `bundled_vector.rs` and
+  `windows_vector.rs` against the pinned `vector.exe` they fetch, and the library's ignored tests
+  (on Windows the elevated policy-file case) on their elevated runner; without the binary the
+  Vector tests fail, not skip. With the newline dropped
   from the checksum it fails with 8 mismatches. A junction in Vector's data folder is not a source
   (`checkpoints.rs`, Windows).
 
@@ -578,8 +580,8 @@ ADR-0026 point 18 as amended 2026-12-05. `include/agent/vector_acl.hpp` (the des
 privilege from its token) and an **unrestricted** service SID type (needed for the virtual account; a
 write-restricted SID is the experiment of the elevated smoke, not shipped). It may read the Application and
 System Event Logs through their default channel DACLs, which give read to service logons (`SU`); Security
-is not readable, and `eventLogChannels` is empty by default (an Event Log source has not yet run on a
-machine: the elevated end-to-end smoke is step 7). A new service is created, then given the SID type, the privileges and
+is not readable, and `eventLogChannels` is empty by default (the elevated end-to-end smoke, step 7 below,
+runs an Application source as this account). A new service is created, then given the SID type, the privileges and
 the account (`ChangeServiceConfigW`, no password); an update (`Reconfigure`) does the same, so a W1
 LocalSystem Vector becomes `NT SERVICE\HsmVector` in place by the next `--install`.
 
@@ -669,7 +671,8 @@ the folders prepared as this account and `tests/windows_agent_state.rs` run over
 `config` and `shared`, and not under a no-read-up label; the policy file is the defaults and passes
 `policy_file.rs`); elevated, `sc qc` / `qprivs` / `qsidtype`, every descriptor, Vector as its account
 copying a line from `HSM\logs` to `metrics` with a login from `shared`, the write-restricted experiment
-(reported), and the uninstall leaving no `VS` ACE on `data` and the logs root and nothing below it changed. `tests/vector_service_smoke.ps1` (CI, elevated)
+(reported), and the uninstall leaving no `VS` ACE on `data` and the logs root and nothing below it changed; the agent's CI and
+release lanes run both parts on their elevated runner (step 7). `tests/vector_service_smoke.ps1` (CI, elevated)
 checks the account, privileges, SID type and zone grants of the real `HsmVector`.
 
 ## Product logs: the runtime (#2040, part W2 step 5)
@@ -745,8 +748,83 @@ instead of 7); a whole run against a fake SCM and clock (open, prepare, fetch, h
 passes, posts); preparation only while Vector is stopped; disabled makes nothing; a library error
 reported, not thrown. Fail-first: with the 304 accepted unconditionally, the stale temp file reused, no
 debounce, or the plain `MoveFileExW` replace, the matching case fails. `agent_tests` adds
-`agent_product_logs_config_is_off_by_default`. Not yet run for real: the agent with Vector and a server
-on a machine (step 7, the elevated end-to-end smoke).
+`agent_product_logs_config_is_off_by_default`. The agent with Vector and a server on a machine: the
+elevated end-to-end smoke below.
+
+## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
+
+The agent's lanes (`agent-windows-build.yml` per PR, `agent-release.yml` before a release) run on
+GitHub's Windows runner, which is elevated. After ctest they run:
+
+1. `cargo test -p hsm-linux-probe-logs` against the pinned `vector.exe`: `tests/bundled_vector.rs`
+   (ADR-0026 point 13), `tests/windows_vector.rs` (the Windows golden applied by the `Applier`, the
+   restricted `vector validate` refusing or taking a file), and the library's ignored tests (on
+   Windows the elevated `win::policy_file` case);
+2. the agent's service smoke and `tests/vector_service_smoke.ps1` (as before);
+3. `tests/product_logs_smoke.ps1`, both parts (Vector's account and every folder descriptor through
+   `hsm_agent_vector_smoke_tool`, service `HsmVectorSmoke`, scratch `%ProgramData%`);
+4. `tests/product_logs_e2e_smoke.ps1`, the product logs end to end. The build lane runs it on the bundle
+   it uploads (`staging`), the release lane on a bundle laid out the same way from its build.
+
+**The end-to-end smoke.** It refuses to run outside GitHub Actions (unless `-ThisMachineIsDisposable`) or
+unelevated: it installs services, trusts a certificate machine-wide and deletes files.
+
+- **Server and store: a stub, not the HSM server.** `tests/product_logs_e2e_stub.py` (Python standard
+  library) is the agent's server over plain HTTP: it answers the collector's `/api/sensors/*` posts with
+  the `X-Hsm-Directive: log-configuration:<version>` header, records the `Product logs/` values, and
+  serves `GET /api/agent/log-configuration?platform=windows` (checking the key, `X-Agent-Platform`,
+  `X-Agent-Version`). It is also the log store: VictoriaLogs' `/insert/jsonline` over HTTPS on
+  `localhost` (IPv4 and IPv6), with a basic-auth write login, recording every line with its tenant.
+  Its host configuration is the server's Windows golden (`host-configuration.windows.json`) with these
+  changes: the sinks post to the stub with gzip (no zstd in Python's standard library); the
+  `C:\Logs\Gateway` source is dropped; the conventional root's retention is one day; and the Event Log
+  source comes only in the second version. Masking, parsing, routing, the guard and the stamps are the
+  golden's. Why not the real server: on the runner it would need a build with the web front end, Kestrel
+  TLS, a `LogStore` section of mode `Existing` with a write login file, and a product, key and
+  Windows source created through the API. That is many minutes and parts that never ran together
+  locally. The server's composition is covered by its own golden tests.
+- **The certificate.** The smoke makes a CA and a `localhost` server certificate that the CA signs. The
+  CA goes into `LocalMachine\Root` for the run and is removed afterwards. Vector for Windows trusts the system's root store (schannel), and a host
+  configuration may carry no TLS settings.
+- **Steps and assertions** (each failure names what was expected, then the diagnostics are printed:
+  `sc` queries, the agent's log, the stub's records, the state directory without the logins, Vector's
+  internal metrics, the SCM events):
+  1. **A W1 install.** `HsmVector` is registered as LocalSystem (manual start, W1's command line), with
+     Vector beside the exe and W1's protected state directory. The policy file names the stub's store
+     and the Application and System channels. The bundle's `install-hsmagent-service.cmd` runs with
+     `productLogs.enabled`, as an operator runs it (stdin empty, so `pause` returns).
+  2. **Conversion and folders.** `sc qc` shows `NT SERVICE\HsmVector` and the command line, `sc qprivs`
+     shows `SeChangeNotifyPrivilege` only, `sc qsidtype` shows unrestricted. Every folder's owner and
+     DACL equal what `vector_acl.hpp` builds (state dir, `config`, `shared`, `data`, `metrics`,
+     `staging`, `handover`, `HSM\logs`, the policy file), `HSM` is protected SY + BA, and the policy
+     content is kept.
+  3. **Fetch and apply.** The fetch came with `platform=windows`, `X-Agent-Platform`, `X-Agent-Version`
+     and the key, and none was refused. `handover\host-configuration.json` and `applied.json` carry the
+     version, the config files are written, and HsmVector is automatic and running.
+  4. **Files under `HSM\logs\smoke-app\main\`.** Every line is in the store with application `smoke-app`
+     and log `main` (taken from the path), the golden's product, tenant `7:0` and the write login, and
+     no carriage return. A read position at each file's size is seen in `checkpoints.json`.
+     `delivered.log` (dated three days back) is deleted while the smoke holds a reader that shares
+     delete: the name goes at once only with a POSIX delete. `held.log` (also old, with an open writer
+     that writes nothing) is kept over two passes and deleted once the writer closes. `fresh.log`,
+     within its retention, is kept.
+  5. **Sensors.** `Configuration` is `<version> applied`, `Vector running` is true, `Sources/src-root` is
+     `ok`, and every path of the shared table is posted.
+  6. **A second version with `source-events.json`.** It is fetched and applied, and HsmVector runs
+     (reported: reloaded in place or restarted). An Application event written with `eventcreate` (one
+     every 10 s until it arrives, since only new events are read) reaches the store with application
+     `windows` and log `events`: Vector reads the Event Log as `NT SERVICE\HsmVector`.
+  7. **Uninstall.** `uninstall-hsmagent-service.cmd` leaves no HSMAgent, no HsmVector and no Vector beside
+     the exe. `HSM\logs`, the policy file and `data` stay, the logs root and `data` have no HsmVector ACE,
+     and the application's folders (descriptors) and `fresh.log` (content) are unchanged.
+- **Verified locally (unelevated)**: the stub against curl and a real Vector run as a user (TLS, basic
+  auth, gzip, tenants). The smoke's certificate chain is verified by Vector with the CA given as
+  `ca_file`; the CA itself is trusted through the machine's root store only on the runner. The stub's two host configurations are applied by the crate's `Applier` with the
+  real `vector validate`. The rendered pipeline is run by Vector over a scratch conventional root and
+  delivers the lines with the expected application, log and product, the carriage return stripped, a
+  password masked, the read position at the file's size, and an Application event. The script's helper
+  functions were checked too. The services, the account, the ACLs, the deletion and the uninstall run
+  only on the elevated runner.
 
 ## Logging
 
@@ -814,6 +892,9 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   real bundle.
 - **Product logs runtime (#2040, W2 step 5):** `hsm_agent_logs_tests`, 14 cases, listed in its section
   above.
+- **Product logs end to end (#2040, W2 step 7):** the CI and release lanes run the real-Vector cargo
+  tests, `tests/product_logs_smoke.ps1` and `tests/product_logs_e2e_smoke.ps1` on the elevated runner;
+  see "Product logs: CI and the elevated end-to-end smoke".
 - **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 31 cases; the step-4
   cases are listed in its section above, with `hsm_agent_vector_acl_tests`): the lifecycle against a fake SCM that enforces the
   documented access rights and can "kill" the install after any call (fresh install registers without

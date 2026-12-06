@@ -6,9 +6,13 @@ name: HSM Agent build (Windows)
 #   - configures + builds src/agent in Release with warnings-as-errors,
 #   - runs the ctest suite,
 #   - fetches the Vector release pinned in src/vector/vector.pin (product logs, #2040) and runs the
-#     Rust test tests/bundled_vector.rs of src/probe-linux/hsm-linux-probe-logs against it, so the
-#     agent's fingerprint + checkpoint reader is checked against the very vector.exe it ships
-#     (ADR-0026 point 13),
+#     Rust tests tests/bundled_vector.rs and tests/windows_vector.rs of
+#     src/probe-linux/hsm-linux-probe-logs against it, so the agent's fingerprint + checkpoint reader
+#     is checked against the very vector.exe it ships (ADR-0026 point 13) and the Windows golden is
+#     taken by it, plus the library's elevated tests,
+#   - runs the service smokes on the elevated runner: the agent's own, HsmVector's, the product logs
+#     smoke (Vector's account and folders, src/agent/tests/product_logs_smoke.ps1) and, from the
+#     staged bundle, the product logs end-to-end smoke (src/agent/tests/product_logs_e2e_smoke.ps1),
 #   - stages the publishable bundle payload (hsm-agent.exe + vector\ + config.json template + install scripts)
 #     and uploads it as an artifact. The server's per-product download (W6/W7) consumes hsm-agent.exe
 #     (wiring the artifact into the server image is the release step, W9). The exe is unsigned here;
@@ -109,15 +113,25 @@ jobs:
       - name: Test
         run: ctest --test-dir build/agent -C Release --output-on-failure
 
-      # ADR-0026 point 13: the agent's fingerprint and checkpoint reader (the Rust layer linked into
-      # hsm-agent.exe) against the checkpoints that very vector.exe writes. The test fails, not skips,
-      # without HSM_VECTOR_BIN.
-      - name: Test the fingerprint against the pinned vector.exe
+      # The product logs library (the Rust layer linked into hsm-agent.exe) against the pinned
+      # vector.exe, and its tests that need this elevated runner:
+      #   - tests/bundled_vector.rs, ADR-0026 point 13: the fingerprint and checkpoint reader against
+      #     the checkpoints that very vector.exe writes (fails, not skips, without HSM_VECTOR_BIN);
+      #   - tests/windows_vector.rs: the server's Windows golden applied by the Applier and refused or
+      #     taken by the restricted `vector validate`, as the agent runs it;
+      #   - the ignored library tests, on Windows only the elevated policy-file case (owner
+      #     Administrators read, a Users write ACE and a symbolic link refused).
+      # A multi-line pwsh step only fails on its last command, hence the explicit checks.
+      - name: Test the product logs library against the pinned vector.exe
         working-directory: src/probe-linux
         env:
           HSM_VECTOR_BIN: ${{ steps.vector.outputs.dir }}/bin/vector.exe
           CARGO_TARGET_DIR: ${{ github.workspace }}/build/agent/cargo
-        run: cargo test --locked -p hsm-linux-probe-logs --test bundled_vector -- --include-ignored
+        run: |
+          cargo test --locked -p hsm-linux-probe-logs --test bundled_vector --test windows_vector -- --include-ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p hsm-linux-probe-logs --lib -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Bare launch (#1559): with no arguments and no SCM the exe prints one stderr line and exits 2. A
       # person double-clicking it also gets a message box, but only on an interactive launch: here
@@ -218,6 +232,19 @@ jobs:
           $exe = (Get-ChildItem -Recurse -Path build/agent -Filter hsm-agent.exe | Select-Object -First 1).FullName
           & src/agent/tests/vector_service_smoke.ps1 -Exe $exe -Vector "${{ steps.vector.outputs.dir }}"
 
+      # Vector's account and the folders' security through the agent's own code
+      # (hsm_agent_vector_smoke_tool), in a scratch %ProgramData% and as the service HsmVectorSmoke:
+      # unelevated the folders prepared as this account, elevated sc qc / qprivs / qsidtype, every
+      # descriptor, Vector as its account, the write-restricted experiment (reported) and the
+      # uninstall. Both parts run here (the runner is elevated); each runs tests/windows_agent_state.rs.
+      - name: Product logs smoke (Vector's account and the folders)
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/agent/cargo
+        run: |
+          $tool = (Get-ChildItem -Recurse -Path build/agent -Filter hsm_agent_vector_smoke_tool.exe | Select-Object -First 1).FullName
+          & src/agent/tests/product_logs_smoke.ps1 -Tool $tool -Vector "${{ steps.vector.outputs.dir }}"
+
       - name: Stage bundle payload
         shell: bash
         run: |
@@ -236,6 +263,21 @@ jobs:
             | sed 's/.*VERSION \([0-9][^ )]*\).*/\1/' > staging/version.txt
           cat staging/version.txt
           ls -l staging
+
+      # Product logs end to end (#2040, part W2 step 7) from the very bundle this lane uploads: a W1
+      # HsmVector (LocalSystem) converted by install-hsmagent-service.cmd, the agent with
+      # productLogs.enabled fetching its host configuration from a stub server
+      # (src/agent/tests/product_logs_e2e_stub.py, which is also the HTTPS log store), the real
+      # pinned Vector as NT SERVICE\HsmVector shipping files under %ProgramData%\HSM\logs and the
+      # Application Event Log, the agent deleting delivered files (POSIX delete) and keeping one with
+      # an open writer, the Product logs sensors, and the uninstall. The script copies the bundle;
+      # staging is uploaded unchanged.
+      - name: Product logs end-to-end smoke
+        shell: pwsh
+        timeout-minutes: 40
+        run: |
+          $tool = (Get-ChildItem -Recurse -Path build/agent -Filter hsm_agent_vector_smoke_tool.exe | Select-Object -First 1).FullName
+          & src/agent/tests/product_logs_e2e_smoke.ps1 -Bundle staging -SddlTool $tool
 
       - name: Upload agent bundle
         uses: actions/upload-artifact@v4
