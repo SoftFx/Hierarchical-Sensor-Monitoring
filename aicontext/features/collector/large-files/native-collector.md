@@ -118,8 +118,10 @@ uploader instead of a `list` frame. The 10 MiB cap of these calls stays; the cal
   stored the frame, re-enqueued, and sent a second time by the drain. One whose upload had begun is dropped and counted
   by `StopUploader`, before the stop folds its drops for the final `Queue overflow` bar. The given-back values are
   enqueued after the flushed last values, partial bars and version markers, so the drain sends them last (as the
-  managed file queue is drained last); a value a give-back evicts from a full queue is counted after that fold, so it
-  is reported in the stop's `... after the final Queue overflow report.` line, not in the final bar; one whose upload had begun is a dropped value, and its part expires on
+  managed file queue is drained last). A given-back value never evicts a queued one: on a full queue it is itself
+  dropped and counted, as a retry is (it is older than everything queued while it waited); at a stop that count comes
+  after the fold, so it is reported in the stop's `... after the final Queue overflow report.` line, not in the final
+  bar. One whose upload had begun is a dropped value, and its part expires on
   the server (Stop cancels the connection, so no `discard` goes out).
 - **No route, no change**: the collector learns that the server has no file connections from a refused upgrade
   (404 or 400), remembered until the next session; then, and in a build without large files, with the HTTP

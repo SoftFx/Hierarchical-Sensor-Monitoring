@@ -5443,10 +5443,17 @@ namespace
                 // Back to today's path: the value as it was queued (its time kept), never routed again. Into the
                 // queue whatever the collector's state: a stop gives these back before its drain sends them.
                 const FileRoute back = route;
+                // A given-back value is older than everything queued while it waited, so a full queue drops and counts
+                // it, as it does a retry, instead of evicting a newer value: at a stop the give-back comes after the
+                // flushed last values and bars (#2013), which it must not push out.
                 routed->back_to_queue = [this, back](const large_files::RoutedFile&) {
-                    Enqueue(OutgoingFileJson(back.path, *back.content, back.name, back.extension, back.status, back.comment, back.time_ms), /*is_file=*/true);
+                    std::string json = OutgoingFileJson(back.path, *back.content, back.name, back.extension, back.status, back.comment, back.time_ms);
                     {
                         std::lock_guard<std::mutex> guard(queue_mutex_);
+                        if (queue_.size() >= static_cast<size_t>(max_queue_size_))
+                            queue_overflow_count_.fetch_add(1, std::memory_order_relaxed);
+                        else
+                            queue_.push_back(QueuedPayload{ std::move(json), QueueStamp{ queue_clock_->SteadyNowMs(), /*is_file*/ true }, nullptr });
                         dispatch_kick_ = true;
                     }
                     queue_cv_.notify_all();

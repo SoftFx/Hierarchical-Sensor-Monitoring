@@ -251,11 +251,11 @@ namespace HSMDataCollector.LargeFiles
         private void ReleaseAllRouted(string why)
         {
             DropBegunRouted(why);
-            GiveBackRouted();
+            GiveBackAllRouted();
         }
 
         // The first half of ReleaseAllRouted. A stop calls it as soon as the upload in progress is over, so the drop is
-        // counted while the collector's sensors still take it; the values that had not begun wait for GiveBackRouted.
+        // counted while the collector's sensors still take it; the values that had not begun wait for GiveBackAllRouted.
         private void DropBegunRouted(string why)
         {
             List<Routed> dropped;
@@ -278,7 +278,7 @@ namespace HSMDataCollector.LargeFiles
 
         // The second half of ReleaseAllRouted: every routed value still held goes back to the file queue. A stop calls it
         // once the file queue's loop is over (#2013), so the stop drain is its only sender.
-        private void GiveBackRouted()
+        private void GiveBackAllRouted()
         {
             List<Routed> back;
 
