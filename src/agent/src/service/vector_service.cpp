@@ -182,13 +182,19 @@ namespace hsm::agent::vector
     {
         using std::chrono::milliseconds;
         ServiceSpec spec;
-        spec.name = kServiceName;
+        spec.name = layout.service_name;
         spec.display_name = kServiceDisplayName;
         spec.description = kServiceDescription;
         spec.command_line = VectorCommandLine(layout);
         spec.start_type = StartType::Manual;
         spec.restart_delays = { milliseconds(5000), milliseconds(5000), milliseconds(60000) };
         spec.reset_period = std::chrono::hours(24);
+        // A virtual account (owner decision 2, 2026-12-05): the configuration Vector runs comes from the
+        // server and may run commands, so it gets only what the install grants it (vector_acl.hpp) and
+        // the one privilege that lets it pass through the folders above them.
+        spec.account = L"NT SERVICE\\" + layout.service_name;
+        spec.required_privileges = { L"SeChangeNotifyPrivilege" };
+        spec.sid_type = layout.sid_type;
         return spec;
     }
 
@@ -278,7 +284,7 @@ namespace hsm::agent::vector
         }
 
         ServiceState state;
-        if (!host.scm.Query(kServiceName, state, error))
+        if (!host.scm.Query(layout.service_name, state, error))
             return false;
         const ServiceSpec spec = MakeVectorServiceSpec(layout);
 
@@ -304,13 +310,13 @@ namespace hsm::agent::vector
         // anyone. So the service is disabled and its failure actions cleared first. What it was is saved
         // with the service before that, so an update killed half-way is finished by the next one.
         std::optional<Suspension> pending;
-        if (!host.scm.LoadSuspension(kServiceName, pending, error))
+        if (!host.scm.LoadSuspension(layout.service_name, pending, error))
             return false;
         const Suspension saved = pending ? *pending : Suspension{ state.start_type, state.running };
         if (pending)
             log.push_back(std::string("finishing an interrupted HsmVector update (start type ") +
                           StartTypeName(saved.start_type) + (saved.running ? ", running)" : ", stopped)"));
-        else if (!host.scm.SaveSuspension(kServiceName, saved, error))
+        else if (!host.scm.SaveSuspension(layout.service_name, saved, error))
             return false;
         // An automatic service found stopped may be inside a failure-restart delay: it is to run. A
         // disabled one is never started, even if it was still running when it was disabled: the SCM
@@ -328,31 +334,31 @@ namespace hsm::agent::vector
                 restored = false;
             }
             restore_error.clear();
-            if (!host.scm.SetStartType(kServiceName, saved.start_type, restore_error))
+            if (!host.scm.SetStartType(layout.service_name, saved.start_type, restore_error))
             {
                 error += "; restoring the HsmVector start type (" + std::string(StartTypeName(saved.start_type)) +
                          ") failed too: " + restore_error;
                 restored = false;
             }
             restore_error.clear();
-            if (start_after && !host.scm.Start(kServiceName, restore_error))
+            if (start_after && !host.scm.Start(layout.service_name, restore_error))
             {
                 error += "; starting HsmVector again failed too: " + restore_error;
                 restored = false;
             }
             restore_error.clear();
-            if (restored && !host.scm.ClearSuspension(kServiceName, restore_error))
+            if (restored && !host.scm.ClearSuspension(layout.service_name, restore_error))
                 error += "; " + restore_error;
             return false;
         };
 
-        if (!host.scm.SetStartType(kServiceName, StartType::Disabled, error))
+        if (!host.scm.SetStartType(layout.service_name, StartType::Disabled, error))
             return restore();
-        if (!host.scm.ClearFailureActions(kServiceName, error))
+        if (!host.scm.ClearFailureActions(layout.service_name, error))
             return restore();
         if (state.running)
         {
-            if (!host.scm.Stop(kServiceName, host.stop_timeout, error))
+            if (!host.scm.Stop(layout.service_name, host.stop_timeout, error))
                 return restore();
             log.push_back("stopped HsmVector for the update");
         }
@@ -371,18 +377,18 @@ namespace hsm::agent::vector
         }
         if (!host.scm.Reconfigure(spec, error))
             return restore();
-        if (!host.scm.SetStartType(kServiceName, saved.start_type, error))
+        if (!host.scm.SetStartType(layout.service_name, saved.start_type, error))
             return restore();
         log.push_back(std::string("service HsmVector updated (start type ") + StartTypeName(saved.start_type) + " kept)");
         if (start_after)
         {
             // The record stays on failure: the next --install starts it again.
-            if (!host.scm.Start(kServiceName, error))
+            if (!host.scm.Start(layout.service_name, error))
                 return false;
             log.push_back("HsmVector started");
         }
         std::string clear_error;
-        if (!host.scm.ClearSuspension(kServiceName, clear_error))
+        if (!host.scm.ClearSuspension(layout.service_name, clear_error))
             log.push_back("the HsmVector update record could not be deleted (" + clear_error +
                           "); the next --install restores the same settings again");
         return true;
@@ -392,24 +398,27 @@ namespace hsm::agent::vector
                          std::string& error)
     {
         ServiceState state;
-        if (!host.scm.Query(kServiceName, state, error))
+        if (!host.scm.Query(layout.service_name, state, error))
             return false;
         std::optional<fs::path> installed;
         if (state.exists)
         {
             installed = VectorFolderFromCommandLine(state.command_line);
             // Without failure actions, so a Vector that exits non-zero on the stop is not restarted.
-            if (state.running && (!host.scm.ClearFailureActions(kServiceName, error) ||
-                                  !host.scm.Stop(kServiceName, host.stop_timeout, error)))
+            if (state.running && (!host.scm.ClearFailureActions(layout.service_name, error) ||
+                                  !host.scm.Stop(layout.service_name, host.stop_timeout, error)))
                 return false;
-            if (!host.scm.Delete(kServiceName, error))
+            if (!host.scm.Delete(layout.service_name, error))
                 return false;
             log.push_back("service HsmVector removed");
         }
 
         std::error_code ec;
         bool removed = false;
-        std::vector<fs::path> dirs{ layout.ConfigDir() };
+        // Everything but Vector's read positions: the logins (shared, and staging and handover, which
+        // hold copies of them) go with the service.
+        std::vector<fs::path> dirs{ layout.ConfigDir(), layout.SharedDir(), layout.MetricsDir(), layout.StagingDir(),
+                                    layout.HandoverDir(), layout.AppliedFile() };
         if (installed)
         {
             // The previous copy and the staging folder of an update killed half-way go with it.
@@ -428,6 +437,16 @@ namespace hsm::agent::vector
         }
         if (removed)
             log.push_back("Vector removed; its data " + Utf8(layout.DataDir()) + " is kept");
+        if (host.release_directory)
+        {
+            std::vector<std::string> notes;
+            if (!host.release_directory(layout.state_dir, notes, error))
+                return false;
+            for (const auto& note : notes)
+                log.push_back(note);
+            log.push_back("HsmVector's access to " + Utf8(layout.state_dir) + " and " + Utf8(layout.ProductLogsRoot()) +
+                          " taken back");
+        }
         // The folder beside this exe is deleted only as the one the service ran from: run from an agent
         // bundle, it is the bundle's own copy.
         if (Exists(layout.install_dir) && !(installed && SameFolder(*installed, layout.install_dir)))

@@ -2,7 +2,10 @@
 
 #include "agent/vector_state_acl.hpp"
 
+#include "agent/vector_acl.hpp"
+
 #include <cstring>
+#include <optional>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -53,33 +56,33 @@ namespace hsm::agent::vector
             PSID Get() { return bytes; }
         };
 
-        // An absolute security descriptor: the owner, a DACL of full control for every granted principal
-        // with `ace_flags`, protected or not, marked auto-inherited. The mark matters: what is created in a
-        // folder whose DACL is not marked gets the inheritable ACEs as explicit ones (no INHERITED_ACE),
-        // as the elevated install showed on a fresh config folder. Apply sets it (see there).
+        // A self-relative security descriptor made from SDDL (vector_acl.hpp). Inherited ACEs (ID) and the
+        // auto-inherited mark matter: what is created in a folder whose DACL is not marked gets the
+        // inheritable ACEs as explicit ones (no INHERITED_ACE), as the elevated install showed on a fresh
+        // config folder. Apply sets the mark (see there).
         struct Descriptor
         {
-            SECURITY_DESCRIPTOR sd{};
-            std::vector<BYTE> acl;
-
-            bool Build(PSID owner, const std::vector<PSID>& granted, BYTE ace_flags, SECURITY_DESCRIPTOR_CONTROL control,
-                       std::string& error)
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            std::string text;
+            Descriptor() = default;
+            Descriptor(const Descriptor&) = delete;
+            Descriptor& operator=(const Descriptor&) = delete;
+            ~Descriptor()
             {
-                DWORD size = static_cast<DWORD>(sizeof(ACL));
-                for (const PSID sid : granted)
-                    size += static_cast<DWORD>(sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) + GetLengthSid(sid);
-                acl.assign(size, 0);
-                auto* dacl = reinterpret_cast<PACL>(acl.data());
-                bool ok = InitializeAcl(dacl, size, ACL_REVISION) != 0;
-                for (const PSID sid : granted)
-                    ok = ok && AddAccessAllowedAceEx(dacl, ACL_REVISION, ace_flags, FILE_ALL_ACCESS, sid) != 0;
-                ok = ok && InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
-                     SetSecurityDescriptorOwner(&sd, owner, FALSE) && SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE) &&
-                     SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ,
-                                                  control | SE_DACL_AUTO_INHERITED);
-                if (!ok)
-                    error = "building a security descriptor failed (error " + std::to_string(GetLastError()) + ")";
-                return ok;
+                if (sd != nullptr)
+                    LocalFree(sd);
+            }
+
+            bool Build(const std::string& sddl, std::string& error)
+            {
+                text = sddl;
+                const std::wstring wide = fs::path(sddl).wstring();
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.c_str(), SDDL_REVISION_1, &sd, nullptr))
+                {
+                    error = "building the security descriptor " + sddl + " failed (error " + std::to_string(GetLastError()) + ")";
+                    return false;
+                }
+                return true;
             }
         };
 
@@ -99,6 +102,19 @@ namespace hsm::agent::vector
         constexpr ACCESS_MASK kAddRights =
             FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | GENERIC_WRITE;
 
+        std::string SidString(PSID sid)
+        {
+            LPWSTR text = nullptr;
+            if (!ConvertSidToStringSidW(sid, &text))
+                return {};
+            const std::string out = Utf8(fs::path(text));
+            LocalFree(text);
+            return out;
+        }
+
+        constexpr int kZones = 3;
+        int Index(StateZone zone) { return static_cast<int>(zone); }
+
         struct Context
         {
             const StateHardening& how;
@@ -106,9 +122,16 @@ namespace hsm::agent::vector
             Sid admins;
             PSID owner = nullptr;
             std::vector<PSID> granted;
-            Descriptor top;        // HSM and HSM\vector: protected, inheritable
-            Descriptor child_dir;  // a folder inside vector: inherited, inheritable further
-            Descriptor child_file; // a file inside vector: inherited
+            std::vector<BYTE> vector_bytes; // the Vector service's SID, when computed here
+            PSID vector = nullptr;
+            AclPrincipals principals;
+            Descriptor top;                // HSM: protected, inheritable
+            Descriptor state;              // HSM\vector: the same, plus Vector's read of the folder itself
+            Descriptor folder[kZones];     // a folder directly in vector, by its zone
+            Descriptor entry_dir[kZones];  // a folder further down
+            Descriptor entry_file[kZones]; // a file in vector or further down
+            Descriptor logs;               // HSM\logs
+            Descriptor policy;             // HSM\logs-policy.json
 
             explicit Context(const StateHardening& h) : how(h) {}
 
@@ -125,10 +148,52 @@ namespace hsm::agent::vector
                     granted = { system.Get(), admins.Get() };
                 else
                     granted.assign(how.granted_sids.begin(), how.granted_sids.end());
-                constexpr BYTE kInheritable = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
-                return top.Build(owner, granted, kInheritable, SE_DACL_PROTECTED, error) &&
-                       child_dir.Build(owner, granted, kInheritable | INHERITED_ACE, 0, error) &&
-                       child_file.Build(owner, granted, INHERITED_ACE, 0, error);
+
+                std::string vector_text;
+                if (how.vector_sid != nullptr)
+                {
+                    vector = how.vector_sid;
+                    vector_text = SidString(vector);
+                }
+                else
+                {
+                    vector_text = ServiceSidString(how.vector_service);
+                    PSID parsed = nullptr;
+                    if (!vector_text.empty() && ConvertStringSidToSidW(fs::path(vector_text).c_str(), &parsed))
+                    {
+                        vector_bytes.assign(static_cast<BYTE*>(parsed), static_cast<BYTE*>(parsed) + GetLengthSid(parsed));
+                        LocalFree(parsed);
+                        vector = vector_bytes.data();
+                    }
+                }
+                if (vector == nullptr || vector_text.empty())
+                {
+                    error = "cannot find the SID of NT SERVICE\\" + Utf8(fs::path(how.vector_service));
+                    return false;
+                }
+
+                principals.owner = SidString(owner);
+                principals.full.clear();
+                for (const PSID sid : granted)
+                    principals.full.push_back(SidString(sid));
+                principals.vector = how.grant_vector ? vector_text : std::string();
+                if (principals.owner.empty() || principals.full.empty())
+                {
+                    error = "ConvertSidToStringSid failed (error " + std::to_string(GetLastError()) + ")";
+                    return false;
+                }
+                if (!top.Build(StateRootSddl(principals), error) || !state.Build(StateDirSddl(principals), error) || !logs.Build(LogsRootSddl(principals), error) ||
+                    !policy.Build(PolicyFileSddl(principals), error))
+                    return false;
+                for (const StateZone zone : { StateZone::Private, StateZone::Read, StateZone::Write })
+                {
+                    const int i = Index(zone);
+                    if (!folder[i].Build(ZoneFolderSddl(zone, principals), error) ||
+                        !entry_dir[i].Build(ZoneEntrySddl(zone, principals, true), error) ||
+                        !entry_file[i].Build(ZoneEntrySddl(zone, principals, false), error))
+                        return false;
+                }
+                return true;
             }
 
             bool Granted(PSID sid) const
@@ -139,9 +204,16 @@ namespace hsm::agent::vector
                 return false;
             }
 
-            bool Trusted(const fs::path& path, PSID owner_sid) const
+            // Vector's own principal where it writes: its files there and its ACE are expected.
+            bool VectorsOwn(PSID sid, StateZone zone) const
             {
-                return how.trusted_owner ? how.trusted_owner(path, owner_sid) : Granted(owner_sid);
+                return zone == StateZone::Write && vector != nullptr && EqualSid(sid, vector);
+            }
+
+            bool Trusted(const fs::path& path, PSID owner_sid, StateZone zone) const
+            {
+                return (how.trusted_owner ? how.trusted_owner(path, owner_sid) : Granted(owner_sid)) ||
+                       VectorsOwn(owner_sid, zone);
             }
         };
 
@@ -206,7 +278,8 @@ namespace hsm::agent::vector
         };
 
         // Refuse a reparse point, a file with more than one name and an untrusted owner.
-        bool CheckEntry(Context& ctx, const fs::path& path, HANDLE handle, EntryInfo& info, std::string& error)
+        bool CheckEntry(Context& ctx, const fs::path& path, HANDLE handle, EntryInfo& info, std::string& error,
+                        StateZone zone = StateZone::Private)
         {
             BY_HANDLE_FILE_INFORMATION file{};
             if (!GetFileInformationByHandle(handle, &file))
@@ -242,11 +315,12 @@ namespace hsm::agent::vector
                 error = Failed(path, "reading the owner", GetLastError());
                 return false;
             }
-            if (!ctx.Trusted(path, owner))
+            if (!ctx.Trusted(path, owner, zone))
             {
                 error = "refusing " + Utf8(path) + ": it is owned by " + SidText(owner) +
-                        ", not by SYSTEM or Administrators, so something other than the agent or an administrator "
-                        "created it; inspect it, delete it and install again";
+                        ", not by SYSTEM or Administrators" + (zone == StateZone::Write ? " or HsmVector" : "") +
+                        ", so something other than the agent or an administrator created it; inspect it, delete it and "
+                        "install again";
                 return false;
             }
             return true;
@@ -254,7 +328,7 @@ namespace hsm::agent::vector
 
         // What the DACL lets principals other than the granted ones do through a handle; `who` names one.
         bool Judge(Context& ctx, const fs::path& path, HANDLE handle, bool is_dir, Exposure& exposure, std::string& who,
-                   std::string& error)
+                   std::string& error, StateZone zone = StateZone::Private)
         {
             exposure = Exposure::None;
             DWORD needed = 0;
@@ -293,7 +367,7 @@ namespace hsm::agent::vector
                 {
                     auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
                     sid = &ace->SidStart;
-                    if (ctx.Granted(sid))
+                    if (ctx.Granted(sid) || ctx.VectorsOwn(sid, zone))
                         continue;
                     if ((ace->Mask & kChangeRights) != 0 || (!is_dir && (ace->Mask & kAddRights) != 0))
                         here = Exposure::Change;
@@ -325,10 +399,10 @@ namespace hsm::agent::vector
             // object's inherited ACEs (now these) and its explicit ones from the descriptor (none on an
             // entry inside; all on HSM and vector, which are protected) and marks the DACL auto-inherited.
             const auto set = [&](SECURITY_INFORMATION what, bool request) {
-                SetSecurityDescriptorControl(&descriptor.sd, SE_DACL_AUTO_INHERIT_REQ, request ? SE_DACL_AUTO_INHERIT_REQ : 0);
-                const bool ok = SetKernelObjectSecurity(handle, what, &descriptor.sd) != 0;
+                SetSecurityDescriptorControl(descriptor.sd, SE_DACL_AUTO_INHERIT_REQ, request ? SE_DACL_AUTO_INHERIT_REQ : 0);
+                const bool ok = SetKernelObjectSecurity(handle, what, descriptor.sd) != 0;
                 const DWORD code = GetLastError();
-                SetSecurityDescriptorControl(&descriptor.sd, SE_DACL_AUTO_INHERIT_REQ, 0);
+                SetSecurityDescriptorControl(descriptor.sd, SE_DACL_AUTO_INHERIT_REQ, 0);
                 if (!ok)
                     error = Failed(path, "SetKernelObjectSecurity", code);
                 return ok;
@@ -367,7 +441,8 @@ namespace hsm::agent::vector
         }
 
         // HSM or HSM\vector: created with its final security when missing (`created` set), else opened.
-        bool OpenTopDirectory(Context& ctx, const fs::path& path, FileHandle& handle, bool& created, std::string& error)
+        bool OpenTopDirectory(Context& ctx, const fs::path& path, const Descriptor& descriptor, FileHandle& handle, bool& created,
+                              std::string& error)
         {
             created = false;
             handle.h = Open(path, CheckAccess(ctx.how.apply));
@@ -379,7 +454,7 @@ namespace hsm::agent::vector
                 error = Failed(path, "opening", code);
                 return false;
             }
-            SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), &ctx.top.sd, FALSE };
+            SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), descriptor.sd, FALSE };
             if (CreateDirectoryW(path.c_str(), ctx.how.apply ? &attributes : nullptr))
                 created = true;
             else if (GetLastError() != ERROR_ALREADY_EXISTS)
@@ -409,9 +484,36 @@ namespace hsm::agent::vector
             return true;
         }
 
+        // The zone of an entry: `zone` below the state directory's own children; there, its name's (nullopt).
+        StateZone ZoneHere(const std::optional<StateZone>& zone, const std::wstring& name)
+        {
+            return zone ? *zone : ZoneOf(name);
+        }
+
+        bool IsStateFolder(const std::wstring& name)
+        {
+            for (const auto& folder : StateFolders())
+                if (_wcsicmp(folder.c_str(), name.c_str()) == 0)
+                    return true;
+            return false;
+        }
+
+        // A file where one of the state folders belongs: refused, Vector or the agent would write
+        // elsewhere than the install secured.
+        bool CheckStateFolderKind(const std::optional<StateZone>& zone, const fs::path& path, const EntryInfo& info,
+                                  std::string& error)
+        {
+            if (zone || info.is_dir || !IsStateFolder(path.filename().wstring()))
+                return true;
+            error = "refusing " + Utf8(path) + ": it is a file where the install keeps a folder; delete it and install again";
+            return false;
+        }
+
         // Every entry inside `dir`: reparse points, extra names and owners refused; with `apply`, what
-        // the DACLs expose collected into `exposure` (a `Change` one is refused at once).
-        bool CheckTree(Context& ctx, const fs::path& dir, Exposure& exposure, std::string& error)
+        // the DACLs expose collected into `exposure` (a `Change` one is refused at once). `zone`: nullopt
+        // for the state directory itself, whose children each have the zone of their name.
+        bool CheckTree(Context& ctx, const fs::path& dir, const std::optional<StateZone>& zone, Exposure& exposure,
+                       std::string& error)
         {
             std::vector<std::wstring> names;
             if (!List(dir, names, error))
@@ -419,6 +521,7 @@ namespace hsm::agent::vector
             for (const auto& name : names)
             {
                 const fs::path path = dir / name;
+                const StateZone here_zone = ZoneHere(zone, name);
                 FileHandle handle;
                 const Opened opened = OpenChild(ctx, path, READ_CONTROL | FILE_READ_ATTRIBUTES, handle, error);
                 if (opened == Opened::Gone)
@@ -426,13 +529,13 @@ namespace hsm::agent::vector
                 if (opened == Opened::Failed)
                     return false;
                 EntryInfo info;
-                if (!CheckEntry(ctx, path, handle.h, info, error))
+                if (!CheckEntry(ctx, path, handle.h, info, error, here_zone) || !CheckStateFolderKind(zone, path, info, error))
                     return false;
                 if (ctx.how.apply)
                 {
                     Exposure here = Exposure::None;
                     std::string who;
-                    if (!Judge(ctx, path, handle.h, info.is_dir, here, who, error))
+                    if (!Judge(ctx, path, handle.h, info.is_dir, here, who, error, here_zone))
                         return false;
                     if (here == Exposure::Change)
                     {
@@ -446,15 +549,25 @@ namespace hsm::agent::vector
                         exposure = here;
                 }
                 handle.Close();
-                if (info.is_dir && !CheckTree(ctx, path, exposure, error))
+                if (info.is_dir && !CheckTree(ctx, path, here_zone, exposure, error))
                     return false;
             }
             return true;
         }
 
+        // The descriptor of an entry: a folder directly in the state directory gets its zone's folder
+        // descriptor, anything else its zone's inherited one.
+        Descriptor& DescriptorOf(Context& ctx, const std::optional<StateZone>& zone, StateZone here_zone, bool is_dir)
+        {
+            const int i = Index(here_zone);
+            if (!zone && is_dir)
+                return ctx.folder[i];
+            return is_dir ? ctx.entry_dir[i] : ctx.entry_file[i];
+        }
+
         // Secure every entry inside `dir` in place, depth first. A folder is secured before it is
         // listed, so nothing can be added to it unseen.
-        bool SecureChildren(Context& ctx, const fs::path& dir, std::string& error)
+        bool SecureChildren(Context& ctx, const fs::path& dir, const std::optional<StateZone>& zone, std::string& error)
         {
             std::vector<std::wstring> names;
             if (!List(dir, names, error))
@@ -462,6 +575,7 @@ namespace hsm::agent::vector
             for (const auto& name : names)
             {
                 const fs::path path = dir / name;
+                const StateZone here_zone = ZoneHere(zone, name);
                 FileHandle handle;
                 const Opened opened = OpenChild(ctx, path, CheckAccess(true), handle, error);
                 if (opened == Opened::Gone)
@@ -469,11 +583,11 @@ namespace hsm::agent::vector
                 if (opened == Opened::Failed)
                     return false;
                 EntryInfo info;
-                if (!CheckEntry(ctx, path, handle.h, info, error) ||
-                    !Apply(path, handle.h, info.is_dir ? ctx.child_dir : ctx.child_file, error))
+                if (!CheckEntry(ctx, path, handle.h, info, error, here_zone) || !CheckStateFolderKind(zone, path, info, error) ||
+                    !Apply(path, handle.h, DescriptorOf(ctx, zone, here_zone, info.is_dir), error))
                     return false;
                 handle.Close();
-                if (info.is_dir && !SecureChildren(ctx, path, error))
+                if (info.is_dir && !SecureChildren(ctx, path, here_zone, error))
                     return false;
             }
             return true;
@@ -482,8 +596,8 @@ namespace hsm::agent::vector
         // Move the trusted content of `from` into the new folder `to`: every folder created anew (so no
         // handle opened in an old one reaches it), every file moved by the handle it was checked through.
         // What fails the checks now (a user's entry added since the check) is left behind.
-        bool MoveTree(Context& ctx, const fs::path& from, const fs::path& to, std::vector<fs::path>& emptied,
-                      std::string& error)
+        bool MoveTree(Context& ctx, const fs::path& from, const fs::path& to, const std::optional<StateZone>& zone,
+                      std::vector<fs::path>& emptied, std::string& error)
         {
             std::vector<std::wstring> names;
             if (!List(from, names, error))
@@ -492,12 +606,13 @@ namespace hsm::agent::vector
             {
                 const fs::path path = from / name;
                 const fs::path target = to / name;
+                const StateZone here_zone = ZoneHere(zone, name);
                 FileHandle handle;
                 std::string skip;
                 if (OpenChild(ctx, path, DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES, handle, skip) != Opened::Yes)
                     continue;
                 EntryInfo info;
-                if (!CheckEntry(ctx, path, handle.h, info, skip))
+                if (!CheckEntry(ctx, path, handle.h, info, skip, here_zone))
                     continue;
                 if (info.is_dir)
                 {
@@ -507,7 +622,7 @@ namespace hsm::agent::vector
                         error = Failed(target, "CreateDirectoryW", GetLastError());
                         return false;
                     }
-                    if (!MoveTree(ctx, path, target, emptied, error))
+                    if (!MoveTree(ctx, path, target, here_zone, emptied, error))
                         return false;
                     emptied.push_back(path);
                     continue;
@@ -556,7 +671,7 @@ namespace hsm::agent::vector
                         "Close it (restart the machine if unsure) and install again";
                 return false;
             }
-            SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), &ctx.top.sd, FALSE };
+            SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), ctx.state.sd, FALSE };
             if (!CreateDirectoryW(state.c_str(), &attributes))
             {
                 error = Failed(state, "creating it anew", GetLastError());
@@ -574,14 +689,14 @@ namespace hsm::agent::vector
                     error = Failed(state, "opening it anew", GetLastError()) + "; the previous one is in " + Utf8(aside);
                     return false;
                 }
-                if (!Apply(state, created.h, ctx.top, error))
+                if (!Apply(state, created.h, ctx.state, error))
                 {
                     error += "; the previous one is in " + Utf8(aside);
                     return false;
                 }
             }
             std::vector<fs::path> emptied;
-            if (!MoveTree(ctx, aside, state, emptied, error))
+            if (!MoveTree(ctx, aside, state, std::nullopt, emptied, error))
             {
                 error += "; what was not moved yet is in " + Utf8(aside);
                 return false;
@@ -591,6 +706,111 @@ namespace hsm::agent::vector
             for (const auto& dir : emptied)
                 RemoveDirectoryW(dir.c_str());
             return true;
+        }
+
+        // Create `path` with `descriptor` and mark its DACL auto-inherited (creation drops the mark).
+        bool CreateSecured(const fs::path& path, Descriptor& descriptor, std::string& error)
+        {
+            SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), descriptor.sd, FALSE };
+            if (!CreateDirectoryW(path.c_str(), &attributes))
+            {
+                error = Failed(path, "CreateDirectoryW", GetLastError());
+                return false;
+            }
+            FileHandle created;
+            created.h = Open(path, CheckAccess(true));
+            if (created.h == INVALID_HANDLE_VALUE)
+            {
+                error = Failed(path, "opening it after creating it", GetLastError());
+                return false;
+            }
+            return Apply(path, created.h, descriptor, error);
+        }
+
+        // The state folders that are missing, each created with its final security.
+        bool CreateStateFolders(Context& ctx, const fs::path& state_dir, std::string& error)
+        {
+            for (const auto& name : StateFolders())
+            {
+                const fs::path path = state_dir / name;
+                if (Missing(path) && !CreateSecured(path, ctx.folder[Index(ZoneOf(name))], error))
+                    return false;
+            }
+            return true;
+        }
+
+        bool SecureLogsRoot(Context& ctx, const fs::path& logs_dir, std::vector<std::string>& log, std::string& error)
+        {
+            FileHandle handle;
+            handle.h = Open(logs_dir, CheckAccess(true));
+            if (handle.h == INVALID_HANDLE_VALUE)
+            {
+                const DWORD code = GetLastError();
+                if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND)
+                {
+                    error = Failed(logs_dir, "opening", code);
+                    return false;
+                }
+                if (!ctx.how.grant_vector)
+                    return true;
+                return CreateSecured(logs_dir, ctx.logs, error);
+            }
+            // Only the root, through a handle that follows no link: what is below belongs to the accounts
+            // that created it, and any walk by name there could be redirected by a junction swapped in
+            // between two steps. The uninstall leaves the inherited copies of Vector's ACE below: they
+            // name the SID of a deleted service, which no process holds any more (only a service of that
+            // name, which an administrator would have to register, runs with it).
+            if (!CheckTopDirectory(ctx, logs_dir, handle.h, error) || !Apply(logs_dir, handle.h, ctx.logs, error))
+                return false;
+            if (!ctx.how.grant_vector)
+                log.push_back("HsmVector's ACEs taken off " + Utf8(logs_dir) +
+                              "; the copies the folders below inherited are left (inert once the service is deleted)");
+            return true;
+        }
+
+        bool SecurePolicyFile(Context& ctx, const fs::path& path, const std::string& content, std::string& error)
+        {
+            FileHandle handle;
+            handle.h = Open(path, CheckAccess(true));
+            if (handle.h != INVALID_HANDLE_VALUE)
+            {
+                EntryInfo info;
+                if (!CheckEntry(ctx, path, handle.h, info, error))
+                    return false;
+                if (info.is_dir)
+                {
+                    error = "refusing " + Utf8(path) + ": it is a folder, not the policy file";
+                    return false;
+                }
+                return Apply(path, handle.h, ctx.policy, error);
+            }
+            const DWORD code = GetLastError();
+            if (code != ERROR_FILE_NOT_FOUND)
+            {
+                error = Failed(path, "opening", code);
+                return false;
+            }
+            // A new file with its final security, so there is no moment in which another account may
+            // open it for writing.
+            SECURITY_ATTRIBUTES attributes{ sizeof(SECURITY_ATTRIBUTES), ctx.policy.sd, FALSE };
+            handle.h = CreateFileW(path.c_str(), GENERIC_WRITE | CheckAccess(true), 0, &attributes, CREATE_NEW,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle.h == INVALID_HANDLE_VALUE)
+            {
+                error = Failed(path, "creating", GetLastError());
+                return false;
+            }
+            DWORD written = 0;
+            if (!WriteFile(handle.h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr) ||
+                written != content.size() || !FlushFileBuffers(handle.h))
+            {
+                error = Failed(path, "writing", GetLastError());
+                handle.Close();
+                DeleteFileW(path.c_str());
+                return false;
+            }
+            // Creation drops the auto-inherited mark; set as on every other install.
+            return Apply(path, handle.h, ctx.policy, error);
         }
     } // namespace
 
@@ -615,7 +835,7 @@ namespace hsm::agent::vector
         {
             FileHandle handle;
             bool created = false;
-            if (!OpenTopDirectory(ctx, root, handle, created, error) || !CheckTopDirectory(ctx, root, handle.h, error))
+            if (!OpenTopDirectory(ctx, root, ctx.top, handle, created, error) || !CheckTopDirectory(ctx, root, handle.h, error))
                 return false;
             if (how.apply && !created)
             {
@@ -638,7 +858,7 @@ namespace hsm::agent::vector
         // HSM\vector and everything in it: checked first, then secured in place or rebuilt.
         FileHandle state;
         bool created = false;
-        if (!OpenTopDirectory(ctx, state_dir, state, created, error) || !CheckTopDirectory(ctx, state_dir, state.h, error))
+        if (!OpenTopDirectory(ctx, state_dir, ctx.state, state, created, error) || !CheckTopDirectory(ctx, state_dir, state.h, error))
             return false;
         Exposure exposure = Exposure::None;
         if (how.apply && !created)
@@ -654,15 +874,56 @@ namespace hsm::agent::vector
                 return false;
             }
         }
-        if (!CheckTree(ctx, state_dir, exposure, error))
+        if (!CheckTree(ctx, state_dir, std::nullopt, exposure, error))
             return false;
         if (!how.apply)
             return true;
         if (exposure == Exposure::AddOnly)
         {
             state.Close();
-            return Rebuild(ctx, state_dir, error) && SecureChildren(ctx, state_dir, error);
+            if (!Rebuild(ctx, state_dir, error))
+                return false;
         }
-        return Apply(state_dir, state.h, ctx.top, error) && SecureChildren(ctx, state_dir, error);
+        else if (!Apply(state_dir, state.h, ctx.state, error))
+            return false;
+        if (!SecureChildren(ctx, state_dir, std::nullopt, error))
+            return false;
+        return !how.grant_vector || CreateStateFolders(ctx, state_dir, error);
+    }
+
+    bool SecureProductLogsRoot(const fs::path& logs_dir, const StateHardening& how, std::vector<std::string>& log,
+                               std::string& error)
+    {
+        Context ctx(how);
+        return ctx.Init(error) && SecureLogsRoot(ctx, logs_dir, log, error);
+    }
+
+    bool WritePolicyFile(const fs::path& path, const std::string& content, const StateHardening& how, std::string& error)
+    {
+        Context ctx(how);
+        return ctx.Init(error) && SecurePolicyFile(ctx, path, content, error);
+    }
+
+    bool PrepareVectorState(const fs::path& state_dir, const std::wstring& service, std::string& error)
+    {
+        StateHardening how;
+        how.vector_service = service;
+        const fs::path root = state_dir.parent_path();
+        std::vector<std::string> unused;
+        return HardenVectorState(state_dir, how, error) && SecureProductLogsRoot(root / L"logs", how, unused, error) &&
+               WritePolicyFile(root / L"logs-policy.json", WindowsPolicyExample(root.parent_path().wstring()), how, error);
+    }
+
+    bool ReleaseVectorState(const fs::path& state_dir, const std::wstring& service, std::vector<std::string>& log,
+                            std::string& error)
+    {
+        StateHardening how;
+        how.vector_service = service;
+        how.grant_vector = false;
+        const fs::path root = state_dir.parent_path();
+        // Nothing is created: no state directory means nothing to take back there.
+        if (!Missing(state_dir) && !HardenVectorState(state_dir, how, error))
+            return false;
+        return SecureProductLogsRoot(root / L"logs", how, log, error);
     }
 } // namespace hsm::agent::vector
