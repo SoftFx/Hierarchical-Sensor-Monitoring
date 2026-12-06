@@ -7,7 +7,8 @@ Run by src/agent/tests/product_logs_e2e_smoke.ps1, standard library only (Python
 
 Two listeners:
 
-* the agent's server, plain HTTP on 127.0.0.1:<agent-port>, the routes the agent uses:
+* the agent's server, HTTPS on 127.0.0.1:<agent-port> (the agent always speaks TLS to its server,
+  whatever scheme its config names), the routes the agent uses:
   - POST /api/sensors/... (the collector's values and commands over the HTTP transport): 200, every
     answer carries the directive `X-Hsm-Directive: log-configuration:<version>`; the `Product logs/`
     values are recorded to <out>/sensors.jsonl;
@@ -218,33 +219,35 @@ def sink_handler(stub):
     return Handler
 
 
-class StoreServer(ThreadingHTTPServer):
-    """HTTPS on IPv4 and IPv6 (localhost may resolve to either); the TLS handshake runs in the
-    connection's thread, and a failed one is recorded (Vector refusing the certificate shows here)."""
+class TlsServer(ThreadingHTTPServer):
+    """HTTPS; the TLS handshake runs in the connection's thread, and a failed one is recorded to
+    `refused` (a client refusing the certificate shows there)."""
 
-    address_family = socket.AF_INET6
     daemon_threads = True
 
-    def __init__(self, address, handler, stub, context):
+    def __init__(self, address, handler, stub, context, refused):
         self.stub = stub
         self.context = context
+        self.refused = refused
         super().__init__(address, handler)
-
-    def server_bind(self):
-        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        super().server_bind()
 
     def finish_request(self, request, client_address):
         try:
             request = self.context.wrap_socket(request, server_side=True)
         except (ssl.SSLError, OSError) as error:
-            self.stub.record("sink-refused.jsonl", {"why": f"TLS handshake failed: {error}"})
+            self.stub.record(self.refused, {"why": f"TLS handshake failed: {error}"})
             return
         super().finish_request(request, client_address)
 
 
-class LoopbackServer(ThreadingHTTPServer):
-    daemon_threads = True
+class StoreServer(TlsServer):
+    """The store, on IPv4 and IPv6 (localhost may resolve to either)."""
+
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
 
 
 def main():
@@ -264,12 +267,12 @@ def main():
         json.dump(compose(stub.golden, args.print_configuration, args.sink_port), sys.stdout, indent=2)
         return
 
-    agent = LoopbackServer(("127.0.0.1", args.agent_port), agent_handler(stub))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(args.cert, args.key)
-    sink = StoreServer(("::", args.sink_port), sink_handler(stub), stub, context)
+    agent = TlsServer(("127.0.0.1", args.agent_port), agent_handler(stub), stub, context, "agent-refused.jsonl")
+    sink = StoreServer(("::", args.sink_port), sink_handler(stub), stub, context, "sink-refused.jsonl")
     threading.Thread(target=sink.serve_forever, daemon=True).start()
-    print(f"stub ready: agent http://127.0.0.1:{args.agent_port}, store https://localhost:{args.sink_port}", flush=True)
+    print(f"stub ready: agent https://127.0.0.1:{args.agent_port}, store https://localhost:{args.sink_port}", flush=True)
     agent.serve_forever()
 
 

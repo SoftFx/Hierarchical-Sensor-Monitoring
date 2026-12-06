@@ -7,11 +7,12 @@
 #   pwsh src/agent/tests/product_logs_e2e_smoke.ps1 -Bundle <agent bundle: hsm-agent.exe, vector\,
 #        install-hsmagent-service.cmd, uninstall-hsmagent-service.cmd> -SddlTool <hsm_agent_vector_smoke_tool.exe>
 #
-# The server and the log store are product_logs_e2e_stub.py (beside this script): plain HTTP for the
-# agent (the directive, GET /api/agent/log-configuration?platform=windows, the sensor values), HTTPS
-# with a basic-auth write login for Vector (VictoriaLogs' /insert/jsonline). Its host configuration
-# is the server's Windows golden (tests/contracts/product-logs/host-configuration.windows.json) with
-# the sinks pointed at it; see the stub for what else differs.
+# The server and the log store are product_logs_e2e_stub.py (beside this script): HTTPS for the
+# agent, which always speaks TLS to its server (the directive, GET /api/agent/log-configuration?
+# platform=windows, the sensor values), HTTPS with a basic-auth write login for Vector
+# (VictoriaLogs' /insert/jsonline). Its host configuration is the server's Windows golden
+# (tests/contracts/product-logs/host-configuration.windows.json) with the sinks pointed at it; see the
+# stub for what else differs.
 #
 # Checks, in order (each failure names what was expected; the diagnostics follow it):
 #   1. A W1 install: HsmVector registered as LocalSystem (W1's registration), its state directory
@@ -188,6 +189,7 @@ function New-StoreCertificates([string] $dir) {
     $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=localhost', $key, $sha256, $pkcs1)
     $san = [Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
     $san.AddDnsName('localhost')
+    $san.AddIpAddress([Net.IPAddress]::Loopback) # the stub's agent server, https://127.0.0.1
     $request.CertificateExtensions.Add($san.Build())
     $request.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true))
     $request.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
@@ -230,7 +232,7 @@ function Show-Diagnostics() {
         Write-Host "--- $agentLog (last 150 lines)"
         Get-Content -LiteralPath $agentLog -Tail 150 | Write-Host
     }
-    foreach ($name in 'fetches.jsonl', 'sink-refused.jsonl') {
+    foreach ($name in 'fetches.jsonl', 'agent-refused.jsonl', 'sink-refused.jsonl') {
         Write-Host "--- stub $name"; Read-Jsonl $name | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 4 | Write-Host }
     }
     Write-Host '--- stub requests (last 40)'
@@ -342,7 +344,7 @@ try {
     $bundleCopy = Join-Path $work 'bundle'
     Copy-Item -LiteralPath $Bundle -Destination $bundleCopy -Recurse
     @{
-        server      = @{ address = 'http://127.0.0.1'; port = $AgentPort; accessKey = $accessKey; transport = 'http' }
+        server      = @{ address = 'https://127.0.0.1'; port = $AgentPort; accessKey = $accessKey; transport = 'http' }
         identity    = @{ computerName = 'auto'; module = 'HSM Agent' }
         sensors     = @{ computer = $false; system = $false; disk = $false; network = $false; module = $true; process = $false }
         periods     = @{ collectMs = 5000 }
@@ -480,7 +482,7 @@ try {
 
     # --- 6. a second version with the Event Log ------------------------------------------------------
     Step "a second version ($($versions[2])) with the Event Log source"
-    Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$AgentPort/control/phase/2" | Out-Null
+    Invoke-RestMethod -Method Post -Uri "https://127.0.0.1:$AgentPort/control/phase/2" | Out-Null
     Wait-Until "the agent to fetch $($versions[2])" 90 { Read-Jsonl 'fetches.jsonl' | Where-Object { $_.version -eq $versions[2] } } | Out-Null
     Wait-Until "applied.json to say $($versions[2])" 90 { (Get-AppliedVersion) -eq $versions[2] } | Out-Null
     if (-not (Test-Path -LiteralPath (Join-Path $state 'config\source-events.json'))) { throw "config\source-events.json was not written" }
