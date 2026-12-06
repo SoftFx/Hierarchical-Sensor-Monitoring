@@ -104,6 +104,21 @@ try {
     $qsidtype = (sc.exe qsidtype $Service | Out-String); Write-Host $qsidtype
     if ($qsidtype -notmatch 'SERVICE_SID_TYPE\s*:\s*UNRESTRICTED') { throw "$Service SID type is not unrestricted" }
 
+    # A descriptor as Windows evaluates it: owner, control flags, then the deny ACEs and the allow ACEs
+    # each as a set. The order inside each group does not change access, and Windows' own ACL builders
+    # may reorder it; a deny after an allow does, so such a DACL is reported as it is and never matches.
+    function Get-CanonicalSddl([string] $sddl) {
+        if ($sddl -notmatch '^(?<head>O:.*?D:[A-Z]*)(?<aces>(\([^)]*\))*)$') { return $sddl }
+        $head = $Matches['head']
+        $aces = @([regex]::Matches($Matches['aces'], '\(([^)]*)\)') | ForEach-Object { $_.Groups[1].Value })
+        $firstAllow = [array]::FindIndex([string[]] $aces, [Predicate[string]] { param($a) -not $a.StartsWith('D;') })
+        if ($firstAllow -ge 0 -and @($aces | Select-Object -Skip $firstAllow | Where-Object { $_.StartsWith('D;') }).Count -gt 0) {
+            return "$sddl (a deny ACE after an allow ACE)"
+        }
+        $deny = @($aces | Where-Object { $_.StartsWith('D;') } | Sort-Object)
+        $allow = @($aces | Where-Object { -not $_.StartsWith('D;') } | Sort-Object)
+        return $head + (($deny + $allow | ForEach-Object { "($_)" }) -join '')
+    }
     # Every folder: owner and DACL exactly as vector_acl.hpp builds them (compared in .NET's SDDL form).
     function Get-Expected([string] $which) {
         $text = (& $Tool sddl $which $Service | Out-String).Trim()
@@ -112,7 +127,7 @@ try {
     function Assert-Descriptor([string] $path, [string] $which) {
         $actual = (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm('Owner, Access')
         $expected = Get-Expected $which
-        if ($actual -ne $expected) { throw "$path is $actual, expected $expected" }
+        if ((Get-CanonicalSddl $actual) -ne (Get-CanonicalSddl $expected)) { throw "$path is $actual, expected $expected (ACE order inside the deny and the allow group ignored)" }
         Write-Host "$path ok: $actual"
     }
     Assert-Descriptor $state 'state-dir'

@@ -125,12 +125,28 @@ function Invoke-Script([string] $script) {
     return $p.ExitCode
 }
 
+# A descriptor as Windows evaluates it: owner, control flags, then the deny ACEs and the allow ACEs
+# each as a set. The order inside each group does not change access, and Windows' own ACL builders
+# may reorder it; a deny after an allow does, so such a DACL is reported as it is and never matches.
+function Get-CanonicalSddl([string] $sddl) {
+    if ($sddl -notmatch '^(?<head>O:.*?D:[A-Z]*)(?<aces>(\([^)]*\))*)$') { return $sddl }
+    $head = $Matches['head']
+    $aces = @([regex]::Matches($Matches['aces'], '\(([^)]*)\)') | ForEach-Object { $_.Groups[1].Value })
+    $firstAllow = [array]::FindIndex([string[]] $aces, [Predicate[string]] { param($a) -not $a.StartsWith('D;') })
+    if ($firstAllow -ge 0 -and @($aces | Select-Object -Skip $firstAllow | Where-Object { $_.StartsWith('D;') }).Count -gt 0) {
+        return "$sddl (a deny ACE after an allow ACE)"
+    }
+    $deny = @($aces | Where-Object { $_.StartsWith('D;') } | Sort-Object)
+    $allow = @($aces | Where-Object { -not $_.StartsWith('D;') } | Sort-Object)
+    return $head + (($deny + $allow | ForEach-Object { "($_)" }) -join '')
+}
+
 function Assert-Descriptor([string] $path, [string] $which) {
     $text = (& $SddlTool sddl $which $vectorService | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { throw "the SDDL tool failed for '$which'" }
     $expected = ([Security.AccessControl.RawSecurityDescriptor]::new($text)).GetSddlForm('Owner, Access')
     $actual = (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm('Owner, Access')
-    if ($actual -ne $expected) { throw "$path has the descriptor $actual, the agent's vector_acl.hpp builds $expected ($which)" }
+    if ((Get-CanonicalSddl $actual) -ne (Get-CanonicalSddl $expected)) { throw "$path has the descriptor $actual, the agent's vector_acl.hpp builds $expected ($which)" }
     Ok "$path is $which ($actual)"
 }
 
@@ -353,7 +369,7 @@ try {
     Step 'the folders'
     $rootSddl = (Get-Acl -LiteralPath $root).GetSecurityDescriptorSddlForm('Owner, Access')
     $rootExpected = ([Security.AccessControl.RawSecurityDescriptor]::new('O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')).GetSddlForm('Owner, Access')
-    if ($rootSddl -ne $rootExpected) { throw "$root is $rootSddl, expected $rootExpected" }
+    if ((Get-CanonicalSddl $rootSddl) -ne (Get-CanonicalSddl $rootExpected)) { throw "$root is $rootSddl, expected $rootExpected" }
     Ok "$root is $rootSddl"
     Assert-Descriptor $state 'state-dir'
     Assert-Descriptor (Join-Path $state 'config') 'zone-read'
