@@ -713,8 +713,8 @@ its root helper do between them, in one process:
   failing), so `Vector running` turns to Timeout. `Errors` and `Discarded events` are the change of a
   total since a previous status: each reading is measured from the last status posted, except one whose
   post failed, which stays measured from its older status, so the next good post carries the failed
-  interval's increments (rule 8; per sensor, as the collector posts). The Linux probe advances its
-  previous status whether or not the post succeeded (the same loss there, not fixed in this step).
+  interval's increments (rule 8; per sensor, as the collector posts). The Linux probe does the same
+  (`Baselines` in `probe_only/product_logs.rs`).
 - **Preparation while Vector is stopped.** `PrepareVectorState` (zones, `handover`, `HSM\logs`, the policy
   file) walks the state directory, so it runs only while HsmVector is stopped: when the worker starts and
   the service is stopped (or missing), and inside the `start` and `restart` callbacks right before Vector
