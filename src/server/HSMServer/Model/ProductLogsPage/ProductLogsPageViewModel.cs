@@ -28,6 +28,7 @@ namespace HSMServer.Model.ProductLogsPage
 
         public string Tab { get; }
 
+        // The product to select on the products tab, and the product filter of the hosts tab.
         public Guid? ProductId { get; }
 
         // The product type to open on the types tab: one of the types (compared exactly, as names are), or null.
@@ -35,16 +36,23 @@ namespace HSMServer.Model.ProductLogsPage
 
         public string Section { get; }
 
+        // The platform and state filters of the hosts tab (step 8.6): one of the values the hosts list takes, or null.
+        public string HostPlatform { get; }
+
+        public string HostState { get; }
+
         public string InitialJson { get; }
 
 
         public ProductLogsPageViewModel(string tab, Guid? productId, IReadOnlyList<ProductLogsListItemDto> products, IReadOnlyList<string> productTypes,
-            string typeName = null, string section = null)
+            string typeName = null, string section = null, string hostPlatform = null, string hostState = null)
         {
             Tab = Tabs.FirstOrDefault(t => string.Equals(t, tab, StringComparison.OrdinalIgnoreCase)) ?? ProductsTab;
             ProductId = productId is Guid id && products.Any(p => p.ProductId == id) ? id : null;
             TypeName = typeName is not null && productTypes.Contains(typeName, StringComparer.Ordinal) ? typeName : null;
             Section = TypeSections.FirstOrDefault(s => string.Equals(s, section, StringComparison.OrdinalIgnoreCase)) ?? TypeSections[0];
+            HostPlatform = ProductLogsAdministrationService.HostPlatformFilters.FirstOrDefault(p => p == hostPlatform);
+            HostState = ProductLogsAdministrationService.HostStates.FirstOrDefault(s => s == hostState);
 
             InitialJson = JsonSerializer.Serialize(new ProductLogsPageData
             {
@@ -54,6 +62,8 @@ namespace HSMServer.Model.ProductLogsPage
                 ProductTypes = productTypes,
                 TypeName = TypeName,
                 Section = Section,
+                HostPlatform = HostPlatform,
+                HostState = HostState,
             }, JsonOptions);
         }
 
@@ -71,6 +81,10 @@ namespace HSMServer.Model.ProductLogsPage
             public string TypeName { get; init; }
 
             public string Section { get; init; }
+
+            public string HostPlatform { get; init; }
+
+            public string HostState { get; init; }
         }
     }
 

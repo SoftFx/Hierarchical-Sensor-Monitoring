@@ -363,7 +363,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             return true;
         }
 
-        private static readonly Dictionary<HostCompositionOutcome, string> CompositionStates = new()
+        internal static readonly Dictionary<HostCompositionOutcome, string> CompositionStates = new()
         {
             [HostCompositionOutcome.Composed] = "composed",
             [HostCompositionOutcome.StoreOff] = "storeOff",

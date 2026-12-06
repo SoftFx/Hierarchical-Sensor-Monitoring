@@ -609,6 +609,37 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         [Fact]
+        public async Task ThePage_OpensTheHostsTabWithTheFiltersOfTheLink_AndDropsAFilterItDoesNotKnow()
+        {
+            var product = await AddProductAsync();
+
+            var model = Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(
+                Controller(_admin).Index("hosts", product.Id, platform: "windows", state: "notApplied")).Model);
+
+            Assert.Equal(("hosts", product.Id, "windows", "notApplied"), (model.Tab, model.ProductId, model.HostPlatform, model.HostState));
+
+            using var json = System.Text.Json.JsonDocument.Parse(model.InitialJson);
+            Assert.Equal("windows", json.RootElement.GetProperty("hostPlatform").GetString());
+            Assert.Equal("notApplied", json.RootElement.GetProperty("hostState").GetString());
+
+            var unknown = Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(
+                Controller(_admin).Index("hosts", null, platform: "<b>macos</b>", state: "NOTAPPLIED")).Model);
+            Assert.Equal(((string)null, (string)null), (unknown.HostPlatform, unknown.HostState));
+        }
+
+        // The store and hosts tabs (#2043, step 8.6) answer what REST answers: the same validation keys.
+        [Fact]
+        public async Task TheStoreAndHostsTabReads_AnswerThe400KeysOfRest()
+        {
+            var volumes = await Controller(_admin).Volumes("2h");
+            var hosts = Controller(_admin).AllHosts(null, "macos", null, null, 501);
+
+            Assert.Equal((400, "window"), (StatusOf(volumes), string.Join(",", ErrorOf(volumes).Details.Keys)));
+            Assert.Equal((400, "limit,platform"), (StatusOf(hosts), string.Join(",", ErrorOf(hosts).Details.Keys.Order(StringComparer.Ordinal))));
+            Assert.Equal(StatusOf(await Rest().GetLogVolumes("2h")), StatusOf(volumes));
+        }
+
+        [Fact]
         public async Task AStoreNameAttachedFromTheNamesTab_IsALogNameOfTheProduct()
         {
             var product = await AddProductAsync();
@@ -645,7 +676,9 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.FolderTenant), false, c => c.FolderTenant(_folderId)),
             new(nameof(ProductLogsController.Names), false, c => c.Names()),
             new(nameof(ProductLogsController.StoreNames), false, c => c.StoreNames()),
-            new(nameof(ProductLogsController.Store), false, c => c.Store()),
+            new(nameof(ProductLogsController.Store), false, c => c.Store(hits: true).GetAwaiter().GetResult()),
+            new(nameof(ProductLogsController.Volumes), false, c => c.Volumes("24h").GetAwaiter().GetResult()),
+            new(nameof(ProductLogsController.AllHosts), false, c => c.AllHosts(product, "windows", "notApplied", 0, 50)),
             new(nameof(ProductLogsController.MaskingRules), false, c => c.MaskingRules()),
             new(nameof(ProductLogsController.ProductTypeSensors), false, c => c.ProductTypeSensors(type)),
             new(nameof(ProductLogsController.ProductTypeQueries), false, c => c.ProductTypeQueries(type)),

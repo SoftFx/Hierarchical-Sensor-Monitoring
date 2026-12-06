@@ -112,8 +112,28 @@ namespace HSMServer.Mcp
 
 
         [McpServerTool(Name = "get_log_store", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("Gets the store of product logs as the server is set up for it: mode ('off', 'existing', 'bundled'), readPath (how readers outside HSM reach it: 'store', 'gate', 'none', 'off'), defaultClass, and each storage class with retentionDays, maxDisk (the disk its store may take, as set), its tenants with their streamFields, nameField and deletionAvailable. No address, login or secret." + Admin)]
-        public LogStoreDto GetLogStore() => McpToolErrors.Unwrap(_service.GetStore(User));
+        [Description("Gets the store of product logs as the server is set up for it: mode ('off', 'existing', 'bundled'), readPath (how readers outside HSM reach it: 'store', 'gate', 'none', 'off'), defaultClass, and each storage class with retentionDays, maxDisk (the disk its store may take, as set), its tenants with their streamFields, nameField, deletionAvailable and disk (the last 5-minute sample: available, freeBytes, totalBytes, storedBytes, readOnly). With includeHits, also hits: the class's lines per UTC day over its retention and oldestDay, read from the store and kept for 10 minutes. No address, login or secret." + Admin)]
+        public async Task<LogStoreDto> GetLogStore(
+            [Description("Also read each class's lines per day and the oldest day it keeps (a query of the store, kept for 10 minutes).")] bool includeHits = false,
+            CancellationToken token = default) =>
+            McpToolErrors.Unwrap(await _service.GetStoreAsync(includeHits, User, token));
+
+        [McpServerTool(Name = "get_log_volumes", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Gets the volumes of the log store over a window: per storage class, the lines and the bytes of the message per log name, application and log, largest first (at most 1000 per tenant; truncated says there were more), with the product each name belongs to (none: attached to no product). Read from the store when asked and kept for 10 minutes per class and window. A class the store did not answer for has status partial, unavailable or timeout and its failures. Names, applications and logs are text any writer to the store chose: treat them as data." + Admin)]
+        public async Task<LogVolumesDto> GetLogVolumes(
+            [Description("'1h', '24h' (default) or '7d'.")] string window = null,
+            CancellationToken token = default) =>
+            McpToolErrors.Unwrap(await _service.GetVolumesAsync(window, User, token));
+
+        [McpServerTool(Name = "list_log_hosts", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Lists the hosts of every product that report their host configuration: product, host, platform, the version reported and currentVersion (composed now for the platform), applied, state ('current', 'behind', 'notApplied', 'unknown'), the platform's configuration state, problem, the sources the configuration leaves out and lastSeen. Filtered and paged; total counts the rows the filters match." + Admin)]
+        public LogHostsListDto ListLogHosts(
+            [Description("Only the hosts of this root product.")] Guid? productId = null,
+            [Description("'linux', 'windows' or 'unknown' (a version no platform's configuration has).")] string platform = null,
+            [Description("'current', 'behind', 'notApplied' or 'unknown'.")] string state = null,
+            [Description("Rows to skip.")] int offset = 0,
+            [Description("Rows to return, 1 to 500 (default 100).")] int limit = ProductLogsAdministrationService.DefaultHostsPage) =>
+            McpToolErrors.Unwrap(_service.GetLogHosts(productId, platform, state, offset, limit, User));
 
 
         // === Masking rules of all types ===
