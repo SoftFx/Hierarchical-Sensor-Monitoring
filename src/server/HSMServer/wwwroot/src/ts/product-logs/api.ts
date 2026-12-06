@@ -204,6 +204,84 @@ export interface StoreClass {
     retentionDays: number | null;
     maxDisk: string | null;
     nameField: string;
+    tenants?: { tenant: string; streamFields: string[] }[];
+    // The last sample of the class's instance (step 8.6); null before the first.
+    disk?: StoreDisk | null;
+    // Only with ?hits=true.
+    hits?: StoreHits | null;
+}
+
+export interface StoreDisk {
+    sampledAt: string;
+    available: boolean;
+    status: string;
+    freeBytes: number | null;
+    totalBytes: number | null;
+    storedBytes: number | null;
+    readOnly: boolean;
+}
+
+export interface StoreHits {
+    status: string;
+    from: string;
+    to: string;
+    computedAt: string;
+    oldestDay: string | null;
+    totalLines: number;
+    days: { day: string; lines: number }[];
+    failures: string[];
+}
+
+// The volumes of the store over a window (LogVolumesDto, step 8.6). Names, applications and logs are any text a writer
+// to the store chose.
+export interface LogVolumes {
+    window: string;
+    mode: string;
+    classes: {
+        name: string;
+        status: string;
+        from: string;
+        to: string;
+        computedAt: string;
+        truncated: boolean;
+        failures: string[];
+        volumes: LogVolume[];
+    }[];
+}
+
+export interface LogVolume {
+    tenant: string;
+    name: string;
+    application: string;
+    log: string;
+    lines: number;
+    bytes: number;
+    productId: string | null;
+    productName: string | null;
+}
+
+// The hosts of every product (LogHostsListDto, step 8.6).
+export interface LogHostsList {
+    total: number;
+    offset: number;
+    limit: number;
+    hosts: LogHostsItem[];
+}
+
+export interface LogHostsItem {
+    productId: string;
+    productName: string | null;
+    host: string;
+    platform: string | null;
+    version: string | null;
+    currentVersion: string | null;
+    applied: boolean;
+    state: string;
+    configuration: string | null;
+    problem: string | null;
+    status: string | null;
+    skippedSources: { sourceId: string; reason: string }[];
+    lastSeen: string | null;
 }
 
 export interface LogStore {
@@ -318,6 +396,9 @@ export interface PageData {
     productTypes: string[];
     typeName: string | null;
     section: string | null;
+    // The filters of the hosts tab (?platform=, ?state=); its product filter is productId.
+    hostPlatform: string | null;
+    hostState: string | null;
 }
 
 

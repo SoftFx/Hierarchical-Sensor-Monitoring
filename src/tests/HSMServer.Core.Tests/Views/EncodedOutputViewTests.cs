@@ -236,6 +236,37 @@ namespace HSMServer.Core.Tests.Views
             // The types tab is markup of the view only: its data arrives from the JSON actions.
             Assert.Contains("id=\"pl-pane-types\"", html);
             Assert.DoesNotContain("coming in a later step", html[html.IndexOf("id=\"pl-pane-types\"", StringComparison.Ordinal)..html.IndexOf("id=\"pl-pane-store\"", StringComparison.Ordinal)]);
+
+            // So are the Store and Hosts tabs (step 8.6): store names and hosts arrive from the JSON actions, and no tab but
+            // Deletion is a placeholder any more.
+            var storeAndHosts = html[html.IndexOf("id=\"pl-pane-store\"", StringComparison.Ordinal)..html.IndexOf("id=\"pl-pane-deletion\"", StringComparison.Ordinal)];
+            Assert.Contains("id=\"plVolumesLoad\"", storeAndHosts);
+            Assert.Contains("id=\"pl-pane-hosts\"", storeAndHosts);
+            Assert.Contains("<option value=\"notApplied\">", storeAndHosts);
+            Assert.DoesNotContain("coming in a later step", storeAndHosts);
+            Assert.Contains("coming in a later step", html[html.IndexOf("id=\"pl-pane-deletion\"", StringComparison.Ordinal)..]);
+        }
+
+        [Fact]
+        public async Task ProductLogsPage_CarriesTheHostsFiltersOfItsLink_InItsJsonBlock()
+        {
+            var model = new HSMServer.Model.ProductLogsPage.ProductLogsPageViewModel("hosts", null, [], [], hostPlatform: "windows", hostState: Markup);
+
+            var html = await Render("~/Views/ProductLogs/Index.cshtml", model);
+            var start = html.IndexOf("<script id=\"productLogsData\" type=\"application/json\">", StringComparison.Ordinal);
+            var json = html[(html.IndexOf('>', start) + 1)..html.IndexOf("</script>", start, StringComparison.Ordinal)];
+
+            using var document = System.Text.Json.JsonDocument.Parse(json);
+            Assert.Equal("hosts", document.RootElement.GetProperty("tab").GetString());
+            Assert.Equal("windows", document.RootElement.GetProperty("hostPlatform").GetString());
+            Assert.Equal(System.Text.Json.JsonValueKind.Null, document.RootElement.GetProperty("hostState").ValueKind);
+            Assert.DoesNotContain("<img src=x", html);
+
+            // The scripts find their elements by id: a tab that reused another's id would write into the other tab.
+            var ids = System.Text.RegularExpressions.Regex.Matches(html, " id=\"([^\"]+)\"").Select(m => m.Groups[1].Value).ToList();
+            Assert.Empty(ids.GroupBy(id => id).Where(g => g.Count() > 1).Select(g => g.Key));
+            Assert.Contains("plAllHosts", ids);
+            Assert.Contains("plHosts", ids);
         }
 
         [Fact]
