@@ -344,7 +344,10 @@ try {
     $bundleCopy = Join-Path $work 'bundle'
     Copy-Item -LiteralPath $Bundle -Destination $bundleCopy -Recurse
     @{
-        server      = @{ address = 'https://127.0.0.1'; port = $AgentPort; accessKey = $accessKey; transport = 'http' }
+        # The agent always speaks TLS to its server, and its Schannel check of revocation fails for this
+        # test CA (no CRL distribution point): the agent leg skips verification. Vector's leg to the store
+        # keeps it, against the CA trusted above.
+        server      = @{ address = 'https://127.0.0.1'; port = $AgentPort; accessKey = $accessKey; allowUntrustedCertificate = $true; transport = 'http' }
         identity    = @{ computerName = 'auto'; module = 'HSM Agent' }
         sensors     = @{ computer = $false; system = $false; disk = $false; network = $false; module = $true; process = $false }
         periods     = @{ collectMs = 5000 }
