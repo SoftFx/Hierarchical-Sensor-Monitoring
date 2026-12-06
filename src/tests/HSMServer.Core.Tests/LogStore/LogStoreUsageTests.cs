@@ -244,11 +244,12 @@ namespace HSMServer.Core.Tests.LogStore
         }
 
         [Fact]
-        public async Task ATenantTheStoreRefuses_IsNamedByItsStatusOnly_NeverByTheStoresMessage()
+        public async Task ATenantTheStoreRefuses_IsNamedByItsStatusOnly_NeverByTheStoresMessage_NotEvenInTheLog()
         {
             const string message = "cannot parse query: password=hunter2 in line 'secret-line-text'";
             var client = new FakeClient((target, _) => target.AccountId == 7 ? Fail(LogStoreCallStatus.Refused, message) : Rows(Row("product", "a", "x", "y", 1, 2)));
             var usage = Usage(client);
+            using var log = new HSMServer.Core.Tests.Infrastructure.WarnCapture(_ => true, NLog.LogLevel.Trace, "*");
 
             var volumes = await usage.GetVolumesAsync("short", LogVolumeWindow.Day, default);
             var hits = await usage.GetHitsAsync("long", default);
@@ -257,7 +258,9 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Equal(["7:0: Refused"], volumes.Failures);
             Assert.Equal(["7:0: Refused"], hits.Failures);
 
-            foreach (var text in volumes.Failures.Concat(hits.Failures).Append(volumes.ToString()).Append(hits.ToString()))
+            // Not in the server log either: the store's message can quote what it read.
+            Assert.Contains(log.Lines, line => line.Contains("could not be read (Refused)"));
+            foreach (var text in volumes.Failures.Concat(hits.Failures).Append(volumes.ToString()).Append(hits.ToString()).Concat(log.Lines))
             {
                 Assert.DoesNotContain("hunter2", text);
                 Assert.DoesNotContain("secret-line-text", text);

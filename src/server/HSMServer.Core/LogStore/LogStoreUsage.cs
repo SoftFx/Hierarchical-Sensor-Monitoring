@@ -378,8 +378,8 @@ namespace HSMServer.Core.LogStore
             return result ?? timedOut();
         }
 
-        // One query; null when it failed, which is added to failures as "tenant: status" (the store's message, which can
-        // quote what it read, only goes to the server log).
+        // One query; null when it failed, which is added to failures as "tenant: status". The store's message is never
+        // used, not even in the server log: it can quote what the store read.
         private async Task<LogStoreRows> QueryAsync(LogStoreTarget target, string query, DateTime from, DateTime to, int maxRows, List<string> failures,
             CancellationToken deadline)
         {
@@ -389,7 +389,7 @@ namespace HSMServer.Core.LogStore
             if (answer.IsOk)
                 return answer.Value;
 
-            _logger.Warn($"Product logs: the usage of {target} could not be read ({answer.Status}): {answer.Message}");
+            _logger.Warn($"Product logs: the usage of {target} could not be read ({answer.Status})");
             failures.Add($"{target.Tenant}: {answer.Status}");
 
             return null;
