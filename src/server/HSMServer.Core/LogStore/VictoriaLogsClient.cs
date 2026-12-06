@@ -17,7 +17,7 @@ namespace HSMServer.Core.LogStore
     // The read client of a VictoriaLogs store (#2036): the HTTP query API with the tenant in the AccountID/ProjectID
     // headers and the read login as basic auth. The HttpClient comes from the factory; its own timeout is not used, each
     // call has its own.
-    public sealed class VictoriaLogsClient : ILogStoreClient
+    public sealed class VictoriaLogsClient : ILogStoreClient, ILogStoreDeleteClient
     {
         public static readonly TimeSpan HealthTimeout = TimeSpan.FromSeconds(5);
 
@@ -485,6 +485,141 @@ namespace HSMServer.Core.LogStore
         }
 
 
+        // === Deletion by filter (#2043, step 8.7): the target's delete login, never its read login ===
+
+        public async Task<LogStoreResult<string>> StartDeleteAsync(LogStoreTarget target, string filter, CancellationToken token)
+        {
+            ArgumentNullException.ThrowIfNull(target);
+            ArgumentException.ThrowIfNullOrWhiteSpace(filter);
+
+            const string path = "/delete/run_task";
+
+            var answer = await SendAsync(target, target.Delete, path, QueryTimeout, token,
+                                         new FormUrlEncodedContent([new KeyValuePair<string, string>("filter", filter)]));
+
+            if (!answer.IsOk)
+                return LogStoreResult<string>.Fail(answer.Status, answer.Message);
+
+            var id = ParseTaskId(answer.Value);
+
+            return id is null
+                ? LogStoreResult<string>.Fail(LogStoreCallStatus.InvalidResponse, $"{target}: {path} answered without a task id.")
+                : LogStoreResult<string>.Ok(id);
+        }
+
+        public async Task<LogStoreResult<IReadOnlyList<LogStoreDeleteTask>>> GetDeleteTasksAsync(LogStoreTarget target, CancellationToken token)
+        {
+            ArgumentNullException.ThrowIfNull(target);
+
+            const string path = "/delete/active_tasks";
+
+            var answer = await SendAsync(target, target.Delete, path, QueryTimeout, token);
+
+            if (!answer.IsOk)
+                return LogStoreResult<IReadOnlyList<LogStoreDeleteTask>>.Fail(answer.Status, answer.Message);
+
+            var tasks = ParseDeleteTasks(answer.Value);
+
+            return tasks is null
+                ? LogStoreResult<IReadOnlyList<LogStoreDeleteTask>>.Fail(LogStoreCallStatus.InvalidResponse, $"{target}: {path} answered something that is not a task list.")
+                : LogStoreResult<IReadOnlyList<LogStoreDeleteTask>>.Ok(tasks);
+        }
+
+        public async Task<LogStoreResult<bool>> StopDeleteAsync(LogStoreTarget target, string taskId, CancellationToken token)
+        {
+            ArgumentNullException.ThrowIfNull(target);
+
+            if (!IsTaskId(taskId))
+                throw new ArgumentException("Not a task id.", nameof(taskId));
+
+            var answer = await SendAsync(target, target.Delete, "/delete/stop_task", QueryTimeout, token,
+                                         new FormUrlEncodedContent([]), ("task_id", taskId));
+
+            return answer.IsOk ? LogStoreResult<bool>.Ok(true) : LogStoreResult<bool>.Fail(answer.Status, answer.Message);
+        }
+
+        // A task id as the store makes them: digits.
+        public static bool IsTaskId(string text) =>
+            !string.IsNullOrEmpty(text) && text.Length <= 32 && text.All(c => c is >= '0' and <= '9');
+
+        // {"task_id":"1796519614856303368"}; a number is taken too. Null when there is none or it is not a plain id.
+        internal static string ParseTaskId(byte[] body)
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(body);
+
+                if (document.RootElement.ValueKind != JsonValueKind.Object || !document.RootElement.TryGetProperty("task_id", out var id))
+                    return null;
+
+                var text = id.ValueKind switch
+                {
+                    JsonValueKind.String => id.GetString(),
+                    JsonValueKind.Number => id.GetRawText(),
+                    _ => null,
+                };
+
+                return IsTaskId(text) ? text : null;
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        // [{"task_id":"...","tenant_ids":[{"account_id":0,"project_id":0}],"filter":"...","start_time":"2026-12-06T01:25:03.6Z"}]
+        internal static List<LogStoreDeleteTask> ParseDeleteTasks(byte[] body)
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(body);
+
+                if (document.RootElement.ValueKind != JsonValueKind.Array)
+                    return null;
+
+                var tasks = new List<LogStoreDeleteTask>();
+
+                foreach (var item in document.RootElement.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("task_id", out var idElement))
+                        return null;
+
+                    var id = idElement.ValueKind == JsonValueKind.String ? idElement.GetString() : idElement.GetRawText();
+
+                    if (!IsTaskId(id))
+                        return null;
+
+                    var tenants = new List<HSMServer.Core.ProductLogs.LogTenant>();
+
+                    if (item.TryGetProperty("tenant_ids", out var tenantIds) && tenantIds.ValueKind == JsonValueKind.Array)
+                        foreach (var tenant in tenantIds.EnumerateArray())
+                        {
+                            if (tenant.ValueKind != JsonValueKind.Object
+                                || !tenant.TryGetProperty("account_id", out var account) || !account.TryGetUInt32(out var accountId)
+                                || !tenant.TryGetProperty("project_id", out var project) || !project.TryGetUInt32(out var projectId))
+                                return null;
+
+                            tenants.Add(new HSMServer.Core.ProductLogs.LogTenant(accountId, projectId));
+                        }
+
+                    var filter = item.TryGetProperty("filter", out var f) && f.ValueKind == JsonValueKind.String ? f.GetString() : null;
+                    DateTime? started = item.TryGetProperty("start_time", out var s) && s.ValueKind == JsonValueKind.String
+                        && DateTime.TryParse(s.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var time)
+                        ? DateTime.SpecifyKind(time, DateTimeKind.Utc)
+                        : null;
+
+                    tasks.Add(new LogStoreDeleteTask(id, tenants, filter, started));
+                }
+
+                return tasks;
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+
         private Task<LogStoreResult<byte[]>> SendAsync(LogStoreTarget target, LogStoreLogin login, string path, TimeSpan timeout,
                                                        CancellationToken token, params (string Name, string Value)[] query) =>
             SendAsync(target, login, path, timeout, token, null, query);
@@ -504,7 +639,7 @@ namespace HSMServer.Core.LogStore
             {
                 if (!_secrets.TryRead(login.PasswordSecret, out var password))
                     return LogStoreResult<byte[]>.Fail(LogStoreCallStatus.MissingSecret,
-                                                       $"{target}: the password of the read login '{login.User}' is not in the secret file '{login.PasswordSecret}'.");
+                                                       $"{target}: the password of the login '{login.User}' is not in the secret file '{login.PasswordSecret}'.");
 
                 request.Headers.Authorization = new AuthenticationHeaderValue("Basic",
                     Convert.ToBase64String(Encoding.UTF8.GetBytes($"{login.User}:{password}")));

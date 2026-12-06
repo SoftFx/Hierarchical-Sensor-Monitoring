@@ -351,7 +351,9 @@ services:
   # with COMPOSE_PROFILES=product-logs in .env; HSM_LOGS_MODE=bundled in .env and LogStore.Mode =
   # Bundled in Config/appsettings.json switch HSM and Caddy to it.
   # Not published: hosts write through Caddy (/logs/<class>/insert/jsonline, a write login per
-  # class and tenant), HSM reads inside this network. Retention and disk cap are read at start:
+  # class and tenant), HSM reads inside this network. -delete.enable lets HSM delete lines by
+  # filter (#2043, D4) from inside this network; Caddy keeps /logs/<class>/delete/* at 404.
+  # Retention and disk cap are read at start:
   # change them in .env and run `docker compose up -d`, which recreates the instance.
   logs-short:
     <<: *hsm-log-store
@@ -366,6 +368,7 @@ services:
       - '-search.maxQueryDuration=${HSM_LOGS_MAX_QUERY_DURATION:-30s}'
       - '-search.maxConcurrentRequests=${HSM_LOGS_MAX_CONCURRENT_QUERIES:-4}'
       - '-search.maxQueueDuration=10s'
+      - '-delete.enable'
     volumes:
       - '${HSM_LOGS_DATA:-./LogStore}/short:/vl'
 
@@ -382,6 +385,7 @@ services:
       - '-search.maxQueryDuration=${HSM_LOGS_MAX_QUERY_DURATION:-30s}'
       - '-search.maxConcurrentRequests=${HSM_LOGS_MAX_CONCURRENT_QUERIES:-4}'
       - '-search.maxQueueDuration=10s'
+      - '-delete.enable'
     volumes:
       - '${HSM_LOGS_DATA:-./LogStore}/long:/vl'
 ```

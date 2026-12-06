@@ -46,14 +46,16 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         private readonly ILogQueryAddresses _queryAddresses;
         private readonly LogPreviewStoreReader _previewReader;
         private readonly LogStoreUsage _usage;
+        private readonly LogStoreDeletions _deletions;
 
 
         public ProductLogsAdministrationService(ProductLogsService model, ProductLogsStoreNames storeNames, ILogStoreSettings store,
             ILogStoreNameSource storeSource, IFolderManager folders, IApiTokenAuthorizationService authorization, IUserManager users,
             HostLogConfigurationService hosts = null, LogSensorDryRun dryRun = null, LogSensorScheduler scheduler = null,
             LogStoreOptions storeOptions = null, ILogQueryAddresses queryAddresses = null, LogPreviewStoreReader previewReader = null,
-            TimeSpan? previewDeadline = null, LogStoreUsage usage = null)
+            TimeSpan? previewDeadline = null, LogStoreUsage usage = null, LogStoreDeletions deletions = null)
         {
+            _deletions = deletions;
             _usage = usage;
             _previewDeadline = previewDeadline ?? PreviewDeadline;
             _storeOptions = storeOptions ?? LogStoreOptions.Off;
@@ -359,6 +361,243 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     Hosts = [.. matched.Skip(skip).Take(take)],
                 });
             });
+
+
+        // === Deletion by filter (#2043, step 8.7, D4) ===
+
+        private const string NoStoreMessage = "No log store is configured: there is nothing to delete.";
+
+        /// <summary>
+        /// Counts what a deletion would delete, per class and tenant, with each class's read login, and answers the token that
+        /// confirms exactly this deletion for this caller for 10 minutes, once. A write right: the token starts a deletion.
+        /// Nothing is deleted or journaled.
+        /// </summary>
+        public async Task<PolicyWriteResult<LogDeletionPreviewDto>> PreviewLogDeletionAsync(LogDeletionRequestDto request, ClaimsPrincipal caller,
+            CancellationToken token, IProductLogsAccess access = null)
+        {
+            if (!AccessOf(caller, access).CanWrite)
+                return PolicyWriteResult<LogDeletionPreviewDto>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
+
+            var resolved = ToDeletionRequest(request);
+
+            if (!resolved.Success)
+                return Fail<LogDeletionPreviewDto, LogDeletionRequest>(resolved);
+
+            var preview = await _deletions.PreviewAsync(resolved.Value, CallerKeyOf(caller), token);
+
+            if (!preview.Success)
+                return Fail<LogDeletionPreviewDto, LogDeletionPreview>(preview);
+
+            var value = preview.Value;
+
+            return PolicyWriteResult<LogDeletionPreviewDto>.Ok(new LogDeletionPreviewDto
+            {
+                From = value.From,
+                To = value.To,
+                Lines = value.Lines,
+                ConfirmationToken = value.Token,
+                ExpiresAt = value.ExpiresAt,
+                Tasks = [.. value.Counts.Select(c => new LogDeletionTaskPreviewDto
+                {
+                    StorageClass = c.Task.ClassName,
+                    Tenant = c.Task.Tenant.ToString(),
+                    Filter = c.Task.Filter,
+                    Status = StatusName(c.Status),
+                    Lines = c.Lines,
+                    Truncated = c.Truncated,
+                    Groups = [.. c.Groups.Select(g => new LogDeletionGroupDto { Name = g.Name, Application = g.Application, Log = g.Log, Lines = g.Lines })],
+                })],
+            });
+        }
+
+        /// <summary>
+        /// Runs a deletion the caller previewed: the same request, the window the preview answered and its token. The filter
+        /// is built again; a token of another filter, window, class or user, an expired one or a used one is refused (422
+        /// under confirmationToken). Each task is journaled (who, class, tenant, task, lines counted, filter); the store
+        /// deletes in the background.
+        /// </summary>
+        public async Task<PolicyWriteResult<LogDeletionRunDto>> RunLogDeletionAsync(RunLogDeletionRequestDto request, ClaimsPrincipal caller,
+            CancellationToken token, IProductLogsAccess access = null)
+        {
+            if (!AccessOf(caller, access).CanWrite)
+                return PolicyWriteResult<LogDeletionRunDto>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
+
+            var resolved = ToDeletionRequest(request);
+
+            if (!resolved.Success)
+                return Fail<LogDeletionRunDto, LogDeletionRequest>(resolved);
+
+            var initiator = ChangeSetRecorder.InitiatorOf(caller, _users);
+            var run = await _deletions.RunAsync(resolved.Value, CallerKeyOf(caller), request?.ConfirmationToken, initiator.ToString(), token);
+
+            if (!run.Success)
+                return Fail<LogDeletionRunDto, LogDeletionRun>(run);
+
+            var tasks = run.Value.Tasks;
+
+            _model.JournalLogDeletion(request.ProductId, ProductLogsService.LogDeletionJournalProperty, [.. tasks.Select(t =>
+                $"class {t.Task.ClassName} tenant {t.Task.Tenant}: " +
+                (t.Started ? $"task {t.TaskId}" : $"not started ({t.Status})") +
+                $", {t.Lines} line(s) counted at the preview; filter {t.Task.Filter}")], initiator);
+
+            if (!tasks.Any(t => t.Started))
+                return PolicyWriteResult<LogDeletionRunDto>.Fail(PolicyWriteOutcome.Conflict,
+                    message: $"No deletion started: {string.Join("; ", tasks.Select(t => $"{t.Task.ClassName} {t.Task.Tenant}: {t.Status}"))}. Preview it again.");
+
+            return PolicyWriteResult<LogDeletionRunDto>.Ok(new LogDeletionRunDto
+            {
+                Tasks = [.. tasks.Select(t => new LogDeletionStartedDto
+                {
+                    StorageClass = t.Task.ClassName,
+                    Tenant = t.Task.Tenant.ToString(),
+                    Filter = t.Task.Filter,
+                    Lines = t.Lines,
+                    TaskId = t.TaskId,
+                    Status = StatusName(t.Status),
+                })],
+            });
+        }
+
+        /// <summary>
+        /// The deletions the store runs now, per class and of the class's own tenants (the store lists every tenant's), and
+        /// those this server started since it started. A class without deletion is listed without asking the store.
+        /// </summary>
+        public async Task<ManagementReadResult<LogDeletionsDto>> GetLogDeletionsAsync(ClaimsPrincipal caller, CancellationToken token,
+            IProductLogsAccess access = null)
+        {
+            if (!AccessOf(caller, access).CanRead)
+                return ManagementReadResult<LogDeletionsDto>.Fail(ManagementReadOutcome.Forbidden, message: NotAdminMessage);
+
+            if (_deletions is null || !_deletions.IsOn)
+                return ManagementReadResult<LogDeletionsDto>.Ok(new LogDeletionsDto { Mode = LogStoreDtoMapper.ModeOf(_storeOptions) });
+
+            var classes = await _deletions.ListAsync(token);
+            var running = classes.SelectMany(c => c.Tasks.Select(t => (c.ClassName, t.TaskId))).ToHashSet();
+
+            return ManagementReadResult<LogDeletionsDto>.Ok(new LogDeletionsDto
+            {
+                Mode = LogStoreDtoMapper.ModeOf(_storeOptions),
+                Classes = [.. classes.Select(c => new LogDeletionClassDto
+                {
+                    StorageClass = c.ClassName,
+                    DeletionAvailable = c.DeletionAvailable,
+                    Failures = c.Failures,
+                    Running = [.. c.Tasks.Select(t => new LogDeletionTaskDto
+                    {
+                        TaskId = t.TaskId,
+                        Tenants = [.. t.Tenants.Select(n => n.ToString())],
+                        Filter = t.Filter,
+                        StartedAt = t.StartedAt,
+                    })],
+                })],
+                Recent = [.. _deletions.Recent.Select(r => new LogDeletionRecordDto
+                {
+                    At = r.At,
+                    By = r.By,
+                    StorageClass = r.ClassName,
+                    Tenant = r.Tenant.ToString(),
+                    TaskId = r.TaskId,
+                    Lines = r.Lines,
+                    Filter = r.Filter,
+                    Running = running.Contains((r.ClassName, r.TaskId)),
+                })],
+            });
+        }
+
+        /// <summary>
+        /// Stops a running deletion of a class: 404 unless the id is among the class's running tasks in one of its tenants
+        /// (the store would stop any id of any tenant). Journaled. Lines already deleted stay deleted.
+        /// </summary>
+        public async Task<PolicyWriteResult<LogDeletionStoppedDto>> StopLogDeletionAsync(string storageClass, string taskId, ClaimsPrincipal caller,
+            CancellationToken token, IProductLogsAccess access = null)
+        {
+            if (!AccessOf(caller, access).CanWrite)
+                return PolicyWriteResult<LogDeletionStoppedDto>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
+
+            if (_deletions is null)
+                return PolicyWriteResult<LogDeletionStoppedDto>.Fail(PolicyWriteOutcome.NotFound);
+
+            var stopped = await _deletions.StopAsync(storageClass, taskId, token);
+
+            if (!stopped.Success)
+                return Fail<LogDeletionStoppedDto, LogStoreDeleteTask>(stopped);
+
+            _model.JournalLogDeletion(null, ProductLogsService.LogDeletionStopJournalProperty,
+                [$"class {storageClass} tenant {string.Join(", ", stopped.Value.Tenants)}: task {taskId}; filter {stopped.Value.Filter}"],
+                ChangeSetRecorder.InitiatorOf(caller, _users));
+
+            return PolicyWriteResult<LogDeletionStoppedDto>.Ok(new LogDeletionStoppedDto { StorageClass = storageClass, TaskId = taskId });
+        }
+
+        // The names a request names, per tenant: a product's (each in its tenant) or one store name (in its tenant or every one).
+        private LogDeletionResult<LogDeletionRequest> ToDeletionRequest(LogDeletionRequestDto request)
+        {
+            if (_deletions is null)
+                return LogDeletionResult<LogDeletionRequest>.Conflict(NoStoreMessage);
+
+            if (request is null || request.ProductId is null && string.IsNullOrEmpty(request.Name))
+                return LogDeletionResult<LogDeletionRequest>.Invalid("name", "A product or a store name is required.");
+
+            if (request.ProductId is not null && !string.IsNullOrEmpty(request.Name))
+                return LogDeletionResult<LogDeletionRequest>.Invalid("name", "Either productId or name, not both.");
+
+            IReadOnlyDictionary<LogTenant, IReadOnlyList<string>> names;
+
+            if (request.ProductId is Guid productId)
+            {
+                if (!string.IsNullOrEmpty(request.Tenant))
+                    return LogDeletionResult<LogDeletionRequest>.Invalid("tenant", "A product's names are each in their own tenant: no tenant with productId.");
+
+                if (_model.GetProduct(productId).Outcome == ProductLogsOutcome.NotFound)
+                    return LogDeletionResult<LogDeletionRequest>.NotFound();
+
+                names = _model.GetReadableNames([productId]);
+            }
+            else
+            {
+                if (!ProductLogsDtoMapper.TryParseTenant(request.Tenant, out var tenant))
+                    return LogDeletionResult<LogDeletionRequest>.Invalid("tenant", ProductLogsDtoMapper.TenantMessage);
+
+                IReadOnlyList<string> name = [request.Name];
+
+                names = tenant is { } one
+                    ? new Dictionary<LogTenant, IReadOnlyList<string>> { [one] = name }
+                    : _storeOptions.Tenants.ToDictionary(t => new LogTenant(t.AccountId, t.ProjectId), _ => name);
+            }
+
+            return LogDeletionResult<LogDeletionRequest>.Ok(new LogDeletionRequest
+            {
+                Names = names,
+                StorageClass = string.IsNullOrEmpty(request.StorageClass) ? null : request.StorageClass,
+                Application = request.Application,
+                Log = request.Log,
+                From = request.From,
+                To = request.To,
+                Extra = request.Extra,
+            });
+        }
+
+        // The token binds the user, not the credential: the cookie user and the owner of an API token are the same caller.
+        private static string CallerKeyOf(ClaimsPrincipal caller)
+        {
+            if (caller is User user)
+                return $"user:{user.Id:D}";
+
+            if (Guid.TryParse(caller?.FindFirst(HsmApiTokenClaims.OwnerUserId)?.Value, out var owner))
+                return $"user:{owner:D}";
+
+            return $"name:{caller?.Identity?.Name}";
+        }
+
+        private static string StatusName(LogStoreCallStatus status) => JsonNamingPolicy.CamelCase.ConvertName(status.ToString());
+
+        private static PolicyWriteResult<TDto> Fail<TDto, T>(LogDeletionResult<T> result) =>
+            result.Outcome switch
+            {
+                LogDeletionOutcome.NotFound => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.NotFound),
+                LogDeletionOutcome.Invalid => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.Invalid, new Dictionary<string, string[]>(result.Errors)),
+                _ => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.Conflict, message: result.Message),
+            };
 
 
         // === Product types ===

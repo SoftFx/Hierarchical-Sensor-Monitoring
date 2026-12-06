@@ -291,6 +291,54 @@ export interface LogStore {
     classes: StoreClass[];
 }
 
+// Deletion by filter (#2043, step 8.7): LogDeletionDtos.cs. Filters, names, applications and logs are text.
+export interface LogDeletionRequest {
+    productId?: string | null;
+    name?: string | null;
+    tenant?: string | null;
+    storageClass?: string | null;
+    application?: string | null;
+    log?: string | null;
+    from?: string | null;
+    to?: string | null;
+    extra?: string | null;
+}
+
+export interface LogDeletionPreview {
+    from: string;
+    to: string;
+    lines: number;
+    tasks: LogDeletionTaskPreview[];
+    // Null when nothing would be deleted or a task was not counted.
+    confirmationToken: string | null;
+    expiresAt: string | null;
+}
+
+export interface LogDeletionTaskPreview {
+    storageClass: string;
+    tenant: string;
+    filter: string;
+    status: string;
+    lines: number;
+    groups: { name: string | null; application: string | null; log: string | null; lines: number }[];
+    truncated: boolean;
+}
+
+export interface LogDeletionRun {
+    tasks: { storageClass: string; tenant: string; filter: string; lines: number; taskId: string | null; status: string }[];
+}
+
+export interface LogDeletions {
+    mode: string;
+    classes: {
+        storageClass: string;
+        deletionAvailable: boolean;
+        running: { taskId: string; tenants: string[]; filter: string; startedAt: string | null }[];
+        failures: string[];
+    }[];
+    recent: { at: string; by: string; storageClass: string; tenant: string; taskId: string; lines: number; filter: string; running: boolean }[];
+}
+
 export interface HostRules {
     productId: string;
     revision: string;

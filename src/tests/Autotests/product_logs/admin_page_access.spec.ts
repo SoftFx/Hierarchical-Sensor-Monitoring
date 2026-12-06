@@ -14,9 +14,9 @@ test.describe('Product logs page: access', () => {
     await expect(page.locator('#pl-tab-products')).toHaveClass(/active/);
     await expect(page.locator('#plProductSelect')).toBeVisible();
 
-    // The tab of a later step is there and says so.
+    // The Deletion tab (step 8.7) deep-links like the others.
     await page.locator('#pl-tab-deletion').click();
-    await expect(page.locator('#pl-pane-deletion')).toContainText('coming');
+    await expect(page.locator('#plDeletionPreview')).toBeVisible();
     await expect(page).toHaveURL(/tab=deletion/);
   });
 
