@@ -187,6 +187,28 @@ namespace HSMServer.Controllers
             (await _service.SetProductTypeQueriesAsync(name, request, CurrentUser, token, Access)).ToActionResult();
 
 
+        // === Deletion by filter (step 8.7): preview, run with its token, list, stop ===
+
+        [HttpGet]
+        public async Task<IActionResult> Deletions(CancellationToken token) =>
+            (await _service.GetLogDeletionsAsync(CurrentUser, token, Access)).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> PreviewDeletion([FromBody] LogDeletionRequestDto request, CancellationToken token) =>
+            (await _service.PreviewLogDeletionAsync(request, CurrentUser, token, Access)).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> RunDeletion([FromBody] RunLogDeletionRequestDto request, CancellationToken token) =>
+            (await _service.RunLogDeletionAsync(request, CurrentUser, token, Access)).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> StopDeletion(string storageClass, string taskId, CancellationToken token) =>
+            (await _service.StopLogDeletionAsync(storageClass, taskId, CurrentUser, token, Access)).ToActionResult();
+
+
         // === The rules preview (step 8.5): a read sent as a POST (the draft and the lines are its body) ===
 
         [HttpPost]

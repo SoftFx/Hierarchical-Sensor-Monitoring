@@ -66,6 +66,10 @@ namespace HSMServer.Core.Tests.Controllers
         private readonly User _admin = new("web-admin") { Id = Guid.NewGuid(), IsAdmin = true };
         private readonly User _viewer = new("web-viewer") { Id = Guid.NewGuid(), IsAdmin = false };
 
+        // A bundled store whose deletions are played back: task 5 runs in tenant 0:0.
+        private readonly LogStoreDeletions _deletions = new(LogStore.LogStoreDeletionsTests.Bundled(), new LogStore.LogStoreDeletionsTests.Reader(),
+            new LogStore.LogStoreDeletionsTests.Deleter { Tasks = [new LogStoreDeleteTask("5", [new LogTenant(0, 0)], "{product in (\"gone\")}", null)] });
+
 
         public ProductLogsControllerTests(ProductLogsPageFixture fixture, DatabaseRegisterFixture registerFixture)
             : base(fixture, registerFixture, addTestProduct: false)
@@ -684,6 +688,7 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.ProductTypeQueries), false, c => c.ProductTypeQueries(type)),
             new(nameof(ProductLogsController.ProductQueryLinks), false, c => c.ProductQueryLinks(product)),
             new(nameof(ProductLogsController.HostRules), false, c => c.HostRules(product)),
+            new(nameof(ProductLogsController.Deletions), false, c => c.Deletions(CancellationToken.None).GetAwaiter().GetResult()),
 
             new(nameof(ProductLogsController.SetProductType), true, c => c.SetProductType(product, new SetProductLogTypeRequestDto { ProductType = type })),
             new(nameof(ProductLogsController.AddLogName), true, c => c.AddLogName(product, new AddLogNameRequestDto { Name = _legacyName })),
@@ -703,9 +708,22 @@ namespace HSMServer.Core.Tests.Controllers
                 new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, CancellationToken.None).GetAwaiter().GetResult()),
             new(nameof(ProductLogsController.SetProductTypeQueries), true, c => c.SetProductTypeQueries(type,
                 new SetLogProductTypeQueriesRequestDto { Queries = [SavedQuery("Errors")] }, CancellationToken.None).GetAwaiter().GetResult()),
+            new(nameof(ProductLogsController.PreviewDeletion), true, c => c.PreviewDeletion(Deletion(), CancellationToken.None).GetAwaiter().GetResult()),
+            new(nameof(ProductLogsController.RunDeletion), true, c => c.RunDeletion(Confirmed(c), CancellationToken.None).GetAwaiter().GetResult()),
+            new(nameof(ProductLogsController.StopDeletion), true, c => c.StopDeletion("short", "5", CancellationToken.None).GetAwaiter().GetResult()),
             // A type no product has: the other is set on the product above.
             new(nameof(ProductLogsController.DeleteProductType), true, c => c.DeleteProductType(_spareType)),
         ];
+
+        private static LogDeletionRequestDto Deletion() => new() { Name = "gone", Tenant = "0:0", StorageClass = "short" };
+
+        // The deletion the page's user previewed, with its token (none when the preview was refused).
+        private static RunLogDeletionRequestDto Confirmed(ProductLogsController controller)
+        {
+            var preview = (controller.PreviewDeletion(Deletion(), CancellationToken.None).GetAwaiter().GetResult() as ObjectResult)?.Value as LogDeletionPreviewDto;
+
+            return new() { Name = "gone", Tenant = "0:0", StorageClass = "short", From = preview?.From, To = preview?.To, ConfirmationToken = preview?.ConfirmationToken };
+        }
 
         private static IEnumerable<MethodInfo> Actions() =>
             typeof(ProductLogsController).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
@@ -749,7 +767,7 @@ namespace HSMServer.Core.Tests.Controllers
             var store = new UnconfiguredLogStore();
 
             return new ProductLogsAdministrationService(_model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object, _hosts,
-                dryRun, null, storeOptions, addresses);
+                dryRun, null, storeOptions, addresses, deletions: _deletions);
         }
 
         private ProductLogsController Controller(User user, HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, LogStoreOptions storeOptions = null,

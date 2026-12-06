@@ -237,14 +237,19 @@ namespace HSMServer.Core.Tests.Views
             Assert.Contains("id=\"pl-pane-types\"", html);
             Assert.DoesNotContain("coming in a later step", html[html.IndexOf("id=\"pl-pane-types\"", StringComparison.Ordinal)..html.IndexOf("id=\"pl-pane-store\"", StringComparison.Ordinal)]);
 
-            // So are the Store and Hosts tabs (step 8.6): store names and hosts arrive from the JSON actions, and no tab but
-            // Deletion is a placeholder any more.
+            // So are the Store and Hosts tabs (step 8.6): store names and hosts arrive from the JSON actions.
             var storeAndHosts = html[html.IndexOf("id=\"pl-pane-store\"", StringComparison.Ordinal)..html.IndexOf("id=\"pl-pane-deletion\"", StringComparison.Ordinal)];
             Assert.Contains("id=\"plVolumesLoad\"", storeAndHosts);
             Assert.Contains("id=\"pl-pane-hosts\"", storeAndHosts);
             Assert.Contains("<option value=\"notApplied\">", storeAndHosts);
-            Assert.DoesNotContain("coming in a later step", storeAndHosts);
-            Assert.Contains("coming in a later step", html[html.IndexOf("id=\"pl-pane-deletion\"", StringComparison.Ordinal)..]);
+
+            // And the Deletion tab (step 8.7): previews, filters and running tasks arrive from the JSON actions. No tab is a
+            // placeholder any more.
+            var deletion = html[html.IndexOf("id=\"pl-pane-deletion\"", StringComparison.Ordinal)..];
+            Assert.Contains("id=\"plDeletionPreview\"", deletion);
+            Assert.Contains("id=\"plDeletionRun\"", deletion);
+            Assert.Contains("id=\"plDeletionRunning\"", deletion);
+            Assert.DoesNotContain("coming in a later step", html);
         }
 
         [Fact]
@@ -267,6 +272,8 @@ namespace HSMServer.Core.Tests.Views
             Assert.Empty(ids.GroupBy(id => id).Where(g => g.Count() > 1).Select(g => g.Key));
             Assert.Contains("plAllHosts", ids);
             Assert.Contains("plHosts", ids);
+            Assert.Contains("plDeletionTasks", ids);
+            Assert.Contains("pl-pane-deletion", ids);
         }
 
         [Fact]
