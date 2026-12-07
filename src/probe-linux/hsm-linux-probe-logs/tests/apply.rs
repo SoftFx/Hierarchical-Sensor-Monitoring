@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use hsm_linux_probe_logs::apply::{
-    AppliedState, Applier, FileOutcome, Layout, Timeouts, Validator, VectorOutcome,
+    AppliedState, Applier, FileOutcome, Layout, StateFs, Timeouts, Validator, VectorOutcome,
 };
 use hsm_linux_probe_logs::host_config::{ConfigFile, HostConfiguration, Secrets};
 use hsm_linux_probe_logs::metrics::{MetricsSource, ReadErrorKey, ReadErrors, VectorMetrics};
@@ -198,6 +198,36 @@ impl Validator for FakeValidator {
     }
 }
 
+/// A fresh folder for one host's state.
+fn scratch_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "hsm-apply-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+fn host_policy() -> Policy {
+    Policy::parse(r#"{"sinkHosts": ["logs.example.com"], "journaldUnits": ["nginx.service"]}"#)
+        .unwrap()
+}
+
+/// A Vector that is not running and confirms every reload.
+fn new_world() -> Shared {
+    Rc::new(RefCell::new(World {
+        active: false,
+        reload: Reload::Confirm,
+        dead_after_restart: false,
+        scrapes: 0,
+        reloaded: 0.0,
+        errors: 0.0,
+        calls: Vec::new(),
+        read_errors: Some(ReadErrors::default()),
+    }))
+}
+
 struct Host {
     dir: PathBuf,
     world: Shared,
@@ -213,22 +243,8 @@ impl Host {
     }
 
     fn with_user(vector_user: Option<(u32, u32)>) -> Host {
-        let dir = std::env::temp_dir().join(format!(
-            "hsm-apply-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let world = Rc::new(RefCell::new(World {
-            active: false,
-            reload: Reload::Confirm,
-            dead_after_restart: false,
-            scrapes: 0,
-            reloaded: 0.0,
-            errors: 0.0,
-            calls: Vec::new(),
-            read_errors: Some(ReadErrors::default()),
-        }));
+        let dir = scratch_dir();
+        let world = new_world();
         let validations = Rc::new(RefCell::new(0));
         let seen = Rc::new(RefCell::new(Vec::new()));
         let applier = fake_applier(&dir, &world, &validations, &seen, vector_user);
@@ -237,10 +253,7 @@ impl Host {
             world,
             validations,
             seen,
-            policy: Policy::parse(
-                r#"{"sinkHosts": ["logs.example.com"], "journaldUnits": ["nginx.service"]}"#,
-            )
-            .unwrap(),
+            policy: host_policy(),
             applier,
         }
     }
@@ -1010,6 +1023,236 @@ fn new_logins_alone_are_written_and_reloaded() {
     let written = fs::read_to_string(host.applier.layout.secrets_file()).unwrap();
     assert!(written.contains("rotated-pw"));
     assert_eq!(mode(&host.applier.layout.secrets_file()), 0o600);
+}
+
+/// Vector's configuration folder, name -> text, every entry (a temp file too).
+type Folder = BTreeMap<String, String>;
+
+fn folder(dir: &Path) -> Folder {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let text = fs::read_to_string(entry.path()).unwrap_or_default();
+                    (entry.file_name().to_string_lossy().into_owned(), text)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What the helper did, in order, as Vector's folder watch would see it.
+#[derive(Debug)]
+enum Seen {
+    /// A file being written, its bytes not yet in place (where a slow disk's fsync waits), and
+    /// the configuration folder at that moment.
+    Write { to: PathBuf, config: Folder },
+}
+
+/// The real layout, but every write pauses between its temp file and the rename to look at
+/// the configuration folder (#2113).
+#[derive(Clone)]
+struct Watched {
+    layout: Layout,
+    seen: Rc<RefCell<Vec<Seen>>>,
+}
+
+impl Watched {
+    fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let mut temp = std::ffi::OsString::from(".");
+        temp.push(path.file_name().unwrap());
+        temp.push(".tmp");
+        let temp = path.with_file_name(temp);
+        fs::write(&temp, bytes)?;
+        self.seen.borrow_mut().push(Seen::Write {
+            to: path.to_path_buf(),
+            config: folder(&StateFs::config_dir(&self.layout)),
+        });
+        fs::rename(&temp, path)
+    }
+}
+
+impl StateFs for Watched {
+    fn state_dir(&self) -> &Path {
+        &self.layout.state_dir
+    }
+    fn base_file(&self, secrets_file: &Path) -> String {
+        StateFs::base_file(&self.layout, secrets_file)
+    }
+    fn own_dir(&self, path: &Path) -> Result<(), String> {
+        StateFs::own_dir(&self.layout, path)
+    }
+    fn prepare_data_dir(&self, path: &Path) -> Result<(), String> {
+        StateFs::prepare_data_dir(&self.layout, path)
+    }
+    fn write_shared(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.write(path, bytes)
+    }
+    fn write_secrets(&self, path: &Path, secrets: &Secrets) -> std::io::Result<()> {
+        self.write(path, &hsm_linux_probe_logs::secrets::render(secrets))
+    }
+    fn write_private(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.write(path, bytes)
+    }
+}
+
+/// A host whose writes are [`Watched`].
+struct WatchedHost {
+    dir: PathBuf,
+    world: Shared,
+    seen: Rc<RefCell<Vec<Seen>>>,
+    policy: Policy,
+    applier: Applier<FakeValidator, FakeService, FakeMetrics, Watched>,
+}
+
+impl WatchedHost {
+    fn new() -> WatchedHost {
+        let dir = scratch_dir();
+        let world = new_world();
+        let Applier {
+            layout,
+            validator,
+            service,
+            metrics,
+            timeouts,
+        } = fake_applier(
+            &dir,
+            &world,
+            &Rc::new(RefCell::new(0)),
+            &Rc::new(RefCell::new(Vec::new())),
+            None,
+        );
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        WatchedHost {
+            dir,
+            world,
+            seen: Rc::clone(&seen),
+            policy: host_policy(),
+            applier: Applier {
+                layout: Watched { layout, seen },
+                validator,
+                service,
+                metrics,
+                timeouts,
+            },
+        }
+    }
+
+    fn apply(
+        &mut self,
+        configuration: &HostConfiguration,
+    ) -> hsm_linux_probe_logs::apply::ApplyReport {
+        self.world.borrow_mut().scrapes = 0;
+        self.seen.borrow_mut().clear();
+        let policy = self.policy.clone();
+        self.applier.apply(configuration, &policy)
+    }
+
+    fn config(&self) -> Folder {
+        folder(&self.applier.layout.config_dir())
+    }
+
+    /// Every configuration folder a write saw: one of `sets`, and never a temp file.
+    fn writes_saw_only(&self, sets: &[&Folder]) {
+        let seen = self.seen.borrow();
+        assert!(!seen.is_empty(), "no write");
+        for step in seen.iter() {
+            let Seen::Write { to, config } = step;
+            assert!(
+                config.keys().all(|name| !name.starts_with('.')),
+                "a temp file in Vector's folder while {} was written: {:?}",
+                to.display(),
+                config.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                sets.contains(&config),
+                "half a set in Vector's folder while {} was written: {:?}",
+                to.display(),
+                config.keys().collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+impl Drop for WatchedHost {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Vector reloads on any change in its folder (#2113): a temp file of the helper's there, or
+/// the first file of a change in place while the next was still being written, made it reload a
+/// set that was not the one applied, and that reload confirmed the apply. Every write here
+/// pauses where a slow disk's fsync would: Vector's folder still holds the set before the
+/// apply, whole, and nothing else.
+#[test]
+fn vector_sees_no_temp_file_and_no_half_written_set() {
+    let mut host = WatchedHost::new();
+    // The base file, the logins and the application's file, from nothing.
+    let report = host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
+    host.writes_saw_only(&[&Folder::new()]);
+    let first = host.config();
+    assert_eq!(
+        first.keys().collect::<Vec<_>>(),
+        vec!["00-base.json", "app.json"]
+    );
+    assert!(host
+        .seen
+        .borrow()
+        .iter()
+        .any(|Seen::Write { to, .. }| *to == host.applier.layout.secrets_file()));
+
+    // Two files and the logins at once.
+    let changed = app_with("/var/log/hsm/app/*.txt");
+    let more = remap("more", ".more = true");
+    let mut second = configuration(
+        "v2",
+        vec![
+            file("app.json", "r2", changed.clone()),
+            file("more.json", "r1", more.clone()),
+        ],
+    );
+    second
+        .secrets
+        .0
+        .insert("short_password".into(), "rotated-pw".into());
+    let report = host.apply(&second);
+    assert_eq!(report.vector, VectorOutcome::Reloaded, "{report:#?}");
+    host.writes_saw_only(&[&first]);
+    let mut expected = first.clone();
+    expected.insert("app.json".into(), rendered(&changed));
+    expected.insert("more.json".into(), rendered(&more));
+    assert_eq!(host.config(), expected);
+}
+
+/// The way back is written the same way: while the last good files are written again, Vector's
+/// folder holds the whole refused set, then the whole good one.
+#[test]
+fn a_rollback_puts_the_last_good_set_back_whole() {
+    let mut host = WatchedHost::new();
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    let good = host.config();
+    host.world.borrow_mut().reload = Reload::Refuse;
+    let changed = app_with("/var/log/hsm/app/*.out");
+    let more = remap("more", ".more = true");
+    let report = host.apply(&configuration(
+        "v2",
+        vec![
+            file("app.json", "r2", changed.clone()),
+            file("more.json", "r1", more.clone()),
+        ],
+    ));
+    assert!(
+        matches!(report.vector, VectorOutcome::RolledBack { .. }),
+        "{report:#?}"
+    );
+    let mut refused = good.clone();
+    refused.insert("app.json".into(), rendered(&changed));
+    refused.insert("more.json".into(), rendered(&more));
+    host.writes_saw_only(&[&good, &refused]);
+    assert_eq!(host.config(), good);
 }
 
 #[test]

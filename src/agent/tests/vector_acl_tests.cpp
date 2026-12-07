@@ -259,10 +259,13 @@ namespace
     void ZoneOfNamesTheFolders()
     {
         Check(vec::ZoneOf(L"config") == vec::StateZone::Read && vec::ZoneOf(L"SHARED") == vec::StateZone::Read, "read");
+        // Where the configuration is written before it is moved into config (#2113): a moved file keeps
+        // its ACL, so it gets config's.
+        Check(vec::ZoneOf(L"incoming") == vec::StateZone::Read, "incoming: as config");
         Check(vec::ZoneOf(L"data") == vec::StateZone::Write && vec::ZoneOf(L"Metrics") == vec::StateZone::Write, "write");
         for (const wchar_t* name : { L"staging", L"handover", L"applied.json", L"data.old", L"configs", L"" })
             Check(vec::ZoneOf(name) == vec::StateZone::Private, Narrow(name) + ": nothing for Vector");
-        Check(vec::StateFolders().size() == 6, "six folders");
+        Check(vec::StateFolders().size() == 7, "seven folders");
     }
 
     // RtlCreateServiceSid gives what `sc showsid` prints.
@@ -481,6 +484,18 @@ namespace
         Check(Sddl(state / "metrics" / "metrics-2026120500.json") == file(vec::StateZone::Write), "metrics");
         for (const auto& path : { state / "staging", state / "handover", state / "applied.json", state / "staging" / "secrets.json" })
             Check(!Contains(Sddl(path), kHsmVectorSmokeSid), Narrow(path.wstring()) + ": nothing for Vector");
+
+        // A configuration file is written in incoming and moved into config, where it keeps the ACL it
+        // got in incoming (#2113): the same as a file written in config itself.
+        Check(Sddl(state / "incoming") == Sddl(state / "config"), "incoming as config: " + Sddl(state / "incoming"));
+        WriteFile(state / "config" / "written.json", "{}");
+        WriteFile(state / "incoming" / "moved.json", "{}");
+        Check(MoveFileExW((state / "incoming" / "moved.json").c_str(), (state / "config" / "moved.json").c_str(),
+                          MOVEFILE_REPLACE_EXISTING) != 0,
+              "setup: moved into config");
+        Check(Sddl(state / "config" / "written.json") == file(vec::StateZone::Read), "config\\written.json: " + Sddl(state / "config" / "written.json"));
+        Check(Sddl(state / "config" / "moved.json") == Sddl(state / "config" / "written.json"),
+              "a file moved from incoming reads as one written in config: " + Sddl(state / "config" / "moved.json"));
 
         // In place: the grants stay, an explicit ACE on a file in config goes.
         Check(_wsystem((L"icacls \"" + (state / "shared" / "secrets.json").wstring() + L"\" /grant *S-1-1-0:R >nul").c_str()) == 0,
