@@ -178,7 +178,7 @@ defaults. Maps onto `CollectorOptions` + runtime group gates:
 - `topCpu.{enabled=false,periodMs=60000,minPercent=1.0,count=10}` — opt-in "top processes by CPU"
   (issue #1175). Validated only when enabled (period/count > 0, minPercent ≥ 0).
 - `productLogs.{enabled=false}` — product logs (#2040, part W2 step 5): when true the agent fetches its
-  host configuration, applies it to Vector, deletes delivered files and posts `Product logs/*` (see
+  host configuration, applies it to Vector, deletes log files by the delivery-bound retention and posts `Product logs/*` (see
   "Product logs: the runtime"). Off by default: nothing of it runs, the `log-configuration` directive is
   ignored.
 - `update.{enabled=true,checkPeriodHours=24}` — self-update channel (epic #1174). When enabled the
@@ -509,7 +509,7 @@ and release lanes (**Tests** below).
 
 ## Product logs: the Windows layer (#2040, part W2 step 3)
 
-What applies the host configuration, deletes delivered files and reports both on Windows is the
+What applies the host configuration, deletes log files by the delivery-bound retention and reports both on Windows is the
 shared Rust crate `src/probe-linux/hsm-linux-probe-logs` (the Linux helper's algorithm: `apply`,
 `files::Survey`, `rule`, `report`) with its Windows layer `src/win/`, linked into the agent as the
 static library `hsm-agent-logs-ffi` (C ABI `include/hsm_agent_logs.h`: `hsm_logs_open`,
@@ -525,13 +525,17 @@ the SCM callbacks.
   `..`, device names, drive-relative. Names compare without case, as NTFS does.
 - **Survey** (`win/files.rs`): Vector's glob finds the names; identity is `FILE_ID_INFO` (volume + 128-bit
   id); size, times, link count and the fingerprint come from one handle. A name reached through a link
-  under a read root turns deletion off for its whole source (Vector follows it, the agent does not).
+  under a read root turns deletion off for its whole source (Vector follows it, the agent does not):
+  since 0.9.0 none of its files counts as delivered, so each goes only after its retention.
 - **Delete** (`win/deletion.rs`): one handle with `DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES |
   SYNCHRONIZE` sharing read only, so any writer (or another holder of `DELETE`) makes the open a
   sharing violation (kept), and while it is held nobody can rename the file out of the root (a rename
   needs `DELETE`; NTFS also refuses to rename a folder with an open file below it, checked by the tests);
-  through it the same id, one link, the surveyed size and mtime, age over retention (never under the
-  policy minimum), the same fingerprint, no line of at least `max_line_bytes`, not read-only, and a
+  through it the same id, one link, the surveyed size and mtime, the age (the delivery-bound
+  retention, ADR-0026 point 12 amendment 2026-12-07, since 0.9.0: a delivered file older than the
+  quiet period, the policy's `minRetentionSecs`; an undelivered one, with `deleteUndelivered`, older
+  than its retention, never less than the quiet period), the same fingerprint, no line of at least
+  `max_line_bytes` (for a delivered file; one with such a line is undelivered), not read-only, and a
   final path (`GetFinalPathNameByHandleW`) under the deletion root's own final path; then
   `FileDispositionInfoEx` with `DELETE | POSIX_SEMANTICS`, so the name goes while Vector still holds
   its handle. No POSIX delete (before Windows 10 1709, not NTFS): the file is kept and the source says
@@ -629,7 +633,8 @@ O:BA D:PAI (D;;0x4;;;VS) (A;OICI;FA;;;SY) (A;OICI;FA;;;BA) (A;;0x1200ad;;;AU) (A
 
 **`%ProgramData%\HSM\logs-policy.json`**, written by `--install` only when missing, from the Windows
 defaults (`WindowsPolicyExample`: `sinkHosts` empty, `readRoots` and `deletionRoots` the conventional
-root, `minRetentionSecs` 86400, `eventLogChannels` empty), created with
+root, `minRetentionSecs` 3600 (the quiet period; 86400 before 0.9.0, which an existing file keeps),
+`deleteUndelivered` true, `eventLogChannels` empty), created with
 `O:BA D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;AU)`; an existing one keeps its content and gets that owner
 and DACL again. A reparse point, a folder, a file with two names or one owned by anyone but SYSTEM or
 Administrators is refused. `win/policy_file.rs` accepts it (checked with the descriptor the agent
@@ -710,7 +715,8 @@ its root helper do between them, in one process:
   the shared table (`hsm_logs_sensor_table`, the golden `tests/contracts/product-logs/sensors.json`: type,
   description, TTL, alerts); a path not in the table is refused; at most 100 `Sources/<id>` sensors (past
   the cap a new source gets none, logged once). A status older than 90 s is not posted (the passes are
-  failing), so `Vector running` turns to Timeout. `Errors` and `Discarded events` are the change of a
+  failing), so `Vector running` turns to Timeout. `Errors`, `Discarded events` and (0.9.0) `Undelivered
+  files deleted` are the change of a
   total since a previous status: each reading is measured from the last status posted, except one whose
   post failed, which stays measured from its older status, so the next good post carries the failed
   interval's increments (rule 8; per sensor, as the collector posts). The Linux probe does the same
@@ -736,9 +742,14 @@ the build machine and in CI (`agent-windows-build.yml` caches the registry and t
 `agent-release.yml` builds clean). The exe stays self-contained (no CRT DLL); it grows from 2.1 MB to
 5.4 MB (5.1 MB with LTO in the library, not enabled).
 
-**Version:** agent 0.8.0 (the product-logs release). The native collector did not change.
+**Version:** agent 0.8.0 (the product-logs release). The native collector did not change. 0.9.0: the
+delivery-bound retention (#2034, 2026-12-07): a delivered file goes after the quiet period, an
+undelivered one after its retention, logged at Error by the agent (`product logs: deleted undelivered
+…`, one line per file, from the status' `undeliveredDeleted`) and posted as `Product logs/Undelivered
+files deleted`; `Undelivered bytes` and `Oldest undelivered` are Error with `survey incomplete, …`
+while the survey cannot see every file.
 
-**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 14 cases, the real library linked):
+**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 15 cases, the real library linked):
 the directive and its debounce, a failed fetch keeping what is in effect with the back-off, the 304 rule,
 `none`; the fetch through a real collector against a loopback HTTP server (path, key, `X-Agent-Platform`,
 `X-Agent-Version`, a 304, a body past 4 MiB refused); the handover write (a stale temp file not reused,
@@ -746,7 +757,7 @@ replaced under a reader sharing delete, kept when a holder does not share delete
 junction refused); the delivery JSON the library reads; the table equal to the golden; the sensors
 registered from it (alert, cap); a failed post of `Errors` whose increments come with the next good post
 while `Discarded events`, posted, is not repeated (fail-first: with the baseline moved on regardless, 2
-instead of 7); a whole run against a fake SCM and clock (open, prepare, fetch, handover,
+instead of 7); the pass log names every undelivered file deleted; a whole run against a fake SCM and clock (open, prepare, fetch, handover,
 passes, posts); preparation only while Vector is stopped; disabled makes nothing; a library error
 reported, not thrown. Fail-first: with the 304 accepted unconditionally, the stale temp file reused, no
 debounce, or the plain `MoveFileExW` replace, the matching case fails. `agent_tests` adds
@@ -809,7 +820,7 @@ unelevated: it installs services, trusts a certificate machine-wide and deletes 
      `delivered.log` (dated three days back) is deleted while the smoke holds a reader that shares
      delete: the name goes at once only with a POSIX delete. `held.log` (also old, with an open writer
      that writes nothing) is kept over two passes and deleted once the writer closes. `fresh.log`,
-     within its retention, is kept.
+     delivered but within the quiet period (the smoke's policy sets `minRetentionSecs` 86400), is kept.
   5. **Sensors.** `Configuration` is `<version> applied`, `Vector running` is true, `Sources/src-root` is
      `ok`, and every path of the shared table is posted.
   6. **A second version with `source-events.json`.** It is fetched and applied, and HsmVector runs

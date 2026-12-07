@@ -341,7 +341,7 @@ starts Vector yet: the server's log settings, the configuration writer, deletion
 are later parts of #2040. The crate `hsm-linux-probe-logs` holds what the deletion rule will rest on:
 `fingerprint` (Vector 0.63's `first_lines_checksum`, CRC-64/ECMA-182 via the `crc` crate Vector uses,
 with `lines`, `ignored_header_bytes`, `max_line_bytes`, the two-byte gzip check; gzip files are
-`Compressed` and never deleted) and `checkpoints` (`<data_dir>/<source>/checkpoints.json`, version
+`Compressed`, never delivered, so since 0.17.0 deleted only after their retention) and `checkpoints` (`<data_dir>/<source>/checkpoints.json`, version
 "1" only, `u64` checksums parsed exactly; any other format is an error, so nothing is deleted).
 
 **Product logs: the root helper and the sensors (#2040, probe 0.16.0)** — part L2 of step 5. A new
@@ -449,13 +449,14 @@ or `disk` 1 GiB, both `when_full: block` (ADR-0026 point 7). Nothing else can be
 
 *The local policy (`policy`; `/etc/hsm-linux-probe/logs-policy.json`, root 0644, seeded by postinst
 from `packaging/logs-policy.example.json`).* `{sinkHosts: [], readRoots: ["/var/log/hsm"],
-deletionRoots: ["/var/log/hsm"], minRetentionSecs: 86400, journaldUnits: [], containers: []}` are
+deletionRoots: ["/var/log/hsm"], minRetentionSecs: 3600, deleteUndelivered: true, journaldUnits: [],
+containers: []}` are
 the defaults (also for a missing file): nothing is shipped, no journal unit and no container may
 be read. `journaldUnits` are glob patterns over unit names (`app-*.service`; unit name characters
 plus `*?[]`), `containers` are container name prefixes (`[A-Za-z0-9_.-]`, first alphanumeric). The
 configuration can only narrow it: a sink host not listed, a pattern outside `readRoots`, a journal
-unit or container filter the policy does not cover, or a retention below `minRetentionSecs` refuses
-the file; deletion needs the file under a `deletionRoots` entry, and outside `/var/log/hsm` also
+unit or container filter the policy does not cover refuses the file (since 0.17.0 a retention below
+`minRetentionSecs` is raised to it, not refused); deletion needs the file under a `deletionRoots` entry, and outside `/var/log/hsm` also
 the source's `deleteOutsideRoot`. Roots are plain absolute (checked on the text: an interior `.` is
 refused too) printable ASCII without space, quote, `\`, `%` or `:` (they become `BindPaths=` and
 `BindReadOnlyPaths=`). A policy that is not a regular root-owned file writable by root only, or does
@@ -519,15 +520,21 @@ Modules:
   logins alone → SIGHUP (`systemctl kill --kill-whom=main --signal=SIGHUP`). Unconfirmed in 30 s → restart (a sink in retry never
   finishes reloading, direct.md Q1); refused or not back after a restart → the last good set is put
   back. `applied.json` records what is in effect; an incomplete apply is retried every 5 min.
-- `deletion` (+ `topology`, `files`, `writers`) — ADR-0026 points 11–13, all six conditions of
-  point 12, fail closed: the read position of the fingerprint in exactly one source equals the size;
-  the fingerprint is unique on the host (never delivered otherwise); mtime older than the source's
-  retention; no writer by `/proc/*/fd` matched on (dev, inode) with `fdinfo` flags `O_WRONLY|O_RDWR`;
+- `deletion` (+ `topology`, `files`, `writers`, `rule`) — ADR-0026 points 11–13, all six conditions of
+  point 12, under the **delivery-bound retention** (point 12, amendment 2026-12-07; since 0.17.0),
+  fail closed. A delivered file (`rule::delivered`): the read position of the fingerprint in exactly
+  one source equals the size; the fingerprint is unique on the host (never delivered otherwise);
+  mtime older than the quiet period (the policy's `minRetentionSecs`, default 3600 s; before 0.17.0
+  the source's retention); an undelivered one (`rule::expire`, with the policy's `deleteUndelivered`,
+  default true) once its mtime is older than its retention (the source's, never less than
+  `minRetentionSecs`), reported as an `ExpiredFile` (source, path, size, age, retention, why) that
+  the helper writes to its journal and to `status.json` (`undeliveredDeleted`,
+  `undeliveredDeletedTotal`, `lastUndeliveredDeleted`); every other condition below holds for both:
+  no writer by `/proc/*/fd` matched on (dev, inode) with `fdinfo` flags `O_WRONLY|O_RDWR`;
   the sink is the acknowledged files sink (http, acks on, memory buffer blocking, `retry_strategy:
   all`; source `read_from: beginning`, no `ignore_checkpoints`/`remove_after_secs`/`encoding`, `\n`
   delimiter, a `data_dir`); no line of `max_line_bytes` or more (the policy's limit must equal the
-  source's); retention is the larger of the source's and the policy's `minRetentionSecs`; the file
-  is under a policy deletion root. The writer scan reads `fdinfo` flags first and `stat`s only
+  source's; a file with one is undelivered); the file is under a policy deletion root. The writer scan reads `fdinfo` flags first and `stat`s only
   writable descriptors, on a thread given up after 60 s (a stuck scan is a doubt, and no new scan
   starts while it hangs). The parent folder is opened with `openat2(O_PATH|O_DIRECTORY,
   RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` beneath its deletion root (where
@@ -582,12 +589,22 @@ Modules:
   of the base file's metric filter `hsm_metric_series`, `metrics::METRIC_FILTER_ID`, which drops
   every internal metric the helper does not read — about 10 000 a minute on a field host, no line
   lost; a class route's unmatched lines, dropped on purpose too, still count), lag (bytes of complete unread lines, age of the oldest
-  since it was first seen behind), configuration version/complete/problem, per-source state.
+  since it was first seen behind; `lag.incomplete`, the first survey doubt and how many more, when
+  the survey could not see every file — the two numbers then count only what it saw), configuration
+  version/complete/problem, per-source state, the undelivered files deleted. Problems: a survey
+  doubt reads `survey incomplete: …` (the lag counts only what it saw, nothing is deleted); a doubt
+  of the deletion pass's own (the writer scan, a folder it could not reopen) reads `deletion
+  skipped: …`.
 - Probe side: `probe_only/product_logs.rs`, on with the top-level `productLogs.enabled`; posts every
   60 s `<module>/Product logs/Vector running` (Bool, TTL 5 min), `Undelivered bytes` (Int, saturates
-  at `i32::MAX`), `Oldest undelivered` (Int s, Instant alert > 3600 hourly, warning icon), `Errors` and
-  `Discarded events` (per-minute deltas; none after a helper restart), `Configuration` (String, Error
-  when incomplete), `Sources/<id>` (String state, detail in the comment, at most 100). A status older
+  at `i32::MAX`), `Oldest undelivered` (Int s, Instant alert > 3600 hourly, warning icon; both Error
+  with `survey incomplete, counts only the files it could see: …` in the comment while
+  `lag.incomplete` is set — field test 2026-12-07: a survey with only doubts posted a confident 0),
+  `Errors` and `Discarded events` (per-minute deltas; none after a helper restart), `Undelivered
+  files deleted` (since 0.17.0: Int delta like `Errors`, Error with the last file in the comment
+  when above 0, Instant alert > 0 hourly, error icon), `Configuration` (String, Error
+  when incomplete), `Sources/<id>` (String state, detail in the comment, at most 100; `undelivered
+  deleted` until the next deletion pass). A status older
   than 90 s posts nothing. A counter whose post failed (registration or add) keeps its increments: it
   stays measured from the status it was measured from then, so the next good post carries the failed
   interval too, while a counter that was posted moves on (rule 8; per counter, the same as the Windows

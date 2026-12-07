@@ -15,7 +15,9 @@
 //!
 //! Every setting that would make Vector's read position mean something other than "these lines
 //! were delivered", or the agent's fingerprint differ from Vector's, turns deletion off for the
-//! source ([`FileSource::deletion_blockers`]): fail closed.
+//! source ([`FileSource::deletion_blockers`]): fail closed. Since the delivery-bound retention
+//! (`crate::rule`) that means no file of the source counts as delivered: each goes only after its
+//! retention, as an undelivered file.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;

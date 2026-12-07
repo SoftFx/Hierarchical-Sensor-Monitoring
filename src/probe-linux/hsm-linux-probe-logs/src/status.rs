@@ -22,7 +22,9 @@ pub enum SourceState {
     Ok,
     /// Some of its files start with the same line: Vector reads only one of them.
     RepeatedFirstLine,
-    /// Applied, but its configuration does not let the agent delete its files.
+    /// Applied, but the agent cannot tell its delivered files (its configuration; on Windows a
+    /// name reached through a link), so they go only after their retention as undelivered ones;
+    /// or it cannot delete them at all (no retention from the server, no POSIX delete).
     DeletionOff,
     /// A file holds a line longer than `max_line_bytes`: Vector discarded that line, so the file
     /// is not delivered and stays for its retention (then it is deleted undelivered).
