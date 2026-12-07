@@ -111,8 +111,16 @@ impl MetricsSource for FakeMetrics {
         })
     }
 
-    fn read_errors(&self) -> ReadErrors {
-        self.0.borrow().read_errors.clone().unwrap_or_default()
+    /// As the socket's: no reading while Vector is not running.
+    fn read_errors(&self) -> Result<ReadErrors, String> {
+        let world = self.0.borrow();
+        if !world.active {
+            return Err("Vector has sent no metrics".into());
+        }
+        world
+            .read_errors
+            .clone()
+            .ok_or_else(|| "Vector has sent no metrics".to_string())
     }
 }
 

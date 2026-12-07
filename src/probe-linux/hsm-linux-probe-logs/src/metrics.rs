@@ -118,10 +118,12 @@ pub trait MetricsSource {
     fn scrape(&self) -> Result<VectorMetrics, String>;
     /// Vector is about to be (re)started: what the old one sent is not a reading of the new one.
     fn forget(&self) {}
-    /// The sources' read errors of the reading [`MetricsSource::scrape`] returned last (#2101);
-    /// empty when there is none.
-    fn read_errors(&self) -> ReadErrors {
-        ReadErrors::default()
+    /// The sources' read errors (#2101): one reading, taken and checked as [`MetricsSource::scrape`]
+    /// checks its own, never pieced together from two. `Err` when there is no current reading (no
+    /// connection, or one that just closed): an unavailable reading is not an empty one, and the
+    /// caller measures nothing from it.
+    fn read_errors(&self) -> Result<ReadErrors, String> {
+        Err("this source does not read Vector's errors".into())
     }
 }
 
@@ -217,17 +219,20 @@ impl State {
         self.last = Some(now);
     }
 
-    pub(crate) fn reading(&self, fresh: Duration, now: Instant) -> Result<VectorMetrics, String> {
+    /// A line came within `fresh` of `now`.
+    fn current(&self, fresh: Duration, now: Instant) -> Result<(), String> {
         match self.last {
-            Some(last) if now.duration_since(last) <= fresh => {}
-            Some(last) => {
-                return Err(format!(
-                    "Vector has sent no metrics for {} s",
-                    now.duration_since(last).as_secs()
-                ))
-            }
-            None => return Err("Vector has sent no metrics".into()),
+            Some(last) if now.duration_since(last) <= fresh => Ok(()),
+            Some(last) => Err(format!(
+                "Vector has sent no metrics for {} s",
+                now.duration_since(last).as_secs()
+            )),
+            None => Err("Vector has sent no metrics".into()),
         }
+    }
+
+    pub(crate) fn reading(&self, fresh: Duration, now: Instant) -> Result<VectorMetrics, String> {
+        self.current(fresh, now)?;
         let mut metrics = VectorMetrics::default();
         for (name, tags, value) in self.series.values() {
             metrics.add(name, |key| tags.get(key).cloned(), *value);
@@ -235,15 +240,15 @@ impl State {
         Ok(metrics)
     }
 
-    /// The read errors of the series held now (none when there is no reading).
-    pub(crate) fn read_errors(&self) -> ReadErrors {
+    /// The read errors of the series held now; `Err` when there is no current reading, as for
+    /// [`State::reading`].
+    pub(crate) fn read_errors(&self, fresh: Duration, now: Instant) -> Result<ReadErrors, String> {
+        self.current(fresh, now)?;
         let mut errors = ReadErrors::default();
-        if self.last.is_some() {
-            for (name, tags, value) in self.series.values() {
-                errors.add(name, |key| tags.get(key).cloned(), *value);
-            }
+        for (name, tags, value) in self.series.values() {
+            errors.add(name, |key| tags.get(key).cloned(), *value);
         }
-        errors
+        Ok(errors)
     }
 }
 
@@ -415,9 +420,9 @@ mod socket {
             state.reading(self.fresh, Instant::now())
         }
 
-        fn read_errors(&self) -> super::ReadErrors {
+        fn read_errors(&self) -> Result<super::ReadErrors, String> {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.read_errors()
+            state.read_errors(self.fresh, Instant::now())
         }
 
         fn forget(&self) {
@@ -589,7 +594,8 @@ mod tests {
             accepted: 1,
             ..State::default()
         };
-        assert_eq!(state.read_errors(), ReadErrors::default(), "no reading yet");
+        let fresh = Duration::from_secs(10);
+        assert!(state.read_errors(fresh, now).is_err(), "no reading yet");
         let lines = [
             format!(r#"{{"name":"component_errors_total","namespace":"vector","tags":{{"component_id":"src-containers","component_kind":"source","component_type":"docker_logs","container_id":"{id}","error_type":"parser_failed","host":"870ba670c8fc","stage":"processing"}},"timestamp":"2026-12-07T15:16:39.731306091Z","kind":"absolute","counter":{{"value":30069.0}}}}"#),
             r#"{"name":"component_errors_total","namespace":"vector","tags":{"component_id":"src-containers","component_kind":"source","component_type":"docker_logs","error_type":"connection_failed","stage":"receiving"},"kind":"absolute","counter":{"value":2.0}}"#.into(),
@@ -607,12 +613,12 @@ mod tests {
             container: container.map(Into::into),
         };
         assert_eq!(
-            state.read_errors(),
-            ReadErrors(BTreeMap::from([
+            state.read_errors(fresh, now),
+            Ok(ReadErrors(BTreeMap::from([
                 (key("src-containers", "parser_failed", Some(id)), 30069.0),
                 (key("src-containers", "connection_failed", None), 2.0),
                 (key("src-app", "globbing", None), 3.0),
-            ]))
+            ])))
         );
         // All of them still count in the errors sensor.
         assert_eq!(
@@ -622,6 +628,13 @@ mod tests {
                 .errors_total,
             30069.0 + 2.0 + 3.0 + 5.0 + 9.0
         );
+        // A reading gone stale, or one whose connection closed, is unavailable, not empty.
+        assert!(state
+            .read_errors(fresh, now + fresh + Duration::from_secs(1))
+            .is_err());
+        state.series.clear();
+        state.last = None;
+        assert!(state.read_errors(fresh, now).is_err());
     }
 
     /// Vector's lines arrive over the socket; a connection from a user that is not Vector's is

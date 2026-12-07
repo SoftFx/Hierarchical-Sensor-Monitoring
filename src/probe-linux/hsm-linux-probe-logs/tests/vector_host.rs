@@ -1299,22 +1299,25 @@ fn a_container_whose_log_docker_cannot_read_is_held_and_vector_stops_asking() {
 
     // Two passes of the helper: the first reading is the baseline, the second sees the loop.
     let pass = |tracker: &mut ReadErrorTracker, host: &Host| {
-        host.applier.metrics.scrape().expect("Vector's metrics");
-        tracker.measure(&host.applier.metrics.read_errors())
+        tracker.measure(
+            &host
+                .applier
+                .metrics
+                .read_errors()
+                .expect("Vector's metrics"),
+        )
     };
     wait_for(
         "the parse errors in the metrics",
         Duration::from_secs(30),
         &host,
         || {
-            host.applier.metrics.scrape().is_ok()
-                && host
-                    .applier
-                    .metrics
-                    .read_errors()
+            host.applier.metrics.read_errors().is_ok_and(|errors| {
+                errors
                     .0
                     .keys()
                     .any(|key| key.container.as_deref() == Some(broken))
+            })
         },
     );
     pass(&mut tracker, &host);

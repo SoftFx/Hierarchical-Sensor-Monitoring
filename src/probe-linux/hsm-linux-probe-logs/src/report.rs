@@ -143,10 +143,17 @@ impl Counter {
 /// How much each source's read errors grew since the previous reading (#2101): the series that
 /// grew, by how much. Vector's counters restart with Vector: a series lower than before counts from
 /// 0; one seen for the first time is the baseline (its count may be from before the agent looked).
+/// A series missing from a reading keeps its baseline for [`MISSED_READINGS`] readings: a reading
+/// taken while a new metrics connection's lines are still arriving lacks some, and dropping their
+/// baselines would lose the errors counted meanwhile.
 #[derive(Debug, Default)]
 pub struct ReadErrorTracker {
-    last: HashMap<ReadErrorKey, f64>,
+    /// Each series' last value, and how many readings in a row it was missing from.
+    last: HashMap<ReadErrorKey, (f64, u32)>,
 }
+
+/// Readings in a row a series may be missing from before its baseline is dropped.
+pub const MISSED_READINGS: u32 = 10;
 
 /// The read errors of one pass: each series that grew, and by how much.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -157,10 +164,9 @@ impl ReadErrorTracker {
     /// next reading is measured from the last one there was.
     pub fn measure(&mut self, errors: &ReadErrors) -> PassReadErrors {
         let mut grew = BTreeMap::new();
-        let mut next = HashMap::new();
         for (key, &value) in &errors.0 {
             let delta = match self.last.get(key) {
-                Some(&before) if value >= before => value - before,
+                Some(&(before, _)) if value >= before => value - before,
                 // Vector restarted: its counter started again.
                 Some(_) => value,
                 None => 0.0,
@@ -168,9 +174,14 @@ impl ReadErrorTracker {
             if delta >= 1.0 {
                 grew.insert(key.clone(), delta as u64);
             }
-            next.insert(key.clone(), value);
+            self.last.insert(key.clone(), (value, 0));
         }
-        self.last = next;
+        self.last.retain(|key, (_, missed)| {
+            if !errors.0.contains_key(key) {
+                *missed += 1;
+            }
+            *missed <= MISSED_READINGS
+        });
         PassReadErrors(grew)
     }
 }
@@ -567,6 +578,24 @@ mod tests {
         );
         assert_eq!(
             tracker.measure(&reading(1.0, 2080.0)),
+            PassReadErrors::default()
+        );
+        // A reading that lacks a series (a new connection's lines still arriving) keeps its
+        // baseline: the next one counts the growth since; missing for longer, it starts again.
+        let only_app = ReadErrors(BTreeMap::from([(key("src-app", "globbing", None), 1.0)]));
+        assert_eq!(tracker.measure(&only_app), PassReadErrors::default());
+        assert_eq!(
+            tracker.measure(&reading(1.0, 2100.0)),
+            PassReadErrors(BTreeMap::from([(
+                key("src-containers", "parser_failed", Some(id)),
+                20
+            )]))
+        );
+        for _ in 0..=MISSED_READINGS {
+            tracker.measure(&only_app);
+        }
+        assert_eq!(
+            tracker.measure(&reading(1.0, 2200.0)),
             PassReadErrors::default()
         );
 

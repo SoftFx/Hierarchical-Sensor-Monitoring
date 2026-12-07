@@ -698,7 +698,11 @@ Modules:
     `vector_component_errors_total{component_kind="source"}` series since the last pass, keyed by
     `component_id`, `error_code` (else `error_type`) and `container_id` when there is one; the
     first sight of a series is its baseline, a lower value (Vector restarted) counts from 0, and
-    `reading_line_from_file` is left out (it is the `line too long` state). The metric filter
+    `reading_line_from_file` is left out (it is the `line too long` state). The errors are one
+    reading of their own (`MetricsSource::read_errors`, checked for freshness under the same lock
+    as the series): without a current reading (no metrics connection, or one that just closed)
+    nothing is measured and the baselines stay, and a series missing from a reading (a new
+    connection's lines still arriving) keeps its baseline for 10 readings (Codex review). The metric filter
     already passed `component_errors_total`; nothing new is read. Observed on Vector 0.63 with a
     fake Docker API (`tests/vector_host.rs`):
     `component_errors_total{component_id="src-containers",component_kind="source",component_type="docker_logs",container_id="a864bf6c3b0f…",error_type="parser_failed",stage="processing"}`.

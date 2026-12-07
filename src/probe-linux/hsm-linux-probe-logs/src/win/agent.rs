@@ -266,10 +266,8 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             self.discarded.add(metrics.discarded_events_total);
         }
         // The sources Vector reported read errors for since the last pass (#2101).
-        let read_errors = match &metrics {
-            Ok(_) => self
-                .read_errors
-                .measure(&self.applier.metrics.read_errors()),
+        let read_errors = match self.applier.metrics.read_errors() {
+            Ok(errors) => self.read_errors.measure(&errors),
             Err(_) => Default::default(),
         };
         status.vector = VectorStatus {

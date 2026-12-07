@@ -126,14 +126,14 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
 
         // What Vector failed to read since the last pass, and the containers it re-reads an error
         // line of in a loop: those are held (left out of their sources) before the configuration
-        // is applied (#2101). Without a reading nothing is measured or changed.
+        // is applied (#2101). Without a reading nothing is measured or changed: the errors are one
+        // reading of their own, so a connection that closes after a scrape is not taken for an
+        // empty one, and the next reading is measured from the last there was.
         let now_ms = now
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-        let read_errors = match self.applier.metrics.scrape() {
-            Ok(_) => self
-                .read_errors
-                .measure(&self.applier.metrics.read_errors()),
+        let read_errors = match self.applier.metrics.read_errors() {
+            Ok(errors) => self.read_errors.measure(&errors),
             Err(_) => PassReadErrors::default(),
         };
         let held = self.containers.update(&read_errors, now_ms);
