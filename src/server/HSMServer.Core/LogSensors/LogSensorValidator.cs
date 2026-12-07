@@ -25,7 +25,7 @@ namespace HSMServer.Core.LogSensors
 
         /// <summary>The names the server posts itself under a stream or the product; a definition may not take them.</summary>
         public static readonly IReadOnlyList<string> ReservedNames =
-            [LogSensorPaths.LinesName, LogSensorPaths.LastLineName, LogSensorPaths.CredentialsName, LogSensorPaths.RuleFailuresName, LogSensorPaths.DiagnosticName];
+            [LogSensorPaths.LinesName, LogSensorPaths.BytesName, LogSensorPaths.LastLineName, LogSensorPaths.CredentialsName, LogSensorPaths.RuleFailuresName, LogSensorPaths.DiagnosticName];
 
 
         [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")]

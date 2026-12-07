@@ -24,6 +24,7 @@ namespace HSMServer.Core.LogSensors
 
         // The result columns.
         public const string Lines = "lines";
+        public const string Bytes = "bytes";
         public const string Last = "last";
         public const string RuleFailed = "rule_failed";
         public const string MaskingFailed = "masking_failed";
@@ -38,9 +39,12 @@ namespace HSMServer.Core.LogSensors
 
         public static string TimeFilter(DateTime fromUtc, DateTime toUtc) => $"_time:[{Iso(fromUtc)},{Iso(toUtc)})";
 
-        /// <summary>Lines, the time of the last, and the lines a rule or the masking failed on, per name, application and log.</summary>
+        /// <summary>
+        /// Lines, the bytes of their messages (<c>_msg</c>, as stored before compression), the time of the last, and the
+        /// lines a rule or the masking failed on, per name, application and log.
+        /// </summary>
         public static string Streams(string nameField, DateTime fromUtc, DateTime toUtc) =>
-            $"{TimeFilter(fromUtc, toUtc)} | stats by ({By(nameField, true)}) count() {Lines}, max(_time) {Last}, " +
+            $"{TimeFilter(fromUtc, toUtc)} | stats by ({By(nameField, true)}) count() {Lines}, sum_len(_msg) {Bytes}, max(_time) {Last}, " +
             $"count() if ({LogVrlOptions.DefaultFailureField}:*) {RuleFailed}, count() if ({LogVrlOptions.DefaultMaskingFailedField}:true) {MaskingFailed}" +
             $" | limit {RowLimit + 1}";
 

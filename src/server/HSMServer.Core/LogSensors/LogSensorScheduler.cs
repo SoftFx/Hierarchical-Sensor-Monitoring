@@ -336,17 +336,23 @@ namespace HSMServer.Core.LogSensors
 
                 Dictionary<Guid, List<ServerSensorValue>> values;
                 Pending pending;
+                int bytesMissing;
 
                 lock (_lock)
                 {
                     Succeeded(job, target, state);
 
+                    bytesMissing = results.BytesMissing;
                     values = job.Kind switch
                     {
                         LogSensorJobKind.Streams => results.Streams(job, window, rows, ui),
                         LogSensorJobKind.Credentials => results.Credentials(job, window, rows, ui),
                         _ => results.Definition(job, window, rows, ui),
                     };
+
+                    // A Bytes value without its column is lost, though its Lines is posted.
+                    bytesMissing = results.BytesMissing - bytesMissing;
+                    _valuesNotPosted += bytesMissing;
 
                     _dirty = true;
                     pending = new Pending(window.To, values.Count);
@@ -355,6 +361,10 @@ namespace HSMServer.Core.LogSensors
                     if (values.Count == 0)
                         Commit(job.Key, state);
                 }
+
+                if (bytesMissing > 0)
+                    LogOnce($"bytes|{job.Key}", $"Sensors from logs: {job.Key} answered rows without a readable '{LogSensorQueries.Bytes}' for the window ending " +
+                                                $"{window.To:O}; {bytesMissing} Bytes values are not posted, their Lines are (logged once per job)");
 
                 foreach (var (productId, list) in values)
                     _lanes.Enqueue(productId, new ServerValuesBatch(window.To, list, outcome => Posted(job.Key, productId, state, pending, list, outcome)), token);

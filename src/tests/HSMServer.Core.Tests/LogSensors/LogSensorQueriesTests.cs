@@ -58,7 +58,7 @@ namespace HSMServer.Core.Tests.LogSensors
         public void TheStreamQuery_IsTheGoldenText()
         {
             Assert.Equal(
-                "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) | stats by (\"product\", application, log) count() lines, max(_time) last, " +
+                "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) | stats by (\"product\", application, log) count() lines, sum_len(_msg) bytes, max(_time) last, " +
                 "count() if (hsm_rule_failed:*) rule_failed, count() if (hsm_masking_failed:true) masking_failed | limit 10001",
                 LogSensorQueries.Streams("product", S, E));
         }

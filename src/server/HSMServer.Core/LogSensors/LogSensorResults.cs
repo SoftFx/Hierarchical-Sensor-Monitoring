@@ -33,6 +33,7 @@ namespace HSMServer.Core.LogSensors
 
         // Streams over the cap of a product in this tick, and the product type of each job's owners (for the application suffix).
         private readonly Dictionary<Guid, int> _excess = [];
+        private int _bytesMissing;
         private readonly Dictionary<LogSensorJob, Dictionary<Guid, string>> _ownerTypes = new(ReferenceEqualityComparer.Instance);
 
 
@@ -47,17 +48,23 @@ namespace HSMServer.Core.LogSensors
         /// <summary>The streams of a product that were not posted because it has the most streams it may have, per product.</summary>
         public IReadOnlyDictionary<Guid, int> Excess => _excess;
 
+        /// <summary>
+        /// The <c>Bytes</c> values not posted because a row of the stream had no readable <c>bytes</c> column (its
+        /// <c>Lines</c> is posted all the same), over every window this instance read.
+        /// </summary>
+        public int BytesMissing => _bytesMissing;
+
 
         // === Streams ===
 
         /// <summary>
-        /// Lines (above 0), rule failures (above 0) and the age of the last line of every stream of the products in scope
-        /// seen in the last 7 days, at the end of the window.
+        /// Lines and the bytes of their messages (for a window with lines), rule failures (above 0) and the age of the last
+        /// line of every stream of the products in scope seen in the last 7 days, at the end of the window.
         /// </summary>
         public Dictionary<Guid, List<ServerSensorValue>> Streams(LogSensorJob job, LogSensorWindow window, IEnumerable<IReadOnlyDictionary<string, string>> rows, string ui)
         {
             var values = new Dictionary<Guid, List<ServerSensorValue>>();
-            var merged = new Dictionary<(Guid, string, string), (LogSensorProduct Product, string Application, string Log, long Lines, DateTime Last, long Failures)>();
+            var merged = new Dictionary<(Guid, string, string), (LogSensorProduct Product, string Application, string Log, long Lines, long? Bytes, DateTime Last, long Failures)>();
 
             foreach (var row in rows)
             {
@@ -68,12 +75,14 @@ namespace HSMServer.Core.LogSensors
                 var log = row.GetValueOrDefault(LogSensorQueries.Log) ?? string.Empty;
                 var key = StreamKey(product, application, log);
                 var lines = Long(row, LogSensorQueries.Lines);
+                // Null when the row has no readable bytes: the stream's sum is unknown then, not short.
+                long? bytes = TryNumber(row, LogSensorQueries.Bytes, out var number) ? (long)Math.Round(number) : null;
                 var failures = Long(row, LogSensorQueries.RuleFailed) + Long(row, LogSensorQueries.MaskingFailed);
                 var last = TryTime(row.GetValueOrDefault(LogSensorQueries.Last), out var time) ? time : DateTime.MinValue;
 
                 merged[key] = merged.TryGetValue(key, out var seen)
-                    ? (product, seen.Application, seen.Log, seen.Lines + lines, last > seen.Last ? last : seen.Last, seen.Failures + failures)
-                    : (product, application, log, lines, last, failures);
+                    ? (product, seen.Application, seen.Log, seen.Lines + lines, seen.Bytes + bytes, last > seen.Last ? last : seen.Last, seen.Failures + failures)
+                    : (product, application, log, lines, bytes, last, failures);
             }
 
             foreach (var (key, stream) in merged)
@@ -92,6 +101,19 @@ namespace HSMServer.Core.LogSensors
                         Comment($"Lines {Window(window)}", job, ui, stream.Product.ProductId, stream.Application, stream.Log, null, window)),
                         $"Lines of this stream (application and log) stored in each {Minutes(job.Period)} window; posted only for a window with lines.",
                         Unit.Count);
+
+                    // A double: the bytes of a busy stream in a window may pass the largest int; exact up to 2^53.
+                    if (stream.Bytes is { } bytes)
+                        Add(values, key.Item1, new DoubleSensorValue
+                        {
+                            Path = StreamPath(job, key, LogSensorPaths.BytesName),
+                            Value = bytes,
+                            Time = window.To,
+                            Comment = Comment($"Bytes of the messages {Window(window)}", job, ui, stream.Product.ProductId, stream.Application, stream.Log, null, window),
+                        }, $"Bytes of the messages (_msg) of this stream's lines stored in each {Minutes(job.Period)} window, as written (before the store " +
+                           "compresses them; the other fields of a line are not counted); posted only for a window with lines.", Unit.bytes);
+                    else
+                        _bytesMissing++;
                 }
 
                 if (stream.Failures > 0)

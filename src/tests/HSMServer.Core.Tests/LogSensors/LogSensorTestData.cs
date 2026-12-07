@@ -69,8 +69,17 @@ namespace HSMServer.Core.Tests.LogSensors
             return row;
         }
 
-        public static IReadOnlyDictionary<string, string> StreamRow(string name, string application, string log, long lines, string last = null, long failed = 0) =>
-            Row(("product", name), ("application", application), ("log", log), ("lines", lines.ToString()), ("last", last ?? ""),
+        // A null bytes leaves the column out, as a store that does not answer it.
+        public static IReadOnlyDictionary<string, string> StreamRow(string name, string application, string log, long lines, string last = null, long failed = 0,
+            string bytes = "0")
+        {
+            var row = (Dictionary<string, string>)Row(("product", name), ("application", application), ("log", log), ("lines", lines.ToString()), ("last", last ?? ""),
                 ("rule_failed", failed.ToString()), ("masking_failed", "0"));
+
+            if (bytes is not null)
+                row["bytes"] = bytes;
+
+            return row;
+        }
     }
 }

@@ -228,7 +228,7 @@ namespace HSMServer.Core.Tests.LogSensors
 
             await store.WriteAsync(Tenant,
             [
-                VictoriaLogsContainer.Line(name, "gateway", "main", Base, "first"),
+                VictoriaLogsContainer.Line(name, "gateway", "main", Base, "first é"),
                 VictoriaLogsContainer.Line(name, "gateway", "main", Base + Five - TimeSpan.FromMilliseconds(1), "last of the window"),
                 VictoriaLogsContainer.Line(name, "gateway", "main", Base + Five, "next window"),
                 VictoriaLogsContainer.Line(name, "gateway", "main", Base + TimeSpan.FromMinutes(1), "a rule failed", ("hsm_rule_failed", "parse_json")),
@@ -249,6 +249,9 @@ namespace HSMServer.Core.Tests.LogSensors
             Assert.Equal(3, values.Int(product, ".logs/gateway/main/Lines"));
             Assert.Equal(1, values.Int(product, ".logs/gateway/main/Rule failures"));
             Assert.Equal(1, values.Int(product, ".logs/-/-/Lines"));
+            // UTF-8 bytes of the messages, not characters: "first é" is 8 bytes, then 18 and 13.
+            Assert.Equal(39d, ((DoubleSensorValue)values.Last(product, ".logs/gateway/main/Bytes")).Value);
+            Assert.Equal(22d, ((DoubleSensorValue)values.Last(product, ".logs/-/-/Bytes")).Value);
             Assert.Equal(TimeSpan.FromMilliseconds(1),
                 ((TimeSpanSensorValue)values.Last(product, ".logs/gateway/main/Last line")).Value);
 
