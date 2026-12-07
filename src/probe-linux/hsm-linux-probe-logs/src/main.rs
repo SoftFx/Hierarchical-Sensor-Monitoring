@@ -100,6 +100,11 @@ mod linux {
     }
 
     fn parse_args() -> Result<Args, String> {
+        parse_args_from(std::env::args().skip(1))
+    }
+
+    /// The arguments after the program name.
+    fn parse_args_from(list: impl IntoIterator<Item = String>) -> Result<Args, String> {
         let mut args = Args {
             host_configuration: PathBuf::from(DEFAULT_HOST_CONFIGURATION),
             policy: PathBuf::from(policy::DEFAULT_PATH),
@@ -113,7 +118,7 @@ mod linux {
             clear_view: None,
             explain: false,
         };
-        let mut list = std::env::args().skip(1);
+        let mut list = list.into_iter();
         while let Some(arg) = list.next() {
             let mut value = |name: &str| list.next().ok_or(format!("{name} needs a value"));
             match arg.as_str() {
@@ -141,6 +146,20 @@ mod linux {
                     std::process::exit(0);
                 }
                 other => return Err(format!("unknown argument '{other}'")),
+            }
+        }
+        // The other modes are dispatched first and change the host: --explain with one of them
+        // would run it, not explain.
+        let others = [
+            ("--write-unit-drop-ins", args.write_unit_drop_ins),
+            ("--prepare-view", args.prepare_view.is_some()),
+            ("--clear-view", args.clear_view.is_some()),
+        ];
+        if args.explain {
+            if let Some((other, _)) = others.iter().find(|(_, set)| *set) {
+                return Err(format!(
+                    "--explain only reads and cannot be combined with {other}"
+                ));
             }
         }
         Ok(args)
@@ -400,6 +419,61 @@ mod linux {
                 }
                 std::thread::sleep(TICK);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn parse(args: &[&str]) -> Result<Args, String> {
+            parse_args_from(args.iter().map(|arg| arg.to_string()))
+        }
+
+        #[test]
+        fn explain_takes_the_service_options_and_no_other_mode() {
+            let args = parse(&[
+                "--explain",
+                "--policy",
+                "/p",
+                "--host-configuration",
+                "/h",
+                "--state-dir",
+                "/s",
+                "--vector",
+                "/v",
+            ])
+            .unwrap();
+            assert!(args.explain);
+            assert_eq!(args.policy, PathBuf::from("/p"));
+            assert_eq!(args.state_dir, PathBuf::from("/s"));
+            for other in [
+                &["--write-unit-drop-ins"][..],
+                &["--prepare-view", "read"],
+                &["--clear-view", "delete"],
+            ] {
+                for args in [
+                    [&["--explain"][..], other].concat(),
+                    [other, &["--explain"][..]].concat(),
+                ] {
+                    let error = parse(&args).err().unwrap_or_default();
+                    assert!(
+                        error.contains("--explain only reads and cannot be combined with")
+                            && error.contains(other[0]),
+                        "{args:?}: {error}"
+                    );
+                }
+            }
+            // The other modes alone parse as before.
+            assert!(parse(&["--clear-view", "read"])
+                .unwrap()
+                .clear_view
+                .is_some());
+            assert!(
+                parse(&["--write-unit-drop-ins"])
+                    .unwrap()
+                    .write_unit_drop_ins
+            );
         }
     }
 }

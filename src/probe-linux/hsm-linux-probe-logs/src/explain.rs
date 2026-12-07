@@ -183,16 +183,22 @@ pub fn render(
             let _ = writeln!(out, "journal {}: empty", journal.display());
         }
         (None, count) => {
+            let next = match explanation.restores {
+                0 => "the next pass puts none of them back, so it goes on to delete".to_string(),
+                moved => format!(
+                    "the next pass puts back {moved} of them and deletes nothing (its survey did \
+                     not see them)"
+                ),
+            };
             let _ = writeln!(
                 out,
-                "journal {}: {count} hidden file(s); a pass first puts them back, and deletes \
-                 nothing in a pass that put one back",
+                "journal {}: {count} hidden file(s); {next}",
                 journal.display()
             );
-            for entry in &explanation.journal {
+            for (entry, outcome) in &explanation.journal {
                 let _ = writeln!(
                     out,
-                    "  {} (was {}, source {})",
+                    "  {} (was {}, source {}): the next pass {outcome}",
                     entry.folder.join(&entry.hidden).display(),
                     entry.original,
                     entry.source.as_deref().unwrap_or("?")
@@ -227,15 +233,36 @@ pub fn render(
             Err(_) => kept += 1,
         }
         let policy = policies.iter().find(|policy| policy.id == file.source);
-        out.push_str(&file_line(file, outcome, survey, policy, host, now));
+        out.push_str(&file_line(
+            file,
+            outcome,
+            survey,
+            policy,
+            host,
+            now,
+            explanation.restores,
+        ));
         out.push('\n');
     }
-    let _ = writeln!(
-        out,
-        "summary: {} file(s): {delivered} would be deleted as delivered, {undelivered} as \
-         undelivered, {kept} kept",
-        explanation.files.len()
-    );
+    let total = explanation.files.len();
+    match explanation.restores {
+        0 => {
+            let _ = writeln!(
+                out,
+                "summary: {total} file(s): {delivered} would be deleted as delivered, \
+                 {undelivered} as undelivered, {kept} kept"
+            );
+        }
+        moved => {
+            let _ = writeln!(
+                out,
+                "summary: {total} file(s): 0 would be deleted as delivered, 0 as undelivered, \
+                 {total} kept in the next pass, which puts back {moved} journaled file(s) and \
+                 deletes nothing; the pass after it, on this survey: {delivered} as delivered, \
+                 {undelivered} as undelivered, {kept} kept"
+            );
+        }
+    }
     out
 }
 
@@ -279,7 +306,9 @@ pub fn source_line(source: &FileSource, policy: Option<&SourcePolicy>, host: &Po
     line
 }
 
-/// One surveyed file and what a pass would do with it.
+/// One surveyed file and what a pass would do with it. With `restores` above 0 the next pass puts
+/// back that many journaled files and deletes nothing: the file is kept in it, and `outcome` is
+/// what the pass after it would do.
 pub fn file_line(
     file: &SurveyedFile,
     outcome: &Result<Verdict, Kept>,
@@ -287,6 +316,7 @@ pub fn file_line(
     policy: Option<&SourcePolicy>,
     host: &Policy,
     now: SystemTime,
+    restores: usize,
 ) -> String {
     let age = now
         .duration_since(file.modified)
@@ -313,6 +343,13 @@ pub fn file_line(
                 format!("KEEP {kept:?}: {hint}")
             }
         }
+    };
+    let verdict = match restores {
+        0 => verdict,
+        moved => format!(
+            "KEEP in the next pass, which puts back {moved} journaled file(s) and deletes \
+             nothing; the pass after it: {verdict}"
+        ),
     };
     format!(
         "file {} {}: size {}, {unchanged}, links {}, {}: {verdict}",
@@ -487,6 +524,7 @@ mod tests {
             Some(&policy),
             &host,
             now,
+            0,
         );
         assert_eq!(
             line,
@@ -510,6 +548,7 @@ mod tests {
             Some(&policy),
             &host,
             now,
+            0,
         );
         assert!(
             line.ends_with(
@@ -527,6 +566,7 @@ mod tests {
             Some(&policy),
             &host,
             now,
+            0,
         );
         assert!(
             line.contains("read position src-root at 7292, old-src at 7292: KEEP ReadInSeveralSources: not delivered (")
@@ -545,6 +585,7 @@ mod tests {
             Some(&policy),
             &host,
             now,
+            0,
         );
         assert!(
             line.contains("KEEP NotFullyRead { position: 100, size: 7292 }: not delivered (7192 of its 7292 bytes"),
@@ -561,6 +602,7 @@ mod tests {
             Some(&policy),
             &keep_for_good,
             now,
+            0,
         );
         assert!(
             line.contains("checksum 42, no read position: KEEP NoReadPosition")
@@ -578,6 +620,7 @@ mod tests {
             Some(&policy),
             &host,
             now,
+            0,
         );
         assert!(
             line.ends_with(
@@ -596,6 +639,7 @@ mod tests {
             Some(&policy),
             &host,
             now,
+            0,
         );
         assert!(
             line.ends_with(
@@ -613,9 +657,38 @@ mod tests {
             Some(&policy),
             &host,
             now,
+            0,
         );
         assert!(
             line.ends_with("KEEP Error { message: \"writer scan failed\" }"),
+            "{line}"
+        );
+    }
+
+    /// A pass that puts journaled files back deletes nothing: the file is kept in it, and the
+    /// line says what the pass after it would do.
+    #[test]
+    fn a_pass_that_puts_files_back_keeps_every_file() {
+        let (host, policy) = field_policy();
+        let (old, now) = file(7_200, 7292, 42);
+        let line = file_line(
+            &old,
+            &Ok(Verdict::Delivered {
+                quiet: Duration::from_secs(3600),
+            }),
+            &survey(&[("src-root", 42, 7292)]),
+            Some(&policy),
+            &host,
+            now,
+            2,
+        );
+        assert!(
+            line.ends_with(
+                "read position src-root at 7292: KEEP in the next pass, which puts back 2 \
+                 journaled file(s) and deletes nothing; the pass after it: DELETE: delivered \
+                 (read to its end in its source only) and unchanged for longer than the quiet \
+                 period of 3600 s"
+            ),
             "{line}"
         );
     }

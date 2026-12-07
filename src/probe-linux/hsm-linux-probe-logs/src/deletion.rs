@@ -79,13 +79,17 @@ pub type AfterRename<'a> = &'a mut dyn FnMut(&Path, &Path);
 #[derive(Debug)]
 pub struct Explanation<'s> {
     /// Every surveyed file, in the survey's order: `Ok` when a pass would delete it (and why),
-    /// `Err` why it would keep it.
+    /// `Err` why it would keep it. When [`Explanation::restores`] is above 0 the next pass
+    /// deletes none of them: these are what the pass after it would decide on this survey.
     pub files: Vec<(&'s SurveyedFile, Result<Verdict, Kept>)>,
     /// What keeps every file of the pass, or every file the rule let go (the writer scan).
     pub doubts: Vec<String>,
-    /// What the journal names: a pass first puts these back, and one that put any back deletes
-    /// nothing.
-    pub journal: Vec<JournalEntry>,
+    /// What the journal names, and what the next pass would do with each: it first puts them
+    /// back, and one that moved any deletes nothing.
+    pub journal: Vec<(JournalEntry, String)>,
+    /// How many journaled files the next pass would move out of their hidden names: above 0,
+    /// that pass deletes nothing (its survey did not see them).
+    pub restores: usize,
     /// Why the journal cannot be read (nothing is deleted meanwhile).
     pub journal_problem: Option<String>,
 }
@@ -226,6 +230,46 @@ enum Back {
     Unsynced(String),
 }
 
+impl Back {
+    /// Moved out of its hidden name, durably or not: the pass's survey did not see it, so the
+    /// pass deletes nothing.
+    fn moved(&self) -> bool {
+        matches!(self, Back::To(_) | Back::Unsynced(_))
+    }
+
+    /// What a pass would do with the entry, for `--explain`.
+    fn describe(&self, entry: &JournalEntry) -> String {
+        match self {
+            Back::To(name) if *name == entry.original => format!("puts it back as {name}"),
+            Back::To(name) => format!("puts it back as {name} (a new file has its name)"),
+            Back::Unsynced(why) => format!("puts it back, but {why}"),
+            Back::Missing => "its hidden name is gone: it leaves the journal".into(),
+            Back::NotTheFile => {
+                "its hidden name is another file now: left alone, it leaves the journal".into()
+            }
+            Back::Failed(why) => format!("cannot put it back ({why}): it stays hidden"),
+        }
+    }
+}
+
+/// A `renameat2(RENAME_NOREPLACE)` in a folder: [`Folder::rename_noreplace`], or [`dry_rename`].
+type Rename = fn(&Folder, &OsStr, &OsStr) -> io::Result<()>;
+
+/// What [`Folder::rename_noreplace`] would answer, without renaming: `AlreadyExists` when the
+/// target name exists.
+fn dry_rename(folder: &Folder, _from: &OsStr, to: &OsStr) -> io::Result<()> {
+    match folder.stat(to) {
+        Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// No folder sync, for [`dry_rename`].
+fn no_sync(_: &Folder) -> io::Result<()> {
+    Ok(())
+}
+
 type ScanKey = (FileId, u64, SystemTime, (i64, i64), u64);
 
 struct Candidate<'s> {
@@ -343,7 +387,9 @@ impl Deleter {
     /// check, the writer scan, the folder opened beneath its deletion root, the file compared with
     /// the survey, a hidden name no pattern matches), stopping where a pass would write the
     /// journal and rename. The journal is read, never put back or written (`hsm-linux-probe-logs
-    /// --explain`).
+    /// --explain`): what [`Deleter::recover`] would do with each entry comes from the same
+    /// [`put_back`] with renames that only look ([`dry_rename`]), and when it would move any, the
+    /// next pass deletes nothing ([`Explanation::restores`]), as [`Deleter::run`] does.
     pub fn explain<'s>(
         &mut self,
         sources: &[FileSource],
@@ -353,7 +399,17 @@ impl Deleter {
     ) -> Explanation<'s> {
         let mut report = PassReport::default();
         let mut deletable = Vec::new();
+        let mut journal = Vec::new();
+        let mut restores = 0;
         if !self.journal_unreadable(&mut report, survey) {
+            // What `recover` would do, with renames that only look.
+            for entry in &self.journal.entries {
+                let back = self.put_back_entry(entry, sources, dry_rename, no_sync);
+                if back.moved() {
+                    restores += 1;
+                }
+                journal.push((entry.clone(), back.describe(entry)));
+            }
             let patterns = hidden_name_guards(sources);
             for (file, verdict) in self.decide(&mut report, sources, policies, survey, now) {
                 match self.prepare(file, &patterns) {
@@ -387,7 +443,8 @@ impl Deleter {
         Explanation {
             files,
             doubts: report.doubts,
-            journal: self.journal.entries.clone(),
+            journal,
+            restores,
             journal_problem: self.journal.unreadable.clone(),
         }
     }
@@ -419,21 +476,33 @@ impl Deleter {
     fn recover(&mut self, sources: &[FileSource]) -> usize {
         let mut restored = 0;
         for entry in self.journal.entries.clone() {
-            let back = match self.policy.deletion_root_of(&entry.folder) {
-                None => Back::Failed("its folder is outside the policy's deletion roots".into()),
-                Some(root) => match Folder::open_beneath(root, &entry.folder) {
-                    Ok(folder) => put_back(&folder, &entry, sources, self.sync),
-                    Err(error) => Back::Failed(error),
-                },
-            };
-            // Moved, durably or not: this pass's survey did not see it.
-            if matches!(back, Back::To(_) | Back::Unsynced(_)) {
+            let back = self.put_back_entry(&entry, sources, Folder::rename_noreplace, self.sync);
+            if back.moved() {
                 restored += 1;
             }
             // A failure stays in the journal and in `why_hidden`, for the report.
             let _ = self.settle(&entry, back, true);
         }
         restored
+    }
+
+    /// Put back the file `entry` names, in its folder opened beneath its deletion root of the
+    /// current policy ([`put_back`] with `rename` and `sync`). [`Deleter::recover`] renames;
+    /// [`Deleter::explain`] passes [`dry_rename`] and [`no_sync`] to learn what it would do.
+    fn put_back_entry(
+        &self,
+        entry: &JournalEntry,
+        sources: &[FileSource],
+        rename: Rename,
+        sync: fn(&Folder) -> io::Result<()>,
+    ) -> Back {
+        match self.policy.deletion_root_of(&entry.folder) {
+            None => Back::Failed("its folder is outside the policy's deletion roots".into()),
+            Some(root) => match Folder::open_beneath(root, &entry.folder) {
+                Ok(folder) => put_back(&folder, entry, sources, rename, sync),
+                Err(error) => Back::Failed(error),
+            },
+        }
     }
 
     /// Record what putting `entry` back came to: the entry leaves the journal unless it failed.
@@ -831,7 +900,13 @@ impl Deleter {
     /// tries again.
     fn restore(&mut self, candidate: &Candidate<'_>, sources: &[FileSource]) -> String {
         let entry = candidate.entry();
-        let back = put_back(&candidate.folder, &entry, sources, self.sync);
+        let back = put_back(
+            &candidate.folder,
+            &entry,
+            sources,
+            Folder::rename_noreplace,
+            self.sync,
+        );
         let failed = matches!(back, Back::Failed(_) | Back::Unsynced(_));
         match self.settle(&entry, back, false) {
             Ok(()) => String::new(),
@@ -1008,6 +1083,7 @@ fn put_back(
     folder: &Folder,
     entry: &JournalEntry,
     sources: &[FileSource],
+    rename: Rename,
     sync: fn(&Folder) -> io::Result<()>,
 ) -> Back {
     let synced = |back: Back| match sync(folder) {
@@ -1030,7 +1106,7 @@ fn put_back(
         }
         Ok(_) => {}
     }
-    match folder.rename_noreplace(hidden, OsStr::new(&entry.original)) {
+    match rename(folder, hidden, OsStr::new(&entry.original)) {
         Ok(()) => return synced(Back::To(entry.original.clone())),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => {
@@ -1042,7 +1118,7 @@ fn put_back(
     }
     let names = readable_names(&folder.path, &entry.original, sources);
     for name in &names {
-        match folder.rename_noreplace(hidden, OsStr::new(name)) {
+        match rename(folder, hidden, OsStr::new(name)) {
             Ok(()) => return synced(Back::To(name.clone())),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Back::Failed(format!("cannot rename it to {name}: {error}")),

@@ -1197,7 +1197,9 @@ the folder opened beneath its deletion root, the free hidden name — and stops 
 write the journal and rename: it never renames, deletes, writes the journal or `status.json`, or
 touches Vector or its units. It prints the policy values, the host configuration's version, each
 file source with the server's retention and line limit and what keeps its files from counting as
-delivered, the journal's entries, the survey's doubts and the sources whose checkpoints it read
+delivered, the journal's entries and what the next pass would do with each (when it would put
+any back, that pass deletes nothing: every file reads `KEEP in the next pass …; the pass after
+it: …` and the summary counts 0 deleted), the survey's doubts and the sources whose checkpoints it read
 (a stale source folder in `data/` makes a file "read in several sources"), then one line per
 file: source, path, size, how long unchanged, fingerprint checksum and every read position, and
 `DELETE` (delivered), `DELETE UNDELIVERED` (past its retention, with why) or `KEEP <reason>` with

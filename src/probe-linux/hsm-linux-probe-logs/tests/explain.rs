@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use hsm_linux_probe_logs::apply::{policies_of, topology_in};
-use hsm_linux_probe_logs::deletion::{Deleter, JOURNAL_FILE};
+use hsm_linux_probe_logs::deletion::{Deleter, PassReport, JOURNAL_FILE};
 use hsm_linux_probe_logs::explain::{explain_with, Inputs};
 use hsm_linux_probe_logs::files::Survey;
 use hsm_linux_probe_logs::fingerprint::{fingerprint_file, Fingerprint, FingerprintSettings};
@@ -285,8 +285,13 @@ fn explain_tells_each_verdict_and_changes_nothing() {
             .unwrap_or_else(|| panic!("no line for {}:\n{text}", path.display()))
             .to_string()
     };
+    // The journal names a file the next pass puts back: that pass deletes nothing, so every file
+    // is kept in it, and the line says what the pass after it would do.
     assert!(
-        line(&delivered).contains("read position app at 10: DELETE: delivered"),
+        line(&delivered).contains(
+            "read position app at 10: KEEP in the next pass, which puts back 1 journaled file(s) \
+             and deletes nothing; the pass after it: DELETE: delivered"
+        ),
         "{text}"
     );
     assert!(
@@ -295,7 +300,8 @@ fn explain_tells_each_verdict_and_changes_nothing() {
         "{text}"
     );
     assert!(
-        line(&unread).contains("no read position: KEEP NoReadPosition: not delivered"),
+        line(&unread).contains("no read position: KEEP in the next pass")
+            && line(&unread).contains("the pass after it: KEEP NoReadPosition: not delivered"),
         "{text}"
     );
     assert!(
@@ -311,14 +317,73 @@ fn explain_tells_each_verdict_and_changes_nothing() {
         "host configuration",
         "version 7, files [app.json 7]",
         "2 file source(s)",
-        "1 hidden file(s); a pass first puts them back",
-        "(was gone.log, source app)",
+        "1 hidden file(s); the next pass puts back 1 of them and deletes nothing",
+        "(was gone.log, source app): the next pass puts it back as gone.log",
         "survey: 4 file(s); checkpoints of source(s) [all, app]",
-        "summary: 4 file(s): 1 would be deleted as delivered, 0 as undelivered, 3 kept",
+        "summary: 4 file(s): 0 would be deleted as delivered, 0 as undelivered, 4 kept in the \
+         next pass, which puts back 1 journaled file(s) and deletes nothing; the pass after it, \
+         on this survey: 1 as delivered, 0 as undelivered, 3 kept",
     ] {
         assert!(text.contains(expected), "no '{expected}' in:\n{text}");
     }
     assert!(!text.contains("not-a-real-token"), "{text}");
+
+    // And the pass does what it said: it puts the hidden file back and deletes nothing.
+    let report = run_pass(&host);
+    assert!(
+        report.deleted.is_empty() && report.expired.is_empty(),
+        "{report:#?}"
+    );
+    assert!(delivered.exists() && !hidden.exists());
+    assert!(host.root.join("app/gone.log").exists());
+    // The pass after it deletes the delivered file, as the explanation said.
+    let text = explain_with(Ok(host.policy()), &host.inputs(), SystemTime::now());
+    assert!(
+        text.contains("journal ") && text.contains("deleting.json: empty"),
+        "{text}"
+    );
+    assert!(
+        line_of(&text, &delivered).contains("read position app at 10: DELETE: delivered"),
+        "{text}"
+    );
+    let report = run_pass(&host);
+    let deleted: Vec<&Path> = report
+        .deleted
+        .iter()
+        .map(|(_, path)| path.as_path())
+        .collect();
+    assert_eq!(deleted, vec![delivered.as_path()], "{report:#?}");
+}
+
+/// The line of `--explain`'s output for `path`.
+fn line_of(text: &str, path: &Path) -> String {
+    text.lines()
+        .find(|line| line.contains(&format!(" {}: size", path.display())))
+        .unwrap_or_else(|| panic!("no line for {}:\n{text}", path.display()))
+        .to_string()
+}
+
+/// One real deletion pass over the host, as the helper runs it.
+fn run_pass(host: &Host) -> PassReport {
+    let configuration =
+        HostConfiguration::read_from(&host.host_configuration(), &host.inputs().owners).unwrap();
+    let sources = topology_in(&host.state.join("config"))
+        .unwrap()
+        .file_sources();
+    let survey = Survey::take(&sources, &host.policy().read_roots);
+    Deleter::new(
+        host.policy(),
+        &host.root,
+        &host.proc_root,
+        host.state.join(JOURNAL_FILE),
+    )
+    .run(
+        &sources,
+        &policies_of(&configuration),
+        &survey,
+        SystemTime::now(),
+        None,
+    )
 }
 
 /// The explanation is the pass's own decision: a pass over the same host deletes exactly the
@@ -381,6 +446,37 @@ fn a_pass_does_what_explain_said() {
     assert_eq!(said_deleted, deleted);
     assert_eq!(deleted, vec![delivered.as_path()]);
     assert!(!delivered.exists() && young.exists() && unread.exists() && catch_all.exists());
+}
+
+/// `--explain` with a mode that changes the host is refused before anything runs (exit 2): the
+/// other modes are dispatched first, so `--explain --clear-view read` would clear the view.
+#[test]
+fn explain_with_another_mode_is_refused() {
+    for other in [
+        &["--write-unit-drop-ins"][..],
+        &["--prepare-view", "read"],
+        &["--clear-view", "read"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_hsm-linux-probe-logs"))
+            .arg("--explain")
+            .args(other)
+            .arg("--policy")
+            .arg("/nonexistent/logs-policy.json")
+            .arg("--unit-folder")
+            .arg("/nonexistent/units")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{other:?}: {output:?}");
+        assert!(
+            stderr.contains(&format!(
+                "--explain only reads and cannot be combined with {}",
+                other[0]
+            )),
+            "{stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
 }
 
 /// Without a good policy a pass does nothing; neither does --explain, which says so.

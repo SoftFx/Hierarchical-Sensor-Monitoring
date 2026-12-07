@@ -620,7 +620,13 @@ Modules:
   rule, the long-line check, the writer scan) and `Deleter::prepare` (deletion root, folder opened
   beneath it, the file still the surveyed one, a hidden name no pattern matches) — and stops before
   the journal and the rename; a pass is `decide`, then per file `prepare` + journal + rename, so the
-  two cannot drift. The journal is loaded, never put back or written. Prints the policy values, the
+  two cannot drift. The journal is loaded, never put back or written: `recover`'s own `put_back`
+  runs with a rename that only looks (`dry_rename`, `AlreadyExists` when the target exists) and no
+  folder sync, and when it would move any entry, the next pass deletes nothing, as `run` does —
+  each file line reads `KEEP in the next pass …; the pass after it: <verdict>` and the summary counts
+  0 deleted (Codex review). Only with `--policy`/`--host-configuration`/`--state-dir`/`--vector`:
+  combined with `--write-unit-drop-ins`, `--prepare-view` or `--clear-view`, which are dispatched
+  first and change the host, it is refused with exit 2. Prints the policy values, the
   configuration version, each source (patterns, checkpoint folder, server retention and line limit
   against the configuration's, deletion blockers), server retentions no source has, the journal
   entries, survey and deletion doubts, the sources whose checkpoints were read, one line per file
