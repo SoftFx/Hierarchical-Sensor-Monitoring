@@ -357,6 +357,7 @@ impl Host {
                 ("short_user".into(), "writer".into()),
                 ("short_password".into(), "not-a-real-password".into()),
             ])),
+            known_sources: Some(Default::default()),
         }
     }
 

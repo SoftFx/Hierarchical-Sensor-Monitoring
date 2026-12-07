@@ -58,6 +58,32 @@ fn unfiltered_containers(spec: &Value) -> bool {
         })
 }
 
+/// #2102: the golden is the answer to an agent that takes `knownSources`. The standard product has
+/// sources of the other platform, so the list is not empty, and no source the files run is in it.
+fn known_sources_are_the_sources_not_run(configuration: &HostConfiguration) {
+    let known = configuration
+        .known_sources
+        .as_ref()
+        .expect("the golden names the known sources");
+    assert!(!known.is_empty());
+    let run: BTreeSet<&str> = configuration
+        .files
+        .iter()
+        .flat_map(|file| {
+            file.spec["sources"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(id, _)| id.as_str())
+        })
+        .collect();
+    assert!(!run.is_empty());
+    for id in known {
+        assert!(id.starts_with("src-"), "{id}");
+        assert!(!run.contains(id.as_str()), "{id} is run and known");
+    }
+}
+
 #[test]
 fn the_servers_host_configuration_is_what_the_helper_takes() {
     let (path, text) = golden();
@@ -65,6 +91,7 @@ fn the_servers_host_configuration_is_what_the_helper_takes() {
     let configuration = HostConfiguration::parse(&text).expect("the envelope parses");
     configuration.check().expect("the envelope checks");
     assert!(!configuration.files.is_empty());
+    known_sources_are_the_sources_not_run(&configuration);
 
     // Every file is inside the schema, whatever the policy.
     for file in &configuration.files {
@@ -226,6 +253,7 @@ fn the_servers_windows_host_configuration_is_what_the_windows_agent_takes() {
     let configuration = HostConfiguration::parse(&text).expect("the envelope parses");
     configuration.check().expect("the envelope checks");
     assert!(!configuration.files.is_empty());
+    known_sources_are_the_sources_not_run(&configuration);
 
     let mut read_roots: BTreeSet<String> =
         BTreeSet::from([platform.conventional_root.display().to_string()]);

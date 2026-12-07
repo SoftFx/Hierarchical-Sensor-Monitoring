@@ -5,7 +5,7 @@
 #![cfg(all(target_os = "linux", feature = "helper"))]
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -304,6 +304,7 @@ fn file(name: &str, version: &str, spec: Value) -> ConfigFile {
     }
 }
 
+/// A configuration from a server that names the sources it keeps (#2102): none here.
 fn configuration(version: &str, files: Vec<ConfigFile>) -> HostConfiguration {
     HostConfiguration {
         version: version.into(),
@@ -312,6 +313,15 @@ fn configuration(version: &str, files: Vec<ConfigFile>) -> HostConfiguration {
             ("short_user".into(), "writer".into()),
             ("short_password".into(), "pw-not-real".into()),
         ])),
+        known_sources: Some(BTreeSet::new()),
+    }
+}
+
+/// The same, with the component ids of the sources the product keeps but the host does not run.
+fn configuration_knowing(version: &str, files: Vec<ConfigFile>, known: &[&str]) -> HostConfiguration {
+    HostConfiguration {
+        known_sources: Some(known.iter().map(|id| id.to_string()).collect()),
+        ..configuration(version, files)
     }
 }
 
@@ -1013,7 +1023,10 @@ fn no_files_stop_vector_and_keep_its_data() {
     assert_eq!(report.files["app.json"], FileOutcome::Removed);
     assert_eq!(host.calls(), vec!["stop"]);
     assert_eq!(host.config_names(), vec!["00-base.json"]);
-    assert!(checkpoint.exists(), "the data directory is never touched");
+    assert!(
+        checkpoint.exists(),
+        "only the read positions of a source that is gone leave the data directory"
+    );
 }
 
 /// The checkpoint folders `data/src-<id>` of the sources of `names`, each with a read position,
@@ -1171,6 +1184,105 @@ fn a_rolled_back_change_removes_no_checkpoint() {
     );
     assert!(report.checkpoints_removed.is_empty(), "{report:#?}");
     assert_eq!(data_names(&host), vec!["src-a", "src-b"]);
+}
+
+/// #2102, bot's finding on PR #2107: a source the product switched off (or switched off from its
+/// type, or one the server skips for now) is in `knownSources`, not in the files. It keeps its
+/// folder, and switched on again it reads on where it stopped.
+#[test]
+fn a_switched_off_source_keeps_its_checkpoints_and_reads_on_when_back() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", two_sources()));
+    checkpoints(&host, &["src-a", "src-b"]);
+    let position = host
+        .applier
+        .layout
+        .data_dir()
+        .join("src-b")
+        .join("checkpoints.json");
+    fs::write(&position, br#"{"version":"1","checkpoints":[{"pos":4096}]}"#).unwrap();
+
+    let off = host.apply(&configuration_knowing(
+        "v2",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("pipeline.json", "r2", pipeline(&["stamp-a"])),
+        ],
+        &["src-b"],
+    ));
+    assert_eq!(off.vector, VectorOutcome::Reloaded, "{off:#?}");
+    assert_eq!(off.files["b.json"], FileOutcome::Removed);
+    assert!(off.checkpoints_removed.is_empty(), "{off:#?}");
+    assert_eq!(data_names(&host), vec!["src-a", "src-b"]);
+
+    let back = host.apply(&configuration("v3", two_sources()));
+    assert_eq!(back.vector, VectorOutcome::Reloaded, "{back:#?}");
+    assert!(back.checkpoints_removed.is_empty(), "{back:#?}");
+    assert_eq!(
+        fs::read(&position).unwrap(),
+        br#"{"version":"1","checkpoints":[{"pos":4096}]}"#,
+        "the source reads on where it stopped"
+    );
+}
+
+/// A source deleted from the configuration loses its folder, also when it was switched off
+/// before; the switched-off ones still keep theirs.
+#[test]
+fn a_deleted_source_loses_its_checkpoints_and_a_switched_off_one_keeps_them() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", two_sources()));
+    checkpoints(&host, &["src-a", "src-b", "src-c"]);
+
+    let report = host.apply(&configuration_knowing(
+        "v2",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("pipeline.json", "r2", pipeline(&["stamp-a"])),
+        ],
+        &["src-c"],
+    ));
+    assert_eq!(report.checkpoints_removed, vec!["src-b".to_string()]);
+    assert_eq!(data_names(&host), vec!["src-a", "src-c"]);
+
+    // Deleted while it was switched off: gone from knownSources too.
+    let deleted = host.apply(&configuration_knowing(
+        "v3",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("pipeline.json", "r2", pipeline(&["stamp-a"])),
+        ],
+        &[],
+    ));
+    assert_eq!(deleted.checkpoints_removed, vec!["src-c".to_string()]);
+    assert_eq!(data_names(&host), vec!["src-a"]);
+}
+
+/// A server older than this agent sends no `knownSources`: it cannot say which sources it keeps,
+/// so nothing is removed (what the agent did before #2102).
+#[test]
+fn without_known_sources_no_checkpoint_is_removed() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", two_sources()));
+    checkpoints(&host, &["src-a", "src-b", "src-gone-long-ago"]);
+
+    let report = host.apply(&HostConfiguration {
+        known_sources: None,
+        ..configuration(
+            "v2",
+            vec![
+                file("a.json", "r1", source("a", ".a = 1")),
+                file("pipeline.json", "r2", pipeline(&["stamp-a"])),
+            ],
+        )
+    });
+
+    assert_eq!(report.vector, VectorOutcome::Reloaded, "{report:#?}");
+    assert!(report.checkpoints_removed.is_empty(), "{report:#?}");
+    assert!(report.checkpoint_problems.is_empty(), "{report:#?}");
+    assert_eq!(
+        data_names(&host),
+        vec!["src-a", "src-b", "src-gone-long-ago"]
+    );
 }
 
 /// A folder that cannot be removed is reported, never a failed apply.

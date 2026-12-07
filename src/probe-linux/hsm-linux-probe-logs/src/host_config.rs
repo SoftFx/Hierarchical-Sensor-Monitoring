@@ -234,6 +234,54 @@ mod tests {
         assert!(!error.contains("wr\"iter"), "{error}");
     }
 
+    /// #2102: the sources the host keeps the read positions of. Absent (an older server) is
+    /// `None`, which removes nothing; an empty list is `Some`, which lets the gone ones go.
+    #[test]
+    fn known_sources_are_component_ids_and_absent_is_not_empty() {
+        assert_eq!(HostConfiguration::parse(SAMPLE).unwrap().known_sources, None);
+        let with = |list: &str| {
+            SAMPLE.replacen(
+                "\"version\": \"rules-7\",",
+                &format!("\"version\": \"rules-7\", \"knownSources\": {list},"),
+                1,
+            )
+        };
+        assert_eq!(
+            HostConfiguration::parse(&with("[]")).unwrap().known_sources,
+            Some(BTreeSet::new())
+        );
+        assert_eq!(
+            HostConfiguration::parse(&with(r#"["src-b", "src-a"]"#))
+                .unwrap()
+                .known_sources,
+            Some(BTreeSet::from(["src-a".to_string(), "src-b".to_string()]))
+        );
+        for bad in [
+            r#"["../src-a"]"#,
+            r#"["Src-a"]"#,
+            r#"[""]"#,
+            r#"["src a"]"#,
+            r#"[17]"#,
+            r#""src-a""#,
+        ] {
+            assert!(HostConfiguration::parse(&with(bad)).is_err(), "{bad}");
+        }
+        let too_many = format!(
+            "[{}]",
+            (0..=MAX_KNOWN_SOURCES)
+                .map(|i| format!("\"src-{i}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(HostConfiguration::parse(&with(&too_many)).is_err());
+        // What the probe hands over is what it was sent: the field survives a round trip.
+        let parsed = HostConfiguration::parse(&with(r#"["src-a"]"#)).unwrap();
+        let again = HostConfiguration::parse(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(again.known_sources, parsed.known_sources);
+        let absent = serde_json::to_string(&HostConfiguration::parse(SAMPLE).unwrap()).unwrap();
+        assert!(!absent.contains("knownSources"), "{absent}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_file_must_be_private_and_owned_by_an_allowed_user() {
