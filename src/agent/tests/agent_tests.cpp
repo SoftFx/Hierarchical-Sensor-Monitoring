@@ -5,12 +5,14 @@
 #include "agent/config.hpp"
 #include "agent/launch_hint.hpp"
 #include "agent/retired_port.hpp"
-#include "agent/update_state.hpp"
+#include "agent/version.hpp"
 
 #ifdef _WIN32
 #include "agent/apply_update.hpp"
 #include "agent/dir_acl.hpp"
 #include "agent/paths.hpp"
+#include "agent/server_http.hpp"
+#include "agent/update_checks.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -22,9 +24,12 @@
 
 #include <aclapi.h>
 #include <sddl.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <vector>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +40,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -118,8 +124,7 @@ namespace
             "identity": { "computerName": "BUILD01", "module": "Custom Module" },
             "sensors": { "computer": false, "system": true, "disk": false, "network": true, "module": false, "process": true },
             "periods": { "collectMs": 5000 },
-            "productVersion": "2.3.4.5",
-            "update": { "enabled": false, "checkPeriodHours": 48 }
+            "productVersion": "2.3.4.5"
         })");
         CheckEq(config.server_address, std::string{ "https://h:1" }, "address");
         CheckEq(config.port, 9999, "port");
@@ -136,8 +141,6 @@ namespace
         Check(config.sensors_process, "process on");
         CheckEq(config.collect_period_ms, 5000, "collect period");
         CheckEq(config.product_version, std::string{ "2.3.4.5" }, "version");
-        Check(!config.update_enabled, "update disabled");
-        CheckEq(config.update_check_period_hours, 48, "update period");
     }
 
     // Guards writer<->parser key parity: WriteAgentConfig must emit every field the parser reads
@@ -150,8 +153,7 @@ namespace
             "identity": { "computerName": "BUILD01", "module": "Custom\\Module" },
             "sensors": { "computer": false, "system": true, "disk": false, "network": true, "module": false, "process": true },
             "periods": { "collectMs": 5000 },
-            "productVersion": "2.3.4.5",
-            "update": { "enabled": false, "checkPeriodHours": 48 }
+            "productVersion": "2.3.4.5"
         })");
 
         const std::string path = (std::filesystem::temp_directory_path() / "hsm_agent_roundtrip.json").string();
@@ -174,8 +176,6 @@ namespace
         Check(reparsed.sensors_system && reparsed.sensors_network && reparsed.sensors_process, "enabled groups round-trip");
         Check(!reparsed.sensors_computer && !reparsed.sensors_disk && !reparsed.sensors_module, "disabled groups round-trip");
         CheckEq(reparsed.collect_period_ms, original.collect_period_ms, "collect period round-trips");
-        Check(reparsed.update_enabled == original.update_enabled, "update enabled round-trips");
-        CheckEq(reparsed.update_check_period_hours, original.update_check_period_hours, "update period round-trips");
 
         std::error_code rm;
         std::filesystem::remove(path, rm);
@@ -268,29 +268,84 @@ namespace
         ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "topCpu": { "enabled": "yes" } })", "non-bool enabled");
     }
 
-    void UpdateConfigParsesAndDefaults()
+    // #2026: the self-update channel is gone, and with it the `update` section. A config.json
+    // written before still carries it: the parser ignores keys it does not know, so the config
+    // loads as it is, and the next rewrite (a sensor-group directive, the retired-port move) is
+    // when the section disappears.
+    void RetiredUpdateSectionLoads()
     {
-        // Absent update section → enabled=true, 24 h default.
-        const auto def = ParseOk(R"({ "server": { "address": "h", "accessKey": "k" } })");
-        Check(def.update_enabled, "update enabled by default");
-        CheckEq(def.update_check_period_hours, 24, "default check period");
-
-        // Explicit values round-trip.
-        const auto cfg = ParseOk(R"({
+        const auto config = ParseOk(R"({
             "server": { "address": "h", "accessKey": "k" },
-            "update": { "enabled": false, "checkPeriodHours": 12 }
+            "update": { "enabled": false, "checkPeriodHours": 48 }
         })");
-        Check(!cfg.update_enabled, "disabled");
-        CheckEq(cfg.update_check_period_hours, 12, "check period");
+        CheckEq(config.server_address, std::string{ "h" }, "a config with the retired section loads");
+        CheckEq(config.access_key, std::string{ "k" }, "the fields around it are read");
+
+        // What the section used to refuse (a zero period, a section that is not an object) is not
+        // looked at any more.
+        CheckEq(ParseOk(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": 0 } })").server_address,
+                std::string{ "h" }, "a retired section with a value it used to refuse loads");
+        CheckEq(ParseOk(R"({ "server": { "address": "h", "accessKey": "k" }, "update": "on" })").server_address,
+                std::string{ "h" }, "a retired section of any shape loads");
+
+        const std::string path = (std::filesystem::temp_directory_path() / "hsm_agent_retired_update.json").string();
+        std::string error;
+        Check(hsm::agent::WriteAgentConfig(path, config, error), "the rewrite succeeds: " + error);
+
+        std::ifstream in(path, std::ios::binary);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        in.close();
+        Check(ss.str().find("\"update\"") == std::string::npos, "the rewrite leaves the retired section out");
+
+        std::error_code rm;
+        std::filesystem::remove(path, rm);
     }
 
-    void UpdateConfigRejectsBadPeriod()
+    // #2026: --update and --check-update compare the version the server offers with the running
+    // one. A newer version is installed, an equal one is "already up to date", and an older one
+    // only with --allow-downgrade (to take back a bad release).
+    void UpdateVersionJudgedWithAndWithoutDowngrade()
     {
-        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": 0 } })", "zero period");
-        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": -1 } })", "negative period");
-        // 1194 h * 3600000 overflows DWORD — must be rejected.
-        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": { "checkPeriodHours": 9000 } })", "overflow period");
-        ExpectReject(R"({ "server": { "address": "h", "accessKey": "k" }, "update": "on" })", "non-object update");
+        using hsm::agent::JudgeUpdate;
+        using hsm::agent::UpdateVerdict;
+
+        const auto judge = [](const char* offered, bool allow_downgrade) {
+            return JudgeUpdate(offered, "0.6.7", allow_downgrade);
+        };
+
+        // Without the flag: strictly newer only.
+        Check(judge("0.6.8", false) == UpdateVerdict::Install, "a newer patch is installed");
+        Check(judge("0.7.0", false) == UpdateVerdict::Install, "a newer minor is installed");
+        Check(judge("1.0.0", false) == UpdateVerdict::Install, "a newer major is installed");
+        Check(judge("0.6.70", false) == UpdateVerdict::Install, "the parts compare as numbers, not as text (70 is more than 7)");
+        Check(judge("0.6.7", false) == UpdateVerdict::UpToDate, "the same version is up to date");
+        Check(judge("0.6.6", false) == UpdateVerdict::Older, "an older patch is refused");
+        Check(judge("0.5.99", false) == UpdateVerdict::Older, "an older minor is refused");
+
+        // With the flag an older version is installed too; an equal one still changes nothing.
+        Check(judge("0.6.6", true) == UpdateVerdict::Install, "an older patch is installed with --allow-downgrade");
+        Check(judge("0.5.99", true) == UpdateVerdict::Install, "an older minor is installed with --allow-downgrade");
+        Check(judge("0.6.8", true) == UpdateVerdict::Install, "a newer version is installed with --allow-downgrade as well");
+        Check(judge("0.6.7", true) == UpdateVerdict::UpToDate, "the same version is up to date with --allow-downgrade too");
+
+        // A text that is not x.y.z, and nothing else but whitespace around it, is neither newer nor
+        // older: the commands refuse it. A pre-release is not a release: taken for its number, it
+        // would be installed as one, and the release itself then be "already up to date". And an
+        // agent is never versioned otherwise.
+        Check(judge("", false) == UpdateVerdict::Unreadable, "an empty version");
+        Check(judge("0.6", false) == UpdateVerdict::Unreadable, "a version without its patch part");
+        Check(judge("latest", false) == UpdateVerdict::Unreadable, "a word");
+        Check(judge("0.6.8-rc1", false) == UpdateVerdict::Unreadable, "a pre-release");
+        Check(JudgeUpdate("0.6.7-rc1", "0.6.7", false) == UpdateVerdict::Unreadable, "not even next to its own number");
+        Check(judge("v0.6.8", false) == UpdateVerdict::Unreadable, "a leading v");
+        Check(judge("0.6.8 beta", false) == UpdateVerdict::Unreadable, "text after a space");
+        Check(judge("0.6.8.1", false) == UpdateVerdict::Unreadable, "a fourth number");
+        Check(judge("1.-1.0", false) == UpdateVerdict::Unreadable, "a negative part");
+        Check(judge("+0.6.8", false) == UpdateVerdict::Unreadable, "a plus before a part: digits only");
+        Check(judge("2147483648.0.0", false) == UpdateVerdict::Unreadable, "a part too large to be one");
+        Check(JudgeUpdate("0.6.8", "0.6", false) == UpdateVerdict::Unreadable, "an installed version that is not x.y.z");
+        Check(judge(" 0.6.8\n", false) == UpdateVerdict::Install, "whitespace around the number is not text");
     }
 
     // Guards the sensor-group directive name<->field mapping (#1198): a typo (e.g. "disk" pointing at
@@ -650,9 +705,7 @@ namespace
         }
     }
 
-    // --- Self-update policy (#1812) -----------------------------------------------------------------
-
-    using hsm::agent::UpdateAttemptRecord;
+    // --- Scratch files for the update tests ----------------------------------------------------
 
     // A scratch directory under %TEMP% that the test removes again.
     struct ScratchDir
@@ -685,169 +738,6 @@ namespace
         std::ostringstream buffer;
         buffer << stream.rdbuf();
         return buffer.str();
-    }
-
-    void UpdateGateBlocksUntrustedCertificate()
-    {
-        using hsm::agent::SelfUpdateGate;
-        using hsm::agent::SelfUpdateGateFor;
-        using hsm::agent::SelfUpdateGateMessage;
-
-        AgentConfig config;
-        Check(SelfUpdateGateFor(config) == SelfUpdateGate::Enabled, "defaults: self-update enabled");
-        CheckEq(SelfUpdateGateMessage(SelfUpdateGate::Enabled), std::string{}, "nothing to say when enabled");
-
-        config.allow_untrusted_certificate = true;
-        Check(SelfUpdateGateFor(config) == SelfUpdateGate::DisabledUntrustedServer, "untrusted certificate disables self-update");
-        const std::string why = SelfUpdateGateMessage(SelfUpdateGate::DisabledUntrustedServer);
-        Check(why.find("allowUntrustedCertificate") != std::string::npos, "the notice names the setting");
-        Check(why.find("disabled") != std::string::npos, "the notice says self-update is disabled");
-
-        config.update_enabled = false;
-        Check(SelfUpdateGateFor(config) == SelfUpdateGate::DisabledByConfig, "update.enabled=false wins");
-        CheckEq(SelfUpdateGateMessage(SelfUpdateGate::DisabledByConfig), std::string{}, "an explicit opt-out needs no notice");
-
-        // Parsed from config.json the same way.
-        const auto parsed = ParseOk(R"({ "server": { "address": "h", "accessKey": "k", "allowUntrustedCertificate": true } })");
-        Check(SelfUpdateGateFor(parsed) == SelfUpdateGate::DisabledUntrustedServer, "parsed config: untrusted certificate disables self-update");
-    }
-
-    void UpdateBackoffSchedule()
-    {
-        using hsm::agent::UpdateBackoffSeconds;
-        CheckEq(UpdateBackoffSeconds(0), std::int64_t{ 0 }, "no attempts, no wait");
-        CheckEq(UpdateBackoffSeconds(1), std::int64_t{ 3600 }, "1 h after the first failure");
-        CheckEq(UpdateBackoffSeconds(2), std::int64_t{ 7200 }, "2 h after the second");
-        CheckEq(UpdateBackoffSeconds(3), std::int64_t{ 14400 }, "4 h after the third");
-        CheckEq(UpdateBackoffSeconds(5), std::int64_t{ 57600 }, "16 h after the fifth");
-        CheckEq(UpdateBackoffSeconds(6), std::int64_t{ 86400 }, "capped at 24 h");
-        CheckEq(UpdateBackoffSeconds(1000000), std::int64_t{ 86400 }, "stays capped");
-    }
-
-    void UpdateRecordRoundTripAndDue()
-    {
-        using hsm::agent::FormatUpdateAttemptRecord;
-        using hsm::agent::NextUpdateAttempt;
-        using hsm::agent::ParseUpdateAttemptRecord;
-        using hsm::agent::UpdateAttemptDue;
-
-        const std::int64_t t0 = 1800000000;
-
-        UpdateAttemptRecord none;
-        Check(UpdateAttemptDue(none, "0.6.1", t0), "no record: due");
-
-        const UpdateAttemptRecord first = NextUpdateAttempt(none, "0.6.1", t0);
-        CheckEq(first.version, std::string("0.6.1"), "record names the target");
-        CheckEq(first.attempts, 1, "first attempt");
-        CheckEq(first.last_unix, t0, "time of the attempt");
-
-        UpdateAttemptRecord parsed;
-        Check(ParseUpdateAttemptRecord(FormatUpdateAttemptRecord(first), parsed), "round trip parses");
-        CheckEq(parsed.version, first.version, "round trip version");
-        CheckEq(parsed.attempts, first.attempts, "round trip attempts");
-        CheckEq(parsed.last_unix, first.last_unix, "round trip time");
-        Check(ParseUpdateAttemptRecord("version=0.6.1\r\nattempts=2\r\nlast=5\r\nlater=x\r\n", parsed) && parsed.attempts == 2,
-              "CRLF and unknown keys are accepted");
-
-        Check(!UpdateAttemptDue(first, "0.6.1", t0 + 60), "a minute later: backing off");
-        Check(!UpdateAttemptDue(first, "0.6.1", t0 + 3599), "just under 1 h: backing off");
-        Check(UpdateAttemptDue(first, "0.6.1", t0 + 3600), "after 1 h: due");
-        Check(UpdateAttemptDue(first, "0.6.2", t0 + 60), "a different (newer) version is tried at once");
-        Check(UpdateAttemptDue(first, "0.6.1", t0 - 10), "a clock that went backwards does not block");
-
-        const UpdateAttemptRecord second = NextUpdateAttempt(first, "0.6.1", t0 + 3600);
-        CheckEq(second.attempts, 2, "second attempt of the same version");
-        Check(!UpdateAttemptDue(second, "0.6.1", t0 + 3600 + 3600), "1 h after the second: still backing off");
-        Check(UpdateAttemptDue(second, "0.6.1", t0 + 3600 + 7200), "2 h after the second: due");
-        CheckEq(NextUpdateAttempt(second, "0.6.2", t0).attempts, 1, "a new version starts its own count");
-
-        // Anything unreadable is no record (and so never blocks an update for good).
-        for (const char* bad : { "", "garbage", "version=\nattempts=1\nlast=1\n", "version=1.0.0\nattempts=0\nlast=1\n",
-                                 "version=1.0.0\nattempts=x\nlast=1\n", "version=1.0.0\nattempts=1\n", "version=1.0.0\nattempts=1\nlast=-5\n" })
-        {
-            Check(!ParseUpdateAttemptRecord(bad, parsed), std::string("rejects: ") + bad);
-            Check(parsed.version.empty(), "a rejected record is left empty");
-        }
-    }
-
-    void UpdateRecordBacksOffAcrossRestart()
-    {
-        using namespace hsm::agent;
-        ScratchDir dir("update_state");
-        const auto state = dir.path / "update-state.txt";
-        const std::int64_t t0 = 1800000000;
-
-        Check(LoadUpdateAttemptRecord(state).version.empty(), "absent file: no record");
-
-        // Run 1 records its attempt, then the process ends (the service stops for the swap).
-        Check(SaveUpdateAttemptRecord(state, NextUpdateAttempt(LoadUpdateAttemptRecord(state), "0.6.1", t0)), "record saved");
-
-        // Run 2 (the old version, after a failed swap) reads it from disk: no tight loop.
-        const UpdateAttemptRecord after_restart = LoadUpdateAttemptRecord(state);
-        CheckEq(after_restart.attempts, 1, "record survives the restart");
-        Check(ReadText(state).find("version=0.6.1") != std::string::npos, "the record is plain key=value text");
-        Check(!UpdateAttemptDue(after_restart, "0.6.1", t0 + 5), "the restarted agent backs off");
-        Check(UpdateAttemptDue(after_restart, "0.6.1", t0 + 3600), "and retries after the backoff");
-
-        Check(SaveUpdateAttemptRecord(state, NextUpdateAttempt(after_restart, "0.6.1", t0 + 3600)), "second attempt saved");
-        CheckEq(LoadUpdateAttemptRecord(state).attempts, 2, "count grows across restarts");
-        Check(!std::filesystem::exists(dir.path / "update-state.txt.tmp"), "no temp file left behind");
-
-        // A corrupt file is no record.
-        WriteText(state, "\x01\x02 not a record");
-        Check(LoadUpdateAttemptRecord(state).version.empty(), "corrupt file: no record");
-
-        Check(ClearUpdateAttemptRecord(state), "clear");
-        Check(!std::filesystem::exists(state), "cleared from disk");
-        Check(ClearUpdateAttemptRecord(state), "clearing an absent record is success");
-    }
-
-    void UpdateHandOffStopsOnlyWhenStagedAndRecorded()
-    {
-        using namespace hsm::agent;
-        ScratchDir dir("handoff");
-        const auto staged = dir.path / "hsm-agent.new.exe";
-        const auto state = dir.path / "update-state.txt";
-        const std::int64_t t0 = 1800000000;
-
-        int spawned = 0, stopped = 0;
-        const auto spawn_ok = [&spawned] { ++spawned; return true; };
-        const auto stop = [&stopped] { ++stopped; };
-        std::string error;
-
-        // Nothing staged: no helper, no stop, nothing recorded.
-        Check(!HandOffStagedUpdate(staged, state, "0.6.1", t0, spawn_ok, stop, error), "nothing staged: no hand-off");
-        CheckEq(spawned, 0, "nothing staged: no helper");
-        CheckEq(stopped, 0, "nothing staged: the service is not stopped");
-        Check(!std::filesystem::exists(state), "nothing staged: no attempt recorded");
-        Check(error.find("nothing staged") != std::string::npos, "the error says why");
-
-        // The attempt cannot be recorded: no stop (the failure would not back off across a restart).
-        WriteText(staged, "new");
-        Check(!HandOffStagedUpdate(staged, dir.path / "missing-dir" / "update-state.txt", "0.6.1", t0, spawn_ok, stop, error),
-              "unrecordable: no hand-off");
-        CheckEq(spawned, 0, "unrecordable: no helper");
-        CheckEq(stopped, 0, "unrecordable: the service is not stopped");
-        Check(!std::filesystem::exists(staged), "unrecordable: the staged exe is removed");
-
-        // The helper cannot be started: no stop.
-        WriteText(staged, "new");
-        Check(!HandOffStagedUpdate(staged, state, "0.6.1", t0, [] { return false; }, stop, error), "no helper: no hand-off");
-        CheckEq(stopped, 0, "no helper: the service is not stopped");
-        Check(!std::filesystem::exists(staged), "no helper: the staged exe is removed");
-        CheckEq(LoadUpdateAttemptRecord(state).attempts, 1, "no helper: the attempt still counts, so it backs off");
-
-        // Staged + recorded + helper started: exactly one stop, and the attempt is on disk first.
-        std::filesystem::remove(state);
-        WriteText(staged, "new");
-        int attempts_seen_at_stop = -1;
-        Check(HandOffStagedUpdate(staged, state, "0.6.1", t0, spawn_ok,
-                                  [&] { ++stopped; attempts_seen_at_stop = LoadUpdateAttemptRecord(state).attempts; }, error),
-              "hand-off");
-        CheckEq(spawned, 1, "helper started once");
-        CheckEq(stopped, 1, "service stopped once");
-        CheckEq(attempts_seen_at_stop, 1, "the attempt is recorded before the stop");
-        Check(std::filesystem::exists(staged), "the staged exe is left for the helper");
     }
 
 #ifdef _WIN32
@@ -1371,8 +1261,298 @@ namespace
         if (ec)
             std::cerr << "  note: could not remove scratch dir " << root.string() << ": " << ec.message() << '\n';
     }
-    // #1812: the self-update files live next to the running exe, wherever the service was installed
-    // (a 64-bit service under "Program Files (x86)" staged its update in "Program Files" before).
+
+    // #2026: --update replaces the exe that runs it, which must be the binary the HSMAgent service
+    // is registered with, wherever the agent is installed (#1812). A service installed from another
+    // folder would go on running its own exe while the health gate passed on it, and the update would
+    // be reported a success that never reached the service. The registered path is resolved the way
+    // Windows starts the service (quotes, arguments, a path left unquoted), and compared as one
+    // entry of one directory — the same file, in the same directory, under the same name — so that
+    // another spelling of the installed exe is not mistaken for another, and a hard link to it is
+    // not taken for it. What --update asks of it is ServiceBinaryIs; these are its parts and its
+    // answers, checked against what CreateProcess starts for the same text.
+    void ServiceBinaryPathNamesTheExe()
+    {
+        using hsm::agent::ExeOfServiceBinaryPath;
+        using hsm::agent::SameFile;
+
+        Check(ExeOfServiceBinaryPath(L"\"C:\\Program Files\\HSM Agent\\hsm-agent.exe\"") == L"C:\\Program Files\\HSM Agent\\hsm-agent.exe",
+              "the installer quotes a path with spaces");
+        Check(ExeOfServiceBinaryPath(L"\"D:\\Agents\\hsm-agent.exe\" --service") == L"D:\\Agents\\hsm-agent.exe",
+              "the arguments after a quoted exe are not part of it");
+        Check(ExeOfServiceBinaryPath(L"\"C:\\Program Files\\HSM Agent\\hsm-agent.exe") == L"C:\\Program Files\\HSM Agent\\hsm-agent.exe",
+              "a quote that is never closed");
+
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("hsm_agent_same_file_" + std::to_string(GetCurrentProcessId()));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        const std::filesystem::path file = dir / "hsm-agent.exe";
+        const std::filesystem::path other = dir / "other.exe";
+        WriteFileBytes(file, "one");
+        WriteFileBytes(other, "two");
+
+        // Unquoted: Windows starts the first piece of the text that names a file, so the files are real.
+        Check(ExeOfServiceBinaryPath(file.wstring() + L" --service") == file.wstring(),
+              "the arguments after an unquoted exe are not part of it");
+        Check(ExeOfServiceBinaryPath((dir / "hsm-agent").wstring() + L" --service") == file.wstring(),
+              "an unquoted exe without its extension");
+        Check(ExeOfServiceBinaryPath((dir / "HSM-AGENT.EXE").wstring() + L" -Service") == (dir / "HSM-AGENT.EXE").wstring(),
+              "the file is found whatever the case, and the spelling is kept as registered");
+        const std::wstring missing = (dir / "missing").wstring() + L" --service";
+        Check(ExeOfServiceBinaryPath(missing) == missing, "a registration that names no file is handed back as it is");
+
+        // A folder of the path with ".exe" in its own name.
+        const std::filesystem::path nested = dir / "tools.exe.x";
+        std::filesystem::create_directories(nested, ec);
+        const std::filesystem::path nested_file = nested / "hsm-agent.exe";
+        WriteFileBytes(nested_file, "one");
+        Check(ExeOfServiceBinaryPath(nested_file.wstring() + L" -Service") == nested_file.wstring(),
+              "an unquoted path is not cut at a \".exe\" inside a folder name");
+
+        // Unquoted with spaces: the first piece that names a file is started, the shortest first.
+        const std::filesystem::path spaced = dir / "Program Files" / "HSM Agent";
+        std::filesystem::create_directories(spaced, ec);
+        const std::filesystem::path spaced_file = spaced / "hsm-agent.exe";
+        WriteFileBytes(spaced_file, "one");
+        Check(ExeOfServiceBinaryPath(spaced_file.wstring()) == spaced_file.wstring(),
+              "an unquoted path with spaces, with nothing shorter in the way");
+        const std::filesystem::path rogue = dir / "Program.exe";
+        WriteFileBytes(rogue, "three");
+        Check(ExeOfServiceBinaryPath(spaced_file.wstring()) == rogue.wstring(),
+              "a \"Program.exe\" next to it is what Windows starts: it is the one named");
+
+        // A folder named like a shorter piece is not a file: Windows skips it.
+        std::filesystem::remove(rogue);
+        std::filesystem::create_directory(rogue, ec);
+        Check(ExeOfServiceBinaryPath(spaced_file.wstring()) == spaced_file.wstring(), "a folder named like a shorter piece does not stop the search");
+        const std::wstring folder_only = rogue.wstring() + L" x.exe";
+        Check(ExeOfServiceBinaryPath(folder_only) == folder_only, "a folder names no file");
+        std::filesystem::remove(rogue);
+
+        Check(ExeOfServiceBinaryPath(L"\"" + (dir / "hsm-agent").wstring() + L"\" --service") == file.wstring(),
+              "a quoted name without its extension: .exe is added, as Windows adds it");
+        Check(ExeOfServiceBinaryPath(L"hsm-agent.exe --service") == L"hsm-agent.exe --service",
+              "a bare name is not looked up here, whatever the current folder holds");
+
+        const auto same = [&](const std::filesystem::path& spelling, const std::string& what) {
+            Check(SameFile(file.wstring(), spelling.wstring()), what);
+            Check(SameFile(spelling.wstring(), file.wstring()), what + " (the other way round)");
+        };
+
+        same(file, "a file is the same as itself");
+        same(dir / "." / "hsm-agent.exe", "a dot segment is not another file");
+        same(dir / L".." / dir.filename() / "hsm-agent.exe", "a path through the parent folder is the same file");
+
+        // The 8.3 name of the folder, on a volume that has them.
+        wchar_t short_path[MAX_PATH] = {};
+        if (GetShortPathNameW(dir.c_str(), short_path, MAX_PATH) > 0 && std::wstring(short_path) != dir.wstring())
+            same(std::filesystem::path(short_path) / "hsm-agent.exe", "the short name of the folder names the same file");
+        else
+            std::cout << "skipped: the temp folder's volume has no 8.3 names\n";
+
+        Check(!SameFile(file.wstring(), other.wstring()), "another file is not the same");
+        Check(!SameFile(file.wstring(), (dir / "missing.exe").wstring()), "a missing file is not the same as anything");
+        Check(!SameFile((dir / "missing.exe").wstring(), (dir / "missing.exe").wstring()), "not even as itself");
+
+        // The half of the decision that --update also applies to itself: is this exe the installed one?
+        using hsm::agent::IsExe;
+        using hsm::agent::IsFile;
+        Check(IsFile(file.wstring()), "IsFile: a file");
+        Check(!IsFile(dir.wstring()), "IsFile: a folder is not a file");
+        Check(!IsFile((dir / "missing.exe").wstring()), "IsFile: nothing there is not a file");
+        std::wstring slashed = file.wstring();
+        for (auto& c : slashed)
+            if (c == L'\\')
+                c = L'/';
+        Check(IsExe(file.wstring(), file.wstring()), "IsExe: the same path");
+        Check(IsExe((dir / "." / "hsm-agent.exe").wstring(), file.wstring()), "the same path with a dot segment");
+        Check(IsExe(slashed, file.wstring()), "the same path with forward slashes");
+        Check(!IsExe(other.wstring(), file.wstring()), "another file is not it");
+        Check(!IsExe(file.wstring().substr(2), file.wstring()), "a path without its drive is never taken for it");
+
+        // The same file through another entry of the directory. --update renames the entry that the
+        // exe running it names: a service registered with the other entry would go on starting the
+        // old binary from it, under a health gate that passes on it. (A hard link needs no
+        // elevation to make; checked on this machine: the file id is the same, the folder or the
+        // name is not.)
+        const std::filesystem::path elsewhere = dir / "elsewhere";
+        std::filesystem::create_directories(elsewhere, ec);
+        const std::filesystem::path linked_elsewhere = elsewhere / "hsm-agent.exe";
+        Check(CreateHardLinkW(linked_elsewhere.c_str(), file.c_str(), nullptr) != FALSE, "setup: a hard link, in another folder");
+        const std::filesystem::path linked_beside = dir / "agent-two.exe";
+        Check(CreateHardLinkW(linked_beside.c_str(), file.c_str(), nullptr) != FALSE, "setup: a hard link, under another name");
+        Check(SameFile(file.wstring(), linked_elsewhere.wstring()), "a hard link is the same file");
+        Check(!IsExe(file.wstring(), linked_elsewhere.wstring()), "in another folder, it is not the same entry");
+        Check(!IsExe(file.wstring(), linked_beside.wstring()), "under another name in the same folder, it is not either");
+        Check(!IsExe(linked_elsewhere.wstring(), file.wstring()), "and not the other way round");
+
+        // The folder of a path, for the two to be in the same one: the root of a drive keeps its
+        // separator, since a bare "C:" is the current directory of the drive, not its root.
+        using hsm::agent::DirectoryOfPath;
+        Check(DirectoryOfPath(L"C:\\hsm-agent.exe") == L"C:\\", "the root of a drive");
+        Check(DirectoryOfPath(L"C:/hsm-agent.exe") == L"C:\\", "the root of a drive, with a forward slash");
+        Check(DirectoryOfPath(L"D:\\HSM Agent\\hsm-agent.exe") == L"D:\\HSM Agent", "a folder");
+        Check(DirectoryOfPath(L"\\\\server\\share\\Agent\\hsm-agent.exe") == L"\\\\server\\share\\Agent", "a share");
+
+        // Another spelling of the folder names the same entry: its 8.3 name, on a volume that has
+        // them, and a junction to it.
+        if (GetShortPathNameW(dir.c_str(), short_path, MAX_PATH) > 0 && std::wstring(short_path) != dir.wstring())
+            Check(IsExe((std::filesystem::path(short_path) / "hsm-agent.exe").wstring(), file.wstring()),
+                  "the short name of the folder names the same entry");
+        else
+            std::cout << "skipped: the temp folder's volume has no 8.3 names (for IsExe)\n";
+        const std::filesystem::path junction = dir / "junction";
+        if (MakeJunction(junction, dir))
+        {
+            Check(IsExe(file.wstring(), (junction / "hsm-agent.exe").wstring()), "the same entry through a junction to its folder");
+            Check(IsExe((junction / "hsm-agent.exe").wstring(), file.wstring()), "and the other way round");
+            RemoveDirectoryW(junction.c_str()); // removes the junction, not its target
+        }
+        else
+        {
+            std::cout << "skipped: a junction could not be made\n";
+        }
+
+        // A file symlink is the same file through another entry too. It needs elevation, or
+        // Developer Mode: checked where it can be made.
+        const std::filesystem::path sym_other_name = elsewhere / "agent-link.exe";
+        if (CreateSymbolicLinkW(sym_other_name.c_str(), file.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != FALSE)
+        {
+            Check(SameFile(file.wstring(), sym_other_name.wstring()), "a file symlink is the same file");
+            Check(!IsExe(file.wstring(), sym_other_name.wstring()), "under another name, it is not the same entry");
+            const std::filesystem::path elsewhere_more = dir / "through-a-link";
+            std::filesystem::create_directories(elsewhere_more, ec);
+            const std::filesystem::path sym_same_name = elsewhere_more / "hsm-agent.exe";
+            Check(CreateSymbolicLinkW(sym_same_name.c_str(), file.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != FALSE,
+                  "setup: a file symlink under the same name, in another folder");
+            Check(!IsExe(file.wstring(), sym_same_name.wstring()), "under the same name in another folder, it is not either");
+            DeleteFileW(sym_other_name.c_str());
+            DeleteFileW(sym_same_name.c_str());
+        }
+        else
+        {
+            std::cout << "skipped: a file symlink could not be made (unelevated)\n";
+        }
+
+        // The decision of --update: is the service registered with the installed exe, `file`?
+        using hsm::agent::ServiceBinaryIs;
+        Check(ServiceBinaryIs(L"\"" + file.wstring() + L"\"", file.wstring()), "the same path in quotes");
+        Check(ServiceBinaryIs(L"\"" + file.wstring() + L"\" --service", file.wstring()), "with arguments after it");
+        Check(ServiceBinaryIs(file.wstring() + L" --service", file.wstring()), "unquoted, with arguments");
+        Check(ServiceBinaryIs(L"\"" + (dir / "hsm-agent").wstring() + L"\" --service", file.wstring()), "without the extension");
+        Check(ServiceBinaryIs(L"\"" + slashed + L"\"", file.wstring()), "with forward slashes");
+        Check(!ServiceBinaryIs(L"\"" + other.wstring() + L"\" --service", file.wstring()),
+              "another file of the same folder: it is that one the service runs");
+
+        // Not fully qualified: the service finds it through the search path of its own account. The
+        // current folder holds the installed exe here, as it does when --update is run from it.
+        wchar_t previous_directory[MAX_PATH] = {};
+        const DWORD previous_length = GetCurrentDirectoryW(MAX_PATH, previous_directory);
+        SetCurrentDirectoryW(dir.c_str());
+        Check(!ServiceBinaryIs(L"hsm-agent.exe --service", file.wstring()), "a bare name is never the installed exe");
+        Check(!ServiceBinaryIs(L"\"hsm-agent.exe\"", file.wstring()), "not in quotes either");
+        Check(!ServiceBinaryIs(file.wstring().substr(2), file.wstring()), "not a path without its drive");
+        if (previous_length != 0 && previous_length < MAX_PATH)
+            SetCurrentDirectoryW(previous_directory);
+
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // #2033: the agent's own requests to its server never travel in plain text, whatever scheme
+    // server.address names — the Key header, the manifest and the binary are on them. A plain TCP
+    // listener stands in for the server: what reaches it must open with a TLS handshake, from a
+    // session that verifies the certificate and from one that would accept any.
+    void ServerHttpSpeaksTlsOnly()
+    {
+        using hsm::agent::HttpGet;
+        using hsm::agent::ParseServerUrl;
+        using hsm::agent::WinHttpSession;
+
+        const auto http = ParseServerUrl("http://hsm.example/install", 443);
+        const auto https = ParseServerUrl("https://hsm.example/install", 443);
+        Check(http.ok && http.host == "hsm.example" && http.port == 443, "an http:// address is the same server, host and port");
+        Check(https.ok && https.host == "hsm.example" && https.port == 443, "as an https:// one");
+        Check(ParseServerUrl("https://hsm.example:44330/x", 443).host == "hsm.example" && ParseServerUrl("https://hsm.example:44330/x", 443).port == 443 &&
+                  ParseServerUrl("https://[::1]:8443", 443).host == "[::1]" && ParseServerUrl("https://[::1]", 443).host == "[::1]",
+              "the config's port always, a port written into the address dropped as the collector's endpoint builder drops it; a bracketed IPv6 literal keeps its colons");
+        Check(ParseServerUrl("hsm.example", 8443).port == 8443,
+              "the config's port, where the address names none");
+        Check(!ParseServerUrl("https://", 443).ok, "no host, no server");
+
+        WSADATA wsa = {};
+        struct Winsock
+        {
+            ~Winsock() { WSACleanup(); }
+        } winsock;
+        Check(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "Winsock starts");
+
+        for (const bool allow_untrusted : { false, true })
+        {
+            const std::string run = allow_untrusted ? "a session that accepts any certificate: " : "";
+
+            // A listener of its own for each session: nothing of the previous one waits in its queue.
+            const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            struct CloseSocket
+            {
+                SOCKET socket;
+                ~CloseSocket() { closesocket(socket); }
+            } close_listener{ listener };
+            sockaddr_in address = {};
+            address.sin_family = AF_INET;
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            const int bound = bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+            Check(bound == 0 && listen(listener, 4) == 0, run + "a plain listener binds 127.0.0.1");
+            int address_size = sizeof(address);
+            getsockname(listener, reinterpret_cast<sockaddr*>(&address), &address_size);
+            const int port = ntohs(address.sin_port);
+
+            std::vector<unsigned char> received;
+            std::thread server([&] {
+                // Every connection gets the same fatal alert, a retry included: no handshake is ever
+                // completed, and the client gives up at once. Once the first bytes are in, a moment
+                // without a new connection ends the wait.
+                for (;;)
+                {
+                    fd_set readable;
+                    FD_ZERO(&readable);
+                    FD_SET(listener, &readable);
+                    const bool first = received.empty();
+                    timeval wait{ first ? 5 : 0, first ? 0 : 300000 };
+                    if (select(0, &readable, nullptr, nullptr, &wait) <= 0)
+                        return;
+                    const SOCKET client = accept(listener, nullptr, nullptr);
+                    if (client == INVALID_SOCKET)
+                        return;
+                    CloseSocket close_client{ client };
+                    DWORD timeout_ms = 5000;
+                    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+                    unsigned char bytes[1024];
+                    const int count = recv(client, reinterpret_cast<char*>(bytes), sizeof(bytes), 0);
+                    if (count <= 0)
+                        continue; // a connection opened and never used
+                    if (first)
+                        received.assign(bytes, bytes + count);
+                    const unsigned char alert[] = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28 };
+                    send(client, reinterpret_cast<const char*>(alert), sizeof(alert), 0);
+                }
+            });
+
+            WinHttpSession sess("127.0.0.1", port, allow_untrusted, WINHTTP_ACCESS_TYPE_NO_PROXY);
+            std::vector<char> body;
+            const int status = HttpGet(sess, L"/tls-only-probe", L"", body, nullptr, nullptr, 5000);
+            server.join();
+
+            Check(status == 0, run + "no HTTP answer comes from a plain listener");
+            Check(received.size() >= 3 && received[0] == 0x16 && received[1] == 0x03, run + "what arrives opens with a TLS handshake record (0x16, 0x03)");
+            const std::string request_line = "GET /tls-only-probe";
+            Check(std::search(received.begin(), received.end(), request_line.begin(), request_line.end()) == received.end(),
+                  run + "and the request is not there in clear text");
+        }
+    }
+
+    // #1812: the update files live next to the running exe, wherever the service was installed (a
+    // 64-bit service under "Program Files (x86)" staged its update in "Program Files" before).
     std::wstring RunningExeForTest()
     {
         std::wstring path(MAX_PATH, L'\0');
@@ -1393,7 +1573,6 @@ namespace
         _wdupenv_s(&old_value, &old_len, L"ProgramFiles");
         _wputenv_s(L"ProgramFiles", L"C:\\Somewhere Else");
 
-        CheckEq(std::filesystem::path(hsm::agent::InstallExePath()).string(), std::filesystem::path(exe).string(), "install exe is the running exe");
         CheckEq(std::filesystem::path(hsm::agent::NewExePath()).string(), narrow_dir + "\\hsm-agent.new.exe", "staged exe next to the running exe");
         CheckEq(std::filesystem::path(hsm::agent::OldExePath()).string(), narrow_dir + "\\hsm-agent.old.exe", "previous exe next to the running exe");
 
@@ -1410,38 +1589,350 @@ namespace
         Check(hsm::agent::UpdateFilesFor(L"").new_exe.empty(), "an unresolved exe has no update files");
     }
 
-    // --- --apply-update swap / health gate / rollback (#1812), on a temp dir with a fake service ---
+    // #2026: a start of the agent removes what an update leaves behind. What --update still holds
+    // must survive that: the staged file is held without sharing until the service has stopped, so
+    // a service started meanwhile — the SCM's recovery, a --restart-service helper — cannot take the
+    // binary from between the stop and the swap.
+    void UpdateStartRemovesWhatIsNotHeld()
+    {
+        ScratchDir dir{ "start" };
+        const std::wstring staged = (dir.path / "hsm-agent.new.exe").wstring();
+        const std::wstring previous = (dir.path / "hsm-agent.old.exe").wstring();
+        WriteText(staged, "new");
+        WriteText(previous, "old");
+
+        // Held as --update holds its staged file: without sharing.
+        const HANDLE held = CreateFileW(staged.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        Check(held != INVALID_HANDLE_VALUE, "setup: the staged file, held without sharing");
+        Check(!hsm::agent::RemoveUpdateFile(staged), "a held staged file is not removed");
+        Check(std::filesystem::exists(staged), "and is where it was");
+        CloseHandle(held);
+
+        Check(hsm::agent::RemoveUpdateFile(staged), "let go of, it goes");
+        Check(!std::filesystem::exists(staged), "and is gone");
+        Check(hsm::agent::RemoveUpdateFile(previous), "the previous binary goes when asked");
+        Check(!hsm::agent::RemoveUpdateFile(previous) && !hsm::agent::RemoveUpdateFile((dir.path / "missing.exe").wstring()),
+              "nothing there: nothing removed");
+    }
+
+    // The registration is read from the real SCM, with the call that asks for its size first: a
+    // reader that took that call for a failure made --check-update and --update refuse always (error
+    // 122). The service is one every Windows has, and it is only looked at.
+    void UpdateReadsARealServiceRegistration()
+    {
+        SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        Check(scm != nullptr, "the SCM is opened");
+        if (scm == nullptr)
+            return;
+
+        SC_HANDLE svc = OpenServiceW(scm, L"EventLog", SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS);
+        Check(svc != nullptr, "the EventLog service is opened");
+        if (svc == nullptr)
+        {
+            CloseServiceHandle(scm);
+            return;
+        }
+
+        hsm::agent::ServiceRegistration registration;
+        CheckEq(hsm::agent::ReadServiceRegistration(svc, registration), DWORD(ERROR_SUCCESS), "a service's registration is read");
+        Check(!registration.binary_path.empty(), "and names a binary");
+        Check(registration.start_type <= SERVICE_DISABLED, "and a start type that is one");
+
+        // Behind the seam: a service registered with another binary than this exe is told apart from
+        // one whose registration cannot be read.
+        const std::wstring mine = RunningExeForTest();
+        CheckEq(int(hsm::agent::ScmServiceControlFor(svc, {})->RunsExe(mine)), int(hsm::agent::ServiceBinaryMatch::Different),
+                "another service runs another binary");
+
+        SC_HANDLE status_only = OpenServiceW(scm, L"EventLog", SERVICE_QUERY_STATUS);
+        Check(status_only != nullptr, "the EventLog service is opened without the right to read its registration");
+        if (status_only != nullptr)
+        {
+            CheckEq(hsm::agent::ReadServiceRegistration(status_only, registration), DWORD(ERROR_ACCESS_DENIED),
+                    "a handle without SERVICE_QUERY_CONFIG reads nothing");
+            CheckEq(int(hsm::agent::ScmServiceControlFor(status_only, {})->RunsExe(mine)), int(hsm::agent::ServiceBinaryMatch::Unknown),
+                    "what cannot be read is not another binary");
+            CloseServiceHandle(status_only);
+        }
+
+        Check(hsm::agent::ReadServiceRegistration(nullptr, registration) != ERROR_SUCCESS, "a handle that is no service's reads nothing");
+
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+    }
+
+    // Whether this process's token holds a privilege, and whether it is switched on then.
+    bool TokenHolds(const wchar_t* name, bool& enabled)
+    {
+        enabled = false;
+        HANDLE token = nullptr;
+        LUID luid = {};
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || !LookupPrivilegeValueW(nullptr, name, &luid))
+            return false;
+        bool held = false;
+        DWORD size = 0;
+        GetTokenInformation(token, TokenPrivileges, nullptr, 0, &size); // no buffer: asks for the size
+        std::vector<BYTE> buffer(size);
+        if (size != 0 && GetTokenInformation(token, TokenPrivileges, buffer.data(), size, &size))
+        {
+            const auto* privileges = reinterpret_cast<const TOKEN_PRIVILEGES*>(buffer.data());
+            for (DWORD i = 0; i < privileges->PrivilegeCount; ++i)
+            {
+                const LUID& theirs = privileges->Privileges[i].Luid;
+                if (theirs.LowPart == luid.LowPart && theirs.HighPart == luid.HighPart)
+                {
+                    held = true;
+                    enabled = (privileges->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED) != 0;
+                }
+            }
+        }
+        CloseHandle(token);
+        return held;
+    }
+
+    // --update asks the service's process for a right with a privilege switched on for one call
+    // (ScopedPrivilege). One every token keeps off stands in for SeDebugPrivilege, which only an
+    // elevated token holds; one an administrator's token does not hold is what a token without the
+    // privilege is told by.
+    void UpdatePrivilegeIsSwitchedOnForAMoment()
+    {
+        bool before = true;
+        if (!TokenHolds(L"SeIncreaseWorkingSetPrivilege", before) || before)
+        {
+            std::cout << "  this token holds no privilege that is off\n";
+            g_skipped = true;
+            return;
+        }
+
+        {
+            const hsm::agent::ScopedPrivilege scope(L"SeIncreaseWorkingSetPrivilege");
+            Check(scope.enabled(), "a privilege the token holds is switched on: error " + std::to_string(scope.error()));
+            bool now = false;
+            TokenHolds(L"SeIncreaseWorkingSetPrivilege", now);
+            Check(now, "and the token says so while the scope lives");
+        }
+        bool after = true;
+        TokenHolds(L"SeIncreaseWorkingSetPrivilege", after);
+        Check(!after, "and it is off again once the scope is gone");
+
+        const bool tcb = TokenHolds(L"SeTcbPrivilege", before);
+        const hsm::agent::ScopedPrivilege none(L"SeTcbPrivilege");
+        CheckEq(none.enabled(), tcb, "a privilege the token does not hold is not switched on");
+        if (!tcb)
+            CheckEq(none.error(), DWORD(ERROR_NOT_ALL_ASSIGNED), "and says so");
+    }
+
+    // The PR's tenth review found the service's process asked for two rights in one open, as the
+    // administrator who ran --update: the service runs as LocalSystem, and whether its process grants
+    // that account the right to wait for it or to end it is the machine's to say. A process whose
+    // DACL grants nothing stands in for it — this very process, for the moment. The right is asked for
+    // plainly, then once with SeDebugPrivilege: a token that holds it gets the handle, and the
+    // privilege is off again afterwards; a token without it is refused, with the error to say so.
+    void UpdateProcessTheDaclRefusesIsOpenedByPrivilege()
+    {
+        // A process that is none is refused for another reason than access.
+        DWORD error = ERROR_SUCCESS;
+        Check(hsm::agent::OpenServiceProcess(0, PROCESS_TERMINATE, error) == nullptr, "no process, no handle");
+        CheckEq(error, DWORD(ERROR_INVALID_PARAMETER), "and that is the error");
+
+        bool debug_on = false;
+        const bool holds_debug = TokenHolds(L"SeDebugPrivilege", debug_on);
+
+        const DWORD pid = GetCurrentProcessId();
+        // What the process grants is had without any privilege.
+        const HANDLE had = hsm::agent::OpenServiceProcess(pid, PROCESS_TERMINATE, error);
+        CheckEq(error, DWORD(ERROR_SUCCESS), "a right the process grants is had plainly");
+        if (had == nullptr)
+        {
+            std::cout << "  this token cannot open its own process to begin with\n";
+            g_skipped = true;
+            return;
+        }
+        CloseHandle(had);
+
+        // The DACL as it is, put back whatever comes.
+        PACL original = nullptr;
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        const DWORD read = GetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &original,
+                                           nullptr, &descriptor);
+        CheckEq(read, DWORD(ERROR_SUCCESS), "setup: the DACL of this process is read");
+        if (read != ERROR_SUCCESS)
+            return;
+        struct Restore
+        {
+            PACL dacl;
+            PSECURITY_DESCRIPTOR descriptor;
+            DWORD Now()
+            {
+                const DWORD code = SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
+                LocalFree(descriptor);
+                descriptor = nullptr;
+                return code;
+            }
+            ~Restore()
+            {
+                if (descriptor != nullptr)
+                    Now();
+            }
+        } restore{ original, descriptor };
+
+        BYTE empty[sizeof(ACL)] = {};
+        InitializeAcl(reinterpret_cast<ACL*>(empty), sizeof(empty), ACL_REVISION);
+        CheckEq(SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                reinterpret_cast<ACL*>(empty), nullptr),
+                DWORD(ERROR_SUCCESS), "setup: a DACL with no ACE is put on this process");
+
+        const HANDLE plain = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        const bool plainly = plain != nullptr;
+        if (plain != nullptr)
+            CloseHandle(plain);
+        if (plainly)
+        {
+            std::cout << "  this token's process is opened whatever its DACL says (SeDebugPrivilege is on: " << debug_on << ")\n";
+            g_skipped = true;
+            return;
+        }
+
+        const HANDLE opened = hsm::agent::OpenServiceProcess(pid, PROCESS_TERMINATE, error);
+        if (holds_debug)
+        {
+            Check(opened != nullptr, "a right the DACL refuses is opened with SeDebugPrivilege, which this token holds: error " +
+                                         std::to_string(error));
+        }
+        else
+        {
+            Check(opened == nullptr, "a token without SeDebugPrivilege is refused the right");
+            CheckEq(error, DWORD(ERROR_ACCESS_DENIED), "and the error says how");
+        }
+        if (opened != nullptr)
+            CloseHandle(opened);
+
+        // The privilege was on for that call alone: asked for plainly again, the right is refused as before.
+        const HANDLE again = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        Check(again == nullptr, "the privilege is not left on");
+        if (again != nullptr)
+            CloseHandle(again);
+
+        CheckEq(restore.Now(), DWORD(ERROR_SUCCESS), "the DACL is put back");
+        const HANDLE back = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        Check(back != nullptr, "and the right is had plainly again, as to begin with");
+        if (back != nullptr)
+            CloseHandle(back);
+    }
+
+    // --- What stands between the server and the binary --update installs (#2026) -------------------
+    // The checks themselves, as they are: what a later change to them would get past CI otherwise.
+
+    void UpdateManifestCarriesAVersionAndAHash()
+    {
+        using hsm::agent::ParseVersionManifest;
+        hsm::agent::Offered offered;
+        Check(ParseVersionManifest(R"({ "version": "0.6.9", "sha256": "AbC=" })", offered), "a manifest with both");
+        CheckEq(offered.version, std::string("0.6.9"), "the version");
+        CheckEq(offered.sha256, std::string("AbC="), "the SHA-256");
+        Check(ParseVersionManifest(R"({"sha256":"d","version":"1.2.3","updateEnabled":true})", offered) && offered.version == "1.2.3" &&
+                  offered.sha256 == "d",
+              "the fields in another order, and another field beside them");
+
+        // Both there and both said: a SHA-256 that is not in the manifest is not one.
+        Check(!ParseVersionManifest(R"({ "version": "0.6.9" })", offered), "no SHA-256");
+        Check(!ParseVersionManifest(R"({ "sha256": "AbC=" })", offered), "no version");
+        Check(!ParseVersionManifest(R"({ "version": "0.6.9", "sha256": "" })", offered), "an empty SHA-256");
+        Check(!ParseVersionManifest(R"({ "version": "", "sha256": "AbC=" })", offered), "an empty version");
+        Check(!ParseVersionManifest(R"({ "version": "0.6.9", "sha256": 123 })", offered), "a SHA-256 that is not a string");
+        Check(!ParseVersionManifest("", offered), "no answer at all");
+        Check(!ParseVersionManifest("<html>a proxy's page</html>", offered), "not a manifest");
+    }
+
+    void UpdateCertificateIsCheckedUnlessAccepted()
+    {
+        using hsm::agent::SkipsCertificateChecks;
+        using hsm::agent::UntrustedCertificate;
+        AgentConfig config;
+        for (const bool config_allows : { false, true })
+        {
+            config.allow_untrusted_certificate = config_allows;
+            // --update without --allow-untrusted verifies the server's certificate whatever the
+            // config says: the hash the binary is checked against comes over that connection.
+            Check(!SkipsCertificateChecks(config, UntrustedCertificate::Refused), "Refused never skips the checks");
+            CheckEq(SkipsCertificateChecks(config, UntrustedCertificate::AsTheConfigSays), config_allows, "as the config says, and only so");
+        }
+    }
+
+    void UpdateStagedBinaryIsHashedAndRemovedOnAMismatch()
+    {
+        ScratchDir dir{ "stage" };
+        const std::filesystem::path file = dir.path / "hsm-agent.new.exe";
+        const std::wstring path = file.wstring();
+        hsm::agent::StagedFile staged;
+        std::string error;
+        const std::vector<char> download{ 'a', 'b', 'c' };
+        const std::string abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"; // SHA-256("abc")
+
+        Check(hsm::agent::StageDownloaded(download, abc, path, staged, error), "a download whose SHA-256 is the manifest's is staged: " + error);
+        Check(staged.handle != INVALID_HANDLE_VALUE, "and held");
+        // Held without sharing: nothing else opens it, not to read.
+        const HANDLE other = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        Check(other == INVALID_HANDLE_VALUE, "held open without sharing while it is staged");
+        if (other != INVALID_HANDLE_VALUE)
+            CloseHandle(other);
+        staged.Reset();
+        CheckEq(ReadText(file), std::string("abc"), "let go, it is what was downloaded");
+        std::filesystem::remove(file);
+
+        // Larger than one read of the hash: the whole file is hashed, chunk after chunk.
+        // (SHA-256 of a million 'a'.)
+        const std::vector<char> million(1000000, 'a');
+        Check(hsm::agent::StageDownloaded(million, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", path, staged, error),
+              "a download of many chunks is hashed whole: " + error);
+        staged.Reset();
+        std::filesystem::remove(file);
+
+        // Another hash than the manifest's: refused, and nothing is left to swap in.
+        const std::string other_hash(64, '0');
+        Check(!hsm::agent::StageDownloaded(download, other_hash, path, staged, error), "another SHA-256 is refused");
+        Check(error.find("SHA-256 mismatch") != std::string::npos && error.find(abc) != std::string::npos, "the message says both hashes: " + error);
+        Check(staged.handle == INVALID_HANDLE_VALUE, "nothing is held");
+        Check(!std::filesystem::exists(file), "and nothing is left staged");
+
+        // An empty download, and a place the file cannot be written to.
+        Check(!hsm::agent::StageDownloaded({}, abc, path, staged, error) && !std::filesystem::exists(file), "an empty download is refused");
+        const std::wstring nowhere = (dir.path / "no such folder" / "hsm-agent.new.exe").wstring();
+        Check(!hsm::agent::StageDownloaded(download, abc, nowhere, staged, error) && staged.handle == INVALID_HANDLE_VALUE,
+              "a file that cannot be written is refused: " + error);
+    }
+
+    // --- The stop / swap / start / health gate / rollback of --update (#2026), on a temp dir -----
+    // A scripted service stands in for the SCM: never a real one.
 
     // Scripted stand-in for the SCM. Each call pops the next scripted answer (the last one repeats)
-    // and is counted; Start() also notes which binary was in place, so a test can tell which version
-    // the service was started on.
+    // and is counted; TryStart also notes which binary was in place, so a test can tell which
+    // version the service was started on.
     class FakeService final : public hsm::agent::ServiceControl
     {
     public:
         explicit FakeService(std::filesystem::path exe) : exe_(std::move(exe)) {}
 
-        std::vector<bool> stopped_answers{ true };
-        std::vector<bool> start_answers{ true };
+        DWORD state = SERVICE_RUNNING;                      // what State() says before the stop ...
+        DWORD state_later = SERVICE_STOPPED;                // ... and after the update's tries to start something: it
+                                                            // stopped it by then, unless the test says else
+        std::vector<bool> stop_answers{ true };
+        std::vector<DWORD> start_answers{ ERROR_SUCCESS };  // ERROR_SUCCESS: started by this call;
+                                                            // ERROR_SERVICE_ALREADY_RUNNING: something else had it running
         std::vector<bool> running_answers{ true };
-        bool stop_answer = true;
         std::vector<hsm::agent::ServiceBinaryMatch> binary_answers{ hsm::agent::ServiceBinaryMatch::Same };
-        int runs_exe_calls = 0;
 
-        int wait_stopped_calls = 0, start_calls = 0, wait_running_calls = 0, stop_calls = 0;
-        std::vector<std::string> started_on; // content of the exe at each Start()
+        int state_calls = 0, stop_calls = 0, start_calls = 0, running_calls = 0, runs_exe_calls = 0;
+        std::vector<std::string> started_on; // content of the exe at each TryStart()
 
-        bool WaitUntilStopped(unsigned) override { return Next(stopped_answers, wait_stopped_calls++); }
-        bool Start() override
+        DWORD State() override { return state_calls++ == 0 ? state : state_later; }
+        bool Stop(unsigned) override { return Next(stop_answers, stop_calls++); }
+        DWORD TryStart() override
         {
             started_on.push_back(ReadText(exe_));
             return Next(start_answers, start_calls++);
         }
-        bool WaitUntilRunning(unsigned) override { return Next(running_answers, wait_running_calls++); }
-        bool Stop(unsigned) override
-        {
-            ++stop_calls;
-            return stop_answer;
-        }
+        bool WaitUntilRunning(unsigned) override { return Next(running_answers, running_calls++); }
         hsm::agent::ServiceBinaryMatch RunsExe(const std::wstring&) override
         {
             const std::size_t i = static_cast<std::size_t>(runs_exe_calls++);
@@ -1449,47 +1940,55 @@ namespace
         }
 
     private:
-        static bool Next(const std::vector<bool>& answers, int index)
+        template <class T>
+        static T Next(const std::vector<T>& answers, int index)
         {
             if (answers.empty())
-                return true;
+                return T{};
             return answers[static_cast<std::size_t>(index) < answers.size() ? static_cast<std::size_t>(index) : answers.size() - 1];
         }
 
         std::filesystem::path exe_;
     };
 
-    // An install dir with hsm-agent.exe ("old"), optionally a staged hsm-agent.new.exe ("new"), and an
-    // attempt record for the staged version.
+    // An install dir with hsm-agent.exe ("old") and, unless said otherwise, a staged
+    // hsm-agent.new.exe ("new"); what the update said is kept.
     struct ApplyFixture
     {
         ScratchDir dir{ "apply" };
         hsm::agent::UpdateFiles files;
-        std::filesystem::path state;
-        std::vector<std::string> errors;
-        hsm::agent::ApplyLogFn log;
+        std::vector<std::string> said, errors;
+        hsm::agent::ApplyHooks hooks;
+        int released = 0;
 
         explicit ApplyFixture(bool staged = true)
         {
             files = hsm::agent::UpdateFilesFor((dir.path / "hsm-agent.exe").wstring());
-            state = dir.path / "update-state.txt";
             WriteText(files.exe, "old");
             if (staged)
                 WriteText(files.new_exe, "new");
-            hsm::agent::SaveUpdateAttemptRecord(state, hsm::agent::NextUpdateAttempt({}, "9.9.9", 1800000000));
-            log = [this](bool error, const std::string& message) {
+            hooks.log = [this](bool error, const std::string& message) {
                 if (error)
                     errors.push_back(message);
+                else
+                    said.push_back(message);
             };
+            hooks.release_staged = [this] { ++released; };
         }
 
-        int Apply(FakeService& service) { return hsm::agent::ApplyStagedUpdate(files, service, state, log); }
+        int Apply(FakeService& service) { return hsm::agent::ApplyStagedUpdate(files, service, { "0.6.7", "0.6.8" }, hooks); }
         std::string Exe() const { return ReadText(files.exe); }
         bool Has(const std::wstring& path) const { return std::filesystem::exists(path); }
-        bool RecordKept() const { return hsm::agent::LoadUpdateAttemptRecord(state).attempts == 1; }
+        bool Said(const char* what, bool as_error = false) const
+        {
+            for (const auto& message : as_error ? errors : said)
+                if (message.find(what) != std::string::npos)
+                    return true;
+            return false;
+        }
     };
 
-    void ApplyUpdateSwapsAndClearsRecord()
+    void ApplyUpdateSwapsAndStartsTheNewBinary()
     {
         ApplyFixture fx;
         FakeService service(fx.files.exe);
@@ -1497,36 +1996,34 @@ namespace
         CheckEq(fx.Exe(), std::string("new"), "new binary in place");
         CheckEq(ReadText(fx.files.old_exe), std::string("old"), "previous binary kept as hsm-agent.old.exe");
         Check(!fx.Has(fx.files.new_exe), "nothing left staged");
+        CheckEq(fx.released, 1, "the staged file was let go of, once");
+        CheckEq(service.stop_calls, 1, "stopped once, for the swap");
         CheckEq(service.start_calls, 1, "started once");
         CheckEq(service.started_on.front(), std::string("new"), "started on the new binary");
-        Check(!std::filesystem::exists(fx.state), "a successful update clears the attempt record");
         CheckEq(fx.errors.size(), std::size_t{ 0 }, "no errors");
     }
 
-    void ApplyUpdateNothingStagedStartsServiceAgain()
+    void ApplyUpdateNothingStagedChangesNothing()
     {
         ApplyFixture fx(/*staged=*/false);
         FakeService service(fx.files.exe);
-        Check(fx.Apply(service) != 0, "nothing to apply");
+        CheckEq(fx.Apply(service), 1, "nothing to apply");
         CheckEq(fx.Exe(), std::string("old"), "binary untouched");
         Check(!fx.Has(fx.files.old_exe), "no rename happened");
-        CheckEq(service.start_calls, 1, "the stopped service is started again");
-        CheckEq(service.started_on.front(), std::string("old"), "on the old binary");
-        Check(fx.RecordKept(), "the failed attempt stays recorded, so it backs off");
+        CheckEq(service.stop_calls, 0, "the service is not stopped for nothing");
+        CheckEq(service.start_calls, 0, "nor started");
     }
 
     void ApplyUpdateServiceNotStoppedKeepsBinary()
     {
         ApplyFixture fx;
         FakeService service(fx.files.exe);
-        service.stopped_answers = { false };
-        Check(fx.Apply(service) != 0, "abandoned");
+        service.stop_answers = { false };
+        CheckEq(fx.Apply(service), 1, "abandoned");
         CheckEq(fx.Exe(), std::string("old"), "binary untouched");
         Check(!fx.Has(fx.files.new_exe), "staged exe discarded");
         Check(!fx.Has(fx.files.old_exe), "no rename happened");
-        Check(service.start_calls >= 1, "a start is still asked for (a no-op when it still runs)");
-        CheckEq(service.stop_calls, 0, "never stops it");
-        Check(fx.RecordKept(), "attempt stays recorded");
+        CheckEq(service.start_calls, 0, "a service that would not stop is left as it is: it may still be stopping");
     }
 
     void ApplyUpdateRenameFailureStartsOldBinary()
@@ -1537,7 +2034,7 @@ namespace
             // Hold hsm-agent.exe open without FILE_SHARE_DELETE: it cannot be renamed.
             HANDLE lock = CreateFileW(fx.files.exe.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             Check(lock != INVALID_HANDLE_VALUE, "setup: exe locked");
-            Check(fx.Apply(service) != 0, "rename failure reported");
+            CheckEq(fx.Apply(service), 1, "rename failure reported");
             CloseHandle(lock);
         }
         CheckEq(fx.Exe(), std::string("old"), "old binary in place");
@@ -1545,21 +2042,20 @@ namespace
         CheckEq(service.start_calls, 1, "the service is started again");
         CheckEq(service.started_on.front(), std::string("old"), "on the old binary");
         Check(!fx.errors.empty(), "the failure is logged");
-        Check(fx.RecordKept(), "attempt stays recorded");
     }
 
     void ApplyUpdateFailedStartRollsBack()
     {
         ApplyFixture fx;
         FakeService service(fx.files.exe);
-        service.start_answers = { false, true }; // the new binary does not start, the old one does
-        Check(fx.Apply(service) != 0, "start failure reported");
+        service.start_answers = { ERROR_SERVICE_REQUEST_TIMEOUT, ERROR_SUCCESS }; // the new binary does not start, the previous one does
+        CheckEq(fx.Apply(service), 2, "rolled back");
         CheckEq(fx.Exe(), std::string("old"), "rolled back to the old binary");
         Check(!fx.Has(fx.files.new_exe), "the failed binary is removed");
         Check(!fx.Has(fx.files.old_exe), "nothing left as hsm-agent.old.exe");
         CheckEq(service.start_calls, 2, "started twice: new, then old");
         CheckEq(service.started_on.back(), std::string("old"), "the service ends on the old binary");
-        Check(fx.RecordKept(), "attempt stays recorded");
+        Check(fx.Said("rolled back to 0.6.7", true), "says what happened, and to which version");
     }
 
     void ApplyUpdateHealthGateRollsBack()
@@ -1567,117 +2063,151 @@ namespace
         ApplyFixture fx;
         FakeService service(fx.files.exe);
         service.running_answers = { false, true }; // the new binary never reaches RUNNING
-        Check(fx.Apply(service) != 0, "health gate failure reported");
-        CheckEq(service.stop_calls, 1, "the new version is stopped");
+        CheckEq(fx.Apply(service), 2, "rolled back");
+        CheckEq(service.stop_calls, 2, "stopped for the swap, then the new version for the rollback");
         CheckEq(fx.Exe(), std::string("old"), "rolled back to the old binary");
         Check(!fx.Has(fx.files.new_exe), "the failed binary is removed");
         CheckEq(service.started_on.back(), std::string("old"), "the service ends on the old binary");
-        Check(fx.RecordKept(), "attempt stays recorded");
     }
 
     void ApplyUpdateRetriesStartAfterRollback()
     {
         ApplyFixture fx;
         FakeService service(fx.files.exe);
-        // New binary fails the gate; the old one needs two tries (e.g. the previous process was still
-        // exiting) before it runs.
+        // The new binary fails the gate; the previous one needs two tries (it did not come up within
+        // the gate at the first) before it runs.
         service.running_answers = { false, false, true };
-        Check(fx.Apply(service) != 0, "failure reported");
+        CheckEq(fx.Apply(service), 2, "rolled back in the end");
         CheckEq(service.start_calls, 3, "new once, old twice");
+        CheckEq(service.stop_calls, 3, "for the swap, the new version, and the old one's first try");
         CheckEq(service.started_on.back(), std::string("old"), "the service ends on the old binary");
-
-        // When the old binary never starts either, the helper says so (it cannot do more).
-        ApplyFixture fx2;
-        FakeService dead(fx2.files.exe);
-        dead.running_answers = { false };
-        Check(fx2.Apply(dead) != 0, "failure reported");
-        CheckEq(dead.start_calls, 4, "new once, old three times");
-        bool told = false;
-        for (const auto& e : fx2.errors)
-            told = told || e.find("start it by hand") != std::string::npos;
-        Check(told, "the operator is told to start the service by hand");
     }
 
-    void ApplyUpdateRefusesAnotherFolder()
+    void ApplyUpdatePreviousVersionNotRunningIsNotRolledBack()
     {
-        // A copy of the exe outside the service's folder (a --console run, say) must not swap its own
-        // folder and report the service updated.
-        // That run was not the service, so the service is neither waited for nor started.
+        // 2 promises an orchestrator that the machine is as it was. When the previous version does
+        // not run in the end, it is 1.
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.running_answers = { false }; // neither the new version nor the previous one comes up
+        CheckEq(fx.Apply(service), 1, "not 2: the previous version does not run again");
+        CheckEq(service.start_calls, 4, "new once, the previous one three times");
+        Check(fx.Said("start it by hand", true), "the operator is told to start the service by hand");
+    }
+
+    void ApplyUpdatePreviousVersionStillStartingIsSaidSo()
+    {
+        // The previous version is left starting after its last try: it is the version the
+        // administrator had, and it may still come up. What the machine is left like is read again
+        // for the message: "start it by hand" would end in "already running".
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.running_answers = { false };
+        service.state_later = SERVICE_START_PENDING;
+        CheckEq(fx.Apply(service), 1, "not 2: the previous version does not run");
+        Check(fx.Said("it is still starting", true), "says that the service is still starting");
+        Check(!fx.Said("it is stopped, start it by hand", true), "and not that it is stopped");
+    }
+
+    void ApplyUpdateUnreadableStateChangesNothing()
+    {
+        // Which the service was — running, or stopped — decides what the update must leave it like.
+        // A state that cannot be read (State() answers 0) is not taken for "running": that would
+        // have a service that was stopped started by the rollback and left running.
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.state = 0;
+        CheckEq(fx.Apply(service), 1, "refused");
+        CheckEq(fx.Exe(), std::string("old"), "binary untouched");
+        Check(!fx.Has(fx.files.new_exe), "the staged file is discarded");
+        CheckEq(fx.released, 1, "and let go of, as the swap would let go of it");
+        CheckEq(service.stop_calls + service.start_calls, 0, "the service is neither stopped nor started");
+        Check(fx.Said("cannot read the state of the HSMAgent service", true), "says why");
+    }
+
+    void ApplyUpdateRefusesAnotherBinary()
+    {
+        // A copy of the exe somewhere else (a --console run, one taken from a bundle) must not swap
+        // its own folder and report the service updated. The service is left alone.
         using hsm::agent::ServiceBinaryMatch;
         {
             ApplyFixture fx;
             FakeService service(fx.files.exe);
             service.binary_answers = { ServiceBinaryMatch::Different };
-            Check(fx.Apply(service) != 0, "refused");
+            CheckEq(fx.Apply(service), 1, "refused");
             CheckEq(fx.Exe(), std::string("old"), "binary untouched");
             Check(!fx.Has(fx.files.new_exe), "staged exe discarded");
             Check(!fx.Has(fx.files.old_exe), "no rename happened");
-            CheckEq(service.wait_stopped_calls, 0, "does not wait for a stop nobody asked for");
-            CheckEq(service.start_calls, 0, "does not start a service it did not stop");
-            Check(fx.RecordKept(), "attempt stays recorded");
+            CheckEq(service.stop_calls, 0, "does not stop a service it cannot update");
+            CheckEq(service.start_calls, 0, "nor start one");
         }
 
-        // Could not tell at first, then confirmed: the update goes ahead.
-        {
-            ApplyFixture fx;
-            FakeService service(fx.files.exe);
-            service.binary_answers = { ServiceBinaryMatch::Unknown, ServiceBinaryMatch::Same };
-            CheckEq(fx.Apply(service), 0, "applied after the second check");
-            CheckEq(fx.Exe(), std::string("new"), "new binary in place");
-        }
-
-        // Still cannot tell after the stop: no swap, and the stopped service is started again.
+        // A check that cannot tell is not taken for a yes.
         {
             ApplyFixture fx;
             FakeService service(fx.files.exe);
             service.binary_answers = { ServiceBinaryMatch::Unknown };
-            Check(fx.Apply(service) != 0, "not applied");
+            CheckEq(fx.Apply(service), 1, "refused");
             CheckEq(fx.Exe(), std::string("old"), "binary untouched");
             Check(!fx.Has(fx.files.new_exe), "staged exe discarded");
-            CheckEq(service.wait_stopped_calls, 1, "waited for the stop");
-            CheckEq(service.start_calls, 1, "the stopped service is started again");
-            CheckEq(service.started_on.front(), std::string("old"), "on the old binary");
+            CheckEq(service.stop_calls, 0, "nothing is stopped");
         }
     }
 
     void ApplyUpdateUnstoppableNewBinaryIsNotReportedAsRolledBack()
     {
-        // The new binary hangs in START_PENDING and cannot be stopped: the files are rolled back, but
-        // no start is attempted (it would be a no-op on the hung process and claim the old one runs).
+        // The new version cannot be stopped: the previous binary is put back for the next start, and
+        // nothing is started — a start would change nothing next to the one that refuses the stop,
+        // and claim the previous version runs.
         ApplyFixture fx;
         FakeService service(fx.files.exe);
         service.running_answers = { false };
-        service.stop_answer = false;
-        Check(fx.Apply(service) != 0, "failure reported");
+        service.stop_answers = { true, false }; // the stop for the swap, then the one the new version refuses
+        CheckEq(fx.Apply(service), 1, "not 2");
         CheckEq(service.start_calls, 1, "only the new version was started");
         CheckEq(fx.Exe(), std::string("old"), "the previous binary is back for the next start");
-        bool told = false;
-        for (const auto& e : fx.errors)
-            told = told || e.find("still running") != std::string::npos;
-        Check(told, "the log says the new version is still running");
+        Check(fx.Said("may still be running", true), "the log says the new version may still be running");
     }
 
-    void ApplyUpdateServiceCommandExePath()
+    void ApplyUpdateStoppedBeforeIsStoppedAgain()
     {
-        using hsm::agent::ServiceCommandExePath;
-        Check(ServiceCommandExePath(L"\"C:\\Program Files (x86)\\HSM Agent\\hsm-agent.exe\"") ==
-                  L"C:\\Program Files (x86)\\HSM Agent\\hsm-agent.exe", "quoted");
-        Check(ServiceCommandExePath(L"  \"C:\\A B\\hsm-agent.exe\" --service") == L"C:\\A B\\hsm-agent.exe", "quoted with args");
-        Check(ServiceCommandExePath(L"C:\\A B\\hsm-agent.EXE --service") == L"C:\\A B\\hsm-agent.EXE", "unquoted with spaces");
-        Check(ServiceCommandExePath(L"C:\\tools\\agent.exec\\hsm-agent.exe --service") == L"C:\\tools\\agent.exec\\hsm-agent.exe",
-              "a folder named *.exec is not the exe");
-        Check(ServiceCommandExePath(L"C:\\x\\agent") == L"C:\\x\\agent", "no .exe: first word");
-        Check(ServiceCommandExePath(L"\"C:\\broken").empty(), "unterminated quote");
-        Check(ServiceCommandExePath(L"   ").empty(), "blank");
+        // The gate has to start the service. One that was stopped before the update is stopped again:
+        // the update leaves the machine as its administrator had it.
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.state = SERVICE_STOPPED;
+        CheckEq(fx.Apply(service), 0, "update applied");
+        CheckEq(fx.Exe(), std::string("new"), "new binary in place");
+        CheckEq(service.start_calls, 1, "started once, for the gate");
+        CheckEq(service.stop_calls, 2, "asked to stop before the swap (it was already) and again after the gate");
+        Check(fx.Said("stopped before the update"), "says why it stops the service it just started");
+    }
 
-        ScratchDir dir("samefile");
-        const auto a = dir.path / "a.exe";
-        const auto b = dir.path / "b.exe";
-        WriteText(a, "x");
-        WriteText(b, "x");
-        Check(hsm::agent::SameFile(a.wstring(), (dir.path / "." / "A.EXE").wstring()), "same file, other spelling");
-        Check(!hsm::agent::SameFile(a.wstring(), b.wstring()), "different files with equal content");
-        Check(!hsm::agent::SameFile(a.wstring(), (dir.path / "missing.exe").wstring()), "missing file");
+    void ApplyUpdateRollbackOnAStoppedServiceStartsNothing()
+    {
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.state = SERVICE_STOPPED;
+        service.running_answers = { false, true };
+        CheckEq(fx.Apply(service), 2, "rolled back, and that is all");
+        CheckEq(fx.Exe(), std::string("old"), "the previous binary is back");
+        CheckEq(service.start_calls, 1, "only the new version was started: the service was stopped before");
+        Check(!fx.Has(fx.files.new_exe), "the refused binary is removed: nothing runs it");
+    }
+
+    void ApplyUpdateStartedAgainBySomethingElseIsRestarted()
+    {
+        // Between the stop and the start, something else started the service (a restart helper, the
+        // SCM's recovery), on whichever binary was in place at that moment. What runs is not known
+        // to be the new binary: it is stopped, and started once more by the update.
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.start_answers = { ERROR_SERVICE_ALREADY_RUNNING, ERROR_SUCCESS };
+        CheckEq(fx.Apply(service), 0, "update applied");
+        CheckEq(service.stop_calls, 2, "stopped for the swap, and once more what something else started");
+        CheckEq(service.start_calls, 2, "taken for running once, then started by the update");
+        CheckEq(service.started_on.back(), std::string("new"), "and it is the new binary that runs");
+        Check(fx.Said("started again by something else"), "says what it saw");
     }
 #endif // _WIN32
 
@@ -1697,8 +2227,8 @@ namespace
             { "agent_config_write_read_roundtrip", WriteReadRoundTrip },
             { "agent_topcpu_config_parses_and_defaults", TopCpuConfigParsesAndDefaults },
             { "agent_topcpu_rejects_bad_config", TopCpuRejectsBadConfig },
-            { "agent_update_config_parses_and_defaults", UpdateConfigParsesAndDefaults },
-            { "agent_update_config_rejects_bad_period", UpdateConfigRejectsBadPeriod },
+            { "agent_config_retired_update_section_loads", RetiredUpdateSectionLoads },
+            { "agent_update_version_judged_with_and_without_downgrade", UpdateVersionJudgedWithAndWithoutDowngrade },
             { "agent_sensor_group_flag_maps_names", SensorGroupFlagMapsNames },
             { "agent_launch_hint_message_guides_the_operator", LaunchHintMessageGuidesTheOperator },
             { "agent_retired_port_names_only_the_old_two", RetiredPortNamesOnlyTheOldTwo },
@@ -1706,27 +2236,36 @@ namespace
             { "agent_retired_port_notices_name_the_fix", RetiredPortNoticesNameTheFix },
             { "agent_retired_port_watcher_confirms_and_throttles", RetiredPortWatcherConfirmsAndThrottles },
             { "agent_retired_port_move_keeps_the_file_as_it_is_now", RetiredPortMoveKeepsTheFileAsItIsNow },
-            { "agent_update_gate_blocks_untrusted_certificate", UpdateGateBlocksUntrustedCertificate },
-            { "agent_update_backoff_schedule", UpdateBackoffSchedule },
-            { "agent_update_record_roundtrip_and_due", UpdateRecordRoundTripAndDue },
-            { "agent_update_record_backs_off_across_restart", UpdateRecordBacksOffAcrossRestart },
-            { "agent_update_handoff_stops_only_when_staged_and_recorded", UpdateHandOffStopsOnlyWhenStagedAndRecorded },
 #ifdef _WIN32
             { "agent_dir_acl_is_protected_system_and_admins_only", DirAclIsProtectedSystemAndAdminsOnly },
             { "agent_dir_acl_admin_reads_and_rewrites_config", DirAclAdminReadsAndRewritesConfig },
             { "agent_config_rewrite_replaces_planted_temp_file", ConfigRewriteReplacesPlantedTempFile },
             { "agent_dir_acl_refuses_reparse_points", DirAclRefusesReparsePoints },
+            { "agent_service_binary_path_names_the_exe", ServiceBinaryPathNamesTheExe },
+            { "agent_server_http_speaks_tls_only", ServerHttpSpeaksTlsOnly },
             { "agent_update_paths_follow_running_exe", UpdatePathsFollowRunningExe },
-            { "agent_apply_update_swaps_and_clears_record", ApplyUpdateSwapsAndClearsRecord },
-            { "agent_apply_update_nothing_staged_starts_service_again", ApplyUpdateNothingStagedStartsServiceAgain },
+            { "agent_update_start_removes_what_is_not_held", UpdateStartRemovesWhatIsNotHeld },
+            { "agent_update_reads_a_real_service_registration", UpdateReadsARealServiceRegistration },
+            { "agent_update_privilege_is_switched_on_for_a_moment", UpdatePrivilegeIsSwitchedOnForAMoment },
+            { "agent_update_process_the_dacl_refuses_is_opened_by_privilege", UpdateProcessTheDaclRefusesIsOpenedByPrivilege },
+            { "agent_update_manifest_needs_a_version_and_a_hash", UpdateManifestCarriesAVersionAndAHash },
+            { "agent_update_certificate_is_checked_unless_accepted", UpdateCertificateIsCheckedUnlessAccepted },
+            { "agent_update_staged_binary_is_hashed_and_removed_on_a_mismatch", UpdateStagedBinaryIsHashedAndRemovedOnAMismatch },
+            { "agent_apply_update_swaps_and_starts_the_new_binary", ApplyUpdateSwapsAndStartsTheNewBinary },
+            { "agent_apply_update_nothing_staged_changes_nothing", ApplyUpdateNothingStagedChangesNothing },
             { "agent_apply_update_service_not_stopped_keeps_binary", ApplyUpdateServiceNotStoppedKeepsBinary },
             { "agent_apply_update_rename_failure_starts_old_binary", ApplyUpdateRenameFailureStartsOldBinary },
             { "agent_apply_update_failed_start_rolls_back", ApplyUpdateFailedStartRollsBack },
             { "agent_apply_update_health_gate_rolls_back", ApplyUpdateHealthGateRollsBack },
             { "agent_apply_update_retries_start_after_rollback", ApplyUpdateRetriesStartAfterRollback },
-            { "agent_apply_update_refuses_another_folder", ApplyUpdateRefusesAnotherFolder },
-            { "agent_apply_update_unstoppable_new_binary_is_reported", ApplyUpdateUnstoppableNewBinaryIsNotReportedAsRolledBack },
-            { "agent_apply_update_service_command_exe_path", ApplyUpdateServiceCommandExePath },
+            { "agent_apply_update_previous_version_not_running_is_not_rolled_back", ApplyUpdatePreviousVersionNotRunningIsNotRolledBack },
+            { "agent_apply_update_previous_version_still_starting_is_said_so", ApplyUpdatePreviousVersionStillStartingIsSaidSo },
+            { "agent_apply_update_unreadable_state_changes_nothing", ApplyUpdateUnreadableStateChangesNothing },
+            { "agent_apply_update_refuses_another_binary", ApplyUpdateRefusesAnotherBinary },
+            { "agent_apply_update_unstoppable_new_binary_is_not_reported_as_rolled_back", ApplyUpdateUnstoppableNewBinaryIsNotReportedAsRolledBack },
+            { "agent_apply_update_stopped_before_is_stopped_again", ApplyUpdateStoppedBeforeIsStoppedAgain },
+            { "agent_apply_update_rollback_on_a_stopped_service_starts_nothing", ApplyUpdateRollbackOnAStoppedServiceStartsNothing },
+            { "agent_apply_update_started_again_by_something_else_is_restarted", ApplyUpdateStartedAgainBySomethingElseIsRestarted },
 #endif
         };
         return tests;

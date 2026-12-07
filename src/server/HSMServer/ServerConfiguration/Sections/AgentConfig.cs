@@ -24,8 +24,8 @@ public class AgentConfig
     /// </summary>
     public bool EnableTopCpuProcesses { get; set; }
 
-    // There is no server-side switch for agent self-update (#1812): the client turns it off, with
-    // update.enabled in its config.json. A settings file that still carries the retired
+    // There is no server-side switch for the agent update: the agent never updates itself (#2026),
+    // an administrator runs hsm-agent.exe --update. A settings file that still carries the retired
     // "AutoUpdateEnabled" key loads as before; the binder ignores keys without a property, and the
     // next settings save drops it.
 }

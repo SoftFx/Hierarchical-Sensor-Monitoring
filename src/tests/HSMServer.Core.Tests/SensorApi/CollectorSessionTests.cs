@@ -294,20 +294,18 @@ namespace HSMServer.Core.Tests.SensorApi
         [Fact]
         public async Task Directives_AfterTheHello_AreTheHeadersOfAnHttpAnswer_InTextAndOrder()
         {
-            var webRoot = StageAgent("9.9.9");
-
             try
             {
                 _valuesCache.UpdateDisabledSensorGroups(TestProductsManager.ProductId, ["network", "module"]);
 
-                await using var host = await StartHost(webRoot: webRoot);
+                await using var host = await StartHost();
 
                 var overHttp = await HttpDirectivesAsync(host, "0.5.1");
 
                 using var socket = await OpenAgentSessionAsync(host, "0.5.1");
                 var pushed = await ReceiveDirectivesAsync(socket, overHttp.Length);
 
-                Assert.Equal(new[] { "update-available:9.9.9", "sensor-enable:computer", "sensor-enable:system", "sensor-enable:disk",
+                Assert.Equal(new[] { "sensor-enable:computer", "sensor-enable:system", "sensor-enable:disk",
                               "sensor-disable:network", "sensor-disable:module", "sensor-enable:process" }, overHttp);
                 Assert.Equal(overHttp, pushed);
 
@@ -318,7 +316,6 @@ namespace HSMServer.Core.Tests.SensorApi
             finally
             {
                 _valuesCache.UpdateDisabledSensorGroups(TestProductsManager.ProductId, []);
-                Directory.Delete(webRoot, recursive: true);
             }
         }
 
@@ -343,7 +340,7 @@ namespace HSMServer.Core.Tests.SensorApi
                 await using var host = await StartHost();
                 using var socket = await OpenAgentSessionAsync(host, "0.5.1");
 
-                // Auto-update is off: the six sensor groups.
+                // The six sensor groups.
                 Assert.Equal(6, (await ReceiveDirectivesAsync(socket, 6)).Length);
 
                 var check = await PushTimerAsync(host, TimeSpan.FromSeconds(15));
@@ -416,34 +413,6 @@ namespace HSMServer.Core.Tests.SensorApi
 
             Assert.Equal(pushed, await ReceiveDirectivesAsync(socket, 6));
             await ExpectNoPushAsync(socket);
-        }
-
-        [Fact]
-        public async Task Directives_ANewlyStagedAgent_IsPushedAtTheNextCheck()
-        {
-            var webRoot = StageAgent("0.5.1");
-
-            try
-            {
-                await using var host = await StartHost(webRoot: webRoot);
-                using var socket = await OpenAgentSessionAsync(host, "0.5.1");
-
-                // The staged agent is the running one: no update.
-                Assert.DoesNotContain(await ReceiveDirectivesAsync(socket, 6), directive => directive.StartsWith("update-available"));
-
-                File.WriteAllText(Path.Combine(webRoot, "agent", "version.txt"), "0.6.0");
-
-                // The staged version is read again once its cache is 15 s old.
-                host.Time.Advance(TimeSpan.FromSeconds(16));
-                (await PushTimerAsync(host, TimeSpan.FromSeconds(15))).Fire();
-
-                Assert.Equal(new[] { "update-available:0.6.0" }, await ReceiveDirectivesAsync(socket, 1));
-                await ExpectNoPushAsync(socket);
-            }
-            finally
-            {
-                Directory.Delete(webRoot, recursive: true);
-            }
         }
 
         [Fact]
@@ -1076,7 +1045,7 @@ namespace HSMServer.Core.Tests.SensorApi
             Assert.InRange(session.ConnectedAtUtc, before.AddSeconds(-1), DateTime.UtcNow.AddSeconds(1));
 
             // A session that states an agent version gets the directives of its product first
-            // (#1660 step 5): the six sensor groups (no agent is staged, so no update-available).
+            // (#1660 step 5): the six sensor groups.
             await ReceiveDirectivesAsync(socket, 6);
 
             await Task.Delay(50);
@@ -1399,24 +1368,13 @@ namespace HSMServer.Core.Tests.SensorApi
         }
 
 
-        private Task<SensorApiTestHost> StartHost(Action<CollectorSessionsConfig> configure = null, AgentConfig agent = null, string webRoot = null)
+        private Task<SensorApiTestHost> StartHost(Action<CollectorSessionsConfig> configure = null)
         {
             var config = new CollectorSessionsConfig();
 
             configure?.Invoke(config);
 
-            return SensorApiTestHost.StartAsync(_valuesCache, config, agent, webRoot);
-        }
-
-        // A web root whose agent/version.txt stages this agent version.
-        private static string StageAgent(string version)
-        {
-            var webRoot = Path.Combine(Path.GetTempPath(), $"hsm-session-directives-{Guid.NewGuid():N}");
-
-            Directory.CreateDirectory(Path.Combine(webRoot, "agent"));
-            File.WriteAllText(Path.Combine(webRoot, "agent", "version.txt"), version);
-
-            return webRoot;
+            return SensorApiTestHost.StartAsync(_valuesCache, config);
         }
 
         private Task<ClientWebSocket> OpenAgentSessionAsync(SensorApiTestHost host, string agentVersion) =>

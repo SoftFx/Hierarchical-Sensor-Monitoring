@@ -41,7 +41,8 @@ pure-native exe's own `--install`. No .NET runtime, no C#/MSI installer is produ
   `ExternalConnectionUrl`. See `../management-api/feature.md` and `../mcp/feature.md` (`get_agent_installer`).
 - **Never cacheable.** The zip carries the product access key, so `Installer` (like the Linux probe's
   `LinuxInstaller`, #1424) is `[ResponseCache(NoStore = true, Location = None)]` — the `ProductController`
-  convention. The self-update endpoints (`version`, `exe`) stay cacheable: they carry no credential.
+  convention. The endpoints of the agent's manual update (`version`, `exe`) stay cacheable: their
+  answers carry no credential.
 - **The baked key is the product's access-key GUID.** The agent sends it in the `Key` header. Selection
   prefers the product **DefaultKey** (full permissions, never expires), else any valid key with
   send-data + add-node/add-sensor permissions.
@@ -64,13 +65,13 @@ pure-native exe's own `--install`. No .NET runtime, no C#/MSI installer is produ
   "Run as administrator"), the service name `HSMAgent`, the config (`%ProgramData%\HSM Agent\config.json`)
   and log (`%ProgramData%\HSM Agent\logs\hsm-agent.log` + Application Event Log) locations, that the
   data dir is restricted to SYSTEM + Administrators (#1279), a `--console --config` troubleshooting run,
-  updating (automatic self-update unless the agent's `update.enabled` is false or it accepts an
-  untrusted certificate, #1812; manual = rerun the install script, which
-  keeps the existing config), that `hsm-agent.exe` is identical for every product and only `config.json`
+  updating (`hsm-agent.exe --update` as Administrator, or the install script run again; both keep
+  the existing config — the agent does not update itself, #2026), that `hsm-agent.exe` is identical for every product and only `config.json`
   differs, and the Downloads page. `Installer` passes the absolute Downloads URL with this product
   preselected (`AgentBundleOptions.DownloadsPageUrl`); without it only the menu hint is written. The
   install hint on both pages (`_WindowsAgentInstallHint.cshtml`) points at the README. Pinned by
-  `Zip_ReadmeExplainsInstallLocationsAndUpdates` + `Readme_WithoutDownloadsUrl_KeepsTheMenuHint`. A bare
+  `Zip_ReadmeExplainsInstallLocationsAndUpdates` + `Readme_WithoutDownloadsUrl_KeepsTheMenuHint` +
+  `Update_NamesTheCommandAndTheInstallScript_NotTheDeletedScript`. A bare
   double-click on the exe shows a matching message box (`../../agent/feature.md` → *Service model*).
 
 ## Key components
@@ -86,7 +87,7 @@ pure-native exe's own `--install`. No .NET runtime, no C#/MSI installer is produ
 | Shared UI pieces (both pages) | `Views/Shared/_WindowsAgentInstallHint.cshtml`, `_LinuxProbeInstallHint.cshtml`, `_DownloadBundleScript.cshtml` (`downloadBundle`: fetch + blob, errors as a toast) |
 | Exe drop-point | `HSMServer/wwwroot/agent/hsm-agent.exe` + `version.txt` (gitignored; staged by `server-build.yml` — see *Packaging*) |
 | Key selection / URL resolution (pure, testable) | `Model/Agent/AgentKeySelector.cs`, `Model/Agent/AgentConnectionResolver.cs` |
-| Tests | `tests/HSMServer.Core.Tests/DownloadsPageTests.cs` (Downloads page: product order/visibility, staged state, address) + `tests/Autotests/downloads/downloads_menu.spec.ts` (e2e) + `tests/HSMServer.Core.Tests/AgentInstallerBundleTests.cs` (12: incl. topCpu on/off, static-script drift, data-dir ACL before config copy, README contents) + `AgentDownloadLogicTests.cs` (13: key selection + URL resolution) |
+| Tests | `tests/HSMServer.Core.Tests/DownloadsPageTests.cs` (Downloads page: product order/visibility, staged state, address) + `tests/Autotests/downloads/downloads_menu.spec.ts` (e2e) + `tests/HSMServer.Core.Tests/AgentInstallerBundleTests.cs` (13: incl. topCpu on/off, static-script drift, data-dir ACL before config copy, README contents, the update naming the command and the install script) + `AgentDownloadLogicTests.cs` (13: key selection + URL resolution) |
 
 `AgentConfig.EnableTopCpuProcesses` (admin toggle, Configuration → Agent) makes `BuildConfigJson` add a
 `topCpu` block (`enabled:true, periodMs:60000, minPercent:1.0, count:10`) to the generated `config.json`,
@@ -130,7 +131,9 @@ scheme default (`:443` survives —
 detected from the raw authority, not `Uri.IsDefaultPort`); only an absent port falls back to the
 configured `Kestrel.SensorPort`. Behind Docker/NAT the server cannot infer its external address, so this
 setting exists; when blank it falls back to the request host + the Sensor port. `AgentConfig.AllowUntrustedCertificate`
-is baked into the bundle's `server.allowUntrustedCertificate` (for self-hosted / self-signed servers).
+is baked into the bundle's `server.allowUntrustedCertificate` (for self-hosted / self-signed servers);
+the README's "Updating" says that `--update` verifies the certificate and takes the setting only with
+`--allow-untrusted` (the agent's `aicontext/features/agent/feature.md`, "Update").
 The result is written into the bundle's `config.json`, which the agent maps onto `CollectorOptions`.
 
 ## Behavior notes
@@ -169,25 +172,15 @@ the Windows job fails if the publish output lacks either file, and the image job
 `/app/wwwroot/agent/` inside the built image lacks them (#1266 — before those guards, every container
 release shipped a UI button that could only answer 503, which is what QA hit on 3.40).
 
-**`version.txt` is derived from the pin, never hand-maintained.** `GET /api/agent/version` and the
-`update-available` directive on the hot data path (`SensorsController`) both read it, so a value that
-does not match the staged binary silently disables the self-update channel (#1174) rather than failing
-loudly. The release lane's tag==CMake guardrail makes pin == exe version. With nothing staged, both
-readers fall back to `0.0.0`.
+**`version.txt` is derived from the pin, never hand-maintained.** `GET /api/agent/version` reads it,
+and `hsm-agent.exe --update` decides on that version (#2026: it installs when the text is newer than
+the agent and says "already up to date" when it is not), so a value that does not match the staged
+binary next to it must never be staged. The release lane's tag==CMake guardrail makes pin == exe
+version. With nothing staged, the manifest falls back to `0.0.0`.
 
 **Shipping a newer agent:** bump `project(HsmAgent VERSION …)` in the change PR (rule in
 `src/agent/CLAUDE.md`), push the matching `agent-v*` tag after merge, then bump `agent-release.txt`
 in a one-line PR. Server releases in between keep shipping the previous pin.
-
-**No server switch for self-update (#1812).** A server offers its staged agent to every agent that
-reports an older version: `GET /api/agent/version` answers `updateEnabled: true` always (the field
-stays for wire compatibility, agents up to 0.6.6 refuse a manifest without it) and the
-`update-available:<staged>` directive is sent whenever the staged agent is newer than the agent's
-`X-Agent-Version`. The former `Agent.AutoUpdateEnabled` setting is gone; a settings file that still
-has it loads as before (the binder ignores keys without a property) and the next settings save drops
-it. An agent opts out on its own side (`update.enabled: false`, or `allowUntrustedCertificate: true`,
-which disables self-update); see `../../agent/feature.md`. Staging a newer agent is therefore a
-rollout: every agent of this server that can update will.
 
 ## Out of scope (follow-up)
 

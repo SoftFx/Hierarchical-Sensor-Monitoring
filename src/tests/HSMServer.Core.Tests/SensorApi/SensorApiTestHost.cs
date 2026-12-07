@@ -305,24 +305,21 @@ namespace HSMServer.Core.Tests.SensorApi
         }
 
 
-        // `agent` and `webRoot` are for the agent directives (#1660 step 5): the agent settings
-        // setting and the folder whose agent/version.txt names the staged agent.
         // `largeFiles` is the store the history read describes large file values from (#1885).
         // `tables` and `tableSensors` are for the table connection (#1845): the block service its
         // blocks are put into, and the section with MaxConcurrentPuts and the block limits. The
         // ingestion checks a table registration against those limits, as in production (one
         // source); the defaults when none is given.
-        public static async Task<SensorApiTestHost> StartAsync(ITreeValuesCache cache, CollectorSessionsConfig sessions, AgentConfig agent = null, string webRoot = null,
+        public static async Task<SensorApiTestHost> StartAsync(ITreeValuesCache cache, CollectorSessionsConfig sessions,
             ITableBlockService tables = null, TableSensorsConfig tableSensors = null, ILargeFileArchiveStore largeFiles = null, IFileUploadStore files = null)
         {
             var telemetry = new RecordingTelemetry();
 
             var config = new Mock<IServerConfig>();
             config.SetupGet(c => c.CollectorSessions).Returns(sessions);
-            config.SetupGet(c => c.Agent).Returns(agent ?? new AgentConfig());
             config.SetupGet(c => c.TableSensors).Returns(tableSensors ?? new TableSensorsConfig());
 
-            var builder = webRoot is null ? WebApplication.CreateBuilder() : WebApplication.CreateBuilder(new WebApplicationOptions { WebRootPath = webRoot });
+            var builder = WebApplication.CreateBuilder();
 
             builder.Logging.ClearProviders();
             builder.WebHost.UseKestrel(options => options.Listen(IPAddress.Loopback, 0));

@@ -1,85 +1,159 @@
 #pragma once
 
 /// @file
-/// @brief `--apply-update` CLI mode for hsm-agent (epic #1174, #1812).
+/// @brief The stop / swap / start / health gate / rollback of `--update` (#2026), over the
+/// `ServiceControl` seam, and the `--restart-service` helper.
 ///
-/// RunApplyUpdate() is called when the agent is launched as a detached helper process with the
-/// --apply-update argument. It waits for the HSMAgent service to reach STOPPED, performs the
-/// binary swap dance (hsm-agent.exe → hsm-agent.old.exe, hsm-agent.new.exe → hsm-agent.exe) in the
-/// directory of its own exe (the helper is spawned from the installed exe), starts the service, and
-/// validates the health gate. Whatever fails after the service stopped, it rolls back and starts the
-/// service again on the old binary: a failed update never leaves the service stopped.
+/// The commands themselves (`--check-update`, `--update`) are `update_command.hpp`: they download and
+/// stage the binary, then hand it to `ApplyStagedUpdate`. What that does to the service goes through
+/// `ServiceControl`, the real SCM behind it in the exe and a scripted one in the tests, so the stop,
+/// the swap, the health gate and the rollback run against a temp directory without a real service.
 
 #include "agent/paths.hpp"
 
-#include <filesystem>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include <functional>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace hsm::agent
 {
-    /// Whether the service's configured binary is a given exe.
+    // Exit codes of --update apart from the agent's usual 1 (error), so that a script or an
+    // orchestrator can tell the outcomes apart.
+    constexpr int kUpdateOfferedNewerExitCode = 10; ///< --check-update: the server offers a newer version
+    constexpr int kUpdateOfferedOlderExitCode = 11; ///< an older version (--update needs --allow-downgrade)
+    constexpr int kUpdateRolledBackExitCode = 2;    ///< --update: the new version did not pass the health gate (it did
+                                                    ///< not start, or did not reach RUNNING in 30 s), was rolled back,
+                                                    ///< and the previous version runs again when it ran before
+
+    /// Whether the service's registered binary is a given exe.
     enum class ServiceBinaryMatch
     {
-        Same,      ///< the service runs this very file
-        Different, ///< the service runs another file
-        Unknown,   ///< could not tell (SCM query or file access failed)
+        Same,      ///< the service is registered with this very file
+        Different, ///< the service is registered with another file
+        Unknown,   ///< could not tell (the SCM query failed)
     };
 
-    /// The few service-control calls the swap needs: the seam that lets the swap, the health gate and
-    /// the rollback run against a temp directory in tests, without a real SCM.
+    /// The few service-control calls the swap needs: the seam that lets the stop, the swap, the health
+    /// gate and the rollback run against a temp directory in tests, without a real SCM.
     class ServiceControl
     {
     public:
         virtual ~ServiceControl() = default;
 
-        /// Wait until the service has stopped (and its process exited). False on timeout.
-        virtual bool WaitUntilStopped(unsigned timeout_ms) = 0;
+        /// The state of the service now (`SERVICE_RUNNING`, `SERVICE_STOPPED`, ...), 0 when it cannot
+        /// be read.
+        virtual DWORD State() = 0;
 
-        /// Ask the SCM to start the service. True when it started or was already running.
-        virtual bool Start() = 0;
-
-        /// Wait until the service reports RUNNING. False on timeout or when it stopped instead.
-        virtual bool WaitUntilRunning(unsigned timeout_ms) = 0;
-
-        /// Ask the service to stop and wait up to `timeout_ms` for it to stop; a process still hung in
-        /// START_PENDING then is ended, one in STOP_PENDING gets more time. True when it stopped.
+        /// Ask the service to stop, and wait up to `timeout_ms` for it to stop and its process to
+        /// exit. A service that is still starting cannot take the stop yet: it is asked again until it
+        /// runs. A process still hung in START_PENDING when the time is up is ended (it failed the
+        /// health gate), one that is stopping gets more time. True when the service stopped; false
+        /// as well when a process hung in START_PENDING could not be ended, which the real one says
+        /// (`ScmServiceControlFor`).
         virtual bool Stop(unsigned timeout_ms) = 0;
 
-        /// Whether the service's configured binary is the file at `exe_path`.
+        /// Ask the SCM to start the service: `ERROR_SUCCESS` when this process started it,
+        /// `ERROR_SERVICE_ALREADY_RUNNING` when something else had it running, another error when it
+        /// did not start.
+        virtual DWORD TryStart() = 0;
+
+        /// Wait until the service reports RUNNING. False on timeout, or when it stopped instead.
+        virtual bool WaitUntilRunning(unsigned timeout_ms) = 0;
+
+        /// Whether the service is registered with the binary `exe_path`.
         virtual ServiceBinaryMatch RunsExe(const std::wstring& exe_path) = 0;
     };
 
-    /// The exe path of a service command line (QUERY_SERVICE_CONFIG lpBinaryPathName): the quoted
-    /// part, or for an unquoted one everything up to and including the first ".exe" that ends a word.
-    /// Environment variables are not expanded here. Pure.
-    std::wstring ServiceCommandExePath(const std::wstring& command);
-
-    /// True when both paths name the same existing file (same volume and file index).
-    bool SameFile(const std::wstring& a, const std::wstring& b);
-
-    /// Log sink of the helper: `error` selects the Event Log type.
+    /// Log sink of the update: `error` selects the Event Log type.
     using ApplyLogFn = std::function<void(bool error, const std::string& message)>;
 
-    /// The swap itself, on `files` and `service`. Returns 0 when the new binary runs and passed the
-    /// health gate (the attempt record at `state_path` is then removed); non-zero otherwise. Swaps only
-    /// when the service runs `files.exe`; when it runs another file the helper was not spawned by the
-    /// service, and it leaves the service alone. Every failure after the service stopped ends with the
-    /// old binary back in place and the service started again (several start attempts); a service
-    /// that never stopped is left running, and a new binary that cannot be stopped keeps running
-    /// until the next service start (logged).
-    int ApplyStagedUpdate(const UpdateFiles& files, ServiceControl& service, const std::filesystem::path& state_path,
-                          const ApplyLogFn& log);
+    /// The versions an update goes from and to, for what it says of itself.
+    struct UpdateVersions
+    {
+        std::string previous; ///< the version of the exe that runs --update
+        std::string offered;  ///< the version the server offered
+    };
 
-    /// Entry point for the --apply-update detached helper: ApplyStagedUpdate on the files next to its
-    /// own exe, the real HSMAgent service and `UpdateStatePath()`.
-    int RunApplyUpdate();
+    /// What --update gives the swap besides the service.
+    struct ApplyHooks
+    {
+        ApplyLogFn log;                       ///< may be empty
+        std::function<void()> release_staged; ///< lets the staged file go (it is held open until the
+                                              ///< service is stopped); called before the file is renamed or removed
+    };
 
-    /// Entry point for the --restart-service detached helper. Waits up to 60 s for the HSMAgent
-    /// service to reach STOPPED, then StartService()s it again. Unlike --apply-update there is NO
-    /// binary swap — it just bounces the service so an on-disk config change (a sensor-group
-    /// enable/disable directive, #1198) takes effect, since the collector's sensor set is built once
-    /// at Start. Returns 0 on success, non-zero on any failure.
+    /// The staged binary is swapped in, the service started, and the health gate passed — or the
+    /// previous binary put back and started again. `service` is the HSMAgent service;
+    /// `files.new_exe` must be staged. Returns the exit code of --update: 0 updated; 2 the new
+    /// version did not pass the health gate, was rolled back, and the previous version runs again
+    /// (when it ran before); 1 anything else, and the message says what is left: the service is
+    /// registered with another binary (nothing is changed), the new version would not stop for the
+    /// rollback, or the previous one could not be put back or started again.
+    ///
+    /// The service is left as it was: running when it ran, stopped again when it had been stopped
+    /// (the gate has to start it for a moment). Only a start made by this process goes through the
+    /// gate: a service already running was started by something else, on whichever binary was in
+    /// place at that moment, and is stopped and started once more.
+    int ApplyStagedUpdate(const UpdateFiles& files, ServiceControl& service, const UpdateVersions& versions, const ApplyHooks& hooks);
+
+    /// What the SCM holds for a service that --update needs to know.
+    struct ServiceRegistration
+    {
+        std::wstring binary_path; ///< as registered: quotes and arguments included
+        DWORD start_type = SERVICE_DEMAND_START;
+    };
+
+    /// The registration of a service, read from the SCM: `ERROR_SUCCESS` when it can be read, the
+    /// Win32 error when not (a handle without `SERVICE_QUERY_CONFIG` gets `ERROR_ACCESS_DENIED`).
+    DWORD ReadServiceRegistration(SC_HANDLE service, ServiceRegistration& registration);
+
+    /// A privilege of this process's token, switched on for as long as the object lives and off again
+    /// when it was off. One the token does not hold is not switched on: `enabled()` is false and
+    /// `error()` says why (`ERROR_NOT_ALL_ASSIGNED` for a privilege the token lacks).
+    class ScopedPrivilege
+    {
+    public:
+        explicit ScopedPrivilege(const wchar_t* name);
+        ~ScopedPrivilege();
+        ScopedPrivilege(const ScopedPrivilege&) = delete;
+        ScopedPrivilege& operator=(const ScopedPrivilege&) = delete;
+
+        bool enabled() const { return error_ == ERROR_SUCCESS; }
+        DWORD error() const { return error_; }
+
+    private:
+        HANDLE token_ = nullptr;   ///< this process's token, with the right to adjust its privileges
+        std::vector<BYTE> before_; ///< the privilege's state before, for the restore; empty when there is nothing to restore
+        DWORD error_ = ERROR_SUCCESS;
+    };
+
+    /// The process of the service, opened for one right: `SYNCHRONIZE` to wait for its exit,
+    /// `PROCESS_TERMINATE` to end it. --update runs as an administrator and the service as
+    /// LocalSystem, and what the process grants that account is the machine's to say: the right is
+    /// asked for plainly first and, refused for access, once more with SeDebugPrivilege switched on
+    /// for that call — the privilege an elevated administrator's token holds, off by default, that
+    /// opens a process whatever its DACL grants. Null, and `error` says how the open was refused
+    /// last, when the token holds no such privilege or the process refuses it again. A process that
+    /// is gone answers `ERROR_INVALID_PARAMETER`.
+    HANDLE OpenServiceProcess(DWORD process_id, DWORD access, DWORD& error);
+
+    /// The HSMAgent service behind the seam. `service` is an open handle to it, with the rights the
+    /// swap needs (`SERVICE_QUERY_STATUS`, `SERVICE_QUERY_CONFIG`, `SERVICE_START`,
+    /// `SERVICE_STOP`); it stays the caller's. What cannot be done to the service's process — wait
+    /// for it to exit, end it — is said through `log`, which may be empty.
+    std::unique_ptr<ServiceControl> ScmServiceControlFor(SC_HANDLE service, const ApplyLogFn& log);
+
+    /// Entry point of the `--restart-service` detached helper. Waits up to 60 s for the HSMAgent
+    /// service to reach STOPPED, then StartService()s it again. There is NO binary swap — it just
+    /// bounces the service so an on-disk config change (a sensor-group enable/disable directive,
+    /// #1198) takes effect, since the collector's sensor set is built once at Start. Returns 0 on
+    /// success, non-zero on any failure.
     int RunRestartService();
 
     /// Spawn THIS exe as a detached `--restart-service` helper. The running service calls this right

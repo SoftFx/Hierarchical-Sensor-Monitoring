@@ -28,10 +28,5 @@
     "collectMs": 15000
   },
 
-  "productVersion": "1.0.0.0",
-
-  "update": {
-    "enabled": true,
-    "checkPeriodHours": 24
-  }
+  "productVersion": "1.0.0.0"
 }

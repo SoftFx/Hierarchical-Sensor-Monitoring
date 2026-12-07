@@ -1,24 +1,43 @@
-// HSM Agent — --apply-update detached helper (epic #1174, #1812).
+// HSM Agent — the stop / swap / start / health gate / rollback of --update (#2026).
 //
-// This process is spawned by the running service after it downloads and verifies a new exe.
-// It must be detached (DETACHED_PROCESS) so it survives when the service process exits. It is
-// spawned from the installed exe, so the folder it works in (the directory of its own exe) is the
-// folder the update checker staged the download in.
+// An administrator runs --update on the machine (update_command.cpp). It downloads the binary the
+// agent's own server offers, checks it and stages it as hsm-agent.new.exe, then calls
+// ApplyStagedUpdate, in this very process, with the real HSMAgent service:
+//   1. Make sure the service is registered with the exe that runs the command, the one the swap
+//      replaces. One registered with another binary would go on running that one, and the health
+//      gate would pass on it: nothing is changed.
+//   2. Stop the service, and wait up to 60 s for it to stop and its process to exit (a start before
+//      that collides with the previous process). A service that is still starting cannot take the
+//      stop yet: it is asked again until it runs. The process of the service is opened as this
+//      process's token can: it runs as LocalSystem and the command as an administrator, so a right
+//      the process does not grant is asked for with SeDebugPrivilege, on for that call alone
+//      (OpenServiceProcess); one that cannot be had at all is said where it is missed.
+//   3. MoveFileEx: hsm-agent.exe → hsm-agent.old.exe   (rename, not delete; rollback target)
+//   4. MoveFileEx: hsm-agent.new.exe → hsm-agent.exe    (atomic rename)
+//   5. Start the service — a start of this own: one already running was started by something else
+//      in the meantime (a restart helper, the SCM's recovery), on whichever binary was in place at
+//      that moment, and is stopped and started once more — then the health gate: wait up to 30 s for
+//      RUNNING, and no longer once the service has stopped instead. When the service does not reach
+//      RUNNING, stop it (asked for 15 s; a process still hung in START_PENDING is ended), put the
+//      previous binary back and start it again, with up to three tries. A service that was stopped
+//      before the update is stopped again once the gate is passed.
 //
-// Binary swap dance (ApplyStagedUpdate):
-//   1. Wait up to 60 s for service HSMAgent to reach STOPPED (and its process to exit).
-//   2. MoveFileEx: hsm-agent.exe → hsm-agent.old.exe   (rename, not delete; rollback target)
-//   3. MoveFileEx: hsm-agent.new.exe → hsm-agent.exe
-//   4. StartService.
-//   5. Health gate: wait up to 30 s for RUNNING; otherwise stop it and roll back.
+// The install directory is the directory of the exe that runs --update (#1812), the service's own.
+// This process is that binary, so the swap renames a running image (allowed on Windows) and never
+// deletes one. The service removes hsm-agent.old.exe at its next start, once it reports RUNNING:
+// the start right after the swap comes while this process still runs under that name.
 //
-// Every failure after the service stopped (nothing staged, a rename, the start, the health gate)
-// puts the old binary back and starts the service again: a failed update never leaves it stopped.
-// The update checker recorded this attempt before it stopped the service; a successful swap clears
-// that record, a failed one leaves it so the next attempt of the same version backs off
-// (update_state.hpp).
+// Everything that differs between machines — the service — is behind ServiceControl (ScmServiceControl
+// here, a scripted one in the tests), so the swap, the gate and the rollback run on a temp directory.
 //
-// On success the service cleans up hsm-agent.old.exe at next startup.
+// Exit codes, apart from the agent's usual 1 (error), so that a script or an orchestrator can tell
+// the outcomes apart:
+//   2   the new version did not pass the health gate, was rolled back, and the previous version
+//       runs again (when it ran before)
+//   1   every other failure, and the message says what the machine is left like: the service is
+//       registered with another binary (nothing is changed), the new version would not stop for the
+//       rollback (it runs on until someone stops it), or the previous version could not be put back
+//       or started again.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -28,179 +47,133 @@
 
 #include "agent/apply_update.hpp"
 #include "agent/paths.hpp"
-#include "agent/update_state.hpp"
 
-#include <cstdio>
-#include <cwctype>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <vector>
 
-static const wchar_t* kServiceName = L"HSMAgent";
-
-// ---- helpers ---------------------------------------------------------------------------------
-
-static std::wstring Widen(const std::string& s)
-{
-    if (s.empty())
-        return {};
-    const int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    if (needed <= 0)
-        return {};
-    std::wstring w(static_cast<std::size_t>(needed - 1), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), needed);
-    return w;
-}
-
-static std::string Narrow(const std::wstring& w)
-{
-    if (w.empty())
-        return {};
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (needed <= 0)
-        return {};
-    std::string s(static_cast<std::size_t>(needed - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), needed, nullptr, nullptr);
-    return s;
-}
-
-static void Report(WORD type, const std::string& msg)
-{
-    HANDLE hev = RegisterEventSourceW(nullptr, L"HSMAgent");
-    if (hev)
-    {
-        const std::wstring wmsg = Widen(msg);
-        const wchar_t* strs[] = { wmsg.c_str() };
-        ReportEventW(hev, type, 0, 0, nullptr, 1, 0, strs, nullptr);
-        DeregisterEventSource(hev);
-    }
-}
-
-static void Log(const std::string& msg)
-{
-    // This runs as a detached console-less process. Write to stderr (may be lost) + Event Log.
-    std::cerr << "[apply-update] " << msg << '\n';
-    Report(EVENTLOG_INFORMATION_TYPE, msg);
-}
-
-static void LogErr(const std::string& msg)
-{
-    std::cerr << "[apply-update] ERROR: " << msg << '\n';
-    Report(EVENTLOG_ERROR_TYPE, msg);
-}
-
-// Wait until the service status matches `target_state` or timeout_ms elapses.
-// Uses GetTickCount64() to avoid the 32-bit wrap every ~49 days.
-static bool WaitForServiceState(SC_HANDLE svc, DWORD target_state, DWORD timeout_ms)
-{
-    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    while (true)
-    {
-        SERVICE_STATUS ss = {};
-        if (!QueryServiceStatus(svc, &ss))
-            return false;
-        if (ss.dwCurrentState == target_state)
-            return true;
-        if (GetTickCount64() >= deadline)
-            return false;
-        Sleep(500);
-    }
-}
-
-static bool Exists(const std::wstring& path)
-{
-    return !path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
-}
-
-static bool Move(const std::wstring& from, const std::wstring& to)
-{
-    return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
-}
-
-static std::string LastError()
-{
-    return std::to_string(GetLastError());
-}
-
 namespace
 {
-    // The real HSMAgent service behind the ServiceControl seam.
+    constexpr const wchar_t* kServiceName = L"HSMAgent";
+
+    std::string Narrow(const std::wstring& w)
+    {
+        if (w.empty())
+            return {};
+        const int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        if (needed <= 0)
+            return {};
+        std::string s(static_cast<std::size_t>(needed - 1), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), needed, nullptr, nullptr);
+        return s;
+    }
+
+    std::string LastError()
+    {
+        return std::to_string(GetLastError());
+    }
+
+    bool Move(const std::wstring& from, const std::wstring& to)
+    {
+        return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+    }
+
+    void Report(WORD type, const std::string& msg)
+    {
+        HANDLE event_source = RegisterEventSourceW(nullptr, kServiceName);
+        if (!event_source)
+            return;
+        const int needed = MultiByteToWideChar(CP_UTF8, 0, msg.c_str(), -1, nullptr, 0);
+        std::wstring wide(needed > 1 ? static_cast<std::size_t>(needed - 1) : 0, L'\0');
+        if (needed > 1)
+            MultiByteToWideChar(CP_UTF8, 0, msg.c_str(), -1, wide.data(), needed);
+        const wchar_t* strings[] = { wide.c_str() };
+        ReportEventW(event_source, type, 0, 0, nullptr, 1, 0, strings, nullptr);
+        DeregisterEventSource(event_source);
+    }
+
+    // ---- The real HSMAgent service behind the seam ---------------------------------------------
+
     class ScmServiceControl final : public hsm::agent::ServiceControl
     {
     public:
-        ScmServiceControl()
+        // `service` is the caller's handle to the HSMAgent service, and stays the caller's.
+        ScmServiceControl(SC_HANDLE service, const hsm::agent::ApplyLogFn& log) : svc_(service), log_(log)
         {
-            scm_ = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-            if (scm_ != nullptr)
-                svc_ = OpenServiceW(scm_, kServiceName, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_START | SERVICE_STOP);
-            if (svc_ == nullptr)
-                open_error_ = GetLastError();
-            // Remember the process that runs the service now (the agent that spawned this helper):
-            // after STOPPED it still holds the single-instance mutex until it exits, and a start in
-            // that window would fail the health gate.
+            // Remember the process that runs the service now. Once it reports STOPPED it still holds
+            // the single-instance mutex until it exits, and a start in that window fails the gate.
             SERVICE_STATUS_PROCESS status = {};
             QueryStatus(status);
         }
 
         ~ScmServiceControl() override
         {
-            if (process_ != nullptr)
-                CloseHandle(process_);
-            if (svc_ != nullptr)
-                CloseServiceHandle(svc_);
-            if (scm_ != nullptr)
-                CloseServiceHandle(scm_);
+            CloseProcesses();
         }
 
         ScmServiceControl(const ScmServiceControl&) = delete;
         ScmServiceControl& operator=(const ScmServiceControl&) = delete;
 
-        bool Valid() const { return svc_ != nullptr; }
-        DWORD OpenError() const { return open_error_; }
-
-        bool WaitUntilStopped(unsigned timeout_ms) override
+        DWORD State() override
         {
-            const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-            if (!WaitForState(SERVICE_STOPPED, deadline))
-                return false;
-            WaitForProcessExit(deadline);
-            return true;
-        }
-
-        bool Start() override
-        {
-            if (StartServiceW(svc_, 0, nullptr))
-                return true;
-            const DWORD err = GetLastError();
-            if (err == ERROR_SERVICE_ALREADY_RUNNING)
-                return true;
-            LogErr("StartService failed (" + std::to_string(err) + ")");
-            return false;
-        }
-
-        bool WaitUntilRunning(unsigned timeout_ms) override
-        {
-            return WaitForState(SERVICE_RUNNING, GetTickCount64() + timeout_ms);
+            SERVICE_STATUS_PROCESS status = {};
+            return QueryStatus(status) ? status.dwCurrentState : 0;
         }
 
         bool Stop(unsigned timeout_ms) override
         {
             const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-            SERVICE_STATUS ss = {};
-            ControlService(svc_, SERVICE_CONTROL_STOP, &ss);
-            if (WaitForState(SERVICE_STOPPED, deadline))
+            bool stop_taken = false;
+            SERVICE_STATUS_PROCESS status = {};
+            while (true)
             {
-                WaitForProcessExit(deadline);
-                return true;
+                if (!QueryStatus(status))
+                    return false;
+                if (status.dwCurrentState == SERVICE_STOPPED)
+                {
+                    WaitForProcessExit(deadline);
+                    return true;
+                }
+                if (GetTickCount64() >= deadline)
+                    break;
+
+                // One that took a stop is only waited for: asked again, a service that reports its
+                // stopping late could refuse the repeat.
+                if (stop_taken)
+                {
+                    Sleep(500);
+                    continue;
+                }
+
+                SERVICE_STATUS report = {};
+                if (ControlService(svc_, SERVICE_CONTROL_STOP, &report))
+                {
+                    stop_taken = true;
+                }
+                else
+                {
+                    // Refused: the state is read again, it may have changed since.
+                    if (!QueryStatus(status))
+                        return false;
+                    if (status.dwCurrentState == SERVICE_STOPPED)
+                    {
+                        WaitForProcessExit(deadline);
+                        return true;
+                    }
+                    // A stop under way, not this one's.
+                    stop_taken = status.dwCurrentState == SERVICE_STOP_PENDING;
+                    // Still starting: asked again. Refused for good by anything else (paused, for one).
+                    if (!stop_taken && status.dwCurrentState != SERVICE_START_PENDING)
+                        return false;
+                }
+                Sleep(500);
             }
 
-            SERVICE_STATUS_PROCESS status = {};
-            if (!QueryStatus(status))
-                return false;
             const ULONGLONG more = GetTickCount64() + kExtraStopWaitMs;
 
-            // A graceful stop in progress (the collector drains its queue) gets more time, not a kill.
+            // A graceful stop in progress (the collector drains its queue) gets more time, not an end.
             if (status.dwCurrentState == SERVICE_STOP_PENDING)
             {
                 if (!WaitForState(SERVICE_STOPPED, more))
@@ -209,76 +182,106 @@ namespace
                 return true;
             }
 
-            // A binary hung in START_PENDING refuses the stop control. It failed the health gate,
-            // so end its process; the SCM then reports the service stopped.
-            if (status.dwCurrentState != SERVICE_START_PENDING || process_ == nullptr ||
-                !TerminateProcess(process_, ERROR_SERVICE_REQUEST_TIMEOUT))
+            // A binary hung in START_PENDING cannot take the stop. It failed the health gate, so its
+            // process is ended; the SCM then reports the service stopped. One that cannot be ended —
+            // its process could not be opened for that, or refuses it — is said and left running:
+            // not a rollback.
+            if (status.dwCurrentState != SERVICE_START_PENDING)
                 return false;
+            if (terminate_ == nullptr)
+            {
+                SayCannotEnd(terminate_error_);
+                return false;
+            }
+            SetLastError(ERROR_SUCCESS);
+            if (!TerminateProcess(terminate_, ERROR_SERVICE_REQUEST_TIMEOUT))
+            {
+                SayCannotEnd(GetLastError());
+                return false;
+            }
             if (!WaitForState(SERVICE_STOPPED, more))
                 return false;
             WaitForProcessExit(more);
             return true;
         }
 
+        DWORD TryStart() override
+        {
+            if (StartServiceW(svc_, 0, nullptr))
+                return ERROR_SUCCESS;
+            return GetLastError();
+        }
+
+        bool WaitUntilRunning(unsigned timeout_ms) override
+        {
+            return WaitForState(SERVICE_RUNNING, GetTickCount64() + timeout_ms);
+        }
+
         hsm::agent::ServiceBinaryMatch RunsExe(const std::wstring& exe_path) override
         {
             using hsm::agent::ServiceBinaryMatch;
 
-            // The service's configured command line, e.g. "\"C:\\...\\hsm-agent.exe\"". The size can
-            // change between the two calls (a reconfiguration), so retry on a short buffer.
-            std::vector<BYTE> buffer;
-            QUERY_SERVICE_CONFIGW* config = nullptr;
-            for (int attempt = 0; attempt < 3 && config == nullptr; ++attempt)
-            {
-                DWORD needed = 0;
-                if (!QueryServiceConfigW(svc_, buffer.empty() ? nullptr : reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data()),
-                                         static_cast<DWORD>(buffer.size()), &needed))
-                {
-                    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed == 0)
-                        return ServiceBinaryMatch::Unknown;
-                    buffer.assign(needed, 0);
-                    continue;
-                }
-                config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
-            }
-            if (config == nullptr || config->lpBinaryPathName == nullptr)
+            hsm::agent::ServiceRegistration registration;
+            if (hsm::agent::ReadServiceRegistration(svc_, registration) != ERROR_SUCCESS || registration.binary_path.empty())
                 return ServiceBinaryMatch::Unknown;
 
-            // An ImagePath may be REG_EXPAND_SZ ("%ProgramFiles%\..."), so expand it before opening.
-            const std::wstring configured = hsm::agent::ServiceCommandExePath(config->lpBinaryPathName);
-            const DWORD expanded_len = ExpandEnvironmentStringsW(configured.c_str(), nullptr, 0);
-            if (expanded_len == 0)
-                return ServiceBinaryMatch::Unknown;
-            std::wstring expanded(expanded_len, L'\0');
-            ExpandEnvironmentStringsW(configured.c_str(), expanded.data(), expanded_len);
-            expanded.resize(expanded_len - 1);
-
-            if (!Exists(expanded) || !Exists(exe_path))
-                return ServiceBinaryMatch::Unknown;
-            return hsm::agent::SameFile(expanded, exe_path) ? ServiceBinaryMatch::Same : ServiceBinaryMatch::Different;
+            // The registration is taken as the SCM holds it: an ImagePath that is REG_EXPAND_SZ in
+            // the registry is expanded by the time QueryServiceConfig returns it (sc qc prints
+            // AarSvc's %SystemRoot% path expanded), so it is not expanded a second time.
+            return hsm::agent::ServiceBinaryIs(registration.binary_path, exe_path) ? ServiceBinaryMatch::Same : ServiceBinaryMatch::Different;
         }
 
     private:
-        // Query the status and keep a handle to the process that runs the service.
+        // The status of the service, and two handles to the process that runs it, each with the one
+        // right its use needs: to wait for it (`SYNCHRONIZE`) and to end it (`PROCESS_TERMINATE`).
+        // This runs as the administrator who ran --update, not as the SYSTEM the service runs as,
+        // so each is asked for as this token can get it (OpenServiceProcess); what is not granted is
+        // remembered with its error, and said where the wait or the end is skipped. A process that
+        // is this one's is never taken for it.
         bool QueryStatus(SERVICE_STATUS_PROCESS& status)
         {
-            if (svc_ == nullptr)
-                return false;
             DWORD needed = 0;
             if (!QueryServiceStatusEx(svc_, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&status), sizeof(status), &needed))
                 return false;
             if (status.dwProcessId != 0 && status.dwProcessId != process_id_ && status.dwProcessId != GetCurrentProcessId())
             {
-                if (process_ != nullptr)
-                    CloseHandle(process_);
-                process_ = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, status.dwProcessId);
+                CloseProcesses();
+                wait_ = hsm::agent::OpenServiceProcess(status.dwProcessId, SYNCHRONIZE, wait_error_);
+                terminate_ = hsm::agent::OpenServiceProcess(status.dwProcessId, PROCESS_TERMINATE, terminate_error_);
                 process_id_ = status.dwProcessId;
+                // Gone by the time it is asked for: nothing to wait for or to end, and nothing wrong.
+                if (wait_error_ == ERROR_INVALID_PARAMETER)
+                    wait_error_ = 0;
+                if (terminate_error_ == ERROR_INVALID_PARAMETER)
+                    terminate_error_ = 0;
             }
             return true;
         }
 
+        void CloseProcesses()
+        {
+            if (wait_ != nullptr)
+                CloseHandle(wait_);
+            if (terminate_ != nullptr)
+                CloseHandle(terminate_);
+            wait_ = terminate_ = nullptr;
+            wait_error_ = terminate_error_ = 0;
+        }
+
+        // Said once, with its error: a process that could not be ended goes on running, and what
+        // the update makes of that is not a rollback. Nothing is said of error 0, a process that is
+        // gone: there is nothing to end.
+        void SayCannotEnd(DWORD error)
+        {
+            if (error == ERROR_SUCCESS || cannot_end_said_)
+                return;
+            cannot_end_said_ = true;
+            if (log_)
+                log_(true, "update: cannot end the HSMAgent service's process, still hung in its start (error " + std::to_string(error) + ")");
+        }
+
         // Polls until `target` or the deadline. Waiting for RUNNING ends early (false) when the
-        // service stopped instead.
+        // service stopped instead: there is nothing to wait for.
         bool WaitForState(DWORD target, ULONGLONG deadline)
         {
             while (true)
@@ -296,29 +299,44 @@ namespace
             }
         }
 
-        // Best effort: a process that outlives the deadline is not waited for further; a start that
-        // then collides with it fails the health gate and is retried by the rollback.
+        // Waits, at most until the deadline, for the process that ran the service to exit. One that
+        // outlives the deadline is not waited for further: the next start then collides with it and
+        // fails its gate, which the update deals with. The same is risked when the process could not
+        // be opened to wait for: said then, once, since the update goes on.
         void WaitForProcessExit(ULONGLONG deadline)
         {
-            if (process_ == nullptr)
+            if (wait_ == nullptr)
+            {
+                if (wait_error_ != 0 && !no_wait_said_)
+                {
+                    no_wait_said_ = true;
+                    if (log_)
+                        log_(false, "update: cannot wait for the HSMAgent service's process to exit (error " + std::to_string(wait_error_) +
+                                        "): the service is not waited for beyond its STOPPED, and a start that finds the process"
+                                        " still there fails its health gate (the update is rolled back then)");
+                }
                 return;
+            }
             const ULONGLONG now = GetTickCount64();
             const DWORD left = now < deadline ? static_cast<DWORD>(deadline - now) : 0;
-            if (WaitForSingleObject(process_, left) == WAIT_OBJECT_0)
+            if (WaitForSingleObject(wait_, left) == WAIT_OBJECT_0)
             {
-                CloseHandle(process_);
-                process_ = nullptr;
+                CloseProcesses();
                 process_id_ = 0; // the id may be reused by the next service process
             }
         }
 
-        static constexpr DWORD kExtraStopWaitMs = 30000; // after the regular stop timeout
+        static constexpr DWORD kExtraStopWaitMs = 30000; // after the stop's own time is up
 
-        SC_HANDLE scm_ = nullptr;
         SC_HANDLE svc_ = nullptr;
-        HANDLE process_ = nullptr;
+        hsm::agent::ApplyLogFn log_;
+        HANDLE wait_ = nullptr;      // SYNCHRONIZE: to wait for the process to exit
+        DWORD wait_error_ = 0;       // why there is none, while there is a process to wait for
+        HANDLE terminate_ = nullptr; // PROCESS_TERMINATE: to end a process hung in its start
+        DWORD terminate_error_ = 0;  // why there is none
         DWORD process_id_ = 0;
-        DWORD open_error_ = 0;
+        bool no_wait_said_ = false;
+        bool cannot_end_said_ = false;
     };
 } // namespace
 
@@ -326,240 +344,460 @@ namespace hsm::agent
 {
     namespace
     {
-        constexpr unsigned kStopTimeoutMs = 60000;
+        constexpr unsigned kStopTimeoutMs = 60000;   // the stop before the swap, and the one after the gate
         constexpr unsigned kHealthGateMs = 30000;
-        constexpr unsigned kRollbackStopMs = 15000;
-        constexpr int kStartAttempts = 3;
+        constexpr unsigned kRollbackStopMs = 15000;  // the stop of a version that failed the gate
+        constexpr int kStartAttempts = 3;            // for the previous version, after a rollback
 
-        bool FileId(const std::wstring& path, BY_HANDLE_FILE_INFORMATION& info)
+        enum class StartOutcome
         {
-            HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-            if (file == INVALID_HANDLE_VALUE)
+            Started,     // by this process, and running
+            NotStarted,  // StartService failed (`error` says how): nothing runs, or a process it started still hangs in its start
+            NotRunning,  // started by this process, and not running at the end of the gate
+            WouldNotStop // started by something else, and it would not stop: it runs on
+        };
+
+        // Start the service and see it RUNNING, from a start of this process. One that is already
+        // running was started by something else since the service was last seen stopped — a restart
+        // helper that a directive spawned, the SCM's recovery — on whichever binary was in place at
+        // that moment, which need not be the one in place now: it is stopped and started once more,
+        // so that what reaches the gate is known to be the binary in place.
+        //
+        // A start that fails, or a version that does not reach RUNNING within the gate, gets another
+        // try while there is one: what was started is stopped first, so that every try starts from a
+        // stopped service. What was started on the last try is not stopped: it is left as it is, and
+        // the caller says what the service is doing then. `error` is the error of the start that
+        // failed; for a version that did not reach RUNNING it is ERROR_SERVICE_REQUEST_TIMEOUT.
+        StartOutcome StartOnTheBinaryInPlace(ServiceControl& service, int attempts, DWORD& error, const std::function<void(const std::string&)>& info)
+        {
+            for (int attempt = 1;; ++attempt)
+            {
+                const bool last = attempt == attempts;
+                error = service.TryStart();
+                if (error == ERROR_SERVICE_ALREADY_RUNNING)
+                {
+                    info("update: the HSMAgent service was started again by something else in the meantime: stopping and starting it once more,"
+                         " on the binary in place");
+                    error = ERROR_SUCCESS;
+                    if (!service.Stop(kStopTimeoutMs))
+                        return StartOutcome::WouldNotStop;
+                    error = service.TryStart();
+                }
+                if (error != ERROR_SUCCESS)
+                {
+                    if (last)
+                        return StartOutcome::NotStarted;
+                    continue;
+                }
+
+                // Said before the wait, as it happens: the Event Log is the trail of the update.
+                info("update: health gate: waiting up to 30 s for the service to reach RUNNING");
+                if (service.WaitUntilRunning(kHealthGateMs))
+                    return StartOutcome::Started;
+
+                // Started, and not running: it stopped, or is still starting at the end of the gate.
+                error = ERROR_SERVICE_REQUEST_TIMEOUT;
+                if (last)
+                    return StartOutcome::NotRunning;
+                if (!service.Stop(kRollbackStopMs))
+                    return StartOutcome::WouldNotStop;
+            }
+        }
+
+        // Wait until the service status matches `target_state` or timeout_ms elapses.
+        // Uses GetTickCount64() to avoid the 32-bit wrap every ~49 days.
+        bool WaitForServiceState(SC_HANDLE svc, DWORD target_state, DWORD timeout_ms)
+        {
+            const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+            while (true)
+            {
+                SERVICE_STATUS status = {};
+                if (!QueryServiceStatus(svc, &status))
+                    return false;
+                if (status.dwCurrentState == target_state)
+                    return true;
+                if (GetTickCount64() >= deadline)
+                    return false;
+                Sleep(500);
+            }
+        }
+
+        // The new binary back to hsm-agent.new.exe, the previous one back as hsm-agent.exe, and the
+        // failed one removed: it is not what the service is registered with any more, and a later
+        // update stages its own under that name. False when there was no previous binary to put back:
+        // the new one then stays where it is — a version that did not pass the gate is still what the
+        // service is registered with. `failed_removed` says whether the failed binary could be
+        // removed; one that could not (it still runs) stays as hsm-agent.new.exe until the next
+        // start of the service.
+        bool PutPreviousBack(const UpdateFiles& files, bool& failed_removed)
+        {
+            failed_removed = false;
+            // Nothing is moved until the previous binary is known to be there.
+            if (!IsFile(files.old_exe))
                 return false;
-            const bool ok = GetFileInformationByHandle(file, &info) != FALSE;
-            CloseHandle(file);
-            return ok;
+
+            MoveFileExW(files.exe.c_str(), files.new_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+            if (!MoveFileExW(files.old_exe.c_str(), files.exe.c_str(), MOVEFILE_REPLACE_EXISTING))
+            {
+                // The new binary was moved out of the way: it goes back, so that there is one.
+                MoveFileExW(files.new_exe.c_str(), files.exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+                return false;
+            }
+
+            failed_removed = DeleteFileW(files.new_exe.c_str()) != FALSE;
+            return true;
+        }
+
+        // What the machine is left like when the previous version did not come up on the last try.
+        // What was started then is not stopped (StartOnTheBinaryInPlace): it is the version the
+        // administrator had, and it may still come up. The service is read once more for this, and
+        // "stopped" is said only of one that is: a message that has an operator start a service that
+        // is still starting ends in "already running".
+        std::string HowTheServiceWasLeft(DWORD state)
+        {
+            switch (state)
+            {
+            case SERVICE_STOPPED:
+                return "it is stopped, start it by hand (sc start HSMAgent)";
+            case SERVICE_START_PENDING:
+                return "it is still starting, and may come up by itself: look at it (sc query HSMAgent), and start it by hand"
+                       " (sc start HSMAgent) if it ends stopped";
+            case SERVICE_STOP_PENDING:
+                return "it is still stopping: start it by hand (sc start HSMAgent) once it has stopped";
+            case SERVICE_RUNNING:
+                return "it is running, later than its gate: look at it (sc query HSMAgent)";
+            default:
+                return "its state is another, or could not be read (sc query HSMAgent): start it by hand (sc start HSMAgent) if it is stopped";
+            }
         }
     } // namespace
 
-    std::wstring ServiceCommandExePath(const std::wstring& command)
+    // The size of the registration is asked for first: a call with no buffer fails with
+    // ERROR_INSUFFICIENT_BUFFER by design, and that call is not a failure. The registration can grow
+    // between two calls (the service is reconfigured meanwhile), so a buffer that turns out too short
+    // is asked for again.
+    DWORD ReadServiceRegistration(SC_HANDLE service, ServiceRegistration& registration)
     {
-        std::size_t begin = 0;
-        while (begin < command.size() && std::iswspace(command[begin]))
-            ++begin;
-        if (begin == command.size())
-            return {};
-
-        if (command[begin] == L'"')
+        std::vector<BYTE> buffer;
+        for (int attempt = 0; attempt < 3; ++attempt)
         {
-            const std::size_t end = command.find(L'"', begin + 1);
-            return end == std::wstring::npos ? std::wstring{} : command.substr(begin + 1, end - begin - 1);
-        }
-
-        // Unquoted: everything up to and including the first ".exe" that ends a word (the path may
-        // contain spaces, and a folder may be named "x.exec").
-        std::wstring lower = command.substr(begin);
-        for (auto& c : lower)
-            c = static_cast<wchar_t>(std::towlower(c));
-        for (std::size_t exe = lower.find(L".exe"); exe != std::wstring::npos; exe = lower.find(L".exe", exe + 1))
-        {
-            const std::size_t after = exe + 4;
-            if (after == lower.size() || std::iswspace(lower[after]))
-                return command.substr(begin, after);
-        }
-        const std::size_t space = command.find(L' ', begin);
-        return command.substr(begin, space == std::wstring::npos ? std::wstring::npos : space - begin);
-    }
-
-    bool SameFile(const std::wstring& a, const std::wstring& b)
-    {
-        if (a.empty() || b.empty())
-            return false;
-        BY_HANDLE_FILE_INFORMATION ia = {}, ib = {};
-        if (!FileId(a, ia) || !FileId(b, ib))
-            return false;
-        return ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber && ia.nFileIndexHigh == ib.nFileIndexHigh &&
-               ia.nFileIndexLow == ib.nFileIndexLow;
-    }
-
-    int ApplyStagedUpdate(const UpdateFiles& files, ServiceControl& service, const std::filesystem::path& state_path,
-                          const ApplyLogFn& log)
-    {
-        const auto info = [&log](const std::string& m) { if (log) log(false, m); };
-        const auto error = [&log](const std::string& m) { if (log) log(true, m); };
-
-        // The service must end up running, whatever failed. Start() is a no-op success when it still
-        // runs; each attempt waits for RUNNING, so a start that collides with an exiting process
-        // gets another chance.
-        const auto start_again = [&](const char* running = "the previous version") {
-            for (int attempt = 1; attempt <= kStartAttempts; ++attempt)
+            DWORD needed = 0;
+            if (QueryServiceConfigW(service, buffer.empty() ? nullptr : reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data()),
+                                    static_cast<DWORD>(buffer.size()), &needed))
             {
-                if (service.Start() && service.WaitUntilRunning(kHealthGateMs))
+                const auto* config = reinterpret_cast<const QUERY_SERVICE_CONFIGW*>(buffer.data());
+                registration.binary_path = config->lpBinaryPathName == nullptr ? std::wstring() : config->lpBinaryPathName;
+                registration.start_type = config->dwStartType;
+                return ERROR_SUCCESS;
+            }
+
+            // Too small: the size is known now, and the registration is read into a buffer of it.
+            const DWORD code = GetLastError();
+            if (code != ERROR_INSUFFICIENT_BUFFER || needed == 0)
+                return code;
+            buffer.assign(needed, 0);
+        }
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+
+    ScopedPrivilege::ScopedPrivilege(const wchar_t* name)
+    {
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token_))
+        {
+            error_ = GetLastError();
+            return;
+        }
+        TOKEN_PRIVILEGES asked = {};
+        asked.PrivilegeCount = 1;
+        asked.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (!LookupPrivilegeValueW(nullptr, name, &asked.Privileges[0].Luid))
+        {
+            error_ = GetLastError();
+            return;
+        }
+
+        // The state before goes into a buffer that holds every privilege of the token. The first
+        // call has no buffer on purpose: it fails, and tells the size.
+        DWORD size = 0;
+        GetTokenInformation(token_, TokenPrivileges, nullptr, 0, &size);
+        before_.assign(size > sizeof(TOKEN_PRIVILEGES) ? size : sizeof(TOKEN_PRIVILEGES), 0);
+
+        SetLastError(ERROR_SUCCESS);
+        DWORD returned = 0;
+        if (!AdjustTokenPrivileges(token_, FALSE, &asked, static_cast<DWORD>(before_.size()),
+                                   reinterpret_cast<TOKEN_PRIVILEGES*>(before_.data()), &returned))
+        {
+            error_ = GetLastError();
+            before_.clear();
+            return;
+        }
+        // The call answers success for a privilege the token does not hold too: the error says.
+        error_ = GetLastError();
+        if (error_ != ERROR_SUCCESS)
+            before_.clear();
+    }
+
+    ScopedPrivilege::~ScopedPrivilege()
+    {
+        if (!before_.empty())
+            AdjustTokenPrivileges(token_, FALSE, reinterpret_cast<TOKEN_PRIVILEGES*>(before_.data()), 0, nullptr, nullptr);
+        if (token_ != nullptr)
+            CloseHandle(token_);
+    }
+
+    HANDLE OpenServiceProcess(DWORD process_id, DWORD access, DWORD& error)
+    {
+        error = ERROR_SUCCESS;
+        HANDLE process = OpenProcess(access, FALSE, process_id);
+        if (process != nullptr)
+            return process;
+        error = GetLastError();
+        if (error != ERROR_ACCESS_DENIED)
+            return nullptr;
+
+        // Refused for access: once more with the privilege switched on, for this call alone.
+        const ScopedPrivilege debug(L"SeDebugPrivilege");
+        if (!debug.enabled())
+            return nullptr;
+        process = OpenProcess(access, FALSE, process_id);
+        if (process == nullptr)
+            error = GetLastError();
+        return process;
+    }
+
+    std::unique_ptr<ServiceControl> ScmServiceControlFor(SC_HANDLE service, const ApplyLogFn& log)
+    {
+        return std::make_unique<ScmServiceControl>(service, log);
+    }
+
+    int ApplyStagedUpdate(const UpdateFiles& files, ServiceControl& service, const UpdateVersions& versions, const ApplyHooks& hooks)
+    {
+        const auto info = [&hooks](const std::string& message) {
+            if (hooks.log)
+                hooks.log(false, message);
+        };
+        const auto error = [&hooks](const std::string& message) {
+            if (hooks.log)
+                hooks.log(true, message);
+        };
+
+        // The staged file is of no use once the update is given up before the swap. It is let go of
+        // first: held without sharing, it could not be deleted.
+        const auto discard_staged = [&hooks, &files] {
+            if (hooks.release_staged)
+                hooks.release_staged();
+            DeleteFileW(files.new_exe.c_str());
+        };
+
+        // A service that would not stop, so that nothing can be started on the binary in place.
+        // The previous binary goes back for its next start, and nothing is started now. Exit code
+        // 1, not a rollback: whatever runs goes on running until someone stops it.
+        const auto left_running = [&](const std::string& why) {
+            bool failed_removed = false;
+            const bool back = PutPreviousBack(files, failed_removed);
+            error("update: " + why + "; " +
+                  std::string(back ? "the previous binary is back as hsm-agent.exe and runs at the next start of the service"
+                                  : "the new binary is left as hsm-agent.exe, there was no previous one to put back") +
+                  std::string(back && !failed_removed ? "; the failed binary stays as hsm-agent.new.exe until then" : "") +
+                  ": stop the service (sc stop HSMAgent) or restart the machine, then start it");
+            return 1;
+        };
+
+        // The service is stopped. The new binary back to hsm-agent.new.exe, the previous one back as
+        // hsm-agent.exe and, when it was running before the update, started again — by this process.
+        // Exit code 2, apart from 1: what failed is the new version, not the machine. It is 1 when
+        // the previous version does not run in the end: 2 promises an orchestrator that the machine
+        // is as it was.
+        const auto rolled_back = [&](bool was_running) {
+            bool failed_removed = false;
+            if (!PutPreviousBack(files, failed_removed))
+            {
+                error("update: rollback: hsm-agent.old.exe is gone or could not be put back as hsm-agent.exe; the new binary is left as"
+                      " hsm-agent.exe; run the install script of the previous release to go back to it");
+                return 1;
+            }
+            if (!failed_removed)
+                error("update: the failed binary could not be removed: it stays as hsm-agent.new.exe until the next start of the service");
+
+            if (was_running)
+            {
+                DWORD start_error = ERROR_SUCCESS;
+                const StartOutcome start = StartOnTheBinaryInPlace(service, kStartAttempts, start_error, info);
+                if (start == StartOutcome::WouldNotStop)
                 {
-                    info(std::string("HSMAgent is running on ") + running);
-                    return;
+                    error("update: rollback: the previous binary is back as hsm-agent.exe, but the HSMAgent service would not stop for its"
+                          " start on it: stop it (sc stop HSMAgent), then start it");
+                    return 1;
+                }
+                if (start != StartOutcome::Started)
+                {
+                    // What was started on the last try is not stopped: it may still come up.
+                    error("update: rollback: the previous binary is back as hsm-agent.exe, but the HSMAgent service did not come up on it"
+                          " (error " + std::to_string(start_error) + "): " + HowTheServiceWasLeft(service.State()));
+                    return 1;
                 }
             }
-            error("HSMAgent could not be started again after a failed update; start it by hand (Start-Service HSMAgent)");
+
+            error("update: rolled back to " + versions.previous);
+            return kUpdateRolledBackExitCode;
         };
+
+        // --- Nothing to apply, or the service is not the one the swap reaches -------------------
 
         if (files.exe.empty())
         {
-            error("cannot resolve the install directory of hsm-agent.exe; no update applied");
-            service.WaitUntilStopped(kStopTimeoutMs);
-            start_again();
+            error("update: cannot resolve the install directory of hsm-agent.exe; nothing is changed");
             return 1;
         }
-
-        // A copy of the exe run from another folder (a --console run, say) was not stopped for this
-        // update, and the service it would restart is not the one it swapped: leave the service alone.
-        ServiceBinaryMatch match = service.RunsExe(files.exe);
-        if (match == ServiceBinaryMatch::Different)
+        if (!IsFile(files.new_exe))
         {
-            error("the HSMAgent service does not run " + Narrow(files.exe) + "; no update applied, the service is left as it is");
-            DeleteFileW(files.new_exe.c_str());
+            error("update: nothing is staged as " + Narrow(files.new_exe) + "; nothing is changed");
+            discard_staged();
             return 1;
         }
 
-        info("waiting for HSMAgent to stop (up to 60 s)...");
-        if (!service.WaitUntilStopped(kStopTimeoutMs))
-        {
-            error("HSMAgent did not stop within 60 s; update abandoned");
-            DeleteFileW(files.new_exe.c_str());
-            start_again();
-            return 1;
-        }
-        info("HSMAgent stopped");
-
-        if (!Exists(files.new_exe))
-        {
-            error("nothing staged to apply (" + Narrow(files.new_exe) + " not found); starting HSMAgent again");
-            start_again();
-            return 1;
-        }
-
-        // Swap only the binary the service runs. The first check could not tell (a transient SCM or
-        // file error): ask again now; still no answer means no swap, and the stopped service is
-        // started again.
-        if (match == ServiceBinaryMatch::Unknown)
-            match = service.RunsExe(files.exe);
+        const ServiceBinaryMatch match = service.RunsExe(files.exe);
         if (match != ServiceBinaryMatch::Same)
         {
-            error("cannot confirm that the HSMAgent service runs " + Narrow(files.exe) + "; no update applied");
-            DeleteFileW(files.new_exe.c_str());
-            start_again();
+            // A service registered with another binary (a manual install from another folder, a
+            // copy run from a downloaded bundle) would go on running that one, and the health gate
+            // would pass on it: the update would be reported a success that never reached the service.
+            error(match == ServiceBinaryMatch::Different
+                      ? "update: the HSMAgent service is registered with another binary than " + Narrow(files.exe) +
+                            ", the one --update replaces; nothing is changed. Run the install script of a downloaded bundle instead"
+                      : "update: cannot tell whether the HSMAgent service is registered with " + Narrow(files.exe) + "; nothing is changed");
+            discard_staged();
             return 1;
         }
 
-        // Remove any stale .old.exe first.
-        DeleteFileW(files.old_exe.c_str());
+        // --- Stop the service ------------------------------------------------------------------
+        // A service that was running must be running again if the swap fails; one that was
+        // stopped stays stopped. Which it was is read here, once: a state that cannot be read is
+        // not taken for "running" (State() answers 0 then), which would have a service that was
+        // stopped started by the rollback, and left running after the gate.
+        const DWORD state_before = service.State();
+        if (state_before == 0)
+        {
+            error("update: cannot read the state of the HSMAgent service; nothing is changed");
+            discard_staged();
+            return 1;
+        }
+        const bool was_running = state_before != SERVICE_STOPPED;
 
+        if (was_running)
+            info("update: stopping the HSMAgent service (up to 60 s)");
+        if (!service.Stop(kStopTimeoutMs))
+        {
+            // Left as it is: a service that is still stopping cannot be started, and the staged
+            // binary is of no use without the swap.
+            error("update: cannot stop the HSMAgent service (it did not stop in time, or refused the stop); nothing is changed");
+            discard_staged();
+            return 1;
+        }
+
+        if (was_running)
+            info("update: the HSMAgent service is stopped");
+
+        // A failure between the stop and the swap. The old binary is where it was, so the old
+        // version runs again if it was running: an update that changed nothing must not leave the
+        // agent down.
+        const auto interrupted = [&]() {
+            if (!was_running)
+                return 1;
+            const DWORD code = service.TryStart();
+            if (code != ERROR_SUCCESS && code != ERROR_SERVICE_ALREADY_RUNNING)
+                error("update: the HSMAgent service could not be started again (error " + std::to_string(code) + "): it is stopped, start it");
+            return 1;
+        };
+
+        // --- The rename dance -------------------------------------------------------------------
+        // Rename, never delete: this process is the installed binary itself, which Windows lets
+        // be renamed but not removed while it runs. The staged file is let go of here, no sooner:
+        // the service is stopped, so nothing starts to delete it as a leftover, and the rename
+        // needs it closed.
+        if (hooks.release_staged)
+            hooks.release_staged();
+        DeleteFileW(files.old_exe.c_str()); // a stale .old of an earlier update
         if (!Move(files.exe, files.old_exe))
         {
-            error("cannot rename " + Narrow(files.exe) + " to hsm-agent.old.exe (error " + LastError() + "); update abandoned");
+            error("update: cannot rename hsm-agent.exe to hsm-agent.old.exe (error " + LastError() + "); nothing is changed");
             DeleteFileW(files.new_exe.c_str());
-            start_again();
-            return 1;
+            return interrupted();
         }
 
         if (!Move(files.new_exe, files.exe))
         {
-            error("cannot rename hsm-agent.new.exe to " + Narrow(files.exe) + " (error " + LastError() + "); rolling back");
-            if (!Move(files.old_exe, files.exe))
-                error("rollback: cannot restore " + Narrow(files.exe) + " (error " + LastError() + ")");
+            const std::string code = LastError();
+            // Try to restore the old binary.
+            const bool restored = Move(files.old_exe, files.exe);
+            error("update: cannot rename hsm-agent.new.exe to hsm-agent.exe (error " + code + ")" +
+                  std::string(restored ? "; the previous binary is back in place"
+                                       : "; the previous binary could not be put back either: hsm-agent.exe is missing,"
+                                         " rename hsm-agent.old.exe to hsm-agent.exe or run the install script again"));
+            if (!restored)
+                return 1; // nothing to start: both files stay where they are for the manual repair
+
             DeleteFileW(files.new_exe.c_str());
-            start_again();
-            return 1;
+            return interrupted();
         }
 
-        info("binary swap complete in " + Narrow(files.dir));
+        info("update: binary swapped");
 
-        info("health gate: waiting 30 s for HSMAgent to reach RUNNING...");
-        if (!service.Start() || !service.WaitUntilRunning(kHealthGateMs))
+        // --- Start, and the health gate ----------------------------------------------------------
+        // Only a start of this own goes through the gate (StartOnTheBinaryInPlace, which waits and
+        // says so): what reaches RUNNING is then known to be the new binary.
+        DWORD start_error = ERROR_SUCCESS;
+        const StartOutcome start = StartOnTheBinaryInPlace(service, 1, start_error, info);
+        if (start == StartOutcome::WouldNotStop)
+            return left_running("the HSMAgent service, started again by something else during the swap, would not stop within 60 s");
+
+        if (start != StartOutcome::Started)
         {
-            error("new version did not reach RUNNING within 30 s; rolling back");
-            const bool stopped = service.Stop(kRollbackStopMs);
+            // Stop whatever the new version is doing, so that its binary can go back. One that is
+            // not stopped then is left running: that is not a rollback.
+            error(start == StartOutcome::NotRunning
+                      ? "update: version " + versions.offered + " did not reach RUNNING within 30 s"
+                      : "update: the HSMAgent service does not start with version " + versions.offered +
+                            " (error " + std::to_string(start_error) + ")");
+            if (!service.Stop(kRollbackStopMs))
+                return left_running("the new version is not stopped 15 s after the health gate failed and may still be running");
 
-            // Move the new binary out of the way first: a mapped image can be renamed while an exiting
-            // (or, below, still running) process holds it, but not replaced.
-            const bool moved_out = Move(files.exe, files.new_exe);
-            bool restored = true;
-            if (!Move(files.old_exe, files.exe))
-            {
-                restored = false;
-                error("rollback: cannot restore " + Narrow(files.exe) + " (error " + LastError() + ")");
-                if (moved_out)
-                    Move(files.new_exe, files.exe); // some binary is better than none
-            }
-            const bool deleted = !Exists(files.new_exe) || DeleteFileW(files.new_exe.c_str()) != FALSE;
-
-            if (!stopped)
-            {
-                // A start now would be a no-op on the new process and claim the old version runs.
-                error("the new version could not be stopped and is still running; the previous binary is back in "
-                      "place and runs from the next service start (Restart-Service HSMAgent)" +
-                      std::string(deleted ? "" : "; the failed binary stays as hsm-agent.new.exe until then, and "
-                                                 "staging a later update fails while it is in use"));
-                return 1;
-            }
-            if (!deleted)
-                error("could not delete the failed binary " + Narrow(files.new_exe) + " (error " + LastError() + ")");
-            start_again(restored ? "the previous version" : "the new version, as the previous binary could not be restored");
-            return 1;
+            return rolled_back(was_running);
         }
 
-        if (!ClearUpdateAttemptRecord(state_path))
-            error("could not remove the update attempt record " + state_path.u8string());
-        info("HSMAgent running with new version; update successful");
+        if (was_running)
+        {
+            info("update: version " + versions.offered + " is running (the previous one was " + versions.previous + ")");
+            return 0;
+        }
+
+        // The gate had to start the service. One that was stopped before the update is stopped
+        // again: the update leaves the machine as its administrator had it.
+        info("update: version " + versions.offered + " passed its health gate (the previous one was " + versions.previous + ")");
+        info("update: the HSMAgent service was stopped before the update: stopping it again");
+        if (!service.Stop(kStopTimeoutMs))
+            error("update: the HSMAgent service, stopped before the update, could not be stopped again: it runs the new version;"
+                  " stop it (sc stop HSMAgent)");
         return 0;
-    }
-
-    int RunApplyUpdate()
-    {
-        // The service is being stopped for this helper, and only this helper can start it again: do
-        // not give up on the first transient SCM error.
-        constexpr int kOpenAttempts = 10;
-        constexpr DWORD kOpenRetryMs = 3000;
-        std::unique_ptr<ScmServiceControl> service;
-        for (int attempt = 1; attempt <= kOpenAttempts; ++attempt)
-        {
-            service = std::make_unique<ScmServiceControl>();
-            if (service->Valid())
-                break;
-            const DWORD err = service->OpenError();
-            if (err == ERROR_SERVICE_DOES_NOT_EXIST || err == ERROR_ACCESS_DENIED)
-            {
-                // Permanent: no service to update, or this account may not control it.
-                LogErr("cannot open the HSMAgent service (error " + std::to_string(err) + "); no update applied");
-                return 1;
-            }
-            if (attempt == kOpenAttempts)
-            {
-                LogErr("cannot open the HSMAgent service (error " + std::to_string(err) + "); no update applied and the "
-                       "service may be stopped: start it by hand (Start-Service HSMAgent)");
-                return 1;
-            }
-            Sleep(kOpenRetryMs);
-        }
-
-        return ApplyStagedUpdate(CurrentUpdateFiles(), *service, UpdateStatePath(),
-                                 [](bool error, const std::string& message) {
-                                     if (error)
-                                         LogErr(message);
-                                     else
-                                         Log(message);
-                                 });
     }
 
     // ---- --restart-service: bounce the service to apply a config change (no binary swap) ----------
 
     int RunRestartService()
     {
+        const auto log = [](const std::string& message) {
+            std::cerr << "hsm-agent: " << message << '\n';
+            Report(EVENTLOG_INFORMATION_TYPE, message);
+        };
+        const auto log_err = [](const std::string& message) {
+            std::cerr << "hsm-agent: " << message << '\n';
+            Report(EVENTLOG_ERROR_TYPE, message);
+        };
+
         SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
         if (!scm)
         {
-            LogErr("restart: cannot open SCM");
+            log_err("restart: cannot open SCM");
             return 1;
         }
 
@@ -567,18 +805,18 @@ namespace hsm::agent
         if (!svc)
         {
             CloseServiceHandle(scm);
-            LogErr("restart: cannot open HSMAgent service");
+            log_err("restart: cannot open HSMAgent service");
             return 1;
         }
 
         // The caller RequestStop()s right after spawning us, so wait for the graceful shutdown to
         // finish before starting a fresh process (which re-reads config.json).
-        Log("restart: waiting for HSMAgent to stop (up to 60 s)...");
+        log("restart: waiting for HSMAgent to stop (up to 60 s)...");
         if (!WaitForServiceState(svc, SERVICE_STOPPED, 60000))
         {
             CloseServiceHandle(svc);
             CloseServiceHandle(scm);
-            LogErr("restart: HSMAgent did not stop within 60 s — leaving it as-is");
+            log_err("restart: HSMAgent did not stop within 60 s — leaving it as-is");
             return 1;
         }
 
@@ -591,12 +829,12 @@ namespace hsm::agent
             {
                 CloseServiceHandle(svc);
                 CloseServiceHandle(scm);
-                LogErr("restart: StartService failed (" + std::to_string(err) + ") — service is stopped");
+                log_err("restart: StartService failed (" + std::to_string(err) + ") — service is stopped");
                 return 1;
             }
         }
 
-        Log("restart: HSMAgent restarted to apply a configuration change");
+        log("restart: HSMAgent restarted to apply a configuration change");
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
         return 0;
@@ -612,8 +850,7 @@ namespace hsm::agent
         STARTUPINFOW si = {};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi = {};
-        if (!CreateProcessW(nullptr, cmd_line.data(), nullptr, nullptr, FALSE,
-                            DETACHED_PROCESS | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        if (!CreateProcessW(nullptr, cmd_line.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
             return false;
 
         CloseHandle(pi.hThread);

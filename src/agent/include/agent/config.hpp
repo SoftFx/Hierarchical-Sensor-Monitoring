@@ -60,13 +60,6 @@ namespace hsm::agent
         // module-sensor product version
         std::string product_version = "1.0.0.0";
 
-        // update.* — agent self-update channel (epic #1174). The agent polls
-        // GET <server>/api/agent/version and self-updates when a newer build is staged there. This is
-        // the only switch (#1812: the server has none); enabled=false opts this machine out. An agent
-        // with allow_untrusted_certificate=true never self-updates (SelfUpdateGateFor).
-        bool update_enabled = true;
-        int update_check_period_hours = 24; ///< poll interval; must be >= 1
-
         /// True once `computer_name` should be replaced by the resolved machine name.
         bool ComputerNameIsAuto() const;
     };

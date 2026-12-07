@@ -17,15 +17,15 @@ using Xunit;
 
 namespace HSMServer.Core.Tests.Controllers
 {
-    // #1812: the server has no switch for agent self-update (the client turns it off with
-    // update.enabled). The version manifest keeps "updateEnabled", always true, because deployed
-    // agents require it; the update-available directive depends only on the staged version; and a
-    // settings file that still carries the retired Agent.AutoUpdateEnabled key loads as before.
-    public sealed class AgentSelfUpdateSwitchTests : IDisposable
+    // #2026 (after #1812): the agent never updates itself, so the server has no switch for it and
+    // sends no update directive. The version manifest is the staged version and its SHA-256, what
+    // hsm-agent.exe --check-update and --update read; and a settings file that still carries the
+    // retired Agent.AutoUpdateEnabled key loads as before.
+    public sealed class AgentManualUpdateServerTests : IDisposable
     {
-        private readonly string _webRoot = Path.Combine(Path.GetTempPath(), $"hsm-agent-switch-{Guid.NewGuid():N}");
+        private readonly string _webRoot = Path.Combine(Path.GetTempPath(), $"hsm-agent-manifest-{Guid.NewGuid():N}");
 
-        public AgentSelfUpdateSwitchTests()
+        public AgentManualUpdateServerTests()
         {
             Directory.CreateDirectory(Path.Combine(_webRoot, "agent"));
             File.WriteAllBytes(Path.Combine(_webRoot, "agent", AgentInstallerBundle.ExeName), [1, 2, 3]);
@@ -36,7 +36,7 @@ namespace HSMServer.Core.Tests.Controllers
 
 
         [Fact]
-        public void VersionManifest_AlwaysSaysUpdateEnabled()
+        public void VersionManifest_IsTheStagedVersionAndItsHash()
         {
             var config = new Mock<IServerConfig>();
             config.Setup(c => c.Agent).Returns(new AgentConfig());
@@ -49,26 +49,19 @@ namespace HSMServer.Core.Tests.Controllers
             var ok = Assert.IsType<OkObjectResult>(controller.GetVersion());
             using var manifest = JsonDocument.Parse(JsonSerializer.Serialize(ok.Value));
 
-            Assert.Equal("9.9.9", manifest.RootElement.GetProperty("version").GetString());
-            Assert.True(manifest.RootElement.GetProperty("updateEnabled").GetBoolean());
+            var root = manifest.RootElement;
+            Assert.Equal("9.9.9", root.GetProperty("version").GetString());
+            // The SHA-256 of the three bytes staged above.
+            Assert.Equal("039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81", root.GetProperty("sha256").GetString());
+            Assert.False(root.TryGetProperty("updateEnabled", out _)); // nothing in the manifest tells an agent to update itself
         }
 
         [Fact]
-        public void UpdateAvailableDirective_NeedsOnlyANewerStagedAgent()
+        public void Directives_NeverOfferAnUpdate()
         {
-            var directives = new AgentDirectives(Environment(), TimeProvider.System);
+            var directives = new AgentDirectives();
 
-            Assert.Equal(["update-available:9.9.9"], directives.For("0.6.0", product: null));
-        }
-
-        [Theory]
-        [InlineData("9.9.9")]
-        [InlineData("10.0.0")]
-        public void UpdateAvailableDirective_NotSentToAnAgentThatIsNotOlder(string agentVersion)
-        {
-            var directives = new AgentDirectives(Environment(), TimeProvider.System);
-
-            Assert.Empty(directives.For(agentVersion, product: null));
+            Assert.DoesNotContain(directives.For("0.6.0", product: null), directive => directive.StartsWith("update-available"));
         }
 
         [Theory]
