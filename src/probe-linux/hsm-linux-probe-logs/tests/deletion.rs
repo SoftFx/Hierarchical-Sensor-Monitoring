@@ -700,25 +700,22 @@ fn links_are_never_deleted() {
 }
 
 /// Field test 2026-12-07 (agent 0.18.0): a source whose last pattern part is a bare `*`
-/// (`/var/log/hsm/*/*/*`) matches every name in its folders, the hidden names of the delete too,
-/// so a delivered file can never be hidden and stays. It stayed silently: the source read `ok`
-/// and nothing said why. Its source now shows `deletion off` with the file and the pattern.
+/// (`/var/log/hsm/*/*/*`) matches every name in its folders, the hidden names of the delete too.
+/// Owner decision 2026-12-07 (ADR-0026 point 12): the delete then uses `.<name>.hsm-deleting`
+/// all the same — Vector knows a file by its fingerprint, so the renamed file is not read again
+/// (`tests/vector_host.rs` pins that on the bundled Vector). Only when all eight hidden names are
+/// taken is the file kept, as an error.
 #[test]
-fn a_pattern_that_matches_every_hidden_name_keeps_the_file_and_says_so() {
+fn a_pattern_that_matches_every_hidden_name_still_deletes_the_file() {
     let mut host = Host::any_user();
     host.config["sources"]["app"]["include"] = json!([format!("{}/*/*", host.root.display())]);
     let file = host.file(&host.app("static.log"), b"static\nlines\n", 2 * DAY);
     host.delivered(&file);
     let report = host.run();
-    let pattern = format!("{}/*/*", host.root.display());
-    assert_eq!(
-        kept(&report, &file),
-        Some(Kept::NoSafeHiddenName {
-            pattern: pattern.clone()
-        }),
-        "{report:#?}"
-    );
-    assert!(file.exists());
+    assert!(deleted(&report, &file), "{report:#?}");
+    assert!(!file.exists());
+    let left: Vec<_> = fs::read_dir(host.root.join("app")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
     assert!(host.journal_entries().is_empty());
     let states = hsm_linux_probe_logs::report::source_states(
         None,
@@ -727,17 +724,33 @@ fn a_pattern_that_matches_every_hidden_name_keeps_the_file_and_says_so() {
         &Survey::default(),
         Some(&report),
     );
-    let state = &states["app"];
-    assert_eq!(
-        state.state,
+    assert_ne!(
+        states["app"].state,
         Some(hsm_linux_probe_logs::status::SourceState::DeletionOff),
-        "{state:?}"
+        "{:?}",
+        states["app"]
     );
-    let detail = state.detail.as_deref().unwrap_or_default();
-    assert!(
-        detail.contains(&file.display().to_string()) && detail.contains(&pattern),
-        "{detail}"
-    );
+
+    // Every hidden name taken: the file is kept, as an error, and no other file is replaced.
+    let full = host.file(&host.app("full.log"), b"full\n", 2 * DAY);
+    host.delivered(&full);
+    let mut taken = vec![".full.log.hsm-deleting".to_string()];
+    taken.extend((1..8).map(|n| format!(".full.log.hsm-deleting-{n}")));
+    for name in &taken {
+        fs::write(host.app(name), name.as_bytes()).unwrap();
+    }
+    let report = host.run();
+    match kept(&report, &full) {
+        Some(Kept::Error { message }) => {
+            assert!(message.contains("every hidden name"), "{message}")
+        }
+        other => panic!("{other:?}: {report:#?}"),
+    }
+    assert!(full.exists());
+    for name in &taken {
+        assert_eq!(fs::read(host.app(name)).unwrap(), name.as_bytes());
+    }
+    assert!(host.journal_entries().is_empty());
 }
 
 #[test]

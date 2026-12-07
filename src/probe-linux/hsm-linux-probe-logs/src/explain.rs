@@ -242,6 +242,18 @@ pub fn render(
             now,
             explanation.restores,
         ));
+        if let Some((_, hidden, pattern)) = explanation
+            .matched_hidden_names
+            .iter()
+            .find(|(matched, _, _)| std::ptr::eq(*matched, *file))
+        {
+            let _ = write!(
+                out,
+                "; its hidden name {hidden} matches the pattern '{pattern}' (no free hidden name \
+                 avoids every pattern): Vector knows the file by its fingerprint, so it does not \
+                 read it again"
+            );
+        }
         out.push('\n');
     }
     let total = explanation.files.len();
@@ -439,10 +451,6 @@ fn hint(
             }
         }
         Kept::OpenForWriting => "a process holds it open for writing (/proc/*/fd)".into(),
-        Kept::NoSafeHiddenName { .. } => "the pattern matches every hidden name a delete could \
-                                          give it, so it is never deleted (end the pattern with \
-                                          *.log)"
-            .into(),
         Kept::ChangedDuringDelete => {
             "it changed since the survey (inode, size or times); the next pass looks again".into()
         }
@@ -508,8 +516,8 @@ mod tests {
         (host, policy)
     }
 
-    /// The field file of 2026-12-07: delivered, quiet, kept for want of a hidden name. The line
-    /// names the exact reason and the pattern, the size, the age and the read position.
+    /// A delivered, quiet file a writer holds open: the line names the exact reason, the size,
+    /// the age and the read position.
     #[test]
     fn a_kept_file_shows_its_exact_reason_and_what_the_rule_saw() {
         let (file, now) = file(5_400, 7292, 42);
@@ -517,9 +525,7 @@ mod tests {
         let (host, policy) = field_policy();
         let line = file_line(
             &file,
-            &Err(Kept::NoSafeHiddenName {
-                pattern: "/var/log/hsm/*/*/*".into(),
-            }),
+            &Err(Kept::OpenForWriting),
             &survey,
             Some(&policy),
             &host,
@@ -530,9 +536,7 @@ mod tests {
             line,
             "file src-root /var/log/hsm/fieldtest/static/static-20261207T002147Z.log: size 7292, \
              unchanged for 5400 s, links 1, checksum 42, read position src-root at 7292: KEEP \
-             NoSafeHiddenName { pattern: \"/var/log/hsm/*/*/*\" }: the pattern matches every \
-             hidden name a delete could give it, so it is never deleted (end the pattern with \
-             *.log)"
+             OpenForWriting: a process holds it open for writing (/proc/*/fd)"
         );
     }
 

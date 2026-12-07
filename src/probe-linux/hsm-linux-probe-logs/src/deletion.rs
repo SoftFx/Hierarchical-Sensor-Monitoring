@@ -23,8 +23,11 @@
 //! The delete itself is made safe against a writer that opens the file meanwhile and against a
 //! folder swapped for a link: the folder is opened beneath its deletion root without following
 //! any link (`crate::folder`), and every step names the file relative to that descriptor. The file
-//! is renamed to a hidden name in the same folder that no source's patterns match (a writer
-//! opening the old path afterwards creates a new file), the writers are scanned again and the
+//! is renamed to a hidden name in the same folder (a writer opening the old path afterwards
+//! creates a new file): one no source's patterns match when there is a free one, otherwise the
+//! first free one all the same (a pattern whose last part is a bare `*` matches them all; Vector
+//! knows a file by its fingerprint, not its name, so it does not read the renamed file again:
+//! ADR-0026 point 12, owner decision 2026-12-07). The writers are then scanned again and the
 //! device, inode, size and change time compared, and only then is it unlinked — or renamed back.
 //! Each hidden name is written to a journal in the state folder before the rename and taken out
 //! after the unlink or the rename back. The deleter loads the journal when it is made, and every
@@ -92,6 +95,9 @@ pub struct Explanation<'s> {
     pub restores: usize,
     /// Why the journal cannot be read (nothing is deleted meanwhile).
     pub journal_problem: Option<String>,
+    /// The files a pass would delete under a hidden name some pattern matches (no free hidden name
+    /// avoids every pattern): the file, that hidden name and the pattern.
+    pub matched_hidden_names: Vec<(&'s SurveyedFile, String, String)>,
 }
 
 /// One hidden name between the rename and the unlink or the rename back.
@@ -385,7 +391,7 @@ impl Deleter {
     /// What [`Deleter::run`] would decide for every surveyed file now, changing nothing: the same
     /// decisions as a pass ([`Deleter::decide`] and [`Deleter::prepare`]: the rule, the line
     /// check, the writer scan, the folder opened beneath its deletion root, the file compared with
-    /// the survey, a hidden name no pattern matches), stopping where a pass would write the
+    /// the survey, a free hidden name, [`chosen_hidden_name`]), stopping where a pass would write the
     /// journal and rename. The journal is read, never put back or written (`hsm-linux-probe-logs
     /// --explain`): what [`Deleter::recover`] would do with each entry comes from the same
     /// [`put_back`] with renames that only look ([`dry_rename`]), and when it would move any, the
@@ -401,6 +407,7 @@ impl Deleter {
         let mut deletable = Vec::new();
         let mut journal = Vec::new();
         let mut restores = 0;
+        let mut matched_hidden_names = Vec::new();
         if !self.journal_unreadable(&mut report, survey) {
             // What `recover` would do, with renames that only look.
             for entry in &self.journal.entries {
@@ -412,8 +419,21 @@ impl Deleter {
             }
             let patterns = hidden_name_guards(sources);
             for (file, verdict) in self.decide(&mut report, sources, policies, survey, now) {
-                match self.prepare(file, &patterns) {
-                    Ok(_) => deletable.push((file, verdict)),
+                let chosen =
+                    self.prepare(file).and_then(|(folder, name)| {
+                        match chosen_hidden_name(&folder, &name, &patterns) {
+                            Ok(Some(chosen)) => Ok(chosen),
+                            Ok(None) => Err(every_hidden_name_taken(file)),
+                            Err(error) => Err(cannot_rename(file, &error)),
+                        }
+                    });
+                match chosen {
+                    Ok((hidden, pattern)) => {
+                        if let Some(pattern) = pattern {
+                            matched_hidden_names.push((file, hidden, pattern));
+                        }
+                        deletable.push((file, verdict));
+                    }
                     Err(kept) => report
                         .kept
                         .push((file.source.clone(), file.path.clone(), kept)),
@@ -446,6 +466,7 @@ impl Deleter {
             journal,
             restores,
             journal_problem: self.journal.unreadable.clone(),
+            matched_hidden_names,
         }
     }
 
@@ -766,10 +787,10 @@ impl Deleter {
     }
 
     /// The last decisions before a rename, which change nothing: the file's folder opened beneath
-    /// its deletion root without following a link, the file still the surveyed one (ctime
-    /// included: the conditions were decided on what the survey saw), and a hidden name no
-    /// pattern matches. Returns the folder and the file's name in it.
-    fn prepare(&self, file: &SurveyedFile, patterns: &[Pattern]) -> Result<(Folder, String), Kept> {
+    /// its deletion root without following a link, and the file still the surveyed one (ctime
+    /// included: the conditions were decided on what the survey saw). Returns the folder and the
+    /// file's name in it.
+    fn prepare(&self, file: &SurveyedFile) -> Result<(Folder, String), Kept> {
         let error = |message: String| Kept::Error { message };
         let root = self
             .policy
@@ -796,9 +817,6 @@ impl Deleter {
         {
             return Err(Kept::ChangedDuringDelete);
         }
-        if let Some(pattern) = hidden_names_matched(&folder.path, name, patterns) {
-            return Err(Kept::NoSafeHiddenName { pattern });
-        }
         Ok((folder, name.to_string()))
     }
 
@@ -811,16 +829,11 @@ impl Deleter {
         sources: &[FileSource],
     ) -> Result<Candidate<'s>, Kept> {
         let error = |message: String| Kept::Error { message };
-        let (folder, name) = self.prepare(file, patterns)?;
+        let (folder, name) = self.prepare(file)?;
         let hidden = match self.hide(&folder, &name, file.id, &file.source, patterns) {
             Ok(Some(hidden)) => hidden,
-            Ok(None) => {
-                return Err(error(format!(
-                    "every hidden name for {} that no pattern matches is taken",
-                    file.path.display()
-                )))
-            }
-            Err(e) => return Err(error(format!("cannot rename {}: {e}", file.path.display()))),
+            Ok(None) => return Err(every_hidden_name_taken(file)),
+            Err(e) => return Err(cannot_rename(file, &e)),
         };
         let mut candidate = Candidate {
             file,
@@ -852,9 +865,9 @@ impl Deleter {
         }
     }
 
-    /// Rename `name` (the file `id`, deleted for `source`) to a hidden name in `folder` that no
-    /// pattern matches and that does not exist; the name goes into the journal first. `Ok(None)`
-    /// when every name tried matches a pattern or exists.
+    /// Rename `name` (the file `id`, deleted for `source`) to a hidden name in `folder` that does
+    /// not exist, one no pattern matches first ([`hidden_names_in_order`]); the name goes into the
+    /// journal first. `Ok(None)` when every hidden name exists.
     fn hide(
         &mut self,
         folder: &Folder,
@@ -863,14 +876,9 @@ impl Deleter {
         source: &str,
         patterns: &[Pattern],
     ) -> io::Result<Option<String>> {
-        for hidden in hidden_names(name) {
-            if matched_by_any(&folder.path.join(&hidden), patterns).is_some() {
+        for (hidden, _) in hidden_names_in_order(&folder.path, name, patterns) {
+            if !hidden_name_free(folder, &hidden)? {
                 continue;
-            }
-            match folder.stat(OsStr::new(&hidden)) {
-                Ok(_) => continue,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
             }
             self.journal.add(JournalEntry {
                 folder: folder.path.clone(),
@@ -1011,9 +1019,9 @@ fn keep_all(report: &mut PassReport, files: &[&SurveyedFile], kept: Kept) {
     }
 }
 
-/// Every source's include patterns, which a hidden name must not match. Matching is tried with
-/// and without a literal separator, so a hidden name is refused when Vector could find it either
-/// way.
+/// Every source's include patterns, which a hidden name should not match. Matching is tried with
+/// and without a literal separator, so a hidden name counts as matched when Vector could find it
+/// either way ([`hidden_names_in_order`]).
 fn hidden_name_guards(sources: &[FileSource]) -> Vec<Pattern> {
     sources
         .iter()
@@ -1045,16 +1053,62 @@ fn hidden_names(name: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// The pattern that matches the first hidden name for `name` in `folder` when every one of them
-/// is matched (a pattern whose last part is a bare `*` matches them all): no hidden name is safe,
-/// so the file cannot be deleted. `None` when some hidden name is free of every pattern.
-fn hidden_names_matched(folder: &Path, name: &str, patterns: &[Pattern]) -> Option<String> {
-    let mut first = None;
-    for hidden in hidden_names(name) {
-        let matched = matched_by_any(&folder.join(&hidden), patterns)?;
-        first.get_or_insert(matched);
+/// The hidden names for `name` in `folder` in the order a delete tries them, each with the
+/// pattern that matches it: those no pattern matches first, then the others (a pattern whose last
+/// part is a bare `*` matches them all). A matched name is used all the same (owner decision
+/// 2026-12-07, ADR-0026 point 12): Vector keeps a file's read position by its fingerprint, not
+/// its name, so it does not read the renamed file again; `tests/vector_host.rs` pins that on the
+/// bundled Vector.
+fn hidden_names_in_order(
+    folder: &Path,
+    name: &str,
+    patterns: &[Pattern],
+) -> Vec<(String, Option<String>)> {
+    let (mut order, matched): (Vec<_>, Vec<_>) = hidden_names(name)
+        .map(|hidden| {
+            let pattern = matched_by_any(&folder.join(&hidden), patterns);
+            (hidden, pattern)
+        })
+        .partition(|(_, pattern)| pattern.is_none());
+    order.extend(matched);
+    order
+}
+
+/// Nothing in `folder` has the name `hidden`.
+fn hidden_name_free(folder: &Folder, hidden: &str) -> io::Result<bool> {
+    match folder.stat(OsStr::new(hidden)) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
     }
-    first
+}
+
+/// The hidden name a delete of `name` would use now and the pattern that matches it, if one does;
+/// `None` when every hidden name exists ([`Deleter::explain`]: [`Deleter::hide`] without the
+/// rename).
+fn chosen_hidden_name(
+    folder: &Folder,
+    name: &str,
+    patterns: &[Pattern],
+) -> io::Result<Option<(String, Option<String>)>> {
+    for (hidden, pattern) in hidden_names_in_order(&folder.path, name, patterns) {
+        if hidden_name_free(folder, &hidden)? {
+            return Ok(Some((hidden, pattern)));
+        }
+    }
+    Ok(None)
+}
+
+fn every_hidden_name_taken(file: &SurveyedFile) -> Kept {
+    Kept::Error {
+        message: format!("every hidden name for {} is taken", file.path.display()),
+    }
+}
+
+fn cannot_rename(file: &SurveyedFile, error: &io::Error) -> Kept {
+    Kept::Error {
+        message: format!("cannot rename {}: {error}", file.path.display()),
+    }
 }
 
 /// The hidden name is still the surveyed file: the same device and inode, size and modification
@@ -1211,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_names_avoid_every_pattern_and_never_replace_a_file() {
+    fn hidden_names_prefer_no_pattern_and_never_replace_a_file() {
         let dir = scratch("hide");
         let mut deleter = deleter(&dir);
         let file = dir.join("app.log");
@@ -1229,7 +1283,6 @@ mod tests {
         assert_eq!(hidden, ".app.log.hsm-deleting");
         assert!(!file.exists());
         assert_eq!(matched_by_any(&dir.join(&hidden), &star_log), None);
-        assert_eq!(hidden_names_matched(&dir, "app.log", &star_log), None);
         // Journaled before the rename.
         let journal: Vec<JournalEntry> =
             serde_json::from_slice(&fs::read(dir.join(JOURNAL_FILE)).unwrap()).unwrap();
@@ -1241,12 +1294,46 @@ mod tests {
             .unwrap();
         deleter.journal.remove(&dir, &hidden).unwrap();
         assert!(!dir.join(JOURNAL_FILE).exists());
-        // A pattern that matches every name: no hidden name is safe, nothing is renamed.
+        let put_back = |deleter: &mut Deleter, hidden: &str| {
+            folder
+                .rename_noreplace(OsStr::new(hidden), OsStr::new("app.log"))
+                .unwrap();
+            deleter.journal.remove(&dir, hidden).unwrap();
+        };
+        // A name no pattern matches is preferred to one a pattern matches, even a later one.
+        let first =
+            vec![Pattern::new(&format!("{}/.app.log.hsm-deleting", dir.display())).unwrap()];
+        let hidden = deleter
+            .hide(&folder, "app.log", id, "app", &first)
+            .unwrap()
+            .expect("a hidden name");
+        assert_eq!(hidden, ".app.log.hsm-deleting-1");
+        put_back(&mut deleter, &hidden);
+        // A pattern that matches every name (owner decision 2026-12-07): the first free hidden
+        // name all the same, journaled like any other.
         let everything = vec![Pattern::new(&format!("{}/*", dir.display())).unwrap()];
-        assert_eq!(
-            hidden_names_matched(&dir, "app.log", &everything),
-            Some(format!("{}/*", dir.display()))
-        );
+        let hidden = deleter
+            .hide(&folder, "app.log", id, "app", &everything)
+            .unwrap()
+            .expect("a hidden name");
+        assert_eq!(hidden, ".app.log.hsm-deleting");
+        assert!(!file.exists());
+        assert_eq!(on_disk(&dir.join(JOURNAL_FILE)).len(), 1);
+        put_back(&mut deleter, &hidden);
+        // The names no pattern matches all taken: a free one a pattern matches.
+        let later =
+            vec![Pattern::new(&format!("{}/.app.log.hsm-deleting-[1-7]", dir.display())).unwrap()];
+        fs::write(dir.join(".app.log.hsm-deleting"), b"other\n").unwrap();
+        let hidden = deleter
+            .hide(&folder, "app.log", id, "app", &later)
+            .unwrap()
+            .expect("a hidden name");
+        assert_eq!(hidden, ".app.log.hsm-deleting-1");
+        put_back(&mut deleter, &hidden);
+        // All eight taken: nothing is renamed and nothing replaced.
+        for n in 1..8 {
+            fs::write(dir.join(format!(".app.log.hsm-deleting-{n}")), b"other\n").unwrap();
+        }
         assert_eq!(
             deleter
                 .hide(&folder, "app.log", id, "app", &everything)
@@ -1254,6 +1341,11 @@ mod tests {
             None
         );
         assert!(file.exists());
+        assert!(!dir.join(JOURNAL_FILE).exists());
+        for n in 1..8 {
+            fs::remove_file(dir.join(format!(".app.log.hsm-deleting-{n}"))).unwrap();
+        }
+        fs::remove_file(dir.join(".app.log.hsm-deleting")).unwrap();
         // An existing hidden name is never replaced.
         fs::write(dir.join(".app.log.hsm-deleting"), b"other\n").unwrap();
         let hidden = deleter

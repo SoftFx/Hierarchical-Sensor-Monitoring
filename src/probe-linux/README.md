@@ -1140,10 +1140,11 @@ defence is its input.
   a time, `.` and `..` refused. Just before the
   rename it checks that device, inode, size, modification time and ctime are still those of the
   survey; it writes the hidden name to a journal (`/var/lib/hsm-vector/deleting.json`), then
-  renames the file to a hidden name in the same folder that no source pattern matches
-  (`renameat2(RENAME_NOREPLACE)`; a pattern whose last part is a bare `*`, such as
-  `/var/log/hsm/*/*/*`, matches every name, so no file in its folders is ever deleted, and its
-  source shows `deletion off` with the file and the pattern: end such a pattern with `*.log`), reads the ctime the rename
+  renames the file to a hidden name in the same folder, `.<name>.hsm-deleting`
+  (`renameat2(RENAME_NOREPLACE)`; one no source pattern matches when there is a free one; a
+  pattern whose last part is a bare `*`, such as `/var/log/hsm/*/*/*`, matches every name, and
+  then the hidden name it matches is used all the same: Vector knows a file by its fingerprint,
+  not its name, so it does not read the renamed file again — ADR-0026 point 12), reads the ctime the rename
   left, checks again for writers and that device, inode, size, modification time and that ctime
   are unchanged, and unlinks it or renames it back. ctime is what catches a rewrite in place to the
   same length with the modification time put back (`touch -d`); it is never used for the age. A
@@ -1203,7 +1204,8 @@ it: …` and the summary counts 0 deleted), the survey's doubts and the sources 
 (a stale source folder in `data/` makes a file "read in several sources"), then one line per
 file: source, path, size, how long unchanged, fingerprint checksum and every read position, and
 `DELETE` (delivered), `DELETE UNDELIVERED` (past its retention, with why) or `KEEP <reason>` with
-the reason's details and when it would go. It exits 0. It sees the host's own mount view; to see
+the reason's details and when it would go; a file whose hidden name would match a pattern (no
+free one avoids them all) says so after its verdict. It exits 0. It sees the host's own mount view; to see
 the helper unit's (its deletion roots bound from `/run/hsm-linux-probe-view`), run it in the unit's
 mount namespace: `sudo nsenter -t "$(systemctl show -p MainPID --value hsm-linux-probe-logs)" -m
 hsm-linux-probe-logs --explain`. It does not know when the running helper's next pass is due (5

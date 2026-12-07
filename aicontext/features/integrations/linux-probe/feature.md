@@ -593,12 +593,14 @@ Modules:
   (`fsync` of `.` opened from the folder's checked descriptor) before the entry leaves the journal,
   so a power loss cannot leave a hidden file the journal forgot; a sync that fails keeps the entry,
   and a later pass that finds the hidden name gone drops it once the folder syncs. Then
-  `renameat2(RENAME_NOREPLACE)` to `.<name>.hsm-deleting[-n]` (a name no source
-  pattern matches, as a glob walk or as a whole path; a pattern whose last part is a bare `*`, such
-  as `/var/log/hsm/*/*/*`, matches all of them, so no file of its folders can be deleted: the file
-  is kept as `NoSafeHiddenName { pattern }` and its source shows `deletion off` naming the file and
-  the pattern — field test 2026-12-07, where it stayed silent with the source `ok`; end such a
-  pattern with `*.log`), re-scan writers, compare dev/inode/size/mtime and ctime (the survey's ctime before the rename,
+  `renameat2(RENAME_NOREPLACE)` to `.<name>.hsm-deleting[-n]`, n = 1..7 when taken: a free name
+  no source pattern matches (as a glob walk or as a whole path) first; when there is none — a
+  pattern whose last part is a bare `*`, such as the conventional root's `/var/log/hsm/*/*/*`,
+  matches all of them — the first free one all the same (ADR-0026 point 12, owner decision
+  2026-12-07: Vector knows a file by its fingerprint, not its name, so it does not read the renamed
+  file again; `tests/vector_host.rs` `a_delivered_file_renamed_to_its_hidden_name_is_not_read_again`
+  pins it on the bundled Vector). Only when all eight names are taken is the file kept, as
+  `Kept::Error`. Then re-scan writers, compare dev/inode/size/mtime and ctime (the survey's ctime before the rename,
   the rename's own ctime after it; ctime catches a same-length rewrite with mtime restored and is
   never an age), unlink or rename back. Outside `/var/log/hsm` only with `deleteOutsideRoot` and a
   policy root. Symlinks, hard
@@ -618,7 +620,8 @@ Modules:
   configuration in effect (`apply::topology_in` of `<state>/config`) and the survey, and calls
   `Deleter::explain`, which shares the pass's own steps — `Deleter::decide` (survey doubts, the
   rule, the long-line check, the writer scan) and `Deleter::prepare` (deletion root, folder opened
-  beneath it, the file still the surveyed one, a hidden name no pattern matches) — and stops before
+  beneath it, the file still the surveyed one) plus the hidden name a pass would pick
+  (`chosen_hidden_name`, the order `hide` tries; a line notes when that name matches a pattern) — and stops before
   the journal and the rename; a pass is `decide`, then per file `prepare` + journal + rename, so the
   two cannot drift. The journal is loaded, never put back or written: `recover`'s own `put_back`
   runs with a rename that only looks (`dry_rename`, `AlreadyExists` when the target exists) and no

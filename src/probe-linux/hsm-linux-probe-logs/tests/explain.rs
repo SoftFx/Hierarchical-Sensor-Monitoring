@@ -304,11 +304,14 @@ fn explain_tells_each_verdict_and_changes_nothing() {
             && line(&unread).contains("the pass after it: KEEP NoReadPosition: not delivered"),
         "{text}"
     );
+    // The field case (a pattern that matches every hidden name) goes like any other file: its
+    // hidden name matches the pattern, and the line says so.
     assert!(
-        line(&catch_all).contains(&format!(
-            "KEEP NoSafeHiddenName {{ pattern: \"{}/all/*/*\" }}",
-            host.root.display()
-        )),
+        line(&catch_all).contains("the pass after it: DELETE: delivered")
+            && line(&catch_all).contains(&format!(
+                "its hidden name .static.log.hsm-deleting matches the pattern '{}/all/*/*'",
+                host.root.display()
+            )),
         "{text}"
     );
     for expected in [
@@ -322,7 +325,7 @@ fn explain_tells_each_verdict_and_changes_nothing() {
         "survey: 4 file(s); checkpoints of source(s) [all, app]",
         "summary: 4 file(s): 0 would be deleted as delivered, 0 as undelivered, 4 kept in the \
          next pass, which puts back 1 journaled file(s) and deletes nothing; the pass after it, \
-         on this survey: 1 as delivered, 0 as undelivered, 3 kept",
+         on this survey: 2 as delivered, 0 as undelivered, 2 kept",
     ] {
         assert!(text.contains(expected), "no '{expected}' in:\n{text}");
     }
@@ -336,7 +339,7 @@ fn explain_tells_each_verdict_and_changes_nothing() {
     );
     assert!(delivered.exists() && !hidden.exists());
     assert!(host.root.join("app/gone.log").exists());
-    // The pass after it deletes the delivered file, as the explanation said.
+    // The pass after it deletes both delivered files, as the explanation said.
     let text = explain_with(Ok(host.policy()), &host.inputs(), SystemTime::now());
     assert!(
         text.contains("journal ") && text.contains("deleting.json: empty"),
@@ -347,12 +350,17 @@ fn explain_tells_each_verdict_and_changes_nothing() {
         "{text}"
     );
     let report = run_pass(&host);
-    let deleted: Vec<&Path> = report
+    let mut deleted: Vec<&Path> = report
         .deleted
         .iter()
         .map(|(_, path)| path.as_path())
         .collect();
-    assert_eq!(deleted, vec![delivered.as_path()], "{report:#?}");
+    deleted.sort();
+    let mut expected = vec![delivered.as_path(), catch_all.as_path()];
+    expected.sort();
+    assert_eq!(deleted, expected, "{report:#?}");
+    assert!(!host.root.join("all/x/.static.log.hsm-deleting").exists());
+    assert!(!host.state.join(JOURNAL_FILE).exists(), "{report:#?}");
 }
 
 /// The line of `--explain`'s output for `path`.
@@ -443,9 +451,13 @@ fn a_pass_does_what_explain_said() {
         .map(|(_, path)| path.as_path())
         .collect();
     deleted.extend(report.expired.iter().map(|file| file.path.as_path()));
+    said_deleted.sort();
+    deleted.sort();
     assert_eq!(said_deleted, deleted);
-    assert_eq!(deleted, vec![delivered.as_path()]);
-    assert!(!delivered.exists() && young.exists() && unread.exists() && catch_all.exists());
+    let mut expected = vec![delivered.as_path(), catch_all.as_path()];
+    expected.sort();
+    assert_eq!(deleted, expected);
+    assert!(!delivered.exists() && young.exists() && unread.exists() && !catch_all.exists());
 }
 
 /// `--explain` with a mode that changes the host is refused before anything runs (exit 2): the
