@@ -182,7 +182,12 @@ defaults. Maps onto `CollectorOptions` + runtime group gates:
   (issue #1175). Validated only when enabled (period/count > 0, minPercent ≥ 0).
 - There is no `update` section any more (#2026). A `config.json` written before may still carry one:
   the parser ignores keys it does not know, so the config loads unchanged, and the section
-  disappears at the next rewrite of the file.
+  disappears at the next rewrite of the file. An agent of 0.6.7 or earlier reads the section as
+  its switch of the self-update: gone back to such a version after a rewrite (`--allow-downgrade`,
+  or the install script of an older bundle), it finds none, and its self-update is what it is
+  without one — on, where the agent has it at all (0.6.7 on a server whose certificate it
+  trusts; the rest is under "Update"). The guide says to set the switch off again on a machine
+  where it was off.
 
 ## Update (#2026)
 
@@ -342,14 +347,18 @@ command is started again.
 Code 2 is apart from 1 so that an orchestrator sees "the new version is bad" and not "something
 failed". It is returned when the new version did not start at all or did not reach `RUNNING`, and
 the previous one is back in charge. A misspelt argument is 1 as well when `--update` was asked for:
-it is not an outcome of the update. What `--update` does to the binary and the service also goes to
-the Application Event Log.
+it is not an outcome of the update. So are two different mode flags in one command
+(`--check-update --update`): one mode per command, where the last one used to win. What `--update`
+does to the binary and the service also goes to the Application Event Log.
 
-On every start `AgentRuntime::Run()` removes what an update can leave behind. A `hsm-agent.new.exe`
-goes first, as the run begins: staged by an update that never got to its swap, or a failed binary
-that could not be removed. (One that `--update` holds open cannot be deleted, so a service started
-meanwhile does no harm.) `hsm-agent.old.exe`, the previous binary and the rollback target, goes only
-once the run reports `RUNNING` (#1812): until then the command may still roll back to it. It survives
+On every start `AgentRuntime::Run()` removes what an update can leave behind, with one function of
+`paths` (`RemoveUpdateFile`: a plain delete, which waits for nothing). A `hsm-agent.new.exe` goes
+first, as the run begins: staged by an update
+that never got to its swap, or a failed binary that could not be removed. One that `--update` still
+holds, without sharing, cannot be opened by the delete and is left where it is, so a service started
+meanwhile does no harm (tested: a held file survives, one let go of goes). `hsm-agent.old.exe`, the
+previous binary and the rollback target, goes only once the run reports `RUNNING` (#1812): until
+then the command may still roll back to it. It survives
 the start that follows the swap itself, because the `--update` process still runs under that name —
 which is why the command must be the installed exe: a copy run from elsewhere does not hold it, and
 the new version would delete its own rollback target before the health gate — and goes at the next
@@ -581,6 +590,13 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   started once more; a rollback on a stopped service starts nothing.
   `agent_update_paths_follow_running_exe` pins the install directory to the running exe, whatever
   `%ProgramFiles%` says.
+- Windows-only test of what a start removes of an update's files (#2026, #2033):
+  `agent_update_start_removes_what_is_not_held`. `RemoveUpdateFile` leaves a file that is held
+  without sharing, as `--update` holds its staged one, and does not wait for it; lets go of, the
+  file goes; the previous binary goes when asked; nothing there, nothing removed. So a service
+  started between the stop and the swap cannot take the staged binary. Where the runtime makes
+  its two calls — the staged file as the run begins, the previous binary after `RUNNING` — is
+  read, not tested.
 - Windows-only tests of the checks on what `--update` installs (`update_checks`, #2026, #2033), driven
   as they are — what a later change to them would otherwise get past CI:
   `agent_update_manifest_needs_a_version_and_a_hash` (both there and both said: no SHA-256, no

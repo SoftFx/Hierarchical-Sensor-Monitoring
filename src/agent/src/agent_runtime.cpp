@@ -266,11 +266,11 @@ namespace hsm::agent
         {
 #ifdef _WIN32
             // A staged hsm-agent.new.exe of an update that never got to its swap goes now that this
-            // version runs. The previous binary (hsm-agent.old.exe) goes once this run has reported
-            // RUNNING, below.
-            const std::wstring new_exe = NewExePath();
-            if (GetFileAttributesW(new_exe.c_str()) != INVALID_FILE_ATTRIBUTES)
-                DeleteFileW(new_exe.c_str());
+            // version runs. One that --update still holds, without sharing, is left where it is: a
+            // service started meanwhile cannot take the binary from between the stop and the swap
+            // (RemoveUpdateFile, tested). The previous binary (hsm-agent.old.exe) goes once this run
+            // has reported RUNNING, below.
+            RemoveUpdateFile(NewExePath());
 #endif
 
             hc::CollectorOptions opts = BuildOptions();
@@ -478,9 +478,7 @@ namespace hsm::agent
             // reported RUNNING. Until then the command may still roll back to it; while the --update
             // process runs, which is the image it runs under, the delete fails anyway. A leftover is
             // removed at the next start, or by the next update before its swap.
-            const std::wstring old_exe = OldExePath();
-            if (GetFileAttributesW(old_exe.c_str()) != INVALID_FILE_ATTRIBUTES)
-                DeleteFileW(old_exe.c_str());
+            RemoveUpdateFile(OldExePath());
 #endif
             if (retired_port)
                 WaitForStopWatchingRetiredPort();

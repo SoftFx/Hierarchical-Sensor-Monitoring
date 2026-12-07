@@ -1589,6 +1589,32 @@ namespace
         Check(hsm::agent::UpdateFilesFor(L"").new_exe.empty(), "an unresolved exe has no update files");
     }
 
+    // #2026: a start of the agent removes what an update leaves behind. What --update still holds
+    // must survive that: the staged file is held without sharing until the service has stopped, so
+    // a service started meanwhile — the SCM's recovery, a --restart-service helper — cannot take the
+    // binary from between the stop and the swap.
+    void UpdateStartRemovesWhatIsNotHeld()
+    {
+        ScratchDir dir{ "start" };
+        const std::wstring staged = (dir.path / "hsm-agent.new.exe").wstring();
+        const std::wstring previous = (dir.path / "hsm-agent.old.exe").wstring();
+        WriteText(staged, "new");
+        WriteText(previous, "old");
+
+        // Held as --update holds its staged file: without sharing.
+        const HANDLE held = CreateFileW(staged.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        Check(held != INVALID_HANDLE_VALUE, "setup: the staged file, held without sharing");
+        Check(!hsm::agent::RemoveUpdateFile(staged), "a held staged file is not removed");
+        Check(std::filesystem::exists(staged), "and is where it was");
+        CloseHandle(held);
+
+        Check(hsm::agent::RemoveUpdateFile(staged), "let go of, it goes");
+        Check(!std::filesystem::exists(staged), "and is gone");
+        Check(hsm::agent::RemoveUpdateFile(previous), "the previous binary goes when asked");
+        Check(!hsm::agent::RemoveUpdateFile(previous) && !hsm::agent::RemoveUpdateFile((dir.path / "missing.exe").wstring()),
+              "nothing there: nothing removed");
+    }
+
     // The registration is read from the real SCM, with the call that asks for its size first: a
     // reader that took that call for a failure made --check-update and --update refuse always (error
     // 122). The service is one every Windows has, and it is only looked at.
@@ -2059,6 +2085,7 @@ namespace
             { "agent_service_binary_path_names_the_exe", ServiceBinaryPathNamesTheExe },
             { "agent_server_http_speaks_tls_only", ServerHttpSpeaksTlsOnly },
             { "agent_update_paths_follow_running_exe", UpdatePathsFollowRunningExe },
+            { "agent_update_start_removes_what_is_not_held", UpdateStartRemovesWhatIsNotHeld },
             { "agent_update_reads_a_real_service_registration", UpdateReadsARealServiceRegistration },
             { "agent_update_manifest_needs_a_version_and_a_hash", UpdateManifestCarriesAVersionAndAHash },
             { "agent_update_certificate_is_checked_unless_accepted", UpdateCertificateIsCheckedUnlessAccepted },

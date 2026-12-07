@@ -141,7 +141,8 @@ if(HSM_AGENT_BUILD_TESTS)
                 agent_dir_acl_refuses_reparse_points
                 agent_service_binary_path_names_the_exe
                 agent_server_http_speaks_tls_only
-                agent_update_paths_follow_running_exe)
+                agent_update_paths_follow_running_exe
+                agent_update_start_removes_what_is_not_held)
             add_test(NAME ${name} COMMAND hsm_agent_tests ${name})
             set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()

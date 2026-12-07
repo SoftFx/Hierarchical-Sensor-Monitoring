@@ -132,6 +132,12 @@ namespace hsm::agent
         return CurrentUpdateFiles().old_exe;
     }
 
+    bool RemoveUpdateFile(const std::wstring& path)
+    {
+        // One call, and no look first: nothing there answers the delete with "not found".
+        return DeleteFileW(path.c_str()) != FALSE;
+    }
+
     bool IsFile(const std::wstring& path)
     {
         const DWORD attributes = GetFileAttributesW(path.c_str());

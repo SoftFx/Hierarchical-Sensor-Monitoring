@@ -87,7 +87,11 @@ instead of the installed agent's, and a copy cannot replace the binary the servi
   the service itself keeps reading `%ProgramData%\HSM Agent\config.json`.
 - The same version is "already up to date". An **older** version is installed only with
   `--update --allow-downgrade` (to take back a bad release: point the server at the older agent release
-  first).
+  first). The agent gone back to has the self-update again. By then this version may have
+  rewritten `config.json` without its `update` section, so 0.6.7 updates itself as if the switch
+  was never set: set `"update": { "enabled": false }` again on a machine where it was off. (Not
+  on a server whose certificate the config does not trust: 0.6.7 never updated itself there.
+  0.6.6 and earlier cannot read the manifest of a server without self-update, see below.)
 - **`--update` verifies the server's certificate.** For a self-signed one add `--allow-untrusted`: the
   binary is then checked by its SHA-256 alone, which came over the same connection, and the update says
   so. `--check-update` and the sensor data are not affected. The flag has no effect when the config
@@ -105,7 +109,8 @@ Exit codes, so that a script can tell the outcomes apart:
 | 2 | — | the new version did not pass the health gate (it did not start, or did not reach RUNNING within 30 s), was rolled back; the previous version runs again |
 
 A misspelt argument exits with 1 when `--update` was asked for, so that a script never reads a typo
-as an outcome of the update.
+as an outcome of the update. Two different mode flags in one command (`--check-update --update`) exit
+with 1 too: one mode per command, where the last one used to win.
 
 The other way to update is to download a fresh archive and run its install script again; that is also
 the way for an agent older than 0.6.8, which has no `--update`. An agent of 0.6.7 still updates itself

@@ -17,6 +17,9 @@
 //                           applies a config change pushed by a server directive (#1198)
 //   --config <path>         override the config.json location (default %ProgramData%\HSM Agent)
 //
+// One mode per command: two different mode flags are refused (exit 1). The last one used to win,
+// which let a mistyped --check-update --update update where an inventory was meant (#2033).
+//
 // The single signed binary is identical across every product download; only the bundled config.json
 // differs (epic #1167 signed-exe invariant).
 
@@ -124,6 +127,12 @@ namespace
         g_console_runtime.store(nullptr);
         return rc;
     }
+    // The flags that say what the command does. One of them per command; the rest qualifies.
+    bool IsModeFlag(const std::wstring& arg)
+    {
+        return arg == L"--install" || arg == L"--uninstall" || arg == L"--console" || arg == L"--service" || arg == L"--update" ||
+               arg == L"--check-update" || arg == L"--restart-service";
+    }
 } // namespace
 
 int wmain(int argc, wchar_t** argv)
@@ -145,8 +154,17 @@ int wmain(int argc, wchar_t** argv)
     for (int i = 1; i < argc; ++i)
     {
         const std::wstring arg = argv[i];
-        if (arg == L"--install" || arg == L"--uninstall" || arg == L"--console" || arg == L"--service" || arg == L"--update" || arg == L"--check-update" || arg == L"--restart-service")
+        if (IsModeFlag(arg))
         {
+            // One mode per command. Two different ones are a mistyped command, and which one would
+            // run was the last one's luck: --check-update --update updated where an inventory was
+            // meant. The same mode twice is one.
+            if (!mode.empty() && mode != arg)
+            {
+                std::wcerr << L"hsm-agent: two modes in one command: " << mode << L" and " << arg << L"\n";
+                PrintUsage();
+                return 1; // not 2 either: see update_asked above
+            }
             mode = arg;
         }
         else if (arg == L"--allow-downgrade")

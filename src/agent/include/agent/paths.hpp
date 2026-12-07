@@ -71,6 +71,14 @@ namespace hsm::agent
     /// it reports RUNNING.
     std::wstring OldExePath();
 
+    /// Removes the file at `path` when there is one. False when there is none, and when the file is
+    /// in use: `--update` holds its staged file without sharing until the service has stopped, and a
+    /// delete that cannot open the file leaves it where it is. It does not wait for the file. What a
+    /// start of the agent removes of an update's files goes through it: the staged `hsm-agent.new.exe`
+    /// as the run begins, and `hsm-agent.old.exe`, the rollback target, only once the run has
+    /// reported RUNNING (`AgentRuntime::Run`).
+    bool RemoveUpdateFile(const std::wstring& path);
+
     // --- The binary the HSMAgent service was registered with (#2026) --------------------------------
 
     /// The exe Windows starts for the binary path the SCM holds for a service. Quoted: what is
