@@ -93,6 +93,11 @@ status()  { sudo cat /run/hsm-linux-probe-logs/status.json; }
 
 ## (b) The store is down longer than the retention: the file is deleted as undelivered
 
+> **Warning: this setup destroys data and reaches other hosts.** Run it only on a throwaway install that has no other agents connected.
+> - Recreating `logs-short` with a 1-day retention drops every stored partition older than a day, for good. Setting 60d again later does not bring them back.
+> - The server sends the class retention to every agent of every product as `retentionSecs` 86400, not only to the test machine.
+> - While the store is stopped, any host with `deleteUndelivered: true` then deletes its undelivered files older than a day.
+
 **Setup.** A short retention on the test install: `HSM_LOGS_SHORT_RETENTION=1d` in `.env` (one day is the server's floor; below it folder sources are skipped), then `docker compose up -d`. Wait until `Configuration` shows a new version `applied`. Check: `sudo hsm-linux-probe-logs --explain | grep '^source src-root'` shows `retentionSecs 86400 (server 86400, …)`.
 
 **Steps.**
@@ -119,7 +124,7 @@ status()  { sudo cat /run/hsm-linux-probe-logs/status.json; }
 - On the server, within about 2 minutes: `<module>/Product logs/Undelivered files deleted` posts 1, status Error, with the same text in the comment; the next minute it posts 0. The default alert sends `[LogsTest]…: 1 log files deleted without delivery after their retention`.
 - `<module>/Product logs/Sources/src-root` reads `undelivered deleted` until the next pass.
 
-**Clean up.** `docker compose start logs-short`. Put `HSM_LOGS_SHORT_RETENTION=60d` back and `docker compose up -d`.
+**Clean up.** `docker compose start logs-short`. Put `HSM_LOGS_SHORT_RETENTION=60d` back and `docker compose up -d`. This restores the retention for new lines only: the partitions the 1-day retention dropped do not come back.
 
 Not confirmed: whether lines Vector already holds in memory for `b.log` reach the store after it is back. No test pins either outcome; do not mark the scenario failed on it.
 
@@ -148,7 +153,7 @@ sudo hsm-linux-probe-logs --write-unit-drop-ins && sudo systemctl daemon-reload 
 - `undeliveredDeletedTotal` did not change. No `deleted undelivered` line for `c.log` in the journal.
 - `Undelivered files deleted` stays 0.
 
-**Clean up.** Set `deleteUndelivered` back to `true` and run the command above. Optional check: the next pass deletes `c.log` as in (b). Then start the store and restore the retention.
+**Clean up.** Set `deleteUndelivered` back to `true` and run the command above. Optional check: the next pass deletes `c.log` as in (b). Then start the store and restore the retention; as in (b), the dropped partitions do not come back.
 
 ---
 
@@ -228,9 +233,13 @@ There is no safe way to cause a survey doubt by hand: the helper runs as root an
    ```
    Wait until `Configuration` shows the new version `applied`.
 3. Write `f.log` (first line `test-f …`). After a minute (delivered), age it: `sudo touch -d '2 hours ago' $D/f.log`.
-4. `explain f.log`. Expected: the verdict is `KEEP HiddenNameReadByOtherSource { source: "src-hidden-test" }`, with a hint that names `src-hidden-test` and gives two remedies: first, add `/var/log/hsm/testapp/main/*.hsm-deleting*` to that source's exclude; second, narrow its include so it no longer matches `.<name>.hsm-deleting*`.
-5. Wait 6 minutes. Expected: `f.log` is still there. `<module>/Product logs/Sources/src-root` reads `deletion off`; its comment names `src-hidden-test`, the file and the same remedies.
-6. Apply the first remedy, the exclude. Masks are relative to the source's folder, so add `"exclude": ["*.hsm-deleting*"]` to `hidden-test` (its include stays `*hsm-deleting*`) and PUT the sources again with the new `expectedRevision`. Expected: 200 with the new revision; `GET .../logs` shows the exclude on `hidden-test`. The composed source excludes `/var/log/hsm/testapp/main/*.hsm-deleting*`.
+4. `explain f.log`. Expected: the verdict is `KEEP HiddenNameReadByOtherSource { source: "src-hidden-test" }`, and the hint gives two remedies, in the words of `rule::hidden_name_remedy`:
+   ```
+   …; add to the exclude of source 'src-hidden-test' a mask that ends in *.hsm-deleting* and points at the file's folder '/var/log/hsm/testapp/main', written relative to that source's own folder (the conventional root's folder is /var/log/hsm), for example 'testapp/main/*.hsm-deleting*' when it is the conventional root; the exclude only drops the hidden names. Or narrow its include so it no longer matches .<name>.hsm-deleting*, and it then stops reading whatever the narrowed include drops
+   ```
+   The folder of `hidden-test` is the file's own folder, so for it the mask is `*.hsm-deleting*`.
+5. Wait 6 minutes. Expected: `f.log` is still there. `<module>/Product logs/Sources/src-root` reads `deletion off`; its comment names the file and the same remedies.
+6. Apply the first remedy, the exclude. The mask is the file's folder relative to the source's folder, then `/*.hsm-deleting*`; here both folders are the same, so add `"exclude": ["*.hsm-deleting*"]` to `hidden-test` (its include stays `*hsm-deleting*`) and PUT the sources again with the new `expectedRevision`. Expected: 200 with the new revision; `GET .../logs` shows the exclude on `hidden-test`. The composed source excludes `/var/log/hsm/testapp/main/*.hsm-deleting*`.
 
 **Expected after step 6.** Once the new version is `applied`, `explain f.log` reads `DELETE: delivered …`. Within 5 minutes `f.log` is gone, no `.f.log.hsm-deleting*` is left, `deletedTotal` is 1 higher, and `Sources/src-root` reads `ok` again.
 
