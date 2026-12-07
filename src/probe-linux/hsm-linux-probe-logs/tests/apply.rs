@@ -1413,6 +1413,7 @@ fn every_helper_pass_sweeps_the_read_positions_of_sources_that_are_gone() {
         reloaded: 0.0,
         errors: 0.0,
         calls: Vec::new(),
+        read_errors: Some(ReadErrors::default()),
     }));
     let applier = fake_applier(
         &dir,
