@@ -9,9 +9,10 @@ namespace HSMServer.Core.ProductLogs.Host
     /// <summary>
     /// The host configuration of one agent, as the Linux agent's root helper takes it in (<c>host_config.rs</c>,
     /// <c>/var/lib/hsm-linux-probe/product-logs/host-configuration.json</c>): <c>{version, files: [{name, version, spec}],
-    /// secrets}</c>. Each <c>spec</c> is the structure of <c>schema::FileSpec</c>, never Vector configuration: the helper
+    /// secrets, knownSources}</c>. Each <c>spec</c> is the structure of <c>schema::FileSpec</c>, never Vector configuration: the helper
     /// renders Vector's files from it. <see cref="Secrets"/> are the store's write logins for Vector's <c>file</c> secret
-    /// backend; they never appear in <see cref="ToString"/>.
+    /// backend; they never appear in <see cref="ToString"/>. <see cref="KnownSources"/> (#2102) are the component ids of
+    /// the product's sources the host does not run now; the agent keeps their read positions.
     /// </summary>
     public sealed class HostConfiguration
     {
@@ -24,21 +25,58 @@ namespace HSMServer.Core.ProductLogs.Host
 
         public required IReadOnlyDictionary<string, string> Secrets { get; init; }
 
+        /// <summary>
+        /// The component ids (<c>src-&lt;key&gt;</c>) of the product's sources that are stored but not in <see cref="Files"/>:
+        /// switched off, switched off from the product type, or skipped for a reason (a retention, a check, the other
+        /// platform's source). The agent removes the read positions of a source it neither runs nor finds here (#2102), so a
+        /// source switched off and on again reads on where it stopped. Sorted, without duplicates.
+        /// </summary>
+        public IReadOnlyList<string> KnownSources { get; init; } = [];
 
-        /// <summary>The JSON the agent receives (camelCase), files in their order and secrets sorted by key.</summary>
-        public JsonObject ToJsonObject() => new()
+
+        /// <summary>
+        /// Whether the agent parses <c>knownSources</c>: the Linux agent from 0.18.3, the Windows agent from 0.9.3. An
+        /// older agent refuses a host configuration with a field it does not know (<c>deny_unknown_fields</c>), so it is
+        /// served without the field; an agent that sends no version, or one that does not parse, is taken as older.
+        /// </summary>
+        public static bool TakesKnownSources(HostPlatform platform, string agentVersion)
         {
-            ["version"] = Version,
-            ["files"] = new JsonArray([.. Files.Select(f => (JsonNode)new JsonObject
-            {
-                ["name"] = f.Name,
-                ["version"] = f.Version,
-                ["spec"] = f.Spec.DeepClone(),
-            })]),
-            ["secrets"] = new JsonObject(Secrets.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => KeyValuePair.Create(p.Key, (JsonNode)p.Value))),
-        };
+            if (string.IsNullOrEmpty(agentVersion) || !System.Version.TryParse(agentVersion, out var version))
+                return false;
 
-        public string ToJson() => ToJsonObject().ToJsonString(Compact);
+            return version >= (platform == HostPlatform.Windows ? KnownSourcesSinceWindows : KnownSourcesSinceLinux);
+        }
+
+        private static readonly System.Version KnownSourcesSinceLinux = new(0, 18, 3);
+        private static readonly System.Version KnownSourcesSinceWindows = new(0, 9, 3);
+
+
+        /// <summary>
+        /// The JSON the agent receives (camelCase), files in their order and secrets sorted by key; with
+        /// <c>knownSources</c> (an empty list too) only when <paramref name="knownSources"/>, for an agent that
+        /// <see cref="TakesKnownSources">takes it</see>.
+        /// </summary>
+        public JsonObject ToJsonObject(bool knownSources = false)
+        {
+            var json = new JsonObject
+            {
+                ["version"] = Version,
+                ["files"] = new JsonArray([.. Files.Select(f => (JsonNode)new JsonObject
+                {
+                    ["name"] = f.Name,
+                    ["version"] = f.Version,
+                    ["spec"] = f.Spec.DeepClone(),
+                })]),
+                ["secrets"] = new JsonObject(Secrets.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => KeyValuePair.Create(p.Key, (JsonNode)p.Value))),
+            };
+
+            if (knownSources)
+                json["knownSources"] = new JsonArray([.. KnownSources.Select(id => (JsonNode)id)]);
+
+            return json;
+        }
+
+        public string ToJson(bool knownSources = false) => ToJsonObject(knownSources).ToJsonString(Compact);
 
         // Never the secret values.
         public override string ToString() => $"host configuration {Version}: {string.Join(", ", Files.Select(f => f.Name))}; secrets {string.Join(", ", Secrets.Keys.Order(StringComparer.Ordinal))}";

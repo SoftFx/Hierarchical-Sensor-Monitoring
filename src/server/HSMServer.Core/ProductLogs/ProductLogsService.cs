@@ -1336,8 +1336,11 @@ namespace HSMServer.Core.ProductLogs
                 if (!model.HasLogs)
                     return ProductLogsResult<Host.HostLogInput>.Ok(null);
 
+                // The type's sources the product switched off: still the product's, so the agents keep their read positions (#2102).
+                var switchedOff = type is null ? [] : type.Sources.Where(s => model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => s.Id).ToList();
+
                 return ProductLogsResult<Host.HostLogInput>.Ok(new Host.HostLogInput(product.Id, product.DisplayName, model.ProductType, TenantOf(product),
-                    EffectiveSources(model), new LogRuleSet(_globalMasking, type is null ? [] : [type])));
+                    EffectiveSources(model), new LogRuleSet(_globalMasking, type is null ? [] : [type]), switchedOff));
             }
         }
 

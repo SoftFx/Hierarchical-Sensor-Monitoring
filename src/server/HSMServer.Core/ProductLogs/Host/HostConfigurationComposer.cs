@@ -11,9 +11,13 @@ using System.Text.RegularExpressions;
 
 namespace HSMServer.Core.ProductLogs.Host
 {
-    /// <summary>Everything one product's host configuration is composed from, read under the log model's lock.</summary>
+    /// <summary>
+    /// Everything one product's host configuration is composed from, read under the log model's lock.
+    /// <see cref="SwitchedOffTypeSourceIds"/> are the sources of the product type the product switched off: not in
+    /// <see cref="Sources"/>, still the product's, so the agents keep their read positions (#2102).
+    /// </summary>
     public sealed record HostLogInput(Guid ProductId, string ProductName, string ProductType, LogTenant Tenant,
-        IReadOnlyList<EffectiveLogSource> Sources, LogRuleSet Rules);
+        IReadOnlyList<EffectiveLogSource> Sources, LogRuleSet Rules, IReadOnlyList<string> SwitchedOffTypeSourceIds = null);
 
 
     /// <summary>
@@ -189,6 +193,16 @@ namespace HSMServer.Core.ProductLogs.Host
             if (stamps.Count == 0)
                 return new HostComposition(HostCompositionOutcome.NothingToSend, null, $"No log source of the product can be read by a {PlatformName(platform)} agent.", entries);
 
+            // The sources the product keeps but this host does not run now (#2102): the agent keeps their read positions.
+            // Their keys are taken after the rendered ones, so the rendered keys stay what they were.
+            var known = new SortedSet<string>(entries.Where(e => !e.Included).Select(e => e.ComponentId), StringComparer.Ordinal);
+
+            foreach (var effective in input.Sources.Where(e => !e.Source.Enabled))
+                known.Add($"src-{KeyOf(effective.Source.Id, keys)}");
+
+            foreach (var id in input.SwitchedOffTypeSourceIds ?? [])
+                known.Add($"src-{KeyOf(id, keys)}");
+
             JsonObject pipeline;
 
             try
@@ -207,10 +221,13 @@ namespace HSMServer.Core.ProductLogs.Host
             files.Insert(0, new HostConfigurationFile(PipelineFile, Hash(pipeline.ToJsonString()), pipeline));
             files.Sort((a, b) => a.Name == PipelineFile ? -1 : b.Name == PipelineFile ? 1 : string.CompareOrdinal(a.Name, b.Name));
 
+            // A change of the known sources alone is a new version too: the agent applies it and removes the read positions
+            // of a source deleted while it was switched off.
             var version = Convert.ToHexString(HMACSHA256.HashData(versionKey, Encoding.UTF8.GetBytes(
-                string.Join("\n", files.Select(f => $"{f.Name} {f.Version}").Concat(secretValues.Select(p => $"{p.Key}={p.Value}"))))))[..16].ToLowerInvariant();
+                string.Join("\n", files.Select(f => $"{f.Name} {f.Version}").Concat(known.Select(id => $"known {id}"))
+                    .Concat(secretValues.Select(p => $"{p.Key}={p.Value}"))))))[..16].ToLowerInvariant();
 
-            var configuration = new HostConfiguration { Version = version, Files = files, Secrets = secretValues };
+            var configuration = new HostConfiguration { Version = version, Files = files, Secrets = secretValues, KnownSources = [.. known] };
 
             if (HostConfigurationSchema.Check(configuration, platform) is { } configurationProblem)
                 return HostComposition.Refuse($"The host configuration would be refused by the agent: {configurationProblem}", entries);

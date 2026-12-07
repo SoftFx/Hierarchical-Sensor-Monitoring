@@ -1,5 +1,5 @@
 {
-  "version": "52d92fa90c7d0550",
+  "version": "06d0c9d7a720b34d",
   "files": [
     {
       "name": "pipeline.json",
@@ -198,5 +198,10 @@
     "long_user": "tenant-7",
     "short_password": "short-password-0123456789",
     "short_user": "tenant-7"
-  }
+  },
+  "knownSources": [
+    "src-audit-journal-a240870d",
+    "src-containers",
+    "src-srv-logs"
+  ]
 }

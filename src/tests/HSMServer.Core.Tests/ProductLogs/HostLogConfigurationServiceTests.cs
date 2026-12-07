@@ -577,10 +577,13 @@ namespace HSMServer.Core.Tests.ProductLogs
             var source = new LogSource { Id = "events", Kind = LogSourceKind.WindowsEventLog, Channels = ["Application"], Application = "windows", Log = "application" };
             Assert.True(logs.SetProductSources(a.Id, [source], null, Admin).Success);
 
-            // A Windows source: a new Windows version at once, and the Linux files stay the same.
+            // A Windows source: a new Windows version at once, and the Linux files stay the same; a Linux host only learns
+            // of it as a known source (#2102), one it never reads.
             Assert.NotEqual(windows.Version, Composed(hosts, a, HostPlatform.Windows).Version);
             Assert.Contains(Composed(hosts, a, HostPlatform.Windows).Files, f => f.Name == "source-events.json");
-            Assert.Equal(linux.ToJson(), Composed(hosts, a, HostPlatform.Linux).ToJson());
+            var after = Composed(hosts, a, HostPlatform.Linux);
+            Assert.Equal(linux.Files.Select(f => (f.Name, f.Version)), after.Files.Select(f => (f.Name, f.Version)));
+            Assert.Equal(["src-events"], after.KnownSources.Except(linux.KnownSources));
         }
 
         [Fact]

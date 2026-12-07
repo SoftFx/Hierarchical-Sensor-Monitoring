@@ -252,7 +252,8 @@ namespace HSMServer.Controllers
         /// 401: no valid product key; 403: the key may not receive logs; 404: nothing to send (the store is off, or the
         /// product's logs are not in use); 503: refused now (a needed row or login cannot be read; the agent keeps the
         /// configuration it has). Never cached. <c>?platform=windows|linux</c> picks the platform's configuration
-        /// (#2040, part W2); missing means linux, anything else is a 400.
+        /// (#2040, part W2); missing means linux, anything else is a 400. <c>knownSources</c> (#2102) is in the answer only
+        /// for an agent whose <c>X-Agent-Version</c> parses it (Linux 0.18.3+, Windows 0.9.3+).
         /// </summary>
         [HttpGet("log-configuration")]
         [AllowAnonymous]
@@ -264,9 +265,12 @@ namespace HSMServer.Controllers
 
             var answer = logs.Serve(Request.Headers["Key"].ToString(), HttpContext.Connection.RemoteIpAddress?.ToString(), hostPlatform);
 
+            // knownSources (#2102) only to an agent that parses it: an older one refuses a field it does not know.
+            var knownSources = HostConfiguration.TakesKnownSources(hostPlatform, Request.Headers[HSMServer.SensorApi.AgentDirectives.AgentVersionHeader].ToString());
+
             return answer.Status switch
             {
-                HostConfigurationAnswerStatus.Ok => Content(answer.Configuration.ToJson(), "application/json"),
+                HostConfigurationAnswerStatus.Ok => Content(answer.Configuration.ToJson(knownSources), "application/json"),
                 HostConfigurationAnswerStatus.Unauthorized => Unauthorized(answer.Message),
                 HostConfigurationAnswerStatus.Forbidden => StatusCode(StatusCodes.Status403Forbidden, answer.Message),
                 HostConfigurationAnswerStatus.NotFound => NotFound(answer.Message),

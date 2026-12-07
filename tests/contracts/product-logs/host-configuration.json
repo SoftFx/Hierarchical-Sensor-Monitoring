@@ -1,5 +1,5 @@
 {
-  "version": "0bce30a596e14aab",
+  "version": "abbf5f94db96bff6",
   "files": [
     {
       "name": "pipeline.json",
@@ -312,5 +312,9 @@
     "long_user": "tenant-7",
     "short_password": "short-password-0123456789",
     "short_user": "tenant-7"
-  }
+  },
+  "knownSources": [
+    "src-events",
+    "src-win-folder"
+  ]
 }
