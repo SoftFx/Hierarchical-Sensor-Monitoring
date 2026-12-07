@@ -1,0 +1,481 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+Runs scripts/ask-secret.ps1 against a server of its own and checks what it answers and what it leaves.
+
+.DESCRIPTION
+The helper is started the way an agent starts it, the value piped to it (-StdIn), against an HTTP
+server on this machine that plays the HSM server and Telegram. Every run is checked for its exit
+code, its answer, the file it leaves (content and access) and what reached the server, and no
+answer may hold the value. What needs a person at a keyboard (the hidden input, the window the
+helper opens) is not covered.
+
+The file is saved with a UTF-8 BOM: a path with letters outside ASCII is among the checks, and
+Windows PowerShell reads a file without it in the code page of the system.
+
+.EXAMPLE
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-ask-secret.ps1
+
+.EXAMPLE
+pwsh -NoProfile -File scripts\test-ask-secret.ps1 -PowerShell pwsh.exe
+#>
+[CmdletBinding()]
+param(
+    # The PowerShell the helper runs under. Default: the one that runs this test.
+    [string] $PowerShell
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2.0
+
+$helper = Join-Path $PSScriptRoot 'ask-secret.ps1'
+$powerShell = if ($PowerShell) { (Get-Command $PowerShell).Source } else { (Get-Process -Id $PID).Path }
+
+$failures = [System.Collections.Generic.List[string]]::new()
+$checks = 0
+
+function Confirm-That([string] $What, [bool] $Holds, [string] $Unless) {
+    $script:checks++
+    if ($Holds) {
+        Write-Host "  ok    $What" -ForegroundColor Green
+    } else {
+        Write-Host "  FAIL  ${What}: $Unless" -ForegroundColor Red
+        $script:failures.Add($What)
+    }
+}
+
+function Quote-Argument([string] $Argument) {
+    if ($Argument -match '[\s"]') {
+        return '"' + $Argument + '"'
+    }
+    return $Argument
+}
+
+function Test-IsThere([string] $Path) {
+    return $null -ne (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+}
+
+# A process of the helper's own, with nothing on its standard input unless a value is given. The
+# answer is read as UTF-8, the encoding the helper writes when it is captured.
+function Invoke-Process([string] $File, [string] $CommandLine, [string] $Value, [hashtable] $Environment) {
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $File
+    $startInfo.Arguments = $CommandLine
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $startInfo.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+    foreach ($name in $Environment.Keys) {
+        $startInfo.EnvironmentVariables[$name] = $Environment[$name]
+    }
+    $process = [Diagnostics.Process]::Start($startInfo)
+    try {
+        $answer = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        if ($null -ne $Value) {
+            $process.StandardInput.WriteLine($Value)
+        }
+        $process.StandardInput.Close()
+        if (-not $process.WaitForExit(120000)) {
+            $process.Kill()
+            throw "The helper did not exit within 2 minutes: $CommandLine"
+        }
+        return [pscustomobject]@{ Code = $process.ExitCode; Out = $answer.Result; Err = $errors.Result }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+# The helper as an agent starts it: a process of its own, the value on its standard input.
+function Invoke-Helper([string[]] $Arguments, [string] $Value, [hashtable] $Environment = @{}) {
+    $commandLine = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $helper) + $Arguments | ForEach-Object { Quote-Argument $_ }) -join ' '
+    return Invoke-Process $powerShell $commandLine $Value $Environment
+}
+
+# A command line as the helper prints it for a person's terminal: taken by cmd as it is.
+function Invoke-CommandLine([string] $CommandLine) {
+    return Invoke-Process $env:ComSpec ('/d /c "' + $CommandLine + '"') $null @{}
+}
+
+# A run of the helper with a value, and what it must never do: say the value, or the part of it
+# that is the secret.
+function Invoke-WithSecret([string[]] $Arguments, [string] $Value, [hashtable] $Environment = @{}) {
+    $run = Invoke-Helper $Arguments $Value $Environment
+    $secret = $Value.Trim()
+    if ($Value -match '^[0-9]+:(.+)$') {
+        $secret = $Matches[1]
+    } elseif ($Value -match '\.([A-Za-z0-9_-]{20,})$') {
+        $secret = $Matches[1]
+    }
+    if ($secret.Length -ge 8) {
+        Confirm-That "the answer holds no part of the value ($($Arguments -join ' '))" `
+            (-not ($run.Out.Contains($secret) -or $run.Err.Contains($secret))) "it is in the answer: $($run.Out) $($run.Err)"
+    }
+    return $run
+}
+
+# The requests that reached the server, as an array even when there are none.
+function Get-Requests {
+    return ,@(Get-Content -LiteralPath $script:logPath -ErrorAction SilentlyContinue)
+}
+
+function Clear-Requests {
+    if (Test-IsThere $script:logPath) {
+        Remove-Item -LiteralPath $script:logPath -Force
+    }
+}
+
+# Who can read the file: the accounts of the helper and nobody else, inherited from nowhere.
+function Get-AccessOf([string] $Path) {
+    $acl = Get-Acl -LiteralPath $Path
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value + ':' + $_.AccessControlType } | Sort-Object)
+    return "protected=$($acl.AreAccessRulesProtected) rules=$($rules -join ',')"
+}
+
+$expectedAccess = 'protected=True rules=' + ((@('S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) | ForEach-Object { $_ + ':Allow' } | Sort-Object) -join ',')
+
+# What the helper leaves behind: the file with exactly the expected bytes, private, and nothing
+# else next to it.
+function Confirm-SavedFile([string] $Path, [string] $ExpectedContent) {
+    Confirm-That "$Path is there" (Test-IsThere $Path) 'it is not'
+    if (-not (Test-IsThere $Path)) {
+        return
+    }
+    $expected = [Text.Encoding]::UTF8.GetBytes($ExpectedContent)
+    $actual = [IO.File]::ReadAllBytes($Path)
+    Confirm-That 'its content is exact: no BOM, one line, the line feed alone' ([Convert]::ToBase64String($expected) -eq [Convert]::ToBase64String($actual)) "it is [$([Text.Encoding]::UTF8.GetString($actual) -replace "`r", '\r' -replace "`n", '\n')]"
+    Confirm-That "only the user account, SYSTEM and Administrators can read it" ((Get-AccessOf $Path) -eq $expectedAccess) "access is $(Get-AccessOf $Path)"
+    $others = @(Get-ChildItem -LiteralPath (Split-Path -Parent $Path) -Force | Where-Object { $_.FullName -ne $Path })
+    Confirm-That 'nothing is left next to it' ($others.Count -eq 0) "there are: $(($others | ForEach-Object { $_.Name }) -join ', ')"
+}
+
+function Confirm-NothingSaved([string] $Path) {
+    Confirm-That "$Path is not there" (-not (Test-IsThere $Path)) 'it is'
+}
+
+
+Write-Host "ask-secret.ps1 under $powerShell"
+
+$root = Join-Path ([IO.Path]::GetTempPath()) "hsm-ask-secret-test-$PID-$([guid]::NewGuid().ToString('N'))"
+$null = New-Item -ItemType Directory -Path $root
+$server = $null
+
+try {
+    # --- The server ---------------------------------------------------------------------------------------------
+
+    # A port nothing listens on, and the port of the server.
+    $probe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+    $probe.Start()
+    $closedPort = $probe.LocalEndpoint.Port
+    $probe.Stop()
+    $probe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+    $probe.Start()
+    $port = $probe.LocalEndpoint.Port
+    $probe.Stop()
+    $hsm = "http://127.0.0.1:$port"
+
+    # Tokens of the shape the servers give: 77 characters for HSM, 46 for Telegram.
+    $goodToken = 'hsm_pat_v1_' + ('A' * 22) + '.' + ('b' * 43)
+    $forbiddenToken = 'hsm_pat_v1_' + ('C' * 22) + '.' + ('d' * 43)
+    $otherToken = 'hsm_pat_v1_' + ('E' * 22) + '.' + ('f' * 43)
+    $botGood = '1234567890:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawQ'
+    $botNoName = '1234567890:AAAAa-bot-whose-user-name-is-missing'
+    $botOkFalse = '1234567890:AAAAan-answer-that-is-no-token-at'
+    $botOther = '1234567890:AAAAanother-token-of-another-bot'
+
+    $logPath = Join-Path $root 'requests.log'
+    $server = Start-Job -ArgumentList "$hsm/", $logPath, $goodToken, $forbiddenToken, $botGood, $botNoName, $botOkFalse -ScriptBlock {
+        param($Prefix, $LogPath, $GoodToken, $ForbiddenToken, $BotGood, $BotNoName, $BotOkFalse)
+
+        $listener = New-Object System.Net.HttpListener
+        $listener.Prefixes.Add($Prefix)
+        $listener.Start()
+        [IO.File]::WriteAllText("$LogPath.ready", '')
+        while ($listener.IsListening) {
+            try { $context = $listener.GetContext() } catch { break }
+            $request = $context.Request
+            $response = $context.Response
+            $status = 404
+            $body = ''
+            $location = $null
+            try {
+                [IO.File]::AppendAllText($LogPath, ("{0} {1} [{2}]`n" -f $request.HttpMethod, $request.RawUrl, $request.Headers['Authorization']))
+                if ($request.RawUrl -eq '/api/v1/products') {
+                    if ($request.Headers['Authorization'] -eq "Bearer $GoodToken") {
+                        $status = 200
+                        $body = '[]'
+                    } elseif ($request.Headers['Authorization'] -eq "Bearer $ForbiddenToken") {
+                        $status = 403
+                        $body = '{"error":"forbidden"}'
+                    } else {
+                        $status = 401
+                        $body = '{"error":"A valid bearer token is required."}'
+                    }
+                } elseif ($request.RawUrl -eq '/elsewhere/api/v1/products') {
+                    # A redirect to the right place: the helper must not follow it with the token.
+                    $status = 302
+                    $location = '/api/v1/products'
+                } elseif ($request.RawUrl -eq '/broken/api/v1/products') {
+                    $status = 500
+                    $body = '{"error":"boom"}'
+                } elseif ($request.RawUrl -match '^/bot(.+)/getMe$') {
+                    $botToken = $Matches[1]
+                    if ($botToken -eq $BotGood) {
+                        $status = 200
+                        $body = '{"ok":true,"result":{"id":4242,"is_bot":true,"first_name":"HSM test","username":"hsm_test_bot"}}'
+                    } elseif ($botToken -eq $BotNoName) {
+                        $status = 200
+                        $body = '{"ok":true,"result":{"id":1,"is_bot":true}}'
+                    } elseif ($botToken -eq $BotOkFalse) {
+                        $status = 200
+                        $body = '{"ok":false,"error_code":401}'
+                    } else {
+                        $status = 401
+                        $body = '{"ok":false,"error_code":401,"description":"Unauthorized"}'
+                    }
+                }
+                $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+                $response.ContentType = 'application/json'
+                $response.StatusCode = $status
+                if ($location) {
+                    $response.AddHeader('Location', $location)
+                }
+                $response.ContentLength64 = $bytes.Length
+                if ($bytes.Length -gt 0) {
+                    $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                }
+            } catch {
+                # A client that left early: the next one is waited for.
+            } finally {
+                $response.Close()
+            }
+        }
+    }
+
+    $deadline = (Get-Date).AddSeconds(60)
+    while (-not (Test-IsThere "$logPath.ready") -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not (Test-IsThere "$logPath.ready")) {
+        throw "The server of the test did not start: $(Receive-Job $server -Keep 2>&1 | Out-String)"
+    }
+
+    $file = Join-Path $root 'token\hsm-auth.header'
+    $botFile = Join-Path $root 'bot\telegram-bot.json'
+    $botOtherFile = Join-Path $root 'bot\other.json'
+    $telegram = @{ HSM_ASK_SECRET_TELEGRAM_API = $hsm }
+
+    # --- Wrong use -------------------------------------------------------------------------------------------------
+
+    Write-Host "`nWrong use"
+
+    $run = Invoke-Helper @() $null
+    Confirm-That 'no kind: exit 1, and how to use it' ($run.Code -eq 1 -and $run.Out -like '*Pass -Kind token or -Kind bot-token*') "exit $($run.Code): $($run.Out)"
+
+    $run = Invoke-Helper @('-Kind', 'token') $null
+    Confirm-That 'kind token without a server: exit 1' ($run.Code -eq 1 -and $run.Out -like '*Kind token needs -Server*') "exit $($run.Code): $($run.Out)"
+
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', 'http://hsm.example.com', '-DryRun') $null
+    Confirm-That 'plain http to another machine: exit 1, the token would travel in clear' ($run.Code -eq 1 -and $run.Out -like '*Plain http:// is taken from localhost*') "exit $($run.Code): $($run.Out)"
+
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', 'https://user:pw@hsm.example.com', '-DryRun') $null
+    Confirm-That 'a password in the address: exit 1, and the password is not repeated' ($run.Code -eq 1 -and $run.Out -like '*without a password*' -and -not $run.Out.Contains('user:pw')) "exit $($run.Code): $($run.Out)"
+
+    $run = Invoke-Helper @('-Kind', 'bot-token', '-Server', $hsm, '-DryRun') $null
+    Confirm-That 'kind bot-token with a server: exit 1' ($run.Code -eq 1 -and $run.Out -like '*takes no -Server*') "exit $($run.Code): $($run.Out)"
+
+    # --- A personal token -----------------------------------------------------------------------------------------
+
+    Write-Host "`nA personal token"
+
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') $goodToken
+    Confirm-That 'a token the server knows: exit 0' ($run.Code -eq 0) "exit $($run.Code): $($run.Out) $($run.Err)"
+    Confirm-That 'it says the check accepted it and what was saved' ($run.Out -like "*accepted (HTTP 200)*" -and $run.Out -like "*Saved $file*: personal token, $($goodToken.Length) characters*") $run.Out
+    Confirm-That 'everything it says is on one stream: nothing on the error stream' ($run.Err -eq '') "the error stream holds: $($run.Err)"
+    $requests = Get-Requests
+    Confirm-That 'exactly one request reached the server, with the token as its bearer' ($requests.Count -eq 1 -and $requests[0] -eq "GET /api/v1/products [Bearer $goodToken]") "the requests are: $($requests -join '; ')"
+    Confirm-SavedFile $file "Authorization: Bearer $goodToken`n"
+
+    Remove-Item -LiteralPath $file -Force
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') "  $goodToken  "
+    $requests = Get-Requests
+    Confirm-That 'spaces around the token are cut away: exit 0, the token alone is sent' ($run.Code -eq 0 -and $requests.Count -eq 1 -and $requests[0] -eq "GET /api/v1/products [Bearer $goodToken]") "exit $($run.Code): $($run.Out); the requests are: $($requests -join '; ')"
+    Remove-Item -LiteralPath $file -Force
+
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') $otherToken
+    Confirm-That 'a token the server does not know: exit 3, and no file' ($run.Code -eq 3 -and $run.Out -like '*did not accept the token (HTTP 401)*') "exit $($run.Code): $($run.Out)"
+    Confirm-NothingSaved $file
+
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') $forbiddenToken
+    Confirm-That 'a token without the management API: exit 3' ($run.Code -eq 3 -and $run.Out -like '*HTTP 403*') "exit $($run.Code): $($run.Out)"
+    Confirm-NothingSaved $file
+
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', "$hsm/broken", '-OutFile', $file, '-StdIn') $goodToken
+    Confirm-That 'a server error: exit 4, could not be checked, and no file' ($run.Code -eq 4 -and $run.Out -like '*Could not check the token*HTTP 500*') "exit $($run.Code): $($run.Out)"
+    Confirm-NothingSaved $file
+
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', "$hsm/nothing", '-OutFile', $file, '-StdIn') $goodToken
+    Confirm-That 'no HSM at the address: exit 4, and the question whether it is' ($run.Code -eq 4 -and $run.Out -like '*Is that the address of the HSM server?*') "exit $($run.Code): $($run.Out)"
+
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', "$hsm/elsewhere", '-OutFile', $file, '-StdIn') $goodToken
+    Confirm-That 'a redirect: exit 4, and where it points' ($run.Code -eq 4 -and $run.Out -like '*sends elsewhere*to /api/v1/products*') "exit $($run.Code): $($run.Out)"
+    $requests = Get-Requests
+    Confirm-That 'the token was not sent after the redirect: one request, to the address given' ($requests.Count -eq 1 -and $requests[0] -eq "GET /elsewhere/api/v1/products [Bearer $goodToken]") "the requests are: $($requests -join '; ')"
+    Confirm-NothingSaved $file
+
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', "http://127.0.0.1:$closedPort", '-OutFile', $file, '-StdIn') $goodToken
+    Confirm-That 'nothing answers: exit 4, and so it says' ($run.Code -eq 4 -and $run.Out -like "*Could not check the token: nothing answers at 127.0.0.1:$closedPort*") "exit $($run.Code): $($run.Out)"
+    Confirm-NothingSaved $file
+
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') 'has a space, and a quote"too'
+    Confirm-That 'not a token: exit 2, and nothing was sent' ($run.Code -eq 2 -and $run.Out -like '*It has a character no token has*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
+    Confirm-NothingSaved $file
+
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') ''
+    Confirm-That 'nothing entered: exit 2' ($run.Code -eq 2 -and $run.Out -like '*Nothing was entered.*') "exit $($run.Code): $($run.Out)"
+    Confirm-NothingSaved $file
+
+    # A file that exists is somebody's: not replaced unasked, not even asked for.
+    [IO.File]::WriteAllText($file, 'the file of somebody else')
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') $goodToken
+    Confirm-That 'a file that exists: exit 5, before anything is asked or sent' ($run.Code -eq 5 -and $run.Out -like "*$file exists already*To replace it, add -Force*" -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
+    Confirm-That 'the file is still the other one' ([IO.File]::ReadAllText($file) -eq 'the file of somebody else') 'it is not'
+
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn', '-Force') $goodToken
+    Confirm-That 'with -Force the file is replaced: exit 0' ($run.Code -eq 0) "exit $($run.Code): $($run.Out)"
+    Confirm-SavedFile $file "Authorization: Bearer $goodToken`n"
+
+    # --- A bot token ----------------------------------------------------------------------------------------------
+
+    Write-Host "`nA bot token"
+
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botFile, '-StdIn') $botGood $telegram
+    Confirm-That 'a bot token Telegram knows: exit 0' ($run.Code -eq 0) "exit $($run.Code): $($run.Out) $($run.Err)"
+    Confirm-That 'it names the bot getMe answered' ($run.Out -like '*the bot is @hsm_test_bot*' -and $run.Out -like "*Saved $botFile*: bot @hsm_test_bot, token of $($botGood.Length) characters*") $run.Out
+    $requests = Get-Requests
+    Confirm-That 'one request reached Telegram, getMe of the token, with no header' ($requests.Count -eq 1 -and $requests[0] -eq "GET /bot$botGood/getMe []") "the requests are: $($requests -join '; ')"
+    Confirm-SavedFile $botFile ('{"botName":"hsm_test_bot","botToken":"' + $botGood + '"}' + "`n")
+
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botFile, '-StdIn', '-Force') $botOther $telegram
+    Confirm-That 'a token Telegram does not know: exit 3, and the file is not replaced' ($run.Code -eq 3 -and $run.Out -like '*Telegram did not accept the bot token (HTTP 401)*') "exit $($run.Code): $($run.Out)"
+    Confirm-That 'the file still holds the first token' ([IO.File]::ReadAllText($botFile) -eq ('{"botName":"hsm_test_bot","botToken":"' + $botGood + '"}' + "`n")) 'it is not'
+
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botOkFalse $telegram
+    Confirm-That 'ok false, whatever the status: exit 3' ($run.Code -eq 3 -and $run.Out -like '*Telegram did not accept the bot token (HTTP 200)*') "exit $($run.Code): $($run.Out)"
+
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botNoName $telegram
+    Confirm-That 'no username in the answer: exit 4, could not be checked' ($run.Code -eq 4 -and $run.Out -like "*Telegram answered HTTP 200 without the bot's username*") "exit $($run.Code): $($run.Out)"
+
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') '1234567890 has a space'
+    Confirm-That 'not a bot token: exit 2, and nothing was sent' ($run.Code -eq 2 -and $run.Out -like '*A bot token is two parts with a colon between*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
+    Confirm-NothingSaved $botOtherFile
+
+    $unreachable = @{ HSM_ASK_SECRET_TELEGRAM_API = "http://127.0.0.1:$closedPort" }
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botGood $unreachable
+    Confirm-That 'Telegram not reached: exit 4, and where to set the bot instead' ($run.Code -eq 4 -and $run.Out -like "*Could not check the token: nothing answers at 127.0.0.1:$closedPort*" -and $run.Out -like '*set the bot in the web UI*') "exit $($run.Code): $($run.Out)"
+    Confirm-NothingSaved $botOtherFile
+
+    # --- Where the file goes --------------------------------------------------------------------------------------
+
+    Write-Host "`nWhere the file goes"
+
+    $homeOfTheTest = Join-Path $root 'home'
+    $null = New-Item -ItemType Directory -Path $homeOfTheTest
+    $profile = @{ USERPROFILE = $homeOfTheTest }
+    $defaultFile = Join-Path $homeOfTheTest '.hsm\hsm-auth.header'
+
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-StdIn') $goodToken $profile
+    Confirm-That 'without -OutFile: %USERPROFILE%\.hsm, made there and then' ($run.Code -eq 0 -and $run.Out -like "*Saved $defaultFile*") "exit $($run.Code): $($run.Out)"
+    Confirm-SavedFile $defaultFile "Authorization: Bearer $goodToken`n"
+    Confirm-That 'the folder .hsm is private too' ((Get-AccessOf (Split-Path -Parent $defaultFile)) -eq $expectedAccess) "access is $(Get-AccessOf (Split-Path -Parent $defaultFile))"
+
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-StdIn') $botGood ($profile + $telegram)
+    Confirm-That 'a bot token goes to %USERPROFILE%\.hsm\telegram-bot.json' ($run.Code -eq 0 -and $run.Out -like "*Saved $(Join-Path $homeOfTheTest '.hsm\telegram-bot.json')*") "exit $($run.Code): $($run.Out)"
+
+    # A clone keeps a .git folder, a work tree and a submodule a .git file.
+    $null = New-Item -ItemType Directory -Path (Join-Path $root 'repo\.git'), (Join-Path $root 'work tree')
+    [IO.File]::WriteAllText((Join-Path $root 'work tree\.git'), "gitdir: $(Join-Path $root 'repo\.git')")
+    foreach ($repository in 'repo', 'work tree') {
+        $inside = Join-Path $root "$repository\deep\hsm-auth.header"
+        $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $inside, '-DryRun') $null
+        Confirm-That "a file in a ${repository}: exit 5, before anything is asked" ($run.Code -eq 5 -and $run.Out -like "*$inside is inside a repository ($(Join-Path $root $repository))*") "exit $($run.Code): $($run.Out)"
+        Confirm-That "nothing was made under the ${repository}" (-not (Test-IsThere (Join-Path $root "$repository\deep"))) 'a folder was made'
+    }
+
+    $cyrillic = Join-Path $root 'секреты с пробелом\токен.header'
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $cyrillic, '-StdIn') $goodToken
+    Confirm-That 'a path with spaces and letters outside ASCII: exit 0, and the path is read back as it is' ($run.Code -eq 0 -and $run.Out.Contains($cyrillic)) "exit $($run.Code): $($run.Out)"
+    Confirm-SavedFile $cyrillic "Authorization: Bearer $goodToken`n"
+
+    # --- A dry run, and no terminal ---------------------------------------------------------------------------------
+
+    Write-Host "`nA dry run, and no terminal"
+
+    $dryFile = Join-Path $root 'dry\hsm-auth.header'
+    Clear-Requests
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $dryFile, '-DryRun') $null
+    Confirm-That 'a dry run: exit 0, and says what it would do' ($run.Code -eq 0 -and $run.Out -like '*Dry run: nothing is asked, sent or saved.*' -and $run.Out -like "*Check with:  GET $hsm/api/v1/products*" -and $run.Out -like "*Save to:     $dryFile*") "exit $($run.Code): $($run.Out)"
+    Confirm-That 'nothing was asked, sent or saved' ((Get-Requests).Count -eq 0) "the requests are: $(Get-Requests)"
+    Confirm-NothingSaved $dryFile
+
+    # The window is opened with a command line of its own. It is run as it is, as a dry run: the
+    # program twice on it, and Windows PowerShell runs it once more as a command, PowerShell 7
+    # closes the window at once.
+    $window = @($run.Out -split "`r?`n" | Where-Object { $_ -like "Typed into:  a window of this helper's own, opened with: *" }) -replace "^Typed into:  a window of this helper's own, opened with: ", ''
+    if ($window.Count -eq 1) {
+        Confirm-That 'the command of the window: the program, then the helper with its arguments and -Pause' ($window[0] -eq "`"$powerShell`" -NoProfile -ExecutionPolicy Bypass -File `"$helper`" -Kind `"token`" -Server `"$hsm`" -OutFile `"$dryFile`" -Pause") "it is: $($window[0])"
+        $again = Invoke-CommandLine ($window[0] -replace ' -Pause$', ' -DryRun')
+        Confirm-That 'run as it is, the command of the window runs the helper' ($again.Code -eq 0 -and $again.Out -like '*Dry run: nothing is asked, sent or saved.*') "exit $($again.Code): $($again.Out) $($again.Err)"
+    } else {
+        Write-Host '  ..    no window can be shown from here: the command of the window is not run' -ForegroundColor Yellow
+    }
+
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $dryFile, '-DryRun', '-StdIn') $null
+    Confirm-That 'a dry run with -StdIn says that the value would be read from standard input' ($run.Code -eq 0 -and $run.Out -like "*Typed into:  standard input*") "exit $($run.Code): $($run.Out)"
+
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $dryFile, '-DryRun', '-NoWindow') $null
+    Confirm-That 'a dry run with -NoWindow says that nothing can be typed, and the exit code' ($run.Code -eq 0 -and $run.Out -like '*Typed into:  nowhere:*exit code 6*') "exit $($run.Code): $($run.Out)"
+
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $dryFile, '-DryRun', '-SkipCertificateCheck') $null
+    Confirm-That 'a dry run says that the certificate would not be checked' ($run.Code -eq 0 -and $run.Out -like '*certificate of the server would not be checked*') "exit $($run.Code): $($run.Out)"
+
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-DryRun') $null
+    Confirm-That 'a dry run with a file that exists: exit 5' ($run.Code -eq 5 -and $run.Out -like '*exists already*') "exit $($run.Code): $($run.Out)"
+
+    # No terminal to type into: the command for a terminal of the user's own, and nothing else.
+    Clear-Requests
+    $typedFile = Join-Path $root 'typed\hsm-auth.header'
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $typedFile, '-NoWindow') $null
+    Confirm-That 'no terminal, -NoWindow: exit 6, and the command for a terminal' ($run.Code -eq 6 -and $run.Out -like '*no terminal here to type into*' -and $run.Out -like "*-File `"$helper`" -Kind `"token`" -Server `"$hsm`" -OutFile `"$typedFile`"*") "exit $($run.Code): $($run.Out)"
+    Confirm-That 'the command carries neither -NoWindow, -StdIn nor -Pause' (-not ($run.Out -match '-NoWindow|-StdIn|-Pause')) $run.Out
+    Confirm-That 'nothing was asked or sent' ((Get-Requests).Count -eq 0) "the requests are: $(Get-Requests)"
+    Confirm-NothingSaved $typedFile
+
+    $run = Invoke-Helper @('-Help') $null
+    Confirm-That '-Help: exit 0' ($run.Code -eq 0 -and $run.Out -like '*asks for a secret*') "exit $($run.Code): $($run.Out)"
+} finally {
+    if ($null -ne $server) {
+        Stop-Job $server -ErrorAction SilentlyContinue
+        Remove-Job $server -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-IsThere $root) {
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Host ""
+if ($failures.Count -eq 0) {
+    Write-Host "PASSED: $checks checks" -ForegroundColor Green
+    exit 0
+}
+Write-Host "FAILED: $($failures.Count) of $checks checks" -ForegroundColor Red
+exit 1

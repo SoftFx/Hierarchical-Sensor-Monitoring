@@ -1,0 +1,450 @@
+#!/usr/bin/env bash
+# Asks for a secret HSM needs, checks it, and stores it where an agent can use it without seeing
+# it (AGENT-SETUP.md, #2027): the twin of scripts/ask-secret.ps1 for macOS and Linux, with its
+# kinds, files, messages and exit codes.
+#
+# An agent that sets up HSM must never see a secret: the person types it into this helper. It reads
+# the value hidden, checks it before anything is saved, and writes it to a file only the user can
+# read, outside any repository. It prints the kind, the length and the result of the check, never
+# the value: the value is in no command line, no message, and no file but the one it is saved to.
+#
+#   ask-secret.sh token --server https://<HSM_DOMAIN>
+#       An HSM personal token. Checked with GET <server>/api/v1/products, which answers 200 for a
+#       token the server knows. Saved as one line, `Authorization: Bearer <token>`: the header
+#       file of `curl -H @<file>`.
+#   ask-secret.sh bot-token
+#       A Telegram bot token. Checked with Telegram getMe, which answers the bot's username. Saved
+#       as JSON, botName and botToken: the body of PATCH /api/v1/telegram-bot.
+#
+# Options:
+#   --out-file <path>          Where to save. Default: the file of the kind under ~/.hsm, with
+#                              access for the user alone.
+#   --force                    Replace the file when it exists.
+#   --skip-certificate-check   Kind token: do not check the certificate of the server, for a
+#                              self-signed one. Whoever stands between this machine and the server
+#                              can then read the token.
+#   --stdin                    Read the value from standard input instead of a terminal: for a
+#                              password manager that pipes it, and for the helper's own tests.
+#                              Nothing is echoed.
+#   --dry-run                  Print what would be asked, checked and saved, where the value would
+#                              be typed, and whether it can be saved. Nothing is asked, sent or
+#                              saved.
+#   --help                     This text.
+#
+# The value is typed into a terminal, hidden. The shell an agent runs commands in takes no typing:
+# there the helper prints the command for the user to run in a terminal.
+#
+# Exit codes: 0 saved; 1 wrong use; 2 nothing, or nothing that looks like the kind, was entered;
+# 3 the server, or Telegram, rejected it; 4 it could not be checked; 5 it could not be saved;
+# 6 there was no terminal to type into.
+#
+# Needs: bash 3.2, curl.
+
+# Not traced: a trace prints every command with its values, the token included.
+set +x
+set +v
+# No -e: a failure is answered with its own exit code, never with a command's.
+set -uo pipefail
+# Every folder and file made here is the user's alone from its first moment.
+umask 077
+# Bytes, not letters of a locale: what does not look like a token is not one.
+export LC_ALL=C
+
+readonly exit_usage=1 exit_not_a_token=2 exit_rejected=3 exit_not_checked=4 exit_not_saved=5 exit_no_terminal=6
+readonly attempt_limit=3 timeout_seconds=30 value_limit=512
+readonly telegram_api_default='https://api.telegram.org'
+
+kind=''
+server=''
+out_file=''
+force=0
+skip_certificate_check=0
+use_stdin=0
+dry_run=0
+
+usage() {
+  # The comment at the top of this file, up to its first empty line.
+  sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+fail() {
+  # $1 = the exit code, the rest = what to say.
+  local code="$1"
+  shift
+  printf '%s\n' "$@"
+  exit "$code"
+}
+
+# Ctrl+C or a kill while the terminal shows nothing: the terminal gets its echo back, and no
+# temporary file stays behind.
+temporary_file=''
+trap '[ -n "$temporary_file" ] && rm -f "$temporary_file"; [ -t 0 ] && stty echo 2>/dev/null; exit 130' INT TERM
+
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    token|bot-token)
+      [ -z "$kind" ] || fail $exit_usage "Two kinds were given: $kind and $1. One of them."
+      kind="$1"
+      ;;
+    --server|--out-file)
+      [ $# -ge 2 ] && [ -n "${2-}" ] || fail $exit_usage "$1 needs a value."
+      if [ "$1" = --server ]; then server="$2"; else out_file="$2"; fi
+      shift
+      ;;
+    --force) force=1 ;;
+    --skip-certificate-check) skip_certificate_check=1 ;;
+    --stdin) use_stdin=1 ;;
+    --dry-run) dry_run=1 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) fail $exit_usage "Unknown option $1. --help lists them." ;;
+    *) fail $exit_usage "The kind is token or bot-token. --help says more." ;;
+  esac
+  shift
+done
+
+command -v curl > /dev/null 2>&1 || fail $exit_usage 'curl is needed, and was not found.'
+case "$(uname -s)" in
+  Linux*|Darwin*) ;;
+  *) fail $exit_usage 'ask-secret.sh is for macOS and Linux. On Windows run ask-secret.ps1.' ;;
+esac
+
+[ -n "$kind" ] || fail $exit_usage 'Pass the kind, token or bot-token. --help says more.'
+if [ "$kind" = token ]; then
+  [ -n "$server" ] || fail $exit_usage 'Kind token needs --server, the address of the HSM server: https://<HSM_DOMAIN>.'
+else
+  [ -z "$server" ] || fail $exit_usage 'Kind bot-token takes no --server: the token is checked with Telegram.'
+fi
+
+# An absolute http or https address without user information, query or fragment, cut after its
+# path: scheme://host[:port][/path]. Plain http is taken from this machine alone: to any other
+# address the token would travel in clear. Sets address_root (the address) and authority (its
+# host[:port]), or answers the usage error. $1 = the address, $2 = how the option is called.
+address_root() {
+  local scheme rest path
+  case "$1" in
+    https://*) scheme=https ;;
+    http://*) scheme=http ;;
+    *) fail $exit_usage "$2 must be an address like https://<HSM_DOMAIN>, without a password or a query." ;;
+  esac
+  # The address is not repeated in what follows: what was given there is not ours to print.
+  case "$1" in *[[:space:]]*|*'@'*|*'?'*|*'#'*)
+    fail $exit_usage "$2 must be an address like https://<HSM_DOMAIN>, without a password or a query." ;;
+  esac
+  rest="${1#*://}"
+  authority="${rest%%/*}"
+  path="${rest#"$authority"}"
+  [ -n "$path" ] || path='/'
+  [ -n "$authority" ] || fail $exit_usage "$2 must be an address like https://<HSM_DOMAIN>, without a password or a query."
+  if [ "$scheme" = http ]; then
+    case "$authority" in
+      localhost|localhost:*|127.0.0.1|127.0.0.1:*|'\[::1\]'|'\[::1\]':*) ;;
+      *) fail $exit_usage "$2 must be https://. Plain http:// is taken from localhost, 127.0.0.1 and ::1 alone." ;;
+    esac
+  fi
+  address_root="${scheme}://${authority}${path%/}"
+}
+
+if [ "$kind" = token ]; then
+  address_root "$server" --server
+  server_root="$address_root"
+  server_authority="$authority"
+fi
+telegram_root="${HSM_ASK_SECRET_TELEGRAM_API:-$telegram_api_default}"
+address_root "$telegram_root" HSM_ASK_SECRET_TELEGRAM_API
+telegram_root="$address_root"
+telegram_authority="$authority"
+
+kind_name='personal token'
+default_file='hsm-auth.header'
+if [ "$kind" = bot-token ]; then
+  kind_name='bot token'
+  default_file='telegram-bot.json'
+fi
+
+if [ -n "$out_file" ]; then
+  case "$out_file" in
+    /*) target="$out_file" ;;
+    *) target="$PWD/$out_file" ;;
+  esac
+else
+  [ -n "${HOME-}" ] || fail $exit_not_saved 'HOME is not set: pass --out-file.'
+  target="$HOME/.hsm/$default_file"
+fi
+target_folder="${target%/*}"
+
+# The root of the repository the folder lies in, or nothing. A work tree and a submodule keep a
+# .git file, a clone a .git folder. The folder need not exist.
+find_repository() {
+  local folder="$1" parent name
+  while :; do
+    for name in .git .hg .svn; do
+      if [ -e "$folder/$name" ] || [ -L "$folder/$name" ]; then
+        printf '%s\n' "$folder"
+        return 0
+      fi
+    done
+    parent="${folder%/*}"
+    [ -n "$parent" ] || parent='/'
+    [ "$parent" != "$folder" ] || return 0
+    folder="$parent"
+  done
+}
+
+# Whether the file can be saved is known before anything is asked for: nobody types a token that
+# cannot be kept.
+repository="$(find_repository "$target_folder")"
+[ -z "$repository" ] || fail $exit_not_saved "$target is inside a repository ($repository), where a file can be committed. Pass --out-file with a path outside it."
+if [ -e "$target" ] || [ -L "$target" ]; then
+  [ "$force" -eq 1 ] || fail $exit_not_saved "$target exists already. To replace it, add --force."
+  [ ! -d "$target" ] || fail $exit_not_saved "$target is a folder."
+fi
+
+access_note='access: your user only'
+
+if [ "$dry_run" -eq 1 ]; then
+  echo 'Dry run: nothing is asked, sent or saved.'
+  printf 'Kind:        %s\n' "$kind_name"
+  if [ "$kind" = token ]; then
+    printf 'Check with:  GET %s, the token in the Authorization header\n' "$server_root/api/v1/products"
+  else
+    printf 'Check with:  GET %s/bot<token>/getMe\n' "$telegram_root"
+  fi
+  folder_note=''
+  [ -e "$target_folder" ] || folder_note=' (its folder would be made)'
+  printf 'Save to:     %s, %s%s\n' "$target" "$access_note" "$folder_note"
+  if [ "$use_stdin" -eq 1 ] && [ ! -t 0 ]; then
+    typed_into='standard input'
+  elif [ "$use_stdin" -eq 1 ] || [ -t 0 ]; then
+    typed_into='the terminal this runs in'
+  else
+    typed_into='nowhere: there is no terminal, and no window is opened. The command for a terminal is printed (exit code 6)'
+  fi
+  printf 'Typed into:  %s\n' "$typed_into"
+  [ "$skip_certificate_check" -eq 0 ] || echo 'The certificate of the server would not be checked.'
+  exit 0
+fi
+
+[ -d "$target_folder" ] || mkdir -p "$target_folder" || fail $exit_not_saved "The folder $target_folder cannot be made."
+
+if [ "$use_stdin" -eq 0 ] && [ ! -t 0 ]; then
+  # No terminal to type into: the value is typed somewhere else.
+  own_path="$0"
+  case "$own_path" in /*) ;; *) own_path="$PWD/$own_path" ;; esac
+  own_command="bash \"$own_path\" $kind"
+  [ -z "$server" ] || own_command="$own_command --server \"$server\""
+  [ -z "$out_file" ] || own_command="$own_command --out-file \"$out_file\""
+  [ "$force" -eq 0 ] || own_command="$own_command --force"
+  [ "$skip_certificate_check" -eq 0 ] || own_command="$own_command --skip-certificate-check"
+  echo 'There is no terminal here to type into, and no window was opened.'
+  echo 'To type the token, run this in a terminal:'
+  echo "    $own_command"
+  exit $exit_no_terminal
+fi
+
+echo
+if [ "$kind" = token ]; then
+  echo 'HSM personal token'
+  echo 'Where to get it: the HSM web UI, the menu under your user name, Personal tokens. The token is shown once.'
+  echo 'Paste the token and press Enter. Nothing is shown while you paste.'
+  echo "It is checked with GET $server_root/api/v1/products, then saved to $target, $access_note."
+else
+  echo 'Telegram bot token'
+  echo 'Where to get it: in Telegram, the chat with @BotFather: /mybots, the bot, API Token (/newbot makes a bot).'
+  echo 'Paste the token and press Enter. Nothing is shown while you paste.'
+  echo "It is checked with Telegram getMe, then saved to $target, $access_note."
+fi
+
+# The value, hidden: nothing of what is typed or pasted is shown. Sets value.
+read_value() {
+  value=''
+  if [ "$use_stdin" -eq 1 ] && [ ! -t 0 ]; then
+    printf 'Token: '
+    IFS= read -r value || :
+    return 0
+  fi
+  IFS= read -r -s -p 'Token: ' value || :
+  echo
+}
+
+# Why the value cannot be a token of the kind, or nothing. The value is never in the answer.
+shape_problem() {
+  [ -n "$value" ] || { echo 'Nothing was entered.'; return 0; }
+  if [ "${#value}" -gt "$value_limit" ]; then
+    echo "It has ${#value} characters, more than any token. Copy the token alone."
+    return 0
+  fi
+  if [ "$kind" = bot-token ]; then
+    [[ "$value" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] && return 0
+    echo 'A bot token is two parts with a colon between, as @BotFather shows it: 123456789:AA... Copy the token alone, without a space or a line break.'
+    return 0
+  fi
+  [[ "$value" =~ ^[A-Za-z0-9._~+/-]+=*$ ]] && return 0
+  echo 'It has a character no token has: a space, a quote, a line break. Copy the token alone.'
+}
+
+# One GET. What is secret is in curl's configuration, read here from its standard input: in no
+# command line, where `ps` would show it, and in no file. $@ = the address and curl's options; the
+# configuration comes on the standard input, from a process substitution. Sets status (000 when
+# the road itself failed), body and curl_code. The function is never called in a pipeline, where
+# it would run in a subshell and lose what it sets.
+curl_get() {
+  local answer
+  if [ "$skip_certificate_check" -eq 1 ]; then
+    set -- --insecure "$@"
+  fi
+  curl_code=0
+  answer="$(curl -s --max-time "$timeout_seconds" --config - -w '
+%{http_code}' "$@")" || curl_code=$?
+  status="${answer##*$'\n'}"
+  body="${answer%$'\n'*}"
+}
+
+# What went wrong on the road, in a word: curl's own text is not shown, it can carry the address.
+road_kind() {
+  case "$1" in
+    5|6) echo resolve ;;
+    7|52|55|56) echo connect ;;
+    28) echo timeout ;;
+    35|51|53|54|58|59|60|64|66|77|80|82|83|90|91) echo certificate ;;
+    *) echo "curl exit $1" ;;
+  esac
+}
+
+# $1 = the road's kind, $2 = who did not answer, $3 = the option that skips the certificate.
+road_problem() {
+  case "$1" in
+    certificate) echo "the TLS connection failed, most often because the certificate of $2 is not trusted (with a self-signed one, add $3)" ;;
+    resolve) echo "the name $2 cannot be resolved. Check the address" ;;
+    connect) echo "nothing answers at $2. Check the address and the network" ;;
+    timeout) echo "$2 did not answer within $timeout_seconds seconds" ;;
+    *) echo "the request failed ($1)" ;;
+  esac
+}
+
+# The check of AGENT-SETUP.md, step 6: GET /api/v1/products answers 200 for a token the server
+# knows. Sets problem and code when the token is not accepted.
+check_personal_token() {
+  local skip_option
+  skip_option=--skip-certificate-check
+  echo "Checking the token with GET $server_root/api/v1/products ..."
+  curl_get -o /dev/null "$server_root/api/v1/products" < <(printf 'header = "Authorization: Bearer %s"\n' "$value")
+  problem=''
+  code=$exit_not_checked
+  if [ "$curl_code" -ne 0 ]; then
+    problem="Could not check the token: $(road_problem "$(road_kind "$curl_code")" "$server_authority" "$skip_option")."
+    return 0
+  fi
+  case "$status" in
+    200)
+      echo '  accepted (HTTP 200).'
+      return 0
+      ;;
+    401)
+      code=$exit_rejected
+      problem='The server did not accept the token (HTTP 401): it is no token of this server, or it was revoked.'
+      ;;
+    403)
+      code=$exit_rejected
+      problem='The server knows the token but lets it not use the management API (HTTP 403).'
+      ;;
+    3[0-9][0-9])
+      problem="Could not check the token: $server_authority sends elsewhere (HTTP $status), and the token is not sent after a redirect. Give the address it points to."
+      ;;
+    404)
+      problem="Could not check the token: there is no $server_root/api/v1/products (HTTP 404). Is that the address of the HSM server?"
+      ;;
+    *)
+      problem="Could not check the token: the server answered HTTP $status."
+      ;;
+  esac
+}
+
+# Telegram getMe answers the username of the bot: the botName of the file, and the proof that the
+# token is the bot's. Sets username; sets problem and code when the token is not accepted.
+check_bot_token() {
+  local ok
+  echo 'Checking the token with Telegram getMe ...'
+  curl_get < <(printf 'url = "%s/bot%s/getMe"\n' "$telegram_root" "$value")
+  problem=''
+  code=$exit_not_checked
+  if [ "$curl_code" -ne 0 ]; then
+    problem="Could not check the token: $(road_problem "$(road_kind "$curl_code")" "$telegram_authority" --skip-certificate-check). Where Telegram cannot be reached, set the bot in the web UI (Configuration -> Settings, tab Telegram)."
+    return 0
+  fi
+  ok="$(printf '%s' "$body" | sed -nE 's/.*"ok"[[:space:]]*:[[:space:]]*(true|false).*/\1/p' | tail -n 1)"
+  username="$(printf '%s' "$body" | sed -nE 's/.*"username"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_]*)".*/\1/p' | tail -n 1)"
+  if [ "$ok" = true ] && [[ "$username" =~ ^[A-Za-z0-9_]{5,32}$ ]]; then
+    echo "  accepted: the bot is @$username."
+    return 0
+  fi
+  if [ "$ok" = false ]; then
+    code=$exit_rejected
+    problem="Telegram did not accept the bot token (HTTP $status): it is no token of a bot, or it was revoked."
+    return 0
+  fi
+  problem="Could not check the token: Telegram answered HTTP $status without the bot's username."
+}
+
+# The file takes its content in a new file of its folder, the user's alone from its first byte,
+# and is moved into place at the end: a link of the same name is replaced, never written through.
+# $1 = the content, without the line feed at its end.
+save_file() {
+  local mode
+  temporary_file="$(mktemp "$target_folder/.ask-secret.XXXXXX")" || fail $exit_not_saved "$target cannot be saved: no file could be made next to it."
+  chmod 600 "$temporary_file" 2> /dev/null || { rm -f "$temporary_file"; fail $exit_not_saved "$target cannot be saved: its access could not be made the user's alone."; }
+  printf '%s\n' "$1" > "$temporary_file" || { rm -f "$temporary_file"; fail $exit_not_saved "$target cannot be saved: $temporary_file could not be written."; }
+  mv -f "$temporary_file" "$target" || { rm -f "$temporary_file"; fail $exit_not_saved "$target cannot be saved: it could not be moved into place."; }
+  temporary_file=''
+  mode="$(stat -c '%a' "$target" 2> /dev/null || stat -f '%Lp' "$target" 2> /dev/null)"
+  if [ "$mode" != 600 ]; then
+    rm -f "$target"
+    fail $exit_not_saved "$target cannot be saved: its access is not the user's alone (mode $mode). Choose a folder of a file system that keeps access rights."
+  fi
+}
+
+
+value=''
+username=''
+attempts=0
+piped=0
+if [ "$use_stdin" -eq 1 ] && [ ! -t 0 ]; then
+  piped=1
+fi
+while :; do
+  read_value
+  problem=''
+  code=$exit_not_a_token
+  # Spaces around the token, as a paste brings them, are cut away.
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  problem="$(shape_problem)"
+  if [ -z "$problem" ]; then
+    if [ "$kind" = token ]; then
+      check_personal_token
+    else
+      check_bot_token
+    fi
+  fi
+  [ -n "$problem" ] || break
+  value=''
+  attempts=$((attempts + 1))
+  if [ "$attempts" -ge "$attempt_limit" ] || [ "$piped" -eq 1 ] || [ "$problem" = 'Nothing was entered.' ]; then
+    fail "$code" "$problem"
+  fi
+  echo "$problem"
+  echo 'Paste it again, or press Enter to stop.'
+done
+
+if [ "$kind" = token ]; then
+  content="Authorization: Bearer $value"
+  what="personal token, ${#value} characters"
+else
+  content="{\"botName\":\"$username\",\"botToken\":\"$value\"}"
+  what="bot @$username, token of ${#value} characters"
+fi
+value=''
+save_file "$content"
+content=''
+
+echo "Saved $target: $what, $access_note."

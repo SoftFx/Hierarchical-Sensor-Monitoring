@@ -1,0 +1,776 @@
+<#
+.SYNOPSIS
+Asks for a secret HSM needs, checks it, and stores it where an agent can use it without seeing it.
+
+.DESCRIPTION
+An agent that sets up HSM (AGENT-SETUP.md) must never see a secret: the person types it into this
+helper. The helper reads the value hidden, checks it before anything is saved, and writes it to a
+file only the user can read, outside any repository. It prints the kind, the length and the result
+of the check, never the value: the value is in no command line, no message, and no file but the one
+it is saved to.
+
+Kinds:
+  token      An HSM personal token. Checked with GET <server>/api/v1/products, which answers 200
+             for a token the server knows. Saved as one line, `Authorization: Bearer <token>`: the
+             header file of `curl -H @<file>`.
+  bot-token  A Telegram bot token. Checked with Telegram getMe, which answers the bot's username.
+             Saved as JSON, botName and botToken: the body of PATCH /api/v1/telegram-bot.
+
+Files, unless -OutFile says otherwise: %USERPROFILE%\.hsm\hsm-auth.header and telegram-bot.json,
+with access for the user's account, SYSTEM and Administrators alone. A path inside a repository is
+refused, and so is a file that exists, unless -Force is given.
+
+The value is typed into a terminal, hidden. The shell an agent runs commands in takes no typing:
+there the helper opens a window of its own for the user or, with -NoWindow or where no window can
+be shown (a service, an SSH session), prints the command for the user to run in a terminal.
+
+Exit codes: 0 saved; 1 wrong use; 2 nothing, or nothing that looks like the kind, was entered;
+3 the server, or Telegram, rejected it; 4 it could not be checked; 5 it could not be saved;
+6 there was no terminal to type into, and no window was opened.
+
+.PARAMETER Kind
+token or bot-token.
+
+.PARAMETER Server
+The address of the HSM server, https://<HSM_DOMAIN>. Kind token needs it. Plain http is taken from
+localhost, 127.0.0.1 and ::1 alone.
+
+.PARAMETER OutFile
+Where to save. Default: the file of the kind under %USERPROFILE%\.hsm.
+
+.PARAMETER Force
+Replace the file when it exists.
+
+.PARAMETER SkipCertificateCheck
+Kind token: do not check the certificate of the server, for a self-signed one. Whoever stands
+between this machine and the server can then read the token.
+
+.PARAMETER StdIn
+Read the value from standard input instead of a terminal: for a password manager that pipes it,
+and for the helper's own tests. Nothing is echoed.
+
+.PARAMETER DryRun
+Print what would be asked, checked and saved, where the value would be typed, and whether it can be
+saved. Nothing is asked, sent or saved.
+
+.PARAMETER NoWindow
+Never open a window. With no terminal to type into, print the command to run instead.
+
+.PARAMETER Pause
+Wait for Enter before leaving, for a window that closes when the script ends. The helper passes it
+on itself when it opens a window.
+
+.PARAMETER Help
+Print this help.
+
+.EXAMPLE
+.\ask-secret.ps1 -Kind token -Server https://hsm.example.com
+
+.EXAMPLE
+.\ask-secret.ps1 -Kind bot-token
+
+.EXAMPLE
+.\ask-secret.ps1 -Kind token -Server https://hsm.example.com -DryRun
+#>
+# After the help: before it, Get-Help finds no help in the script.
+#Requires -Version 5.1
+[CmdletBinding()]
+param(
+    [ValidateSet('token', 'bot-token')]
+    [string] $Kind,
+
+    [string] $Server,
+
+    [string] $OutFile,
+
+    [switch] $Force,
+
+    [switch] $SkipCertificateCheck,
+
+    [switch] $StdIn,
+
+    [switch] $DryRun,
+
+    [switch] $NoWindow,
+
+    [switch] $Pause,
+
+    [switch] $Help
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+if ($Help) {
+    Get-Help -Full $PSCommandPath | Out-Host
+    exit 0
+}
+
+if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
+    'ask-secret.ps1 is for Windows. On macOS and Linux run ask-secret.sh.' | Out-Host
+    exit 1
+}
+
+# The exit codes of .DESCRIPTION, the same in ask-secret.sh.
+$usage = 1
+$notAToken = 2
+$rejected = 3
+$notChecked = 4
+$notSaved = 5
+$noTerminal = 6
+
+$attemptLimit = 3
+$timeoutSeconds = 30
+$valueLimit = 512
+$telegramApi = 'https://api.telegram.org'
+
+$kindNames = @{ token = 'personal token'; 'bot-token' = 'bot token' }
+$defaultFiles = @{ token = 'hsm-auth.header'; 'bot-token' = 'telegram-bot.json' }
+$hints = @{
+    token      = 'Where to get it: the HSM web UI, the menu under your user name, Personal tokens. The token is shown once.'
+    'bot-token' = 'Where to get it: in Telegram, the chat with @BotFather: /mybots, the bot, API Token (/newbot makes a bot).'
+}
+
+# Everything the helper says is written here, failures too: an agent reads one stream. Captured,
+# it is UTF-8 whatever the console's code page is, a path can hold any character. On a terminal
+# it is the console's own writer, which flushes by itself and has no AutoFlush to set.
+if ([Console]::IsOutputRedirected) {
+    $script:sayWriter = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false))
+    $script:sayWriter.AutoFlush = $true
+} else {
+    $script:sayWriter = [Console]::Out
+}
+
+function Say([string] $Text) {
+    $script:sayWriter.WriteLine($Text)
+}
+
+function Stop-Script([int] $Code, [string] $Text) {
+    Say $Text
+    exit $Code
+}
+
+# Windows PowerShell on an old .NET speaks TLS 1.0 alone unless told otherwise. What is changed
+# in this process is given back at the end: run in the session of a user, the helper leaves the
+# session as it was.
+$protocolsBefore = [Net.ServicePointManager]::SecurityProtocol
+$certificateCallbackBefore = [Net.ServicePointManager]::ServerCertificateValidationCallback
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+}
+Add-Type -AssemblyName System.Net.Http
+
+# -SkipCertificateCheck: the method that takes every certificate, made before anything is asked for.
+$script:certificateBypass = $null
+$script:acceptOfMessage = [System.Func[System.Net.Http.HttpRequestMessage, System.Security.Cryptography.X509Certificates.X509Certificate2, System.Security.Cryptography.X509Certificates.X509Chain, System.Net.Security.SslPolicyErrors, bool]]
+
+
+function Get-AddressRoot([string] $Address, [string] $Option) {
+    # An absolute http or https address without user information, query or fragment, cut after
+    # its path: scheme://host[:port][/path]. Plain http is taken from this machine alone: to any
+    # other address the token would travel in clear.
+    $parsed = $null
+    if (-not [Uri]::TryCreate($Address, [UriKind]::Absolute, [ref] $parsed) -or $parsed.UserInfo) {
+        Stop-Script $usage "$Option must be an address like https://<HSM_DOMAIN>, without a password or a query."
+    }
+    $loopback = 'localhost', '127.0.0.1', '::1'
+    if ($parsed.Scheme -ne 'https' -and -not ($parsed.Scheme -eq 'http' -and $loopback -contains $parsed.Host)) {
+        # The address is not repeated: what was given there is not ours to print.
+        Stop-Script $usage "$Option must be https://. Plain http:// is taken from localhost, 127.0.0.1 and ::1 alone."
+    }
+    if ($parsed.Query -or $parsed.Fragment) {
+        Stop-Script $usage "$Option must have no query and no fragment."
+    }
+    return $parsed.GetLeftPart([UriPartial]::Path).TrimEnd('/')
+}
+
+function Test-IsThere([string] $Path) {
+    # Test-Path answers false for a link whose target is gone, and for nothing here.
+    return $null -ne (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+}
+
+function Find-Repository([string] $Directory) {
+    # The root of the repository the directory lies in, or nothing. A work tree and a submodule
+    # keep a .git file, a clone a .git folder.
+    $directory = [IO.Path]::GetFullPath($Directory)
+    while ($directory) {
+        foreach ($name in '.git', '.hg', '.svn') {
+            if (Test-IsThere (Join-Path $directory $name)) {
+                return $directory
+            }
+        }
+        $parent = [IO.Path]::GetDirectoryName($directory)
+        if ($parent -eq $directory) {
+            break
+        }
+        $directory = $parent
+    }
+    return $null
+}
+
+function Get-PrivateAcl([bool] $Folder) {
+    $acl = if ($Folder) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner($script:account)
+    foreach ($sid in $script:trustedSids) {
+        $inherit = if ($Folder) { [Security.AccessControl.InheritanceFlags] 'ContainerInherit, ObjectInherit' } else { [Security.AccessControl.InheritanceFlags]::None }
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inherit, [Security.AccessControl.PropagationFlags]::None, 'Allow')))
+    }
+    return $acl
+}
+
+function Assert-IsPrivate([string] $Path, [bool] $Folder) {
+    # True when nothing but the trusted accounts has any access, inherited or not.
+    $acl = Get-Acl -LiteralPath $Path
+    if (-not $acl.AreAccessRulesProtected) {
+        return $false
+    }
+    $trusted = @($script:trustedSids | ForEach-Object { $_.Value })
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne 'Allow' -or $trusted -notcontains $rule.IdentityReference.Value) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function New-PrivateFolder([string] $Path) {
+    try {
+        # Without -Force: a folder made by someone else meanwhile is not ours to change.
+        New-Item -ItemType Directory -Path $Path | Out-Null
+        Set-Acl -LiteralPath $Path -AclObject (Get-PrivateAcl $true)
+    } catch {
+        Stop-Script $notSaved "The folder $Path cannot be made: $($_.Exception.GetBaseException().Message)"
+    }
+}
+
+function Save-PrivateFile([string] $Path, [string] $Content) {
+    # The file is made private while still empty, and takes its content only then. It is moved
+    # into place at the end: a link of the same name is replaced, never written through.
+    $temporary = Join-Path (Split-Path -Parent $Path) ('.' + (Split-Path -Leaf $Path) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        New-Item -ItemType File -Path $temporary | Out-Null
+        Set-Acl -LiteralPath $temporary -AclObject (Get-PrivateAcl $false)
+        if (-not (Assert-IsPrivate $temporary $false)) {
+            throw 'The file could not be made private.'
+        }
+        [IO.File]::WriteAllText($temporary, $Content, [Text.UTF8Encoding]::new($false))
+        if (Test-IsThere $Path) {
+            Remove-Item -LiteralPath $Path -Force
+        }
+        [IO.File]::Move($temporary, $Path)
+        if (-not (Assert-IsPrivate $Path $false)) {
+            Remove-Item -LiteralPath $Path -Force
+            throw 'The file did not stay private.'
+        }
+    } catch {
+        Stop-Script $notSaved "$Path cannot be saved: $($_.Exception.GetBaseException().Message)"
+    } finally {
+        if (Test-IsThere $temporary) {
+            Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Add-CertificateBypass {
+    # -SkipCertificateCheck. The accepting method is compiled, not written as a script block: it
+    # is called on the thread of the TLS handshake, where no runspace is. It is made before
+    # anything is asked for: when it cannot be made, that is told with no token typed.
+    try {
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            # .NET Framework: its handler asks the ServicePointManager. The compiler of Windows
+            # PowerShell knows the assemblies of the system alone, and this method needs no other.
+            if (-not ('AskSecret.CertificateBypassOfServer' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
+
+namespace AskSecret
+{
+    // -SkipCertificateCheck: every certificate is taken, whatever it says.
+    public static class CertificateBypassOfServer
+    {
+        public static bool Accept(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors)
+        {
+            return true;
+        }
+    }
+}
+'@
+            }
+            $accept = [Net.Security.RemoteCertificateValidationCallback]
+            [Net.ServicePointManager]::ServerCertificateValidationCallback = [AskSecret.CertificateBypassOfServer].GetMethod('Accept').CreateDelegate($accept, $null)
+        } else {
+            if (-not ('AskSecret.CertificateBypassOfMessage' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Net.Http;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
+
+namespace AskSecret
+{
+    // -SkipCertificateCheck: every certificate is taken, whatever it says.
+    public static class CertificateBypassOfMessage
+    {
+        public static bool Accept(HttpRequestMessage message, X509Certificate2 certificate, X509Chain chain, SslPolicyErrors errors)
+        {
+            return true;
+        }
+    }
+}
+'@
+            }
+            $script:certificateBypass = [AskSecret.CertificateBypassOfMessage].GetMethod('Accept').CreateDelegate($script:acceptOfMessage, $null)
+        }
+    } catch {
+        Stop-Script $usage "The certificate of the server cannot be left unchecked here ($($_.Exception.GetBaseException().GetType().Name)). Run without -SkipCertificateCheck."
+    }
+}
+
+function Get-FailureKind([Exception] $Failure) {
+    # What went wrong on the road, in a word. The exception's own text is not returned: a failure
+    # on the road to Telegram carries the request's address, the token included.
+    $unresolved = $false
+    $unreached = $false
+    $timedOut = $false
+    for ($exception = $Failure; $null -ne $exception; $exception = $exception.InnerException) {
+        if ($exception -is [Security.Authentication.AuthenticationException] -or $exception -is [IO.IOException]) {
+            # The TLS handshake failed: on the road of .NET Core with nothing but an IOException.
+            return 'certificate'
+        }
+        if ($exception -is [TimeoutException] -or $exception -is [Threading.Tasks.TaskCanceledException]) {
+            $timedOut = $true
+        }
+        if ($exception -is [Net.WebException]) {
+            switch ($exception.Status) {
+                'TrustFailure'              { return 'certificate' }
+                'SecureChannelFailure'      { return 'certificate' }
+                'NameResolutionFailure'     { $unresolved = $true }
+                'ProxyNameResolutionFailure' { $unresolved = $true }
+                'Timeout'                   { $timedOut = $true }
+                'RequestCanceled'           { $timedOut = $true }
+                default                     { $unreached = $true }
+            }
+        }
+        if ($exception -is [Net.Sockets.SocketException]) {
+            if ($exception.SocketErrorCode -in 'HostNotFound', 'NoData', 'TryAgain') {
+                $unresolved = $true
+            } else {
+                $unreached = $true
+            }
+        }
+    }
+    if ($timedOut) {
+        return 'timeout'
+    }
+    if ($unresolved) {
+        return 'resolve'
+    }
+    if ($unreached) {
+        return 'connect'
+    }
+    return 'unknown'
+}
+
+function Get-RoadProblem([string] $Failure, [string] $Authority) {
+    switch ($Failure) {
+        'certificate' { return "the TLS connection failed, most often because the certificate of $Authority is not trusted (with a self-signed one, add -SkipCertificateCheck)" }
+        'resolve'     { return "the name $Authority cannot be resolved. Check the address" }
+        'connect'     { return "nothing answers at $Authority. Check the address and the network" }
+        'timeout'     { return "$Authority did not answer within $timeoutSeconds seconds" }
+        default       { return "the request failed ($Failure)" }
+    }
+}
+
+function Get-HttpAnswer([string] $Url, [string] $Token, [bool] $ReadBody) {
+    # One GET. The token travels in the Authorization header and in no command line, and is not
+    # sent after a redirect. Answers the status code and, when asked, the body; when the road
+    # itself fails, a status of 0 and what went wrong on it.
+    $handler = $null
+    $client = $null
+    $request = $null
+    $response = $null
+    try {
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.AllowAutoRedirect = $false
+        if ($SkipCertificateCheck -and $null -ne $script:certificateBypass) {
+            $handler.ServerCertificateCustomValidationCallback = $script:certificateBypass
+        }
+        $client = New-Object System.Net.Http.HttpClient($handler)
+        $client.Timeout = [TimeSpan]::FromSeconds($timeoutSeconds)
+        $client.MaxResponseContentBufferSize = 1MB
+        $request = New-Object System.Net.Http.HttpRequestMessage([Net.Http.HttpMethod]::Get, $Url)
+        if ($Token) {
+            $request.Headers.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $Token)
+        }
+        $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        $body = $null
+        if ($ReadBody) {
+            $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        }
+        $redirect = if ($response.Headers.Location) { [string] $response.Headers.Location } else { $null }
+        return [pscustomobject]@{ Status = [int] $response.StatusCode; Body = $body; Redirect = $redirect; Failure = $null }
+    } catch {
+        return [pscustomobject]@{ Status = 0; Body = $null; Redirect = $null; Failure = (Get-FailureKind $_.Exception) }
+    } finally {
+        if ($null -ne $response) { $response.Dispose() }
+        if ($null -ne $request) { $request.Dispose() }
+        if ($null -ne $client) { $client.Dispose() }
+        if ($null -ne $handler) { $handler.Dispose() }
+    }
+}
+
+function Get-ShapeProblem([string] $Value) {
+    # Why the value cannot be a token of the kind, or nothing. The value is never in the answer.
+    if ([string]::IsNullOrEmpty($Value)) {
+        return 'Nothing was entered.'
+    }
+    if ($Value.Length -gt $valueLimit) {
+        return "It has $($Value.Length) characters, more than any token. Copy the token alone."
+    }
+    if ($Kind -eq 'bot-token') {
+        if ($Value -notmatch '^[0-9]+:[A-Za-z0-9_-]+$') {
+            return 'A bot token is two parts with a colon between, as @BotFather shows it: 123456789:AA... Copy the token alone, without a space or a line break.'
+        }
+    } elseif ($Value -notmatch '^[A-Za-z0-9._~+/-]+=*$') {
+        return 'It has a character no token has: a space, a quote, a line break. Copy the token alone.'
+    }
+    return $null
+}
+
+function New-Verdict([bool] $Accepted, [int] $Code, [string] $Problem, [string] $Username) {
+    # What a check answers: accepted or not, and when not, the exit code and what to tell.
+    return [pscustomobject]@{ Accepted = $Accepted; Code = $Code; Problem = $Problem; Username = $Username }
+}
+
+function Test-PersonalToken([string] $Value) {
+    # The check of AGENT-SETUP.md, step 6: GET /api/v1/products answers 200 for a token the server
+    # knows.
+    Say "Checking the token with GET $checkUrl ..."
+    $answer = Get-HttpAnswer $checkUrl $Value $false
+    if ($null -ne $answer.Failure) {
+        return (New-Verdict $false $notChecked "Could not check the token: $(Get-RoadProblem $answer.Failure $authority)." $null)
+    }
+    if ($answer.Status -eq 200) {
+        Say '  accepted (HTTP 200).'
+        return (New-Verdict $true 0 $null $null)
+    }
+    $code = $notChecked
+    $problem = "Could not check the token: the server answered HTTP $($answer.Status)."
+    if ($answer.Status -eq 401) {
+        $code = $rejected
+        $problem = 'The server did not accept the token (HTTP 401): it is no token of this server, or it was revoked.'
+    } elseif ($answer.Status -eq 403) {
+        $code = $rejected
+        $problem = 'The server knows the token but lets it not use the management API (HTTP 403).'
+    } elseif ($answer.Status -ge 300 -and $answer.Status -lt 400) {
+        $problem = "Could not check the token: $authority sends elsewhere (HTTP $($answer.Status), to $($answer.Redirect)), and the token is not sent after a redirect. Give the address it points to."
+    } elseif ($answer.Status -eq 404) {
+        $problem = "Could not check the token: there is no $checkUrl (HTTP 404). Is that the address of the HSM server?"
+    }
+    return (New-Verdict $false $code $problem $null)
+}
+
+function Test-BotToken([string] $Value) {
+    # Telegram getMe answers the username of the bot: the botName of the file, and the proof that
+    # the token is the bot's.
+    Say 'Checking the token with Telegram getMe ...'
+    $answer = Get-HttpAnswer "$telegramRoot/bot$Value/getMe" $null $true
+    if ($null -ne $answer.Failure) {
+        $problem = "Could not check the token: $(Get-RoadProblem $answer.Failure $telegramAuthority). Where Telegram cannot be reached, set the bot in the web UI (Configuration -> Settings, tab Telegram)."
+        return (New-Verdict $false $notChecked $problem $null)
+    }
+    $ok = $null
+    $username = $null
+    try {
+        $json = $answer.Body | ConvertFrom-Json
+        $okProperty = $json.PSObject.Properties['ok']
+        if ($null -ne $okProperty) {
+            $ok = $okProperty.Value
+        }
+        $resultProperty = $json.PSObject.Properties['result']
+        if ($null -ne $resultProperty) {
+            $usernameProperty = $resultProperty.Value.PSObject.Properties['username']
+            if ($null -ne $usernameProperty) {
+                $username = [string] $usernameProperty.Value
+            }
+        }
+    } catch {
+        # No JSON: an answer nobody can use, told of below.
+    }
+    if ($ok -eq $true -and $username -match '^[A-Za-z0-9_]{5,32}$') {
+        Say "  accepted: the bot is @$username."
+        return (New-Verdict $true 0 $null $username)
+    }
+    if ($ok -eq $false) {
+        $problem = "Telegram did not accept the bot token (HTTP $($answer.Status)): it is no token of a bot, or it was revoked."
+        return (New-Verdict $false $rejected $problem $null)
+    }
+    $problem = "Could not check the token: Telegram answered HTTP $($answer.Status) without the bot's username."
+    return (New-Verdict $false $notChecked $problem $null)
+}
+
+function Read-Value {
+    # The value, hidden. Piped, it is read and not echoed; on a terminal an asterisk is shown per
+    # key and nothing of what is pasted.
+    if ($StdIn -and [Console]::IsInputRedirected) {
+        return [Console]::In.ReadLine()
+    }
+    $secure = Read-Host -AsSecureString -Prompt 'Token: '
+    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try {
+        return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
+    } finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
+        $secure.Dispose()
+    }
+}
+
+function Quote-Argument([string] $Argument) {
+    # Always quoted: the command is read by a shell the helper does not know.
+    return '"' + $Argument + '"'
+}
+
+function Get-OwnArguments {
+    # The arguments of another run of this helper: the same ones, without those that say how it was
+    # run (they are decided anew). The program itself is not among them: Start-Process takes it
+    # apart, and given twice it is taken for a command to run.
+    $parts = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote-Argument $PSCommandPath))
+    foreach ($parameter in $boundParameters.Keys) {
+        if ($runParameters -contains $parameter) {
+            continue
+        }
+        $parts += '-' + $parameter
+        $value = $boundParameters[$parameter]
+        if ($value -isnot [Management.Automation.SwitchParameter]) {
+            $parts += Quote-Argument ([string] $value)
+        }
+    }
+    return $parts
+}
+
+function Print-TheCommand([string] $WhyNoWindow) {
+    $why = ''
+    if ($WhyNoWindow) {
+        $why = " ($WhyNoWindow)"
+    }
+    Say "There is no terminal here to type into, and no window was opened$why."
+    Say 'To type the token, run this in a terminal (PowerShell, cmd or Windows Terminal):'
+    Say ('    ' + (Get-OwnCommand) -join ' ')
+    exit $noTerminal
+}
+
+function Get-OwnCommand {
+    # This helper as one command line for a terminal.
+    return @(Quote-Argument $powerShellExe) + @(Get-OwnArguments)
+}
+
+function Get-WhereTyped {
+    # Where the value is typed, as this run goes on to decide it: a dry run says it, and with it
+    # the command of the window, to be run as it is.
+    if ($StdIn -and [Console]::IsInputRedirected) {
+        return 'standard input'
+    }
+    if ($StdIn -or -not [Console]::IsInputRedirected) {
+        return 'the terminal this runs in'
+    }
+    if (-not $NoWindow -and [Environment]::UserInteractive) {
+        return 'a window of this helper''s own, opened with: ' + ((@(Get-OwnCommand) + '-Pause') -join ' ')
+    }
+    return 'nowhere: there is no terminal, and no window is opened. The command for a terminal is printed (exit code 6)'
+}
+
+function Start-InOwnWindow {
+    # Nobody can type into the shell this runs in: a window of the helper's own is opened for the
+    # user, and this waits for it. The window's helper saves the file; its exit code is answered.
+    $process = $null
+    try {
+        $process = Start-Process -FilePath $powerShellExe -ArgumentList (@(Get-OwnArguments) + '-Pause') -PassThru
+        $null = $process.Handle # read while it runs, for the exit code to be there once it ended
+    } catch {
+        # Nothing was typed yet: the reason is said as it is.
+        Print-TheCommand $_.Exception.GetBaseException().Message
+    }
+    Say 'There is no terminal here to type into. A window is opened for the token: it waits for it.'
+    $process.WaitForExit()
+    $code = $process.ExitCode
+    if ($code -eq 0 -and -not (Test-IsThere $target)) {
+        $code = $notSaved
+    }
+    switch ($code) {
+        0       { Say "Saved $target." }
+        2       { Say 'The helper in the window saved nothing: nothing that looks like the token was entered.' }
+        3       { Say 'The helper in the window saved nothing: the token was rejected.' }
+        4       { Say 'The helper in the window saved nothing: the token could not be checked. The window says why.' }
+        5       { Say 'The helper in the window saved nothing: the file could not be saved. The window says why.' }
+        default { Say 'The window was closed before the token was saved.' }
+    }
+    exit $code
+}
+
+
+try {
+    if ($Kind -notin 'token', 'bot-token') {
+        Stop-Script $usage 'Pass -Kind token or -Kind bot-token. -Help says more.'
+    }
+    if ($Kind -eq 'token' -and [string]::IsNullOrWhiteSpace($Server)) {
+        Stop-Script $usage 'Kind token needs -Server, the address of the HSM server: https://<HSM_DOMAIN>.'
+    }
+    if ($Kind -eq 'bot-token' -and $Server) {
+        Stop-Script $usage 'Kind bot-token takes no -Server: the token is checked with Telegram.'
+    }
+
+    # The parameters as they were bound, kept before a function's own $PSBoundParameters hides them.
+    $boundParameters = $PSBoundParameters
+    $runParameters = 'StdIn', 'DryRun', 'NoWindow', 'Pause', 'Help'
+    $powerShellExe = (Get-Process -Id $PID).Path
+
+    # What is private on this machine: the account itself, and the two accounts that can always
+    # take a file anyway.
+    $script:account = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $script:trustedSids = @($script:account) + @('S-1-5-18', 'S-1-5-32-544' | ForEach-Object { New-Object Security.Principal.SecurityIdentifier($_) })
+
+    $telegramRoot = if ($env:HSM_ASK_SECRET_TELEGRAM_API) { Get-AddressRoot $env:HSM_ASK_SECRET_TELEGRAM_API 'HSM_ASK_SECRET_TELEGRAM_API' } else { $telegramApi }
+    $telegramAuthority = ([Uri] $telegramRoot).Authority
+
+    $checkUrl = $null
+    $authority = $null
+    if ($Kind -eq 'token') {
+        $serverRoot = Get-AddressRoot $Server '-Server'
+        $checkUrl = "$serverRoot/api/v1/products"
+        $authority = ([Uri] $serverRoot).Authority
+    }
+
+    $target = if ($OutFile) {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile)
+    } else {
+        Join-Path (Join-Path $HOME '.hsm') $defaultFiles[$Kind]
+    }
+    $targetFolder = Split-Path -Parent $target
+
+    # Whether the file can be saved is known before anything is asked for: nobody types a token
+    # that cannot be kept.
+    $repository = Find-Repository $targetFolder
+    if ($null -ne $repository) {
+        Stop-Script $notSaved "$target is inside a repository ($repository), where a file can be committed. Pass -OutFile with a path outside it."
+    }
+    if (Test-IsThere $target) {
+        if (-not $Force) {
+            Stop-Script $notSaved "$target exists already. To replace it, add -Force."
+        }
+        if (Test-Path -LiteralPath $target -PathType Container) {
+            Stop-Script $notSaved "$target is a folder."
+        }
+    }
+
+    if ($DryRun) {
+        Say 'Dry run: nothing is asked, sent or saved.'
+        Say "Kind:        $($kindNames[$Kind])"
+        if ($Kind -eq 'token') {
+            Say "Check with:  GET $checkUrl, the token in the Authorization header"
+        } else {
+            Say "Check with:  GET $telegramRoot/bot<token>/getMe"
+        }
+        $folderNote = if (Test-IsThere $targetFolder) { '' } else { ' (its folder would be made)' }
+        Say "Save to:     $target, access: your user account, SYSTEM and Administrators$folderNote"
+        Say "Typed into:  $(Get-WhereTyped)"
+        if ($SkipCertificateCheck) {
+            Say 'The certificate of the server would not be checked.'
+        }
+        exit 0
+    }
+
+    if ($SkipCertificateCheck) {
+        # Before anything is asked for: when the certificate cannot be left unchecked here, that
+        # is told with no token typed.
+        Add-CertificateBypass
+    }
+
+    if (-not (Test-IsThere $targetFolder)) {
+        New-PrivateFolder $targetFolder
+    }
+
+    if (-not $StdIn -and [Console]::IsInputRedirected) {
+        # Read-Host -AsSecureString waits forever for a console: with none, the value is typed
+        # somewhere else.
+        if (-not $NoWindow -and [Environment]::UserInteractive) {
+            Start-InOwnWindow
+        }
+        Print-TheCommand
+    }
+
+    if ($Pause) {
+        $Host.UI.RawUI.WindowTitle = "HSM: $($kindNames[$Kind])"
+    }
+
+    $accessNote = 'access: your user account, SYSTEM and Administrators'
+    Say ''
+    Say $(if ($Kind -eq 'token') { 'HSM personal token' } else { 'Telegram bot token' })
+    Say $hints[$Kind]
+    Say 'Paste the token and press Enter. Nothing is shown while you paste.'
+    if ($Kind -eq 'token') {
+        Say "It is checked with GET $checkUrl, then saved to $target, $accessNote."
+    } else {
+        Say "It is checked with Telegram getMe, then saved to $target, $accessNote."
+    }
+
+    $value = $null
+    $username = $null
+    $attempts = 0
+    $piped = $StdIn -and [Console]::IsInputRedirected
+    while ($true) {
+        if ($piped) {
+            $script:sayWriter.Write('Token: ')
+            $script:sayWriter.Flush()
+        }
+        $value = [string] (Read-Value)
+        $problem = $null
+        $code = $notAToken
+        if ([string]::IsNullOrEmpty($value)) {
+            $problem = 'Nothing was entered.'
+        } else {
+            $value = $value.Trim()
+            $problem = Get-ShapeProblem $value
+            if ($null -eq $problem) {
+                $verdict = if ($Kind -eq 'token') { Test-PersonalToken $value } else { Test-BotToken $value }
+                if ($verdict.Accepted) {
+                    $username = $verdict.Username
+                    break
+                }
+                $problem = $verdict.Problem
+                $code = $verdict.Code
+            }
+        }
+        $value = $null
+        $attempts++
+        if ($attempts -ge $attemptLimit -or $piped -or $problem -eq 'Nothing was entered.') {
+            Stop-Script $code $problem
+        }
+        Say $problem
+        Say 'Paste it again, or press Enter to stop.'
+    }
+
+    $content = if ($Kind -eq 'token') { "Authorization: Bearer $value`n" } else { '{"botName":"' + $username + '","botToken":"' + $value + '"}' + "`n" }
+    $length = $value.Length
+    $value = $null
+    Save-PrivateFile $target $content
+    $content = $null
+
+    $what = if ($Kind -eq 'token') { "personal token, $length characters" } else { "bot @$username, token of $length characters" }
+    Say "Saved $target`: $what, $accessNote."
+} catch {
+    # Only the type of the failure: what it says is not ours to print before it is read.
+    Stop-Script $notSaved "The helper failed before it saved anything ($($_.Exception.GetBaseException().GetType().Name))."
+} finally {
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        [Net.ServicePointManager]::SecurityProtocol = $protocolsBefore
+        [Net.ServicePointManager]::ServerCertificateValidationCallback = $certificateCallbackBefore
+    }
+}
+
+if ($Pause) {
+    [void](Read-Host 'Press Enter to close this window')
+}

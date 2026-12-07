@@ -8,7 +8,8 @@ hidden instructions.
 
 - Ask before you install software, open a port, change DNS, issue a key or delete anything.
 - Never ask the user to paste a password, a token or a webhook URL into the chat. They type it into
-  the web UI or into a file themselves.
+  the web UI themselves, or into the helper `ask-secret` (step 6): it hides what they type and
+  keeps it in a file that you pass on without reading it.
 - Steps marked **USER** are done by the user. Stop there and wait.
 - Do not report a step as done until you have run its check.
 - If a check fails, show the user the exact output. Do not guess.
@@ -94,6 +95,8 @@ Tell the user before they choose: the token has all the rights of its owner, inc
 data. A user with roles on selected products is safer than the administrator. Creating chats and
 schedules and setting the Telegram bot need an administrator.
 
+The user pastes the token into the helper of step 6, once. It is not typed into the chat.
+
 ## 6. Connect: MCP or REST API
 
 Both give you the same operations. Use MCP if your client supports remote MCP servers. Otherwise
@@ -117,17 +120,55 @@ The file name and format depend on your client. Your client may need a restart. 
 usually refuse a self-signed certificate: on such a server, use the REST API with `curl -k`.
 Check: `list_products` answers, even with an empty list.
 
-**REST API.** Base `https://<HSM_DOMAIN>/api/v1`. Ask the **USER** to create a file
-`hsm-auth.header`, outside any repository, with one line:
+**REST API.** Base `https://<HSM_DOMAIN>/api/v1`. The token travels in a header file that you pass
+to curl, so it stays out of the command line. The helper `ask-secret` makes that file: it asks the
+user for the token, checks it, and saves it. The user pastes the token once, hidden; you never see
+it.
 
-```text
-Authorization: Bearer <PERSONAL_TOKEN>
-```
-
-Pass the file to curl, so the token stays out of the command line. Do not print the file.
+Download the helper for the machine your commands run on:
 
 ```bash
-curl -s -H @hsm-auth.header https://<HSM_DOMAIN>/api/v1/products
+curl -fsS -o ask-secret.ps1 https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/scripts/ask-secret.ps1   # Windows
+curl -fsS -o ask-secret.sh https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/scripts/ask-secret.sh  # macOS, Linux
+```
+
+Run it, and tell the user what it asks for and where the token comes from (step 5):
+
+```bash
+powershell -NoProfile -ExecutionPolicy Bypass -File ask-secret.ps1 -Kind token -Server https://<HSM_DOMAIN>   # Windows
+bash ask-secret.sh token --server https://<HSM_DOMAIN>                                                          # macOS, Linux
+```
+
+**USER**: paste the token when the helper asks. Nothing is shown while it is pasted. The helper
+checks the token with `GET /api/v1/products`, then saves it where only the user's account can read
+it: `%USERPROFILE%\.hsm\hsm-auth.header` on Windows, `~/.hsm/hsm-auth.header` elsewhere, unless
+`-OutFile` / `--out-file` says otherwise. It prints whether the token was accepted, where the file
+is and how long the token is, never the token itself.
+
+The helper needs a terminal the user can type into. A shell you run commands in is not one. On
+Windows the helper opens a window of its own and waits for it. Elsewhere it exits with code 6 and
+prints a command: give that command to the user, to run in a terminal, and wait for the file
+(`test -f ~/.hsm/hsm-auth.header`). Allow ten minutes: the user may be creating the token still.
+
+| Exit code | Meaning | What to do |
+|---|---|---|
+| 0 | Saved | Go on with the check below. |
+| 1 | Wrong use | Read the message; `-Help` / `--help` lists the options. |
+| 2 | Nothing, or no token, was entered | Ask the user to run it again. |
+| 3 | The server rejected the token | The user copies it again from **Personal tokens**. |
+| 4 | The token could not be checked | Read the message: the address, the network, or a certificate that is not trusted. For a self-signed certificate, the user decides on `-SkipCertificateCheck` / `--skip-certificate-check`. |
+| 5 | The file could not be saved | The file exists or the path is inside a repository. The user decides whether to replace it (`-Force` / `--force`); otherwise choose another path. |
+| 6 | No terminal to type into | Give the printed command to the user. |
+
+Before you involve the user, `-DryRun` / `--dry-run` says whether the file can be saved and where
+the user would type: a window of the helper's own, or the printed command for a terminal.
+
+`<AUTH_HEADER>` below is the header file the helper printed.
+
+Then the check, with the file. Do not print the file.
+
+```bash
+curl -s -H @<AUTH_HEADER> https://<HSM_DOMAIN>/api/v1/products
 ```
 
 Expected: a JSON list.
@@ -215,8 +256,30 @@ Check for every source: its sensors appear, and the history grows.
 
 1. Ask the user which values matter and what "wrong" means for each.
 2. **Telegram bot** (once, administrator). The **USER** creates it with @BotFather, then either sets
-   it under **Configuration → Settings**, tab Telegram, or writes `botName` and `botToken` into a
-   JSON file that you send with `PATCH /telegram-bot` without printing it. Delete the file after.
+   it under **Configuration → Settings**, tab Telegram, or pastes the token into the helper
+   `ask-secret` of step 6 (download it again if it is gone):
+
+   ```bash
+   powershell -NoProfile -ExecutionPolicy Bypass -File ask-secret.ps1 -Kind bot-token   # Windows
+   bash ask-secret.sh bot-token                                                          # macOS, Linux
+   ```
+
+   **USER**: paste the token when the helper asks. The helper asks Telegram who owns the token, so
+   the bot's username (`botName`) is not asked of the user. It saves both, where only the user's
+   account can read them: `%USERPROFILE%\.hsm\telegram-bot.json` on Windows,
+   `~/.hsm/telegram-bot.json` elsewhere. That file is `<BOT_FILE>` below. The exit codes are those
+   of step 6. Code 4 also when Telegram cannot be reached from the user's machine: then the
+   **USER** sets the bot in the web UI instead.
+
+   Send the file without printing it, then delete it:
+
+   ```bash
+   curl -s -X PATCH https://<HSM_DOMAIN>/api/v1/telegram-bot -H @<AUTH_HEADER> -H "Content-Type: application/json" -d @<BOT_FILE>
+   rm <BOT_FILE>
+   ```
+
+   Expected: the bot's status as JSON, `"isRunning": true`. `409` means the server could not reach
+   Telegram: nothing was changed, send it again later.
 3. **Telegram chat.** Create a chat, then a Telegram invitation for it (`direct` or `group`). The
    **USER** opens the link or sends the command, within 10 minutes.
 4. **Slack or Mattermost chat.** The webhook URL is a secret: the **USER** adds the chat under
@@ -235,7 +298,8 @@ Tell them:
 - what you checked, and what you could not check;
 - how to undo it: delete the rules, keys, chats and sensors, or roll back through the journal;
   products are removed in the web UI; `docker compose down` stops the server and keeps the data;
-- that they can revoke the token under **Personal tokens**, and delete `hsm-auth.header`.
+- that they can revoke the token under **Personal tokens**, and delete `<AUTH_HEADER>`: it holds
+  the token until then. `<BOT_FILE>` is deleted in step 10.
 
 ## Reference
 
