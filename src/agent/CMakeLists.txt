@@ -139,9 +139,11 @@ if(HSM_AGENT_BUILD_TESTS)
         endforeach()
 
         # The stop / swap / start / health gate / rollback of --update (#2026), on a temp directory
-        # with a fake ServiceControl: never touches a real service.
+        # with a fake ServiceControl, and the reading of a real service's registration from the SCM
+        # (looked at only).
         target_link_libraries(hsm_agent_tests PRIVATE hsm_agent_update)
         foreach(name IN ITEMS
+                agent_update_reads_a_real_service_registration
                 agent_apply_update_swaps_and_starts_the_new_binary
                 agent_apply_update_nothing_staged_changes_nothing
                 agent_apply_update_service_not_stopped_keeps_binary

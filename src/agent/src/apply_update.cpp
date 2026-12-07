@@ -207,30 +207,14 @@ namespace
         {
             using hsm::agent::ServiceBinaryMatch;
 
-            // The service's registration. Its size can change between the two calls (it is
-            // reconfigured meanwhile), so a buffer that turns out too short is asked for again.
-            std::vector<BYTE> buffer;
-            QUERY_SERVICE_CONFIGW* config = nullptr;
-            for (int attempt = 0; attempt < 3 && config == nullptr; ++attempt)
-            {
-                DWORD needed = 0;
-                if (!QueryServiceConfigW(svc_, buffer.empty() ? nullptr : reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data()),
-                                         static_cast<DWORD>(buffer.size()), &needed))
-                {
-                    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed == 0)
-                        return ServiceBinaryMatch::Unknown;
-                    buffer.assign(needed, 0);
-                    continue;
-                }
-                config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
-            }
-            if (config == nullptr || config->lpBinaryPathName == nullptr)
+            hsm::agent::ServiceRegistration registration;
+            if (hsm::agent::ReadServiceRegistration(svc_, registration) != ERROR_SUCCESS || registration.binary_path.empty())
                 return ServiceBinaryMatch::Unknown;
 
             // The registration is taken as the SCM holds it: an ImagePath that is REG_EXPAND_SZ in
             // the registry is expanded by the time QueryServiceConfig returns it (sc qc prints
             // AarSvc's %SystemRoot% path expanded), so it is not expanded a second time.
-            return hsm::agent::ServiceBinaryIs(config->lpBinaryPathName, exe_path) ? ServiceBinaryMatch::Same : ServiceBinaryMatch::Different;
+            return hsm::agent::ServiceBinaryIs(registration.binary_path, exe_path) ? ServiceBinaryMatch::Same : ServiceBinaryMatch::Different;
         }
 
     private:
@@ -399,6 +383,34 @@ namespace hsm::agent
             return true;
         }
     } // namespace
+
+    // The size of the registration is asked for first: a call with no buffer fails with
+    // ERROR_INSUFFICIENT_BUFFER by design, and that call is not a failure. The registration can grow
+    // between two calls (the service is reconfigured meanwhile), so a buffer that turns out too short
+    // is asked for again.
+    DWORD ReadServiceRegistration(SC_HANDLE service, ServiceRegistration& registration)
+    {
+        std::vector<BYTE> buffer;
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            DWORD needed = 0;
+            if (QueryServiceConfigW(service, buffer.empty() ? nullptr : reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data()),
+                                    static_cast<DWORD>(buffer.size()), &needed))
+            {
+                const auto* config = reinterpret_cast<const QUERY_SERVICE_CONFIGW*>(buffer.data());
+                registration.binary_path = config->lpBinaryPathName == nullptr ? std::wstring() : config->lpBinaryPathName;
+                registration.start_type = config->dwStartType;
+                return ERROR_SUCCESS;
+            }
+
+            // Too small: the size is known now, and the registration is read into a buffer of it.
+            const DWORD code = GetLastError();
+            if (code != ERROR_INSUFFICIENT_BUFFER || needed == 0)
+                return code;
+            buffer.assign(needed, 0);
+        }
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
 
     std::unique_ptr<ServiceControl> ScmServiceControlFor(SC_HANDLE service)
     {

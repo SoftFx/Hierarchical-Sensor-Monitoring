@@ -99,6 +99,17 @@ namespace hsm::agent
     /// place at that moment, and is stopped and started once more.
     int ApplyStagedUpdate(const UpdateFiles& files, ServiceControl& service, const UpdateVersions& versions, const ApplyHooks& hooks);
 
+    /// What the SCM holds for a service that --update needs to know.
+    struct ServiceRegistration
+    {
+        std::wstring binary_path; ///< as registered: quotes and arguments included
+        DWORD start_type = SERVICE_DEMAND_START;
+    };
+
+    /// The registration of a service, read from the SCM: `ERROR_SUCCESS` when it can be read, the
+    /// Win32 error when not (a handle without `SERVICE_QUERY_CONFIG` gets `ERROR_ACCESS_DENIED`).
+    DWORD ReadServiceRegistration(SC_HANDLE service, ServiceRegistration& registration);
+
     /// The HSMAgent service behind the seam. `service` is an open handle to it, with the rights the
     /// swap needs (`SERVICE_QUERY_STATUS`, `SERVICE_QUERY_CONFIG`, `SERVICE_START`,
     /// `SERVICE_STOP`); it stays the caller's.

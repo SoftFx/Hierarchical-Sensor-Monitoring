@@ -262,7 +262,10 @@ names another server, or another key, updates from that server what the service 
      check that cannot tell is not taken for a yes. So is a service whose start type is disabled
      refused, before anything is downloaded: the gate could not start the new version, and a good
      release would be reported as a bad one on every machine that has it so. The message says to
-     enable the service first.
+     enable the service first. One reader of the registration, `ReadServiceRegistration`, serves
+     both — the commands, for the binary and the start type, and `RunsExe`: it asks the SCM for the
+     registration's size before reading it (a call with no buffer fails with
+     `ERROR_INSUFFICIENT_BUFFER` by design) and asks again for a buffer that turned out too short.
   2. Download `GET /api/agent/exe` with the `Key` header, verify the SHA-256 against the manifest's,
      stage the file as `hsm-agent.new.exe`, next to the installed exe (`UpdateFiles`). A mismatch
      installs nothing.
@@ -544,6 +547,13 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   started once more; a rollback on a stopped service starts nothing.
   `agent_update_paths_follow_running_exe` pins the install directory to the running exe, whatever
   `%ProgramFiles%` says.
+- Windows-only test of reading a service's registration from the real SCM, the one call of the
+  update that looks at a real service (#2026, #2033): `agent_update_reads_a_real_service_registration`.
+  It reads the `EventLog` service's (`ERROR_SUCCESS`, a binary, a start type) and sees it through
+  `RunsExe` as another binary than the test's own exe; a handle opened without
+  `SERVICE_QUERY_CONFIG` reads nothing (`ERROR_ACCESS_DENIED`, and `RunsExe` cannot tell), and so
+  does a handle that is no service's. Against the reader that took the sizing call for a failure —
+  error 122 on every call, with which both commands refused always — it fails.
 - **CI build lane (W8):** `.github/workflows/agent-windows-build.yml` — windows-latest, vcpkg curl,
   configures + builds `src/agent` Release with warnings-as-errors, runs the config `ctest`, and uploads
   the bundle payload (`hsm-agent.exe` + `config.json` template + `install-hsmagent-service.cmd`/`uninstall-hsmagent-service.cmd`) as an

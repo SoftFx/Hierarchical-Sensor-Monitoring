@@ -1249,8 +1249,9 @@ namespace
             std::cerr << "  note: could not remove scratch dir " << root.string() << ": " << ec.message() << '\n';
     }
 
-    // #2026: --update replaces %ProgramFiles%\HSM Agent\hsm-agent.exe, so the HSMAgent service
-    // must be the binary registered there. A service installed from another folder would go on
+    // #2026: --update replaces the exe that runs it, which must be the binary the HSMAgent service
+    // is registered with, wherever the agent is installed (#1812). A service installed from another
+    // folder would go on
     // running its own exe while the health gate passed on it, and the update would be reported a
     // success that never reached the service. The registered path is resolved the way Windows
     // starts the service (quotes, arguments, a path left unquoted), and compared by file identity
@@ -1507,6 +1508,53 @@ namespace
         Check(hsm::agent::UpdateFilesFor(L"hsm-agent.exe").exe.empty(), "a bare file name has no install dir");
         Check(hsm::agent::UpdateFilesFor(L"").new_exe.empty(), "an unresolved exe has no update files");
     }
+
+    // The registration is read from the real SCM, with the call that asks for its size first: a
+    // reader that took that call for a failure made --check-update and --update refuse always (error
+    // 122). The service is one every Windows has, and it is only looked at.
+    void UpdateReadsARealServiceRegistration()
+    {
+        SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        Check(scm != nullptr, "the SCM is opened");
+        if (scm == nullptr)
+            return;
+
+        SC_HANDLE svc = OpenServiceW(scm, L"EventLog", SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS);
+        Check(svc != nullptr, "the EventLog service is opened");
+        if (svc == nullptr)
+        {
+            CloseServiceHandle(scm);
+            return;
+        }
+
+        hsm::agent::ServiceRegistration registration;
+        CheckEq(hsm::agent::ReadServiceRegistration(svc, registration), DWORD(ERROR_SUCCESS), "a service's registration is read");
+        Check(!registration.binary_path.empty(), "and names a binary");
+        Check(registration.start_type <= SERVICE_DISABLED, "and a start type that is one");
+
+        // Behind the seam: a service registered with another binary than this exe is told apart from
+        // one whose registration cannot be read.
+        const std::wstring mine = RunningExeForTest();
+        CheckEq(int(hsm::agent::ScmServiceControlFor(svc)->RunsExe(mine)), int(hsm::agent::ServiceBinaryMatch::Different),
+                "another service runs another binary");
+
+        SC_HANDLE status_only = OpenServiceW(scm, L"EventLog", SERVICE_QUERY_STATUS);
+        Check(status_only != nullptr, "the EventLog service is opened without the right to read its registration");
+        if (status_only != nullptr)
+        {
+            CheckEq(hsm::agent::ReadServiceRegistration(status_only, registration), DWORD(ERROR_ACCESS_DENIED),
+                    "a handle without SERVICE_QUERY_CONFIG reads nothing");
+            CheckEq(int(hsm::agent::ScmServiceControlFor(status_only)->RunsExe(mine)), int(hsm::agent::ServiceBinaryMatch::Unknown),
+                    "what cannot be read is not another binary");
+            CloseServiceHandle(status_only);
+        }
+
+        Check(hsm::agent::ReadServiceRegistration(nullptr, registration) != ERROR_SUCCESS, "a handle that is no service's reads nothing");
+
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+    }
+
     // --- The stop / swap / start / health gate / rollback of --update (#2026), on a temp dir -----
     // A scripted service stands in for the SCM: never a real one.
 
@@ -1817,6 +1865,7 @@ namespace
             { "agent_service_binary_path_names_the_exe", ServiceBinaryPathNamesTheExe },
             { "agent_server_http_speaks_tls_only", ServerHttpSpeaksTlsOnly },
             { "agent_update_paths_follow_running_exe", UpdatePathsFollowRunningExe },
+            { "agent_update_reads_a_real_service_registration", UpdateReadsARealServiceRegistration },
             { "agent_apply_update_swaps_and_starts_the_new_binary", ApplyUpdateSwapsAndStartsTheNewBinary },
             { "agent_apply_update_nothing_staged_changes_nothing", ApplyUpdateNothingStagedChangesNothing },
             { "agent_apply_update_service_not_stopped_keeps_binary", ApplyUpdateServiceNotStoppedKeepsBinary },

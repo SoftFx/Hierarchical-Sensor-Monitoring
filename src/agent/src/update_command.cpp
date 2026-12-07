@@ -115,31 +115,6 @@ namespace hsm::agent
             }
         };
 
-        // What the SCM holds for a service that --update needs to know before it downloads.
-        struct ServiceRegistration
-        {
-            std::wstring binary_path; // as registered: quotes and arguments included
-            DWORD start_type = SERVICE_DEMAND_START;
-        };
-
-        // The registration of the service. The Win32 error when it cannot be read, ERROR_SUCCESS
-        // when it can.
-        DWORD ReadServiceRegistration(SC_HANDLE svc, ServiceRegistration& registration)
-        {
-            DWORD needed = 0;
-            if (!QueryServiceConfigW(svc, nullptr, 0, &needed))
-                return GetLastError();
-
-            std::vector<BYTE> buffer(needed);
-            auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
-            if (!QueryServiceConfigW(svc, config, needed, &needed))
-                return GetLastError();
-
-            registration.binary_path = config->lpBinaryPathName == nullptr ? std::wstring() : config->lpBinaryPathName;
-            registration.start_type = config->dwStartType;
-            return ERROR_SUCCESS;
-        }
-
         // ---- Config and manifest ---------------------------------------------------------------------
 
         bool LoadConfig(const std::wstring& config_path, AgentConfig& config, std::string& error)
@@ -251,7 +226,8 @@ namespace hsm::agent
         //   agent's, and a copy could not swap the binary the service runs;
         // - elevation (the data dir admits only SYSTEM and Administrators, #1279, and so does the
         //   service);
-        // - the installed service, whose registration ends up in `registration`;
+        // - the installed service, whose registration ends up in `registration` (what the SCM holds
+        //   for it, ReadServiceRegistration);
         // - the config and the manifest (`allow_untrusted` is what the command makes of a certificate
         //   that is not trusted, SkipsCertificateChecks).
         // On failure `error` says why — or is empty, when it was printed already — and nothing has
