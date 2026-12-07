@@ -36,7 +36,6 @@
 #include <sstream>
 #include <string>
 #include <system_error>
-#include <thread>
 #include <vector>
 
 namespace
@@ -887,37 +886,53 @@ namespace
     }
 
     // The real thing: a file inside the installed folder held open without FILE_SHARE_DELETE makes
-    // the folder's rename fail with access denied until it is closed half a second later.
+    // the folder's real rename fail with access denied (or a sharing violation, should another program
+    // hold it too). The handle is closed on the first such failure, not after a fixed delay, so the
+    // swap must try that rename again to succeed, however slow the machine.
     void SwapWaitsForARealHandle()
     {
         Rig rig;
         WriteFile(rig.layout.Executable(), "old vector");
-        const HANDLE held = CreateFileW(rig.layout.Executable().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE held = CreateFileW(rig.layout.Executable().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
         Check(held != INVALID_HANDLE_VALUE, "hold vector.exe");
         if (held == INVALID_HANDLE_VALUE)
             return;
-        fs::path probe = rig.layout.install_dir;
-        probe += L".probe";
-        std::error_code ec;
-        fs::rename(rig.layout.install_dir, probe, ec);
-        if (!ec)
-        {
-            // This file system lets the folder go anyway: nothing to wait out here.
-            CloseHandle(held);
-            g_skipped = true;
-            return;
-        }
-        Check(ec.value() == kAccessDenied && ec.category() == std::system_category(),
-              "the held file makes the rename fail with access denied: " + std::to_string(ec.value()) + " " + ec.message());
+        int locked_failures = 0;
+        std::vector<std::string> other_failures;
+        rig.host->rename = [&](const fs::path& from, const fs::path& to, std::error_code& ec) {
+            fs::rename(from, to, ec);
+            if (!ec)
+                return;
+            if (ec.category() == std::system_category() && (ec.value() == kAccessDenied || ec.value() == kSharingViolation))
+            {
+                ++locked_failures;
+                if (held != INVALID_HANDLE_VALUE)
+                {
+                    CloseHandle(held);
+                    held = INVALID_HANDLE_VALUE;
+                }
+            }
+            else
+            {
+                other_failures.push_back(std::to_string(ec.value()) + " " + ec.message());
+            }
+        };
 
-        std::thread release([held] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            CloseHandle(held);
-        });
         std::string error;
         const bool ok = rig.Install(&rig.bundle, error);
-        release.join();
+        if (held != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(held);
+            if (ok && other_failures.empty())
+            {
+                // This file system let the folder go with a file open in it: nothing to wait out here.
+                g_skipped = true;
+                return;
+            }
+        }
+        Check(locked_failures >= 1, "the held file made a real rename fail");
+        Check(other_failures.empty(), "no other rename error: " + Joined(other_failures));
         Check(ok, "the install waits for the handle: " + error);
         Check(ReadFile(rig.layout.Executable()) == "new vector", "binary replaced");
         Check(Logged(rig.log, "of retries: it was locked"), "the wait is logged: " + Joined(rig.log));

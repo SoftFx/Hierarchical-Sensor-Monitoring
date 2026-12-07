@@ -921,7 +921,7 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   against scripted errors and a virtual clock (access denied and a sharing violation waited out with
   100 ms doubling; a lasting lock fails after eight attempts over 10 s with the time in the error and
   the installed Vector intact, a failed move in moved back; any other error tried once) and against a
-  real handle (`vector.exe` held open without `FILE_SHARE_DELETE`, released after 500 ms); `StopAndWait`
+  real handle (`vector.exe` held open without `FILE_SHARE_DELETE`, closed on the first failed rename); `StopAndWait`
   against a fake port with a virtual clock (pending states and 1061 waited out; a process that cannot
   be opened polled until gone, or reported with the open error); the state directory, run as the
   default owner of the test process standing in for Administrators (a root owned by another account is refused; a junction
