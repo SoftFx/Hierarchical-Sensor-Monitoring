@@ -49,6 +49,14 @@
 # PRODUCT LOGS (optional, ADR-0026): the bundled log store runs only with the product-logs
 # profile; without it this file starts exactly app and caddy. See .env.example.
 
+# Every container's own output (docker logs): Docker's json-file driver keeps it unbounded by default; these
+# limits keep at most 3 files of 10 MB per container. HSM's own logs are files under ./Logs, not this output.
+x-hsm-logging: &hsm-logging
+  driver: json-file
+  options:
+    max-size: '10m'
+    max-file: '3'
+
 # The bundled log store's instances (below) differ only in their class, retention and disk cap.
 x-hsm-log-store: &hsm-log-store
   image: 'victoriametrics/victoria-logs:v1.55.0'
@@ -56,6 +64,7 @@ x-hsm-log-store: &hsm-log-store
   profiles: ['product-logs']
   # The image has no shell, so there is no healthcheck; HSM reads /health of each class.
   mem_limit: '${HSM_LOGS_MEMORY_LIMIT:-2g}'
+  logging: *hsm-logging
 
 services:
   app:
@@ -63,6 +72,7 @@ services:
     container_name: hsm-server
     restart: unless-stopped
     user: '0'
+    logging: *hsm-logging
     # No ports: HSM is reachable only through caddy.
     healthcheck:
       # Byte-identical to the one the image itself now carries (#1465, see
@@ -123,6 +133,7 @@ services:
     image: 'hsmonitoring/hsm-caddy:2.11.4-11'
     container_name: hsm-caddy
     restart: unless-stopped
+    logging: *hsm-logging
     depends_on:
       app:
         condition: service_healthy

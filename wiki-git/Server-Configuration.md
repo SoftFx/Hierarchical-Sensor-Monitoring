@@ -347,6 +347,26 @@ The node **HSM Server Monitoring → Large files** appears once the server has t
 
 ---
 
+## Server Logs
+
+HSM writes its own logs to text files under `Logs/`: `HSM-all-log.txt` (Info and above), `HSM-error-log.txt` (errors) and, in a debug build, `ASP-all-log.txt`. Each file is rotated every day and whenever it reaches 100 MB into `Logs/Archives/`, as `HSM-all-log_2026-12-07_00.zip` and so on: the name of the file, the date and a sequence number of that day. The archives are plain text despite the `.zip` extension. The names do not change between versions, so a log shipper can read `Logs/HSM-all-log.txt` and `Logs/Archives/HSM-all-log*.zip`.
+
+```json
+"Logs": {
+  "RetentionDays": 7
+}
+```
+
+| Setting | Default | Description |
+|---|---|---|
+| `RetentionDays` | `7` | How many days the archives of each log file are kept. `0` means no limit by days. Either way at most 60 archives are kept per log file, which also bounds a burst of logging (60 × 100 MB). A negative value or one that is not a whole number stops the server at startup with an error that names the setting |
+
+The environment variable `Logs__RetentionDays` sets the same value and wins over `appsettings.json` (the file keeps its own value; remove the variable to go back to it). Like other settings, a change takes effect on the next start.
+
+When the server's logs are shipped to a log store, set `RetentionDays` to the retention of that store: the files on the host only have to last until they are delivered. Without a log store keep the default, 7 days. The server applies the limit when it opens a log file, that is at the start and at every rotation, and removes only the archives of its own log files; files of other names in `Logs/` (such as dated `HSM-all-log-2025-01-02.txt` files that older versions left behind) are never removed.
+
+---
+
 ## Docker Volume Mounts
 
 Always mount these directories to preserve data across container restarts and updates:
