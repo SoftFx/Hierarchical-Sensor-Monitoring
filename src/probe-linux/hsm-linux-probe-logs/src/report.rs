@@ -10,7 +10,7 @@ use crate::apply::{ApplyReport, FileOutcome, VectorOutcome};
 use crate::files::{FileId, Survey, Undelivered};
 use crate::host_config::SourcePolicy;
 use crate::rule::{Kept, PassReport};
-use crate::status::{LagStatus, SourceState, SourceStatus};
+use crate::status::{LagStatus, SourceState, SourceStatus, Status};
 use crate::topology::FileSource;
 
 /// How long the oldest undelivered lines of each file have waited: a file's lines that were
@@ -38,6 +38,39 @@ impl LagTracker {
         }
         self.waiting = next;
         status
+    }
+}
+
+/// What the deletion passes deleted since the helper (or the agent) started, for the status.
+#[derive(Debug, Default)]
+pub struct DeletionTotals {
+    pub deleted: u64,
+    /// Undelivered files deleted after their retention (the delivery-bound retention, case 3).
+    pub undelivered: u64,
+    pub last_undelivered: Option<String>,
+}
+
+impl DeletionTotals {
+    /// Count one pass. Returns a line for each undelivered file it deleted, for the log and the
+    /// status (rule 8: such a delete is never silent).
+    pub fn add(&mut self, report: &PassReport) -> Vec<String> {
+        let lines: Vec<String> = report.expired.iter().map(|file| file.describe()).collect();
+        self.deleted = self
+            .deleted
+            .saturating_add((report.deleted.len() + report.expired.len()) as u64);
+        self.undelivered = self.undelivered.saturating_add(lines.len() as u64);
+        if let Some(last) = lines.last() {
+            self.last_undelivered = Some(last.clone());
+        }
+        lines
+    }
+
+    pub fn write(&self, status: &mut Status) {
+        status.deleted_total = self.deleted;
+        status.undelivered_deleted_total = self.undelivered;
+        status
+            .last_undelivered_deleted
+            .clone_from(&self.last_undelivered);
     }
 }
 
@@ -108,6 +141,13 @@ pub fn source_states(
         }
     }
     if let Some(report) = deletion {
+        for expired in &report.expired {
+            raise(
+                &expired.source,
+                SourceState::UndeliveredDeleted,
+                Some(expired.describe()),
+            );
+        }
         for (id, path, kept) in &report.kept {
             let path = path.display().to_string();
             match kept {
@@ -216,6 +256,57 @@ mod tests {
             lag.update(&[behind(1, 400, 500)], at(220))
                 .oldest_undelivered_secs,
             0
+        );
+    }
+
+    /// Each undelivered file a pass deleted is a line for the log, counts in both totals, and
+    /// shows on its source until the next deletion pass.
+    #[test]
+    fn an_undelivered_delete_is_logged_counted_and_shown_on_its_source() {
+        use crate::rule::ExpiredFile;
+        use std::path::PathBuf;
+        let expired = ExpiredFile {
+            source: "app".into(),
+            path: PathBuf::from("/var/log/hsm/app/old.log"),
+            size: 120,
+            age_secs: 5_270_400,
+            retention_secs: 5_184_000,
+            why: "120 of its 120 bytes not acknowledged by the log store".into(),
+        };
+        let report = PassReport {
+            deleted: vec![("app".into(), PathBuf::from("/var/log/hsm/app/done.log"))],
+            expired: vec![expired.clone()],
+            ..PassReport::default()
+        };
+        let mut totals = DeletionTotals::default();
+        let lines = totals.add(&report);
+        assert_eq!(lines, vec![expired.describe()]);
+        assert!(
+            lines[0].contains("/var/log/hsm/app/old.log")
+                && lines[0].contains("120 bytes")
+                && lines[0].contains("unchanged for 5270400 s")
+                && lines[0].contains("not acknowledged"),
+            "{}",
+            lines[0]
+        );
+        let mut status = Status::new(1, 2);
+        totals.write(&mut status);
+        assert_eq!(
+            (status.deleted_total, status.undelivered_deleted_total),
+            (2, 1)
+        );
+        assert_eq!(status.last_undelivered_deleted, Some(expired.describe()));
+        let states = source_states(None, &[], &[], &Survey::default(), Some(&report));
+        assert_eq!(
+            states["app"],
+            SourceStatus {
+                state: Some(SourceState::UndeliveredDeleted),
+                detail: Some(expired.describe())
+            }
+        );
+        assert_eq!(
+            SourceState::UndeliveredDeleted.as_str(),
+            "undelivered deleted"
         );
     }
 

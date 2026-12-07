@@ -11,13 +11,16 @@
 //! | `Product logs/Oldest undelivered` | Int · seconds | value > 3600 → notification, hourly |
 //! | `Product logs/Errors` | Int · count per minute | — |
 //! | `Product logs/Discarded events` | Int · count per minute | — |
+//! | `Product logs/Undelivered files deleted` | Int · count per minute; Error with the last file, its size, age and why in the comment when above 0 | value > 0 → notification, hourly |
 //! | `Product logs/Configuration` | String | — |
-//! | `Product logs/Sources/<source>` | String: `ok`, `repeated first line`, `deletion off`, `line too long`, `not applied`, `error`; the detail in the comment | — |
+//! | `Product logs/Sources/<source>` | String: `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted`, `not applied`, `error`; the detail in the comment | — |
 //!
 //! "Undelivered" counts complete lines Vector has not read yet: its read position of a file moves
 //! only when the log store answered 2xx (ADR-0026 point 7), so a store that refuses or is
 //! unreachable shows here first. Errors are Vector's component errors and failed or refused
-//! requests (each retry counts), per minute.
+//! requests (each retry counts), per minute. `Undelivered files deleted` counts the files the
+//! delivery-bound retention deleted without their delivery (case 3, `crate::rule`): kept for
+//! their retention and unchanged for longer; `Oldest undelivered` is its early warning.
 
 use std::time::Duration;
 
@@ -67,6 +70,7 @@ pub const UNDELIVERED_BYTES: &str = "Undelivered bytes";
 pub const OLDEST_UNDELIVERED: &str = "Oldest undelivered";
 pub const ERRORS: &str = "Errors";
 pub const DISCARDED_EVENTS: &str = "Discarded events";
+pub const UNDELIVERED_FILES_DELETED: &str = "Undelivered files deleted";
 pub const CONFIGURATION: &str = "Configuration";
 /// The folder of the per-source sensors.
 pub const SOURCES: &str = "Sources";
@@ -81,6 +85,11 @@ pub const OLDEST_ALERT_SECS: i32 = 3600;
 /// The notification of that alert.
 pub const OLDEST_ALERT_TEMPLATE: &str =
     "[$product]$path: log lines waiting $value s for the log store";
+/// The default alert of `Undelivered files deleted`: any.
+pub const UNDELIVERED_DELETED_ALERT_TARGET: i32 = 0;
+/// The notification of that alert.
+pub const UNDELIVERED_DELETED_ALERT_TEMPLATE: &str =
+    "[$product]$path: $value log files deleted without delivery after their retention";
 /// At most this many per-source sensors (the server has no sensor delete).
 pub const MAX_SOURCES: usize = 100;
 
@@ -109,6 +118,13 @@ pub const ERRORS_DESCRIPTION: &str =
     "Vector's errors in the last minute: component errors and requests to the log \
      store that failed or were refused (each retry counts).";
 pub const DISCARDED_EVENTS_DESCRIPTION: &str = "Events Vector discarded in the last minute.";
+pub const UNDELIVERED_FILES_DELETED_DESCRIPTION: &str =
+    "Log files deleted in the last minute without being delivered: kept for their \
+     storage class's retention (never less than the host policy's minRetentionSecs) \
+     and unchanged for longer, so the log store would no longer keep their lines \
+     either. Error, with the last file, its size, age and why it was not delivered \
+     in the comment, when above 0; the agent's log names every file. Alert above 0. \
+     `Oldest undelivered` warns long before.";
 pub const CONFIGURATION_DESCRIPTION: &str =
     "The host configuration the server sent for this host's Vector: its \
      version, and whether all of it is in effect (Error: a part was refused \
@@ -116,18 +132,20 @@ pub const CONFIGURATION_DESCRIPTION: &str =
 pub const SOURCE_DESCRIPTION: &str =
     "The state of this log source on the host: `ok`; `repeated first line` \
      (files start with the same line, Vector reads one of them); `deletion \
-     off` (its configuration does not let the agent delete delivered files); \
+     off` (its configuration does not let the agent tell delivered files); \
      `line too long` (a line over max_line_bytes, which Vector discards: the \
-     file stays until an administrator acts); `not applied` (the server's \
-     configuration was refused); `error`. The comment names the file or the \
-     reason.";
+     file is not delivered and stays for its retention); `undelivered \
+     deleted` (the last deletion pass deleted an undelivered file after its \
+     retention); `not applied` (the server's configuration was refused); \
+     `error`. The comment names the file or the reason.";
 
 /// The description of `Oldest undelivered`, which names its alert's threshold.
 pub fn oldest_undelivered_description() -> String {
     format!(
         "How long the oldest lines of this host's log files have waited for the log store's \
          acknowledgement, in seconds (0: nothing waits). Alert above {OLDEST_ALERT_SECS} s: \
-         the host keeps its files while delivery is broken, and this is where it shows."
+         the host keeps an undelivered file only for its storage class's retention, then \
+         deletes it (`Undelivered files deleted`), and this is where it shows first."
     )
 }
 
@@ -165,13 +183,20 @@ pub fn table(names: &HostNames) -> Value {
                        "repeat": "hourly", "icon": "warning", "destination": "fromParent"}},
             int(ERRORS, UNIT_COUNT, ERRORS_DESCRIPTION.into()),
             int(DISCARDED_EVENTS, UNIT_COUNT, DISCARDED_EVENTS_DESCRIPTION.into()),
+            {"name": UNDELIVERED_FILES_DELETED, "path": path(UNDELIVERED_FILES_DELETED),
+             "type": "int", "unit": UNIT_COUNT,
+             "description": UNDELIVERED_FILES_DELETED_DESCRIPTION,
+             "alert": {"kind": "instant", "property": "value", "operation": "greaterThan",
+                       "target": UNDELIVERED_DELETED_ALERT_TARGET,
+                       "template": UNDELIVERED_DELETED_ALERT_TEMPLATE,
+                       "repeat": "hourly", "icon": "error", "destination": "fromParent"}},
             {"name": CONFIGURATION, "path": path(CONFIGURATION), "type": "string",
              "aggregateData": true, "description": CONFIGURATION_DESCRIPTION}
         ],
         "source": {"folder": path(SOURCES), "type": "string", "aggregateData": true,
                    "description": SOURCE_DESCRIPTION,
                    "states": ["ok", "repeated first line", "deletion off", "line too long",
-                              "not applied", "error"],
+                              "undelivered deleted", "not applied", "error"],
                    "okState": "ok"}
     })
 }
@@ -245,10 +270,42 @@ pub struct Readings {
     /// totals started again).
     pub errors: Option<i32>,
     pub discarded: Option<i32>,
+    /// Undelivered files deleted since the previous status, like `errors`; Error with the last
+    /// one in the comment when above 0.
+    pub undelivered_deleted: Option<Counted>,
     /// `None` until the server sent a configuration.
     pub configuration: Option<(String, SensorStatus)>,
     /// (source, state, detail)
     pub sources: Vec<(String, String, Option<String>)>,
+}
+
+/// A count since the previous status, with its status and comment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Counted {
+    pub value: i32,
+    pub status: SensorStatus,
+    pub comment: Option<String>,
+}
+
+/// `Undelivered files deleted` of `status` since `previous`.
+fn undelivered_deleted(status: &Status, previous: Option<&Status>) -> Option<Counted> {
+    let value = delta(
+        status.undelivered_deleted_total,
+        previous.map(|p| p.undelivered_deleted_total),
+    )?;
+    Some(if value > 0 {
+        Counted {
+            value,
+            status: SensorStatus::Error,
+            comment: status.last_undelivered_deleted.clone(),
+        }
+    } else {
+        Counted {
+            value,
+            status: SensorStatus::Ok,
+            comment: None,
+        }
+    })
 }
 
 fn saturated(value: u64) -> i32 {
@@ -375,6 +432,7 @@ impl Readings {
                 status.vector.discarded_events_total,
                 previous.map(|p| p.vector.discarded_events_total),
             ),
+            undelivered_deleted: undelivered_deleted(status, previous),
             configuration,
             sources: status
                 .sources
@@ -434,6 +492,10 @@ mod tests {
         assert_eq!(path(OLDEST_UNDELIVERED), "Product logs/Oldest undelivered");
         assert_eq!(path(ERRORS), "Product logs/Errors");
         assert_eq!(path(DISCARDED_EVENTS), "Product logs/Discarded events");
+        assert_eq!(
+            path(UNDELIVERED_FILES_DELETED),
+            "Product logs/Undelivered files deleted"
+        );
         assert_eq!(path(CONFIGURATION), "Product logs/Configuration");
         assert_eq!(source_path("app"), "Product logs/Sources/app");
         assert_eq!(
@@ -537,6 +599,54 @@ mod tests {
         let mut huge = status(10, true);
         huge.lag.undelivered_bytes = 5 << 30;
         assert_eq!(Readings::of(&huge, None, None).undelivered_bytes, i32::MAX);
+    }
+
+    /// `Undelivered files deleted` counts like `Errors`, and is Error with the last file in its
+    /// comment when a file was deleted undelivered in the interval.
+    #[test]
+    fn undelivered_files_deleted_is_a_count_with_the_last_file() {
+        let mut before = status(1, true);
+        before.undelivered_deleted_total = 2;
+        before.last_undelivered_deleted = Some("deleted undelivered /var/log/hsm/a.log".into());
+        assert_eq!(
+            Readings::of(&before, None, None).undelivered_deleted,
+            None,
+            "the first status is the baseline"
+        );
+        let quiet = Readings::of(&before, Some(&before), None);
+        assert_eq!(
+            quiet.undelivered_deleted,
+            Some(Counted {
+                value: 0,
+                status: SensorStatus::Ok,
+                comment: None
+            })
+        );
+        let mut after = before.clone();
+        after.undelivered_deleted_total = 5;
+        after.last_undelivered_deleted = Some("deleted undelivered /var/log/hsm/b.log".into());
+        assert_eq!(
+            Readings::of(&after, Some(&before), None).undelivered_deleted,
+            Some(Counted {
+                value: 3,
+                status: SensorStatus::Error,
+                comment: Some("deleted undelivered /var/log/hsm/b.log".into())
+            })
+        );
+        // The helper restarted: its total started again.
+        assert_eq!(
+            Readings::of(&before, Some(&after), None).undelivered_deleted,
+            None
+        );
+        let table = table(&WINDOWS);
+        let sensor = table["sensors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|sensor| sensor["name"] == UNDELIVERED_FILES_DELETED)
+            .unwrap();
+        assert_eq!(sensor["alert"]["target"], 0);
+        assert_eq!(sensor["unit"], UNIT_COUNT);
     }
 
     #[test]

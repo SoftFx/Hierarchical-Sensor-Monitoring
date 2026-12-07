@@ -30,7 +30,9 @@ use hsm_linux_probe_logs::sensors::{
     CONFIGURATION_DESCRIPTION, DISCARDED_EVENTS, DISCARDED_EVENTS_DESCRIPTION, ERRORS,
     ERRORS_DESCRIPTION, MAX_SOURCES, OLDEST_ALERT_TEMPLATE, OLDEST_UNDELIVERED, PERIOD, RUNNING,
     RUNNING_DESCRIPTION, RUNNING_TTL, SOURCES, SOURCE_DESCRIPTION, STALE, UNDELIVERED_BYTES,
-    UNDELIVERED_BYTES_DESCRIPTION, UNIT_BYTES, UNIT_COUNT, UNIT_SECONDS,
+    UNDELIVERED_BYTES_DESCRIPTION, UNDELIVERED_DELETED_ALERT_TARGET,
+    UNDELIVERED_DELETED_ALERT_TEMPLATE, UNDELIVERED_FILES_DELETED,
+    UNDELIVERED_FILES_DELETED_DESCRIPTION, UNIT_BYTES, UNIT_COUNT, UNIT_SECONDS,
 };
 use hsm_linux_probe_logs::status::Status;
 
@@ -84,10 +86,11 @@ pub fn register<'c>(
 }
 
 /// The statuses the counters are measured from (rule 8: no increment is lost to a failed post),
-/// as the Windows agent's `PostBaselines`. `Errors` and `Discarded events` are the change of a
-/// total since a previous status: each is measured from the last status posted, except a counter
-/// whose post failed, which stays measured from its older status, so its next post covers the
-/// failed interval too. Per counter, because the collector posts sensor by sensor.
+/// as the Windows agent's `PostBaselines`. `Errors`, `Discarded events` and `Undelivered files
+/// deleted` are the change of a total since a previous status: each is measured from the last
+/// status posted, except a counter whose post failed, which stays measured from its older status,
+/// so its next post covers the failed interval too. Per counter, because the collector posts
+/// sensor by sensor.
 #[derive(Default)]
 struct Baselines {
     last: Option<Status>,
@@ -105,6 +108,10 @@ impl Baselines {
         if let Some(older) = self.held.get(DISCARDED_EVENTS) {
             readings.discarded = Readings::of(status, Some(older), delivery).discarded;
         }
+        if let Some(older) = self.held.get(UNDELIVERED_FILES_DELETED) {
+            readings.undelivered_deleted =
+                Readings::of(status, Some(older), delivery).undelivered_deleted;
+        }
         readings
     }
 
@@ -115,6 +122,10 @@ impl Baselines {
         for (name, value) in [
             (ERRORS, readings.errors),
             (DISCARDED_EVENTS, readings.discarded),
+            (
+                UNDELIVERED_FILES_DELETED,
+                readings.undelivered_deleted.as_ref().map(|c| c.value),
+            ),
         ] {
             if value.is_none() || !failed.contains(&name) {
                 continue;
@@ -141,6 +152,7 @@ struct Sensors<'c> {
     oldest: Option<IntSensor<'c>>,
     errors: Option<IntSensor<'c>>,
     discarded: Option<IntSensor<'c>>,
+    undelivered_deleted: Option<IntSensor<'c>>,
     configuration: Option<StringSensor<'c>>,
     sources: HashMap<String, StringSensor<'c>>,
 }
@@ -179,7 +191,8 @@ impl ProductLogs<'_> {
     }
 
     /// Posts `readings`; returns the numeric sensors (`Undelivered bytes`, `Errors`, `Discarded
-    /// events`) that were not posted, what [`Baselines::posted`] needs.
+    /// events`, `Undelivered files deleted`) that were not posted, what [`Baselines::posted`]
+    /// needs.
     fn post(&mut self, readings: &Readings, logger: &Logger) -> Vec<&'static str> {
         let collector = self.collector;
         let mut problems = Vec::new();
@@ -238,6 +251,28 @@ impl ProductLogs<'_> {
             }
             if let Some(sensor) = slot {
                 if let Err(error) = sensor.add(value) {
+                    problems.push(format!("{name}: {error}"));
+                    failed.push(name);
+                }
+            }
+        }
+        if let Some(counted) = &readings.undelivered_deleted {
+            let name = UNDELIVERED_FILES_DELETED;
+            if self.sensors.undelivered_deleted.is_none() {
+                match register_undelivered_deleted(collector) {
+                    Ok(sensor) => self.sensors.undelivered_deleted = Some(sensor),
+                    Err(error) => {
+                        problems.push(format!("{name}: {error}"));
+                        failed.push(name);
+                    }
+                }
+            }
+            if let Some(sensor) = &self.sensors.undelivered_deleted {
+                if let Err(error) = sensor.add_with(
+                    counted.value,
+                    collector_status(counted.status),
+                    counted.comment.as_deref(),
+                ) {
                     problems.push(format!("{name}: {error}"));
                     failed.push(name);
                 }
@@ -308,6 +343,33 @@ impl ProductLogs<'_> {
         }
         failed
     }
+}
+
+/// `Undelivered files deleted`, with its alert: any file deleted undelivered notifies, hourly.
+fn register_undelivered_deleted(collector: &Collector) -> hsm_collector::Result<IntSensor<'_>> {
+    let options = SensorOptions::default()
+        .with_unit(UNIT_COUNT)
+        .with_description(UNDELIVERED_FILES_DELETED_DESCRIPTION);
+    let sensor = collector.int_sensor(&path(UNDELIVERED_FILES_DELETED), &options)?;
+    let alert = collector
+        .alert(AlertKind::Instant)?
+        .condition(
+            AlertCombination::And,
+            AlertProperty::Value,
+            AlertOperation::GreaterThan,
+            AlertTarget::Const(UNDELIVERED_DELETED_ALERT_TARGET.to_string()),
+        )?
+        .scheduled_notification(
+            UNDELIVERED_DELETED_ALERT_TEMPLATE,
+            instant_hourly_schedule_anchor(),
+            AlertRepeat::Hourly,
+            true,
+            AlertDestination::FromParent,
+        )?
+        .icon(AlertIcon::Error)?
+        .build();
+    sensor.attach_alert(&alert)?;
+    Ok(sensor)
 }
 
 fn register_oldest(collector: &Collector) -> hsm_collector::Result<IntSensor<'_>> {
@@ -479,6 +541,43 @@ mod tests {
         assert_eq!(
             readings.errors, None,
             "after a reset the totals start again"
+        );
+    }
+
+    /// `Undelivered files deleted` keeps a failed interval's files too (rule 8), with the last
+    /// file in its comment.
+    #[test]
+    fn a_failed_post_keeps_its_undelivered_deletions() {
+        let at = |total: u64, last: &str| {
+            let mut status = status(1, true);
+            status.undelivered_deleted_total = total;
+            status.last_undelivered_deleted = Some(last.into());
+            status
+        };
+        let mut baselines = Baselines::default();
+        let first = at(0, "none");
+        let readings = baselines.readings(&first, None);
+        assert_eq!(readings.undelivered_deleted, None);
+        baselines.posted(first, &readings, &[]);
+
+        let second = at(2, "deleted undelivered /var/log/hsm/a.log");
+        let readings = baselines.readings(&second, None);
+        assert_eq!(readings.undelivered_deleted.as_ref().unwrap().value, 2);
+        baselines.posted(second, &readings, &[UNDELIVERED_FILES_DELETED]);
+
+        let third = at(3, "deleted undelivered /var/log/hsm/b.log");
+        let counted = baselines
+            .readings(&third, None)
+            .undelivered_deleted
+            .unwrap();
+        assert_eq!(
+            counted.value, 3,
+            "the failed interval's 2 come with this one"
+        );
+        assert_eq!(counted.status, sensors::SensorStatus::Error);
+        assert_eq!(
+            counted.comment.as_deref(),
+            Some("deleted undelivered /var/log/hsm/b.log")
         );
     }
 }

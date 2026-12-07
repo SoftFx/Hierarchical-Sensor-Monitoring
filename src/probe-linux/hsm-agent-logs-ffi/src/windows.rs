@@ -279,6 +279,15 @@ pub fn readings_json(readings: &Readings) -> Value {
                            "value": discarded, "status": "ok"}),
         );
     }
+    if let Some(counted) = &readings.undelivered_deleted {
+        let mut value = json!({"path": sensors::path(sensors::UNDELIVERED_FILES_DELETED),
+                               "type": "int", "value": counted.value,
+                               "status": status_text(counted.status)});
+        if let Some(comment) = &counted.comment {
+            value["comment"] = json!(comment);
+        }
+        values.push(value);
+    }
     if let Some((text, status)) = &readings.configuration {
         values.push(
             json!({"path": sensors::path(sensors::CONFIGURATION), "type": "string",
@@ -629,8 +638,11 @@ mod tests {
         let mut status = Status::new(10, 20);
         status.vector.running = true;
         status.vector.errors_total = 7;
+        status.undelivered_deleted_total = 2;
+        status.last_undelivered_deleted = Some("deleted undelivered C:\\x.log".into());
         let mut previous = status.clone();
         previous.vector.errors_total = 4;
+        previous.undelivered_deleted_total = 1;
         let status_json = CString::new(status.render()).unwrap();
         let previous_json = CString::new(previous.render()).unwrap();
         let delivery = CString::new(
@@ -657,6 +669,15 @@ mod tests {
         };
         assert_eq!(by_path(sensors::RUNNING).unwrap()["value"], true);
         assert_eq!(by_path(sensors::ERRORS).unwrap()["value"], 3);
+        let deleted = by_path(sensors::UNDELIVERED_FILES_DELETED).unwrap();
+        assert_eq!(
+            (&deleted["value"], &deleted["status"], &deleted["comment"]),
+            (
+                &json!(1),
+                &json!("error"),
+                &json!("deleted undelivered C:\\x.log")
+            )
+        );
         let configuration = by_path(sensors::CONFIGURATION).unwrap();
         assert_eq!(configuration["status"], "error");
         assert_eq!(

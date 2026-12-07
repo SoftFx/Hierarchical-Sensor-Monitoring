@@ -577,8 +577,9 @@ namespace
         }
         const std::vector<std::string> expected = { "Product logs/Vector running", "Product logs/Undelivered bytes",
                                                     "Product logs/Oldest undelivered", "Product logs/Errors",
-                                                    "Product logs/Discarded events", "Product logs/Configuration" };
-        Check(paths == expected, "the six sensors, in order");
+                                                    "Product logs/Discarded events", "Product logs/Undelivered files deleted",
+                                                    "Product logs/Configuration" };
+        Check(paths == expected, "the seven sensors, in order");
         bool is_source = false;
         Check(table.SpecFor("Product logs/Sources/app", is_source) == &table.source && is_source, "a source's path");
         Check(table.SpecFor("Product logs/Sources/a/b", is_source) == nullptr, "not a nested one");
@@ -587,6 +588,10 @@ namespace
         Check(oldest && oldest->alert && oldest->alert->target == "3600" && oldest->unit == 1011, "the alert above 3600 s");
         const auto* running = table.SpecFor("Product logs/Vector running", is_source);
         Check(running && running->ttl_secs == 300 && running->aggregate_data, "Vector running: TTL 5 min, aggregated");
+        const auto* expired = table.SpecFor("Product logs/Undelivered files deleted", is_source);
+        Check(expired && expired->alert && expired->alert->target == "0" && expired->alert->icon == "error" &&
+                  expired->unit == 1100,
+              "Undelivered files deleted: a count, the alert above 0");
         Check(!logs::ParseSensorTable("{\"root\":1}", table, error), "a broken table is refused");
     }
 
@@ -604,7 +609,7 @@ namespace
         collector.Start();
         Logged logged;
         auto sink = logs::MakeCollectorSink(collector.handle(), table, logged.Fn());
-        std::vector<logs::Reading> readings(5);
+        std::vector<logs::Reading> readings(6);
         readings[0].path = "Product logs/Vector running";
         readings[0].type = logs::Reading::Type::Bool;
         readings[0].bool_value = true;
@@ -621,6 +626,11 @@ namespace
         readings[3].string_value = "ok";
         readings[4].path = "Product logs/Unknown";
         readings[4].type = logs::Reading::Type::Int;
+        readings[5].path = "Product logs/Undelivered files deleted";
+        readings[5].type = logs::Reading::Type::Int;
+        readings[5].int_value = 1;
+        readings[5].error = true;
+        readings[5].comment = "deleted undelivered C:\\ProgramData\\HSM\\logs\\app\\old.log";
         const std::string failed = sink->Post(readings).Text();
         Check(failed.find("Product logs/Unknown: not in the sensor table") != std::string::npos, "an unknown path is refused: " + failed);
         Check(failed.find("Vector running") == std::string::npos && failed.find("Oldest") == std::string::npos &&
@@ -630,9 +640,9 @@ namespace
         sink->Post(readings);
         CheckEq(logged.Count("the cap; new ones get none"), 1, "and not logged again");
 
-        // Registrations leave through the collector's worker: wait for the three expected.
+        // Registrations leave through the collector's worker: wait for the four expected.
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (hsm_collector_registration_count(collector.handle()) < 3 && std::chrono::steady_clock::now() < deadline)
+        while (hsm_collector_registration_count(collector.handle()) < 4 && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         std::string registrations;
         for (size_t i = 0; i < hsm_collector_registration_count(collector.handle()); ++i)
@@ -645,6 +655,9 @@ namespace
                   registrations.find("log lines waiting $value s for the log store") != std::string::npos,
               "Oldest undelivered is registered with its alert: " + registrations.substr(0, 2000));
         Check(registrations.find("Product logs/Vector running") != std::string::npos, "Vector running is registered");
+        Check(registrations.find("Product logs/Undelivered files deleted") != std::string::npos &&
+                  registrations.find("log files deleted without delivery after their retention") != std::string::npos,
+              "Undelivered files deleted is registered with its alert");
         Check(registrations.find("Product logs/Sources/app") != std::string::npos, "the first source is registered");
         Check(registrations.find("Product logs/Sources/second") == std::string::npos, "the one past the cap is not");
         sink.reset();
@@ -699,6 +712,29 @@ namespace
         baselines.Reset();
         Check(baselines.Readings(fourth, nullptr, readings, error), "read: ", error);
         CheckEq(value(readings, "Errors"), -1LL, "after a reset the totals start again");
+    }
+
+    // A pass's status says what to log: its problems, and each undelivered file it deleted after its
+    // retention (the delivery-bound retention, case 3), which the worker logs as an error (rule 8).
+    void PassLogNamesEveryUndeliveredFileDeleted()
+    {
+        json status = json::parse(StatusOfOnePass());
+        status["problems"] = json::array({ "deletion skipped: a doubt", "another" });
+        status["undeliveredDeleted"] = json::array(
+            { "deleted undelivered C:\\ProgramData\\HSM\\logs\\app\\a.log of source 'app' (12 bytes, unchanged for "
+              "5270400 s, retention 5184000 s): Vector has no read position for it",
+              "deleted undelivered C:\\ProgramData\\HSM\\logs\\app\\b.log of source 'app' (7 bytes, unchanged for "
+              "5270400 s, retention 5184000 s): a line at least max_line_bytes long, which Vector discards" });
+        const auto said = logs::PassLogOf(status.dump());
+        Check(said.has_value(), "a status parses");
+        CheckEq(said->problems, std::string("deletion skipped: a doubt; another"), "the problems, joined");
+        CheckEq(said->undelivered_deleted.size(), static_cast<size_t>(2), "one line per file");
+        Check(said->undelivered_deleted[1].find("b.log") != std::string::npos, "each names its file");
+        status.erase("undeliveredDeleted");
+        status.erase("problems");
+        const auto quiet = logs::PassLogOf(status.dump());
+        Check(quiet && quiet->problems.empty() && quiet->undelivered_deleted.empty(), "a pass that deleted none says none");
+        Check(!logs::PassLogOf("{").has_value(), "a broken status says nothing");
     }
 
     // --- The worker ---------------------------------------------------------------------------------
@@ -836,6 +872,7 @@ namespace
             { "product_logs_sensor_table_is_the_golden", SensorTableIsTheGolden },
             { "product_logs_sensors_register_from_the_table", SensorsRegisterFromTheTable },
             { "product_logs_failed_post_keeps_its_counter_increments", FailedPostKeepsItsCounterIncrements },
+            { "product_logs_pass_log_names_every_undelivered_file_deleted", PassLogNamesEveryUndeliveredFileDeleted },
             { "product_logs_worker_runs_passes_and_posts_the_sensors", WorkerRunsPassesAndPostsTheSensors },
             { "product_logs_worker_prepares_only_while_vector_is_stopped", WorkerPreparesOnlyWhileVectorIsStopped },
             { "product_logs_disabled_runs_nothing", DisabledRunsNothing },

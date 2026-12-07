@@ -801,22 +801,38 @@ namespace hsm::agent::logs
         Recovered("pass");
         status_ = *text;
         status_at_ = Now();
-        // The pass's own problems (the Linux helper's log): logged when they change.
+        // The pass's own problems (the Linux helper's log): logged when they change. A broken status
+        // says nothing here: the readings refuse it loudly.
+        const auto said = PassLogOf(status_);
+        if (!said)
+            return;
+        if (said->problems != last_problems_ && deps_.log)
+            deps_.log(hc::LogLevel::Info, said->problems.empty() ? "product logs: the pass reports no problem"
+                                                                 : "product logs: the pass reports: " + said->problems);
+        last_problems_ = said->problems;
+        // Each undelivered file this pass deleted after its retention: never silent (rule 8).
+        if (deps_.log)
+            for (const auto& line : said->undelivered_deleted)
+                deps_.log(hc::LogLevel::Error, "product logs: " + line);
+    }
+
+    std::optional<PassLog> PassLogOf(const std::string& status)
+    {
         try
         {
-            const json parsed = json::parse(status_);
-            std::string problems;
+            const json parsed = json::parse(status);
+            PassLog said;
             if (parsed.contains("problems"))
                 for (const auto& problem : parsed.at("problems"))
-                    problems += (problems.empty() ? "" : "; ") + problem.get<std::string>();
-            if (problems != last_problems_ && deps_.log)
-                deps_.log(hc::LogLevel::Info, problems.empty() ? "product logs: the pass reports no problem"
-                                                               : "product logs: the pass reports: " + problems);
-            last_problems_ = problems;
+                    said.problems += (said.problems.empty() ? "" : "; ") + problem.get<std::string>();
+            if (parsed.contains("undeliveredDeleted"))
+                for (const auto& line : parsed.at("undeliveredDeleted"))
+                    said.undelivered_deleted.push_back(line.get<std::string>());
+            return said;
         }
         catch (const std::exception&)
         {
-            // The readings refuse a broken status loudly; nothing more to say here.
+            return std::nullopt;
         }
     }
 

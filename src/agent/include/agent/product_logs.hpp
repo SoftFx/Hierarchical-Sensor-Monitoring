@@ -210,6 +210,16 @@ namespace hsm::agent::logs
     };
     bool ParseReadings(const std::string& json, std::vector<Reading>& out, std::string& error);
 
+    /// What a pass's status says for the log: its problems joined (empty: none), and one line for each
+    /// undelivered file the pass deleted after its retention (the delivery-bound retention, case 3; the
+    /// worker logs each as an error, rule 8). nullopt when the status does not parse.
+    struct PassLog
+    {
+        std::string problems;
+        std::vector<std::string> undelivered_deleted;
+    };
+    std::optional<PassLog> PassLogOf(const std::string& status);
+
     struct AlertSpec
     {
         std::string kind, property, operation, repeat, destination, icon, notification;
