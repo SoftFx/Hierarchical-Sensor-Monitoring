@@ -12,7 +12,7 @@
 
 ## Context
 
-HSM takes sensor values, tables (ADR-0021) and large files (ADR-0022) off the developer's hands; logs are the missing kind of data. The plan of the epic (#2034) is `docs/initiatives/product-logs.md`. Its owner's decisions are fixed there and not repeated here: no log store or file reader of our own; Vector reads, processes and ships on the hosts; VictoriaLogs stores and searches; HSM (the server and the agents) configures Vector, so that nothing is edited on a host, and no log byte reaches its application; a log file leaves a host only after it reached the store and only after the time the store keeps it; log sources and rules are set in HSM by administrators; the first delivery changes nothing in the DataCollector.
+HSM takes sensor values, tables (ADR-0021) and large files (ADR-0022) off the developer's hands; logs are the missing kind of data. The plan of the epic (#2034) is `docs/initiatives/product-logs.md`. Its owner's decisions are fixed there and not repeated here: no log store or file reader of our own; Vector reads, processes and ships on the hosts; VictoriaLogs stores and searches; HSM (the server and the agents) configures Vector, so that nothing is edited on a host, and no log byte reaches its application; a log file on a host exists only to be delivered (the delivery-bound retention, amended 2026-12-07 in point 12: a delivered file leaves after a quiet period, an undelivered one after the time the store keeps its lines); log sources and rules are set in HSM by administrators; the first delivery changes nothing in the DataCollector.
 
 Step 0 (#2035) built a throw-away prototype of the whole chain to settle what the documentation of the two tools does not. Four parts ran on 2026-12-04, each with real runs:
 
