@@ -291,9 +291,10 @@ impl ApplyReport {
     }
 
     /// Whether the apply is worth trying again after the retry period: not everything sent is
-    /// in effect, or a checkpoint folder of a source that is gone could not be removed.
+    /// in effect. A checkpoint folder that could not be removed is not a reason: every pass sweeps
+    /// again ([`Applier::sweep_checkpoints`]).
     pub fn retry_wanted(&self) -> bool {
-        !self.complete() || !self.checkpoint_problems.is_empty()
+        !self.complete()
     }
 
     /// Everything sent is in effect.
@@ -1304,7 +1305,10 @@ mod tests {
             checkpoint_problems: problems,
         };
         assert!(report.complete(), "a cleanup problem is no failed apply");
-        assert!(report.retry_wanted(), "but the folder is tried again");
+        assert!(
+            !report.retry_wanted(),
+            "nor a reason to apply again: every pass sweeps again"
+        );
         let notes = report.checkpoint_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("src-b"), "{notes:?}");
