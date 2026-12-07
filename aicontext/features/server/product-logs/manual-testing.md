@@ -1,7 +1,7 @@
 # Manual testing: Product logs on a Linux host
 
 > Owner: server | Last reviewed: 2026-12-07 | Canonical: yes
-> Scope: step-by-step scenarios a tester runs by hand against a real server, a bundled store and a Linux agent: the delivery-bound retention (ADR-0026 point 12, amendments 2026-12-07), the hidden-name rule, masking and the containers-without-log-limit sensor. The automated tests are in `tests.md`; the user guide is `wiki-git/Product-Logs.md`.
+> Scope: step-by-step scenarios a tester runs by hand against a real server, a bundled store and a Linux agent: the delivery-bound retention (ADR-0026 point 12, amendments 2026-12-07), the hidden-name rule, masking, the containers-without-log-limit sensor, and source ids kept by a PUT without ids with the read positions of a removed source removed (#2102). The automated tests are in `tests.md`; the user guide is `wiki-git/Product-Logs.md`.
 
 ---
 
@@ -335,3 +335,56 @@ There is no safe way to cause a survey doubt by hand: the helper runs as root an
 Not covered by hand: the `; log driver not reported for: <names>` part of the comment. The daemon always fills in the log driver, so it cannot be caused on a healthy daemon.
 
 **Clean up.** `docker compose -p logtest -f logtest/compose.yaml down`.
+
+---
+
+## (i) Source ids: a PUT without ids keeps them; a removed source's read positions go
+
+Needs Linux agent 0.18.3 or later (#2102).
+
+**Setup.** Common setup. The store is up. A folder the conventional root does not read (it reads `/var/log/hsm/<application>/<log>/<file>`), with 100 lines:
+
+```bash
+sudo mkdir -p /var/log/hsm/idtest
+seq -f "test-i $(date -Is) line %g" 1 100 | sudo tee /var/log/hsm/idtest/i.log >/dev/null
+```
+
+**Steps.**
+
+1. Add a folder source without an id. Read the product first (`api "$HSM/api/v1/products/$PRODUCT/logs" > logs.json`; note `revision`) and send every existing own source with its id, plus:
+   ```json
+   {"kind": "folder", "application": "idtest", "log": "main", "path": "/var/log/hsm/idtest", "include": ["*.log"]}
+   ```
+   Expected: 200. `GET .../logs` shows the source with a new 32-character id; note it as `<id>`, and note the new `revision`.
+2. Wait until `Configuration` shows the new version `applied`, then a minute more. In vmui:
+   ```
+   {product="LogsTest", application="idtest"} | stats count() rows
+   ```
+   Expected: `rows` is 100. On the machine, `sudo ls /var/lib/hsm-vector/data` lists `src-<id>`.
+3. PUT the same sources again, every id removed except the `convention:` ones:
+   ```bash
+   api "$HSM/api/v1/products/$PRODUCT/logs" > logs.json
+   api -X PUT "$HSM/api/v1/products/$PRODUCT/logs/sources" -d "$(jq '{
+     sources: [.sources[] | if (.id | startswith("convention:")) then . else del(.id) end],
+     disabledTypeSourceIds, expectedRevision: .revision}' logs.json)"
+   ```
+   Expected: 200, and the answer's `revision` is one higher.
+
+**Expected after step 3.**
+
+- `GET .../logs` shows every own source with the id it had before step 3; `idtest` still has `<id>`.
+- `api "$HSM/api/v1/products/$PRODUCT/logs/hosts"`: the composed version is the one applied before step 3 (nothing changed for the host), still `"current": true`.
+- Two minutes later the vmui query still gives 100 rows: nothing was read again. Before 0.18.3 and the server change, each source got a new id here and `rows` doubled.
+- Changing the source and sending it without an id keeps the id too: add `"exclude": ["*.gz"]` to `idtest` (no id) and PUT. Expected: `idtest` keeps `<id>`; the new version is applied; `rows` stays 100.
+
+4. Remove the `idtest` source: PUT the remaining sources with their ids.
+
+**Expected after step 4.** Once the new version is `applied`:
+
+- `sudo ls /var/lib/hsm-vector/data` no longer lists `src-<id>`; `buffer` and the other `src-` folders are still there.
+- `sudo journalctl -u hsm-linux-probe-logs --since -10min | grep 'removed the read positions'` shows `removed the read positions src-<id>: its source is no longer configured`.
+- `status` has no `read positions … not removed` problem.
+
+5. Optional: add the same source back (same `application` and `log`, without an id). It gets a new id and reads `i.log` from the start: `rows` becomes 200. That is expected: a removed source re-added later reads again.
+
+**Clean up.** Remove `idtest` from the product's sources if it is there (PUT with the remaining ids). `sudo rm -r /var/log/hsm/idtest` (the source never deletes it: it is outside the conventional root and `deleteUploaded` is off).
