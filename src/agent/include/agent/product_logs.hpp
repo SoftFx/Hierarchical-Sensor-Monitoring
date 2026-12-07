@@ -217,6 +217,8 @@ namespace hsm::agent::logs
     {
         std::string problems;
         std::vector<std::string> undelivered_deleted;
+        // What else the pass did that the log keeps (#2102: the read positions of a source that is gone, removed).
+        std::vector<std::string> notes;
     };
     std::optional<PassLog> PassLogOf(const std::string& status);
 
