@@ -759,9 +759,16 @@ while the survey cannot see every file. 0.9.1: rebuilt on the logs crate after t
 pattern matches it). The Windows delete renames nothing, so its behaviour does not change. 0.9.2:
 rebuilt on the logs crate after the Linux "hidden name read by another source" advice changed to
 one an operator can enter in HSM (an exclude mask ending in `*.hsm-deleting*`, relative to the
-source's folder, or a narrower include); nothing changes on Windows.
+source's folder, or a narrower include); nothing changes on Windows. 0.9.3 (#2102): after an apply
+that Vector runs, the read positions of a source that is gone (`data\src-<id>`, neither in effect
+nor in the configuration sent) are removed by the shared `Applier` (the Linux rules:
+`linux-probe/feature.md` → *Read positions of a source that is gone*; never `buffer`, a link or a
+journal cursor), so a file a source whose id changed read is no longer kept as read in several
+sources; the agent logs each removal at Info (`product logs: removed the read positions src-<id>: …`,
+from the status' `notes`), and a folder that cannot be removed (Vector still holding a file, for
+one) is a pass problem, tried again with the retry period, never a failed apply.
 
-**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 15 cases, the real library linked):
+**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 16 cases, the real library linked):
 the directive and its debounce, a failed fetch keeping what is in effect with the back-off, the 304 rule,
 `none`; the fetch through a real collector against a loopback HTTP server (path, key, `X-Agent-Platform`,
 `X-Agent-Version`, a 304, a body past 4 MiB refused); the handover write (a stale temp file not reused,
@@ -769,7 +776,7 @@ replaced under a reader sharing delete, kept when a holder does not share delete
 junction refused); the delivery JSON the library reads; the table equal to the golden; the sensors
 registered from it (alert, cap); a failed post of `Errors` whose increments come with the next good post
 while `Discarded events`, posted, is not repeated (fail-first: with the baseline moved on regardless, 2
-instead of 7); the pass log names every undelivered file deleted; a whole run against a fake SCM and clock (open, prepare, fetch, handover,
+instead of 7); the pass log names every undelivered file deleted, and every read-position folder removed (0.9.3); a whole run against a fake SCM and clock (open, prepare, fetch, handover,
 passes, posts); preparation only while Vector is stopped; disabled makes nothing; a library error
 reported, not thrown. Fail-first: with the 304 accepted unconditionally, the stale temp file reused, no
 debounce, or the plain `MoveFileExW` replace, the matching case fails. `agent_tests` adds
