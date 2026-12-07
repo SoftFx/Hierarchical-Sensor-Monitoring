@@ -325,7 +325,9 @@ impl Holder {
             .unwrap();
         let fd = PathBuf::from(format!("/proc/{}/fd/3", child.id()));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while fs::metadata(&fd).is_err() {
+        // Between fork and exec the child still has the test process's descriptors, so fd 3 can
+        // exist before the shell opens the file: wait for it to name the file.
+        while fs::read_link(&fd).ok().as_deref() != Some(path) {
             assert!(
                 Instant::now() < deadline,
                 "the holder did not open the file"
