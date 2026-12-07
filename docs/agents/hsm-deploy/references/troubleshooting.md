@@ -150,6 +150,11 @@ deleted, so nothing ever rotates them; `rm -f` them once), and the two removed
 log-store containers with their named volumes — see the note under
 "Old `.env` after a compose file upgrade".
 
+Docker's own log of container output (`docker logs`, under `/var/lib/docker/containers/`)
+is capped by the `logging` block of both compose files: 50 MB x 3 files per container.
+A container created before that block has no cap until it is recreated — `up -d` recreates
+a service whose definition changed.
+
 ## `docker compose pull` fails (rate limit / network)
 
 Docker Hub anonymous pull limits or a flaky link — retry later or have the user
