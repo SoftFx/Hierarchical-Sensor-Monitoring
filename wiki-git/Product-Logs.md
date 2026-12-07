@@ -1,6 +1,6 @@
 # Product Logs
 
-> Product logs come with epic [#2034](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/2034). They need a server built with it (no release number yet), the Linux agent 0.18.1 or later, or the Windows agent 0.9.1 or later.
+> Product logs come with epic [#2034](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/2034). They need a server built with it (no release number yet), the Linux agent 0.18.2 or later, or the Windows agent 0.9.2 or later.
 
 This page is for an HSM administrator. It explains how to get the log files of a product's hosts into VictoriaLogs, how HSM deletes them on the hosts, and how to watch log sizes in the store. The design is [ADR-0026](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/blob/master/docs/decisions/0026-product-logs-vector-and-victorialogs-set-up-by-hsm.md).
 
@@ -192,7 +192,7 @@ Rules that always hold:
 
 ### The hidden-name rule (Linux)
 
-To delete a file safely, the Linux agent first renames it to `.<name>.hsm-deleting` (or `-1` to `-7`) in the same folder, checks it again, and then removes it. It prefers a hidden name that no source pattern matches. When every free hidden name matches a pattern (the conventional root's `/var/log/hsm/*/*/*` matches them all), it uses one all the same: Vector knows a file by its first line, not its name, so it does not read the renamed file again (owner decision A, 2026-12-07). One exception: when **another** source would read the hidden name but not the original file, the file is kept and its source shows `deletion off`. Narrow that other source's include so it cannot match the hidden name, for example `*.log` instead of `*`. The source's comment and `--explain` also suggest the exclude `<folder>/.*.hsm-deleting*`, but HSM refuses that mask today: a mask part that starts with `.` cannot have a wildcard. The Windows agent renames nothing.
+To delete a file safely, the Linux agent first renames it to `.<name>.hsm-deleting` (or `-1` to `-7`) in the same folder, checks it again, and then removes it. It prefers a hidden name that no source pattern matches. When every free hidden name matches a pattern (the conventional root's `/var/log/hsm/*/*/*` matches them all), it uses one all the same: Vector knows a file by its first line, not its name, so it does not read the renamed file again (owner decision A, 2026-12-07). One exception: when **another** source would read the hidden name but not the original file, the file is kept and its source shows `deletion off`. The fix is to narrow that other source's include so it does not match the hidden names, for example end it with `*.log` instead of `*`. The Windows agent renames nothing.
 
 ---
 

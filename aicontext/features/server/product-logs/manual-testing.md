@@ -26,7 +26,7 @@ PRODUCT=<product id>
 api() { curl -sk -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' "$@"; }
 ```
 
-**Linux test machine** (a throwaway VM; Linux agent 0.18.1 or later, connected to `LogsTest` with that key):
+**Linux test machine** (a throwaway VM; Linux agent 0.18.2 or later, connected to `LogsTest` with that key):
 
 1. In `/etc/hsm-linux-probe/config.json`, top level: `"productLogs": {"enabled": true}`; `sudo systemctl restart hsm-linux-probe`.
 2. In `/etc/hsm-linux-probe/logs-policy.json`: `"sinkHosts": ["hsm.example.test"]`, the rest as seeded (`readRoots` and `deletionRoots` `["/var/log/hsm"]`, `minRetentionSecs` 3600, `deleteUndelivered` true).
@@ -228,16 +228,11 @@ There is no safe way to cause a survey doubt by hand: the helper runs as root an
    ```
    Wait until `Configuration` shows the new version `applied`.
 3. Write `f.log` (first line `test-f …`). After a minute (delivered), age it: `sudo touch -d '2 hours ago' $D/f.log`.
-4. `explain f.log`. Expected:
-   ```
-   KEEP HiddenNameReadByOtherSource { source: "src-hidden-test" }: source 'src-hidden-test' would read every free hidden name a delete could give it but does not read the file: should the hidden file stay, 'src-hidden-test' would ship it (Vector keeps read positions per source); narrow that source's include, or add to its exclude '/var/log/hsm/testapp/main/.*.hsm-deleting*'
-   ```
-5. Wait 6 minutes. Expected: `f.log` is still there. `<module>/Product logs/Sources/src-root` reads `deletion off`; its comment names `src-hidden-test`, the file and the exclude `/var/log/hsm/testapp/main/.*.hsm-deleting*`.
-6. Try the printed exclude through HSM: PUT the same sources with `"exclude": [".*.hsm-deleting*"]` on `hidden-test` (masks are relative to the folder).
-   **Expected today: 422** under `sources[<i>].exclude` ("… no wildcard in a part that starts with '.' …"). The server and the helper refuse a mask part that starts with `.` and has a wildcard, so the printed exclude cannot be applied through HSM. This is a known gap. The helper's test `a_hidden_name_another_source_reads_is_never_used` applies it straight to the Vector configuration and sees the file deleted.
-7. The remedy that works: narrow the include of `hidden-test` so it cannot match a hidden name, `"include": ["*.txt"]`, and PUT again (with the new `expectedRevision`). Or remove the source.
+4. `explain f.log`. Expected: the verdict is `KEEP HiddenNameReadByOtherSource { source: "src-hidden-test" }`, with a hint that names `src-hidden-test` and says to narrow that source's include so it does not match the hidden names. The hint suggests no exclude.
+5. Wait 6 minutes. Expected: `f.log` is still there. `<module>/Product logs/Sources/src-root` reads `deletion off`; its comment names `src-hidden-test`, the file and the same advice: narrow that source's include.
+6. Follow the advice: narrow the include of `hidden-test` so it does not match the hidden names, `"include": ["*.txt"]`, and PUT again with the new `expectedRevision`. (Removing the source works too.) Do not use `*.log` here: `hidden-test` would then read `f.log` too, and a file read by two sources is never delivered (`ReadInSeveralSources`).
 
-**Expected after step 7.** Once the new version is `applied`, `explain f.log` reads `DELETE: delivered …`. Within 5 minutes `f.log` is gone, `deletedTotal` is 1 higher, and `Sources/src-root` reads `ok` again.
+**Expected after step 6.** Once the new version is `applied`, `explain f.log` reads `DELETE: delivered …`. Within 5 minutes `f.log` is gone, `deletedTotal` is 1 higher, and `Sources/src-root` reads `ok` again.
 
 **Clean up.** Remove `hidden-test` from the product's sources (PUT with the remaining ids).
 
