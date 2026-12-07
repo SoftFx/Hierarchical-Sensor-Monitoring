@@ -13,7 +13,7 @@ use crate::host_config::{HostConfiguration, SourcePolicy};
 use crate::metrics::MetricsSource;
 use crate::policy::{Policy, HELPER_DROP_IN, VECTOR_DROP_IN};
 pub use crate::report::LagTracker;
-use crate::report::{problem_of, source_states, Counter, DeletionTotals};
+use crate::report::{pass_problems, problem_of, source_states, Counter, DeletionTotals};
 use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
 use crate::status::{ConfigurationStatus, Status, VectorStatus};
 use crate::topology::FileSource;
@@ -171,7 +171,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             .map(|policy| policy.read_roots.clone())
             .unwrap_or_default();
         let survey = Survey::take(&sources, &read_roots);
-        status.lag = self.lag.update(&survey.undelivered(), mono);
+        status.lag = self.lag.measure(&survey, mono);
 
         // 3. Deletion, when due: the first pass with a good policy, with or without sources,
         // puts back what the journal names (a delete that did not finish) before anything is
@@ -190,13 +190,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             status.undelivered_deleted = undelivered;
             self.deletion = Some((report, mono));
         }
-        if let Some((report, _)) = &self.deletion {
-            status.problems.extend(
-                report
-                    .doubts
-                    .iter()
-                    .map(|doubt| format!("deletion skipped: {doubt}")),
-            );
+        let deletion = self.deletion.as_ref().map(|(report, _)| report);
+        status.problems.extend(pass_problems(&survey, deletion));
+        if let Some(report) = deletion {
             status.problems.extend(report.hidden.iter().cloned());
         }
         self.deleted.write(status);

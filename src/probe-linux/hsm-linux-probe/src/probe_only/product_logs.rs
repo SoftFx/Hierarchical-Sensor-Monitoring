@@ -212,13 +212,20 @@ impl ProductLogs<'_> {
                 problems.push(format!("{RUNNING}: {error}"));
             }
         }
-        for (slot, name, value, unit, description) in [
+        // A survey that could not see every file: both lag sensors are Error with why.
+        let lag_comment = readings.lag_incomplete.as_deref();
+        let lag_status = match lag_comment {
+            Some(_) => SensorStatus::Error,
+            None => SensorStatus::Ok,
+        };
+        for (slot, name, value, unit, description, lag) in [
             (
                 &mut self.sensors.undelivered,
                 UNDELIVERED_BYTES,
                 Some(readings.undelivered_bytes),
                 UNIT_BYTES,
                 UNDELIVERED_BYTES_DESCRIPTION,
+                true,
             ),
             (
                 &mut self.sensors.errors,
@@ -226,6 +233,7 @@ impl ProductLogs<'_> {
                 readings.errors,
                 UNIT_COUNT,
                 ERRORS_DESCRIPTION,
+                false,
             ),
             (
                 &mut self.sensors.discarded,
@@ -233,6 +241,7 @@ impl ProductLogs<'_> {
                 readings.discarded,
                 UNIT_COUNT,
                 DISCARDED_EVENTS_DESCRIPTION,
+                false,
             ),
         ] {
             let Some(value) = value else { continue };
@@ -250,7 +259,12 @@ impl ProductLogs<'_> {
                 }
             }
             if let Some(sensor) = slot {
-                if let Err(error) = sensor.add(value) {
+                let added = if lag {
+                    sensor.add_with(value, lag_status, lag_comment)
+                } else {
+                    sensor.add(value)
+                };
+                if let Err(error) = added {
                     problems.push(format!("{name}: {error}"));
                     failed.push(name);
                 }
@@ -285,7 +299,9 @@ impl ProductLogs<'_> {
             }
         }
         if let Some(sensor) = &self.sensors.oldest {
-            if let Err(error) = sensor.add(readings.oldest_undelivered_secs) {
+            if let Err(error) =
+                sensor.add_with(readings.oldest_undelivered_secs, lag_status, lag_comment)
+            {
                 problems.push(format!("{OLDEST_UNDELIVERED}: {error}"));
             }
         }
@@ -445,6 +461,7 @@ mod tests {
         status.lag = LagStatus {
             undelivered_bytes: 512,
             oldest_undelivered_secs: 3700,
+            incomplete: None,
         };
         status.configuration = Some(ConfigurationStatus {
             version: "rules-7".into(),

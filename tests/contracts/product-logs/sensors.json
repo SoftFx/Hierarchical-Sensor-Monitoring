@@ -12,7 +12,7 @@
       "type": "bool"
     },
     {
-      "description": "Bytes of complete lines in the log files Vector follows that the log store has not acknowledged yet (Vector's read position moves only on the store's 2xx).",
+      "description": "Bytes of complete lines in the log files Vector follows that the log store has not acknowledged yet (Vector's read position moves only on the store's 2xx). Error, with what could not be seen in the comment, when the agent could not look at every followed file: the value then counts only the files it saw.",
       "name": "Undelivered bytes",
       "path": "Product logs/Undelivered bytes",
       "type": "int",
@@ -29,7 +29,7 @@
         "target": 3600,
         "template": "[$product]$path: log lines waiting $value s for the log store"
       },
-      "description": "How long the oldest lines of this host's log files have waited for the log store's acknowledgement, in seconds (0: nothing waits). Alert above 3600 s: the host keeps an undelivered file only for its storage class's retention, then deletes it (`Undelivered files deleted`), and this is where it shows first.",
+      "description": "How long the oldest lines of this host's log files have waited for the log store's acknowledgement, in seconds (0: nothing waits). Alert above 3600 s: the host keeps an undelivered file only for its storage class's retention, then deletes it (`Undelivered files deleted`), and this is where it shows first. Error, with what could not be seen in the comment, when the agent could not look at every followed file: the value then counts only the files it saw.",
       "name": "Oldest undelivered",
       "path": "Product logs/Oldest undelivered",
       "type": "int",

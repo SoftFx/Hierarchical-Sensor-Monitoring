@@ -30,7 +30,9 @@ use crate::host_config::{HostConfiguration, SourcePolicy, BASE_FILE, MAX_BYTES};
 use crate::metrics::MetricsSource;
 use crate::platform::{PathFlavor, Platform};
 use crate::policy::Policy;
-use crate::report::{problem_of, source_states, Counter, DeletionTotals, LagTracker};
+use crate::report::{
+    pass_problems, problem_of, source_states, Counter, DeletionTotals, LagTracker,
+};
 use crate::rule::PassReport;
 use crate::service::VectorService;
 use crate::status::{ConfigurationStatus, Status, VectorStatus};
@@ -227,7 +229,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             .map(|policy| policy.read_roots.clone())
             .unwrap_or_default();
         let survey = Survey::take(&sources, &read_roots);
-        status.lag = self.lag.update(&survey.undelivered(), mono);
+        status.lag = self.lag.measure(&survey, mono);
 
         // 3. Deletion, when due.
         let due = self
@@ -241,14 +243,10 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             status.undelivered_deleted = self.deleted.add(&report);
             self.deletion = Some((report, mono));
         }
-        if let Some((report, _)) = &self.deletion {
-            status.problems.extend(
-                report
-                    .doubts
-                    .iter()
-                    .map(|doubt| format!("deletion skipped: {doubt}")),
-            );
-        }
+        status.problems.extend(pass_problems(
+            &survey,
+            self.deletion.as_ref().map(|(report, _)| report),
+        ));
         self.deleted.write(&mut status);
 
         // 4. Vector.

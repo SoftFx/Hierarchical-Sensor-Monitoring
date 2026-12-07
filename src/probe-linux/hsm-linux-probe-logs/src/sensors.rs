@@ -113,7 +113,9 @@ pub fn running_description(names: &HostNames) -> String {
 }
 pub const UNDELIVERED_BYTES_DESCRIPTION: &str =
     "Bytes of complete lines in the log files Vector follows that the log store has \
-     not acknowledged yet (Vector's read position moves only on the store's 2xx).";
+     not acknowledged yet (Vector's read position moves only on the store's 2xx). \
+     Error, with what could not be seen in the comment, when the agent could not \
+     look at every followed file: the value then counts only the files it saw.";
 pub const ERRORS_DESCRIPTION: &str =
     "Vector's errors in the last minute: component errors and requests to the log \
      store that failed or were refused (each retry counts).";
@@ -145,7 +147,9 @@ pub fn oldest_undelivered_description() -> String {
         "How long the oldest lines of this host's log files have waited for the log store's \
          acknowledgement, in seconds (0: nothing waits). Alert above {OLDEST_ALERT_SECS} s: \
          the host keeps an undelivered file only for its storage class's retention, then \
-         deletes it (`Undelivered files deleted`), and this is where it shows first."
+         deletes it (`Undelivered files deleted`), and this is where it shows first. Error, \
+         with what could not be seen in the comment, when the agent could not look at every \
+         followed file: the value then counts only the files it saw."
     )
 }
 
@@ -266,6 +270,9 @@ pub struct Readings {
     /// Saturates at `i32::MAX` (2 GiB), the widest an Int sensor carries.
     pub undelivered_bytes: i32,
     pub oldest_undelivered_secs: i32,
+    /// Why the two above count only part of the files (the survey could not see every one): both
+    /// are posted as Error with this comment. `None`: they count every file.
+    pub lag_incomplete: Option<String>,
     /// Since the previous status; `None` for the first one, or after the helper restarted (its
     /// totals started again).
     pub errors: Option<i32>,
@@ -424,6 +431,9 @@ impl Readings {
             running: status.vector.running,
             undelivered_bytes: saturated(status.lag.undelivered_bytes),
             oldest_undelivered_secs: saturated(status.lag.oldest_undelivered_secs),
+            lag_incomplete: status.lag.incomplete.as_ref().map(|doubt| {
+                format!("survey incomplete, counts only the files it could see: {doubt}")
+            }),
             errors: delta(
                 status.vector.errors_total,
                 previous.map(|p| p.vector.errors_total),
@@ -467,6 +477,7 @@ mod tests {
         status.lag = LagStatus {
             undelivered_bytes: 512,
             oldest_undelivered_secs: 3700,
+            incomplete: None,
         };
         status.configuration = Some(ConfigurationStatus {
             version: "rules-7".into(),
@@ -481,6 +492,23 @@ mod tests {
             },
         );
         status
+    }
+
+    /// A survey that could not see every file never posts its partial lag as a confident value.
+    #[test]
+    fn an_incomplete_survey_turns_both_lag_sensors_to_error() {
+        let mut status = status(1, true);
+        assert_eq!(Readings::of(&status, None, None).lag_incomplete, None);
+        status.lag.incomplete = Some("/var/log/hsm/app: cannot open: ENOSYS".into());
+        let readings = Readings::of(&status, None, None);
+        assert_eq!(
+            readings.lag_incomplete.as_deref(),
+            Some(
+                "survey incomplete, counts only the files it could see: \
+                 /var/log/hsm/app: cannot open: ENOSYS"
+            )
+        );
+        assert_eq!(readings.undelivered_bytes, 512);
     }
 
     #[test]

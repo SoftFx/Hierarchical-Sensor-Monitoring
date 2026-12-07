@@ -91,6 +91,13 @@ pub struct LagStatus {
     pub undelivered_bytes: u64,
     /// How long the oldest of them has waited, as far as the helper has seen (0: none).
     pub oldest_undelivered_secs: u64,
+    /// The survey could not see every followed file (a folder it could not open, Vector's
+    /// checkpoints it could not read): the first thing it could not see, and how many more. The
+    /// two numbers above then count only the files it saw, and the agents post them as Error with
+    /// this in the comment (rule 8: a pass that could not look never reads as "nothing waits").
+    /// `None`: the survey saw everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

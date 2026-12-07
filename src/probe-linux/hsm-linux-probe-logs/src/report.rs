@@ -22,6 +22,13 @@ pub struct LagTracker {
 }
 
 impl LagTracker {
+    /// The lag of what `survey` found, and whether it saw every file.
+    pub fn measure(&mut self, survey: &Survey, now: Instant) -> LagStatus {
+        let mut status = self.update(&survey.undelivered(), now);
+        status.incomplete = incomplete(&survey.doubts);
+        status
+    }
+
     pub fn update(&mut self, behind: &[Undelivered], now: Instant) -> LagStatus {
         let mut next = HashMap::new();
         let mut status = LagStatus::default();
@@ -39,6 +46,43 @@ impl LagTracker {
         self.waiting = next;
         status
     }
+}
+
+/// The first of the survey's doubts, and how many more.
+fn incomplete(doubts: &[String]) -> Option<String> {
+    let first = doubts.first()?;
+    Some(match doubts.len() - 1 {
+        0 => first.clone(),
+        more => format!("{first} (and {more} more)"),
+    })
+}
+
+/// The problems of this pass's survey and of the last deletion pass, for the status and the
+/// agent's log. A survey doubt reads as what it is: the lag sensors count only the files the
+/// survey saw, and nothing is deleted. A doubt of the deletion pass's own (the writer scan, a
+/// folder it could not reopen) reads "deletion skipped"; the survey doubts the deletion pass
+/// copied are not repeated.
+pub fn pass_problems(survey: &Survey, deletion: Option<&PassReport>) -> Vec<String> {
+    let mut problems: Vec<String> = survey
+        .doubts
+        .iter()
+        .map(|doubt| {
+            format!(
+                "survey incomplete: {doubt}: the lag sensors count only the files it could \
+                 see, and nothing is deleted"
+            )
+        })
+        .collect();
+    if let Some(report) = deletion {
+        problems.extend(
+            report
+                .doubts
+                .iter()
+                .filter(|doubt| !survey.doubts.contains(doubt))
+                .map(|doubt| format!("deletion skipped: {doubt}")),
+        );
+    }
+    problems
 }
 
 /// What the deletion passes deleted since the helper (or the agent) started, for the status.
@@ -256,6 +300,54 @@ mod tests {
             lag.update(&[behind(1, 400, 500)], at(220))
                 .oldest_undelivered_secs,
             0
+        );
+    }
+
+    /// Field test 2026-12-07: the store stopped, the file grew past Vector's checkpoint, yet the
+    /// lag read {0, 0} because the survey saw no file (its folder could not be opened) and only
+    /// had doubts. A survey with doubts marks the lag incomplete, and its doubts read as such,
+    /// not as "deletion skipped".
+    #[test]
+    fn a_survey_with_doubts_marks_the_lag_incomplete() {
+        let survey = Survey {
+            doubts: vec![
+                "/var/log/hsm/app: cannot open: ENOSYS".into(),
+                "source 'b' has no data_dir".into(),
+            ],
+            ..Survey::default()
+        };
+        let lag = LagTracker::default().measure(&survey, Instant::now());
+        assert_eq!((lag.undelivered_bytes, lag.oldest_undelivered_secs), (0, 0));
+        assert_eq!(
+            lag.incomplete.as_deref(),
+            Some("/var/log/hsm/app: cannot open: ENOSYS (and 1 more)")
+        );
+        assert_eq!(
+            LagTracker::default()
+                .measure(&Survey::default(), Instant::now())
+                .incomplete,
+            None
+        );
+
+        let report = PassReport {
+            doubts: vec![
+                "/var/log/hsm/app: cannot open: ENOSYS".into(),
+                "writer scan: /proc unreadable".into(),
+            ],
+            ..PassReport::default()
+        };
+        let problems = pass_problems(&survey, Some(&report));
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(
+            problems[0].starts_with("survey incomplete: /var/log/hsm/app: cannot open: ENOSYS")
+                && problems[0].contains("the lag sensors count only the files it could see"),
+            "{}",
+            problems[0]
+        );
+        assert!(problems[1].starts_with("survey incomplete: source 'b'"));
+        assert_eq!(
+            problems[2],
+            "deletion skipped: writer scan: /proc unreadable"
         );
     }
 
