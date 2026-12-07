@@ -110,6 +110,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         }
 
         // 1. The configuration.
+        let mut applied_now = false;
         match (
             &policy,
             HostConfiguration::read_from(&self.settings.host_configuration, &self.settings.owners),
@@ -131,6 +132,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                     // Each read-position folder removed goes to the journal (#2102).
                     self.notes.extend(report.checkpoint_notes());
                     self.applied = Some((configuration, policy.clone(), report, mono));
+                    applied_now = true;
                 }
             }
             (Some(_), Err(error)) if not_found(&self.settings.host_configuration) => {
@@ -141,6 +143,14 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                 status.handover = Some(error.clone());
                 status.problems.push(error);
             }
+        }
+        // A pass that did not apply sweeps again (#2102): Vector may write the checkpoints of a
+        // dropped source after the apply's sweep. Logged only when something is removed.
+        if let (false, Some(_), Some((configuration, _, report, _))) =
+            (applied_now, &policy, &mut self.applied)
+        {
+            self.notes
+                .extend(self.applier.sweep_checkpoints(configuration, report));
         }
         if let Some((configuration, _, report, _)) = &self.applied {
             status.configuration = Some(ConfigurationStatus {

@@ -1341,7 +1341,10 @@ fn a_folder_vector_writes_again_after_the_apply_goes_at_the_next_sweep() {
 
     // A known source keeps its folder at the sweep too.
     let known = configuration_knowing("v2", v2.files.clone(), &["src-b"]);
-    assert!(host.applier.sweep_checkpoints(&known, &mut report).is_empty());
+    assert!(host
+        .applier
+        .sweep_checkpoints(&known, &mut report)
+        .is_empty());
     assert_eq!(data_names(&host), vec!["src-a", "src-b"]);
 }
 

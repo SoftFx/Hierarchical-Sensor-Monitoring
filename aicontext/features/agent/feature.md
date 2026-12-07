@@ -768,7 +768,9 @@ are removed by the shared `Applier` (the Linux rules:
 journal cursor), so a file a source whose id changed read is no longer kept as read in several
 sources; the agent logs each removal at Info (`product logs: removed the read positions src-<id>: …`,
 from the status' `notes`), and a folder that cannot be removed (Vector still holding a file, for
-one) is a pass problem, tried again with the retry period, never a failed apply.
+one) is a pass problem, never a failed apply. Every later pass sweeps again with the configuration
+in effect (Vector may write a dropped source's checkpoints after the reload), logging only what it
+removes.
 
 **Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 16 cases, the real library linked):
 the directive and its debounce, a failed fetch keeping what is in effect with the back-off, the 304 rule,

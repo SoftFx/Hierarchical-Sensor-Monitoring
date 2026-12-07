@@ -287,12 +287,7 @@ pub struct ApplyReport {
 impl ApplyReport {
     /// One log line per checkpoint folder removed (the ones that could not be are problems).
     pub fn checkpoint_notes(&self) -> Vec<String> {
-        self.checkpoints_removed
-            .iter()
-            .map(|name| {
-                format!("removed the read positions {name}: its source is no longer configured")
-            })
-            .collect()
+        removal_notes(&self.checkpoints_removed)
     }
 
     /// Whether the apply is worth trying again after the retry period: not everything sent is
@@ -915,32 +910,55 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 VectorOutcome::Unchanged
             };
 
-        // Vector runs the set in effect (or nothing): the read positions of a source neither in
-        // effect, nor sent, nor known to the server go. A source sent but refused keeps them for
-        // when it is taken; one the product switched off or the server skips for now is in
-        // `knownSources` and keeps them for when it is back. A server that names no known sources
-        // (older than 0.18.3's, or the probe's own `none`) cannot say which are gone: nothing goes.
-        if let (Some(known), true) = (
-            &desired.known_sources,
-            matches!(
-                report.vector,
-                VectorOutcome::Unchanged
-                    | VectorOutcome::Started
-                    | VectorOutcome::Reloaded
-                    | VectorOutcome::Restarted
-                    | VectorOutcome::Stopped
-            ),
-        ) {
-            let mut keep: BTreeSet<String> = report.sources.keys().cloned().collect();
-            keep.extend(source_ids(candidate.values()));
-            keep.extend(known.iter().cloned());
-            let (removed, problems) = remove_stale_checkpoints(&layout.data_dir(), &keep, |path| {
-                fs::remove_dir_all(path)
-            });
+        if sweep_due(desired, report) {
+            let (removed, problems) = self.sweep(desired, report, candidate.values());
             report.checkpoints_removed = removed;
             report.checkpoint_problems = problems;
         }
         Ok(())
+    }
+
+    /// The sweep of every pass after the one that applied `desired` (#2102): a `file` source
+    /// Vector drops writes its checkpoints once more on shutdown, on a blocking task that can
+    /// finish after the reload is confirmed, so after the apply's own sweep. Removes again what is
+    /// gone under the files in effect; a listing of the data directory when nothing is. Returns
+    /// one log line per folder removed (none in a steady state) and keeps the report's
+    /// `checkpoint_problems` those of this sweep. Nothing when the apply's sweep was not due
+    /// ([`sweep_due`]).
+    pub fn sweep_checkpoints(
+        &self,
+        desired: &HostConfiguration,
+        report: &mut ApplyReport,
+    ) -> Vec<String> {
+        if !sweep_due(desired, report) {
+            return Vec::new();
+        }
+        let in_effect = match read_set(&self.layout.config_dir()) {
+            Ok(set) => set,
+            Err(error) => {
+                report.checkpoint_problems = vec![format!("read positions not swept: {error}")];
+                return Vec::new();
+            }
+        };
+        let (removed, problems) = self.sweep(desired, report, in_effect.values());
+        report.checkpoint_problems = problems;
+        removal_notes(&removed)
+    }
+
+    /// Remove the read positions of a source neither in `in_effect` (the files Vector runs), nor
+    /// sent, nor known to the server.
+    fn sweep<'a>(
+        &self,
+        desired: &HostConfiguration,
+        report: &ApplyReport,
+        in_effect: impl IntoIterator<Item = &'a String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut keep: BTreeSet<String> = report.sources.keys().cloned().collect();
+        keep.extend(source_ids(in_effect));
+        keep.extend(desired.known_sources.iter().flatten().cloned());
+        remove_stale_checkpoints(&self.layout.data_dir(), &keep, |path| {
+            fs::remove_dir_all(path)
+        })
     }
 
     /// Replace the folder's files `from` with `to`: write the new and changed ones, remove the
@@ -1049,6 +1067,35 @@ fn mark_rolled_back(
         };
         *outcome = rolled_back;
     }
+}
+
+/// Whether the read positions of the sources that are gone may be removed after `report`.
+/// Vector runs the set in effect (or nothing): the read positions of a source neither in effect,
+/// nor sent, nor known to the server go. A source sent but refused keeps them for when it is
+/// taken; one the product switched off or the server skips for now is in `knownSources` and keeps
+/// them for when it is back. A server that names no known sources (older than 0.18.3's, or the
+/// probe's own `none`) cannot say which are gone: nothing goes. After a rollback or a failure
+/// Vector runs the old set: nothing goes either.
+fn sweep_due(desired: &HostConfiguration, report: &ApplyReport) -> bool {
+    desired.known_sources.is_some()
+        && matches!(
+            report.vector,
+            VectorOutcome::Unchanged
+                | VectorOutcome::Started
+                | VectorOutcome::Reloaded
+                | VectorOutcome::Restarted
+                | VectorOutcome::Stopped
+        )
+}
+
+/// One log line per checkpoint folder removed.
+fn removal_notes(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .map(|name| {
+            format!("removed the read positions {name}: its source is no longer configured")
+        })
+        .collect()
 }
 
 /// The prefix of the server's source ids (`src-<key>`): the only folders of the data directory
