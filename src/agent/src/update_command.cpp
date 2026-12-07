@@ -165,17 +165,24 @@ namespace hsm::agent
             return status == 0 ? std::string("no answer") : "HTTP " + std::to_string(status);
         }
 
-        // Whether a connection to the server skips the checks of its certificate. --check-update
-        // changes nothing and takes the config's setting, as the sensor data does. --update takes
-        // it only with --allow-untrusted on the command line: the binary it installs runs as SYSTEM,
-        // and its SHA-256 comes over the same connection, so an unverified connection would prove
-        // nothing about the binary.
-        bool SkipsCertificateChecks(const AgentConfig& config, bool allow_untrusted)
+        // What a command makes of a server certificate that is not trusted. --check-update changes
+        // nothing and takes the config's setting, as the sensor data does. --update refuses one
+        // unless --allow-untrusted is on the command line: the binary it installs runs as SYSTEM, and
+        // its SHA-256 comes over the same connection, so an unverified connection would prove nothing
+        // about the binary.
+        enum class UntrustedCertificate
         {
-            return config.allow_untrusted_certificate && allow_untrusted;
+            Refused,         // --update without --allow-untrusted
+            AsTheConfigSays  // --update --allow-untrusted, and --check-update
+        };
+
+        // Whether a connection to the server skips the checks of its certificate.
+        bool SkipsCertificateChecks(const AgentConfig& config, UntrustedCertificate policy)
+        {
+            return policy == UntrustedCertificate::AsTheConfigSays && config.allow_untrusted_certificate;
         }
 
-        bool FetchOffered(const AgentConfig& config, bool allow_untrusted, Offered& offered, std::string& error)
+        bool FetchOffered(const AgentConfig& config, UntrustedCertificate policy, Offered& offered, std::string& error)
         {
             const ServerUrl url = ParseServerUrl(config.server_address, config.port);
             if (!url.ok)
@@ -186,7 +193,7 @@ namespace hsm::agent
 
             const std::string where = url.host + ":" + std::to_string(url.port);
 
-            WinHttpSession sess(url.host, url.port, SkipsCertificateChecks(config, allow_untrusted));
+            WinHttpSession sess(url.host, url.port, SkipsCertificateChecks(config, policy));
             if (!sess.Valid())
             {
                 error = "cannot open a connection to " + where;
@@ -200,7 +207,7 @@ namespace hsm::agent
                 error = "GET /api/agent/version on " + where + ": " + DescribeStatus(status);
                 // The config says the certificate may not be trusted, and this command does not
                 // accept that: a connection that did not open may well be the certificate.
-                if (status == 0 && config.allow_untrusted_certificate && !allow_untrusted)
+                if (status == 0 && config.allow_untrusted_certificate && policy == UntrustedCertificate::Refused)
                 {
                     error += "; if this is the server's certificate (not trusted, as the config says it may be), --allow-untrusted"
                              " accepts it for this update";
@@ -228,11 +235,11 @@ namespace hsm::agent
         //   service);
         // - the installed service, whose registration ends up in `registration` (what the SCM holds
         //   for it, ReadServiceRegistration);
-        // - the config and the manifest (`allow_untrusted` is what the command makes of a certificate
-        //   that is not trusted, SkipsCertificateChecks).
+        // - the config and the manifest (`policy` is what the command makes of a certificate that is
+        //   not trusted, SkipsCertificateChecks).
         // On failure `error` says why — or is empty, when it was printed already — and nothing has
         // been touched.
-        bool Prepare(const std::wstring& config_path, bool allow_untrusted, const wchar_t* command, ServiceRegistration& registration,
+        bool Prepare(const std::wstring& config_path, UntrustedCertificate policy, const wchar_t* command, ServiceRegistration& registration,
                      AgentConfig& config, Offered& offered, std::string& error)
         {
             {
@@ -282,7 +289,7 @@ namespace hsm::agent
                 return false;
             }
 
-            return LoadConfig(config_path, config, error) && FetchOffered(config, allow_untrusted, offered, error);
+            return LoadConfig(config_path, config, error) && FetchOffered(config, policy, offered, error);
         }
 
         // ---- Download and stage ----------------------------------------------------------------------
@@ -365,7 +372,7 @@ namespace hsm::agent
         // Download the binary with the agent's own access key, check it against the SHA-256 the
         // manifest announces, and stage it as hsm-agent.new.exe — held open in `staged` until the
         // service is stopped. On failure nothing is left behind.
-        bool Stage(const AgentConfig& config, bool allow_untrusted, const Offered& offered, const std::wstring& new_exe, StagedFile& staged)
+        bool Stage(const AgentConfig& config, UntrustedCertificate policy, const Offered& offered, const std::wstring& new_exe, StagedFile& staged)
         {
             const ServerUrl url = ParseServerUrl(config.server_address, config.port);
             const std::string where = url.host + ":" + std::to_string(url.port);
@@ -374,10 +381,10 @@ namespace hsm::agent
 
             // Said, and written to the Event Log, when the administrator accepted it: what this
             // connection proves about the binary is its SHA-256, and nothing more.
-            if (SkipsCertificateChecks(config, allow_untrusted))
+            if (SkipsCertificateChecks(config, policy))
                 Log("update: the server's certificate is not trusted (--allow-untrusted was given)");
 
-            WinHttpSession sess(url.host, url.port, SkipsCertificateChecks(config, allow_untrusted));
+            WinHttpSession sess(url.host, url.port, SkipsCertificateChecks(config, policy));
             if (!sess.Valid())
             {
                 LogErr("update: cannot open a connection to " + where);
@@ -439,7 +446,7 @@ namespace hsm::agent
 
         // ---- The update itself -----------------------------------------------------------------------
 
-        int Install(const AgentConfig& config, bool allow_untrusted, const Offered& offered, const ServiceRegistration& registration)
+        int Install(const AgentConfig& config, UntrustedCertificate policy, const Offered& offered, const ServiceRegistration& registration)
         {
             const UpdateFiles files = CurrentUpdateFiles();
             if (files.exe.empty())
@@ -470,7 +477,7 @@ namespace hsm::agent
             }
 
             StagedFile staged;
-            if (!Stage(config, allow_untrusted, offered, files.new_exe, staged))
+            if (!Stage(config, policy, offered, files.new_exe, staged))
                 return 1;
 
             ApplyHooks hooks;
@@ -487,7 +494,7 @@ namespace hsm::agent
         Offered offered;
         std::string error;
         // It changes nothing: a certificate the config does not trust is good enough to read a version.
-        if (!Prepare(config_path, /*allow_untrusted=*/true, L"--check-update", registration, config, offered, error))
+        if (!Prepare(config_path, UntrustedCertificate::AsTheConfigSays, L"--check-update", registration, config, offered, error))
         {
             if (!error.empty())
                 std::cerr << "hsm-agent: --check-update: " << error << std::endl;
@@ -520,7 +527,10 @@ namespace hsm::agent
         AgentConfig config;
         Offered offered;
         std::string error;
-        if (!Prepare(config_path, allow_untrusted, L"--update", registration, config, offered, error))
+        // The binary is installed only over a connection that proves what it is, unless the
+        // administrator accepted that it does not.
+        const UntrustedCertificate policy = allow_untrusted ? UntrustedCertificate::AsTheConfigSays : UntrustedCertificate::Refused;
+        if (!Prepare(config_path, policy, L"--update", registration, config, offered, error))
             return error.empty() ? 1 : Refuse(error);
 
         // Said, not refused: the flag is harmless when it has nothing to do.
@@ -546,6 +556,6 @@ namespace hsm::agent
             break;
         }
 
-        return Install(config, allow_untrusted, offered, registration);
+        return Install(config, policy, offered, registration);
     }
 } // namespace hsm::agent
