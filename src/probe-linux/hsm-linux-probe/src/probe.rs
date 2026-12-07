@@ -607,8 +607,10 @@ mod tests {
     /// directory, nor mdb, which has no PSI), `Memory limit hits per hour` for the ten with
     /// `memory.events` (all have a memory limit), `Swap used` for hsm/app, the one that swaps.
     /// `lumina-ci/ci-image` — Exited (0) under restart policy `no` — is a completed one-shot job
-    /// and not monitored (owner decision). 101 paths, no empty nodes.
+    /// and not monitored (owner decision). Plus the one host sensor `Containers without log size
+    /// limit` (#2034). 102 paths, no empty nodes.
     const DOCKER_DEMO_SET: &[&str] = &[
+        ".probe/Docker/Containers without log size limit",
         ".probe/Docker/cproxy/cproxy/CPU",
         ".probe/Docker/cproxy/cproxy/Disk written per hour",
         ".probe/Docker/cproxy/cproxy/Memory limit hits per hour",

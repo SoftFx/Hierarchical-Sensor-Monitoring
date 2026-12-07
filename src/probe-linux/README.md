@@ -343,6 +343,35 @@ counter (or, on a host that accounts block I/O, run without having written yet: 
 where a healthcheck is defined, and the cgroup sensors only where their file is there (below): no
 empty nodes.
 
+**One sensor per host** sits directly under `Docker/`, beside the project nodes (a project segment
+is `[A-Za-z0-9_-]` only, so a name with spaces cannot collide with one):
+
+| Sensor | Type · unit | Cadence | Value | Status | Records/day |
+|---|---|---|---|---|---|
+| `Containers without log size limit` (#2034, 0.17.0) | Int · count | read at the state poll (every 60 s), **posted only when the set changes** (and once after each probe start) | the containers of the monitored services whose log driver is `json-file` **without `max-size`** (`HostConfig.LogConfig` from the inspect the poll already makes: no new Engine API call). The comment names them, `<container> (<project>/<service>)`, sorted, at most 20 and then `and N more` | **Warning** while the value is above 0 — the server has no Warning status and stores and shows it as **Error** (`ApiConverters.Convert`); **Ok**, value 0 and no comment once every container has a limit. No alert, no TTL | ~0 |
+
+Why: such a log file (`/var/lib/docker/containers/<id>/<id>-json.log`) grows until the container is
+removed — container logs are bounded only by Docker's own rotation, and nothing in HSM deletes them.
+What counts (Docker docs `engine/logging/drivers/json-file`, `…/local`, `…/dual-logging`,
+`…/configure`, and the moby source): `json-file`, the daemon's default driver, rotates only when
+`max-size` is set (unset it is -1, unlimited, and `max-file` alone does nothing); `local` always
+rotates (20 MB × 5 by default; a negative `max-size` is refused); `journald`, `syslog`, `fluentd`,
+`gelf`, `awslogs`, `splunk`, `none` … write no growing file, the remote ones keeping a rotated local
+cache (20 MB × 5). The daemon's `log-driver`/`log-opts` from `/etc/docker/daemon.json` are merged
+into the container's `HostConfig.LogConfig` **when it is created** (moby `mergeAndVerifyLogConfig`
+in `daemon/create.go`), so the inspect shows what the container really runs with — and a default
+added later reaches only containers created after the Docker restart: an older container stays
+listed until it is recreated. Edges: excluded services, unlabelled containers under `composeOnly`,
+one-offs and completed jobs are not counted (exited containers of a monitored service are: their
+next start writes the same file); a container whose inspect fails keeps the limit last read for it,
+and one never read leaves the value unposted that poll (the failed inspect is logged once); an
+inspect without `LogConfig.Type` (the daemon always fills it) is not counted and is logged once
+per container. The set is kept in memory only. **No log size sensor:** the file is under
+`/var/lib/docker/containers/<id>/` (`root:root 0710` all the way down, the file `0640 root:root`;
+seen on Docker Engine 29.8), which the probe (user `hsm-probe`, group `docker`, no
+capability) cannot read, and the Engine API reports no log size (`?size=true` is the container
+layer, `/system/df` has no log figure).
+
 **Memory sensors from the cgroup files (#1818).** `Memory pressure %`, `Memory limit hits per
 hour`, `Swap used` and the in-container part of `OOM killed` read the container's own cgroup v2
 files, `memory.pressure`, `memory.events` and `memory.swap.current`, on the stats thread in the

@@ -210,6 +210,22 @@ pub struct ContainerInspect {
 pub struct InspectHostConfig {
     #[serde(default)]
     pub restart_policy: InspectRestartPolicy,
+    /// The container's log driver and its options, the daemon's defaults merged in at create.
+    #[serde(default)]
+    pub log_config: Option<InspectLogConfig>,
+}
+
+/// `HostConfig.LogConfig`: what decides whether the container's log file is bounded
+/// ([`super::log_limit`]).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct InspectLogConfig {
+    /// The driver: `json-file`, `local`, `journald`, `none`, …
+    #[serde(default, rename = "Type")]
+    pub kind: String,
+    /// The driver's options (`max-size`, `max-file`, …). Only the keys are read; the values are
+    /// kept as any JSON so an unexpected one cannot fail the whole inspect.
+    #[serde(default, rename = "Config")]
+    pub config: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
