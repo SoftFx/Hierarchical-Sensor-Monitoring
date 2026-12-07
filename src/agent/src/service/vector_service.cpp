@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <system_error>
+#include <thread>
 
 namespace hsm::agent::vector
 {
@@ -29,19 +30,99 @@ namespace hsm::agent::vector
             return sibling;
         }
 
+        // How long a rename of the swap is retried while the folder is locked, and the first wait
+        // (doubled after each attempt, the last one cut to the budget: 100, 200, 400, 800, 1600, 3200
+        // and 3700 ms, eight attempts). Just after a process exits Windows may still hold its image
+        // section, and an antivirus or the indexer opens a freshly copied or just run exe for a scan;
+        // both usually let go within a second or two. Ten seconds is several times that, and still
+        // fails a lasting lock (a shell whose current directory is in the folder, a program
+        // left running from it) while the operator waits.
+        constexpr std::chrono::milliseconds kRenameRetryBudget{ 10000 };
+        constexpr std::chrono::milliseconds kRenameFirstWait{ 100 };
+
+        // ERROR_ACCESS_DENIED (a folder with a file open without FILE_SHARE_DELETE inside, or an image
+        // section not yet released) and ERROR_SHARING_VIOLATION: what a short-lived handle causes.
+        bool IsTransientLock(const std::error_code& ec)
+        {
+            constexpr int kAccessDenied = 5;
+            constexpr int kSharingViolation = 32;
+            return ec.category() == std::system_category() && (ec.value() == kAccessDenied || ec.value() == kSharingViolation);
+        }
+
+        std::string SecondsText(std::chrono::milliseconds duration)
+        {
+            const auto ms = duration.count();
+            std::string text = std::to_string(ms / 1000);
+            if (ms % 1000 >= 100)
+                text += "." + std::to_string((ms % 1000) / 100);
+            return text + " s";
+        }
+
+        // `from` renamed to `to`, retried on a transient lock only, every other error at once. `ec_` is
+        // the last error; `Failure` turns it into the text of the error the caller reports.
+        class FolderMove
+        {
+        public:
+            FolderMove(const VectorHost& host, std::vector<std::string>* log) : host_(host), log_(log) {}
+
+            bool Run(const fs::path& from, const fs::path& to)
+            {
+                waited_ = std::chrono::milliseconds(0);
+                auto wait = kRenameFirstWait;
+                for (;;)
+                {
+                    ec_.clear();
+                    if (host_.rename)
+                        host_.rename(from, to, ec_);
+                    else
+                        fs::rename(from, to, ec_);
+                    if (!ec_)
+                    {
+                        if (waited_.count() > 0 && log_ != nullptr)
+                            log_->push_back("moving " + Utf8(from) + " to " + Utf8(to) + " succeeded after " +
+                                            SecondsText(waited_) + " of retries: it was locked");
+                        return true;
+                    }
+                    if (!IsTransientLock(ec_) || waited_ >= kRenameRetryBudget)
+                        return false;
+                    const auto step = (std::min)(wait, kRenameRetryBudget - waited_);
+                    if (host_.sleep)
+                        host_.sleep(step);
+                    else
+                        std::this_thread::sleep_for(step);
+                    waited_ += step;
+                    wait *= 2;
+                }
+            }
+
+            std::string Failure() const
+            {
+                std::string text = ec_.message();
+                if (waited_.count() > 0)
+                    text += " (still failing after " + SecondsText(waited_) + " of retries)";
+                return text;
+            }
+
+        private:
+            const VectorHost& host_;
+            std::vector<std::string>* log_;
+            std::error_code ec_;
+            std::chrono::milliseconds waited_{ 0 };
+        };
+
         // A swap interrupted after the installed folder was moved aside leaves `<target>.old` as the only
         // copy of the previous Vector: move it back.
-        bool RecoverInterruptedSwap(const fs::path& target, std::vector<std::string>* log, std::string& error)
+        bool RecoverInterruptedSwap(const VectorHost& host, const fs::path& target, std::vector<std::string>* log,
+                                    std::string& error)
         {
             const fs::path previous = Sibling(target, L".old");
             if (Exists(target) || !Exists(previous))
                 return true;
-            std::error_code ec;
-            fs::rename(previous, target, ec);
-            if (ec)
+            FolderMove move(host, log);
+            if (!move.Run(previous, target))
             {
                 error = "the previous Vector is in " + Utf8(previous) + " and cannot be moved back to " +
-                        Utf8(target) + ": " + ec.message();
+                        Utf8(target) + ": " + move.Failure();
                 return false;
             }
             if (log != nullptr)
@@ -52,14 +133,16 @@ namespace hsm::agent::vector
         // Copy `source` into a fresh sibling of `target`, then swap it in, so a failed copy leaves the
         // previous Vector in place rather than a half-written folder. `<target>.old` is the only copy
         // of the previous Vector while the swap runs: it is deleted only once `target` is in place,
-        // and a swap interrupted earlier (target missing, `.old` present) is undone first.
-        bool ReplaceFolder(const fs::path& source, const fs::path& target, std::string& error)
+        // and a swap interrupted earlier (target missing, `.old` present) is undone first. Each rename
+        // waits out a transient lock (`FolderMove`).
+        bool ReplaceFolder(const VectorHost& host, const fs::path& source, const fs::path& target,
+                           std::vector<std::string>& log, std::string& error)
         {
             std::error_code ec;
             const fs::path staging = Sibling(target, L".new");
             const fs::path previous = Sibling(target, L".old");
 
-            if (!RecoverInterruptedSwap(target, nullptr, error))
+            if (!RecoverInterruptedSwap(host, target, nullptr, error))
                 return false;
             fs::remove_all(staging, ec);
             if (Exists(target))
@@ -79,24 +162,23 @@ namespace hsm::agent::vector
             const bool had_target = Exists(target);
             if (had_target)
             {
-                fs::rename(target, previous, ec);
-                if (ec)
+                FolderMove aside(host, &log);
+                if (!aside.Run(target, previous))
                 {
-                    error = "cannot move the installed " + Utf8(target) + " aside: " + ec.message();
+                    error = "cannot move the installed " + Utf8(target) + " aside: " + aside.Failure();
                     fs::remove_all(staging, ec);
                     return false;
                 }
             }
-            fs::rename(staging, target, ec);
-            if (ec)
+            FolderMove in(host, &log);
+            if (!in.Run(staging, target))
             {
-                error = "cannot move " + Utf8(staging) + " to " + Utf8(target) + ": " + ec.message();
+                error = "cannot move " + Utf8(staging) + " to " + Utf8(target) + ": " + in.Failure();
                 if (had_target)
                 {
-                    std::error_code restore;
-                    fs::rename(previous, target, restore);
-                    if (restore)
-                        error += "; moving the previous Vector back failed too (" + restore.message() +
+                    FolderMove back(host, &log);
+                    if (!back.Run(previous, target))
+                        error += "; moving the previous Vector back failed too (" + back.Failure() +
                                  "): it is in " + Utf8(previous);
                 }
                 return false;
@@ -274,7 +356,7 @@ namespace hsm::agent::vector
             return false;
         }
         // Before anything looks at the installed folder: it may be in `.old` from a killed update.
-        if (!RecoverInterruptedSwap(layout.install_dir, &log, error))
+        if (!RecoverInterruptedSwap(host, layout.install_dir, &log, error))
             return false;
         const bool copy = source != nullptr && !SameFolder(*source, layout.install_dir);
         if (!copy && !fs::is_regular_file(layout.Executable(), ec))
@@ -294,7 +376,7 @@ namespace hsm::agent::vector
                 return false;
             if (copy)
             {
-                if (!ReplaceFolder(*source, layout.install_dir, error))
+                if (!ReplaceFolder(host, *source, layout.install_dir, log, error))
                     return false;
                 log.push_back("Vector copied to " + Utf8(layout.install_dir));
             }
@@ -371,7 +453,7 @@ namespace hsm::agent::vector
         }
         if (copy)
         {
-            if (!ReplaceFolder(*source, layout.install_dir, error))
+            if (!ReplaceFolder(host, *source, layout.install_dir, log, error))
                 return restore();
             log.push_back("Vector copied to " + Utf8(layout.install_dir));
         }

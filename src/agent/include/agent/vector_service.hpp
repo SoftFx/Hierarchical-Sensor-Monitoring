@@ -42,6 +42,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace hsm::agent::vector
@@ -272,6 +273,11 @@ namespace hsm::agent::vector
         std::function<bool(const std::filesystem::path&, std::vector<std::string>&, std::string&)> release_directory;
         /// How long a stop may take. Vector drains for up to 60 s on a stop request.
         std::chrono::milliseconds stop_timeout{ 75000 };
+        /// Renames a folder of the swap: `std::filesystem::rename` when empty; the unit tests script it.
+        std::function<void(const std::filesystem::path&, const std::filesystem::path&, std::error_code&)> rename;
+        /// Waits between rename attempts: `std::this_thread::sleep_for` when empty; a virtual clock in
+        /// the unit tests.
+        std::function<void(std::chrono::milliseconds)> sleep;
     };
 
     /// Install or update the agent's Vector.
@@ -290,6 +296,12 @@ namespace hsm::agent::vector
     /// it was running or its start type is automatic (an automatic service found stopped is waiting
     /// out a failure-restart delay). The record is deleted once all of that succeeded; a saved record
     /// found at the start (an update killed half-way) is what is restored.
+    ///
+    /// Each rename of the swap (and of undoing an interrupted one) is retried while it fails with
+    /// ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION, what a handle held for a moment causes (an image
+    /// section Windows has not released yet just after the stop, an antivirus scanning the new exe):
+    /// waits of 100 ms doubling, for up to 10 s in all. Still failing then, the error says how long it
+    /// was retried; any other error fails at once. A rename that needed retries leaves a line in `log`.
     ///
     /// A state directory that must not be used leaves the service stopped and disabled, and says so;
     /// a step failing after the suspension otherwise restores failure actions, start type and the

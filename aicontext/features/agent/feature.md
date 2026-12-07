@@ -424,7 +424,14 @@ service had.
     the error says so: Vector is not started on a directory just declared unsafe. The install after the
     administrator's fix restores it from the record.
 - `vector.old` is the only copy of the previous Vector during the swap: it is deleted only once `vector\`
-  is in place, and a failed move back is reported with where the previous copy is. The data and config
+  is in place, and a failed move back is reported with where the previous copy is. Each rename of the
+  swap (`vector` to `vector.old`, `vector.new` to `vector`, the move back, and undoing an interrupted
+  swap) is **retried while it fails with access denied (5) or a sharing violation (32)**: just after the
+  stop Windows may still hold `vector.exe`'s image section, and an antivirus or the indexer may hold a
+  freshly copied or just run exe for a moment. Waits of 100 ms doubling, the last cut to the budget
+  (100, 200, 400, 800, 1600, 3200, 3700 ms: eight attempts in 10 s); a lock still there then fails the
+  step with the rename's error and "still failing after 10 s of retries", the installed Vector left in
+  place. Any other error fails at once. A rename that needed retries leaves a line in the install log. The data and config
   folders are never emptied. Without Vector in the bundle or beside the exe nothing is done.
 - **Exit codes** (`include/agent/exit_codes.hpp`): `--install` and `--uninstall` return 1 when the
   agent's own service step fails, and **3** (`kExitVectorStepFailed`) when it succeeded and only the
@@ -663,7 +670,7 @@ place, a Vector grant on `staging` refused, a file in `metrics`' place refused, 
 the logs root (junction refused; the release changes the root only: a folder, a file and a junction's
 target below keep their descriptors byte for byte — with the earlier walk this failed) and the policy file (written once, content kept, hard link and folder
 refused); the production entry point refused unelevated (1307); the callbacks against a fake SCM.
-`hsm_agent_vector_tests` (31 cases) adds the account in the spec, the LocalSystem conversion and the
+`hsm_agent_vector_tests` (35 cases) adds the account in the spec, the LocalSystem conversion and the
 uninstall's deletions; its elevated case checks the zone descriptors and an HsmVector-owned file
 accepted in `data`, refused in `staging`. `tests/product_logs_smoke.ps1` (with
 `hsm_agent_vector_smoke_tool`, a scratch `%ProgramData%` and the service `HsmVectorSmoke`): unelevated,
@@ -897,7 +904,7 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
 - **Product logs end to end (#2040, W2 step 7):** the CI and release lanes run the real-Vector cargo
   tests, `tests/product_logs_smoke.ps1` and `tests/product_logs_e2e_smoke.ps1` on the elevated runner;
   see "Product logs: CI and the elevated end-to-end smoke".
-- **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 31 cases; the step-4
+- **Product logs (#2040):** `tests/vector_tests.cpp` (`hsm_agent_vector_tests`, 35 cases; the step-4
   cases are listed in its section above, with `hsm_agent_vector_acl_tests`): the lifecycle against a fake SCM that enforces the
   documented access rights and can "kill" the install after any call (fresh install registers without
   starting; Reconfigure opens with `SERVICE_START`; an update saves the record, disables the service
@@ -910,7 +917,11 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   reconfigure restores everything; an interrupted swap keeps `vector.old` and is undone even when the
   bundle has no Vector; no Vector in the bundle is otherwise a no-op; uninstall removes all but data,
   `vector.old` and `vector.new` included, twice, and deletes the folder the service ran from, never a
-  bundle's copy; the state dir comes from the known folder, not the environment); `StopAndWait`
+  bundle's copy; the state dir comes from the known folder, not the environment); the swap's renames
+  against scripted errors and a virtual clock (access denied and a sharing violation waited out with
+  100 ms doubling; a lasting lock fails after eight attempts over 10 s with the time in the error and
+  the installed Vector intact, a failed move in moved back; any other error tried once) and against a
+  real handle (`vector.exe` held open without `FILE_SHARE_DELETE`, released after 500 ms); `StopAndWait`
   against a fake port with a virtual clock (pending states and 1061 waited out; a process that cannot
   be opened polled until gone, or reported with the open error); the state directory, run as the
   default owner of the test process standing in for Administrators (a root owned by another account is refused; a junction
