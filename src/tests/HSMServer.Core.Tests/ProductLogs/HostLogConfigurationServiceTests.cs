@@ -504,7 +504,8 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             var directive = Directives(hosts, a, key, header).Last();
 
-            Assert.Equal($"log-configuration:{hosts.Get(a.Id, platform).Version}", directive);
+            // The version of the body this agent would be served (#2102: with knownSources from Windows 0.9.3, Linux 0.18.3).
+            Assert.Equal($"log-configuration:{hosts.Get(a.Id, platform).Configuration.VersionFor(HostConfiguration.TakesKnownSources(platform, AgentVersion))}", directive);
         }
 
         [Fact]
@@ -518,7 +519,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var windows = Composed(hosts, a, HostPlatform.Windows);
 
             Assert.NotEqual(linux.Version, windows.Version);
-            Assert.Equal($"log-configuration:{windows.Version}", Directives(hosts, a, key, "windows").Last());
+            Assert.Equal($"log-configuration:{windows.VersionFor(HostConfiguration.TakesKnownSources(HostPlatform.Windows, AgentVersion))}", Directives(hosts, a, key, "windows").Last());
 
             var answer = hosts.Serve(key.Id.ToString(), "10.0.0.9", HostPlatform.Windows);
 

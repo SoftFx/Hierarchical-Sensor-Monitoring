@@ -221,13 +221,21 @@ namespace HSMServer.Core.ProductLogs.Host
             files.Insert(0, new HostConfigurationFile(PipelineFile, Hash(pipeline.ToJsonString()), pipeline));
             files.Sort((a, b) => a.Name == PipelineFile ? -1 : b.Name == PipelineFile ? 1 : string.CompareOrdinal(a.Name, b.Name));
 
-            // A change of the known sources alone is a new version too: the agent applies it and removes the read positions
-            // of a source deleted while it was switched off.
-            var version = Convert.ToHexString(HMACSHA256.HashData(versionKey, Encoding.UTF8.GetBytes(
-                string.Join("\n", files.Select(f => $"{f.Name} {f.Version}").Concat(known.Select(id => $"known {id}"))
+            // Two versions, one per body (#2102): an older agent's, of the files and secrets as before, and the one with
+            // knownSources, which also covers the known sources (a change of them alone is applied, and removes the read
+            // positions of a source deleted while it was switched off) and a marker, so the two never meet, an empty list too.
+            string VersionOf(IEnumerable<string> known) => Convert.ToHexString(HMACSHA256.HashData(versionKey, Encoding.UTF8.GetBytes(
+                string.Join("\n", files.Select(f => $"{f.Name} {f.Version}").Concat(known)
                     .Concat(secretValues.Select(p => $"{p.Key}={p.Value}"))))))[..16].ToLowerInvariant();
 
-            var configuration = new HostConfiguration { Version = version, Files = files, Secrets = secretValues, KnownSources = [.. known] };
+            var configuration = new HostConfiguration
+            {
+                Version = VersionOf([]),
+                KnownSourcesVersion = VersionOf(known.Select(id => $"known {id}").Prepend("knownSources")),
+                Files = files,
+                Secrets = secretValues,
+                KnownSources = [.. known],
+            };
 
             if (HostConfigurationSchema.Check(configuration, platform) is { } configurationProblem)
                 return HostComposition.Refuse($"The host configuration would be refused by the agent: {configurationProblem}", entries);
