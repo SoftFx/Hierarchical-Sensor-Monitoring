@@ -96,13 +96,35 @@ pub enum Kept {
     },
 }
 
-/// The exclude that keeps a source from finding the hidden names of the files in `folder`
-/// ([`Kept::HiddenNameReadByOtherSource`]'s remedy). Vector matches an exclude against the whole
-/// path, so the pattern names the folder (escaped, should its name hold glob characters).
-pub fn hidden_names_exclude(folder: &Path) -> String {
+/// What to do about [`Kept::HiddenNameReadByOtherSource`] for a file in `folder`, in the form an
+/// operator enters in HSM. First: add to the other source's exclude a mask ending in
+/// `*.hsm-deleting*` that points at `folder`. HSM masks are relative to the source's folder
+/// (`ProductLogsValidator.CheckMasks` refuses an absolute one; the composer joins folder and mask
+/// without escaping), and the helper does not know that folder: it names the file's folder, and
+/// under the conventional root it gives the mask relative to it as an example. The mask's last
+/// part starts with `*`, not `.`: HSM refuses a part that starts with `.` and has a wildcard (the
+/// glob would match `..` with it), while a leading `*` matches the dot all the same, in Vector's
+/// exclude as in the helper's. Otherwise: narrow that source's include, which also drops whatever
+/// else the narrowed include no longer matches.
+pub fn hidden_name_remedy(source: &str, folder: &Path) -> String {
+    let root = crate::policy::CONVENTIONAL_ROOT;
+    let example = match folder.strip_prefix(root) {
+        Ok(relative) if relative.as_os_str().is_empty() => {
+            ", for example '*.hsm-deleting*' when it is the conventional root".to_string()
+        }
+        Ok(relative) => format!(
+            ", for example '{}/*.hsm-deleting*' when it is the conventional root",
+            relative.display()
+        ),
+        Err(_) => String::new(),
+    };
     format!(
-        "{}/.*.hsm-deleting*",
-        glob::Pattern::escape(&folder.to_string_lossy())
+        "add to the exclude of source '{source}' a mask that ends in *.hsm-deleting* and points \
+         at the file's folder '{}', written relative to that source's own folder (the \
+         conventional root's folder is {root}){example}; the exclude only drops the hidden names. \
+         Or narrow its include so it no longer matches .<name>.hsm-deleting*, and it then stops \
+         reading whatever the narrowed include drops",
+        folder.display()
     )
 }
 

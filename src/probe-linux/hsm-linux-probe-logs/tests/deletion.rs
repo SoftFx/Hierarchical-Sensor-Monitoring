@@ -806,15 +806,58 @@ fn a_hidden_name_another_source_reads_is_never_used() {
         detail.contains(&file.display().to_string()) && detail.contains("'b'"),
         "{detail}"
     );
-    // The remedy the detail prints works as printed: an exclude is matched against the whole
-    // path, so it names the folder. With it in b's exclude, the file goes.
-    let exclude = detail
-        .split("exclude '")
-        .nth(1)
-        .and_then(|rest| rest.split('\'').next())
-        .unwrap_or_else(|| panic!("no exclude in: {detail}"))
-        .to_string();
-    assert_eq!(exclude, format!("{}/.*.hsm-deleting*", app.display()));
+    // The first remedy is an exclude the operator can enter in HSM: a mask relative to b's own
+    // folder (HSM refuses an absolute mask, and a part that starts with '.' and has a wildcard)
+    // that ends in `*.hsm-deleting*` and points at the file's folder. The helper does not know
+    // b's folder in HSM, so it names the file's folder and not an absolute mask.
+    for expected in [
+        "add to the exclude of source 'b' a mask that ends in *.hsm-deleting*".to_string(),
+        format!("points at the file's folder '{}'", app.display()),
+        "relative to that source's own folder".to_string(),
+        "the exclude only drops the hidden names".to_string(),
+        "narrow its include".to_string(),
+    ] {
+        assert!(detail.contains(&expected), "no '{expected}' in: {detail}");
+    }
+    assert!(
+        !detail.contains(&format!("'{}/*.hsm-deleting*'", app.display())),
+        "{detail}"
+    );
+    // What HSM composes from b's folder (here `app`) and the mask `*.hsm-deleting*`
+    // (`Under(folder, mask)`): the helper's schema takes it.
+    let exclude = format!("{}/*.hsm-deleting*", app.display());
+    let policy = Policy {
+        sink_hosts: vec!["logs.example.com".into()],
+        read_roots: vec![host.dir.clone()],
+        ..Policy::default()
+    };
+    let b_spec = |extra: String| {
+        json!({
+            "sources": {
+                "b": {
+                    "type": "file",
+                    "include": [format!("{}/*", app.display())],
+                    "exclude": [format!("{}/static.log", app.display()), extra],
+                    "maxLineBytes": LIMIT,
+                    "retentionSecs": RETENTION.as_secs()
+                }
+            },
+            "sinks": {
+                "s": {
+                    "type": "http",
+                    "inputs": ["b"],
+                    "uri": "https://logs.example.com/insert/jsonline",
+                    "auth": {"strategy": "basic", "user": "SECRET[store.u]", "password": "SECRET[store.p]"}
+                }
+            }
+        })
+    };
+    let refused = format!("{}/.*.hsm-deleting*", app.display());
+    let error = hsm_linux_probe_logs::schema::render(&b_spec(refused), &policy).unwrap_err();
+    assert!(error.contains("may not have a wildcard"), "{error}");
+    hsm_linux_probe_logs::schema::render(&b_spec(exclude.clone()), &policy)
+        .unwrap_or_else(|error| panic!("{exclude}: {error}"));
+    // With the printed exclude in b's configuration, the file goes.
     host.config["sources"]["b"]["exclude"]
         .as_array_mut()
         .unwrap()

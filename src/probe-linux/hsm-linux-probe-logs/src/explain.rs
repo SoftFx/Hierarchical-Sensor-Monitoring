@@ -454,9 +454,8 @@ fn hint(
         Kept::HiddenNameReadByOtherSource { source } => format!(
             "source '{source}' would read every free hidden name a delete could give it but does \
              not read the file: should the hidden file stay, '{source}' would ship it (Vector \
-             keeps read positions per source); narrow that source's include, or add to its \
-             exclude '{}'",
-            crate::rule::hidden_names_exclude(file.path.parent().unwrap_or(Path::new("/")))
+             keeps read positions per source); {}",
+            crate::rule::hidden_name_remedy(source, file.path.parent().unwrap_or(Path::new("/")))
         ),
         Kept::ChangedDuringDelete => {
             "it changed since the survey (inode, size or times); the next pass looks again".into()
@@ -547,9 +546,11 @@ mod tests {
         );
     }
 
-    /// The remedy names the file's folder: an exclude is matched against the whole path.
+    /// The remedy is one the operator can enter in HSM: a mask relative to the source's folder,
+    /// ending in `*.hsm-deleting*` (HSM refuses an absolute mask and a part that starts with '.'
+    /// and has a wildcard); under the conventional root, an example relative to it.
     #[test]
-    fn a_hidden_name_another_source_reads_prints_an_exclude_that_works() {
+    fn a_hidden_name_another_source_reads_prints_a_mask_hsm_takes() {
         let (file, now) = file(5_400, 7292, 42);
         let survey = survey(&[("src-root", 42, 7292)]);
         let (host, policy) = field_policy();
@@ -562,9 +563,18 @@ mod tests {
             now,
             0,
         );
+        for expected in [
+            "add to the exclude of source 'b' a mask that ends in *.hsm-deleting*",
+            "points at the file's folder '/var/log/hsm/fieldtest/static'",
+            "relative to that source's own folder (the conventional root's folder is /var/log/hsm)",
+            "for example 'fieldtest/static/*.hsm-deleting*' when it is the conventional root",
+            "the exclude only drops the hidden names",
+            "narrow its include",
+        ] {
+            assert!(line.contains(expected), "no '{expected}' in: {line}");
+        }
         assert!(
-            line.contains("source 'b'")
-                && line.contains("exclude '/var/log/hsm/fieldtest/static/.*.hsm-deleting*'"),
+            !line.contains("'/var/log/hsm/fieldtest/static/*.hsm-deleting*'"),
             "{line}"
         );
     }

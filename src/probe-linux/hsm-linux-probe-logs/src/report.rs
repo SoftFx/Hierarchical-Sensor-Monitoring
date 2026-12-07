@@ -4,7 +4,6 @@
 //! their status with these.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 use std::time::Instant;
 
 use crate::apply::{ApplyReport, FileOutcome, VectorOutcome};
@@ -207,19 +206,20 @@ pub fn source_states(
                 Kept::DeletionUnsupported { why } => {
                     raise(id, SourceState::DeletionOff, Some(why.clone()))
                 }
-                Kept::HiddenNameReadByOtherSource { source } => {
-                    let folder = Path::new(&path).parent().unwrap_or(Path::new("/"));
-                    let exclude = crate::rule::hidden_names_exclude(folder);
-                    raise(
-                        id,
-                        SourceState::DeletionOff,
-                        Some(format!(
-                            "{path} cannot be deleted: source '{source}' would read its hidden \
-                             name (.<name>.hsm-deleting) but does not read the file; narrow that \
-                             source's include, or add to its exclude '{exclude}'"
-                        )),
-                    )
-                }
+                Kept::HiddenNameReadByOtherSource { source } => raise(
+                    id,
+                    SourceState::DeletionOff,
+                    Some(format!(
+                        "{path} cannot be deleted: source '{source}' would read its hidden name \
+                         but does not read the file; {}",
+                        crate::rule::hidden_name_remedy(
+                            source,
+                            std::path::Path::new(&path)
+                                .parent()
+                                .unwrap_or(std::path::Path::new("/"))
+                        )
+                    )),
+                ),
                 Kept::FinalPathOutsideRoot { path: real } => raise(
                     id,
                     SourceState::Error,
