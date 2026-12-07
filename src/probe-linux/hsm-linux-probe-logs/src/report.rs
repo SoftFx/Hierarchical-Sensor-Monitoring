@@ -539,6 +539,34 @@ mod tests {
         );
     }
 
+    /// #2101 (Codex re-review): the baselines are bounded, whatever ids churn through Vector's
+    /// metrics.
+    #[test]
+    fn the_read_error_baselines_are_bounded() {
+        use crate::metrics::ReadErrorKey;
+        let many = |from: usize| {
+            ReadErrors(
+                (from..from + 10_000)
+                    .map(|i| {
+                        (
+                            ReadErrorKey {
+                                source: "src-containers".into(),
+                                kind: "parser_failed".into(),
+                                container: Some(format!("{i:064x}")),
+                            },
+                            1.0,
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let mut tracker = ReadErrorTracker::default();
+        for from in [0, 10_000, 20_000] {
+            tracker.measure(&many(from));
+            assert!(tracker.last.len() <= 4096, "{}", tracker.last.len());
+        }
+    }
+
     /// #2101: what Vector failed to read since the last pass turns the source to `error`, names
     /// it in `problems` and in `notRead`; the first reading is the baseline, a restarted Vector
     /// counts from 0, and a container the agent reports on its own is left out of its source's
@@ -580,23 +608,22 @@ mod tests {
             tracker.measure(&reading(1.0, 2080.0)),
             PassReadErrors::default()
         );
-        // A reading that lacks a series (a new connection's lines still arriving) keeps its
-        // baseline: the next one counts the growth since; missing for longer, it starts again.
-        let only_app = ReadErrors(BTreeMap::from([(key("src-app", "globbing", None), 1.0)]));
-        assert_eq!(tracker.measure(&only_app), PassReadErrors::default());
-        assert_eq!(
-            tracker.measure(&reading(1.0, 2100.0)),
-            PassReadErrors(BTreeMap::from([(
+        // A series missing from a reading and back (Vector restarted between them: 100 before,
+        // 120 counted since) is a new baseline, never growth; a real loop shows at the next pass.
+        let parse = |value: f64| {
+            ReadErrors(BTreeMap::from([(
                 key("src-containers", "parser_failed", Some(id)),
-                20
+                value,
             )]))
-        );
-        for _ in 0..=MISSED_READINGS {
-            tracker.measure(&only_app);
-        }
+        };
+        let only_app = ReadErrors(BTreeMap::from([(key("src-app", "globbing", None), 1.0)]));
+        let mut restarted = ReadErrorTracker::default();
+        assert_eq!(restarted.measure(&parse(100.0)), PassReadErrors::default());
+        assert_eq!(restarted.measure(&only_app), PassReadErrors::default());
+        assert_eq!(restarted.measure(&parse(120.0)), PassReadErrors::default());
         assert_eq!(
-            tracker.measure(&reading(1.0, 2200.0)),
-            PassReadErrors::default()
+            restarted.measure(&parse(2120.0)).0[&key("src-containers", "parser_failed", Some(id))],
+            2000
         );
 
         let not_read = not_read_sources(&pass, &BTreeSet::new());

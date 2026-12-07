@@ -692,6 +692,39 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Codex re-review: Vector restarted, so its counter for a healthy container is missing from
+    /// one reading and back above its old value (100 before, 120 counted since). That is no
+    /// growth, and nothing is held.
+    #[test]
+    fn a_counter_back_after_a_restart_holds_nothing() {
+        use crate::metrics::ReadErrors;
+        use crate::report::ReadErrorTracker;
+        let dir = scratch("restart");
+        let root = docker(
+            &dir,
+            ID,
+            "lingua-seq",
+            b"{}
+",
+        );
+        let mut guard = ContainerGuard::new(dir.join(STATE_FILE), root);
+        let key = ReadErrorKey {
+            source: "src-containers".into(),
+            kind: PARSER_FAILED.into(),
+            container: Some(ID.into()),
+        };
+        let reading =
+            |value: Option<f64>| ReadErrors(value.map(|v| (key.clone(), v)).into_iter().collect());
+        let now = 1_796_656_593_000;
+        let mut tracker = ReadErrorTracker::default();
+        for (i, value) in [Some(100.0), None, Some(120.0)].into_iter().enumerate() {
+            let pass = tracker.measure(&reading(value));
+            assert!(guard.update(&pass, now + i as i64).is_empty());
+        }
+        assert!(guard.held_ids(now + 3).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn times_read_as_utc_minutes() {
         assert_eq!(utc_minute(0), "1970-01-01 00:00 UTC");
