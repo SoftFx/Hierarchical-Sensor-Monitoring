@@ -102,6 +102,11 @@ namespace HSMServer.Core.Tests
             // #2026: from the server it is the command; the agent no longer updates itself.
             Assert.Contains("\"%ProgramFiles%\\HSM Agent\\hsm-agent.exe\" --update", readme);
             Assert.Contains("--check-update", readme);
+            // #2033: --update refuses every exe but the installed one, so the README says which
+            // that is and where to find it, and not the default path alone.
+            Assert.Contains("run the installed " + AgentInstallerBundle.ExeName, readme);
+            Assert.Contains("(sc qc HSMAgent prints it)", readme);
+            Assert.Contains("anywhere else exits with 1 and names the installed exe", readme);
             Assert.Contains(AgentInstallerBundle.ExeName + " is identical in every download, for every product; only " + AgentInstallerBundle.ConfigName + " differs.", readme);
             Assert.Contains("Downloads page of the HSM server", readme);
             Assert.Contains(downloadsUrl, readme);

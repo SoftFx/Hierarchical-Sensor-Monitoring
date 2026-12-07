@@ -1641,7 +1641,7 @@ namespace
         // Behind the seam: a service registered with another binary than this exe is told apart from
         // one whose registration cannot be read.
         const std::wstring mine = RunningExeForTest();
-        CheckEq(int(hsm::agent::ScmServiceControlFor(svc)->RunsExe(mine)), int(hsm::agent::ServiceBinaryMatch::Different),
+        CheckEq(int(hsm::agent::ScmServiceControlFor(svc, {})->RunsExe(mine)), int(hsm::agent::ServiceBinaryMatch::Different),
                 "another service runs another binary");
 
         SC_HANDLE status_only = OpenServiceW(scm, L"EventLog", SERVICE_QUERY_STATUS);
@@ -1650,7 +1650,7 @@ namespace
         {
             CheckEq(hsm::agent::ReadServiceRegistration(status_only, registration), DWORD(ERROR_ACCESS_DENIED),
                     "a handle without SERVICE_QUERY_CONFIG reads nothing");
-            CheckEq(int(hsm::agent::ScmServiceControlFor(status_only)->RunsExe(mine)), int(hsm::agent::ServiceBinaryMatch::Unknown),
+            CheckEq(int(hsm::agent::ScmServiceControlFor(status_only, {})->RunsExe(mine)), int(hsm::agent::ServiceBinaryMatch::Unknown),
                     "what cannot be read is not another binary");
             CloseServiceHandle(status_only);
         }
@@ -1659,6 +1659,165 @@ namespace
 
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
+    }
+
+    // Whether this process's token holds a privilege, and whether it is switched on then.
+    bool TokenHolds(const wchar_t* name, bool& enabled)
+    {
+        enabled = false;
+        HANDLE token = nullptr;
+        LUID luid = {};
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || !LookupPrivilegeValueW(nullptr, name, &luid))
+            return false;
+        bool held = false;
+        DWORD size = 0;
+        GetTokenInformation(token, TokenPrivileges, nullptr, 0, &size); // no buffer: asks for the size
+        std::vector<BYTE> buffer(size);
+        if (size != 0 && GetTokenInformation(token, TokenPrivileges, buffer.data(), size, &size))
+        {
+            const auto* privileges = reinterpret_cast<const TOKEN_PRIVILEGES*>(buffer.data());
+            for (DWORD i = 0; i < privileges->PrivilegeCount; ++i)
+            {
+                const LUID& theirs = privileges->Privileges[i].Luid;
+                if (theirs.LowPart == luid.LowPart && theirs.HighPart == luid.HighPart)
+                {
+                    held = true;
+                    enabled = (privileges->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED) != 0;
+                }
+            }
+        }
+        CloseHandle(token);
+        return held;
+    }
+
+    // --update asks the service's process for a right with a privilege switched on for one call
+    // (ScopedPrivilege). One every token keeps off stands in for SeDebugPrivilege, which only an
+    // elevated token holds; one an administrator's token does not hold is what a token without the
+    // privilege is told by.
+    void UpdatePrivilegeIsSwitchedOnForAMoment()
+    {
+        bool before = true;
+        if (!TokenHolds(L"SeIncreaseWorkingSetPrivilege", before) || before)
+        {
+            std::cout << "  this token holds no privilege that is off\n";
+            g_skipped = true;
+            return;
+        }
+
+        {
+            const hsm::agent::ScopedPrivilege scope(L"SeIncreaseWorkingSetPrivilege");
+            Check(scope.enabled(), "a privilege the token holds is switched on: error " + std::to_string(scope.error()));
+            bool now = false;
+            TokenHolds(L"SeIncreaseWorkingSetPrivilege", now);
+            Check(now, "and the token says so while the scope lives");
+        }
+        bool after = true;
+        TokenHolds(L"SeIncreaseWorkingSetPrivilege", after);
+        Check(!after, "and it is off again once the scope is gone");
+
+        const bool tcb = TokenHolds(L"SeTcbPrivilege", before);
+        const hsm::agent::ScopedPrivilege none(L"SeTcbPrivilege");
+        CheckEq(none.enabled(), tcb, "a privilege the token does not hold is not switched on");
+        if (!tcb)
+            CheckEq(none.error(), DWORD(ERROR_NOT_ALL_ASSIGNED), "and says so");
+    }
+
+    // The PR's tenth review found the service's process asked for two rights in one open, as the
+    // administrator who ran --update: the service runs as LocalSystem, and whether its process grants
+    // that account the right to wait for it or to end it is the machine's to say. A process whose
+    // DACL grants nothing stands in for it — this very process, for the moment. The right is asked for
+    // plainly, then once with SeDebugPrivilege: a token that holds it gets the handle, and the
+    // privilege is off again afterwards; a token without it is refused, with the error to say so.
+    void UpdateProcessTheDaclRefusesIsOpenedByPrivilege()
+    {
+        // A process that is none is refused for another reason than access.
+        DWORD error = ERROR_SUCCESS;
+        Check(hsm::agent::OpenServiceProcess(0, PROCESS_TERMINATE, error) == nullptr, "no process, no handle");
+        CheckEq(error, DWORD(ERROR_INVALID_PARAMETER), "and that is the error");
+
+        bool debug_on = false;
+        const bool holds_debug = TokenHolds(L"SeDebugPrivilege", debug_on);
+
+        const DWORD pid = GetCurrentProcessId();
+        // What the process grants is had without any privilege.
+        const HANDLE had = hsm::agent::OpenServiceProcess(pid, PROCESS_TERMINATE, error);
+        CheckEq(error, DWORD(ERROR_SUCCESS), "a right the process grants is had plainly");
+        if (had == nullptr)
+        {
+            std::cout << "  this token cannot open its own process to begin with\n";
+            g_skipped = true;
+            return;
+        }
+        CloseHandle(had);
+
+        // The DACL as it is, put back whatever comes.
+        PACL original = nullptr;
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        const DWORD read = GetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &original,
+                                           nullptr, &descriptor);
+        CheckEq(read, DWORD(ERROR_SUCCESS), "setup: the DACL of this process is read");
+        if (read != ERROR_SUCCESS)
+            return;
+        struct Restore
+        {
+            PACL dacl;
+            PSECURITY_DESCRIPTOR descriptor;
+            DWORD Now()
+            {
+                const DWORD code = SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
+                LocalFree(descriptor);
+                descriptor = nullptr;
+                return code;
+            }
+            ~Restore()
+            {
+                if (descriptor != nullptr)
+                    Now();
+            }
+        } restore{ original, descriptor };
+
+        BYTE empty[sizeof(ACL)] = {};
+        InitializeAcl(reinterpret_cast<ACL*>(empty), sizeof(empty), ACL_REVISION);
+        CheckEq(SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                reinterpret_cast<ACL*>(empty), nullptr),
+                DWORD(ERROR_SUCCESS), "setup: a DACL with no ACE is put on this process");
+
+        const HANDLE plain = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        const bool plainly = plain != nullptr;
+        if (plain != nullptr)
+            CloseHandle(plain);
+        if (plainly)
+        {
+            std::cout << "  this token's process is opened whatever its DACL says (SeDebugPrivilege is on: " << debug_on << ")\n";
+            g_skipped = true;
+            return;
+        }
+
+        const HANDLE opened = hsm::agent::OpenServiceProcess(pid, PROCESS_TERMINATE, error);
+        if (holds_debug)
+        {
+            Check(opened != nullptr, "a right the DACL refuses is opened with SeDebugPrivilege, which this token holds: error " +
+                                         std::to_string(error));
+        }
+        else
+        {
+            Check(opened == nullptr, "a token without SeDebugPrivilege is refused the right");
+            CheckEq(error, DWORD(ERROR_ACCESS_DENIED), "and the error says how");
+        }
+        if (opened != nullptr)
+            CloseHandle(opened);
+
+        // The privilege was on for that call alone: asked for plainly again, the right is refused as before.
+        const HANDLE again = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        Check(again == nullptr, "the privilege is not left on");
+        if (again != nullptr)
+            CloseHandle(again);
+
+        CheckEq(restore.Now(), DWORD(ERROR_SUCCESS), "the DACL is put back");
+        const HANDLE back = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        Check(back != nullptr, "and the right is had plainly again, as to begin with");
+        if (back != nullptr)
+            CloseHandle(back);
     }
 
     // --- What stands between the server and the binary --update installs (#2026) -------------------
@@ -2087,6 +2246,8 @@ namespace
             { "agent_update_paths_follow_running_exe", UpdatePathsFollowRunningExe },
             { "agent_update_start_removes_what_is_not_held", UpdateStartRemovesWhatIsNotHeld },
             { "agent_update_reads_a_real_service_registration", UpdateReadsARealServiceRegistration },
+            { "agent_update_privilege_is_switched_on_for_a_moment", UpdatePrivilegeIsSwitchedOnForAMoment },
+            { "agent_update_process_the_dacl_refuses_is_opened_by_privilege", UpdateProcessTheDaclRefusesIsOpenedByPrivilege },
             { "agent_update_manifest_needs_a_version_and_a_hash", UpdateManifestCarriesAVersionAndAHash },
             { "agent_update_certificate_is_checked_unless_accepted", UpdateCertificateIsCheckedUnlessAccepted },
             { "agent_update_staged_binary_is_hashed_and_removed_on_a_mismatch", UpdateStagedBinaryIsHashedAndRemovedOnAMismatch },

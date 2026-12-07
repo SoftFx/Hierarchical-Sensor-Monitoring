@@ -205,6 +205,11 @@ Write-Host "`nWhat is left"
 $exitExpected = if ($Scenario -eq 'Update') { 0 } else { 2 }
 Confirm-That "the exit code is $exitExpected" ($run.ExitCode -eq $exitExpected) "it is $($run.ExitCode)"
 
+# The service runs as SYSTEM and the command as the administrator who ran this script. A process
+# it could not open to wait for its exit is said in its output; a start that finds that process
+# still there then fails the health gate.
+Confirm-That "nothing says the command could not wait for the service's process to exit" ($run.Output -notmatch 'cannot wait for the') 'the output of --update says it could not'
+
 $versionAfter = $null
 $hashAfter = $null
 if (Test-Path -LiteralPath $installExe -PathType Leaf) {

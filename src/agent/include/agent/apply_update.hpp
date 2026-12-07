@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace hsm::agent
 {
@@ -52,7 +53,9 @@ namespace hsm::agent
         /// Ask the service to stop, and wait up to `timeout_ms` for it to stop and its process to
         /// exit. A service that is still starting cannot take the stop yet: it is asked again until it
         /// runs. A process still hung in START_PENDING when the time is up is ended (it failed the
-        /// health gate), one that is stopping gets more time. True when the service stopped.
+        /// health gate), one that is stopping gets more time. True when the service stopped; false
+        /// as well when a process hung in START_PENDING could not be ended, which the real one says
+        /// (`ScmServiceControlFor`).
         virtual bool Stop(unsigned timeout_ms) = 0;
 
         /// Ask the SCM to start the service: `ERROR_SUCCESS` when this process started it,
@@ -110,10 +113,41 @@ namespace hsm::agent
     /// Win32 error when not (a handle without `SERVICE_QUERY_CONFIG` gets `ERROR_ACCESS_DENIED`).
     DWORD ReadServiceRegistration(SC_HANDLE service, ServiceRegistration& registration);
 
+    /// A privilege of this process's token, switched on for as long as the object lives and off again
+    /// when it was off. One the token does not hold is not switched on: `enabled()` is false and
+    /// `error()` says why (`ERROR_NOT_ALL_ASSIGNED` for a privilege the token lacks).
+    class ScopedPrivilege
+    {
+    public:
+        explicit ScopedPrivilege(const wchar_t* name);
+        ~ScopedPrivilege();
+        ScopedPrivilege(const ScopedPrivilege&) = delete;
+        ScopedPrivilege& operator=(const ScopedPrivilege&) = delete;
+
+        bool enabled() const { return error_ == ERROR_SUCCESS; }
+        DWORD error() const { return error_; }
+
+    private:
+        HANDLE token_ = nullptr;   ///< this process's token, with the right to adjust its privileges
+        std::vector<BYTE> before_; ///< the privilege's state before, for the restore; empty when there is nothing to restore
+        DWORD error_ = ERROR_SUCCESS;
+    };
+
+    /// The process of the service, opened for one right: `SYNCHRONIZE` to wait for its exit,
+    /// `PROCESS_TERMINATE` to end it. --update runs as an administrator and the service as
+    /// LocalSystem, and what the process grants that account is the machine's to say: the right is
+    /// asked for plainly first and, refused for access, once more with SeDebugPrivilege switched on
+    /// for that call — the privilege an elevated administrator's token holds, off by default, that
+    /// opens a process whatever its DACL grants. Null, and `error` says how the open was refused
+    /// last, when the token holds no such privilege or the process refuses it again. A process that
+    /// is gone answers `ERROR_INVALID_PARAMETER`.
+    HANDLE OpenServiceProcess(DWORD process_id, DWORD access, DWORD& error);
+
     /// The HSMAgent service behind the seam. `service` is an open handle to it, with the rights the
     /// swap needs (`SERVICE_QUERY_STATUS`, `SERVICE_QUERY_CONFIG`, `SERVICE_START`,
-    /// `SERVICE_STOP`); it stays the caller's.
-    std::unique_ptr<ServiceControl> ScmServiceControlFor(SC_HANDLE service);
+    /// `SERVICE_STOP`); it stays the caller's. What cannot be done to the service's process — wait
+    /// for it to exit, end it — is said through `log`, which may be empty.
+    std::unique_ptr<ServiceControl> ScmServiceControlFor(SC_HANDLE service, const ApplyLogFn& log);
 
     /// Entry point of the `--restart-service` detached helper. Waits up to 60 s for the HSMAgent
     /// service to reach STOPPED, then StartService()s it again. There is NO binary swap — it just

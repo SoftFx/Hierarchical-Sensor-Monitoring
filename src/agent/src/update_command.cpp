@@ -330,7 +330,7 @@ namespace hsm::agent
             ApplyHooks hooks;
             hooks.log = [](bool is_error, const std::string& message) { is_error ? LogErr(message) : Log(message); };
             hooks.release_staged = [&staged] { staged.Reset(); };
-            return ApplyStagedUpdate(files, *ScmServiceControlFor(service.svc), UpdateVersions{ HSM_AGENT_VERSION, offered.version }, hooks);
+            return ApplyStagedUpdate(files, *ScmServiceControlFor(service.svc, hooks.log), UpdateVersions{ HSM_AGENT_VERSION, offered.version }, hooks);
         }
     } // namespace
 

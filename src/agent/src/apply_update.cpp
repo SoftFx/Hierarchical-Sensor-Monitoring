@@ -8,7 +8,10 @@
 //      gate would pass on it: nothing is changed.
 //   2. Stop the service, and wait up to 60 s for it to stop and its process to exit (a start before
 //      that collides with the previous process). A service that is still starting cannot take the
-//      stop yet: it is asked again until it runs.
+//      stop yet: it is asked again until it runs. The process of the service is opened as this
+//      process's token can: it runs as LocalSystem and the command as an administrator, so a right
+//      the process does not grant is asked for with SeDebugPrivilege, on for that call alone
+//      (OpenServiceProcess); one that cannot be had at all is said where it is missed.
 //   3. MoveFileEx: hsm-agent.exe → hsm-agent.old.exe   (rename, not delete; rollback target)
 //   4. MoveFileEx: hsm-agent.new.exe → hsm-agent.exe    (atomic rename)
 //   5. Start the service — a start of this own: one already running was started by something else
@@ -97,7 +100,7 @@ namespace
     {
     public:
         // `service` is the caller's handle to the HSMAgent service, and stays the caller's.
-        explicit ScmServiceControl(SC_HANDLE service) : svc_(service)
+        ScmServiceControl(SC_HANDLE service, const hsm::agent::ApplyLogFn& log) : svc_(service), log_(log)
         {
             // Remember the process that runs the service now. Once it reports STOPPED it still holds
             // the single-instance mutex until it exits, and a start in that window fails the gate.
@@ -107,8 +110,7 @@ namespace
 
         ~ScmServiceControl() override
         {
-            if (process_ != nullptr)
-                CloseHandle(process_);
+            CloseProcesses();
         }
 
         ScmServiceControl(const ScmServiceControl&) = delete;
@@ -181,10 +183,22 @@ namespace
             }
 
             // A binary hung in START_PENDING cannot take the stop. It failed the health gate, so its
-            // process is ended; the SCM then reports the service stopped.
-            if (status.dwCurrentState != SERVICE_START_PENDING || process_ == nullptr ||
-                !TerminateProcess(process_, ERROR_SERVICE_REQUEST_TIMEOUT))
+            // process is ended; the SCM then reports the service stopped. One that cannot be ended —
+            // its process could not be opened for that, or refuses it — is said and left running:
+            // not a rollback.
+            if (status.dwCurrentState != SERVICE_START_PENDING)
                 return false;
+            if (terminate_ == nullptr)
+            {
+                SayCannotEnd(terminate_error_);
+                return false;
+            }
+            SetLastError(ERROR_SUCCESS);
+            if (!TerminateProcess(terminate_, ERROR_SERVICE_REQUEST_TIMEOUT))
+            {
+                SayCannotEnd(GetLastError());
+                return false;
+            }
             if (!WaitForState(SERVICE_STOPPED, more))
                 return false;
             WaitForProcessExit(more);
@@ -218,8 +232,12 @@ namespace
         }
 
     private:
-        // The status of the service, and a handle to the process that runs it: with the rights to
-        // wait for it and to end it. A process that is this one's is never taken for it.
+        // The status of the service, and two handles to the process that runs it, each with the one
+        // right its use needs: to wait for it (`SYNCHRONIZE`) and to end it (`PROCESS_TERMINATE`).
+        // This runs as the administrator who ran --update, not as the SYSTEM the service runs as,
+        // so each is asked for as this token can get it (OpenServiceProcess); what is not granted is
+        // remembered with its error, and said where the wait or the end is skipped. A process that
+        // is this one's is never taken for it.
         bool QueryStatus(SERVICE_STATUS_PROCESS& status)
         {
             DWORD needed = 0;
@@ -227,12 +245,39 @@ namespace
                 return false;
             if (status.dwProcessId != 0 && status.dwProcessId != process_id_ && status.dwProcessId != GetCurrentProcessId())
             {
-                if (process_ != nullptr)
-                    CloseHandle(process_);
-                process_ = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, status.dwProcessId);
+                CloseProcesses();
+                wait_ = hsm::agent::OpenServiceProcess(status.dwProcessId, SYNCHRONIZE, wait_error_);
+                terminate_ = hsm::agent::OpenServiceProcess(status.dwProcessId, PROCESS_TERMINATE, terminate_error_);
                 process_id_ = status.dwProcessId;
+                // Gone by the time it is asked for: nothing to wait for or to end, and nothing wrong.
+                if (wait_error_ == ERROR_INVALID_PARAMETER)
+                    wait_error_ = 0;
+                if (terminate_error_ == ERROR_INVALID_PARAMETER)
+                    terminate_error_ = 0;
             }
             return true;
+        }
+
+        void CloseProcesses()
+        {
+            if (wait_ != nullptr)
+                CloseHandle(wait_);
+            if (terminate_ != nullptr)
+                CloseHandle(terminate_);
+            wait_ = terminate_ = nullptr;
+            wait_error_ = terminate_error_ = 0;
+        }
+
+        // Said once, with its error: a process that could not be ended goes on running, and what
+        // the update makes of that is not a rollback. Nothing is said of error 0, a process that is
+        // gone: there is nothing to end.
+        void SayCannotEnd(DWORD error)
+        {
+            if (error == ERROR_SUCCESS || cannot_end_said_)
+                return;
+            cannot_end_said_ = true;
+            if (log_)
+                log_(true, "update: cannot end the HSMAgent service's process, still hung in its start (error " + std::to_string(error) + ")");
         }
 
         // Polls until `target` or the deadline. Waiting for RUNNING ends early (false) when the
@@ -256,17 +301,27 @@ namespace
 
         // Waits, at most until the deadline, for the process that ran the service to exit. One that
         // outlives the deadline is not waited for further: the next start then collides with it and
-        // fails its gate, which the update deals with.
+        // fails its gate, which the update deals with. The same is risked when the process could not
+        // be opened to wait for: said then, once, since the update goes on.
         void WaitForProcessExit(ULONGLONG deadline)
         {
-            if (process_ == nullptr)
+            if (wait_ == nullptr)
+            {
+                if (wait_error_ != 0 && !no_wait_said_)
+                {
+                    no_wait_said_ = true;
+                    if (log_)
+                        log_(false, "update: cannot wait for the HSMAgent service's process to exit (error " + std::to_string(wait_error_) +
+                                        "): the service is not waited for beyond its STOPPED, and a start that finds the process"
+                                        " still there fails its health gate (the update is rolled back then)");
+                }
                 return;
+            }
             const ULONGLONG now = GetTickCount64();
             const DWORD left = now < deadline ? static_cast<DWORD>(deadline - now) : 0;
-            if (WaitForSingleObject(process_, left) == WAIT_OBJECT_0)
+            if (WaitForSingleObject(wait_, left) == WAIT_OBJECT_0)
             {
-                CloseHandle(process_);
-                process_ = nullptr;
+                CloseProcesses();
                 process_id_ = 0; // the id may be reused by the next service process
             }
         }
@@ -274,8 +329,14 @@ namespace
         static constexpr DWORD kExtraStopWaitMs = 30000; // after the stop's own time is up
 
         SC_HANDLE svc_ = nullptr;
-        HANDLE process_ = nullptr;
+        hsm::agent::ApplyLogFn log_;
+        HANDLE wait_ = nullptr;      // SYNCHRONIZE: to wait for the process to exit
+        DWORD wait_error_ = 0;       // why there is none, while there is a process to wait for
+        HANDLE terminate_ = nullptr; // PROCESS_TERMINATE: to end a process hung in its start
+        DWORD terminate_error_ = 0;  // why there is none
         DWORD process_id_ = 0;
+        bool no_wait_said_ = false;
+        bool cannot_end_said_ = false;
     };
 } // namespace
 
@@ -439,9 +500,74 @@ namespace hsm::agent
         return ERROR_INSUFFICIENT_BUFFER;
     }
 
-    std::unique_ptr<ServiceControl> ScmServiceControlFor(SC_HANDLE service)
+    ScopedPrivilege::ScopedPrivilege(const wchar_t* name)
     {
-        return std::make_unique<ScmServiceControl>(service);
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token_))
+        {
+            error_ = GetLastError();
+            return;
+        }
+        TOKEN_PRIVILEGES asked = {};
+        asked.PrivilegeCount = 1;
+        asked.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (!LookupPrivilegeValueW(nullptr, name, &asked.Privileges[0].Luid))
+        {
+            error_ = GetLastError();
+            return;
+        }
+
+        // The state before goes into a buffer that holds every privilege of the token. The first
+        // call has no buffer on purpose: it fails, and tells the size.
+        DWORD size = 0;
+        GetTokenInformation(token_, TokenPrivileges, nullptr, 0, &size);
+        before_.assign(size > sizeof(TOKEN_PRIVILEGES) ? size : sizeof(TOKEN_PRIVILEGES), 0);
+
+        SetLastError(ERROR_SUCCESS);
+        DWORD returned = 0;
+        if (!AdjustTokenPrivileges(token_, FALSE, &asked, static_cast<DWORD>(before_.size()),
+                                   reinterpret_cast<TOKEN_PRIVILEGES*>(before_.data()), &returned))
+        {
+            error_ = GetLastError();
+            before_.clear();
+            return;
+        }
+        // The call answers success for a privilege the token does not hold too: the error says.
+        error_ = GetLastError();
+        if (error_ != ERROR_SUCCESS)
+            before_.clear();
+    }
+
+    ScopedPrivilege::~ScopedPrivilege()
+    {
+        if (!before_.empty())
+            AdjustTokenPrivileges(token_, FALSE, reinterpret_cast<TOKEN_PRIVILEGES*>(before_.data()), 0, nullptr, nullptr);
+        if (token_ != nullptr)
+            CloseHandle(token_);
+    }
+
+    HANDLE OpenServiceProcess(DWORD process_id, DWORD access, DWORD& error)
+    {
+        error = ERROR_SUCCESS;
+        HANDLE process = OpenProcess(access, FALSE, process_id);
+        if (process != nullptr)
+            return process;
+        error = GetLastError();
+        if (error != ERROR_ACCESS_DENIED)
+            return nullptr;
+
+        // Refused for access: once more with the privilege switched on, for this call alone.
+        const ScopedPrivilege debug(L"SeDebugPrivilege");
+        if (!debug.enabled())
+            return nullptr;
+        process = OpenProcess(access, FALSE, process_id);
+        if (process == nullptr)
+            error = GetLastError();
+        return process;
+    }
+
+    std::unique_ptr<ServiceControl> ScmServiceControlFor(SC_HANDLE service, const ApplyLogFn& log)
+    {
+        return std::make_unique<ScmServiceControl>(service, log);
     }
 
     int ApplyStagedUpdate(const UpdateFiles& files, ServiceControl& service, const UpdateVersions& versions, const ApplyHooks& hooks)

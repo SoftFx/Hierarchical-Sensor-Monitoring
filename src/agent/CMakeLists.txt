@@ -150,9 +150,13 @@ if(HSM_AGENT_BUILD_TESTS)
         # The stop / swap / start / health gate / rollback of --update (#2026), on a temp directory
         # with a fake ServiceControl, and the reading of a real service's registration from the SCM
         # (looked at only). The checks on the binary it installs (update_checks) are driven as they are.
+        # Either of the two on how the service's process is opened skips (77) on a token that cannot
+        # show its case.
         target_link_libraries(hsm_agent_tests PRIVATE hsm_agent_update hsm_agent_update_checks)
         foreach(name IN ITEMS
                 agent_update_reads_a_real_service_registration
+                agent_update_privilege_is_switched_on_for_a_moment
+                agent_update_process_the_dacl_refuses_is_opened_by_privilege
                 agent_update_manifest_needs_a_version_and_a_hash
                 agent_update_certificate_is_checked_unless_accepted
                 agent_update_staged_binary_is_hashed_and_removed_on_a_mismatch
@@ -172,6 +176,7 @@ if(HSM_AGENT_BUILD_TESTS)
                 agent_apply_update_previous_version_still_starting_is_said_so
                 agent_apply_update_unreadable_state_changes_nothing)
             add_test(NAME ${name} COMMAND hsm_agent_tests ${name})
+            set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
     endif()
 endif()

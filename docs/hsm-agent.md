@@ -83,7 +83,11 @@ instead of the installed agent's, and a copy cannot replace the binary the servi
   gate). If the new version does not come up, it is stopped — one that hangs while starting is
   ended — and the previous one is put back and started. The service is left as it was: running when
   it ran, stopped again when it had been stopped (the gate has to start it for a moment). A disabled
-  service is refused. `--config <path>` selects the config as in every mode;
+  service is refused. Waiting for the service's process to exit and ending a hung one take the
+  rights the administrator's token has to a process that runs as SYSTEM; where it has none,
+  `SeDebugPrivilege` is switched on for that call alone. With neither — a token a policy stripped
+  of that privilege — the command says so: the update goes on without the wait, and a version that
+  hangs is left running (exit 1). `--config <path>` selects the config as in every mode;
   the service itself keeps reading `%ProgramData%\HSM Agent\config.json`.
 - The same version is "already up to date". An **older** version is installed only with
   `--update --allow-downgrade` (to take back a bad release: point the server at the older agent release

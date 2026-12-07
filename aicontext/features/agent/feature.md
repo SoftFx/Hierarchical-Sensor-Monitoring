@@ -297,6 +297,14 @@ names another server, or another key, updates from that server what the service 
      exit: until it does, the previous process still holds the single-instance mutex, and a start in
      that window fails the gate. The stop is asked for again every half second while the service
      cannot take it yet: one still starting (`START_PENDING`) takes it once it runs.
+     The process is opened for two rights, each as the administrator's token can get it — the
+     command runs as an administrator, the service as LocalSystem, and what the process grants that
+     account is the machine's to say (`OpenServiceProcess`: asked plainly, and, refused for access,
+     once more with `SeDebugPrivilege` switched on for that call alone): one handle to wait for its
+     exit (`SYNCHRONIZE`), one to end it (`PROCESS_TERMINATE`). What cannot be had is said where
+     it is missed, with its error: the service is started again without the wait, and a process
+     hung in `START_PENDING` is left running — said of a process that could not be opened for that
+     and of one that refuses being ended alike — and the update ends in exit 1 then, not a rollback.
   4. Rename `hsm-agent.exe` to `hsm-agent.old.exe`, then `hsm-agent.new.exe` to `hsm-agent.exe`.
      Renames, never deletes: the command runs the installed binary itself, which Windows lets be
      renamed but not removed while it runs.
@@ -615,6 +623,28 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   `SERVICE_QUERY_CONFIG` reads nothing (`ERROR_ACCESS_DENIED`, and `RunsExe` cannot tell), and so
   does a handle that is no service's. Against the reader that took the sizing call for a failure —
   error 122 on every call, with which both commands refused always — it fails.
+- Windows-only tests of how the service's process is opened (#2033, the PR's tenth review: both
+  rights were asked for in one open, as they were when the code was the service's own helper and
+  ran as SYSTEM; as an administrator the open can be refused as a whole, which took the wait for the
+  process to exit and the end of a hung one away without a word):
+  `agent_update_privilege_is_switched_on_for_a_moment` (`ScopedPrivilege`: a privilege the token
+  holds and keeps off is on while the scope lives and off again after — one every token keeps off
+  stands in for `SeDebugPrivilege`, which only an elevated token holds; one the token lacks is not
+  switched on and answers `ERROR_NOT_ALL_ASSIGNED`; exits 77 on a token with no privilege that is
+  off) and `agent_update_process_the_dacl_refuses_is_opened_by_privilege` (`OpenServiceProcess`:
+  this very process, with a DACL of no ACE for the moment, stands in for one that grants the
+  account nothing. A right the process grants is had plainly; a process that is none answers
+  `ERROR_INVALID_PARAMETER`; the refused right then: a token that holds `SeDebugPrivilege` — the
+  elevated CI runner — gets the handle, and is refused it again once the call is over, so the
+  privilege is not left on; a token without it — an unelevated run — is refused with
+  `ERROR_ACCESS_DENIED`. The DACL is put back, and the right is had plainly again.) With the
+  privilege asked for off instead of on, never switched off again, `enabled()` answering yes
+  whatever happened, a privilege the token lacks reported as had, the plain open skipped and the
+  error of a refused open lost, each fails unelevated. Not told apart unelevated: which error a
+  refused retry answers. Read, not tested: what `ScmServiceControl` says when it cannot wait for
+  the process or end it — that needs a running service this process may stop and a process it
+  cannot open; the manual scenario below checks that the line is absent on a machine where all
+  can be had.
 - **CI build lane (W8):** `.github/workflows/agent-windows-build.yml` — windows-latest, vcpkg curl,
   configures + builds `src/agent` Release with warnings-as-errors, runs the agent's `ctest` (the whole
   suite, the Windows-only tests of this section included), and uploads
@@ -642,7 +672,10 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   and `version.txt`, read at every request, so staging is replacing two files.
   - `-Scenario Update -NewExe <the staged file>`: exit 0, the installed binary byte-identical to the
     staged one (SHA-256), the service as it was before — running, or stopped again after the gate.
-    `hsm-agent.old.exe` stays until the next start of the service.
+    `hsm-agent.old.exe` stays until the next start of the service. In either scenario nothing in
+    the command's output says that it could not wait for the service's process to exit: on a
+    machine whose administrator is granted neither right to the service's process nor
+    `SeDebugPrivilege`, that line is what to look for.
   - `-Scenario Rollback`: the server stages a program that is no service (`whoami.exe` will do) as a
     newer version. Exit 2, the previous binary back by its SHA-256, the failed one gone, and the
     service as it was before.
