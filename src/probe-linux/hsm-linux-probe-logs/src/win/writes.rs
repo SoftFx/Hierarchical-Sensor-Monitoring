@@ -155,7 +155,7 @@ impl WinState {
     pub fn metrics_sink(&self) -> serde_json::Value {
         json!({
             "type": "file",
-            "inputs": ["hsm_metric_series"],
+            "inputs": [crate::metrics::METRIC_FILTER_ID],
             "path": self.metrics_dir().join(METRICS_FILE_TEMPLATE),
             "encoding": {"codec": "json"},
             "framing": {"method": "newline_delimited"},

@@ -1137,7 +1137,7 @@ defence is its input.
 | `…/Undelivered bytes` | Int, bytes | complete lines Vector has not had acknowledged (its read position moves on the store's 2xx only); saturates at 2 GiB |
 | `…/Oldest undelivered` | Int, seconds | how long the oldest of them has waited; alert above 3600 s, hourly |
 | `…/Errors` | Int, per minute | component errors and failed or refused requests (each retry counts) |
-| `…/Discarded events` | Int, per minute | events Vector discarded |
+| `…/Discarded events` | Int, per minute | events Vector discarded (a class route's unmatched lines included), except the internal metrics the base file's own filter `hsm_metric_series` drops |
 | `…/Configuration` | String | `<version> applied`, or Error with what was not applied: not fetched (and what is in effect), not taken by the helper, or refused in part |
 | `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `not applied`, `error`; the file or reason in the comment |
 

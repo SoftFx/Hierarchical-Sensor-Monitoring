@@ -578,7 +578,10 @@ Modules:
   one descriptor.
 - `status` — `/run/hsm-linux-probe-logs/status.json` every 30 s: Vector running (active + metrics
   answer), errors (component errors + `vector_http_client_errors_total` + responses ≥ 400; retries
-  are not component errors), discarded events, lag (bytes of complete unread lines, age of the oldest
+  are not component errors), discarded events (every `component_discarded_events_total` but that
+  of the base file's metric filter `hsm_metric_series`, `metrics::METRIC_FILTER_ID`, which drops
+  every internal metric the helper does not read — about 10 000 a minute on a field host, no line
+  lost; a class route's unmatched lines, dropped on purpose too, still count), lag (bytes of complete unread lines, age of the oldest
   since it was first seen behind), configuration version/complete/problem, per-source state.
 - Probe side: `probe_only/product_logs.rs`, on with the top-level `productLogs.enabled`; posts every
   60 s `<module>/Product logs/Vector running` (Bool, TTL 5 min), `Undelivered bytes` (Int, saturates
