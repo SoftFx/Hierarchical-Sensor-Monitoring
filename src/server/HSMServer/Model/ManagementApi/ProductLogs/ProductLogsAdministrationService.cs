@@ -288,7 +288,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         /// <summary>
         /// Every product's hosts that report their host configuration, in one list ordered by product and host: the version
         /// each reports against the one composed now for its platform, whether it applied it and why not, the sources its
-        /// platform's configuration leaves out, and when it last reported. Filtered by product, platform (unknown: the host's
+        /// platform's configuration leaves out, the sources it reports in another state than ok (#2101: error when Vector does
+        /// not read the source or one of its containers) with its text, and when it last reported. Filtered by product, platform (unknown: the host's
         /// version is no platform's) and state, and paged (at most <see cref="MaxHostsPage"/> rows); Total counts the rows the
         /// filters match.
         /// </summary>
@@ -342,6 +343,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                             Status = host.Status.ToString(),
                             SkippedSources = composition is null ? [] : [.. composition.Sources.Where(s => s.Skipped is not null)
                                 .Select(s => new LogHostSkippedSourceDto { SourceId = s.SourceId, Reason = s.Skipped })],
+                            SourceProblems = [.. host.Sources.Where(s => s.State is not null && s.State != "ok")
+                                .Select(s => new LogHostSourceProblemDto { ComponentId = s.ComponentId, SourceId = s.SourceId, State = s.State, Detail = s.Detail })],
                             LastSeen = host.At,
                         });
                     }

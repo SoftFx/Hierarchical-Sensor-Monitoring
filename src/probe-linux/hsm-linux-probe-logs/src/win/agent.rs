@@ -31,7 +31,8 @@ use crate::metrics::MetricsSource;
 use crate::platform::{PathFlavor, Platform};
 use crate::policy::Policy;
 use crate::report::{
-    pass_problems, problem_of, source_states, Counter, DeletionTotals, LagTracker,
+    mark_not_read, not_read_sources, pass_problems, problem_of, source_states, Counter,
+    DeletionTotals, LagTracker, ReadErrorTracker,
 };
 use crate::rule::PassReport;
 use crate::service::VectorService;
@@ -88,6 +89,8 @@ pub struct WindowsAgent<V = WinValidate, S = ScmService, M = FileMetrics> {
     deleted: DeletionTotals,
     applied: Option<(HostConfiguration, Policy, ApplyReport, Instant)>,
     deletion: Option<(PassReport, Instant)>,
+    /// The sources' read errors since the last pass (#2101).
+    read_errors: ReadErrorTracker,
 }
 
 /// Milliseconds since the system started, in ns (`GetTickCount64`): the status's `monoNs`, a
@@ -150,6 +153,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             deleted: DeletionTotals::default(),
             applied: None,
             deletion: None,
+            read_errors: ReadErrorTracker::default(),
         })
     }
 
@@ -261,6 +265,13 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             self.errors.add(metrics.errors_total);
             self.discarded.add(metrics.discarded_events_total);
         }
+        // The sources Vector reported read errors for since the last pass (#2101).
+        let read_errors = match &metrics {
+            Ok(_) => self
+                .read_errors
+                .measure(&self.applier.metrics.read_errors()),
+            Err(_) => Default::default(),
+        };
         status.vector = VectorStatus {
             running: matches!(active, Ok(true)) && metrics.is_ok(),
             errors_total: self.errors.total,
@@ -277,6 +288,10 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             &policies,
             &survey,
             self.deletion.as_ref().map(|(report, _)| report),
+        );
+        mark_not_read(
+            &mut status,
+            not_read_sources(&read_errors, &Default::default()),
         );
         status
     }

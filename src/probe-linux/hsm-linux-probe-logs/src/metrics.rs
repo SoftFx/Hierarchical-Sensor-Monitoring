@@ -22,7 +22,18 @@
 //!   outside [`SENT_SERIES`] (`intentional="true"`), about 165 a scrape: no log line is lost
 //!   there. Other intentional drops still count: a route without `reroute_unmatched` drops the
 //!   lines no class takes, and those are lost lines;
-//! * `vector_uptime_seconds` — a Vector that restarted.
+//! * `vector_uptime_seconds` — a Vector that restarted;
+//! * every `vector_component_errors_total` of a **source** (`component_kind="source"`), by source,
+//!   kind and container ([`ReadErrors`], #2101): Vector failed to read part of that source's input.
+//!   Vector 0.63 labels them `component_id` and `error_code` (a `file` source: `globbing`,
+//!   `watching`, `reading_fingerprint`, `writing_checkpoints`, …) or `error_type` (`journald`,
+//!   `docker_logs`); a `docker_logs` error about one container (`parser_failed`: a log line without
+//!   a timestamp, which is what Docker sends when it cannot read a container's json-file log;
+//!   `request_failed`, `configuration_failed`) also carries `container_id`, the full id, never the
+//!   name. `reading_line_from_file` (a line over `max_line_bytes`) is not one: the file goes on
+//!   being read, and the source already shows `line too long`. A `file` error carries no path
+//!   (only with the source's `internal_metrics.include_file_tag`, which the helper does not set:
+//!   Vector calls the tag's cardinality unbounded).
 //!
 //! A counter that Vector has not incremented yet is not sent at all; it reads as 0. A reading is
 //! the latest value of every series of the current connection, and only while that connection
@@ -59,11 +70,59 @@ pub struct VectorMetrics {
     pub uptime_seconds: Option<f64>,
 }
 
+/// One series of a source's read errors: the source, what Vector calls the error, and the
+/// container it is about (`docker_logs` only; Vector's full id).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReadErrorKey {
+    pub source: String,
+    pub kind: String,
+    pub container: Option<String>,
+}
+
+/// The read errors of every source, each series' latest value (#2101). Counters, like the others:
+/// they restart with Vector.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReadErrors(pub BTreeMap<ReadErrorKey, f64>);
+
+/// `error_code` of a file source's line over `max_line_bytes`: a line dropped, not a read failure.
+pub const LINE_TOO_LONG_CODE: &str = "reading_line_from_file";
+
+impl ReadErrors {
+    /// Add one sample of series `name` (with the `vector_` prefix) and its labels.
+    fn add(&mut self, name: &str, label: impl Fn(&str) -> Option<String>, value: f64) {
+        if name != "vector_component_errors_total"
+            || label("component_kind").as_deref() != Some("source")
+        {
+            return;
+        }
+        let Some(source) = label("component_id") else {
+            return;
+        };
+        let Some(kind) = label("error_code").or_else(|| label("error_type")) else {
+            return;
+        };
+        if kind == LINE_TOO_LONG_CODE {
+            return;
+        }
+        let key = ReadErrorKey {
+            source,
+            kind,
+            container: label("container_id"),
+        };
+        *self.0.entry(key).or_insert(0.0) += value;
+    }
+}
+
 /// Read them.
 pub trait MetricsSource {
     fn scrape(&self) -> Result<VectorMetrics, String>;
     /// Vector is about to be (re)started: what the old one sent is not a reading of the new one.
     fn forget(&self) {}
+    /// The sources' read errors of the reading [`MetricsSource::scrape`] returned last (#2101);
+    /// empty when there is none.
+    fn read_errors(&self) -> ReadErrors {
+        ReadErrors::default()
+    }
 }
 
 impl VectorMetrics {
@@ -174,6 +233,17 @@ impl State {
             metrics.add(name, |key| tags.get(key).cloned(), *value);
         }
         Ok(metrics)
+    }
+
+    /// The read errors of the series held now (none when there is no reading).
+    pub(crate) fn read_errors(&self) -> ReadErrors {
+        let mut errors = ReadErrors::default();
+        if self.last.is_some() {
+            for (name, tags, value) in self.series.values() {
+                errors.add(name, |key| tags.get(key).cloned(), *value);
+            }
+        }
+        errors
     }
 }
 
@@ -345,6 +415,11 @@ mod socket {
             state.reading(self.fresh, Instant::now())
         }
 
+        fn read_errors(&self) -> super::ReadErrors {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.read_errors()
+        }
+
         fn forget(&self) {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             // Lines of the connection open now (the old Vector's) no longer count.
@@ -498,6 +573,55 @@ mod tests {
         assert!(State::default()
             .reading(Duration::from_secs(10), now)
             .is_err());
+    }
+
+    /// #2101: the read errors of each source, as the bundled Vector 0.63 sent them while its
+    /// `docker_logs` source looped on Docker's error line (lines taken from a run against a fake
+    /// Docker answering the logs request with a stream-type-3 frame and no timestamp). The
+    /// container is labelled by its full id; a sink's or transform's errors and a line too long
+    /// are not read errors.
+    #[test]
+    fn the_read_errors_are_per_source_kind_and_container() {
+        let id = "a864bf6c00000000000000000000000000000000000000000000000000000000";
+        let now = Instant::now();
+        let mut state = State {
+            current: 1,
+            accepted: 1,
+            ..State::default()
+        };
+        assert_eq!(state.read_errors(), ReadErrors::default(), "no reading yet");
+        let lines = [
+            format!(r#"{{"name":"component_errors_total","namespace":"vector","tags":{{"component_id":"src-containers","component_kind":"source","component_type":"docker_logs","container_id":"{id}","error_type":"parser_failed","host":"870ba670c8fc","stage":"processing"}},"timestamp":"2026-12-07T15:16:39.731306091Z","kind":"absolute","counter":{{"value":30069.0}}}}"#),
+            r#"{"name":"component_errors_total","namespace":"vector","tags":{"component_id":"src-containers","component_kind":"source","component_type":"docker_logs","error_type":"connection_failed","stage":"receiving"},"kind":"absolute","counter":{"value":2.0}}"#.into(),
+            r#"{"name":"component_errors_total","namespace":"vector","tags":{"component_id":"src-app","component_kind":"source","component_type":"file","error_code":"globbing","error_type":"reader_failed","stage":"receiving"},"kind":"absolute","counter":{"value":3.0}}"#.into(),
+            r#"{"name":"component_errors_total","namespace":"vector","tags":{"component_id":"src-app","component_kind":"source","component_type":"file","error_code":"reading_line_from_file","error_type":"condition_failed","stage":"receiving"},"kind":"absolute","counter":{"value":5.0}}"#.into(),
+            r#"{"name":"component_errors_total","namespace":"vector","tags":{"component_id":"class_short","component_kind":"sink","component_type":"http","error_type":"request_failed"},"kind":"absolute","counter":{"value":9.0}}"#.into(),
+            r#"{"name":"component_received_events_total","namespace":"vector","tags":{"component_id":"src-containers","component_kind":"source","container_name":"/broken-seq"},"kind":"absolute","counter":{"value":30069.0}}"#.into(),
+        ];
+        for line in &lines {
+            state.take(1, line.as_bytes(), now);
+        }
+        let key = |source: &str, kind: &str, container: Option<&str>| ReadErrorKey {
+            source: source.into(),
+            kind: kind.into(),
+            container: container.map(Into::into),
+        };
+        assert_eq!(
+            state.read_errors(),
+            ReadErrors(BTreeMap::from([
+                (key("src-containers", "parser_failed", Some(id)), 30069.0),
+                (key("src-containers", "connection_failed", None), 2.0),
+                (key("src-app", "globbing", None), 3.0),
+            ]))
+        );
+        // All of them still count in the errors sensor.
+        assert_eq!(
+            state
+                .reading(Duration::from_secs(10), now)
+                .unwrap()
+                .errors_total,
+            30069.0 + 2.0 + 3.0 + 5.0 + 9.0
+        );
     }
 
     /// Vector's lines arrive over the socket; a connection from a user that is not Vector's is

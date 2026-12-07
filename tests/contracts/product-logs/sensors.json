@@ -67,6 +67,23 @@
       "unit": 1100
     },
     {
+      "alert": {
+        "destination": "fromParent",
+        "icon": "warning",
+        "kind": "instant",
+        "operation": "greaterThan",
+        "property": "value",
+        "repeat": "hourly",
+        "target": 0,
+        "template": "[$product]$path: Vector does not read $value log source(s) or container(s): $comment"
+      },
+      "description": "Log sources and containers Vector does not read now, each named in the comment with why: a source Vector reported read errors for since the agent last looked (its own log names the file or the reason), and a container whose log Docker cannot read (Docker answers with an error line, which Vector re-reads in a loop: the agent stops reading that container until it is recreated, its log file changes or the hold ends; Linux only). Status Ok; the source's own sensor is `error` with the same text. Alert above 0.",
+      "name": "Not read",
+      "path": "Product logs/Not read",
+      "type": "int",
+      "unit": 1100
+    },
+    {
       "aggregateData": true,
       "description": "The host configuration the server sent for this host's Vector: its version, and whether all of it is in effect (Error: a part was refused or Vector did not take it; the last good configuration keeps running).",
       "name": "Configuration",
@@ -76,7 +93,7 @@
   ],
   "source": {
     "aggregateData": true,
-    "description": "The state of this log source on the host: `ok`; `repeated first line` (files start with the same line, Vector reads one of them); `deletion off` (its configuration does not let the agent tell delivered files); `line too long` (a line over max_line_bytes, which Vector discards: the file is not delivered and stays for its retention); `undelivered deleted` (the last deletion pass deleted an undelivered file after its retention); `not applied` (the server's configuration was refused); `error`. The comment names the file or the reason.",
+    "description": "The state of this log source on the host: `ok`; `repeated first line` (files start with the same line, Vector reads one of them); `deletion off` (its configuration does not let the agent tell delivered files); `line too long` (a line over max_line_bytes, which Vector discards: the file is not delivered and stays for its retention); `undelivered deleted` (the last deletion pass deleted an undelivered file after its retention); `not applied` (the server's configuration was refused); `error` (the agent could not look at its files, or Vector does not read it or one of its containers: see `Not read`). The comment names the file, the container or the reason.",
     "folder": "Product logs/Sources",
     "okState": "ok",
     "states": [

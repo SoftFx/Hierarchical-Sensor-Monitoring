@@ -17,7 +17,7 @@ use hsm_linux_probe_logs::apply::{
     AppliedState, Applier, FileOutcome, Layout, Timeouts, Validator, VectorOutcome,
 };
 use hsm_linux_probe_logs::host_config::{ConfigFile, HostConfiguration, Secrets};
-use hsm_linux_probe_logs::metrics::{MetricsSource, VectorMetrics};
+use hsm_linux_probe_logs::metrics::{MetricsSource, ReadErrorKey, ReadErrors, VectorMetrics};
 use hsm_linux_probe_logs::policy::Policy;
 use hsm_linux_probe_logs::schema;
 use hsm_linux_probe_logs::service::VectorService;
@@ -45,6 +45,8 @@ struct World {
     reloaded: f64,
     errors: f64,
     calls: Vec<&'static str>,
+    /// The sources' read errors Vector reports (#2101).
+    read_errors: ReadErrors,
 }
 
 type Shared = Rc<RefCell<World>>;
@@ -106,6 +108,10 @@ impl MetricsSource for FakeMetrics {
             discarded_events_total: 0.0,
             uptime_seconds: None,
         })
+    }
+
+    fn read_errors(&self) -> ReadErrors {
+        self.0.borrow().read_errors.clone()
     }
 }
 
@@ -212,6 +218,7 @@ impl Host {
             reloaded: 0.0,
             errors: 0.0,
             calls: Vec::new(),
+            read_errors: ReadErrors::default(),
         }));
         let validations = Rc::new(RefCell::new(0));
         let seen = Rc::new(RefCell::new(Vec::new()));
@@ -1366,6 +1373,7 @@ fn a_handover_the_helper_cannot_take_is_named_in_its_status() {
         reloaded: 0.0,
         errors: 0.0,
         calls: Vec::new(),
+        read_errors: ReadErrors::default(),
     }));
     let applier = fake_applier(
         &dir,
@@ -1427,5 +1435,143 @@ fn a_handover_the_helper_cannot_take_is_named_in_its_status() {
         status.configuration.as_ref().map(|c| c.version.as_str()),
         Some("aa11")
     );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #2101: a pass reads what Vector failed to read since the last one. A source with read errors
+/// turns `error`, is named in `problems` and in `notRead`; a container whose timestamp errors
+/// loop is held, named by its name from Docker's folder, and its source shows it, not the loop's
+/// errors. A Vector that does not answer measures nothing.
+#[test]
+fn a_pass_names_what_vector_does_not_read() {
+    use hsm_linux_probe_logs::deletion::Deleter;
+    use hsm_linux_probe_logs::helper::{Helper, Settings};
+    use hsm_linux_probe_logs::status::{SourceState, Status};
+    use std::time::{Instant, SystemTime};
+
+    let dir = std::env::temp_dir().join(format!(
+        "hsm-not-read-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let me = fs::metadata(&dir).unwrap().uid();
+    let world: Shared = Rc::new(RefCell::new(World {
+        active: true,
+        reload: Reload::Confirm,
+        dead_after_restart: false,
+        scrapes: 0,
+        reloaded: 0.0,
+        errors: 0.0,
+        calls: Vec::new(),
+        read_errors: ReadErrors::default(),
+    }));
+    let applier = fake_applier(
+        &dir,
+        &world,
+        &Rc::new(RefCell::new(0)),
+        &Rc::new(RefCell::new(Vec::new())),
+        None,
+    );
+    let settings = Settings {
+        host_configuration: dir.join("host-configuration.json"),
+        policy: dir.join("no-policy.json"),
+        owners: vec![me],
+        unit_folder: None,
+        deletion_period: Duration::from_secs(300),
+        retry_period: Duration::from_secs(300),
+    };
+    let deleter = Deleter::new(
+        Policy::default(),
+        dir.join("logs"),
+        dir.join("proc"),
+        dir.join("deleting.json"),
+    );
+    let id = "a864bf6c3b0f21e2d8a0e71bd0a5fd7c0e0d2c6b5a4f3e2d1c0b9a8f7e6d5c4b";
+    let folder = dir.join("docker").join("containers").join(id);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("config.v2.json"), r#"{"Name": "/lingua-seq"}"#).unwrap();
+    // Vector's state folder, which the package makes.
+    fs::create_dir_all(dir.join("hsm-vector")).unwrap();
+    let mut helper = Helper::new(applier, deleter, settings);
+    helper.containers.docker_root = dir.join("docker");
+    let reading = |globbing: f64, parse: f64| {
+        let key = |source: &str, kind: &str, container: Option<&str>| ReadErrorKey {
+            source: source.into(),
+            kind: kind.into(),
+            container: container.map(Into::into),
+        };
+        ReadErrors(BTreeMap::from([
+            (key("src-app", "globbing", None), globbing),
+            (key("src-containers", "parser_failed", Some(id)), parse),
+        ]))
+    };
+    let mut pass = |errors: ReadErrors| {
+        world.borrow_mut().read_errors = errors;
+        let mut status = Status::new(1, 2);
+        helper.pass(SystemTime::now(), Instant::now(), &mut status, None);
+        status
+    };
+
+    // The first reading is the baseline: nothing is said.
+    let status = pass(reading(3.0, 100.0));
+    assert!(status.not_read.is_empty(), "{status:#?}");
+
+    let status = pass(reading(5.0, 2080.0));
+    assert_eq!(status.not_read.len(), 2, "{status:#?}");
+    let container = status
+        .not_read
+        .iter()
+        .find(|entry| entry.source == "src-containers")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        container.container.as_deref(),
+        Some("lingua-seq (a864bf6c3b0f)")
+    );
+    assert!(
+        container.detail.starts_with(
+            "container lingua-seq (a864bf6c3b0f) is not read: Docker cannot read its log"
+        ),
+        "{}",
+        container.detail
+    );
+    assert_eq!(
+        status.sources["src-containers"].state,
+        Some(SourceState::Error)
+    );
+    assert_eq!(
+        status.sources["src-containers"].detail.as_deref(),
+        Some(container.detail.as_str())
+    );
+    assert_eq!(status.sources["src-app"].state, Some(SourceState::Error));
+    assert!(
+        status
+            .problems
+            .contains(&format!("not read: src-containers: {}", container.detail)),
+        "{:#?}",
+        status.problems
+    );
+    assert!(status
+        .problems
+        .iter()
+        .any(|problem| problem.starts_with("not read: src-app: Vector reported 2 read errors")));
+    assert!(
+        dir.join("hsm-vector")
+            .join("unread-containers.json")
+            .is_file(),
+        "the hold is kept for a restart"
+    );
+
+    // No new errors: the source is read again, the held container stays named.
+    let status = pass(reading(5.0, 2080.0));
+    assert_eq!(status.not_read, vec![container.clone()], "{status:#?}");
+    assert_eq!(status.sources.get("src-app").and_then(|s| s.state), None);
+
+    // Vector does not answer: nothing is measured, the hold is still named.
+    world.borrow_mut().active = false;
+    let status = pass(reading(50.0, 9000.0));
+    assert_eq!(status.not_read, vec![container], "{status:#?}");
     fs::remove_dir_all(&dir).unwrap();
 }

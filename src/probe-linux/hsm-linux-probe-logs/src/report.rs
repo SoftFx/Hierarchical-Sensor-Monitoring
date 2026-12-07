@@ -3,14 +3,15 @@
 //! source. The Linux helper (`crate::helper`) and the Windows agent (`crate::win::agent`) build
 //! their status with these.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 use crate::apply::{ApplyReport, FileOutcome, VectorOutcome};
 use crate::files::{FileId, Survey, Undelivered};
 use crate::host_config::SourcePolicy;
+use crate::metrics::{ReadErrorKey, ReadErrors};
 use crate::rule::{Kept, PassReport};
-use crate::status::{LagStatus, SourceState, SourceStatus, Status};
+use crate::status::{LagStatus, NotRead, SourceState, SourceStatus, Status};
 use crate::topology::FileSource;
 
 /// How long the oldest undelivered lines of each file have waited: a file's lines that were
@@ -137,6 +138,117 @@ impl Counter {
         self.total = self.total.saturating_add(delta as u64);
         self.last = Some(now);
     }
+}
+
+/// How much each source's read errors grew since the previous reading (#2101): the series that
+/// grew, by how much. Vector's counters restart with Vector: a series lower than before counts from
+/// 0; one seen for the first time is the baseline (its count may be from before the agent looked).
+#[derive(Debug, Default)]
+pub struct ReadErrorTracker {
+    last: HashMap<ReadErrorKey, f64>,
+}
+
+/// The read errors of one pass: each series that grew, and by how much.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PassReadErrors(pub BTreeMap<ReadErrorKey, u64>);
+
+impl ReadErrorTracker {
+    /// Measure a reading. Call it only with a reading of a Vector that answers: without one, the
+    /// next reading is measured from the last one there was.
+    pub fn measure(&mut self, errors: &ReadErrors) -> PassReadErrors {
+        let mut grew = BTreeMap::new();
+        let mut next = HashMap::new();
+        for (key, &value) in &errors.0 {
+            let delta = match self.last.get(key) {
+                Some(&before) if value >= before => value - before,
+                // Vector restarted: its counter started again.
+                Some(_) => value,
+                None => 0.0,
+            };
+            if delta >= 1.0 {
+                grew.insert(key.clone(), delta as u64);
+            }
+            next.insert(key.clone(), value);
+        }
+        self.last = next;
+        PassReadErrors(grew)
+    }
+}
+
+/// The first 12 characters of a container id, as `docker ps` shows it.
+pub fn short_id(id: &str) -> &str {
+    id.get(..12).unwrap_or(id)
+}
+
+/// The sources Vector reported read errors for in this pass (#2101), one entry each: how many, of
+/// which kinds, and the containers named. The errors of `handled` containers (those the agent
+/// reports on their own) are left out; a source left with none is not listed.
+pub fn not_read_sources(pass: &PassReadErrors, handled: &BTreeSet<String>) -> Vec<NotRead> {
+    let mut by_source: BTreeMap<&str, BTreeMap<String, u64>> = BTreeMap::new();
+    for (key, &count) in &pass.0 {
+        if key
+            .container
+            .as_ref()
+            .is_some_and(|id| handled.contains(id))
+        {
+            continue;
+        }
+        let kind = match &key.container {
+            Some(id) => format!("{} (container {})", key.kind, short_id(id)),
+            None => key.kind.clone(),
+        };
+        *by_source
+            .entry(key.source.as_str())
+            .or_default()
+            .entry(kind)
+            .or_insert(0) += count;
+    }
+    by_source
+        .into_iter()
+        .map(|(source, kinds)| {
+            let total: u64 = kinds.values().sum();
+            let kinds: Vec<String> = kinds
+                .iter()
+                .map(|(kind, count)| format!("{kind} x{count}"))
+                .collect();
+            NotRead {
+                source: source.to_string(),
+                container: None,
+                detail: format!(
+                    "Vector reported {total} read errors for it since the last pass ({}); its \
+                     own log names the file or the reason",
+                    kinds.join(", ")
+                ),
+            }
+        })
+        .collect()
+}
+
+/// Put what Vector does not read into the status (#2101): each source named turns `error` with
+/// the text (several texts of one source joined), and each is a problem.
+pub fn mark_not_read(status: &mut Status, not_read: Vec<NotRead>) {
+    let mut details: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for entry in &not_read {
+        details
+            .entry(entry.source.as_str())
+            .or_default()
+            .push(entry.detail.as_str());
+    }
+    for (source, texts) in details {
+        status.sources.insert(
+            source.to_string(),
+            SourceStatus {
+                state: Some(SourceState::Error),
+                detail: Some(texts.join("; ")),
+            },
+        );
+    }
+    status.problems.extend(
+        not_read
+            .iter()
+            .map(|entry| format!("not read: {}", entry.line())),
+    );
+    status.not_read = not_read;
 }
 
 pub fn source_states(
@@ -414,6 +526,102 @@ mod tests {
             SourceState::UndeliveredDeleted.as_str(),
             "undelivered deleted"
         );
+    }
+
+    /// #2101: what Vector failed to read since the last pass turns the source to `error`, names
+    /// it in `problems` and in `notRead`; the first reading is the baseline, a restarted Vector
+    /// counts from 0, and a container the agent reports on its own is left out of its source's
+    /// line.
+    #[test]
+    fn read_errors_since_the_last_pass_mark_their_source_not_read() {
+        use crate::metrics::ReadErrorKey;
+        let id = "a864bf6c3b0f21e2d8a0e71bd0a5fd7c0e0d2c6b5a4f3e2d1c0b9a8f7e6d5c4b";
+        let key = |source: &str, kind: &str, container: Option<&str>| ReadErrorKey {
+            source: source.into(),
+            kind: kind.into(),
+            container: container.map(Into::into),
+        };
+        let reading = |globbing: f64, parse: f64| {
+            ReadErrors(BTreeMap::from([
+                (key("src-app", "globbing", None), globbing),
+                (key("src-containers", "parser_failed", Some(id)), parse),
+            ]))
+        };
+        let mut tracker = ReadErrorTracker::default();
+        assert_eq!(
+            tracker.measure(&reading(3.0, 100.0)),
+            PassReadErrors::default()
+        );
+        let pass = tracker.measure(&reading(5.0, 2080.0));
+        assert_eq!(
+            pass,
+            PassReadErrors(BTreeMap::from([
+                (key("src-app", "globbing", None), 2),
+                (key("src-containers", "parser_failed", Some(id)), 1980),
+            ]))
+        );
+        // Vector restarted: from 0.
+        assert_eq!(
+            tracker.measure(&reading(1.0, 2080.0)).0[&key("src-app", "globbing", None)],
+            1
+        );
+        assert_eq!(
+            tracker.measure(&reading(1.0, 2080.0)),
+            PassReadErrors::default()
+        );
+
+        let not_read = not_read_sources(&pass, &BTreeSet::new());
+        assert_eq!(
+            not_read,
+            vec![
+                NotRead {
+                    source: "src-app".into(),
+                    container: None,
+                    detail: "Vector reported 2 read errors for it since the last pass \
+                             (globbing x2); its own log names the file or the reason"
+                        .into(),
+                },
+                NotRead {
+                    source: "src-containers".into(),
+                    container: None,
+                    detail: "Vector reported 1980 read errors for it since the last pass \
+                             (parser_failed (container a864bf6c3b0f) x1980); its own log names \
+                             the file or the reason"
+                        .into(),
+                },
+            ]
+        );
+        // The held container is reported on its own: its source has no line left.
+        let handled = BTreeSet::from([id.to_string()]);
+        assert_eq!(not_read_sources(&pass, &handled).len(), 1);
+
+        let mut status = Status::new(1, 2);
+        status.sources.insert(
+            "src-app".into(),
+            SourceStatus {
+                state: Some(SourceState::Ok),
+                detail: None,
+            },
+        );
+        mark_not_read(&mut status, not_read.clone());
+        assert_eq!(status.sources["src-app"].state, Some(SourceState::Error));
+        assert_eq!(
+            status.sources["src-app"].detail.as_deref(),
+            Some(not_read[0].detail.as_str())
+        );
+        assert_eq!(
+            status.sources["src-containers"].state,
+            Some(SourceState::Error)
+        );
+        assert_eq!(
+            status.problems,
+            vec![
+                format!("not read: src-app: {}", not_read[0].detail),
+                format!("not read: src-containers: {}", not_read[1].detail),
+            ]
+        );
+        assert_eq!(status.not_read, not_read);
+        assert_eq!(Status::parse(&status.render()), Ok(status));
     }
 
     #[test]

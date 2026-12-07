@@ -102,6 +102,30 @@ pub struct LagStatus {
     pub incomplete: Option<String>,
 }
 
+/// Something Vector does not read now (#2101): a source it reported read errors for in the last
+/// pass, or a container the agent stopped reading because Docker cannot read its log. The
+/// `Not read` sensor counts them and names them in its comment; the source's state is `error`
+/// with the same text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotRead {
+    /// The source (its component id).
+    pub source: String,
+    /// The container, as `<name> (<id, 12 characters>)` or the id alone; `None` for the source as
+    /// a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// What Vector reported and what the agent does about it.
+    pub detail: String,
+}
+
+impl NotRead {
+    /// One line: `<source>: <detail>` (the detail names the container).
+    pub fn line(&self) -> String {
+        format!("{}: {}", self.source, self.detail)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
@@ -139,6 +163,10 @@ pub struct Status {
     /// `None` when it was read, or there is none yet. The probe shows it in `Configuration`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover: Option<String>,
+    /// What Vector does not read now (#2101), one entry per source or container; empty when it
+    /// reads everything it was given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_read: Vec<NotRead>,
     /// Why the helper could not do part of its pass.
     #[serde(default)]
     pub problems: Vec<String>,
