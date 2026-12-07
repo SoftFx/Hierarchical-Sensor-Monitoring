@@ -25,7 +25,9 @@
 //!    that does not come up with the new files is rolled back to the last good ones.
 //!
 //! Vector runs while the applied set has at least one file; a configuration with none stops and
-//! disables it. The data directory (read positions, container buffer) is never touched.
+//! disables it. Of the data directory only the read positions of a source that is gone are
+//! removed (#2102), once Vector runs without it ([`remove_stale_checkpoints`]); the container
+//! buffer and everything else in it are never touched.
 //!
 //! The algorithm is the same on every host (#2040, part W2): [`Applier`] reaches the host only
 //! through traits — [`Validator`] (`vector validate`), [`VectorService`] (start, stop, reload),
@@ -271,9 +273,33 @@ pub struct ApplyReport {
     /// effect (a source refused or never sent). The rest of the file is applied.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pruned: BTreeMap<String, Vec<String>>,
+    /// The checkpoint folders (`data/src-<id>`) removed after the apply: their sources are gone
+    /// ([`remove_stale_checkpoints`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints_removed: Vec<String>,
+    /// What could not be removed of them, and why. Not a failed apply: the folders are tried
+    /// again on the next apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoint_problems: Vec<String>,
 }
 
 impl ApplyReport {
+    /// One log line per checkpoint folder removed (the ones that could not be are problems).
+    pub fn checkpoint_notes(&self) -> Vec<String> {
+        self.checkpoints_removed
+            .iter()
+            .map(|name| {
+                format!("removed the read positions {name}: its source is no longer configured")
+            })
+            .collect()
+    }
+
+    /// Whether the apply is worth trying again after the retry period: not everything sent is
+    /// in effect, or a checkpoint folder of a source that is gone could not be removed.
+    pub fn retry_wanted(&self) -> bool {
+        !self.complete() || !self.checkpoint_problems.is_empty()
+    }
+
     /// Everything sent is in effect.
     pub fn complete(&self) -> bool {
         self.files
@@ -444,6 +470,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             vector: VectorOutcome::Unchanged,
             sources: sources_of(desired),
             pruned: BTreeMap::new(),
+            checkpoints_removed: Vec::new(),
+            checkpoint_problems: Vec::new(),
         };
         if let Err(reason) = desired.check() {
             report.vector = VectorOutcome::Failed { reason };
@@ -885,6 +913,25 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             } else {
                 VectorOutcome::Unchanged
             };
+
+        // Vector runs the set in effect (or nothing): the read positions of a source neither in
+        // effect nor sent go. A source sent but refused keeps them for when it is taken.
+        if matches!(
+            report.vector,
+            VectorOutcome::Unchanged
+                | VectorOutcome::Started
+                | VectorOutcome::Reloaded
+                | VectorOutcome::Restarted
+                | VectorOutcome::Stopped
+        ) {
+            let mut keep: BTreeSet<String> = report.sources.keys().cloned().collect();
+            keep.extend(source_ids(candidate.values()));
+            let (removed, problems) = remove_stale_checkpoints(&layout.data_dir(), &keep, |path| {
+                fs::remove_dir_all(path)
+            });
+            report.checkpoints_removed = removed;
+            report.checkpoint_problems = problems;
+        }
         Ok(())
     }
 
@@ -996,6 +1043,90 @@ fn mark_rolled_back(
     }
 }
 
+/// The prefix of the server's source ids (`src-<key>`): the only folders of the data directory
+/// [`remove_stale_checkpoints`] considers.
+pub const SOURCE_PREFIX: &str = "src-";
+
+/// The cursor a `journald` source keeps in its data subdirectory (Vector 0.63,
+/// `src/sources/journald.rs`).
+pub const JOURNAL_CURSOR_FILE: &str = "checkpoint.txt";
+
+/// The source ids of rendered Vector files.
+fn source_ids<'a>(texts: impl IntoIterator<Item = &'a String>) -> BTreeSet<String> {
+    texts
+        .into_iter()
+        .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+        .filter_map(|value| match value.get("sources") {
+            Some(Value::Object(sources)) => Some(sources.keys().cloned().collect::<Vec<_>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Remove the read positions of the sources that are gone (#2102): every folder of `data_dir`
+/// named `src-<id>` whose id is not in `keep`. A position Vector keeps for a source that is gone
+/// counts for the deletion rule as one more source reading the file, so a file read by a source
+/// whose id changed would never be deleted. Only real folders (no link, no junction); never one
+/// holding a journal cursor ([`JOURNAL_CURSOR_FILE`]: a journald source added back without it
+/// reads the whole journal again, and it holds no file position); nothing else of the data
+/// directory (`buffer`, the container sinks' disk buffers). `remove` removes one folder (the
+/// tests' seam). Returns the names removed and one problem per folder that could not be, sorted;
+/// an error never stops the others.
+pub fn remove_stale_checkpoints(
+    data_dir: &Path,
+    keep: &BTreeSet<String>,
+    mut remove: impl FnMut(&Path) -> std::io::Result<()>,
+) -> (Vec<String>, Vec<String>) {
+    let mut removed = Vec::new();
+    let mut problems = Vec::new();
+    let entries = match fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (removed, problems),
+        Err(error) => {
+            problems.push(format!(
+                "read positions of removed sources not cleaned: {}",
+                io_error("list", data_dir, error)
+            ));
+            return (removed, problems);
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => names.push(entry.file_name()),
+            Err(error) => problems.push(format!(
+                "read positions of removed sources not cleaned: {}",
+                io_error("list", data_dir, error)
+            )),
+        }
+    }
+    names.sort();
+    for name in names {
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(SOURCE_PREFIX) || keep.contains(name) {
+            continue;
+        }
+        let path = data_dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
+            _ => continue,
+        }
+        if fs::symlink_metadata(path.join(JOURNAL_CURSOR_FILE)).is_ok() {
+            continue;
+        }
+        match remove(&path) {
+            Ok(()) => removed.push(name.to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => problems.push(format!(
+                "read positions {name} of a removed source not removed: {}",
+                io_error("remove", &path, error)
+            )),
+        }
+    }
+    (removed, problems)
+}
+
 /// Source id -> file name, for every source a sent file's spec names (refused or not).
 fn sources_of(desired: &HostConfiguration) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -1031,6 +1162,112 @@ pub fn policies_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn data_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hsm-stale-checkpoints-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn folder(dir: &Path, name: &str, file: &str) {
+        fs::create_dir_all(dir.join(name)).unwrap();
+        fs::write(dir.join(name).join(file), b"x").unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// On every host (the Windows agent runs the same `Applier`): only `src-<id>` folders of
+    /// sources not kept, never a journal cursor, a file or another folder.
+    #[test]
+    fn only_the_folders_of_sources_that_are_gone_are_removed() {
+        let dir = data_dir("only");
+        folder(&dir, "src-kept", "checkpoints.json");
+        folder(&dir, "src-gone", "checkpoints.json");
+        fs::create_dir_all(dir.join("src-empty")).unwrap();
+        folder(&dir, "src-journal", JOURNAL_CURSOR_FILE);
+        folder(&dir, "buffer", "x");
+        folder(&dir, "app", "checkpoints.json");
+        fs::write(dir.join("src-file"), b"x").unwrap();
+        let keep = BTreeSet::from(["src-kept".to_string()]);
+
+        let (removed, problems) =
+            remove_stale_checkpoints(&dir, &keep, |path| fs::remove_dir_all(path));
+
+        assert_eq!(removed, vec!["src-empty", "src-gone"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            names(&dir),
+            vec!["app", "buffer", "src-file", "src-journal", "src-kept"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A folder that cannot be removed is a problem; the others still go, and the apply stands.
+    #[test]
+    fn a_folder_that_cannot_go_is_a_problem_and_the_others_still_go() {
+        let dir = data_dir("problem");
+        folder(&dir, "src-a", "checkpoints.json");
+        folder(&dir, "src-b", "checkpoints.json");
+
+        let (removed, problems) = remove_stale_checkpoints(&dir, &BTreeSet::new(), |path| {
+            if path.ends_with("src-a") {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "in use",
+                ))
+            } else {
+                fs::remove_dir_all(path)
+            }
+        });
+
+        assert_eq!(removed, vec!["src-b"]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("src-a") && problems[0].contains("in use"),
+            "{problems:?}"
+        );
+        assert_eq!(names(&dir), vec!["src-a"]);
+        let report = ApplyReport {
+            version: "v".into(),
+            files: BTreeMap::new(),
+            secrets: None,
+            vector: VectorOutcome::Unchanged,
+            sources: BTreeMap::new(),
+            pruned: BTreeMap::new(),
+            checkpoints_removed: removed,
+            checkpoint_problems: problems,
+        };
+        assert!(report.complete(), "a cleanup problem is no failed apply");
+        assert!(report.retry_wanted(), "but the folder is tried again");
+        let notes = report.checkpoint_notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("src-b"), "{notes:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_data_directory_is_nothing_to_clean() {
+        let dir = std::env::temp_dir().join(format!(
+            "hsm-stale-checkpoints-{}-missing",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            remove_stale_checkpoints(&dir, &BTreeSet::new(), |_| unreachable!()),
+            (Vec::new(), Vec::new())
+        );
+    }
 
     /// Real `vector validate` output (0.63) for a remap that read /etc/shadow and for VRL that
     /// quoted a literal: none of the quoted text survives.

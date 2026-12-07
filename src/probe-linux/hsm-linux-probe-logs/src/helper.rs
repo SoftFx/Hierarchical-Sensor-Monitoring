@@ -121,13 +121,15 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                     Some((last, last_policy, report, at)) => {
                         *last != configuration
                             || last_policy != policy
-                            || (!report.complete()
+                            || (report.retry_wanted()
                                 && mono.saturating_duration_since(*at)
                                     >= self.settings.retry_period)
                     }
                 };
                 if due {
                     let report = self.applier.apply(&configuration, policy);
+                    // Each read-position folder removed goes to the journal (#2102).
+                    self.notes.extend(report.checkpoint_notes());
                     self.applied = Some((configuration, policy.clone(), report, mono));
                 }
             }
@@ -146,6 +148,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                 complete: report.complete(),
                 problem: problem_of(report),
             });
+            status
+                .problems
+                .extend(report.checkpoint_problems.iter().cloned());
         }
         let policies: Vec<SourcePolicy> = self
             .applied

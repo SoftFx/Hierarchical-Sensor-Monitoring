@@ -1022,7 +1022,11 @@ fn checkpoints(host: &Host, names: &[&str]) {
     for name in names {
         let dir = host.applier.layout.data_dir().join(name);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("checkpoints.json"), br#"{"version":"1","checkpoints":[]}"#).unwrap();
+        fs::write(
+            dir.join("checkpoints.json"),
+            br#"{"version":"1","checkpoints":[]}"#,
+        )
+        .unwrap();
     }
 }
 

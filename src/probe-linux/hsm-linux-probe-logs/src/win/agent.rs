@@ -182,12 +182,14 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
                         Some((last, last_policy, report, at)) => {
                             *last != configuration
                                 || last_policy != policy
-                                || (!report.complete()
+                                || (report.retry_wanted()
                                     && mono.saturating_duration_since(*at) >= self.retry_period)
                         }
                     };
                     if due {
                         let report = self.applier.apply(&configuration, policy);
+                        // The agent logs each read-position folder removed (#2102).
+                        status.notes = report.checkpoint_notes();
                         self.applied = Some((configuration, policy.clone(), report, mono));
                     }
                 }
@@ -205,6 +207,9 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
                 complete: report.complete(),
                 problem: problem_of(report),
             });
+            status
+                .problems
+                .extend(report.checkpoint_problems.iter().cloned());
         }
         let policies: Vec<SourcePolicy> = self
             .applied

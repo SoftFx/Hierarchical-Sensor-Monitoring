@@ -129,6 +129,11 @@ pub struct Status {
     /// helper also writes them to its journal). Empty in a pass that deleted none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undelivered_deleted: Vec<String>,
+    /// What this pass did that the agent's log keeps, one line each: the read positions of a
+    /// source that is gone, removed (#2102). The Linux helper writes the same lines to its
+    /// journal. Empty in a pass that did none of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Why the host configuration the probe handed over is not taken this pass: it could not be
     /// read or was refused as a whole, or the local policy is not good (then nothing is applied).
     /// `None` when it was read, or there is none yet. The probe shows it in `Configuration`.
