@@ -26,8 +26,9 @@
 //!
 //! Vector runs while the applied set has at least one file; a configuration with none stops and
 //! disables it. Of the data directory only the read positions of a source that is gone are
-//! removed (#2102), once Vector runs without it ([`remove_stale_checkpoints`]); the container
-//! buffer and everything else in it are never touched.
+//! removed (#2102), once Vector runs without it ([`remove_stale_checkpoints`]): gone means neither
+//! in the files nor in the server's `knownSources` (a source switched off keeps them), and with no
+//! `knownSources` nothing is gone. The container buffer and everything else in it stay.
 //!
 //! The algorithm is the same on every host (#2040, part W2): [`Applier`] reaches the host only
 //! through traits — [`Validator`] (`vector validate`), [`VectorService`] (start, stop, reload),
@@ -273,8 +274,8 @@ pub struct ApplyReport {
     /// effect (a source refused or never sent). The rest of the file is applied.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pruned: BTreeMap<String, Vec<String>>,
-    /// The checkpoint folders (`data/src-<id>`) removed after the apply: their sources are gone
-    /// ([`remove_stale_checkpoints`]).
+    /// The checkpoint folders (`data/src-<id>`) removed after the apply: their sources are gone,
+    /// neither sent nor known ([`remove_stale_checkpoints`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoints_removed: Vec<String>,
     /// What could not be removed of them, and why. Not a failed apply: the folders are tried
@@ -915,17 +916,24 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             };
 
         // Vector runs the set in effect (or nothing): the read positions of a source neither in
-        // effect nor sent go. A source sent but refused keeps them for when it is taken.
-        if matches!(
-            report.vector,
-            VectorOutcome::Unchanged
-                | VectorOutcome::Started
-                | VectorOutcome::Reloaded
-                | VectorOutcome::Restarted
-                | VectorOutcome::Stopped
+        // effect, nor sent, nor known to the server go. A source sent but refused keeps them for
+        // when it is taken; one the product switched off or the server skips for now is in
+        // `knownSources` and keeps them for when it is back. A server that names no known sources
+        // (older than 0.18.3's, or the probe's own `none`) cannot say which are gone: nothing goes.
+        if let (Some(known), true) = (
+            &desired.known_sources,
+            matches!(
+                report.vector,
+                VectorOutcome::Unchanged
+                    | VectorOutcome::Started
+                    | VectorOutcome::Reloaded
+                    | VectorOutcome::Restarted
+                    | VectorOutcome::Stopped
+            ),
         ) {
             let mut keep: BTreeSet<String> = report.sources.keys().cloned().collect();
             keep.extend(source_ids(candidate.values()));
+            keep.extend(known.iter().cloned());
             let (removed, problems) = remove_stale_checkpoints(&layout.data_dir(), &keep, |path| {
                 fs::remove_dir_all(path)
             });

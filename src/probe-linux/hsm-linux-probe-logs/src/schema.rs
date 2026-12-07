@@ -515,7 +515,7 @@ pub fn check_vrl(what: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_id(what: &str, id: &str) -> Result<(), String> {
+pub(crate) fn check_id(what: &str, id: &str) -> Result<(), String> {
     if !id_pattern().is_match(id) {
         return Err(format!(
             "{what} '{id}' is not 1-64 of lower-case letters, digits, '_' and '-'"

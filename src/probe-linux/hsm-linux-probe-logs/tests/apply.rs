@@ -318,7 +318,11 @@ fn configuration(version: &str, files: Vec<ConfigFile>) -> HostConfiguration {
 }
 
 /// The same, with the component ids of the sources the product keeps but the host does not run.
-fn configuration_knowing(version: &str, files: Vec<ConfigFile>, known: &[&str]) -> HostConfiguration {
+fn configuration_knowing(
+    version: &str,
+    files: Vec<ConfigFile>,
+    known: &[&str],
+) -> HostConfiguration {
     HostConfiguration {
         known_sources: Some(known.iter().map(|id| id.to_string()).collect()),
         ..configuration(version, files)
@@ -1200,7 +1204,11 @@ fn a_switched_off_source_keeps_its_checkpoints_and_reads_on_when_back() {
         .data_dir()
         .join("src-b")
         .join("checkpoints.json");
-    fs::write(&position, br#"{"version":"1","checkpoints":[{"pos":4096}]}"#).unwrap();
+    fs::write(
+        &position,
+        br#"{"version":"1","checkpoints":[{"pos":4096}]}"#,
+    )
+    .unwrap();
 
     let off = host.apply(&configuration_knowing(
         "v2",

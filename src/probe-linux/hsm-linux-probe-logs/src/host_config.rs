@@ -11,7 +11,12 @@
 //!   `deleteOutsideRoot` of each `file` source are part of it. The envelope is the same for a
 //!   Windows agent (#2040, part W2); only the specs differ, and `crate::schema` reads them by the
 //!   host's platform;
-//! * `secrets` — the log store's write logins, for Vector's `file` secret backend.
+//! * `secrets` — the log store's write logins, for Vector's `file` secret backend;
+//! * `knownSources` (#2102, server and agent 0.18.3+) — the component ids of the product's sources
+//!   this host does not run now (switched off, switched off from the product type, skipped by the
+//!   server for a reason that may pass). They keep their read positions: the applier removes the
+//!   checkpoint folder only of a source neither in the files nor here. Absent (an older server, or
+//!   the probe's own `none`) means nothing is removed.
 //!
 //! It holds credentials, so the helper reads it only from a regular file that nobody but its owner
 //! can read, owned by root or by the probe's user (`read_from`). What it may ask for is bounded by
@@ -29,6 +34,8 @@ use serde_json::Value;
 pub const BASE_FILE: &str = "00-base.json";
 /// The largest host configuration the helper reads.
 pub const MAX_BYTES: u64 = 16 << 20;
+/// The most known sources a configuration may name (the server's `MaxKnownSources`).
+pub const MAX_KNOWN_SOURCES: usize = 1024;
 
 /// What the deletion rule needs of one `file` source, from its spec.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +86,10 @@ pub struct HostConfiguration {
     pub files: Vec<ConfigFile>,
     #[serde(default)]
     pub secrets: Secrets,
+    /// The component ids of the sources the host keeps the read positions of without running them.
+    /// `None` when the server does not say: then no read positions are removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_sources: Option<BTreeSet<String>>,
 }
 
 impl HostConfiguration {
@@ -144,6 +155,14 @@ impl HostConfiguration {
                 return Err(format!(
                     "secret '{key}': the value must be 1-1024 printable ASCII characters without '\"', '\\' or SECRET["
                 ));
+            }
+        }
+        if let Some(known) = &self.known_sources {
+            if known.len() > MAX_KNOWN_SOURCES {
+                return Err(format!("more than {MAX_KNOWN_SOURCES} known sources"));
+            }
+            for id in known {
+                crate::schema::check_id("known source", id)?;
             }
         }
         Ok(())
@@ -238,7 +257,10 @@ mod tests {
     /// `None`, which removes nothing; an empty list is `Some`, which lets the gone ones go.
     #[test]
     fn known_sources_are_component_ids_and_absent_is_not_empty() {
-        assert_eq!(HostConfiguration::parse(SAMPLE).unwrap().known_sources, None);
+        assert_eq!(
+            HostConfiguration::parse(SAMPLE).unwrap().known_sources,
+            None
+        );
         let with = |list: &str| {
             SAMPLE.replacen(
                 "\"version\": \"rules-7\",",
