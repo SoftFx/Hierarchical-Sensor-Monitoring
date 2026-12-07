@@ -182,7 +182,11 @@ No page yet (step 8; its backend seams are in place, #2043). Changes are in the 
 
 ## Tests
 
-See `tests.md`.
+See `tests.md`; the manual scenarios on a Linux host are in `manual-testing.md`.
+
+## Operations
+
+The administrator's troubleshooting reference (where each operator detail lives, the `--explain` reasons, the source states, measuring sizes) is `troubleshooting.md`; the user guide for people is `wiki-git/Product-Logs.md`.
 
 ## Known Issues / Limitations
 

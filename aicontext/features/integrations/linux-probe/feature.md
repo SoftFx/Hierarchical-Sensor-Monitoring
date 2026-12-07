@@ -686,7 +686,7 @@ Modules:
   `nsenter -m` into the unit's). Tests: `tests/explain.rs` (the host tree unchanged by inode, size,
   mode, mtime, ctime and bytes; a pass afterwards deletes exactly what it said; the binary as root),
   unit tests of the lines in `explain.rs`.
-- `status` — `/run/hsm-linux-probe-logs/status.json` every 30 s: Vector running (active + metrics
+- `status` — `/run/hsm-linux-probe-logs/status.json` (`root:hsm-probe` 0640: the unit's `Group=hsm-probe` and `UMask=0027`) every 30 s: Vector running (active + metrics
   answer), errors (component errors + `vector_http_client_errors_total` + responses ≥ 400; retries
   are not component errors), discarded events (every `component_discarded_events_total` but that
   of the base file's metric filter `hsm_metric_series`, `metrics::METRIC_FILTER_ID`, which drops

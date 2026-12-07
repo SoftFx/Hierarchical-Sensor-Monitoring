@@ -1,7 +1,7 @@
 # Manual testing: Product logs on a Linux host
 
 > Owner: server | Last reviewed: 2026-12-07 | Canonical: yes
-> Scope: step-by-step scenarios a tester runs by hand against a real server, a bundled store and a Linux agent: the delivery-bound retention (ADR-0026 point 12, amendments 2026-12-07), the hidden-name rule, masking, the containers-without-log-limit sensor, and source ids kept by a PUT without ids with the read positions of a removed source removed and those of a switched-off one kept (#2102). The automated tests are in `tests.md`; the user guide is `wiki-git/Product-Logs.md`.
+> Scope: step-by-step scenarios a tester runs by hand against a real server, a bundled store and a Linux agent. They cover: the delivery-bound retention (ADR-0026 point 12, amendments 2026-12-07); the hidden-name rule; masking; the containers-without-log-limit sensor; and source ids (#2102): a PUT without ids keeps them, a removed source loses its read positions, a switched-off one keeps them. The automated tests are in `tests.md`; the user guide is `wiki-git/Product-Logs.md`; the operator reference (`--explain` reasons, source states) is `troubleshooting.md`.
 
 ---
 
@@ -13,7 +13,7 @@ Do this once. Every scenario starts from here.
 
 1. In `.env`: `COMPOSE_PROFILES=product-logs`, `HSM_LOGS_MODE=bundled`, `HSM_LOGS_SHORT_RETENTION=60d`.
 2. In `Config/appsettings.json`: `"LogStore": { "Mode": "Bundled", "Bundled": { "Classes": "short", "Tenants": "0:0", "PublicUrl": "" } }`.
-3. `docker compose up -d`. Expected: containers `hsm-logs-short`, `hsm-server` and Caddy run; `Log store/short/Available` in the server's own product is true within about 2 minutes (first sample a minute after the start, then every 5 minutes).
+3. `docker compose up -d`. Expected: the containers `hsm-logs-short`, `hsm-server` and Caddy run. Within about 2 minutes, `Log store/short/Available` in the server's own product is true. (The first sample is taken a minute after the start, then every 5 minutes.)
 4. Create a root product `LogsTest` and a product type `logs-test` (`POST /api/v1/logProductTypes`, `{"name": "logs-test"}`). Give the product the type (`PUT /api/v1/products/<id>/logs/type`, `{"productType": "logs-test"}`).
 5. Create an access key for the product. Grant it `canSendLogs`: `GET /api/v1/products/<id>/accessKeys/<keyId>`, then `PATCH` the same URL with `{"permissions": [<its permissions>, "canSendLogs"]}`.
 
@@ -26,7 +26,7 @@ PRODUCT=<product id>
 api() { curl -sk -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' "$@"; }
 ```
 
-**Linux test machine** (a throwaway VM; Linux agent 0.18.2 or later, connected to `LogsTest` with that key):
+**Linux test machine** (a throwaway VM; Linux agent 0.18.3 or later, connected to `LogsTest` with that key):
 
 1. In `/etc/hsm-linux-probe/config.json`, top level: `"productLogs": {"enabled": true}`; `sudo systemctl restart hsm-linux-probe`.
 2. In `/etc/hsm-linux-probe/logs-policy.json`: `"sinkHosts": ["hsm.example.test"]`, the rest as seeded (`readRoots` and `deletionRoots` `["/var/log/hsm"]`, `minRetentionSecs` 3600, `deleteUndelivered` true).
@@ -98,7 +98,7 @@ status()  { sudo cat /run/hsm-linux-probe-logs/status.json; }
 > - The server sends the class retention to every agent of every product as `retentionSecs` 86400, not only to the test machine.
 > - While the store is stopped, any host with `deleteUndelivered: true` then deletes its undelivered files older than a day.
 
-**Setup.** A short retention on the test install: `HSM_LOGS_SHORT_RETENTION=1d` in `.env` (one day is the server's floor; below it folder sources are skipped), then `docker compose up -d`. Wait until `Configuration` shows a new version `applied`. Check: `sudo hsm-linux-probe-logs --explain | grep '^source src-root'` shows `retentionSecs 86400 (server 86400, …)`.
+**Setup.** Give the test install a short retention: `HSM_LOGS_SHORT_RETENTION=1d` in `.env`, then `docker compose up -d`. One day is the server's floor: below it, folder sources are skipped. Wait until `Configuration` shows a new version `applied`. Check: `sudo hsm-linux-probe-logs --explain | grep '^source src-root'` shows `retentionSecs 86400 (server 86400, …)`.
 
 **Steps.**
 
@@ -294,7 +294,7 @@ There is no safe way to cause a survey doubt by hand: the helper runs as root an
 
 ## (h) Containers without a log size limit
 
-**Setup.** A Linux test machine with Docker, where the agent has Docker access (`/etc/systemd/system/hsm-linux-probe.service.d/docker.conf` exists; otherwise `sudo /usr/lib/hsm-linux-probe/docker-access.sh install && sudo systemctl daemon-reload && sudo systemctl restart hsm-linux-probe`). Check the daemon's default: `cat /etc/docker/daemon.json`. If `log-opts` sets `max-size`, new `json-file` containers have a limit and step 2 shows no change.
+**Setup.** A Linux test machine with Docker, where the agent has Docker access. The agent has it when `/etc/systemd/system/hsm-linux-probe.service.d/docker.conf` exists; otherwise run `sudo /usr/lib/hsm-linux-probe/docker-access.sh install && sudo systemctl daemon-reload && sudo systemctl restart hsm-linux-probe`. Check the daemon's default: `cat /etc/docker/daemon.json`. If `log-opts` sets `max-size`, new `json-file` containers have a limit, and step 2 shows no change.
 
 **Steps.**
 

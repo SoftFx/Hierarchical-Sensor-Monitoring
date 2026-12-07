@@ -1,0 +1,123 @@
+# Product logs: the operator's troubleshooting reference
+
+> Owner: server | Last reviewed: 2026-12-07 | Canonical: yes
+> Scope: the technical detail an administrator's question about product logs needs and the user guide (`wiki-git/Product-Logs.md`, for people) leaves out: where each operator detail is documented, the `--explain` verdicts and `KEEP` reasons, the source states, the log lines the hosts write, the container that resends one line (#2101), and measuring log sizes in the store. Behaviour and invariants stay in the feature docs this file points to; nothing here is a second copy of them.
+
+---
+
+## Where each operator detail lives
+
+| Detail | Canonical place |
+|---|---|
+| Store modes (`Off`, `Bundled`, `Existing`), the `Existing` settings in full, write and read logins, name field, stream fields per tenant, retention | `aicontext/features/server/log-store/feature.md` |
+| The bundled store's `.env` knobs, Caddy routes, login files | `aicontext/architecture/docker.md` ("Product logs") |
+| API paths and payloads, MCP tools, revisions and 409s | `feature.md` ("API / Public Contracts"); the page's own reads, the Store, Hosts and Deletion tabs in `aicontext/features/server/log-administration/feature.md` |
+| Fields every line carries (`product`, `product_type`, `host`, `application`, `log`), reserved fields, rule kinds, regex limits, source checks (Windows paths, masks, containers, journal units) | `feature.md` ("Invariants") |
+| Source ids kept by a write without ids; read positions of a removed or switched-off source (`knownSources`) | `feature.md` (Invariants, "The host configuration"); the agent side in `aicontext/features/integrations/linux-probe/feature.md` ("Read positions of a source that is gone") |
+| A folder source's `deleteUploaded` | Sent to the host as `deleteOutsideRoot` (`HostConfigurationComposer`); its meaning in the Linux agent's `deletion` module |
+| The local policy file: every key, defaults, file ownership, what the drop-ins bind | Linux: `linux-probe/feature.md` ("The local policy"); Windows: `aicontext/features/agent/feature.md` ("`%ProgramData%\HSM\logs-policy.json`") |
+| Accounts and ACLs: `hsm-vector`, `hsm-vector-validate`, Vector's view of the host; `NT SERVICE\HsmVector` and the zone DACLs | `linux-probe/feature.md` (`hsm-vector.service`, third review); `agent/feature.md` ("Vector's account and the folders' security") |
+| Limits: 4 MiB per line, at most 100 `Sources/<id>` sensors per host, a host configuration fetch of at most 4 MiB, 256 KiB of rule transforms, 1 024 known sources, regex budget | `feature.md`; `linux-probe/feature.md` ("Fetch and handover", "Memory budget") |
+| Delivery-bound retention and the hidden-name rule, with its remedy | ADR-0026 point 12; `linux-probe/feature.md` (`deletion`); glossary |
+| `status.json` keys | `linux-probe/feature.md` (`status`) |
+| Host sensors `Product logs/*` (types, alerts, TTL) | `linux-probe/feature.md` ("Probe side"); `agent/feature.md` ("Sensors"); golden `tests/contracts/product-logs/sensors.json` |
+| Stream sensors `.logs/<application>/<log>/*` | `aicontext/features/server/log-sensors/feature.md` |
+| Store sensors `Log store/<class>/*` | `log-store/feature.md` |
+| `.probe/Docker/Containers without log size limit` | `linux-probe/feature.md`; `aicontext/architecture/docker.md` |
+| HSM's own log retention `Logs:RetentionDays` | `aicontext/architecture/logging.md`; `feature.md` ("HSM's own server log") |
+| Disk per GiB of raw lines (40–90 MB) | ADR-0026 ("Disk") |
+
+---
+
+## `hsm-linux-probe-logs --explain` (Linux)
+
+Read-only (`linux-probe/feature.md`, `explain`). It prints the policy, the configuration version, each file source, and one line per file:
+
+```
+file <source> <path>: size <bytes>, unchanged for <N> s, links 1, checksum <c>, read position <source> at <p>: <verdict>
+```
+
+The verdict is `DELETE` (delivered and quiet), `DELETE UNDELIVERED: … why` (past its retention), or `KEEP <reason>: <hint>` (`Kept` in `rule.rs`, printed as Debug). For an undelivered reason the hint says when the file goes ("deleted once unchanged for longer than its retention of R s, in about N s"), or "deleteUndelivered is false: kept for good".
+
+The common `KEEP` reasons:
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `ChangedRecently` | Delivered, but changed within the quiet period. The hint says "goes in about N s". | Wait. |
+| `OpenForWriting` | A process holds it open for writing. | Normal for the current log file. It goes after the writer closes it. |
+| `NotFullyRead { position, size }` | The store has not acknowledged all of it. | Check the store and `Errors`. It goes after its retention. |
+| `NoReadPosition` | Vector has no read position for it: nothing is acknowledged. | As above. |
+| `ReadInSeveralSources` | Its first line has read positions in more than one source: two sources read it, or (before Linux agent 0.18.3) the read positions of a source whose id changed were left behind (#2102). | Let one source read it. Since 0.18.3 the agent removes the read positions of a source deleted from the configuration at the next apply (or helper start); a source only switched off keeps them. Otherwise it goes after its retention. |
+| `RepeatedFirstLine` | Another file starts with the same line; Vector reads only one of them. | Start files with a unique line. |
+| `LineTooLong` | A line of 4 MiB or more, which Vector discards. | It goes after its retention. |
+| `HiddenNameReadByOtherSource { source }` | Another source would read every free hidden name `.<name>.hsm-deleting[-n]` but not the file itself. | On that other source, add to its exclude a mask ending in `*.hsm-deleting*` for the file's folder, written relative to that source's own folder: for a source of `/var/log/hsm/myapp` and a file in `/var/log/hsm/myapp/main`, `main/*.hsm-deleting*`; for the conventional root, `myapp/main/*.hsm-deleting*`. `*.hsm-deleting*` alone fits only a file in the source's own folder. Write it without a leading dot (HSM refuses a part that starts with `.` and has a wildcard; `*` matches the dot anyway). Or narrow its include (end it in `*.log`, not `*`), which also stops reading what the narrowed include drops. |
+| `OutsideRoot` | Not below a `deletionRoots` entry, or outside the conventional root without `deleteUploaded`. | Fix the policy or the source. |
+| `HardLinked` | The file has more than one name. | Never deleted. |
+| `SurveyIncomplete` | The survey could not see every file; a `survey doubt:` line says what. | Nothing is deleted in such a pass. Fix the doubt. |
+
+The other reasons (`NoPolicy`, `DeletionBlocked`, `LineLimitMismatch`, `NoFingerprint`, `Compressed`, `ChangedDuringDelete`, the Windows-only `ReadOnly`, `DeletionUnsupported`, `FinalPathOutsideRoot`, and `Error`) are documented on the enum in `src/probe-linux/hsm-linux-probe-logs/src/rule.rs`.
+
+`--explain` sees the host's mount view. To see what the helper's unit sees:
+
+```bash
+sudo nsenter -t "$(systemctl show -p MainPID --value hsm-linux-probe-logs)" -m hsm-linux-probe-logs --explain
+```
+
+The Windows agent has no `--explain`: its log and its sensors only.
+
+## Source states
+
+The sensor `Product logs/Sources/<source>` (both agents; `SourceState` in `status.rs`, the sensor table in `sensors.rs`) shows one of:
+
+| State | Meaning |
+|---|---|
+| `ok` | Applied; its files are read and deleted by the rule. |
+| `repeated first line` | Some of its files start with the same line; Vector reads only one of them. |
+| `deletion off` | The agent cannot tell its delivered files (or cannot delete at all). Its files go only after their retention, or never. The comment says why (for the hidden-name case, which source and the remedy above). |
+| `line too long` | A file has a line over the limit, which Vector discarded. The file goes after its retention. |
+| `undelivered deleted` | The last deletion pass deleted an undelivered file. Until the next pass. |
+| `not applied` | The server's configuration for it was refused; the last good one runs. |
+| `error` | The agent could not look at its files. |
+
+## What the hosts write to their logs
+
+- An undelivered file deleted: Linux, one journal line of `hsm-linux-probe-logs` per file, `deleted undelivered <path> of source '<source>' (<size> bytes, unchanged for <N> s, retention <R> s): <why>`; Windows, the agent's log at Error, `product logs: deleted undelivered …`. The same text is the comment of `Product logs/Undelivered files deleted`.
+- Read positions removed: `removed the read positions src-<id>: its source is no longer configured`.
+- The helper's journal: `journalctl -u hsm-linux-probe-logs`.
+
+## A container that resends one line (#2101)
+
+A container whose `json-file` log is damaged can make Vector's `docker_logs` loop: it ships the same error line about 66 times a second, without end. Signs: `Product logs/Errors` far above normal, and the container's `.logs/<container>/…/Lines` very high with one distinct message (the last query below finds it). The source state stays `ok`. Remedy: add the container to `excludeNames` of the containers source until its log is repaired.
+
+## Measuring log sizes in the store
+
+The user guide gives the per-application and per-product queries for the last day. More LogsQL, run in vmui (bundled: `https://<HSM address>/logs/<class>/select/vmui/`, behind HSM's sign-in):
+
+Per hour, per application and log, last week:
+
+```
+_time:7d {product="MyProduct"} | stats by (_time:1h, application, log) count() lines, sum_len(_msg) bytes
+```
+
+Per host:
+
+```
+_time:1d {product="MyProduct"} | stats by (host) count() lines, sum_len(_msg) bytes
+```
+
+One message repeated many times (a loop such as #2101):
+
+```
+_time:1h {product="MyProduct"} | stats by (application, log, _msg) count() hits | sort by (hits desc) | limit 5
+```
+
+`sum_len(_msg)` counts message bytes before compression. The disk the store uses is in its own `/metrics`. In the bundled store, read it from inside the compose network:
+
+```bash
+docker compose exec app wget -qO- http://logs-short:9428/logs/short/metrics \
+  | grep -E '^vl_(data_size_bytes|rows_ingested_total|bytes_ingested_total)'
+```
+
+- `vl_data_size_bytes{type="storage"}` and `{type="indexdb"}`: what the data takes on disk. HSM shows their sum as `Log store/<class>/Stored`.
+- `vl_rows_ingested_total`: lines taken in since the store started.
+- `vl_bytes_ingested_total`: bytes taken in since the store started. HSM does not read this one; check that the VictoriaLogs version has it.
