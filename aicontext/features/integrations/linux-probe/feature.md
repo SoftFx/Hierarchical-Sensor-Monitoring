@@ -593,8 +593,21 @@ Modules:
   (`fsync` of `.` opened from the folder's checked descriptor) before the entry leaves the journal,
   so a power loss cannot leave a hidden file the journal forgot; a sync that fails keeps the entry,
   and a later pass that finds the hidden name gone drops it once the folder syncs. Then
-  `renameat2(RENAME_NOREPLACE)` to `.<name>.hsm-deleting[-n]` (a name no source
-  pattern matches), re-scan writers, compare dev/inode/size/mtime and ctime (the survey's ctime before the rename,
+  `renameat2(RENAME_NOREPLACE)` to `.<name>.hsm-deleting[-n]`, n = 1..7 when taken: a free name
+  no source pattern matches (as a glob walk or as a whole path) first; when there is none — a
+  pattern whose last part is a bare `*`, such as the conventional root's `/var/log/hsm/*/*/*`,
+  matches all of them — the first free one all the same (ADR-0026 point 12, owner decision
+  2026-12-07: Vector knows a file by its fingerprint, not its name, so it does not read the renamed
+  file again; `tests/vector_host.rs` `a_delivered_file_renamed_to_its_hidden_name_is_not_read_again`
+  pins it on the bundled Vector). Vector keeps read positions per source, so a name is used only
+  when every source that would read it (an include matched as Vector walks a glob, one component
+  per `*`, and no exclude: `Guard::reads`, as `reading_sources`) also reads the original path;
+  the looser match (`*` across `/`) only orders the preference for a pattern-free name. When
+  another source would read every free one, the file is kept as
+  `HiddenNameReadByOtherSource { source }` and its source shows `deletion off` naming that source
+  and the exclude that lets the file go, `<folder>/.*.hsm-deleting*` (an exclude is matched
+  against the whole path; `--explain` prints the same). Only when all eight names are taken is
+  the file kept, as `Kept::Error`. Then re-scan writers, compare dev/inode/size/mtime and ctime (the survey's ctime before the rename,
   the rename's own ctime after it; ctime catches a same-length rewrite with mtime restored and is
   never an age), unlink or rename back. Outside `/var/log/hsm` only with `deleteOutsideRoot` and a
   policy root. Symlinks, hard
@@ -607,6 +620,32 @@ Modules:
   swapped in is never waited on), requires a regular file with the device and inode it looked at
   (otherwise a doubt), and reads the fingerprint and the end of the unread complete lines from that
   one descriptor.
+- `explain` — `hsm-linux-probe-logs --explain` (#2034, field test 2026-12-07; since 0.18.1), read-only diagnosis
+  of why a file stays: most `Kept` reasons reach neither `status.json` nor the journal. It takes
+  the service's `--policy`/`--host-configuration`/`--state-dir`/`--vector` and defaults, reads the
+  policy, the host configuration (its `policies_of`, as a helper that applied it), the
+  configuration in effect (`apply::topology_in` of `<state>/config`) and the survey, and calls
+  `Deleter::explain`, which shares the pass's own steps — `Deleter::decide` (survey doubts, the
+  rule, the long-line check, the writer scan) and `Deleter::prepare` (deletion root, folder opened
+  beneath it, the file still the surveyed one) plus the hidden name a pass would pick
+  (`chosen_hidden_name`, the order `hide` tries; a line notes when that name matches a pattern) — and stops before
+  the journal and the rename; a pass is `decide`, then per file `prepare` + journal + rename, so the
+  two cannot drift. The journal is loaded, never put back or written: `recover`'s own `put_back`
+  runs with a rename that only looks (`dry_rename`, `AlreadyExists` when the target exists) and no
+  folder sync, and when it would move any entry, the next pass deletes nothing, as `run` does —
+  each file line reads `KEEP in the next pass …; the pass after it: <verdict>` and the summary counts
+  0 deleted (Codex review). Only with `--policy`/`--host-configuration`/`--state-dir`/`--vector`:
+  combined with `--write-unit-drop-ins`, `--prepare-view` or `--clear-view`, which are dispatched
+  first and change the host, it is refused with exit 2. Prints the policy values, the
+  configuration version, each source (patterns, checkpoint folder, server retention and line limit
+  against the configuration's, deletion blockers), server retentions no source has, the journal
+  entries, survey and deletion doubts, the sources whose checkpoints were read, one line per file
+  (source, path, size, seconds unchanged, links, checksum, every read position, then `DELETE`,
+  `DELETE UNDELIVERED: …why` or `KEEP <Kept as Debug>: hint` with when it would go) and a summary;
+  exit 0, stdout. Root like the service; outside the unit it sees the host's mount view (README:
+  `nsenter -m` into the unit's). Tests: `tests/explain.rs` (the host tree unchanged by inode, size,
+  mode, mtime, ctime and bytes; a pass afterwards deletes exactly what it said; the binary as root),
+  unit tests of the lines in `explain.rs`.
 - `status` — `/run/hsm-linux-probe-logs/status.json` every 30 s: Vector running (active + metrics
   answer), errors (component errors + `vector_http_client_errors_total` + responses ≥ 400; retries
   are not component errors), discarded events (every `component_discarded_events_total` but that

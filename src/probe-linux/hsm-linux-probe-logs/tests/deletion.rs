@@ -325,7 +325,9 @@ impl Holder {
             .unwrap();
         let fd = PathBuf::from(format!("/proc/{}/fd/3", child.id()));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while fs::metadata(&fd).is_err() {
+        // Between fork and exec the child still has the test process's descriptors, so fd 3 can
+        // exist before the shell opens the file: wait for it to name the file.
+        while fs::read_link(&fd).ok().as_deref() != Some(path) {
             assert!(
                 Instant::now() < deadline,
                 "the holder did not open the file"
@@ -695,6 +697,159 @@ fn links_are_never_deleted() {
     assert_eq!(kept(&report, &link), None, "{report:#?}");
     assert_eq!(kept(&report, &hard), Some(Kept::HardLinked));
     assert!(target.exists() && hard.exists());
+}
+
+/// Field test 2026-12-07 (agent 0.18.0): a source whose last pattern part is a bare `*`
+/// (`/var/log/hsm/*/*/*`) matches every name in its folders, the hidden names of the delete too.
+/// Owner decision 2026-12-07 (ADR-0026 point 12): the delete then uses `.<name>.hsm-deleting`
+/// all the same — Vector knows a file by its fingerprint, so the renamed file is not read again
+/// (`tests/vector_host.rs` pins that on the bundled Vector). Only when all eight hidden names are
+/// taken is the file kept, as an error.
+#[test]
+fn a_pattern_that_matches_every_hidden_name_still_deletes_the_file() {
+    let mut host = Host::any_user();
+    host.config["sources"]["app"]["include"] = json!([format!("{}/*/*", host.root.display())]);
+    let file = host.file(&host.app("static.log"), b"static\nlines\n", 2 * DAY);
+    host.delivered(&file);
+    let report = host.run();
+    assert!(deleted(&report, &file), "{report:#?}");
+    assert!(!file.exists());
+    let left: Vec<_> = fs::read_dir(host.root.join("app")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(host.journal_entries().is_empty());
+    let states = hsm_linux_probe_logs::report::source_states(
+        None,
+        &host.sources(),
+        &host.policies,
+        &Survey::default(),
+        Some(&report),
+    );
+    assert_ne!(
+        states["app"].state,
+        Some(hsm_linux_probe_logs::status::SourceState::DeletionOff),
+        "{:?}",
+        states["app"]
+    );
+
+    // Every hidden name taken: the file is kept, as an error, and no other file is replaced.
+    let full = host.file(&host.app("full.log"), b"full\n", 2 * DAY);
+    host.delivered(&full);
+    let mut taken = vec![".full.log.hsm-deleting".to_string()];
+    taken.extend((1..8).map(|n| format!(".full.log.hsm-deleting-{n}")));
+    for name in &taken {
+        fs::write(host.app(name), name.as_bytes()).unwrap();
+    }
+    let report = host.run();
+    match kept(&report, &full) {
+        Some(Kept::Error { message }) => {
+            assert!(message.contains("every hidden name"), "{message}")
+        }
+        other => panic!("{other:?}: {report:#?}"),
+    }
+    assert!(full.exists());
+    for name in &taken {
+        assert_eq!(fs::read(host.app(name)).unwrap(), name.as_bytes());
+    }
+    assert!(host.journal_entries().is_empty());
+}
+
+/// The fingerprint keeps a renamed file from being read again only within a source: Vector keeps
+/// read positions per source. Source `app` reads `app/static.log`; source `b` reads every name in
+/// `app/` but excludes that file. A hidden name `b` finds would let it ship what its exclude
+/// leaves out, should the hidden file stay (a crash between the rename and the unlink): such a
+/// name is never used. With no other, the file is kept, and the reason names `b`.
+#[test]
+fn a_hidden_name_another_source_reads_is_never_used() {
+    let mut host = Host::any_user();
+    let app = host.root.join("app");
+    host.config["sources"]["b"] = json!({
+        "type": "file",
+        "include": [format!("{}/*", app.display())],
+        "exclude": [format!("{}/static.log", app.display())],
+        "max_line_bytes": LIMIT
+    });
+    host.config["transforms"]["route_app"]["inputs"] = json!(["app", "b"]);
+    host.policies.push(SourcePolicy {
+        id: "b".into(),
+        ..host.policies[0].clone()
+    });
+    let file = host.file(&host.app("static.log"), b"static\nlines\n", 2 * DAY);
+    host.delivered(&file);
+    let report = host.run();
+    let why = format!("{:?}", kept(&report, &file));
+    assert!(
+        why.contains("HiddenNameReadByOtherSource") && why.contains("\"b\""),
+        "{why}: {report:#?}"
+    );
+    assert!(file.exists() && !deleted(&report, &file));
+    let left: Vec<_> = fs::read_dir(&app)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("static.log")]);
+    assert!(host.journal_entries().is_empty());
+    let states = hsm_linux_probe_logs::report::source_states(
+        None,
+        &host.sources(),
+        &host.policies,
+        &Survey::default(),
+        Some(&report),
+    );
+    let state = &states["app"];
+    assert_eq!(
+        state.state,
+        Some(hsm_linux_probe_logs::status::SourceState::DeletionOff),
+        "{state:?}"
+    );
+    let detail = state.detail.as_deref().unwrap_or_default();
+    assert!(
+        detail.contains(&file.display().to_string()) && detail.contains("'b'"),
+        "{detail}"
+    );
+    // The remedy the detail prints works as printed: an exclude is matched against the whole
+    // path, so it names the folder. With it in b's exclude, the file goes.
+    let exclude = detail
+        .split("exclude '")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .unwrap_or_else(|| panic!("no exclude in: {detail}"))
+        .to_string();
+    assert_eq!(exclude, format!("{}/.*.hsm-deleting*", app.display()));
+    host.config["sources"]["b"]["exclude"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(exclude));
+    let report = host.run();
+    assert!(deleted(&report, &file), "{report:#?}");
+    assert!(!file.exists());
+    assert!(host.journal_entries().is_empty());
+}
+
+/// A source that would find a hidden name only if `*` crossed `/` does not read it: Vector walks
+/// a glob one component at a time. The conventional `<root>/*/*` next to a source of `<root>/*`
+/// (files directly in the root) leaves the files below to the first: they are deleted.
+#[test]
+fn a_source_that_finds_a_hidden_name_only_across_folders_does_not_stop_the_delete() {
+    let mut host = Host::any_user();
+    host.config["sources"]["app"]["include"] = json!([format!("{}/*/*", host.root.display())]);
+    host.config["sources"]["b"] = json!({
+        "type": "file",
+        "include": [format!("{}/*", host.root.display())],
+        "max_line_bytes": LIMIT
+    });
+    host.config["transforms"]["route_app"]["inputs"] = json!(["app", "b"]);
+    host.policies.push(SourcePolicy {
+        id: "b".into(),
+        ..host.policies[0].clone()
+    });
+    let file = host.file(&host.app("static.log"), b"static\nlines\n", 2 * DAY);
+    host.delivered(&file);
+    let report = host.run();
+    assert!(deleted(&report, &file), "{report:#?}");
+    assert!(!file.exists());
+    let left: Vec<_> = fs::read_dir(host.root.join("app")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(host.journal_entries().is_empty());
 }
 
 #[test]

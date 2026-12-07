@@ -187,6 +187,26 @@ struct Receiver {
 
 impl Receiver {
     fn start(dir: &Path) -> Receiver {
+        Receiver::start_with(
+            dir,
+            json!({"type": "blackhole", "inputs": ["receiver"], "print_interval_secs": 0}),
+        )
+    }
+
+    /// A receiver that writes every event it gets to `path`, one JSON line each.
+    fn start_to_file(dir: &Path, path: &Path) -> Receiver {
+        Receiver::start_with(
+            dir,
+            json!({
+                "type": "file",
+                "inputs": ["receiver"],
+                "path": path,
+                "encoding": {"codec": "json"}
+            }),
+        )
+    }
+
+    fn start_with(dir: &Path, sink: Value) -> Receiver {
         let port = free_port();
         let config_dir = dir.join("receiver");
         fs::create_dir_all(&config_dir).unwrap();
@@ -203,7 +223,7 @@ impl Receiver {
                         "framing": {"method": "newline_delimited"}
                     }
                 },
-                "sinks": {"received": {"type": "blackhole", "inputs": ["receiver"], "print_interval_secs": 0}}
+                "sinks": {"received": sink}
             })
             .to_string(),
         )
@@ -987,5 +1007,100 @@ fn a_delivered_file_is_deleted_and_nothing_else() {
     assert_eq!(kept(&dup_b), Some(Kept::RepeatedFirstLine));
     assert_eq!(report.deleted.len(), 1, "{report:#?}");
     assert!(!host.dir.join(JOURNAL_FILE).exists());
+    drop(receiver);
+}
+
+/// Evidence for ADR-0026 point 12 (owner decision 2026-12-07, "да, давай А"): when every hidden
+/// name matches a source's pattern (a last part that is a bare `*`), the delete still renames the
+/// file to `.<name>.hsm-deleting`. That is safe only because Vector knows a file by its
+/// fingerprint, not its name: the renamed file, which the pattern matches, is not read again.
+/// This pins it on the bundled Vector; a Vector that starts reading renamed files again fails here
+/// (every line would arrive twice).
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+fn a_delivered_file_renamed_to_its_hidden_name_is_not_read_again() {
+    let mut host = Host::new("hidden-rename", Duration::from_secs(30));
+    let received = host.dir.join("received.ndjson");
+    let receiver = Receiver::start_to_file(&host.dir, &received);
+    let app = host.logs.join("app");
+    let lines = [
+        "static first line",
+        "static second line",
+        "static third line",
+    ];
+    let file = app.join("static.log");
+    fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let mut spec = host.app_spec(&receiver.uri());
+    // A last part that is a bare `*`, as `/var/log/hsm/*/*/*`: it matches every hidden name.
+    spec["sources"]["app"]["include"] = json!([app.join("*")]);
+    let configuration = host.configuration("v1", vec![("app.json", spec)]);
+    assert_eq!(
+        host.apply(&configuration).vector,
+        VectorOutcome::Started,
+        "{}",
+        host.log()
+    );
+    // How many received events carry `line` as their message.
+    let count = |line: &str| {
+        fs::read_to_string(&received)
+            .unwrap_or_default()
+            .lines()
+            .filter(|event| {
+                serde_json::from_str::<Value>(event)
+                    .is_ok_and(|event| event.get("message").and_then(Value::as_str) == Some(line))
+            })
+            .count()
+    };
+    let settings = FingerprintSettings {
+        max_line_bytes: LIMIT,
+        ..FingerprintSettings::default()
+    };
+    let Fingerprint::Checksum(checksum) = fingerprint_file(&file, &settings).unwrap() else {
+        panic!("no checksum for {}", file.display());
+    };
+    let size = fs::metadata(&file).unwrap().len();
+    let data = host.applier.layout.data_dir();
+    wait_for(
+        "the file read to its end",
+        Duration::from_secs(60),
+        &host,
+        || {
+            lines.iter().all(|line| count(line) == 1)
+                && CheckpointIndex::read(&data).is_ok_and(|index| {
+                    index
+                        .positions(checksum)
+                        .iter()
+                        .any(|position| position.source == "app" && position.position == size)
+                })
+        },
+    );
+
+    fs::rename(&file, app.join(".static.log.hsm-deleting")).unwrap();
+    // A new file under a hidden name, written after the rename: once its line arrives, Vector has
+    // scanned the folder since the rename, and it does read hidden names (else this test would
+    // prove nothing).
+    thread::sleep(Duration::from_secs(1));
+    fs::write(
+        app.join(".fresh.log.hsm-deleting"),
+        b"fresh line under a hidden name\n",
+    )
+    .unwrap();
+    wait_for(
+        "a scan after the rename",
+        Duration::from_secs(60),
+        &host,
+        || count("fresh line under a hidden name") == 1,
+    );
+    // A few more scans (globMinimumCooldownMs is 200) for a read of the renamed file to show.
+    thread::sleep(Duration::from_secs(3));
+    for line in lines {
+        assert_eq!(
+            count(line),
+            1,
+            "'{line}' arrived again after the rename: {}",
+            fs::read_to_string(&received).unwrap_or_default()
+        );
+    }
     drop(receiver);
 }

@@ -358,6 +358,22 @@ fn read_set(dir: &Path) -> Result<BTreeMap<String, String>, String> {
     Ok(set)
 }
 
+/// The file sources and sinks in effect: the base file and every file of Vector's watched folder
+/// `config` (`<state dir>/config`). Reads only.
+pub fn topology_in(config: &Path) -> Result<Topology, String> {
+    let mut texts = vec![(
+        BASE_FILE.to_string(),
+        fs::read_to_string(config.join(BASE_FILE))
+            .map_err(|error| io_error("read", &config.join(BASE_FILE), error))?,
+    )];
+    texts.extend(read_set(config)?);
+    Topology::from_files(
+        texts
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str())),
+    )
+}
+
 /// Remove every non-empty secret value from a message (`vector validate` resolved them), however
 /// short. One pass from left to right, the longest value first at each position, so a value that
 /// is part of another never leaves the rest of the longer one behind, and the marker put in is
@@ -389,18 +405,7 @@ fn redact(message: &str, secrets: &Secrets) -> String {
 impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Applier<V, S, M, L> {
     /// The file sources and sinks in effect now, from the files in the watched folder.
     pub fn topology_in_effect(&self) -> Result<Topology, String> {
-        let config = self.layout.config_dir();
-        let mut texts = vec![(
-            BASE_FILE.to_string(),
-            fs::read_to_string(config.join(BASE_FILE))
-                .map_err(|error| io_error("read", &config.join(BASE_FILE), error))?,
-        )];
-        texts.extend(read_set(&config)?);
-        Topology::from_files(
-            texts
-                .iter()
-                .map(|(name, text)| (name.as_str(), text.as_str())),
-        )
+        topology_in(&self.layout.config_dir())
     }
 
     /// Validate the staging set (staging base + every file in it).

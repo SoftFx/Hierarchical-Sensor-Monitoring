@@ -14,6 +14,8 @@
 //! * `writers` — which files a process holds open for writing (`/proc`);
 //! * `deletion` — the deletion rule of points 11 and 12 and its safe delete, inside folders opened
 //!   without following links (`folder`) and with a journal of the names it hides;
+//! * `explain` — `hsm-linux-probe-logs --explain`: the same decisions for every file, printed,
+//!   changing nothing;
 //! * [`host_config`] — the host configuration the helper applies (its input from the probe);
 //! * `schema` — the structure of each of its files, which the helper checks and renders into
 //!   Vector's JSON itself (a fixed set of components, no Vector configuration from outside);
@@ -60,6 +62,8 @@ pub mod schema;
 pub mod apply;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod deletion;
+#[cfg(all(target_os = "linux", feature = "helper"))]
+pub mod explain;
 #[cfg(all(any(target_os = "linux", windows), feature = "helper"))]
 pub mod files;
 #[cfg(all(target_os = "linux", feature = "helper"))]
