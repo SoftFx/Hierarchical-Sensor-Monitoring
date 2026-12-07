@@ -162,11 +162,28 @@ impl HostConfiguration {
                 return Err(format!("more than {MAX_KNOWN_SOURCES} known sources"));
             }
             for id in known {
-                crate::schema::check_id("known source", id)?;
+                if !valid_component_id(id) {
+                    return Err(format!(
+                        "known source '{id}' is not 1-64 of lower-case letters, digits, '_' and '-', or is an hsm_ name"
+                    ));
+                }
             }
         }
         Ok(())
     }
+}
+
+/// The rule of `schema::check_id` (`^[a-z0-9][a-z0-9_-]{0,63}$`, no `hsm_`/`hsm-` names), kept
+/// here because this module is built without the `helper` feature that brings `schema`.
+fn valid_component_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+        && !id.starts_with("hsm_")
+        && !id.starts_with("hsm-")
 }
 
 fn valid_file_name(name: &str) -> bool {
