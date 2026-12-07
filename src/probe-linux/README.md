@@ -364,9 +364,10 @@ added later reaches only containers created after the Docker restart: an older c
 listed until it is recreated. Edges: excluded services, unlabelled containers under `composeOnly`,
 one-offs and completed jobs are not counted (exited containers of a monitored service are: their
 next start writes the same file); a container whose inspect fails, or answers without
-`LogConfig.Type` (the daemon always fills it), keeps the limit last read for it, and one never read
-leaves the value unposted that poll — no Ok 0 for an unknown (either is logged once per
-container). The set is kept in memory only. **No log size sensor:** the file is under
+`LogConfig.Type` (the daemon always fills it), keeps the limit last read for it (either is logged
+once per container); one never read is not counted and is named in the comment after the others,
+`log driver not reported for: <names>`, so the count is visibly incomplete — never a confident
+0 — and still reports the known containers. A change of that unknown set is posted too. The set is kept in memory only. **No log size sensor:** the file is under
 `/var/lib/docker/containers/<id>/` (`root:root 0710` all the way down, the file `0640 root:root`;
 seen on Docker Engine 29.8), which the probe (user `hsm-probe`, group `docker`, no
 capability) cannot read, and the Engine API reports no log size (`?size=true` is the container

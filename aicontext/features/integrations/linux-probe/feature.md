@@ -134,9 +134,11 @@ The probe registers **two separately pinned sets**:
    The default alert, value > 0, sends a warning (⚠) notification with no status change, the
    pattern of the other Docker warnings (the server has no Warning status: a posted Warning would
    be stored as Error); it fires once per posted change, not hourly. No TTL. A failed post is
-   posted again at the next poll. A container whose inspect fails, or answers without `LogConfig.Type` (logged once),
-   keeps its last known limit; one never read leaves that poll unposted (no set that may miss it,
-   no Ok 0 for an unknown). No log size sensor: `/var/lib/docker` is root-only and the probe holds no
+   posted again at the next poll. A container whose inspect fails, or answers without
+   `LogConfig.Type` (logged once), keeps its last known limit; one never read is not counted and is
+   named after the others, `; log driver not reported for: <names>`, so the count is visibly
+   incomplete and never a confident 0, while the known containers are still reported. A change of
+   that unknown set is posted too. No log size sensor: `/var/lib/docker` is root-only and the probe holds no
    capability, and the Engine API reports no log size.
 4. **Top CPU processes** (#1479, part of the probe-only set; `probe_only/top_cpu/`) —
    `.computer/Top CPU processes/<name>`, the Windows agents' sensor family, **wire-identical** to
@@ -879,8 +881,9 @@ Linux is the only supported target. The initiative is
   container id, interval outside ½…3× the period), a failed or timed-out inspect/stats call, or an
   unreachable daemon posts nothing — never 0, `false` or a stale state — and is logged once per
   condition; one wedged container never blanks the other services. `Containers without log size
-  limit` is not posted while a container whose limit was never read fails its inspect or names no
-  log driver, so a container is never dropped from the list, or counted as limited, for lack of an
+  limit` names a container whose limit was never read (failed inspect, no log driver) as not
+  reported instead of counting it, so a container is never dropped from the list, or counted as
+  limited, for lack of an
   answer.
 - **Docker identity is the Compose `(project, service)`,** not the container: nodes survive
   recreate (and restarts: each node is remembered and re-adopted), a restart count never goes

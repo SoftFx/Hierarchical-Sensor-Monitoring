@@ -49,7 +49,7 @@ pub enum LogLimit {
     Bounded,
     /// The inspect carries no `LogConfig.Type`. The daemon always fills it in at create, so this is
     /// an unexpected answer, logged once, and treated like a failed inspect: the container keeps
-    /// the limit last read for it, and one never read leaves the poll unposted.
+    /// the limit last read for it, and one never read is named in the comment as not reported.
     #[default]
     NotReported,
 }
@@ -88,36 +88,53 @@ pub struct Seen {
     pub limit: Option<LogLimit>,
 }
 
-/// The value to post: the labels of the containers without a limit, sorted.
+/// The value to post: the labels of the containers without a limit, and of those whose limit is
+/// not known (never read: a failed inspect or one without a log driver), each sorted.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Reading {
     pub unlimited: Vec<String>,
+    pub unknown: Vec<String>,
+}
+
+/// `names` joined, at most [`MAX_NAMED`] of them, then `and N more`.
+fn named(names: &[String]) -> String {
+    let shown = names.len().min(MAX_NAMED);
+    let mut text = names[..shown].join(", ");
+    if names.len() > shown {
+        text.push_str(&format!(" and {} more", names.len() - shown));
+    }
+    text
 }
 
 impl Reading {
-    /// The number of containers without a limit.
+    /// The number of containers known to have no limit. Containers whose limit is not known are not
+    /// counted; the comment names them, so the count is visibly incomplete.
     pub fn value(&self) -> i32 {
         i32::try_from(self.unlimited.len()).unwrap_or(i32::MAX)
     }
 
-    /// The containers by name; none when there is nothing to name. The value is always posted with
+    /// The containers without a limit by name, then `log driver not reported for: …` when some
+    /// limit is not known; none when there is nothing to name. The value is always posted with
     /// status Ok: the warning is the alert's notification (`alerts.rs`), as for the other Docker
     /// warnings.
     pub fn comment(&self) -> Option<String> {
-        if self.unlimited.is_empty() {
-            return None;
+        let mut parts = Vec::new();
+        if !self.unlimited.is_empty() {
+            parts.push(named(&self.unlimited));
         }
-        let named = self.unlimited.len().min(MAX_NAMED);
-        let mut text = self.unlimited[..named].join(", ");
-        if self.unlimited.len() > named {
-            text.push_str(&format!(" and {} more", self.unlimited.len() - named));
+        if !self.unknown.is_empty() {
+            parts.push(format!(
+                "log driver not reported for: {}",
+                named(&self.unknown)
+            ));
         }
-        Some(text)
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 }
 
 /// Decides what to post after each state poll: a reading only when the set of containers without
-/// a limit changed since the last successful post (the first poll after start always posts).
+/// a limit, or the set of those whose limit is not known, changed since the last successful post
+/// (the first poll after start always posts).
 #[derive(Debug, Default)]
 pub struct LogLimitWatch {
     /// Container id → whether its log is unlimited, from its last inspect that named a log driver:
@@ -128,12 +145,13 @@ pub struct LogLimitWatch {
 }
 
 impl LogLimitWatch {
-    /// The reading to post after this poll, or `None` when it is the one already posted, or when a
-    /// container whose limit was never read failed its inspect or reported no log driver (the set
-    /// is not known: nothing is posted rather than a set that may miss it; the caller logs why).
+    /// The reading to post after this poll, or `None` when it is the one already posted. A container
+    /// whose limit was never read and whose inspect failed or named no log driver is listed as
+    /// unknown (the caller logs why): it is neither counted nor taken as limited, and it does not
+    /// hold back the others.
     pub fn observe(&mut self, seen: &[Seen]) -> Option<Reading> {
         let mut unlimited = BTreeSet::new();
-        let mut complete = true;
+        let mut unknown = BTreeSet::new();
         for container in seen {
             let is_unlimited = match container.limit {
                 Some(limit @ (LogLimit::Unbounded | LogLimit::Bounded)) => {
@@ -145,7 +163,7 @@ impl LogLimitWatch {
                 Some(LogLimit::NotReported) | None => match self.known.get(&container.id) {
                     Some(&is_unlimited) => is_unlimited,
                     None => {
-                        complete = false;
+                        unknown.insert(container.label.clone());
                         false
                     }
                 },
@@ -156,11 +174,9 @@ impl LogLimitWatch {
         }
         self.known
             .retain(|id, _| seen.iter().any(|container| &container.id == id));
-        if !complete {
-            return None;
-        }
         let reading = Reading {
             unlimited: unlimited.into_iter().collect(),
+            unknown: unknown.into_iter().collect(),
         };
         (self.posted.as_ref() != Some(&reading)).then_some(reading)
     }
@@ -381,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_inspect_keeps_the_known_limit_and_an_unknown_one_posts_nothing() {
+    fn a_failed_inspect_keeps_the_known_limit_and_an_unknown_one_is_named() {
         let mut watch = LogLimitWatch::default();
         post(
             &mut watch,
@@ -403,14 +419,17 @@ mod tests {
             ),
             None
         );
-        // A new container whose inspect fails: the set is not known, nothing is posted.
-        assert_eq!(
-            watch.observe(&[
+        // A new container whose inspect fails: not counted, named as unknown.
+        let partial = post(
+            &mut watch,
+            &[
                 seen("a", "web-1 (app/web)", Some(LogLimit::Unbounded)),
                 seen("n", "new-1 (app/new)", None),
-            ]),
-            None
-        );
+            ],
+        )
+        .expect("the unknown set changed");
+        assert_eq!(partial.value(), 1);
+        assert_eq!(partial.unknown, vec!["new-1 (app/new)".to_string()]);
         // Once its inspect answers the change is posted.
         let reading = post(
             &mut watch,
@@ -445,26 +464,72 @@ mod tests {
     }
 
     #[test]
-    fn a_new_container_without_a_log_config_posts_nothing() {
+    fn a_container_that_never_reports_a_driver_does_not_freeze_the_others() {
         let mut watch = LogLimitWatch::default();
-        // Not counted as safe: the set is not known, so nothing is posted.
-        assert_eq!(
-            watch.observe(&[
-                seen("a", "web-1 (app/web)", Some(LogLimit::Unbounded)),
-                seen("n", "new-1 (app/new)", Some(LogLimit::NotReported)),
-            ]),
-            None
-        );
-        // Once its log config is reported the set is posted.
+        // n never names its log driver (an old daemon, a trimmed capture): the known unlimited one
+        // is still posted, and the comment says the count leaves n out.
         let reading = post(
             &mut watch,
             &[
                 seen("a", "web-1 (app/web)", Some(LogLimit::Unbounded)),
+                seen("n", "new-1 (app/new)", Some(LogLimit::NotReported)),
+            ],
+        )
+        .expect("the known containers are posted");
+        assert_eq!(reading.value(), 1);
+        assert_eq!(
+            reading.comment().as_deref(),
+            Some("web-1 (app/web); log driver not reported for: new-1 (app/new)")
+        );
+        // Unchanged: quiet.
+        assert_eq!(
+            post(
+                &mut watch,
+                &[
+                    seen("a", "web-1 (app/web)", Some(LogLimit::Unbounded)),
+                    seen("n", "new-1 (app/new)", Some(LogLimit::NotReported)),
+                ],
+            ),
+            None
+        );
+        // Another unlimited container while n stays unknown: posted, not frozen.
+        let two = post(
+            &mut watch,
+            &[
+                seen("a", "web-1 (app/web)", Some(LogLimit::Unbounded)),
+                seen("c", "cache-1 (app/cache)", Some(LogLimit::Unbounded)),
+                seen("n", "new-1 (app/new)", Some(LogLimit::NotReported)),
+            ],
+        )
+        .expect("a change of the known set is posted");
+        assert_eq!(two.value(), 2);
+        // A clean 0 with an unknown container says so: never a confident 0.
+        let zero = post(
+            &mut watch,
+            &[
+                seen("a", "web-1 (app/web)", Some(LogLimit::Bounded)),
+                seen("c", "cache-1 (app/cache)", Some(LogLimit::Bounded)),
+                seen("n", "new-1 (app/new)", Some(LogLimit::NotReported)),
+            ],
+        )
+        .expect("posted");
+        assert_eq!(zero.value(), 0);
+        assert_eq!(
+            zero.comment().as_deref(),
+            Some("log driver not reported for: new-1 (app/new)")
+        );
+        // Once n reports a driver the unknown set changed: posted, the comment cleared.
+        let known = post(
+            &mut watch,
+            &[
+                seen("a", "web-1 (app/web)", Some(LogLimit::Bounded)),
+                seen("c", "cache-1 (app/cache)", Some(LogLimit::Bounded)),
                 seen("n", "new-1 (app/new)", Some(LogLimit::Bounded)),
             ],
         )
-        .expect("known now");
-        assert_eq!(reading.value(), 1);
+        .expect("the unknown set changed");
+        assert_eq!(known.value(), 0);
+        assert_eq!(known.comment(), None);
     }
 
     #[test]
@@ -484,12 +549,26 @@ mod tests {
     fn the_comment_names_at_most_max_named_containers() {
         let reading = Reading {
             unlimited: (0..MAX_NAMED + 3).map(|i| format!("c{i:02}")).collect(),
+            ..Reading::default()
         };
         let comment = reading.comment().unwrap();
         assert!(comment.starts_with("c00, c01, "), "{comment}");
         assert!(comment.ends_with(" and 3 more"), "{comment}");
         assert_eq!(comment.matches(", ").count(), MAX_NAMED - 1);
         assert_eq!(reading.value(), 23);
+
+        // The unknown ones are capped the same way, after the unlimited ones.
+        let reading = Reading {
+            unlimited: vec!["a".into()],
+            unknown: (0..MAX_NAMED + 1).map(|i| format!("u{i:02}")).collect(),
+        };
+        let comment = reading.comment().unwrap();
+        assert!(
+            comment.starts_with("a; log driver not reported for: u00, "),
+            "{comment}"
+        );
+        assert!(comment.ends_with(" and 1 more"), "{comment}");
+        assert_eq!(reading.value(), 1);
     }
 
     #[test]

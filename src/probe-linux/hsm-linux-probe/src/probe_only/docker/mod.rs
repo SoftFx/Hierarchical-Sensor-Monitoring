@@ -697,7 +697,7 @@ impl<'c, E: EngineApi> DockerSource<'c, E> {
                         logger.info(format!(
                             "docker: container '{}' ({}): the inspect names no log driver \
                              (HostConfig.LogConfig.Type); its log size limit is unknown, so the \
-                             log size limit sensor keeps what it knew or is not posted",
+                             log size limit sensor keeps what it knew or names it as not reported",
                             container.name(),
                             short_id(&container.id)
                         ));
@@ -1978,10 +1978,11 @@ pub(crate) mod tests {
         collector.stop().expect("stop");
     }
 
-    /// The demo inspects were captured trimmed of `LogConfig`: the limits are unknown, so the
-    /// sensor registers but posts nothing (neither a count nor an Ok 0 is invented).
+    /// The demo inspects were captured trimmed of `LogConfig`: every limit is unknown, so the
+    /// sensor posts 0 with all eleven monitored containers named as not reported — never a
+    /// confident clean 0 — and nothing invented for them.
     #[test]
-    fn inspects_without_a_log_config_post_nothing() {
+    fn inspects_without_a_log_config_are_named_as_not_reported() {
         let collector = test_collector();
         collector.start().expect("start");
         let mut source = demo_source(
@@ -1992,7 +1993,17 @@ pub(crate) mod tests {
         );
         source.poll(&quiet(), &|| false).expect("poll");
         assert!(registered(&collector).iter().any(|p| p == LOG_LIMIT_PATH));
-        assert_eq!(source.log_limit.last_posted(), None);
+        let reading = source.log_limit.last_posted().expect("posted").clone();
+        assert_eq!(reading.value(), 0);
+        // The completed job (lumina-ci/ci-image) is not monitored, so not named either.
+        assert_eq!(reading.unknown.len(), 11, "{:?}", reading.unknown);
+        assert!(reading
+            .unknown
+            .contains(&"gitsrv-db-1 (gitsrv/db)".to_string()));
+        assert!(reading
+            .comment()
+            .unwrap()
+            .starts_with("log driver not reported for: "));
         collector.stop().expect("stop");
     }
 

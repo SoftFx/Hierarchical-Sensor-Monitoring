@@ -606,7 +606,9 @@ notification when the list changes and is not empty. The \
 To fix it set `max-size` (and `max-file`) in the service's compose `logging.options`, or use the \
 `local` driver; a default in `/etc/docker/daemon.json` (`log-opts`) applies only to containers \
 created after the Docker restart, so recreate the container. Read from the container inspect \
-(`HostConfig.LogConfig`) every minute; sent only when the set changes. Excluded services \
+(`HostConfig.LogConfig`) every minute; sent only when the set changes. A container whose log \
+driver could never be read is not counted and is named after `log driver not reported for:` in the \
+comment, so the count is then incomplete. Excluded services \
 (docker.exclude), unlabelled containers (docker.composeOnly) and completed jobs are not counted.";
 
 #[cfg(test)]
