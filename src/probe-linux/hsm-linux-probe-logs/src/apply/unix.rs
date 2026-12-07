@@ -96,6 +96,15 @@ impl StateFs for Layout {
     fn write_private(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         secrets::write_private(path, bytes)
     }
+
+    /// `rename(2)`: the file keeps its owner, group and mode.
+    fn move_into(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        fs::File::open(dir)?.sync_all()
+    }
 }
 
 /// The base file. `secrets_file` differs between the live copy and the staging copy, so the

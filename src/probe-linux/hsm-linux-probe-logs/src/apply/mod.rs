@@ -68,9 +68,10 @@ pub type HostState = ();
 
 /// Where the helper keeps Vector's configuration and state, and how it writes there: the host's
 /// part of applying. Below [`StateFs::state_dir`]: `config/` (Vector's watched folder),
-/// `staging/` (where every change is validated first), `shared/` (what Vector reads besides its
-/// configuration: the logins, the metrics endpoint), `data/` (Vector's own) and `applied.json`.
-/// Every write is atomic: a reader sees the old file or the new one, never a part.
+/// `staging/` (where every change is validated first), `incoming/` (where the files bound for
+/// `config/` are written before they are moved there together), `shared/` (what Vector reads
+/// besides its configuration: the logins, the metrics endpoint), `data/` (Vector's own) and
+/// `applied.json`. Every write is atomic: a reader sees the old file or the new one, never a part.
 pub trait StateFs {
     fn state_dir(&self) -> &Path;
     fn config_dir(&self) -> PathBuf {
@@ -78,6 +79,12 @@ pub trait StateFs {
     }
     fn staging_dir(&self) -> PathBuf {
         self.state_dir().join("staging")
+    }
+    /// Where the files bound for `config/` are written before they are moved there together
+    /// (#2113). Vector reloads on any change in its folder: it must see neither a temp file nor
+    /// the first file of a change while the next one is still being written.
+    fn incoming_dir(&self) -> PathBuf {
+        self.state_dir().join("incoming")
     }
     /// The set being validated, beside the staging base file and logins.
     fn staging_set(&self) -> PathBuf {
@@ -108,6 +115,11 @@ pub trait StateFs {
     fn write_secrets(&self, path: &Path, secrets: &Secrets) -> std::io::Result<()>;
     /// A file only the helper reads.
     fn write_private(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()>;
+    /// Move the written file `from` over `to` in one step (a rename in the same volume): a
+    /// reader of `to` sees the old file or the new one.
+    fn move_into(&self, from: &Path, to: &Path) -> std::io::Result<()>;
+    /// Make the moves into the folder `dir` durable.
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()>;
 }
 
 /// The base file of every host: the data directory, the API off, the `file` secret backend over
@@ -496,6 +508,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             layout.state_dir().to_path_buf(),
             layout.shared_dir(),
             layout.config_dir(),
+            layout.incoming_dir(),
             layout.staging_dir(),
             layout.staging_set(),
         ] {
@@ -805,13 +818,11 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 .write_secrets(&layout.secrets_file(), &desired.secrets)
                 .map_err(|error| io_error("write", &layout.secrets_file(), error))?;
         }
-        if base_changed {
-            let path = layout.config_dir().join(BASE_FILE);
-            layout
-                .write_shared(&path, live_base.as_bytes())
-                .map_err(|error| io_error("write", &path, error))?;
-        }
-        self.write_set(&current, &candidate)?;
+        self.write_set(
+            &current,
+            &candidate,
+            base_changed.then_some(live_base.as_str()),
+        )?;
         let mut state = AppliedState {
             version: desired.version.clone(),
             files: BTreeMap::new(),
@@ -881,7 +892,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                     None => VectorOutcome::Reloaded,
                     Some((reason, down)) => {
                         // Back to the last good files and logins.
-                        self.write_set(&candidate, &current)?;
+                        self.write_set(&candidate, &current, None)?;
                         if secrets_written {
                             if let Some(old) = &current_secrets {
                                 layout.write_secrets(&layout.secrets_file(), old).map_err(
@@ -962,23 +973,54 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         })
     }
 
-    /// Replace the folder's files `from` with `to`: write the new and changed ones, remove the
-    /// gone ones.
+    /// Replace Vector's files `from` with `to`, and the base file with `base` when given, as one
+    /// change (#2113). Vector reloads on any change in its folder, about 200 ms after it: a temp
+    /// file there, or the first file in place while the next one was still written (each waits
+    /// for its fsync, long on a slow disk), made it reload a set that was not the one applied, and
+    /// that reload confirmed the apply. So every new and changed file is written in the incoming
+    /// folder first; then all of them are moved into the configuration folder back to back, the
+    /// gone ones removed, and the folder synced once.
     fn write_set(
         &self,
         from: &BTreeMap<String, String>,
         to: &BTreeMap<String, String>,
+        base: Option<&str>,
     ) -> Result<(), String> {
-        let config = self.layout.config_dir();
-        for (name, text) in to {
-            if from.get(name) != Some(text) {
-                let path = config.join(name);
-                self.layout
-                    .write_shared(&path, text.as_bytes())
-                    .map_err(|error| io_error("write", &path, error))?;
+        let layout = &self.layout;
+        let config = layout.config_dir();
+        let incoming = layout.incoming_dir();
+        // What a pass killed half-way left there; never moved, so only tidied.
+        if let Ok(entries) = fs::read_dir(&incoming) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
             }
         }
-        for name in from.keys().filter(|name| !to.contains_key(*name)) {
+        let changed: Vec<(&str, &str)> = base
+            .map(|text| (BASE_FILE, text))
+            .into_iter()
+            .chain(
+                to.iter()
+                    .filter(|(name, text)| from.get(*name) != Some(*text))
+                    .map(|(name, text)| (name.as_str(), text.as_str())),
+            )
+            .collect();
+        let gone: Vec<&String> = from.keys().filter(|name| !to.contains_key(*name)).collect();
+        if changed.is_empty() && gone.is_empty() {
+            return Ok(());
+        }
+        for (name, text) in &changed {
+            let path = incoming.join(name);
+            layout
+                .write_shared(&path, text.as_bytes())
+                .map_err(|error| io_error("write", &path, error))?;
+        }
+        for (name, _) in &changed {
+            let path = config.join(name);
+            layout
+                .move_into(&incoming.join(name), &path)
+                .map_err(|error| io_error("move into place", &path, error))?;
+        }
+        for name in gone {
             let path = config.join(name);
             match fs::remove_file(&path) {
                 Ok(()) => {}
@@ -986,7 +1028,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 Err(error) => return Err(io_error("remove", &path, error)),
             }
         }
-        Ok(())
+        layout
+            .sync_dir(&config)
+            .map_err(|error| io_error("sync", &config, error))
     }
 
     /// Wait until Vector serves its metrics.

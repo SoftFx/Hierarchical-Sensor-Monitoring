@@ -7,15 +7,16 @@
 //! replaces the old file even while a reader holds it open sharing delete (Vector reading its
 //! configuration); where the system has no POSIX rename (before Windows 10 1809, or not NTFS) it
 //! is `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`, which fails while such a reader is there and
-//! is retried by the next pass. The temp file is created in the target folder, never in staging and moved: NTFS
-//! keeps a moved file's security descriptor, so a file moved from staging (no access for Vector)
-//! would keep staging's ACL in Vector's folder. A new file inherits its folder's ACL, which the
-//! agent sets (step 4: config and shared readable by Vector, data and metrics its own, staging and
-//! `applied.json` not at all).
+//! is retried by the next pass. A new file inherits its folder's ACL, which the agent sets (step 4:
+//! config, incoming and shared readable by Vector, data and metrics its own, staging and
+//! `applied.json` not at all). NTFS keeps a moved file's security descriptor, so a file is moved
+//! only between folders with the same ACL: Vector's configuration is written in `incoming\` and
+//! moved into `config\` (#2113, [`StateFs::move_into`]), never written in staging and moved,
+//! which would keep staging's ACL (no access for Vector) in Vector's folder.
 //!
-//! The layout below `%ProgramData%\HSM\vector` is the portable one (`config\`, `staging\`,
-//! `shared\`, `data\`, `applied.json`) plus `metrics\`, where Vector's `file` sink writes its
-//! internal metrics hourly (`metrics-%Y%m%d%H.json`, read by [`crate::win::metrics`]).
+//! The layout below `%ProgramData%\HSM\vector` is the portable one (`config\`, `incoming\`,
+//! `staging\`, `shared\`, `data\`, `applied.json`) plus `metrics\`, where Vector's `file` sink
+//! writes its internal metrics hourly (`metrics-%Y%m%d%H.json`, read by [`crate::win::metrics`]).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -71,31 +72,45 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         // FlushFileBuffers.
         file.sync_all()?;
-        match posix_rename(&file, path) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(error) => return Err(error),
-        }
-        drop(file);
-        let from = wide(temp.as_os_str());
-        let to = wide(path.as_os_str());
-        // SAFETY: two NUL-terminated wide strings that live across the call.
-        let ok = unsafe {
-            MoveFileExW(
-                from.as_ptr(),
-                to.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        replace(file, &temp, path)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
     written
+}
+
+/// Move the written file `from` over `to` (see the module): the move of a file already flushed.
+pub fn move_over(from: &Path, to: &Path) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .access_mode(DELETE)
+        // A link put in the file's place is moved itself, never followed.
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(from)?;
+    replace(file, from, to)
+}
+
+/// Move `file`, open at `from` with `DELETE` access, over `to`: the POSIX rename through its
+/// handle, else `MoveFileExW`.
+fn replace(file: File, from: &Path, to: &Path) -> io::Result<()> {
+    if posix_rename(&file, to)? {
+        return Ok(());
+    }
+    drop(file);
+    let from = wide(from.as_os_str());
+    let to = wide(to.as_os_str());
+    // SAFETY: two NUL-terminated wide strings that live across the call.
+    let ok = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `FILE_RENAME_FLAG_REPLACE_IF_EXISTS` and `FILE_RENAME_FLAG_POSIX_SEMANTICS`.
@@ -218,6 +233,18 @@ impl StateFs for WinState {
     fn write_private(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         write_atomic(path, bytes)
     }
+
+    /// `incoming\` and `config\` have the same ACL (the agent's `PrepareVectorState`, before
+    /// every pass), so the moved file reads as one written in `config\`.
+    fn move_into(&self, from: &Path, to: &Path) -> io::Result<()> {
+        move_over(from, to)
+    }
+
+    /// Nothing: Windows has no flush of a folder's entries. A move is as durable as NTFS's
+    /// journal makes it, as every write here was before #2113; the fallback move writes through.
+    fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +283,31 @@ mod tests {
         // A link in the state folder's place is never written through.
         crate::win::handles::tests::junction(&dir.join("linked"), &dir);
         assert!(state.own_dir(&dir.join("linked")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Vector's configuration is written in `incoming\` and moved into `config\` (#2113): the
+    /// move replaces the file Vector holds open and leaves nothing behind.
+    #[test]
+    fn a_file_written_in_incoming_moves_over_the_one_in_config() {
+        let dir = scratch("moves");
+        let state = WinState {
+            state_dir: dir.join("vector"),
+        };
+        for folder in [state.config_dir(), state.incoming_dir()] {
+            state.own_dir(&folder).unwrap();
+        }
+        let target = state.config_dir().join("app.json");
+        state.write_shared(&target, b"old").unwrap();
+        let written = state.incoming_dir().join("app.json");
+        state.write_shared(&written, b"new").unwrap();
+        let reader = fs::File::open(&target).unwrap();
+        state.move_into(&written, &target).unwrap();
+        state.sync_dir(&state.config_dir()).unwrap();
+        drop(reader);
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read_dir(state.incoming_dir()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(state.config_dir()).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

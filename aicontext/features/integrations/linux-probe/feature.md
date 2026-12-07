@@ -504,7 +504,14 @@ Modules:
   --resolve-secrets --config-json` on `00-base.json` + staging with a cleared environment, as
   `hsm-vector-validate` with Vector's gid (supplementary groups dropped; never Vector's uid, see the
   third review below), in its own process group, killed after 60 s;
-  rename into place; keep the last good file. A refusal is reported with its version and only
+  rename into place; keep the last good file. *Vector's folder sees the set whole* (#2113): Vector watches `config/` (`--watch-config`) and
+  reloads about 200 ms after any change there, a temp file too. Every new or changed file, the base
+  file with them, is written (temp file, fsync, rename) in `incoming/`, beside `config/`; then all of
+  them are moved into `config/` back to back, the gone ones removed, and `config/` synced once. Before,
+  each file was written in `config/` itself: on a slow disk a temp file or the first file of a change
+  waiting for the next one's fsync made Vector reload a set that was not the one applied, and that
+  reload confirmed the apply (a reload that would block, behind a sink in retry, was reported as done).
+  A rollback writes the last good files back the same way. A refusal is reported with its version and only
   Vector's error lines (`x …`, `error[E…]`), every quoted text in them replaced by `…` unless it is
   a plain lower-case name, at most six lines and 600 characters, secret values redacted: Vector
   echoes refused VRL and the content of files it was made to read. A file in effect that the
@@ -523,8 +530,9 @@ Modules:
   file is applied without them, the pass is not complete, and the problem sensor lists the notes. A
   file left with no component at all is refused ("nothing of it is left to run: …") and removed from
   effect like a file no longer sent; per source, a refused source file shows as not applied with
-  its reason. Config and
-  staging folders `root:hsm-vector` 0750, files 0640; `secrets` writes
+  its reason. Config, incoming and
+  staging folders `root:hsm-vector` 0750, files 0640 (a moved file keeps its owner, group and mode;
+  `incoming/` is in the helper's `ReadWritePaths=/var/lib/hsm-vector` and not in Vector's view); `secrets` writes
   `/var/lib/hsm-vector/shared/secrets.json` `root:hsm-vector` 0640 atomically (`shared/`,
   `root:hsm-vector` 0750, is made before the helper listens); the data folder is created
   for `hsm-vector` 0700 and never changed afterwards (Vector's unit has `StateDirectory=

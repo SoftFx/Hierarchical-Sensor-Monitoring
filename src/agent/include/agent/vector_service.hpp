@@ -76,6 +76,9 @@ namespace hsm::agent::vector
 
         std::filesystem::path Executable() const { return install_dir / L"bin" / L"vector.exe"; }
         std::filesystem::path ConfigDir() const { return state_dir / L"config"; }
+        /// Where the configuration is written before it is moved into config, all of it back to back
+        /// (#2113: Vector reloads on any change in its folder); config's ACL.
+        std::filesystem::path IncomingDir() const { return state_dir / L"incoming"; }
         std::filesystem::path DataDir() const { return state_dir / L"data"; }
         /// The logins (Vector's `file` secret backend) and anything else Vector reads besides its
         /// configuration.

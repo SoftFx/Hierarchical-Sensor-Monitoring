@@ -695,9 +695,12 @@ fn a_reload_stuck_behind_a_retrying_sink_is_followed_by_a_restart() {
                 .is_ok_and(|metrics| metrics.errors_total > 0.0)
         },
     );
-    // Between two attempts a reload sometimes did complete (seen once in 2026-12 on a build
-    // container). A request held in flight never ends before its 60 s timeout, so the reload is
-    // stuck every time: something now accepts on that port and never answers.
+    // A request held in flight never ends before its 60 s timeout, so the reload of the changed
+    // sink is stuck every time: something now accepts on that port and never answers. (The
+    // reload that once completed here, 2026-12, on CI, was not Vector failing to block: the
+    // helper's temp file in Vector's folder made it reload the unchanged set first, and that
+    // reload confirmed the apply, #2113. The configuration is now written outside that folder
+    // and moved in whole.)
     let holder = TcpListener::bind(nobody.trim_start_matches("http://").trim_end_matches('/'))
         .expect("the free port was taken meanwhile");
     let (held_tx, held_rx) = std::sync::mpsc::channel();

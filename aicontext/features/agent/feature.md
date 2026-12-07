@@ -445,7 +445,8 @@ service had.
   (`...\vector` of its quoted `...\vector\bin\vector.exe`; never the folder beside an exe run from an
   agent bundle, and none when no service is registered), its `vector.old` and `vector.new` siblings, and
   the config folder; it keeps the data folder (a reinstall does not re-send every file still on the
-  host); since W2 step 4 also `shared` (the logins), `metrics`, `staging`, `handover` and `applied.json`,
+  host); since W2 step 4 also `shared` (the logins), `metrics`, `staging`, `handover` and `applied.json`
+  (and `incoming` since #2113),
   and HsmVector's ACEs are taken back from `data` and `HSM\logs` (below); the agent's own service is
   removed even if the Vector step fails. The agent has no purge mode,
   so the data folder stays until an administrator deletes `%ProgramData%\HSM\vector`.
@@ -550,7 +551,11 @@ the SCM callbacks.
 - **Writes** (`win/writes.rs`): a temp file in the target folder, `FlushFileBuffers`, then a POSIX
   rename through its handle (`FileRenameInfoEx`, replace + POSIX semantics, so a reader holding the old
   file open sharing delete does not stop it), falling back to `MoveFileExW(REPLACE_EXISTING |
-  WRITE_THROUGH)`. Never moved from staging: a moved file keeps its old ACL.
+  WRITE_THROUGH)`. Never moved from staging: a moved file keeps its old ACL. Vector's configuration
+  is written in `incoming` (config's ACL, below) and then moved into `config` with the same rename,
+  all files back to back, so Vector's `--watch-config` sees neither a temp file nor half a set (#2113;
+  the portable algorithm in the Linux probe's `apply`). Windows has no flush of a folder's entries:
+  the moves are not followed by one.
 - **Validate** (`win/validate.rs`): `vector.exe validate --no-environment --resolve-secrets` with a
   restricted token (`DISABLE_MAX_PRIVILEGE`, low integrity), in a job object (kill on close, 512 MiB,
   no breakaway), with an empty environment and a 60 s timeout.
@@ -604,7 +609,7 @@ Administrators, `VS` = `NT SERVICE\HsmVector`:
 |---|---|---|
 | `HSM` | `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` | nothing (traverse only, through `SeChangeNotifyPrivilege`; `%ProgramData%` lets every account open it) |
 | `HSM\vector` | + `(A;;0x1200a9;;;VS)`, on the folder itself, not inherited | read and execute of the folder: Vector expands `--config-dir` as a glob, which opens every folder on the way, and does not start without it (1067 in the first elevated CI run; modify or read and execute on this folder alone let it run, list and read attributes without the rest did not). It sees the names in the folder, nothing in `staging`, `handover` or `applied.json` |
-| `config`, `shared` | + `(A;OICI;0x1200a9;;;VS)` | read and execute: the configuration, the logins (`shared\secrets.json`, the `file` secret backend) |
+| `config`, `incoming`, `shared` | + `(A;OICI;0x1200a9;;;VS)` | read and execute: the configuration; where it is written before it is moved into `config` (#2113: a moved file keeps its ACL, so `incoming` has `config`'s); the logins (`shared\secrets.json`, the `file` secret backend) |
 | `data`, `metrics` | + `(A;OICI;0x1301bf;;;VS)` | modify (no `WRITE_DAC`, `WRITE_OWNER`, delete of the folder itself): read positions, buffers, its internal metrics |
 | `staging`, `handover`, `applied.json` | inherited SY + BA only | nothing: the candidate configuration and its logins before validation, the host configuration the agent fetched, what the last pass applied |
 
@@ -647,7 +652,7 @@ and DACL again. A reparse point, a folder, a file with two names or one owned by
 Administrators is refused. `win/policy_file.rs` accepts it (checked with the descriptor the agent
 builds and, elevated, with the file itself).
 
-**Uninstall.** The service is deleted; `config`, `shared`, `staging`, `handover`, `metrics` and
+**Uninstall.** The service is deleted; `config`, `incoming`, `shared`, `staging`, `handover`, `metrics` and
 `applied.json` are deleted; `data`, `HSM\logs` and the policy file stay. `VS`'s ACEs are taken back:
 `data` becomes SY + BA only (and what Vector owned there is given to Administrators; walked while no
 process runs as `VS`: the service is stopped and deleted first, and nobody else may write there), and the
@@ -671,7 +676,8 @@ compared as SDDL with the tables above; `ZoneOf`; the service SID; the policy ex
 `AccessCheck` over the logs root (an account creates a folder but no file in the root, owns what it
 creates, cannot write another account's folder, Vector cannot create one; fail-first: an inheritable
 `AU` write ACE lets one account write another's file); the zones applied as this account (fresh and in
-place, a Vector grant on `staging` refused, a file in `metrics`' place refused, the uninstall's release);
+place, `incoming` with `config`'s DACL and a file moved from it into `config` reading as one written
+there, a Vector grant on `staging` refused, a file in `metrics`' place refused, the uninstall's release);
 the logs root (junction refused; the release changes the root only: a folder, a file and a junction's
 target below keep their descriptors byte for byte — with the earlier walk this failed) and the policy file (written once, content kept, hard link and folder
 refused); the production entry point refused unelevated (1307); the callbacks against a fake SCM.
@@ -844,7 +850,7 @@ unelevated: it installs services, trusts a certificate machine-wide and deletes 
      `productLogs.enabled`, as an operator runs it (stdin empty, so `pause` returns).
   2. **Conversion and folders.** `sc qc` shows `NT SERVICE\HsmVector` and the command line, `sc qprivs`
      shows `SeChangeNotifyPrivilege` only, `sc qsidtype` shows unrestricted. Every folder's owner and
-     DACL equal what `vector_acl.hpp` builds (state dir, `config`, `shared`, `data`, `metrics`,
+     DACL equal what `vector_acl.hpp` builds (state dir, `config`, `incoming`, `shared`, `data`, `metrics`,
      `staging`, `handover`, `HSM\logs`, the policy file), `HSM` is protected SY + BA, and the policy
      content is kept.
   3. **Fetch and apply.** The fetch came with `platform=windows`, `X-Agent-Platform`, `X-Agent-Version`

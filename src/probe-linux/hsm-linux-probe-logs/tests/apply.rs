@@ -1048,6 +1048,10 @@ enum Seen {
     /// A file being written, its bytes not yet in place (where a slow disk's fsync waits), and
     /// the configuration folder at that moment.
     Write { to: PathBuf, config: Folder },
+    /// A written file moved to `to`.
+    Move { to: PathBuf },
+    /// A folder synced.
+    Sync(PathBuf),
 }
 
 /// The real layout, but every write pauses between its temp file and the rename to look at
@@ -1094,6 +1098,16 @@ impl StateFs for Watched {
     }
     fn write_private(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         self.write(path, bytes)
+    }
+    fn move_into(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.seen.borrow_mut().push(Seen::Move {
+            to: to.to_path_buf(),
+        });
+        StateFs::move_into(&self.layout, from, to)
+    }
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        self.seen.borrow_mut().push(Seen::Sync(dir.to_path_buf()));
+        StateFs::sync_dir(&self.layout, dir)
     }
 }
 
@@ -1153,12 +1167,40 @@ impl WatchedHost {
         folder(&self.applier.layout.config_dir())
     }
 
-    /// Every configuration folder a write saw: one of `sets`, and never a temp file.
-    fn writes_saw_only(&self, sets: &[&Folder]) {
+    /// Every configuration folder a write saw: one of `sets`, and never a temp file. The files
+    /// land in Vector's folder in `moves` runs of moves back to back, each followed by one sync of
+    /// the folder.
+    fn writes_saw_only(&self, sets: &[&Folder], moves: usize) {
         let seen = self.seen.borrow();
-        assert!(!seen.is_empty(), "no write");
+        let config = self.applier.layout.config_dir();
+        let mut runs = 0;
+        let mut in_run = false;
         for step in seen.iter() {
-            let Seen::Write { to, config } = step;
+            match step {
+                Seen::Move { to } if to.parent() == Some(config.as_path()) => in_run = true,
+                Seen::Move { to } => panic!("moved elsewhere: {}", to.display()),
+                Seen::Sync(dir) if *dir == config && in_run => {
+                    runs += 1;
+                    in_run = false;
+                }
+                Seen::Sync(dir) => panic!("synced {} with no move before it", dir.display()),
+                Seen::Write { to, .. } if in_run => {
+                    panic!("{} written between two moves into place", to.display())
+                }
+                Seen::Write { .. } => {}
+            }
+        }
+        assert!(!in_run, "moved into place, never synced: {seen:#?}");
+        assert_eq!(runs, moves, "{seen:#?}");
+        let writes: Vec<(&PathBuf, &Folder)> = seen
+            .iter()
+            .filter_map(|step| match step {
+                Seen::Write { to, config } => Some((to, config)),
+                _ => None,
+            })
+            .collect();
+        assert!(!writes.is_empty(), "no write");
+        for (to, config) in writes {
             assert!(
                 config.keys().all(|name| !name.starts_with('.')),
                 "a temp file in Vector's folder while {} was written: {:?}",
@@ -1184,25 +1226,24 @@ impl Drop for WatchedHost {
 /// Vector reloads on any change in its folder (#2113): a temp file of the helper's there, or
 /// the first file of a change in place while the next was still being written, made it reload a
 /// set that was not the one applied, and that reload confirmed the apply. Every write here
-/// pauses where a slow disk's fsync would: Vector's folder still holds the set before the
-/// apply, whole, and nothing else.
+/// pauses where a slow disk's fsync would: Vector's folder holds the set before the apply or the
+/// one after it, whole, and nothing else.
 #[test]
 fn vector_sees_no_temp_file_and_no_half_written_set() {
     let mut host = WatchedHost::new();
     // The base file, the logins and the application's file, from nothing.
     let report = host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
     assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
-    host.writes_saw_only(&[&Folder::new()]);
     let first = host.config();
     assert_eq!(
         first.keys().collect::<Vec<_>>(),
         vec!["00-base.json", "app.json"]
     );
-    assert!(host
-        .seen
-        .borrow()
-        .iter()
-        .any(|Seen::Write { to, .. }| *to == host.applier.layout.secrets_file()));
+    // Nothing, then all of it (`applied.json` is written after).
+    host.writes_saw_only(&[&Folder::new(), &first], 1);
+    assert!(host.seen.borrow().iter().any(
+        |step| matches!(step, Seen::Write { to, .. } if *to == host.applier.layout.secrets_file())
+    ));
 
     // Two files and the logins at once.
     let changed = app_with("/var/log/hsm/app/*.txt");
@@ -1220,11 +1261,11 @@ fn vector_sees_no_temp_file_and_no_half_written_set() {
         .insert("short_password".into(), "rotated-pw".into());
     let report = host.apply(&second);
     assert_eq!(report.vector, VectorOutcome::Reloaded, "{report:#?}");
-    host.writes_saw_only(&[&first]);
     let mut expected = first.clone();
     expected.insert("app.json".into(), rendered(&changed));
     expected.insert("more.json".into(), rendered(&more));
     assert_eq!(host.config(), expected);
+    host.writes_saw_only(&[&first, &expected], 1);
 }
 
 /// The way back is written the same way: while the last good files are written again, Vector's
@@ -1251,7 +1292,8 @@ fn a_rollback_puts_the_last_good_set_back_whole() {
     let mut refused = good.clone();
     refused.insert("app.json".into(), rendered(&changed));
     refused.insert("more.json".into(), rendered(&more));
-    host.writes_saw_only(&[&good, &refused]);
+    // Into place, then back.
+    host.writes_saw_only(&[&good, &refused], 2);
     assert_eq!(host.config(), good);
 }
 
