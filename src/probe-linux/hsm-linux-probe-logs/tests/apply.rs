@@ -1016,6 +1016,192 @@ fn no_files_stop_vector_and_keep_its_data() {
     assert!(checkpoint.exists(), "the data directory is never touched");
 }
 
+/// The checkpoint folders `data/src-<id>` of the sources of `names`, each with a read position,
+/// as Vector leaves them.
+fn checkpoints(host: &Host, names: &[&str]) {
+    for name in names {
+        let dir = host.applier.layout.data_dir().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("checkpoints.json"), br#"{"version":"1","checkpoints":[]}"#).unwrap();
+    }
+}
+
+fn data_names(host: &Host) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(host.applier.layout.data_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn two_sources() -> Vec<ConfigFile> {
+    vec![
+        file("a.json", "r1", source("a", ".a = 1")),
+        file("b.json", "r1", source("b", ".b = 1")),
+        file("pipeline.json", "r1", pipeline(&["stamp-a", "stamp-b"])),
+    ]
+}
+
+/// #2102: a source the configuration no longer has loses its checkpoint folder once Vector runs
+/// without it (a stale folder keeps every file it read counted as read in several sources, so
+/// never deleted); every other source keeps its own, and nothing else in the data folder moves.
+#[test]
+fn a_dropped_source_loses_its_checkpoints_and_the_others_keep_theirs() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", two_sources()));
+    checkpoints(&host, &["src-a", "src-b", "src-gone-long-ago"]);
+    let data = host.applier.layout.data_dir();
+    fs::create_dir_all(data.join("buffer").join("v2").join("store")).unwrap();
+    fs::create_dir_all(data.join("other")).unwrap();
+    fs::write(data.join("src-not-a-folder"), b"x").unwrap();
+
+    let report = host.apply(&configuration(
+        "v2",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("pipeline.json", "r2", pipeline(&["stamp-a"])),
+        ],
+    ));
+
+    assert_eq!(report.vector, VectorOutcome::Reloaded, "{report:#?}");
+    assert_eq!(report.files["b.json"], FileOutcome::Removed);
+    assert_eq!(
+        report.checkpoints_removed,
+        vec!["src-b".to_string(), "src-gone-long-ago".to_string()]
+    );
+    assert!(report.checkpoint_problems.is_empty(), "{report:#?}");
+    assert!(report.complete(), "{report:#?}");
+    assert_eq!(
+        data_names(&host),
+        vec!["buffer", "other", "src-a", "src-not-a-folder"]
+    );
+    assert!(data.join("buffer").join("v2").join("store").is_dir());
+}
+
+/// The same sources in another order (and the same configuration again): every folder stays.
+#[test]
+fn the_same_sources_in_another_order_keep_every_checkpoint() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", two_sources()));
+    checkpoints(&host, &["src-a", "src-b"]);
+
+    let mut reordered = two_sources();
+    reordered.reverse();
+    let report = host.apply(&configuration("v2", reordered));
+    assert!(report.checkpoints_removed.is_empty(), "{report:#?}");
+    let again = host.apply(&configuration("v2", two_sources()));
+    assert_eq!(again.vector, VectorOutcome::Unchanged, "{again:#?}");
+
+    assert!(again.checkpoints_removed.is_empty(), "{again:#?}");
+    assert_eq!(data_names(&host), vec!["src-a", "src-b"]);
+}
+
+/// A source the configuration still sends keeps its folder even while it is not in effect (the
+/// policy refuses it now; a wider policy brings it back where it was).
+#[test]
+fn a_source_the_policy_refuses_keeps_its_checkpoints() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", two_sources()));
+    checkpoints(&host, &["src-a", "src-b"]);
+
+    let report = host.apply(&configuration(
+        "v2",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("b.json", "r2", source_at("b", "/etc/b/*.log", ".b = 1")),
+            file("pipeline.json", "r1", pipeline(&["stamp-a", "stamp-b"])),
+        ],
+    ));
+
+    assert!(
+        matches!(report.files["b.json"], FileOutcome::Refused { .. }),
+        "{report:#?}"
+    );
+    assert!(report.checkpoints_removed.is_empty(), "{report:#?}");
+    assert_eq!(data_names(&host), vec!["src-a", "src-b"]);
+}
+
+/// A journal cursor (`checkpoint.txt`) stays: without it a journald source added back reads the
+/// whole journal again, and it holds no file a deletion could be blocked by.
+#[test]
+fn a_dropped_journal_source_keeps_its_cursor() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", two_sources()));
+    let cursor = host.applier.layout.data_dir().join("src-web");
+    fs::create_dir_all(&cursor).unwrap();
+    fs::write(cursor.join("checkpoint.txt"), b"s=1;i=2").unwrap();
+
+    let report = host.apply(&configuration(
+        "v2",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("pipeline.json", "r2", pipeline(&["stamp-a"])),
+        ],
+    ));
+
+    assert_eq!(report.vector, VectorOutcome::Reloaded, "{report:#?}");
+    assert!(report.checkpoints_removed.is_empty(), "{report:#?}");
+    assert!(cursor.join("checkpoint.txt").is_file());
+}
+
+/// Vector refused the change and still runs the old set: nothing is removed.
+#[test]
+fn a_rolled_back_change_removes_no_checkpoint() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", two_sources()));
+    checkpoints(&host, &["src-a", "src-b"]);
+    host.world.borrow_mut().reload = Reload::Refuse;
+
+    let report = host.apply(&configuration(
+        "v2",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("pipeline.json", "r2", pipeline(&["stamp-a"])),
+        ],
+    ));
+
+    assert!(
+        matches!(report.vector, VectorOutcome::RolledBack { .. }),
+        "{report:#?}"
+    );
+    assert!(report.checkpoints_removed.is_empty(), "{report:#?}");
+    assert_eq!(data_names(&host), vec!["src-a", "src-b"]);
+}
+
+/// A folder that cannot be removed is reported, never a failed apply.
+#[test]
+fn a_folder_that_cannot_go_is_reported_and_the_apply_stands() {
+    // SAFETY: no arguments.
+    if unsafe { libc::geteuid() } == 0 {
+        // Root removes it anyway: the case needs a user the permissions stop.
+        return;
+    }
+    let mut host = Host::new();
+    host.apply(&configuration("v1", two_sources()));
+    checkpoints(&host, &["src-a", "src-b"]);
+    let locked = host.applier.layout.data_dir().join("src-b");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let report = host.apply(&configuration(
+        "v2",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("pipeline.json", "r2", pipeline(&["stamp-a"])),
+        ],
+    ));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(report.vector, VectorOutcome::Reloaded, "{report:#?}");
+    assert!(report.complete(), "{report:#?}");
+    assert!(report.checkpoints_removed.is_empty(), "{report:#?}");
+    assert_eq!(report.checkpoint_problems.len(), 1, "{report:#?}");
+    assert!(
+        report.checkpoint_problems[0].contains("src-b"),
+        "{report:#?}"
+    );
+}
+
 #[test]
 fn a_bad_configuration_touches_nothing() {
     let mut host = Host::new();
