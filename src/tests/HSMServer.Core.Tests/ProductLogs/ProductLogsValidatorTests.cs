@@ -135,6 +135,28 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.False(errors.Any, errors.ToString());
         }
 
+        // The Linux helper's advice for a file whose hidden names another source would read (ADR-0026 point 12): add to
+        // that source's exclude a mask ending in *.hsm-deleting*, relative to the source's folder. A leading '*' matches
+        // the hidden name's dot; a part that starts with '.' and has a wildcard, or an absolute mask, is refused.
+        [Theory]
+        [InlineData("*.hsm-deleting*", true)]
+        [InlineData("sub/dir/*.hsm-deleting*", true)]
+        [InlineData(".*.hsm-deleting*", false)]
+        [InlineData("/abs/*.hsm-deleting*", false)]
+        public void AnExcludeOfTheHiddenNames_IsAcceptedOnlyRelativeAndStartingWithAWildcard(string mask, bool accepted)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            ProductLogsValidator.NormalizeSources([new LogSource
+            {
+                Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var/log/app", Include = ["*"], Exclude = [mask],
+            }], ofType: false, errors);
+
+            Assert.Equal(accepted, !errors.ToDictionary().ContainsKey("sources[0].exclude"));
+            if (accepted)
+                Assert.False(errors.Any, errors.ToString());
+        }
+
         // A container filter is a name prefix of the name or the id: a name, and not only hex digits.
         [Theory]
         [InlineData("abc123", false)]

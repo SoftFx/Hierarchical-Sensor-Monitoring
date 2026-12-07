@@ -806,20 +806,26 @@ fn a_hidden_name_another_source_reads_is_never_used() {
         detail.contains(&file.display().to_string()) && detail.contains("'b'"),
         "{detail}"
     );
-    // The first remedy the detail gives is an exclude HSM saves: `<folder>/*.hsm-deleting*` (a
-    // part that starts with '.' and has a wildcard, `.*.hsm-deleting*`, is refused). It changes
-    // nothing else b reads.
-    let exclude = detail
-        .split("add '")
-        .nth(1)
-        .and_then(|rest| rest.split('\'').next())
-        .unwrap_or_else(|| panic!("no exclude in: {detail}"))
-        .to_string();
-    assert_eq!(exclude, format!("{}/*.hsm-deleting*", app.display()));
+    // The first remedy is an exclude the operator can enter in HSM: a mask relative to b's own
+    // folder (HSM refuses an absolute mask, and a part that starts with '.' and has a wildcard)
+    // that ends in `*.hsm-deleting*` and points at the file's folder. The helper does not know
+    // b's folder in HSM, so it names the file's folder and not an absolute mask.
+    for expected in [
+        "add to the exclude of source 'b' a mask that ends in *.hsm-deleting*".to_string(),
+        format!("points at the file's folder '{}'", app.display()),
+        "relative to that source's own folder".to_string(),
+        "the exclude only drops the hidden names".to_string(),
+        "narrow its include".to_string(),
+    ] {
+        assert!(detail.contains(&expected), "no '{expected}' in: {detail}");
+    }
     assert!(
-        detail.contains("to the exclude of source 'b'") && detail.contains("narrow its include"),
+        !detail.contains(&format!("'{}/*.hsm-deleting*'", app.display())),
         "{detail}"
     );
+    // What HSM composes from b's folder (here `app`) and the mask `*.hsm-deleting*`
+    // (`Under(folder, mask)`): the helper's schema takes it.
+    let exclude = format!("{}/*.hsm-deleting*", app.display());
     let policy = Policy {
         sink_hosts: vec!["logs.example.com".into()],
         read_roots: vec![host.dir.clone()],

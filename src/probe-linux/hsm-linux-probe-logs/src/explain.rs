@@ -546,10 +546,11 @@ mod tests {
         );
     }
 
-    /// The remedy is one HSM saves: an exclude of the hidden names whose last part starts with
-    /// `*` (one that starts with '.' and has a wildcard is refused), naming the file's folder.
+    /// The remedy is one the operator can enter in HSM: a mask relative to the source's folder,
+    /// ending in `*.hsm-deleting*` (HSM refuses an absolute mask and a part that starts with '.'
+    /// and has a wildcard); under the conventional root, an example relative to it.
     #[test]
-    fn a_hidden_name_another_source_reads_prints_an_exclude_hsm_saves() {
+    fn a_hidden_name_another_source_reads_prints_a_mask_hsm_takes() {
         let (file, now) = file(5_400, 7292, 42);
         let survey = survey(&[("src-root", 42, 7292)]);
         let (host, policy) = field_policy();
@@ -562,11 +563,18 @@ mod tests {
             now,
             0,
         );
+        for expected in [
+            "add to the exclude of source 'b' a mask that ends in *.hsm-deleting*",
+            "points at the file's folder '/var/log/hsm/fieldtest/static'",
+            "relative to that source's own folder (the conventional root's folder is /var/log/hsm)",
+            "for example 'fieldtest/static/*.hsm-deleting*' when it is the conventional root",
+            "the exclude only drops the hidden names",
+            "narrow its include",
+        ] {
+            assert!(line.contains(expected), "no '{expected}' in: {line}");
+        }
         assert!(
-            line.contains(
-                "add '/var/log/hsm/fieldtest/static/*.hsm-deleting*' to the exclude of source 'b'"
-            ) && line.contains("narrow its include")
-                && !line.contains("*.log"),
+            !line.contains("'/var/log/hsm/fieldtest/static/*.hsm-deleting*'"),
             "{line}"
         );
     }

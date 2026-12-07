@@ -758,8 +758,8 @@ while the survey cannot see every file. 0.9.1: rebuilt on the logs crate after t
 (ADR-0026 point 12, amended 2026-12-07: a Linux delete uses `.<name>.hsm-deleting` even when a
 pattern matches it). The Windows delete renames nothing, so its behaviour does not change. 0.9.2:
 rebuilt on the logs crate after the Linux "hidden name read by another source" advice changed to
-one HSM can save (an exclude `<folder>/*.hsm-deleting*`, or a narrower include); nothing changes
-on Windows.
+one an operator can enter in HSM (an exclude mask ending in `*.hsm-deleting*`, relative to the
+source's folder, or a narrower include); nothing changes on Windows.
 
 **Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 15 cases, the real library linked):
 the directive and its debounce, a failed fetch keeping what is in effect with the back-off, the 304 rule,
