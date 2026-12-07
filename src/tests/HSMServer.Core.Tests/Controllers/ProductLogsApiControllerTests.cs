@@ -896,6 +896,7 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Contains("sensors[0].filter", (await RefusedAsync(CountSensor("A", "_time:5m error"))).Details.Keys);
             Assert.Contains("sensors[1].name", (await RefusedAsync(CountSensor("Errors"), CountSensor("errors"))).Details.Keys);
             Assert.Contains("sensors[0].name", (await RefusedAsync(CountSensor("Lines"))).Details.Keys);
+            Assert.Contains("sensors[0].name", (await RefusedAsync(CountSensor("bytes"))).Details.Keys);
             Assert.Contains("sensors[0].field", (await RefusedAsync(CountSensor("A") with { Stat = "sum" })).Details.Keys);
 
             Assert.Equal(404, StatusOf(await Controller().SetLogProductTypeSensors(UniqueType(), new SetLogProductTypeSensorsRequestDto { Sensors = [] }, default)));

@@ -13,6 +13,7 @@ namespace HSMServer.Core.LogSensors
         public const string Node = ".logs";
 
         public const string LinesName = "Lines";
+        public const string BytesName = "Bytes";
         public const string LastLineName = "Last line";
         public const string CredentialsName = "Credentials in logs";
         public const string RuleFailuresName = "Rule failures";

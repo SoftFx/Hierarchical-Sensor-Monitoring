@@ -45,7 +45,7 @@ namespace HSMServer.Core.Tests.LogSensors
 
             await scheduler.TickAsync();
 
-            var streams = Assert.Single(_client.Calls, c => c.Query.Contains("count() lines, max(_time) last"));
+            var streams = Assert.Single(_client.Calls, c => c.Query.Contains("count() lines, sum_len(_msg) bytes, max(_time) last"));
             Assert.StartsWith("_time:[2026-12-05T10:00:00Z,2026-12-05T10:05:00Z)", streams.Query);
             Assert.Equal("{product in (\"gw\")}", streams.Scope.ExtraStreamFilters);
 
@@ -291,6 +291,24 @@ namespace HSMServer.Core.Tests.LogSensors
             await scheduler.TickAsync();
             await scheduler.WhenPosted();
 
+            Assert.Equal(1, scheduler.TakeCounters().ValuesNotPosted);
+            Assert.Equal(T0.Date.AddHours(10).AddMinutes(5), scheduler.CursorOf(StreamsJob));
+        }
+
+        [Fact]
+        public async Task ARowWithoutBytes_PostsItsLines_AndCountsTheBytesNotPosted()
+        {
+            _client.Answer = (query, _) => query.Contains("sum_len(_msg) bytes")
+                ? Rows(StreamRow("gw", "gateway", "main", 7, "2026-12-05T10:04:00Z", bytes: null))
+                : Rows();
+            var scheduler = Scheduler();
+
+            await scheduler.TickAsync();
+            await scheduler.WhenPosted();
+
+            var paths = _values.Posted(_gateway).Select(v => v.Value.Path).ToList();
+            Assert.Contains(".logs/gateway/main/Lines", paths);
+            Assert.DoesNotContain(".logs/gateway/main/Bytes", paths);
             Assert.Equal(1, scheduler.TakeCounters().ValuesNotPosted);
             Assert.Equal(T0.Date.AddHours(10).AddMinutes(5), scheduler.CursorOf(StreamsJob));
         }

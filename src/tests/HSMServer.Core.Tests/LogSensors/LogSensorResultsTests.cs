@@ -76,6 +76,54 @@ namespace HSMServer.Core.Tests.LogSensors
         }
 
         [Fact]
+        public void Streams_PostTheBytesOfTheMessages_BesideLines_MergedAsADouble_InBytes()
+        {
+            var results = Results();
+            var values = results.Streams(Job(), Window,
+            [
+                StreamRow("gw", "gateway", "main", 10, "2026-12-05T10:03:00Z", bytes: "3000000000"),
+                StreamRow("gw-legacy", "gateway", "main", 5, "2026-12-05T10:04:00Z", bytes: "1500"),
+            ], Ui);
+
+            var paths = ByPath(values, _gateway);
+            var bytes = paths[".logs/gateway/main/Bytes"];
+
+            // Above the largest int: kept exactly, not clamped.
+            Assert.Equal(3_000_001_500d, ((DoubleSensorValue)bytes.Value).Value);
+            Assert.Equal(Unit.bytes, bytes.Unit);
+            Assert.Equal(End, bytes.Value.Time);
+            Assert.True(bytes.Defaults.DisableTtl);
+            Assert.Null(bytes.Defaults.AlertTemplate);
+            Assert.StartsWith("Bytes of the messages from 10:00 to 10:05 UTC: " + Ui, bytes.Value.Comment);
+            Assert.Equal(15, Int(paths[".logs/gateway/main/Lines"]));
+            Assert.Equal(0, results.BytesMissing);
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("not a number")]
+        public void AStreamRowWithoutReadableBytes_PostsItsLines_AndCountsTheBytesNotPosted(string missing)
+        {
+            var results = Results();
+            var values = results.Streams(Job(), Window,
+            [
+                StreamRow("gw", "gateway", "main", 10, "2026-12-05T10:03:00Z", bytes: "100"),
+                StreamRow("gw-legacy", "gateway", "main", 5, "2026-12-05T10:04:00Z", bytes: missing),
+                StreamRow("gw", "gateway", "audit", 3, "2026-12-05T10:01:00Z", bytes: "40"),
+            ], Ui);
+
+            var paths = ByPath(values, _gateway);
+
+            // A partial sum would understate the stream: its Bytes is not posted at all.
+            Assert.Equal(15, Int(paths[".logs/gateway/main/Lines"]));
+            Assert.False(paths.ContainsKey(".logs/gateway/main/Bytes"));
+            Assert.Contains(".logs/gateway/main/Last line", paths.Keys);
+            Assert.Equal(40d, ((DoubleSensorValue)paths[".logs/gateway/audit/Bytes"].Value).Value);
+            Assert.Equal(1, results.BytesMissing);
+        }
+
+        [Fact]
         public void AStreamSeenEarlier_PostsOnlyItsLastLineAge_InItsOwnClass_UntilItIsForgotten()
         {
             var results = Results();
