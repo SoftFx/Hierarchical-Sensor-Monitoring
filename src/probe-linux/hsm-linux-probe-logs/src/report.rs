@@ -206,6 +206,15 @@ pub fn source_states(
                 Kept::DeletionUnsupported { why } => {
                     raise(id, SourceState::DeletionOff, Some(why.clone()))
                 }
+                Kept::NoSafeHiddenName { pattern } => raise(
+                    id,
+                    SourceState::DeletionOff,
+                    Some(format!(
+                        "{path} cannot be deleted: the pattern '{pattern}' matches every hidden \
+                         name a delete could give it (a last part that is a bare * matches every \
+                         name; end it with *.log)"
+                    )),
+                ),
                 Kept::FinalPathOutsideRoot { path: real } => raise(
                     id,
                     SourceState::Error,

@@ -626,9 +626,17 @@ impl Deleter {
         {
             return Err(Kept::ChangedDuringDelete);
         }
+        if let Some(pattern) = hidden_names_matched(&folder.path, name, patterns) {
+            return Err(Kept::NoSafeHiddenName { pattern });
+        }
         let hidden = match self.hide(&folder, name, file.id, &file.source, patterns) {
             Ok(Some(hidden)) => hidden,
-            Ok(None) => return Err(Kept::NoSafeHiddenName),
+            Ok(None) => {
+                return Err(error(format!(
+                    "every hidden name for {} that no pattern matches is taken",
+                    file.path.display()
+                )))
+            }
             Err(e) => return Err(error(format!("cannot rename {}: {e}", file.path.display()))),
         };
         let mut candidate = Candidate {
@@ -663,7 +671,7 @@ impl Deleter {
 
     /// Rename `name` (the file `id`, deleted for `source`) to a hidden name in `folder` that no
     /// pattern matches and that does not exist; the name goes into the journal first. `Ok(None)`
-    /// when every name tried matches a pattern.
+    /// when every name tried matches a pattern or exists.
     fn hide(
         &mut self,
         folder: &Folder,
@@ -672,12 +680,8 @@ impl Deleter {
         source: &str,
         patterns: &[Pattern],
     ) -> io::Result<Option<String>> {
-        for attempt in 0..8u32 {
-            let hidden = match attempt {
-                0 => format!(".{name}.hsm-deleting"),
-                n => format!(".{name}.hsm-deleting-{n}"),
-            };
-            if matched_by_any(&folder.path.join(&hidden), patterns) {
+        for hidden in hidden_names(name) {
+            if matched_by_any(&folder.path.join(&hidden), patterns).is_some() {
                 continue;
             }
             match folder.stat(OsStr::new(&hidden)) {
@@ -829,15 +833,39 @@ fn hidden_name_guards(sources: &[FileSource]) -> Vec<Pattern> {
         .collect()
 }
 
-fn matched_by_any(path: &Path, patterns: &[Pattern]) -> bool {
+/// The first of `patterns` that matches `path`, as its text.
+fn matched_by_any(path: &Path, patterns: &[Pattern]) -> Option<String> {
     let strict = MatchOptions {
         require_literal_separator: true,
         ..MatchOptions::default()
     };
-    patterns.iter().any(|pattern| {
-        pattern.matches_path_with(path, MatchOptions::default())
-            || pattern.matches_path_with(path, strict)
+    patterns
+        .iter()
+        .find(|pattern| {
+            pattern.matches_path_with(path, MatchOptions::default())
+                || pattern.matches_path_with(path, strict)
+        })
+        .map(|pattern| pattern.as_str().to_string())
+}
+
+/// The hidden names a delete tries for `name`, in order.
+fn hidden_names(name: &str) -> impl Iterator<Item = String> + '_ {
+    (0..8u32).map(move |attempt| match attempt {
+        0 => format!(".{name}.hsm-deleting"),
+        n => format!(".{name}.hsm-deleting-{n}"),
     })
+}
+
+/// The pattern that matches the first hidden name for `name` in `folder` when every one of them
+/// is matched (a pattern whose last part is a bare `*` matches them all): no hidden name is safe,
+/// so the file cannot be deleted. `None` when some hidden name is free of every pattern.
+fn hidden_names_matched(folder: &Path, name: &str, patterns: &[Pattern]) -> Option<String> {
+    let mut first = None;
+    for hidden in hidden_names(name) {
+        let matched = matched_by_any(&folder.join(&hidden), patterns)?;
+        first.get_or_insert(matched);
+    }
+    first
 }
 
 /// The hidden name is still the surveyed file: the same device and inode, size and modification
@@ -1010,7 +1038,8 @@ mod tests {
             .expect("a hidden name");
         assert_eq!(hidden, ".app.log.hsm-deleting");
         assert!(!file.exists());
-        assert!(!matched_by_any(&dir.join(&hidden), &star_log));
+        assert_eq!(matched_by_any(&dir.join(&hidden), &star_log), None);
+        assert_eq!(hidden_names_matched(&dir, "app.log", &star_log), None);
         // Journaled before the rename.
         let journal: Vec<JournalEntry> =
             serde_json::from_slice(&fs::read(dir.join(JOURNAL_FILE)).unwrap()).unwrap();
@@ -1024,6 +1053,10 @@ mod tests {
         assert!(!dir.join(JOURNAL_FILE).exists());
         // A pattern that matches every name: no hidden name is safe, nothing is renamed.
         let everything = vec![Pattern::new(&format!("{}/*", dir.display())).unwrap()];
+        assert_eq!(
+            hidden_names_matched(&dir, "app.log", &everything),
+            Some(format!("{}/*", dir.display()))
+        );
         assert_eq!(
             deleter
                 .hide(&folder, "app.log", id, "app", &everything)

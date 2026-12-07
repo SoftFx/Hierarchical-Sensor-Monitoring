@@ -68,8 +68,12 @@ pub enum Kept {
     LineTooLong,
     /// Condition 4.
     OpenForWriting,
-    /// Every hidden name the agent tried matches some source's patterns.
-    NoSafeHiddenName,
+    /// Every hidden name the agent would try matches some source's patterns (`pattern` matches
+    /// the first): a pattern whose last part is a bare `*` matches every name in its folders, so
+    /// none of the source's files can be deleted. Its source shows `deletion off`.
+    NoSafeHiddenName {
+        pattern: String,
+    },
     /// The file changed between the checks and the delete; it was put back.
     ChangedDuringDelete,
     /// Windows: the file is read-only (an administrator's or an application's choice).

@@ -697,6 +697,47 @@ fn links_are_never_deleted() {
     assert!(target.exists() && hard.exists());
 }
 
+/// Field test 2026-12-07 (agent 0.18.0): a source whose last pattern part is a bare `*`
+/// (`/var/log/hsm/*/*/*`) matches every name in its folders, the hidden names of the delete too,
+/// so a delivered file can never be hidden and stays. It stayed silently: the source read `ok`
+/// and nothing said why. Its source now shows `deletion off` with the file and the pattern.
+#[test]
+fn a_pattern_that_matches_every_hidden_name_keeps_the_file_and_says_so() {
+    let mut host = Host::any_user();
+    host.config["sources"]["app"]["include"] = json!([format!("{}/*/*", host.root.display())]);
+    let file = host.file(&host.app("static.log"), b"static\nlines\n", 2 * DAY);
+    host.delivered(&file);
+    let report = host.run();
+    let pattern = format!("{}/*/*", host.root.display());
+    assert_eq!(
+        kept(&report, &file),
+        Some(Kept::NoSafeHiddenName {
+            pattern: pattern.clone()
+        }),
+        "{report:#?}"
+    );
+    assert!(file.exists());
+    assert!(host.journal_entries().is_empty());
+    let states = hsm_linux_probe_logs::report::source_states(
+        None,
+        &host.sources(),
+        &host.policies,
+        &Survey::default(),
+        Some(&report),
+    );
+    let state = &states["app"];
+    assert_eq!(
+        state.state,
+        Some(hsm_linux_probe_logs::status::SourceState::DeletionOff),
+        "{state:?}"
+    );
+    let detail = state.detail.as_deref().unwrap_or_default();
+    assert!(
+        detail.contains(&file.display().to_string()) && detail.contains(&pattern),
+        "{detail}"
+    );
+}
+
 #[test]
 #[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn without_a_policy_or_with_a_different_line_limit_nothing_goes() {

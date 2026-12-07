@@ -1141,7 +1141,9 @@ defence is its input.
   rename it checks that device, inode, size, modification time and ctime are still those of the
   survey; it writes the hidden name to a journal (`/var/lib/hsm-vector/deleting.json`), then
   renames the file to a hidden name in the same folder that no source pattern matches
-  (`renameat2(RENAME_NOREPLACE)`), reads the ctime the rename
+  (`renameat2(RENAME_NOREPLACE)`; a pattern whose last part is a bare `*`, such as
+  `/var/log/hsm/*/*/*`, matches every name, so no file in its folders is ever deleted, and its
+  source shows `deletion off` with the file and the pattern: end such a pattern with `*.log`), reads the ctime the rename
   left, checks again for writers and that device, inode, size, modification time and that ctime
   are unchanged, and unlinks it or renames it back. ctime is what catches a rewrite in place to the
   same length with the modification time put back (`touch -d`); it is never used for the age. A

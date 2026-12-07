@@ -594,7 +594,11 @@ Modules:
   so a power loss cannot leave a hidden file the journal forgot; a sync that fails keeps the entry,
   and a later pass that finds the hidden name gone drops it once the folder syncs. Then
   `renameat2(RENAME_NOREPLACE)` to `.<name>.hsm-deleting[-n]` (a name no source
-  pattern matches), re-scan writers, compare dev/inode/size/mtime and ctime (the survey's ctime before the rename,
+  pattern matches, as a glob walk or as a whole path; a pattern whose last part is a bare `*`, such
+  as `/var/log/hsm/*/*/*`, matches all of them, so no file of its folders can be deleted: the file
+  is kept as `NoSafeHiddenName { pattern }` and its source shows `deletion off` naming the file and
+  the pattern — field test 2026-12-07, where it stayed silent with the source `ok`; end such a
+  pattern with `*.log`), re-scan writers, compare dev/inode/size/mtime and ctime (the survey's ctime before the rename,
   the rename's own ctime after it; ctime catches a same-length rewrite with mtime restored and is
   never an age), unlink or rename back. Outside `/var/log/hsm` only with `deleteOutsideRoot` and a
   policy root. Symlinks, hard
