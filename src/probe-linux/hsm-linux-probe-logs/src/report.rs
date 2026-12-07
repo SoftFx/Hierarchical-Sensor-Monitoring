@@ -142,18 +142,17 @@ impl Counter {
 
 /// How much each source's read errors grew since the previous reading (#2101): the series that
 /// grew, by how much. Vector's counters restart with Vector: a series lower than before counts from
-/// 0; one seen for the first time is the baseline (its count may be from before the agent looked).
-/// A series missing from a reading keeps its baseline for [`MISSED_READINGS`] readings: a reading
-/// taken while a new metrics connection's lines are still arriving lacks some, and dropping their
-/// baselines would lose the errors counted meanwhile.
+/// 0; one seen for the first time, or back after missing from a reading, is the baseline (its count
+/// may be from before the agent looked, or from a Vector that restarted meanwhile, whose counter
+/// can be above the old one: never growth). Only a reading that is unavailable altogether is not
+/// measured, which leaves the baselines as they were. At most [`MAX_SERIES`] baselines are kept.
 #[derive(Debug, Default)]
 pub struct ReadErrorTracker {
-    /// Each series' last value, and how many readings in a row it was missing from.
-    last: HashMap<ReadErrorKey, (f64, u32)>,
+    last: HashMap<ReadErrorKey, f64>,
 }
 
-/// Readings in a row a series may be missing from before its baseline is dropped.
-pub const MISSED_READINGS: u32 = 10;
+/// The most series with a baseline: past it, the rest (in key order) are not measured.
+pub const MAX_SERIES: usize = 4096;
 
 /// The read errors of one pass: each series that grew, and by how much.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -164,9 +163,10 @@ impl ReadErrorTracker {
     /// next reading is measured from the last one there was.
     pub fn measure(&mut self, errors: &ReadErrors) -> PassReadErrors {
         let mut grew = BTreeMap::new();
-        for (key, &value) in &errors.0 {
+        let mut next = HashMap::new();
+        for (key, &value) in errors.0.iter().take(MAX_SERIES) {
             let delta = match self.last.get(key) {
-                Some(&(before, _)) if value >= before => value - before,
+                Some(&before) if value >= before => value - before,
                 // Vector restarted: its counter started again.
                 Some(_) => value,
                 None => 0.0,
@@ -174,14 +174,9 @@ impl ReadErrorTracker {
             if delta >= 1.0 {
                 grew.insert(key.clone(), delta as u64);
             }
-            self.last.insert(key.clone(), (value, 0));
+            next.insert(key.clone(), value);
         }
-        self.last.retain(|key, (_, missed)| {
-            if !errors.0.contains_key(key) {
-                *missed += 1;
-            }
-            *missed <= MISSED_READINGS
-        });
+        self.last = next;
         PassReadErrors(grew)
     }
 }
@@ -563,7 +558,7 @@ mod tests {
         let mut tracker = ReadErrorTracker::default();
         for from in [0, 10_000, 20_000] {
             tracker.measure(&many(from));
-            assert!(tracker.last.len() <= 4096, "{}", tracker.last.len());
+            assert_eq!(tracker.last.len(), MAX_SERIES);
         }
     }
 
