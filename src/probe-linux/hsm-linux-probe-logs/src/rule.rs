@@ -20,7 +20,7 @@
 //! the deletion roots and any doubt of the survey still keep the file, and the delete is the same
 //! safe delete as case 1.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -96,14 +96,22 @@ pub enum Kept {
     },
 }
 
-/// What to do about [`Kept::HiddenNameReadByOtherSource`]: narrow the other source's include. An
-/// exclude of the hidden names cannot be saved: HSM refuses a mask part that starts with `.` and
-/// has a wildcard (the glob would match `..` with it; `schema::check_pattern`, and the server's
-/// `ProductLogsValidator`).
-pub fn hidden_name_remedy(source: &str) -> String {
+/// What to do about [`Kept::HiddenNameReadByOtherSource`] for a file in `folder`. First: add
+/// `<folder>/*.hsm-deleting*` to the other source's exclude, which changes nothing else it reads.
+/// The last part starts with `*`, not `.`: HSM refuses a part that starts with `.` and has a
+/// wildcard (the glob would match `..` with it; `schema::check_pattern`, the server's
+/// `HostConfigurationSchema`), while a leading `*` matches the dot all the same, in Vector's
+/// exclude as in the helper's. Otherwise: narrow that source's include, which also drops whatever
+/// else the narrowed include no longer matches.
+pub fn hidden_name_remedy(source: &str, folder: &Path) -> String {
+    let exclude = format!(
+        "{}/*.hsm-deleting*",
+        glob::Pattern::escape(&folder.to_string_lossy())
+    );
     format!(
-        "narrow the include of source '{source}' so it does not match the file's hidden names \
-         (.<name>.hsm-deleting): end it with *.log, or name the files"
+        "add '{exclude}' to the exclude of source '{source}' (nothing else it reads changes); or \
+         narrow its include so it no longer matches .<name>.hsm-deleting*, and it then stops \
+         reading whatever the narrowed include drops"
     )
 }
 

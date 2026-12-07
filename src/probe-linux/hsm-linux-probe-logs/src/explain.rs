@@ -455,7 +455,7 @@ fn hint(
             "source '{source}' would read every free hidden name a delete could give it but does \
              not read the file: should the hidden file stay, '{source}' would ship it (Vector \
              keeps read positions per source); {}",
-            crate::rule::hidden_name_remedy(source)
+            crate::rule::hidden_name_remedy(source, file.path.parent().unwrap_or(Path::new("/")))
         ),
         Kept::ChangedDuringDelete => {
             "it changed since the survey (inode, size or times); the next pass looks again".into()
@@ -546,10 +546,10 @@ mod tests {
         );
     }
 
-    /// The remedy is one HSM accepts: narrow the other source's include (an exclude of the hidden
-    /// names, a mask part that starts with '.' and has a wildcard, is refused).
+    /// The remedy is one HSM saves: an exclude of the hidden names whose last part starts with
+    /// `*` (one that starts with '.' and has a wildcard is refused), naming the file's folder.
     #[test]
-    fn a_hidden_name_another_source_reads_says_to_narrow_its_include() {
+    fn a_hidden_name_another_source_reads_prints_an_exclude_hsm_saves() {
         let (file, now) = file(5_400, 7292, 42);
         let survey = survey(&[("src-root", 42, 7292)]);
         let (host, policy) = field_policy();
@@ -563,9 +563,10 @@ mod tests {
             0,
         );
         assert!(
-            line.contains("narrow the include of source 'b'")
-                && line.contains("*.log")
-                && !line.contains("exclude '"),
+            line.contains(
+                "add '/var/log/hsm/fieldtest/static/*.hsm-deleting*' to the exclude of source 'b'"
+            ) && line.contains("narrow its include")
+                && !line.contains("*.log"),
             "{line}"
         );
     }

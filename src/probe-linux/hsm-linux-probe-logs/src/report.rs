@@ -212,7 +212,12 @@ pub fn source_states(
                     Some(format!(
                         "{path} cannot be deleted: source '{source}' would read its hidden name \
                          but does not read the file; {}",
-                        crate::rule::hidden_name_remedy(source)
+                        crate::rule::hidden_name_remedy(
+                            source,
+                            std::path::Path::new(&path)
+                                .parent()
+                                .unwrap_or(std::path::Path::new("/"))
+                        )
                     )),
                 ),
                 Kept::FinalPathOutsideRoot { path: real } => raise(
