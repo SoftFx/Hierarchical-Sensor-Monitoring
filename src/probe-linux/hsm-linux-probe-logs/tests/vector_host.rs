@@ -89,6 +89,8 @@ struct ChildVector {
     config_dir: PathBuf,
     log: PathBuf,
     child: Option<Child>,
+    /// Its environment (the unit's is empty); the Docker tests point `DOCKER_HOST` at a fake.
+    env: Vec<(String, String)>,
 }
 
 impl ChildVector {
@@ -98,6 +100,7 @@ impl ChildVector {
             config_dir,
             log,
             child: None,
+            env: Vec::new(),
         }
     }
 
@@ -156,6 +159,7 @@ impl VectorService for ChildVector {
             .args(["--threads", "2", "--watch-config", "--config-dir"])
             .arg(&self.config_dir)
             .env_clear()
+            .envs(self.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -1103,5 +1107,281 @@ fn a_delivered_file_renamed_to_its_hidden_name_is_not_read_again() {
             fs::read_to_string(&received).unwrap_or_default()
         );
     }
+    drop(receiver);
+}
+
+/// A Docker Engine API on a unix socket, enough for Vector's `docker_logs` source: the event
+/// stream (held open, nothing happens), the running containers, their inspect, and their logs.
+/// The logs of `broken` are what Docker answered on the field host for a json-file log with NUL
+/// bytes in it (#2101): one frame of stream type 3, no timestamp, then the end of the answer. The
+/// logs of every other container are an open stream with nothing in it yet.
+struct FakeDocker {
+    socket: PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Logs requests per container id.
+    requests: std::sync::Arc<std::sync::Mutex<BTreeMap<String, usize>>>,
+}
+
+impl FakeDocker {
+    fn start(socket: &Path, containers: &[(&str, &str)], broken: &str) -> FakeDocker {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let listener = UnixListener::bind(socket).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests: Arc<Mutex<BTreeMap<String, usize>>> = Arc::default();
+        let containers: Vec<(String, String)> = containers
+            .iter()
+            .map(|(id, name)| ((*id).to_string(), (*name).to_string()))
+            .collect();
+        let broken = broken.to_string();
+        let (stop_flag, counts) = (Arc::clone(&stop), Arc::clone(&requests));
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Ok(mut stream) = stream else { continue };
+                let (containers, broken) = (containers.clone(), broken.clone());
+                let (stop, counts) = (Arc::clone(&stop_flag), Arc::clone(&counts));
+                thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_string();
+                    let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                    let route = path.split('?').next().unwrap_or("").to_string();
+                    let hold_open = |mut stream: UnixStream, head: &[u8]| {
+                        let _ = stream.write_all(head);
+                        while !stop.load(Ordering::SeqCst) {
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    };
+                    let json = |mut stream: UnixStream, body: Value| {
+                        let body = body.to_string();
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        );
+                    };
+                    if route.ends_with("/events") {
+                        hold_open(
+                            stream,
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                              Transfer-Encoding: chunked\r\n\r\n",
+                        );
+                    } else if route.ends_with("/containers/json") {
+                        let list: Vec<Value> = containers
+                            .iter()
+                            .map(|(id, name)| json!({"Id": id, "Names": [format!("/{name}")]}))
+                            .collect();
+                        json(stream, Value::Array(list));
+                    } else if let Some((id, name)) = containers
+                        .iter()
+                        .find(|(id, _)| route.ends_with(&format!("/containers/{id}/json")))
+                    {
+                        json(
+                            stream,
+                            json!({"Id": id, "Name": format!("/{name}"),
+                                   "Created": "2026-12-01T00:00:00.000000000Z",
+                                   "Config": {"Image": "datalust/seq", "Labels": {}}}),
+                        );
+                    } else if let Some((id, _)) = containers
+                        .iter()
+                        .find(|(id, _)| route.ends_with(&format!("/containers/{id}/logs")))
+                    {
+                        *counts.lock().unwrap().entry(id.clone()).or_insert(0) += 1;
+                        let head = b"HTTP/1.1 200 OK\r\n\
+                                     Content-Type: application/vnd.docker.multiplexed-stream\r\n\
+                                     Connection: close\r\n\r\n";
+                        if *id == broken {
+                            let message = b"Error grabbing logs: invalid character '\\x00' \
+                                            looking for beginning of value\n";
+                            let mut frame = vec![3, 0, 0, 0];
+                            frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
+                            frame.extend_from_slice(message);
+                            let _ = stream.write_all(head);
+                            let _ = stream.write_all(&frame);
+                        } else {
+                            hold_open(stream, head);
+                        }
+                    } else {
+                        json(stream, json!({}));
+                    }
+                });
+            }
+        });
+        FakeDocker {
+            socket: socket.to_path_buf(),
+            stop,
+            requests,
+        }
+    }
+
+    fn logs_requests(&self, id: &str) -> usize {
+        self.requests.lock().unwrap().get(id).copied().unwrap_or(0)
+    }
+}
+
+impl Drop for FakeDocker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&self.socket);
+    }
+}
+
+/// #2101, the field host's loop on the bundled Vector: Docker answers the logs of one container
+/// with an error frame without a timestamp; Vector ships it, fails to parse its timestamp and
+/// asks again at once, without end. The helper's pass finds it from Vector's per-container
+/// `parser_failed` errors, holds that container (excluded, by its full id, from the source that
+/// reported it), and Vector stops asking Docker for its log, which also stops Docker's own
+/// journal line per request; the other container stays watched. Its status names the container;
+/// recreated (its folder gone), it is read again.
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+fn a_container_whose_log_docker_cannot_read_is_held_and_vector_stops_asking() {
+    use hsm_linux_probe_logs::containers::{ContainerGuard, STATE_FILE};
+    use hsm_linux_probe_logs::report::{not_read_sources, ReadErrorTracker};
+    let broken = "a864bf6c3b0f21e2d8a0e71bd0a5fd7c0e0d2c6b5a4f3e2d1c0b9a8f7e6d5c4b";
+    let healthy = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut host = Host::new("docker-loop", Duration::from_secs(30));
+    let docker = FakeDocker::start(
+        &host.dir.join("docker.sock"),
+        &[(broken, "app-seq"), (healthy, "app-good")],
+        broken,
+    );
+    host.applier.service.env = vec![(
+        "DOCKER_HOST".into(),
+        format!("unix://{}", host.dir.join("docker.sock").display()),
+    )];
+    // Docker's own folder of the broken container, as the helper reads it.
+    let docker_root = host.dir.join("docker");
+    let folder = docker_root.join("containers").join(broken);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("config.v2.json"), r#"{"Name": "/app-seq"}"#).unwrap();
+    fs::write(
+        folder.join(format!("{broken}-json.log")),
+        b"{\"log\":\"a\"}\n\0\0",
+    )
+    .unwrap();
+    let mut guard = ContainerGuard::new(host.dir.join(STATE_FILE), docker_root);
+    let mut tracker = ReadErrorTracker::default();
+
+    let receiver = Receiver::start(&host.dir);
+    let spec = json!({
+        "sources": {"ctr": {"type": "docker_logs", "includeContainers": ["app-"]}},
+        "sinks": {
+            "class_short": {
+                "type": "http",
+                "inputs": ["ctr"],
+                "uri": receiver.uri(),
+                "auth": {"strategy": "basic", "user": "SECRET[store.short_user]",
+                         "password": "SECRET[store.short_password]"}
+            }
+        }
+    });
+    let sent = host.configuration("v1", vec![("ctr.json", spec)]);
+    let report = host.apply(&sent);
+    assert_eq!(report.vector, VectorOutcome::Started, "{}", host.log());
+    wait_for("the loop", Duration::from_secs(60), &host, || {
+        docker.logs_requests(broken) > 200
+    });
+
+    // Two passes of the helper: the first reading is the baseline, the second sees the loop.
+    let pass = |tracker: &mut ReadErrorTracker, host: &Host| {
+        host.applier.metrics.scrape().expect("Vector's metrics");
+        tracker.measure(&host.applier.metrics.read_errors())
+    };
+    wait_for(
+        "the parse errors in the metrics",
+        Duration::from_secs(30),
+        &host,
+        || {
+            host.applier.metrics.scrape().is_ok()
+                && host
+                    .applier
+                    .metrics
+                    .read_errors()
+                    .0
+                    .keys()
+                    .any(|key| key.container.as_deref() == Some(broken))
+        },
+    );
+    pass(&mut tracker, &host);
+    thread::sleep(Duration::from_secs(5));
+    let errors = pass(&mut tracker, &host);
+    let now_ms = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let notes = guard.update(&errors, now_ms);
+    assert_eq!(notes.len(), 1, "{errors:?}");
+    assert!(
+        notes[0].starts_with("container app-seq (a864bf6c3b0f) is not read until "),
+        "{}",
+        notes[0]
+    );
+
+    // Applied: the source leaves out that container only, and Vector stops asking for it.
+    let held = guard.exclude_in(&sent, now_ms);
+    let report = host.apply(&held);
+    assert_eq!(report.vector, VectorOutcome::Reloaded, "{}", host.log());
+    let rendered = fs::read_to_string(host.applier.layout.config_dir().join("ctr.json")).unwrap();
+    let rendered: Value = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(
+        rendered["sources"]["ctr"]["exclude_containers"],
+        json!([broken])
+    );
+    thread::sleep(Duration::from_secs(2));
+    let after_reload = docker.logs_requests(broken);
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(
+        docker.logs_requests(broken),
+        after_reload,
+        "Vector still asks Docker for the held container's log"
+    );
+    // The other container is watched by the reloaded source: it asked for its log again.
+    assert!(docker.logs_requests(healthy) >= 2, "{}", host.log());
+    // Its errors stopped; its status names it, and nothing else is reported for its source.
+    pass(&mut tracker, &host);
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        pass(&mut tracker, &host),
+        Default::default(),
+        "Vector still reports read errors"
+    );
+    let not_read = guard.not_read(now_ms);
+    assert_eq!(not_read.len(), 1);
+    assert_eq!(not_read[0].source, "ctr");
+    assert!(
+        not_read[0].detail.starts_with(
+            "container app-seq (a864bf6c3b0f) is not read: Docker cannot read its log"
+        ),
+        "{}",
+        not_read[0].detail
+    );
+    assert!(not_read_sources(&errors, &guard.held_ids(now_ms)).is_empty());
+
+    // Recreated: the old container's folder is gone, so is its hold.
+    fs::remove_dir_all(&folder).unwrap();
+    let notes = guard.update(&Default::default(), now_ms + 1);
+    assert_eq!(
+        notes,
+        vec!["container app-seq (a864bf6c3b0f) is gone: its hold ends"]
+    );
+    assert_eq!(guard.exclude_in(&sent, now_ms + 1), sent);
     drop(receiver);
 }
