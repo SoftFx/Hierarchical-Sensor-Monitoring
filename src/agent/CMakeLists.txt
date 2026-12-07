@@ -168,7 +168,8 @@ if(HSM_AGENT_BUILD_TESTS)
                 agent_apply_update_started_again_by_something_else_is_restarted
                 agent_apply_update_rollback_on_a_stopped_service_starts_nothing
                 agent_apply_update_previous_version_not_running_is_not_rolled_back
-                agent_apply_update_previous_version_still_starting_is_said_so)
+                agent_apply_update_previous_version_still_starting_is_said_so
+                agent_apply_update_unreadable_state_changes_nothing)
             add_test(NAME ${name} COMMAND hsm_agent_tests ${name})
         endforeach()
     endif()

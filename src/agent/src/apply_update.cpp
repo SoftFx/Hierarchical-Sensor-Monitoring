@@ -546,8 +546,17 @@ namespace hsm::agent
 
         // --- Stop the service ------------------------------------------------------------------
         // A service that was running must be running again if the swap fails; one that was
-        // stopped stays stopped.
-        const bool was_running = service.State() != SERVICE_STOPPED;
+        // stopped stays stopped. Which it was is read here, once: a state that cannot be read is
+        // not taken for "running" (State() answers 0 then), which would have a service that was
+        // stopped started by the rollback, and left running after the gate.
+        const DWORD state_before = service.State();
+        if (state_before == 0)
+        {
+            error("update: cannot read the state of the HSMAgent service; nothing is changed");
+            discard_staged();
+            return 1;
+        }
+        const bool was_running = state_before != SERVICE_STOPPED;
 
         if (was_running)
             info("update: stopping the HSMAgent service (up to 60 s)");

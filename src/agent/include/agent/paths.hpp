@@ -42,7 +42,7 @@ namespace hsm::agent
     // The install directory is the directory of the RUNNING exe, never %ProgramFiles% (#1812): a
     // service installed elsewhere (e.g. a 64-bit exe under "Program Files (x86)", whose process sees
     // the other folder as %ProgramFiles%) stages, swaps, rolls back and cleans up in its own folder.
-    // Both commands run as the service's own exe, and refuse any other (IsInstalledExe), so the
+    // Both commands run as the service's own exe, and refuse any other (IsExe), so the
     // files they touch are the service's.
 
     /// Full path of the running executable (GetModuleFileNameW), or empty on failure.
@@ -82,14 +82,24 @@ namespace hsm::agent
     /// it is.
     std::wstring ExeOfServiceBinaryPath(const std::wstring& binary_path);
 
+    /// The directory of a full path: what precedes its last separator. On the root of a drive the
+    /// separator stays (`C:\hsm-agent.exe` → `C:\`): a bare `C:` names the current directory of the
+    /// drive, not its root. Pure.
+    std::wstring DirectoryOfPath(const std::wstring& full_path);
+
     /// True when two paths name the same file: the volume and the file id of the opened files
-    /// agree, so another spelling of it (a short name, a link) is not taken for another file.
-    /// False when either path cannot be opened, or carries no file id.
+    /// agree, so another spelling of it (a short name, a path through a junction) is not taken for
+    /// another file. A hard link and a file symlink are the same file too: see `IsExe` for what
+    /// tells them apart. False when either path cannot be opened, or carries no file id.
     bool SameFile(const std::wstring& a, const std::wstring& b);
 
-    /// True when `registered` is `exe`: the same fully qualified path, or the same file
-    /// (`SameFile`). A path that is not fully qualified is never taken for `exe`: it is found
-    /// through the search path of the account that starts it.
+    /// True when `registered` and `exe` are one entry of one directory — what a rename of `exe`
+    /// moves: the same fully qualified path, or the same file (`SameFile`) in the same directory
+    /// under the name the directory holds. Another spelling of the installed exe counts (a short
+    /// name, a path through a junction). A hard link, or a file symlink to it, does not: the same
+    /// file under another entry, which a rename of the one leaves where it was. A path that is not
+    /// fully qualified is never taken for `exe`: it is found through the search path of the account
+    /// that starts it.
     bool IsExe(const std::wstring& registered, const std::wstring& exe);
 
     /// True when the service registered with `binary_path` is started from `exe`: the exe of the

@@ -1252,13 +1252,13 @@ namespace
 
     // #2026: --update replaces the exe that runs it, which must be the binary the HSMAgent service
     // is registered with, wherever the agent is installed (#1812). A service installed from another
-    // folder would go on
-    // running its own exe while the health gate passed on it, and the update would be reported a
-    // success that never reached the service. The registered path is resolved the way Windows
-    // starts the service (quotes, arguments, a path left unquoted), and compared by file identity
-    // so that another spelling of the same file is not mistaken for another file. What --update
-    // asks of it is ServiceBinaryIs; these are its parts and its answers, checked against what
-    // CreateProcess starts for the same text.
+    // folder would go on running its own exe while the health gate passed on it, and the update would
+    // be reported a success that never reached the service. The registered path is resolved the way
+    // Windows starts the service (quotes, arguments, a path left unquoted), and compared as one
+    // entry of one directory — the same file, in the same directory, under the same name — so that
+    // another spelling of the installed exe is not mistaken for another, and a hard link to it is
+    // not taken for it. What --update asks of it is ServiceBinaryIs; these are its parts and its
+    // answers, checked against what CreateProcess starts for the same text.
     void ServiceBinaryPathNamesTheExe()
     {
         using hsm::agent::ExeOfServiceBinaryPath;
@@ -1358,6 +1358,70 @@ namespace
         Check(IsExe(slashed, file.wstring()), "the same path with forward slashes");
         Check(!IsExe(other.wstring(), file.wstring()), "another file is not it");
         Check(!IsExe(file.wstring().substr(2), file.wstring()), "a path without its drive is never taken for it");
+
+        // The same file through another entry of the directory. --update renames the entry that the
+        // exe running it names: a service registered with the other entry would go on starting the
+        // old binary from it, under a health gate that passes on it. (A hard link needs no
+        // elevation to make; checked on this machine: the file id is the same, the folder or the
+        // name is not.)
+        const std::filesystem::path elsewhere = dir / "elsewhere";
+        std::filesystem::create_directories(elsewhere, ec);
+        const std::filesystem::path linked_elsewhere = elsewhere / "hsm-agent.exe";
+        Check(CreateHardLinkW(linked_elsewhere.c_str(), file.c_str(), nullptr) != FALSE, "setup: a hard link, in another folder");
+        const std::filesystem::path linked_beside = dir / "agent-two.exe";
+        Check(CreateHardLinkW(linked_beside.c_str(), file.c_str(), nullptr) != FALSE, "setup: a hard link, under another name");
+        Check(SameFile(file.wstring(), linked_elsewhere.wstring()), "a hard link is the same file");
+        Check(!IsExe(file.wstring(), linked_elsewhere.wstring()), "in another folder, it is not the same entry");
+        Check(!IsExe(file.wstring(), linked_beside.wstring()), "under another name in the same folder, it is not either");
+        Check(!IsExe(linked_elsewhere.wstring(), file.wstring()), "and not the other way round");
+
+        // The folder of a path, for the two to be in the same one: the root of a drive keeps its
+        // separator, since a bare "C:" is the current directory of the drive, not its root.
+        using hsm::agent::DirectoryOfPath;
+        Check(DirectoryOfPath(L"C:\\hsm-agent.exe") == L"C:\\", "the root of a drive");
+        Check(DirectoryOfPath(L"C:/hsm-agent.exe") == L"C:\\", "the root of a drive, with a forward slash");
+        Check(DirectoryOfPath(L"D:\\HSM Agent\\hsm-agent.exe") == L"D:\\HSM Agent", "a folder");
+        Check(DirectoryOfPath(L"\\\\server\\share\\Agent\\hsm-agent.exe") == L"\\\\server\\share\\Agent", "a share");
+
+        // Another spelling of the folder names the same entry: its 8.3 name, on a volume that has
+        // them, and a junction to it.
+        if (GetShortPathNameW(dir.c_str(), short_path, MAX_PATH) > 0 && std::wstring(short_path) != dir.wstring())
+            Check(IsExe((std::filesystem::path(short_path) / "hsm-agent.exe").wstring(), file.wstring()),
+                  "the short name of the folder names the same entry");
+        else
+            std::cout << "skipped: the temp folder's volume has no 8.3 names (for IsExe)\n";
+        const std::filesystem::path junction = dir / "junction";
+        if (MakeJunction(junction, dir))
+        {
+            Check(IsExe(file.wstring(), (junction / "hsm-agent.exe").wstring()), "the same entry through a junction to its folder");
+            Check(IsExe((junction / "hsm-agent.exe").wstring(), file.wstring()), "and the other way round");
+            RemoveDirectoryW(junction.c_str()); // removes the junction, not its target
+        }
+        else
+        {
+            std::cout << "skipped: a junction could not be made\n";
+        }
+
+        // A file symlink is the same file through another entry too. It needs elevation, or
+        // Developer Mode: checked where it can be made.
+        const std::filesystem::path sym_other_name = elsewhere / "agent-link.exe";
+        if (CreateSymbolicLinkW(sym_other_name.c_str(), file.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != FALSE)
+        {
+            Check(SameFile(file.wstring(), sym_other_name.wstring()), "a file symlink is the same file");
+            Check(!IsExe(file.wstring(), sym_other_name.wstring()), "under another name, it is not the same entry");
+            const std::filesystem::path elsewhere_more = dir / "through-a-link";
+            std::filesystem::create_directories(elsewhere_more, ec);
+            const std::filesystem::path sym_same_name = elsewhere_more / "hsm-agent.exe";
+            Check(CreateSymbolicLinkW(sym_same_name.c_str(), file.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != FALSE,
+                  "setup: a file symlink under the same name, in another folder");
+            Check(!IsExe(file.wstring(), sym_same_name.wstring()), "under the same name in another folder, it is not either");
+            DeleteFileW(sym_other_name.c_str());
+            DeleteFileW(sym_same_name.c_str());
+        }
+        else
+        {
+            std::cout << "skipped: a file symlink could not be made (unelevated)\n";
+        }
 
         // The decision of --update: is the service registered with the installed exe, `file`?
         using hsm::agent::ServiceBinaryIs;
@@ -1845,6 +1909,22 @@ namespace
         Check(!fx.Said("it is stopped, start it by hand", true), "and not that it is stopped");
     }
 
+    void ApplyUpdateUnreadableStateChangesNothing()
+    {
+        // Which the service was — running, or stopped — decides what the update must leave it like.
+        // A state that cannot be read (State() answers 0) is not taken for "running": that would
+        // have a service that was stopped started by the rollback and left running.
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.state = 0;
+        CheckEq(fx.Apply(service), 1, "refused");
+        CheckEq(fx.Exe(), std::string("old"), "binary untouched");
+        Check(!fx.Has(fx.files.new_exe), "the staged file is discarded");
+        CheckEq(fx.released, 1, "and let go of, as the swap would let go of it");
+        CheckEq(service.stop_calls + service.start_calls, 0, "the service is neither stopped nor started");
+        Check(fx.Said("cannot read the state of the HSMAgent service", true), "says why");
+    }
+
     void ApplyUpdateRefusesAnotherBinary()
     {
         // A copy of the exe somewhere else (a --console run, one taken from a bundle) must not swap
@@ -1977,6 +2057,7 @@ namespace
             { "agent_apply_update_retries_start_after_rollback", ApplyUpdateRetriesStartAfterRollback },
             { "agent_apply_update_previous_version_not_running_is_not_rolled_back", ApplyUpdatePreviousVersionNotRunningIsNotRolledBack },
             { "agent_apply_update_previous_version_still_starting_is_said_so", ApplyUpdatePreviousVersionStillStartingIsSaidSo },
+            { "agent_apply_update_unreadable_state_changes_nothing", ApplyUpdateUnreadableStateChangesNothing },
             { "agent_apply_update_refuses_another_binary", ApplyUpdateRefusesAnotherBinary },
             { "agent_apply_update_unstoppable_new_binary_is_not_reported_as_rolled_back", ApplyUpdateUnstoppableNewBinaryIsNotReportedAsRolledBack },
             { "agent_apply_update_stopped_before_is_stopped_again", ApplyUpdateStoppedBeforeIsStoppedAgain },

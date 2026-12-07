@@ -253,8 +253,14 @@ names another server, or another key, updates from that server what the service 
   It goes as far as the swap when the server's version is newer, or older with `--allow-downgrade` (a
   bad release taken back: the server is pointed at the older agent release first):
   1. The service is the one the swap reaches, and the swap reaches the exe that runs the command.
-     The binary registered for `HSMAgent` must be that exe: the same path, or the same file
-     (`SameFile`: a short name, a link). The binary of a registration is found the way Windows
+     The binary registered for `HSMAgent` must be that exe — one entry of one directory, which is
+     what the swap renames (`IsExe`): the same path, or the same file (`SameFile`) in the same
+     directory under the name the directory holds. Another spelling of the installed exe counts: a
+     short name, a path through a junction to its folder. A hard link is the same file under another
+     entry, and a file symlink the same file through another: renamed, only the entry the command
+     runs would move, and the service would go on starting the old binary from its own, under a
+     health gate that passes on it — so neither is taken for it. The binary of a registration is
+     found the way Windows
      finds it when the service starts (`ExeOfServiceBinaryPath`): what is between the quotes when
      it is quoted; otherwise the first piece of the text that names a file, the shortest first, a
      folder not counting. `.exe` is added to a name without an extension, as Windows adds it. A
@@ -309,7 +315,9 @@ rollback: the previous binary is put back for the next start of the service, the
 `hsm-agent.new.exe` while it runs, and it runs on until someone stops it. The previous version was
 not running after three tries: what was started on the last try is not stopped, and the message says
 what the service is doing then, read once more for it (`HowTheServiceWasLeft`) — "start it by hand"
-only of one that is stopped, "still starting" of one that is. The failed
+only of one that is stopped, "still starting" of one that is. The service's state could not be read
+before the stop: nothing is changed — it decides what the update must leave the service like, and a
+state that cannot be read is not taken for "running". The failed
 binary is removed with the rollback (it does not run then); one that cannot be removed is removed
 at the next start of the service.
 
@@ -536,13 +544,22 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   not either, with the current folder holding the installed exe — as it does when `--update` is
   run from the install folder. `IsExe` is the half of that decision which both commands apply to the
   exe that runs them (`Prepare`): it must be the service's binary, wherever the agent is installed.
+  The same file is not the same exe: a hard link to it, in another folder and under another name
+  beside it, is the same file and not the same entry; the folder's short name, and a junction to the
+  folder, name the same entry. A file symlink — under another name, and under the same name in
+  another folder — is checked where one can be made (elevated, or with Developer Mode; the test says
+  when it skips that). Checked on a machine first, not from the documentation alone: for a hard link
+  the file id is the same, and the folder's or the name is not; for a junction, the folder's is.
+  `DirectoryOfPath`, the folder of a path for that comparison, keeps the separator on the root of a
+  drive (`C:\`): a bare `C:` is the current directory of the drive, which is another folder for
+  every process.
   `IsFile` is what tells the rollback whether the previous binary is still there.
 - Windows-only test of the agent's HTTP client (#2033): `agent_server_http_speaks_tls_only`. A
   plain TCP listener on the loopback stands in for the server: what `HttpGet` sends it opens with
   a TLS handshake record and carries no request line in clear text, from a session that verifies
   the certificate and from one that would accept any. `ParseServerUrl` gives an `http://` address
   the same host and port as an `https://` one.
-- Windows-only tests of the update's core (#2026, same exe; 14 cases, `agent_apply_update_*`), through
+- Windows-only tests of the update's core (#2026, same exe; 15 cases, `agent_apply_update_*`), through
   the `ServiceControl` seam of #1812: `ApplyStagedUpdate` runs on a temp directory with an install
   exe ("old") and a staged one ("new"), against a scripted service whose every answer the test sets.
   The swap and the start on the new binary; nothing staged changes nothing (the service is neither
@@ -553,7 +570,8 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   stopped, "still starting" of one that is; a service registered with another binary, or one
   that cannot be told, is refused before anything is touched; a new version that cannot be stopped is
   not reported as rolled back (1, "may still be running"); a service stopped before the update is
-  stopped again after the gate; one started again by something else in between is stopped and
+  stopped again after the gate; one whose state cannot be read is left alone, nothing changed; one
+  started again by something else in between is stopped and
   started once more; a rollback on a stopped service starts nothing.
   `agent_update_paths_follow_running_exe` pins the install directory to the running exe, whatever
   `%ProgramFiles%` says.

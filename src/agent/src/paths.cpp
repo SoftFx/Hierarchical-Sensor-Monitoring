@@ -140,6 +140,58 @@ namespace hsm::agent
 
     namespace
     {
+        // What `path` opens to, links followed: its volume and file id. False when it cannot be
+        // opened or read, or carries no file id (a file system may leave it empty: such a file is
+        // not known to be the same as another).
+        bool IdentityOf(const std::wstring& path, DWORD open_flags, BY_HANDLE_FILE_INFORMATION& info)
+        {
+            // Attributes only, sharing everything: this does not disturb a running service binary.
+            HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, open_flags, nullptr);
+            if (file == INVALID_HANDLE_VALUE)
+                return false;
+            info = {};
+            const BOOL read = GetFileInformationByHandle(file, &info) && (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0);
+            CloseHandle(file);
+            return read != FALSE;
+        }
+
+        bool FileIdentityOf(const std::wstring& path, BY_HANDLE_FILE_INFORMATION& info)
+        {
+            return IdentityOf(path, FILE_ATTRIBUTE_NORMAL, info);
+        }
+
+        // A folder opens as one with FILE_FLAG_BACKUP_SEMANTICS; a junction in the path is followed,
+        // as every open follows it.
+        bool DirectoryIdentityOf(const std::wstring& path, BY_HANDLE_FILE_INFORMATION& info)
+        {
+            return IdentityOf(path, FILE_FLAG_BACKUP_SEMANTICS, info);
+        }
+
+        bool SameIdentity(const BY_HANDLE_FILE_INFORMATION& a, const BY_HANDLE_FILE_INFORMATION& b)
+        {
+            return a.dwVolumeSerialNumber == b.dwVolumeSerialNumber && a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow;
+        }
+
+        // The name the directory holds for `path`: the long one, whatever the case or the short
+        // spelling of the path. False when there is no such entry.
+        bool EntryName(const std::wstring& path, std::wstring& name)
+        {
+            WIN32_FIND_DATAW found = {};
+            const HANDLE search = FindFirstFileW(path.c_str(), &found);
+            if (search == INVALID_HANDLE_VALUE)
+                return false;
+            FindClose(search);
+            name = found.cFileName;
+            return true;
+        }
+
+        bool SameDirectory(const std::wstring& a, const std::wstring& b)
+        {
+            BY_HANDLE_FILE_INFORMATION info[2] = {};
+            return DirectoryIdentityOf(a, info[0]) && DirectoryIdentityOf(b, info[1]) && SameIdentity(info[0], info[1]);
+        }
+
         // A path with a drive letter or a UNC server at its start: it names a file wherever the
         // process is, unlike a bare name or one without its drive.
         bool IsFullyQualified(const std::wstring& path)
@@ -194,39 +246,45 @@ namespace hsm::agent
         }
     }
 
+    std::wstring DirectoryOfPath(const std::wstring& full_path)
+    {
+        const std::size_t separator = full_path.find_last_of(L"\\/");
+        std::wstring directory = full_path.substr(0, separator);
+        // The root of a drive keeps its separator: a bare "C:" is the current directory of the
+        // drive, which is another folder for every process.
+        if (separator == 2 && full_path[1] == L':')
+            directory += L'\\';
+        return directory;
+    }
+
     bool SameFile(const std::wstring& a, const std::wstring& b)
     {
         BY_HANDLE_FILE_INFORMATION info[2] = {};
-        const std::wstring* const paths[2] = { &a, &b };
-        for (int i = 0; i < 2; ++i)
-        {
-            // Attributes only, sharing everything: this does not disturb a running service binary.
-            HANDLE file = CreateFileW(paths[i]->c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (file == INVALID_HANDLE_VALUE)
-                return false;
-
-            const BOOL read = GetFileInformationByHandle(file, &info[i]);
-            CloseHandle(file);
-            if (!read)
-                return false;
-        }
-
-        // A file index of zero identifies nothing (a file system may leave it empty): such files
-        // are not known to be the same.
-        const auto identified = [](const BY_HANDLE_FILE_INFORMATION& file) {
-            return file.nFileIndexHigh != 0 || file.nFileIndexLow != 0;
-        };
-        return identified(info[0]) && identified(info[1]) && info[0].dwVolumeSerialNumber == info[1].dwVolumeSerialNumber &&
-               info[0].nFileIndexHigh == info[1].nFileIndexHigh && info[0].nFileIndexLow == info[1].nFileIndexLow;
+        return FileIdentityOf(a, info[0]) && FileIdentityOf(b, info[1]) && SameIdentity(info[0], info[1]);
     }
 
     bool IsExe(const std::wstring& registered, const std::wstring& exe)
     {
         // A path that is not fully qualified is found through the search path of the account that
         // runs it, the service's: from here it cannot be known to name the installed exe.
-        return IsFullyQualified(registered) &&
-               (_wcsicmp(FullPath(registered).c_str(), FullPath(exe).c_str()) == 0 || SameFile(registered, exe));
+        if (!IsFullyQualified(registered))
+            return false;
+
+        // One path is one entry of its directory, whatever the file system says of the file.
+        const std::wstring full_registered = FullPath(registered);
+        const std::wstring full_exe = FullPath(exe);
+        if (_wcsicmp(full_registered.c_str(), full_exe.c_str()) == 0)
+            return true;
+
+        // The same file is not enough. --update renames the entry that `exe` names, and a hard link
+        // is the same file under another entry (a file symlink: the same file through another
+        // entry): renamed, only that entry moves, and a service registered with the other name goes
+        // on starting the old binary, under a health gate that passes on it. So the two must be one
+        // entry of one directory: the same file, in the same directory — one directory through a
+        // junction or under a short name counts — under the name the directory holds.
+        std::wstring name[2];
+        return SameFile(registered, exe) && SameDirectory(DirectoryOfPath(full_registered), DirectoryOfPath(full_exe)) &&
+               EntryName(registered, name[0]) && EntryName(exe, name[1]) && _wcsicmp(name[0].c_str(), name[1].c_str()) == 0;
     }
 
     bool ServiceBinaryIs(const std::wstring& binary_path, const std::wstring& exe)
