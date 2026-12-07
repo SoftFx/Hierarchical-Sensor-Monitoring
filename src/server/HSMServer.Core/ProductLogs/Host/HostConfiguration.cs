@@ -19,7 +19,18 @@ namespace HSMServer.Core.ProductLogs.Host
         private static readonly JsonSerializerOptions Compact = new() { WriteIndented = false };
 
 
+        /// <summary>
+        /// The version of the body without <c>knownSources</c>, for an older agent: of the file names and versions and the
+        /// secrets, as before #2102.
+        /// </summary>
         public required string Version { get; init; }
+
+        /// <summary>
+        /// The version of the body with <c>knownSources</c> (#2102): of the files, the known sources and the secrets, never
+        /// <see cref="Version"/>. A directive names the version of the body the agent would be served, so an agent upgraded
+        /// to one that takes the field, or downgraded from it, sees a version it has not applied and fetches again.
+        /// </summary>
+        public string KnownSourcesVersion { get; init; }
 
         public required IReadOnlyList<HostConfigurationFile> Files { get; init; }
 
@@ -39,6 +50,12 @@ namespace HSMServer.Core.ProductLogs.Host
         /// older agent refuses a host configuration with a field it does not know (<c>deny_unknown_fields</c>), so it is
         /// served without the field; an agent that sends no version, or one that does not parse, is taken as older.
         /// </summary>
+        /// <summary>The version of the body with or without <c>knownSources</c>.</summary>
+        public string VersionFor(bool knownSources) => knownSources ? KnownSourcesVersion ?? Version : Version;
+
+        /// <summary>Whether a host that reports <paramref name="version"/> applied this configuration, with or without <c>knownSources</c>.</summary>
+        public bool IsVersion(string version) => version is not null && (version == Version || version == KnownSourcesVersion);
+
         public static bool TakesKnownSources(HostPlatform platform, string agentVersion)
         {
             if (string.IsNullOrEmpty(agentVersion) || !System.Version.TryParse(agentVersion, out var version))
@@ -60,7 +77,7 @@ namespace HSMServer.Core.ProductLogs.Host
         {
             var json = new JsonObject
             {
-                ["version"] = Version,
+                ["version"] = VersionFor(knownSources),
                 ["files"] = new JsonArray([.. Files.Select(f => (JsonNode)new JsonObject
                 {
                     ["name"] = f.Name,

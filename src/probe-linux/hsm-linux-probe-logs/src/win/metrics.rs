@@ -244,6 +244,11 @@ impl MetricsSource for FileMetrics {
         self.scrape_at(SystemTime::now(), Instant::now())
     }
 
+    fn read_errors(&self) -> Result<crate::metrics::ReadErrors, String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.state.read_errors(self.fresh, Instant::now())
+    }
+
     fn forget(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.forgotten_at = Some(SystemTime::now());

@@ -183,6 +183,12 @@ namespace HSMServer.Core.Tests.Controllers
             await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Configuration", $"{linux} applied");
             await AddReportAsync(keyA, a, "win-1/.module/Product logs/Configuration", $"{windows.Version} not fully applied: source-root.json refused");
             await AddReportAsync(keyB, b, "old-1/.module/Product logs/Configuration", "0123456789abcdef applied");
+            // #2101: a source Vector does not read is reported error with the container named; an ok one is not listed.
+            const string NotRead = "container lingua-seq (a864bf6c3b0f) is not read: Docker cannot read its log and answers with an error line";
+            await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Sources/src-containers", "error", NotRead);
+            await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Sources/src-app", "ok");
+            // A source the host no longer reports (removed or renamed; the server keeps its sensor) is not listed.
+            await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Sources/src-gone", "error", "cannot open /var/log/hsm/gone", DateTime.UtcNow.AddHours(-1));
             _records.Clear();
 
             LogHostsListDto List(Guid? product = null, string platform = null, string state = null, int? offset = null, int? limit = null) =>
@@ -194,6 +200,8 @@ namespace HSMServer.Core.Tests.Controllers
             var lin = mine.Single(h => h.Host == "lin-1/.module");
             Assert.Equal((a.Id, a.DisplayName, "linux", linux, linux, true, "current", "composed", (string)null),
                 (lin.ProductId, lin.ProductName, lin.Platform, lin.Version, lin.CurrentVersion, lin.Applied, lin.State, lin.Configuration, lin.Problem));
+            var notRead = Assert.Single(lin.SourceProblems);
+            Assert.Equal(("src-containers", "error", NotRead), (notRead.ComponentId, notRead.State, notRead.Detail));
 
             var win = mine.Single(h => h.Host == "win-1/.module");
             Assert.Equal(("windows", false, "notApplied", "source-root.json refused"), (win.Platform, win.Applied, win.State, win.Problem));
@@ -270,9 +278,10 @@ namespace HSMServer.Core.Tests.Controllers
             return key;
         }
 
-        private async Task AddReportAsync(AccessKeyModel key, ProductModel product, string path, string value)
+        private async Task AddReportAsync(AccessKeyModel key, ProductModel product, string path, string value, string comment = null, DateTime? time = null)
         {
-            var result = await _valuesCache.AddSensorValueAsync(key.Id, product.Id, new StringSensorValue { Path = path, Value = value, Time = DateTime.UtcNow });
+            var result = await _valuesCache.AddSensorValueAsync(key.Id, product.Id,
+                new StringSensorValue { Path = path, Value = value, Comment = comment, Time = time ?? DateTime.UtcNow });
 
             Assert.True(result.IsOk, result.Error);
         }

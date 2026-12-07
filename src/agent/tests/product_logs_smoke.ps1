@@ -19,7 +19,7 @@
 #   3. Vector started as the service reads a file under HSM\logs, resolves a login from shared\ and
 #      writes to metrics\ and data\ as its own account.
 #   4. The write-restricted SID experiment (ADR-0026 point 18): reported, never a failure.
-#   5. uninstall: no service, no config\, shared\, staging\, handover\, metrics\, applied.json; data\,
+#   5. uninstall: no service, no config\, incoming\, shared\, staging\, handover\, metrics\, applied.json; data\,
 #      HSM\logs and the policy file stay, data\ and the HSM\logs root without an ACE of the service's SID,
 #      and what is below HSM\logs untouched (its inherited copies stay: inert once the service is gone).
 param(
@@ -134,6 +134,7 @@ try {
     }
     Assert-Descriptor $state 'state-dir'
     Assert-Descriptor (Join-Path $state 'config') 'zone-read'
+    Assert-Descriptor (Join-Path $state 'incoming') 'zone-read'
     Assert-Descriptor (Join-Path $state 'shared') 'zone-read'
     Assert-Descriptor (Join-Path $state 'data') 'zone-write'
     Assert-Descriptor (Join-Path $state 'metrics') 'zone-write'
@@ -198,7 +199,7 @@ try {
     # --- 5. uninstall ------------------------------------------------------------------------------
     Invoke-Tool @('uninstall', $pd, $install, $Service)
     if (Get-Service -Name $Service -ErrorAction SilentlyContinue) { throw "the uninstall left $Service" }
-    foreach ($gone in 'config', 'shared', 'staging', 'handover', 'metrics', 'applied.json') {
+    foreach ($gone in 'config', 'incoming', 'shared', 'staging', 'handover', 'metrics', 'applied.json') {
         if (Test-Path (Join-Path $state $gone)) { throw "the uninstall left $gone" }
     }
     foreach ($kept in (Join-Path $state 'data'), $logs, $policy) {

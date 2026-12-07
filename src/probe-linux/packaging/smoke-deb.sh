@@ -338,7 +338,7 @@ fi
 
 echo "==> remove keeps Vector's read positions, drops its configuration and the store login"
 # What the agent and Vector create at run time (later parts of #2040).
-mkdir -p /var/lib/hsm-vector/config /var/lib/hsm-vector/data/files_root /var/lib/hsm-vector/staging
+mkdir -p /var/lib/hsm-vector/config /var/lib/hsm-vector/data/files_root /var/lib/hsm-vector/staging /var/lib/hsm-vector/incoming
 printf '{}\n' >/var/lib/hsm-vector/config/00-base.json
 mkdir -p /var/lib/hsm-vector/shared
 printf '{"short_user":"writer","short_password":"smoke-not-a-real-password"}\n' >/var/lib/hsm-vector/shared/secrets.json
@@ -364,6 +364,7 @@ apt-get remove -y -qq hsm-linux-probe >/dev/null
 [[ ! -L /etc/systemd/system/multi-user.target.wants/hsm-vector.service ]] || fail "remove left the Vector enablement link"
 [[ ! -e /var/lib/hsm-vector/config ]] || fail "remove left Vector's configuration"
 [[ ! -e /var/lib/hsm-vector/staging ]] || fail "remove left Vector's staging folder"
+[[ ! -e /var/lib/hsm-vector/incoming ]] || fail "remove left the folder Vector's configuration is written in"
 [[ ! -e /var/lib/hsm-vector/secrets.json ]] || fail "remove left the log store's write login in secrets.json"
 [[ ! -e /var/lib/hsm-vector/shared ]] || fail "remove left the shared folder: $(ls -A /var/lib/hsm-vector/shared)"
 [[ ! -e /run/hsm-linux-probe-view ]] || fail "remove left the views: $(find /run/hsm-linux-probe-view)"

@@ -36,6 +36,9 @@
 //! * [`status`] — what the helper reports to the probe, which posts it as sensors;
 //! * [`sensors`] — those sensors: their table (paths, types, units, alert) and what one status
 //!   means for them, the same for every agent that runs the bundled Vector;
+//! * `containers` — the containers whose log Docker cannot read: Vector re-reads Docker's error
+//!   line in a loop, so the helper stops reading that one container until it is recreated or its
+//!   log changes (#2101);
 //! * `helper` — one pass of the helper (`src/main.rs` runs it every 30 s).
 //!
 //! The probe itself uses only [`status`] and [`sensors`] and builds this crate without the `helper` feature.
@@ -60,6 +63,8 @@ pub mod schema;
 
 #[cfg(feature = "helper")]
 pub mod apply;
+#[cfg(all(target_os = "linux", feature = "helper"))]
+pub mod containers;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod deletion;
 #[cfg(all(target_os = "linux", feature = "helper"))]

@@ -33,7 +33,8 @@ namespace HSMServer.Core.ProductLogs.Host
 
 
     /// <summary>What the agent's request for its host configuration gets.</summary>
-    public sealed record HostConfigurationAnswer(HostConfigurationAnswerStatus Status, HostConfiguration Configuration, string Message);
+    /// <summary>The answer to an agent's fetch; <see cref="KnownSources"/>: the body has <c>knownSources</c> (#2102).</summary>
+    public sealed record HostConfigurationAnswer(HostConfigurationAnswerStatus Status, HostConfiguration Configuration, string Message, bool KnownSources = false);
 
 
     /// <summary>
@@ -56,7 +57,12 @@ namespace HSMServer.Core.ProductLogs.Host
 
     /// <summary>The host configuration of a product for each platform, and what its hosts report about it.</summary>
     public sealed record HostLogStates(Guid ProductId, IReadOnlyDictionary<HostPlatform, HostComposition> Compositions,
-        IReadOnlyList<HostConfigurationDelivery> Deliveries, IReadOnlyList<HostReportedState> Hosts);
+        IReadOnlyList<HostConfigurationDelivery> Deliveries, IReadOnlyList<HostReportedState> Hosts)
+    {
+        /// <summary>Whether the host applied the configuration composed now for its platform, with or without <c>knownSources</c>.</summary>
+        public bool IsCurrent(HostReportedState host) =>
+            host.Platform is { } platform && Compositions.TryGetValue(platform, out var composition) && composition.Configuration?.IsVersion(host.Version) == true;
+    }
 
 
     /// <summary>
@@ -235,7 +241,7 @@ namespace HSMServer.Core.ProductLogs.Host
         /// that platform's configuration, <see cref="NoConfiguration"/>, or null (no directive: the store is off, the key is
         /// unknown, or the configuration is refused now).
         /// </summary>
-        public string DirectiveFor(AccessKeyModel key, HostPlatform platform)
+        public string DirectiveFor(AccessKeyModel key, HostPlatform platform, string agentVersion = null)
         {
             if (!_store.IsOn || key is null || key.IsMaster)
                 return null;
@@ -247,14 +253,15 @@ namespace HSMServer.Core.ProductLogs.Host
 
             return composition.Outcome switch
             {
-                HostCompositionOutcome.Composed => composition.Version,
+                // The version of the body the agent would be served (#2102): with knownSources only for one that takes it.
+                HostCompositionOutcome.Composed => composition.Configuration.VersionFor(HostConfiguration.TakesKnownSources(platform, agentVersion)),
                 HostCompositionOutcome.NothingToSend => NoConfiguration,
                 _ => null,
             };
         }
 
         /// <summary>The request of an agent of the platform for its configuration, authenticated by its access key (the Key header).</summary>
-        public HostConfigurationAnswer Serve(string keyHeader, string from, HostPlatform platform)
+        public HostConfigurationAnswer Serve(string keyHeader, string from, HostPlatform platform, string agentVersion = null)
         {
             const string keyRequired = "A valid product access key is required in the 'Key' header.";
 
@@ -278,9 +285,12 @@ namespace HSMServer.Core.ProductLogs.Host
             switch (composition.Outcome)
             {
                 case HostCompositionOutcome.Composed:
-                    _deliveries[(key.Id, platform)] = new HostConfigurationDelivery(key.Id, key.DisplayName, key.ProductId, platform, composition.Version,
-                        _time.GetUtcNow().UtcDateTime, from);
-                    return new(HostConfigurationAnswerStatus.Ok, composition.Configuration, null);
+                    // knownSources (#2102) only for an agent that parses it; the delivery records the version of that body.
+                    var knownSources = HostConfiguration.TakesKnownSources(platform, agentVersion);
+
+                    _deliveries[(key.Id, platform)] = new HostConfigurationDelivery(key.Id, key.DisplayName, key.ProductId, platform,
+                        composition.Configuration.VersionFor(knownSources), _time.GetUtcNow().UtcDateTime, from);
+                    return new(HostConfigurationAnswerStatus.Ok, composition.Configuration, null, knownSources);
 
                 case HostCompositionOutcome.Refused:
                     return new(HostConfigurationAnswerStatus.Unavailable, null, composition.Reason);
@@ -342,7 +352,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 return null;
 
             foreach (var (platform, composition) in compositions)
-                if (composition.Version == version)
+                if (composition.Configuration?.IsVersion(version) == true)
                     return platform;
 
             return deliveries.Where(d => d.Version == version).OrderByDescending(d => d.At).Select(d => (HostPlatform?)d.Platform).FirstOrDefault();

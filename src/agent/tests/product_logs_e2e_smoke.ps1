@@ -380,6 +380,7 @@ try {
     Ok "$root is $rootSddl"
     Assert-Descriptor $state 'state-dir'
     Assert-Descriptor (Join-Path $state 'config') 'zone-read'
+    Assert-Descriptor (Join-Path $state 'incoming') 'zone-read'
     Assert-Descriptor (Join-Path $state 'shared') 'zone-read'
     Assert-Descriptor (Join-Path $state 'data') 'zone-write'
     Assert-Descriptor (Join-Path $state 'metrics') 'zone-write'

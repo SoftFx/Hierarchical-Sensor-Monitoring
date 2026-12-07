@@ -114,6 +114,8 @@ test.describe('Product logs page: store and hosts', () => {
             productId, productName: 'Gateway', host: markup, platform: 'linux', version: 'v1', currentVersion: 'v2', applied: true,
             state: 'behind', configuration: 'composed', problem: `${markup} refused`, status: 'Ok',
             skippedSources: [{ sourceId: 'iis', reason: 'windows only' }], lastSeen: now,
+            // #2101: a source the host reports in error is listed in the Problems cell with its text.
+            sourceProblems: [{ componentId: 'src-containers', sourceId: null, state: 'error', detail: `container ${markup} is not read` }],
           },
         ],
       });
@@ -134,6 +136,7 @@ test.describe('Product logs page: store and hosts', () => {
     await expect(rows.nth(0)).toContainText(`${markup} refused`);
     await expect(rows.nth(0)).toContainText('current: v2');
     await expect(rows.nth(0)).toContainText('iis: windows only');
+    await expect(rows.nth(0)).toContainText(`src-containers: error — container ${markup} is not read`);
     await expect(page.locator('#plAllHostsNote')).toHaveText('Hosts 1–1 of 150.');
     await expect(page.locator('#pl-pane-hosts img')).toHaveCount(0);
 

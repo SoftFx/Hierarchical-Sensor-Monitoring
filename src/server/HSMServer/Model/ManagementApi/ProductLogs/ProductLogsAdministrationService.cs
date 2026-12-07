@@ -280,6 +280,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public const int DefaultHostsPage = 100;
 
+        // A source sensor last posted this long before the host's last report is one the host no longer runs (removed or
+        // renamed; the server keeps its sensor): the agents post every source with the configuration, every minute (#2113).
+        public static readonly TimeSpan StaleSourceReport = TimeSpan.FromMinutes(5);
+
         // The values of ?state= and ?platform= of the hosts list.
         public static readonly IReadOnlyList<string> HostStates = ["current", "behind", "notApplied", "unknown"];
 
@@ -288,7 +292,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         /// <summary>
         /// Every product's hosts that report their host configuration, in one list ordered by product and host: the version
         /// each reports against the one composed now for its platform, whether it applied it and why not, the sources its
-        /// platform's configuration leaves out, and when it last reported. Filtered by product, platform (unknown: the host's
+        /// platform's configuration leaves out, the sources it reports in another state than ok (#2101: error when Vector does
+        /// not read the source or one of its containers) with its text, and when it last reported. Filtered by product, platform (unknown: the host's
         /// version is no platform's) and state, and paged (at most <see cref="MaxHostsPage"/> rows); Total counts the rows the
         /// filters match.
         /// </summary>
@@ -325,7 +330,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     foreach (var host in states.Hosts)
                     {
                         var composition = host.Platform is { } hostPlatform && states.Compositions.TryGetValue(hostPlatform, out var found) ? found : null;
-                        var current = host.Version is not null && composition?.Version == host.Version;
+                        // Either version of the configuration (with or without knownSources, #2102) is the current one.
+                        var current = states.IsCurrent(host);
 
                         rows.Add(new LogHostsListItemDto
                         {
@@ -334,7 +340,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                             Host = host.Host,
                             Platform = host.Platform?.Name(),
                             Version = host.Version,
-                            CurrentVersion = composition?.Version,
+                            CurrentVersion = current ? host.Version : composition?.Version,
                             Applied = host.Applied,
                             State = host.Version is null ? "unknown" : !host.Applied ? "notApplied" : current ? "current" : "behind",
                             Configuration = composition is null ? null : ProductLogsDtoMapper.CompositionStates[composition.Outcome],
@@ -342,6 +348,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                             Status = host.Status.ToString(),
                             SkippedSources = composition is null ? [] : [.. composition.Sources.Where(s => s.Skipped is not null)
                                 .Select(s => new LogHostSkippedSourceDto { SourceId = s.SourceId, Reason = s.Skipped })],
+                            SourceProblems = [.. host.Sources.Where(s => s.State is not null && s.State != "ok" && s.At >= host.At - StaleSourceReport)
+                                .Select(s => new LogHostSourceProblemDto { ComponentId = s.ComponentId, SourceId = s.SourceId, State = s.State, Detail = s.Detail })],
                             LastSeen = host.At,
                         });
                     }

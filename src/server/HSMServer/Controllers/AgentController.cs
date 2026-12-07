@@ -263,14 +263,13 @@ namespace HSMServer.Controllers
             if (!HostPlatforms.TryParse(platform, out var hostPlatform))
                 return BadRequest("The platform is linux or windows.");
 
-            var answer = logs.Serve(Request.Headers["Key"].ToString(), HttpContext.Connection.RemoteIpAddress?.ToString(), hostPlatform);
-
             // knownSources (#2102) only to an agent that parses it: an older one refuses a field it does not know.
-            var knownSources = HostConfiguration.TakesKnownSources(hostPlatform, Request.Headers[HSMServer.SensorApi.AgentDirectives.AgentVersionHeader].ToString());
+            var answer = logs.Serve(Request.Headers["Key"].ToString(), HttpContext.Connection.RemoteIpAddress?.ToString(), hostPlatform,
+                Request.Headers[HSMServer.SensorApi.AgentDirectives.AgentVersionHeader].ToString());
 
             return answer.Status switch
             {
-                HostConfigurationAnswerStatus.Ok => Content(answer.Configuration.ToJson(knownSources), "application/json"),
+                HostConfigurationAnswerStatus.Ok => Content(answer.Configuration.ToJson(answer.KnownSources), "application/json"),
                 HostConfigurationAnswerStatus.Unauthorized => Unauthorized(answer.Message),
                 HostConfigurationAnswerStatus.Forbidden => StatusCode(StatusCodes.Status403Forbidden, answer.Message),
                 HostConfigurationAnswerStatus.NotFound => NotFound(answer.Message),

@@ -300,6 +300,13 @@ pub fn readings_json(readings: &Readings) -> Value {
         }
         values.push(value);
     }
+    let mut not_read = json!({"path": sensors::path(sensors::NOT_READ), "type": "int",
+                              "value": readings.not_read.value,
+                              "status": status_text(readings.not_read.status)});
+    if let Some(comment) = &readings.not_read.comment {
+        not_read["comment"] = json!(comment);
+    }
+    values.push(not_read);
     if let Some((text, status)) = &readings.configuration {
         values.push(
             json!({"path": sensors::path(sensors::CONFIGURATION), "type": "string",
@@ -690,6 +697,13 @@ mod tests {
                 &json!("deleted undelivered C:\\x.log")
             )
         );
+        // Nothing Vector does not read: 0, Ok, no comment (#2101).
+        let not_read = by_path(sensors::NOT_READ).unwrap();
+        assert_eq!(
+            (&not_read["value"], &not_read["status"]),
+            (&json!(0), &json!("ok"))
+        );
+        assert!(not_read.get("comment").is_none());
         let configuration = by_path(sensors::CONFIGURATION).unwrap();
         assert_eq!(configuration["status"], "error");
         assert_eq!(
@@ -703,6 +717,37 @@ mod tests {
             assert_eq!(lag["status"], "ok", "{name}");
             assert!(lag.get("comment").is_none(), "{name}");
         }
+        // A source Vector failed to read is counted and named, still Ok: the alert tells.
+        let mut failing = status.clone();
+        failing.not_read = vec![hsm_linux_probe_logs::status::NotRead {
+            source: "src-app".into(),
+            container: None,
+            detail: "Vector reported 3 read errors for it since the last pass (globbing x3)".into(),
+        }];
+        let failing_json = CString::new(failing.render()).unwrap();
+        let values: Value = serde_json::from_str(&take(unsafe {
+            hsm_logs_readings(
+                failing_json.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut error,
+            )
+        }))
+        .unwrap();
+        let not_read = values
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|value| value["path"] == sensors::path(sensors::NOT_READ))
+            .unwrap();
+        assert_eq!(
+            (&not_read["value"], &not_read["status"], &not_read["comment"]),
+            (
+                &json!(1),
+                &json!("ok"),
+                &json!("src-app: Vector reported 3 read errors for it since the last pass (globbing x3)")
+            )
+        );
         let mut blind = status.clone();
         blind.lag.incomplete = Some("C:\\logs\\app: access denied".into());
         let blind_json = CString::new(blind.render()).unwrap();

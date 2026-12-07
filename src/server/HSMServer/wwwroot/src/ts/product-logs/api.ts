@@ -281,6 +281,7 @@ export interface LogHostsItem {
     problem: string | null;
     status: string | null;
     skippedSources: { sourceId: string; reason: string }[];
+    sourceProblems: { componentId: string; sourceId: string | null; state: string; detail: string | null }[];
     lastSeen: string | null;
 }
 
