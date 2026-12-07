@@ -605,8 +605,15 @@ Modules:
   the looser match (`*` across `/`) only orders the preference for a pattern-free name. When
   another source would read every free one, the file is kept as
   `HiddenNameReadByOtherSource { source }` and its source shows `deletion off` naming that source
-  and the exclude that lets the file go, `<folder>/.*.hsm-deleting*` (an exclude is matched
-  against the whole path; `--explain` prints the same). Only when all eight names are taken is
+  and the remedy (`rule::hidden_name_remedy`; `--explain` prints the same): add to that source's
+  exclude a mask ending in `*.hsm-deleting*` that points at the file's folder (named in the
+  message), written relative to the source's own folder as every HSM mask is — the helper does not
+  know that folder, so under the conventional root it gives the mask relative to `/var/log/hsm` as
+  an example; the exclude only drops the hidden names. Or narrow its include, which also drops
+  whatever the narrowed include no longer matches. HSM refuses an absolute mask and a part that
+  starts with `.` and has a wildcard, such as `.*.hsm-deleting*` (`ProductLogsValidator.CheckMasks`,
+  `schema::check_pattern`); the mask's leading `*` matches the dot in Vector and in
+  `Guard::excludes`. Only when all eight names are taken is
   the file kept, as `Kept::Error`. Then re-scan writers, compare dev/inode/size/mtime and ctime (the survey's ctime before the rename,
   the rename's own ctime after it; ctime catches a same-length rewrite with mtime restored and is
   never an age), unlink or rename back. Outside `/var/log/hsm` only with `deleteOutsideRoot` and a
