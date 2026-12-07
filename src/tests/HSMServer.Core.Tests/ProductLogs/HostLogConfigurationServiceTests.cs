@@ -617,8 +617,27 @@ namespace HSMServer.Core.Tests.ProductLogs
             var result = AgentController(key).GetLogConfiguration(hosts, platform);
 
             var content = Assert.IsType<Microsoft.AspNetCore.Mvc.ContentResult>(result);
-            Assert.Equal(Composed(hosts, a, expected).ToJson(), content.Content);
+            Assert.Equal(Composed(hosts, a, expected).ToJson(knownSources: false), content.Content);
             Assert.Equal(expected, Assert.Single(hosts.GetStates(a.Id).Deliveries).Platform);
+        }
+
+        // knownSources (#2102) goes only to an agent that parses it: an older one refuses a field it does not know.
+        [Theory]
+        [InlineData("linux", "0.18.3", true)]
+        [InlineData("linux", "0.18.2", false)]
+        [InlineData("windows", "0.9.3", true)]
+        [InlineData("windows", "0.9.2", false)]
+        [InlineData("linux", null, false)]
+        public async Task TheEndpoint_NamesTheKnownSources_OnlyToAnAgentThatTakesThem(string platform, string agentVersion, bool expected)
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            var result = AgentController(key, agentVersion).GetLogConfiguration(hosts, platform);
+
+            var content = Assert.IsType<Microsoft.AspNetCore.Mvc.ContentResult>(result);
+            Assert.Equal(expected, System.Text.Json.Nodes.JsonNode.Parse(content.Content)!.AsObject().ContainsKey("knownSources"));
         }
 
         [Theory]
@@ -696,10 +715,13 @@ namespace HSMServer.Core.Tests.ProductLogs
             new AgentDirectives(null, null, _time, hosts).For(AgentVersion, product, key, platformHeader);
 
         // The agent's endpoint, asked with the key in its Key header.
-        private HSMServer.Controllers.AgentController AgentController(AccessKeyModel key)
+        private HSMServer.Controllers.AgentController AgentController(AccessKeyModel key, string agentVersion = null)
         {
             var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();
             context.Request.Headers["Key"] = key.Id.ToString();
+
+            if (agentVersion is not null)
+                context.Request.Headers["X-Agent-Version"] = agentVersion;
 
             return new HSMServer.Controllers.AgentController(new Mock<HSMServer.Authentication.IUserManager>().Object, _valuesCache,
                 new Mock<HSMServer.ServerConfiguration.IServerConfig>().Object, new Mock<Microsoft.AspNetCore.Hosting.IWebHostEnvironment>().Object)
