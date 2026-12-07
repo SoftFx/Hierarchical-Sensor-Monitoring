@@ -1071,7 +1071,7 @@ defence is its input.
   (outside `/var/log/hsm` only when the source also says `deleteOutsideRoot`); `minRetentionSecs`
   the quiet period of the delivery-bound retention (below): how long a delivered file must stay
   unchanged before it goes, and the shortest retention of any source (a shorter one is raised to
-  it; since 0.17.0, before which it meant only the latter and a policy seeded then says 86400);
+  it; since 0.18.0, before which it meant only the latter and a policy seeded then says 86400);
   `deleteUndelivered` whether a file that was never delivered is deleted after its retention
   (default `true`; `false` keeps such files on this host for good); `journaldUnits` the journal units a `journald` source may
   read (glob patterns such as `app-*.service`; none by default); `containers` the container name
@@ -1120,7 +1120,7 @@ defence is its input.
   again. `applied.json` records the version and files in effect. An incomplete apply is retried
   every 5 minutes.
 - **Deletion** (every 5 minutes; ADR-0026 points 11–13) follows the **delivery-bound retention**
-  (ADR-0026 point 12, amendment 2026-12-07; since 0.17.0): a file on the host exists only to be
+  (ADR-0026 point 12, amendment 2026-12-07; since 0.18.0): a file on the host exists only to be
   delivered. A delivered file is deleted once Vector's read position for its fingerprint exists in
   exactly one source and equals its size, no other file has that fingerprint, and it was last
   changed longer ago than the quiet period (`minRetentionSecs`). A file that is not delivered (the
@@ -1180,7 +1180,7 @@ defence is its input.
 | `…/Oldest undelivered` | Int, seconds | how long the oldest of them has waited; alert above 3600 s, hourly; Error like `Undelivered bytes` |
 | `…/Errors` | Int, per minute | component errors and failed or refused requests (each retry counts) |
 | `…/Discarded events` | Int, per minute | events Vector discarded (a class route's unmatched lines included), except the internal metrics the base file's own filter `hsm_metric_series` drops |
-| `…/Undelivered files deleted` | Int, per minute | files deleted without being delivered, after their retention (0.17.0); Error with the last file, its size, age and why in the comment when above 0; alert above 0, hourly |
+| `…/Undelivered files deleted` | Int, per minute | files deleted without being delivered, after their retention (0.18.0); Error with the last file, its size, age and why in the comment when above 0; alert above 0, hourly |
 | `…/Configuration` | String | `<version> applied`, or Error with what was not applied: not fetched (and what is in effect), not taken by the helper, or refused in part |
 | `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted` (until the next deletion pass), `not applied`, `error`; the file or reason in the comment |
 

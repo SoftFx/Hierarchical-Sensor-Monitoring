@@ -365,7 +365,7 @@ starts Vector yet: the server's log settings, the configuration writer, deletion
 are later parts of #2040. The crate `hsm-linux-probe-logs` holds what the deletion rule will rest on:
 `fingerprint` (Vector 0.63's `first_lines_checksum`, CRC-64/ECMA-182 via the `crc` crate Vector uses,
 with `lines`, `ignored_header_bytes`, `max_line_bytes`, the two-byte gzip check; gzip files are
-`Compressed`, never delivered, so since 0.17.0 deleted only after their retention) and `checkpoints` (`<data_dir>/<source>/checkpoints.json`, version
+`Compressed`, never delivered, so since 0.18.0 deleted only after their retention) and `checkpoints` (`<data_dir>/<source>/checkpoints.json`, version
 "1" only, `u64` checksums parsed exactly; any other format is an error, so nothing is deleted).
 
 **Product logs: the root helper and the sensors (#2040, probe 0.16.0)** — part L2 of step 5. A new
@@ -479,7 +479,7 @@ the defaults (also for a missing file): nothing is shipped, no journal unit and 
 be read. `journaldUnits` are glob patterns over unit names (`app-*.service`; unit name characters
 plus `*?[]`), `containers` are container name prefixes (`[A-Za-z0-9_.-]`, first alphanumeric). The
 configuration can only narrow it: a sink host not listed, a pattern outside `readRoots`, a journal
-unit or container filter the policy does not cover refuses the file (since 0.17.0 a retention below
+unit or container filter the policy does not cover refuses the file (since 0.18.0 a retention below
 `minRetentionSecs` is raised to it, not refused); deletion needs the file under a `deletionRoots` entry, and outside `/var/log/hsm` also
 the source's `deleteOutsideRoot`. Roots are plain absolute (checked on the text: an interior `.` is
 refused too) printable ASCII without space, quote, `\`, `%` or `:` (they become `BindPaths=` and
@@ -545,10 +545,10 @@ Modules:
   finishes reloading, direct.md Q1); refused or not back after a restart → the last good set is put
   back. `applied.json` records what is in effect; an incomplete apply is retried every 5 min.
 - `deletion` (+ `topology`, `files`, `writers`, `rule`) — ADR-0026 points 11–13, all six conditions of
-  point 12, under the **delivery-bound retention** (point 12, amendment 2026-12-07; since 0.17.0),
+  point 12, under the **delivery-bound retention** (point 12, amendment 2026-12-07; since 0.18.0),
   fail closed. A delivered file (`rule::delivered`): the read position of the fingerprint in exactly
   one source equals the size; the fingerprint is unique on the host (never delivered otherwise);
-  mtime older than the quiet period (the policy's `minRetentionSecs`, default 3600 s; before 0.17.0
+  mtime older than the quiet period (the policy's `minRetentionSecs`, default 3600 s; before 0.18.0
   the source's retention); an undelivered one (`rule::expire`, with the policy's `deleteUndelivered`,
   default true) once its mtime is older than its retention (the source's, never less than
   `minRetentionSecs`), reported as an `ExpiredFile` (source, path, size, age, retention, why) that
@@ -625,7 +625,7 @@ Modules:
   with `survey incomplete, counts only the files it could see: …` in the comment while
   `lag.incomplete` is set — field test 2026-12-07: a survey with only doubts posted a confident 0),
   `Errors` and `Discarded events` (per-minute deltas; none after a helper restart), `Undelivered
-  files deleted` (since 0.17.0: Int delta like `Errors`, Error with the last file in the comment
+  files deleted` (since 0.18.0: Int delta like `Errors`, Error with the last file in the comment
   when above 0, Instant alert > 0 hourly, error icon), `Configuration` (String, Error
   when incomplete), `Sources/<id>` (String state, detail in the comment, at most 100; `undelivered
   deleted` until the next deletion pass). A status older
