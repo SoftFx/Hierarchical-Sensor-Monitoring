@@ -329,11 +329,23 @@ namespace
         Check(judge("0.6.8", true) == UpdateVerdict::Install, "a newer version is installed with --allow-downgrade as well");
         Check(judge("0.6.7", true) == UpdateVerdict::UpToDate, "the same version is up to date with --allow-downgrade too");
 
-        // A text that is not x.y.z is neither newer nor older: the commands refuse it.
+        // A text that is not x.y.z, and nothing else but whitespace around it, is neither newer nor
+        // older: the commands refuse it. A pre-release is not a release: taken for its number, it
+        // would be installed as one, and the release itself then be "already up to date". And an
+        // agent is never versioned otherwise.
         Check(judge("", false) == UpdateVerdict::Unreadable, "an empty version");
         Check(judge("0.6", false) == UpdateVerdict::Unreadable, "a version without its patch part");
         Check(judge("latest", false) == UpdateVerdict::Unreadable, "a word");
+        Check(judge("0.6.8-rc1", false) == UpdateVerdict::Unreadable, "a pre-release");
+        Check(JudgeUpdate("0.6.7-rc1", "0.6.7", false) == UpdateVerdict::Unreadable, "not even next to its own number");
+        Check(judge("v0.6.8", false) == UpdateVerdict::Unreadable, "a leading v");
+        Check(judge("0.6.8 beta", false) == UpdateVerdict::Unreadable, "text after a space");
+        Check(judge("0.6.8.1", false) == UpdateVerdict::Unreadable, "a fourth number");
+        Check(judge("1.-1.0", false) == UpdateVerdict::Unreadable, "a negative part");
+        Check(judge("+0.6.8", false) == UpdateVerdict::Unreadable, "a plus before a part: digits only");
+        Check(judge("2147483648.0.0", false) == UpdateVerdict::Unreadable, "a part too large to be one");
         Check(JudgeUpdate("0.6.8", "0.6", false) == UpdateVerdict::Unreadable, "an installed version that is not x.y.z");
+        Check(judge(" 0.6.8\n", false) == UpdateVerdict::Install, "whitespace around the number is not text");
     }
 
     // Guards the sensor-group directive name<->field mapping (#1198): a typo (e.g. "disk" pointing at
@@ -1461,8 +1473,11 @@ namespace
         const auto https = ParseServerUrl("https://hsm.example/install", 443);
         Check(http.ok && http.host == "hsm.example" && http.port == 443, "an http:// address is the same server, host and port");
         Check(https.ok && https.host == "hsm.example" && https.port == 443, "as an https:// one");
-        Check(ParseServerUrl("hsm.example:8443", 443).port == 8443 && ParseServerUrl("hsm.example", 8443).port == 8443,
-              "the port of the address, else the one of the config");
+        Check(ParseServerUrl("https://hsm.example:44330/x", 443).host == "hsm.example" && ParseServerUrl("https://hsm.example:44330/x", 443).port == 443 &&
+                  ParseServerUrl("https://[::1]:8443", 443).host == "[::1]" && ParseServerUrl("https://[::1]", 443).host == "[::1]",
+              "the config's port always, a port written into the address dropped as the collector's endpoint builder drops it; a bracketed IPv6 literal keeps its colons");
+        Check(ParseServerUrl("hsm.example", 8443).port == 8443,
+              "the config's port, where the address names none");
         Check(!ParseServerUrl("https://", 443).ok, "no host, no server");
 
         WSADATA wsa = {};

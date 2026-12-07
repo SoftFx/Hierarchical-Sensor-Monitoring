@@ -31,7 +31,8 @@ namespace hsm::agent
 
     /// `address` is `server.address`: `https://host[:port][/path]`, `http://…` or a bare host. All
     /// three name the same kind of server: the scheme only tells where the host starts. The port is
-    /// `config_port` unless the address names one.
+    /// `config_port` always: one written into the address is dropped, not taken, as the collector's
+    /// endpoint builder drops it — the agent's requests go where its data goes.
     ServerUrl ParseServerUrl(const std::string& address, int config_port);
 
     std::wstring Utf8ToWide(const std::string& s);

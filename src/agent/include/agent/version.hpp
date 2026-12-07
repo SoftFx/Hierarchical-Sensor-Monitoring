@@ -22,6 +22,8 @@ namespace hsm::agent
     /// Compare `offered` (what `GET /api/agent/version` says) with `installed` (the running exe's
     /// `HSM_AGENT_VERSION`), major, then minor, then patch. An equal version is up to date; a newer
     /// one is installed; an older one only when `allow_downgrade` is set (`--allow-downgrade`, to
-    /// take back a bad release).
+    /// take back a bad release). Both must be x.y.z, and nothing else but whitespace around it: a
+    /// pre-release suffix, a leading "v" or a fourth number is not a version an agent can have,
+    /// and is refused as one that cannot be read.
     UpdateVerdict JudgeUpdate(const std::string& offered, const std::string& installed, bool allow_downgrade);
 } // namespace hsm::agent

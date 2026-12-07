@@ -4,7 +4,7 @@
 
 #include "agent/version.hpp"
 
-#include <cstdio>
+#include <limits>
 
 namespace hsm::agent
 {
@@ -16,11 +16,40 @@ namespace hsm::agent
             bool ok = false;
         };
 
-        // The leading "major.minor.patch" of the text; anything after it is not looked at.
+        // The number that starts at `at` in `s`: digits only, no sign. False when none starts there,
+        // or when it would not fit an int (no version has such a part).
+        bool Number(const std::string& s, std::size_t& at, int& value)
+        {
+            std::size_t i = at;
+            int number = 0;
+            for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i)
+            {
+                const int digit = s[i] - '0';
+                if (number > (std::numeric_limits<int>::max() - digit) / 10)
+                    return false;
+                number = number * 10 + digit;
+            }
+            if (i == at)
+                return false;
+            at = i;
+            value = number;
+            return true;
+        }
+
+        // The text as "major.minor.patch", and nothing else but whitespace around it: three numbers
+        // of digits. A pre-release ("0.6.8-rc1") is not a release: taken for its number, it would be
+        // installed as 0.6.8, and the release itself then judged "already up to date". An agent is
+        // versioned x.y.z and nothing else (the release lane checks its tag against
+        // project(HsmAgent VERSION)), so a text that is not that is not an agent's version.
         SemVer ParseVersion(const std::string& s)
         {
             SemVer v;
-            if (std::sscanf(s.c_str(), "%d.%d.%d", &v.major, &v.minor, &v.patch) == 3)
+            const auto first = s.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos)
+                return v;
+            std::size_t at = first;
+            if (Number(s, at, v.major) && at + 1 < s.size() && s[at] == '.' && Number(s, ++at, v.minor) && at + 1 < s.size() && s[at] == '.' &&
+                Number(s, ++at, v.patch) && s.find_first_not_of(" \t\r\n", at) == std::string::npos)
                 v.ok = true;
             return v;
         }

@@ -209,7 +209,9 @@ control of the service), refuse when the `HSMAgent` service is not installed, an
 `--config <path>` as every mode does. Both read the server address and the access key from the
 config, fetch `GET /api/agent/version` (WinHTTP) and compare its version with `HSM_AGENT_VERSION`,
 major, then minor, then patch (`JudgeUpdate`, `src/agent/src/version.cpp`, unit-tested). A text that
-is not `x.y.z` is an error.
+is not `x.y.z`, and nothing else but whitespace around it, is an error: an agent is never versioned
+otherwise, and a pre-release taken for its number (`0.6.8-rc1` as 0.6.8) would be installed as the
+release, which would then be "already up to date".
 
 **`--update` verifies the server's certificate, whatever the config says.** The binary it installs
 runs as SYSTEM, and the SHA-256 it is checked against comes over the same connection: an
@@ -223,7 +225,10 @@ changes nothing and honours the config setting, as the sensor data does.
 
 Every request goes over TLS whatever scheme `server.address` names, the retired-port probe as
 well: `HttpGet` has no other transport (`server_http.cpp`), and an `http://` address is sent over
-TLS as the collector sends it.
+TLS as the collector sends it. The requests go to `server.port` as the collector's data does too: a
+port written into `server.address` is dropped, not taken (`ParseServerUrl`), as the collector's
+endpoint builder drops it. Taken, it would have the commands ask a port nothing listens on after
+the retired-port migration, which rewrites `port` and leaves the address.
 
 **The installed exe is the binary the `HSMAgent` service is registered with, wherever the agent is
 installed.** The install directory is the directory of that exe, never `%ProgramFiles%` by
@@ -558,7 +563,8 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   plain TCP listener on the loopback stands in for the server: what `HttpGet` sends it opens with
   a TLS handshake record and carries no request line in clear text, from a session that verifies
   the certificate and from one that would accept any. `ParseServerUrl` gives an `http://` address
-  the same host and port as an `https://` one.
+  the same host and port as an `https://` one, and the config's port whatever port the address
+  names (dropped, as the collector drops it; a bracketed IPv6 literal keeps its colons).
 - Windows-only tests of the update's core (#2026, same exe; 15 cases, `agent_apply_update_*`), through
   the `ServiceControl` seam of #1812: `ApplyStagedUpdate` runs on a temp directory with an install
   exe ("old") and a staged one ("new"), against a scripted service whose every answer the test sets.

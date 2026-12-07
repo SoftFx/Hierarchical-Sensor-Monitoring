@@ -48,8 +48,9 @@ namespace hsm::agent
             if (!url.ok)
                 return PortAnswer::Nothing;
 
-            // `port`, not url.port: a port written into server.address does not reach the collector's
-            // endpoint either, and the question here is about the port the collector is using.
+            // `url.port` is `port` (ParseServerUrl drops a port written into server.address, as the
+            // collector's endpoint builder does), and the question here is about the port the
+            // collector is using.
             //
             // Over TLS whatever scheme server.address names, as the collector sends its data (the
             // agent never enables its plaintext transport, so MakeEndpoints, allow_plaintext = false,

@@ -34,18 +34,18 @@ namespace hsm::agent
         const auto slash = addr.find('/');
         if (slash != std::string::npos)
             addr = addr.substr(0, slash);
-        // host:port
+        // A port written into the address is dropped, not taken: `config_port` always wins, the way
+        // the collector's endpoint builder treats it (HostOnly: the port is passed on its own). So
+        // whatever the agent asks of its own server goes where its data goes. A port left in the
+        // address by the retired-port migration (#1655 rewrites `port`, not the address) would else
+        // send the update commands to a port nothing listens on. Only digits after the last colon
+        // are a port: a bracketed IPv6 literal ("[::1]") keeps its colons.
         const auto colon = addr.rfind(':');
         if (colon != std::string::npos)
         {
-            try
-            {
-                u.port = std::stoi(addr.substr(colon + 1));
+            const std::string after = addr.substr(colon + 1);
+            if (!after.empty() && after.find_first_not_of("0123456789") == std::string::npos)
                 addr = addr.substr(0, colon);
-            }
-            catch (...)
-            {
-            }
         }
         u.host = addr;
         u.ok = !u.host.empty();

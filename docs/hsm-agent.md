@@ -123,7 +123,7 @@ are required; everything else has a default.
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `server.address` | — (required) | HSM Sensor API base URL, e.g. `https://hsm.company.com` |
-| `server.port` | `443` | HSM server port (one port for everything since #1590; see "Retired ports" below for 44330/44333) |
+| `server.port` | `443` | HSM server port (one port for everything since #1590; see "Retired ports" below for 44330/44333). A port written into `server.address` is ignored, for the data and for `--update` alike |
 | `server.accessKey` | — (required) | per-product access key (GUID) |
 | `server.allowUntrustedCertificate` | `false` | accept a self-signed server certificate (not by `--update`: see [Update](#update)) |
 | `server.transport` | `"session"` | `"session"` (the default since 0.6.0): one WebSocket to the server's collector session endpoint, nothing over the HTTP routes and no fallback to them; values, files and server directives all travel on it. Needs HSMServer 3.43.0 or later. `"http"`: a request per batch, for an older server or a proxy that does not pass WebSockets. Any other value refuses to start. |
