@@ -187,6 +187,8 @@ namespace HSMServer.Core.Tests.Controllers
             const string NotRead = "container lingua-seq (a864bf6c3b0f) is not read: Docker cannot read its log and answers with an error line";
             await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Sources/src-containers", "error", NotRead);
             await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Sources/src-app", "ok");
+            // A source the host no longer reports (removed or renamed; the server keeps its sensor) is not listed.
+            await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Sources/src-gone", "error", "cannot open /var/log/hsm/gone", DateTime.UtcNow.AddHours(-1));
             _records.Clear();
 
             LogHostsListDto List(Guid? product = null, string platform = null, string state = null, int? offset = null, int? limit = null) =>
@@ -276,10 +278,10 @@ namespace HSMServer.Core.Tests.Controllers
             return key;
         }
 
-        private async Task AddReportAsync(AccessKeyModel key, ProductModel product, string path, string value, string comment = null)
+        private async Task AddReportAsync(AccessKeyModel key, ProductModel product, string path, string value, string comment = null, DateTime? time = null)
         {
             var result = await _valuesCache.AddSensorValueAsync(key.Id, product.Id,
-                new StringSensorValue { Path = path, Value = value, Comment = comment, Time = DateTime.UtcNow });
+                new StringSensorValue { Path = path, Value = value, Comment = comment, Time = time ?? DateTime.UtcNow });
 
             Assert.True(result.IsOk, result.Error);
         }

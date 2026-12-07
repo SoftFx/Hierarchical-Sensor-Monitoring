@@ -673,6 +673,26 @@ mod tests {
         );
         assert_eq!(status.not_read, not_read);
         assert_eq!(Status::parse(&status.render()), Ok(status));
+
+        // A source already in error (the deletion pass could not look at its files) keeps its
+        // reason; what Vector does not read is added to it (PR #2113 review).
+        let mut status = Status::new(1, 2);
+        status.sources.insert(
+            "src-app".into(),
+            SourceStatus {
+                state: Some(SourceState::Error),
+                detail: Some("cannot open /var/log/hsm/app: permission denied".into()),
+            },
+        );
+        mark_not_read(&mut status, vec![not_read[0].clone()]);
+        assert_eq!(status.sources["src-app"].state, Some(SourceState::Error));
+        assert_eq!(
+            status.sources["src-app"].detail,
+            Some(format!(
+                "cannot open /var/log/hsm/app: permission denied; {}",
+                not_read[0].detail
+            ))
+        );
     }
 
     #[test]

@@ -692,6 +692,31 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// PR #2113 review: Docker's data-root is elsewhere, but an old `containers` folder is still
+    /// under `/var/lib/docker`. The container's folder was never seen there, so it is not "gone":
+    /// the hold stays until its time is up instead of ending in the pass that made it.
+    #[test]
+    fn a_container_never_seen_in_dockers_folder_is_not_taken_for_gone() {
+        let dir = scratch("elsewhere");
+        let root = dir.join("docker");
+        std::fs::create_dir_all(root.join("containers")).unwrap();
+        let mut guard = ContainerGuard::new(dir.join(STATE_FILE), root);
+        let now = 1_796_656_593_000;
+        let notes = guard.update(
+            &pass(&[("src-containers", PARSER_FAILED, Some(ID), 500)]),
+            now,
+        );
+        assert_eq!(notes.len(), 1, "only the hold: {notes:?}");
+        assert_eq!(guard.held_ids(now), BTreeSet::from([ID.to_string()]));
+        assert!(guard
+            .update(&PassReadErrors::default(), now + 30_000)
+            .is_empty());
+        assert_eq!(guard.held_ids(now + 30_000).len(), 1);
+        guard.update(&PassReadErrors::default(), now + HOUR);
+        assert!(guard.held_ids(now + HOUR).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Codex re-review: Vector restarted, so its counter for a healthy container is missing from
     /// one reading and back above its old value (100 before, 120 counted since). That is no
     /// growth, and nothing is held.
