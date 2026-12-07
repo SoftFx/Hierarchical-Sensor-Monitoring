@@ -56,8 +56,28 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // The sources of the platform's configuration that were left out, and why.
         public IReadOnlyList<LogHostSkippedSourceDto> SkippedSources { get; init; } = [];
 
+        // The sources the host reports in a state other than ok (#2101: error when Vector does not read the source or one
+        // of its containers), with the host's text: the file, the container or the reason.
+        public IReadOnlyList<LogHostSourceProblemDto> SourceProblems { get; init; } = [];
+
         // When the host last reported.
         public DateTime LastSeen { get; init; }
+    }
+
+
+    public sealed record LogHostSourceProblemDto
+    {
+        // The component id the host reports the source by.
+        public string ComponentId { get; init; }
+
+        // The source it is, when the server's configuration has it; null otherwise.
+        public string SourceId { get; init; }
+
+        // The state the host reports: error, line too long, deletion off, …
+        public string State { get; init; }
+
+        // The host's text for it: the file, the container or the reason.
+        public string Detail { get; init; }
     }
 
 

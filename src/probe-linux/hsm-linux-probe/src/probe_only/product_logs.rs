@@ -28,7 +28,8 @@ use hsm_linux_probe_io::clock::monotonic_ns;
 use hsm_linux_probe_logs::sensors::{
     self, oldest_undelivered_description, path, source_path, Readings, CONFIGURATION,
     CONFIGURATION_DESCRIPTION, DISCARDED_EVENTS, DISCARDED_EVENTS_DESCRIPTION, ERRORS,
-    ERRORS_DESCRIPTION, MAX_SOURCES, OLDEST_ALERT_TEMPLATE, OLDEST_UNDELIVERED, PERIOD, RUNNING,
+    ERRORS_DESCRIPTION, MAX_SOURCES, NOT_READ, NOT_READ_ALERT_TARGET, NOT_READ_ALERT_TEMPLATE,
+    NOT_READ_DESCRIPTION, OLDEST_ALERT_TEMPLATE, OLDEST_UNDELIVERED, PERIOD, RUNNING,
     RUNNING_DESCRIPTION, RUNNING_TTL, SOURCES, SOURCE_DESCRIPTION, STALE, UNDELIVERED_BYTES,
     UNDELIVERED_BYTES_DESCRIPTION, UNDELIVERED_DELETED_ALERT_TARGET,
     UNDELIVERED_DELETED_ALERT_TEMPLATE, UNDELIVERED_FILES_DELETED,
@@ -153,6 +154,7 @@ struct Sensors<'c> {
     errors: Option<IntSensor<'c>>,
     discarded: Option<IntSensor<'c>>,
     undelivered_deleted: Option<IntSensor<'c>>,
+    not_read: Option<IntSensor<'c>>,
     configuration: Option<StringSensor<'c>>,
     sources: HashMap<String, StringSensor<'c>>,
 }
@@ -292,6 +294,23 @@ impl ProductLogs<'_> {
                 }
             }
         }
+        // What Vector does not read (#2101): a state, Ok, named in the comment; the alert tells.
+        if self.sensors.not_read.is_none() {
+            match register_not_read(collector) {
+                Ok(sensor) => self.sensors.not_read = Some(sensor),
+                Err(error) => problems.push(format!("{NOT_READ}: {error}")),
+            }
+        }
+        if let Some(sensor) = &self.sensors.not_read {
+            let counted = &readings.not_read;
+            if let Err(error) = sensor.add_with(
+                counted.value,
+                collector_status(counted.status),
+                counted.comment.as_deref(),
+            ) {
+                problems.push(format!("{NOT_READ}: {error}"));
+            }
+        }
         if self.sensors.oldest.is_none() {
             match register_oldest(collector) {
                 Ok(sensor) => self.sensors.oldest = Some(sensor),
@@ -383,6 +402,33 @@ fn register_undelivered_deleted(collector: &Collector) -> hsm_collector::Result<
             AlertDestination::FromParent,
         )?
         .icon(AlertIcon::Error)?
+        .build();
+    sensor.attach_alert(&alert)?;
+    Ok(sensor)
+}
+
+/// `Not read`, with its alert: anything Vector does not read notifies, hourly, as a warning.
+fn register_not_read(collector: &Collector) -> hsm_collector::Result<IntSensor<'_>> {
+    let options = SensorOptions::default()
+        .with_unit(UNIT_COUNT)
+        .with_description(NOT_READ_DESCRIPTION);
+    let sensor = collector.int_sensor(&path(NOT_READ), &options)?;
+    let alert = collector
+        .alert(AlertKind::Instant)?
+        .condition(
+            AlertCombination::And,
+            AlertProperty::Value,
+            AlertOperation::GreaterThan,
+            AlertTarget::Const(NOT_READ_ALERT_TARGET.to_string()),
+        )?
+        .scheduled_notification(
+            NOT_READ_ALERT_TEMPLATE,
+            instant_hourly_schedule_anchor(),
+            AlertRepeat::Hourly,
+            true,
+            AlertDestination::FromParent,
+        )?
+        .icon(AlertIcon::Warning)?
         .build();
     sensor.attach_alert(&alert)?;
     Ok(sensor)

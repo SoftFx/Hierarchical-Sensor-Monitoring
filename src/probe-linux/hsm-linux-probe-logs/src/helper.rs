@@ -1,19 +1,24 @@
-//! One pass of the helper: apply the host configuration when it changed, survey the log files,
-//! track the lag, run the deletion rule when it is due, read Vector's metrics, and build the
-//! status the probe posts.
+//! One pass of the helper: read what Vector failed to read since the last pass (and hold the
+//! containers whose log Docker cannot read, `crate::containers`), apply the host configuration
+//! when it changed, survey the log files, track the lag, run the deletion rule when it is due, read
+//! Vector's metrics, and build the status the probe posts.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::apply::{policies_of, Applier, ApplyReport, Validator};
+use crate::apply::{policies_of, Applier, ApplyReport, StateFs, Validator};
+use crate::containers::{ContainerGuard, DEFAULT_DOCKER_ROOT, STATE_FILE as HELD_CONTAINERS};
 use crate::deletion::{Deleter, PassReport};
 use crate::files::Survey;
 use crate::host_config::{HostConfiguration, SourcePolicy};
 use crate::metrics::MetricsSource;
 use crate::policy::{Policy, HELPER_DROP_IN, VECTOR_DROP_IN};
 pub use crate::report::LagTracker;
-use crate::report::{pass_problems, problem_of, source_states, Counter, DeletionTotals};
+use crate::report::{
+    mark_not_read, pass_problems, problem_of, source_states, Counter, DeletionTotals, NotReadJudge,
+    PassReadErrors, ReadErrorTracker,
+};
 use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
 use crate::status::{ConfigurationStatus, Status, VectorStatus};
 use crate::topology::FileSource;
@@ -51,10 +56,20 @@ pub struct Helper<V, S, M> {
     /// What deletion passes put back, and the undelivered files they deleted, for the log
     /// ([`Helper::take_notes`]).
     notes: Vec<String>,
+    /// The sources' read errors since the last pass (#2101).
+    read_errors: ReadErrorTracker,
+    /// Which sources Vector does not read, kept for the probe's period (#2101).
+    not_read: NotReadJudge,
+    /// The containers not read because Docker cannot read their log (#2101).
+    pub containers: ContainerGuard,
 }
 
 impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
     pub fn new(applier: Applier<V, S, M>, deleter: Deleter, settings: Settings) -> Self {
+        let containers = ContainerGuard::new(
+            applier.layout.state_dir().join(HELD_CONTAINERS),
+            DEFAULT_DOCKER_ROOT.into(),
+        );
         Self {
             applier,
             deleter,
@@ -66,6 +81,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             applied: None,
             deletion: None,
             notes: Vec::new(),
+            read_errors: ReadErrorTracker::default(),
+            not_read: NotReadJudge::default(),
+            containers,
         }
     }
 
@@ -109,6 +127,21 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             status.problems.extend(crate::view::root_problems(policy));
         }
 
+        // What Vector failed to read since the last pass, and the containers it re-reads an error
+        // line of in a loop: those are held (left out of their sources) before the configuration
+        // is applied (#2101). Without a reading nothing is measured or changed: the errors are one
+        // reading of their own, so a connection that closes after a scrape is not taken for an
+        // empty one, and the next reading is measured from the last there was.
+        let now_ms = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let read_errors = match self.applier.metrics.read_errors() {
+            Ok(errors) => self.read_errors.measure(&errors),
+            Err(_) => PassReadErrors::default(),
+        };
+        let held = self.containers.update(&read_errors, now_ms);
+        self.notes.extend(held);
+
         // 1. The configuration.
         let mut applied_now = false;
         match (
@@ -117,6 +150,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         ) {
             (None, _) => {}
             (Some(policy), Ok(configuration)) => {
+                let configuration = self.containers.exclude_in(&configuration, now_ms);
                 let due = match &self.applied {
                     None => true,
                     Some((last, last_policy, report, at)) => {
@@ -236,6 +270,18 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             &survey,
             self.deletion.as_ref().map(|(report, _)| report),
         );
+
+        // 6. What Vector does not read: the containers held, and the sources it reported read
+        // errors for (#2101).
+        let mut not_read = self.containers.not_read(now_ms);
+        not_read.extend(
+            self.not_read
+                .judge(&read_errors, &self.containers.held_ids(now_ms), mono),
+        );
+        mark_not_read(status, not_read);
+        if let Some(problem) = self.containers.problem() {
+            status.problems.push(problem.to_string());
+        }
     }
 }
 

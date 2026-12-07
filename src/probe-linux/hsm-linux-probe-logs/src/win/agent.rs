@@ -31,7 +31,8 @@ use crate::metrics::MetricsSource;
 use crate::platform::{PathFlavor, Platform};
 use crate::policy::Policy;
 use crate::report::{
-    pass_problems, problem_of, source_states, Counter, DeletionTotals, LagTracker,
+    mark_not_read, pass_problems, problem_of, source_states, Counter, DeletionTotals, LagTracker,
+    NotReadJudge, ReadErrorTracker,
 };
 use crate::rule::PassReport;
 use crate::service::VectorService;
@@ -88,6 +89,10 @@ pub struct WindowsAgent<V = WinValidate, S = ScmService, M = FileMetrics> {
     deleted: DeletionTotals,
     applied: Option<(HostConfiguration, Policy, ApplyReport, Instant)>,
     deletion: Option<(PassReport, Instant)>,
+    /// The sources' read errors since the last pass (#2101).
+    read_errors: ReadErrorTracker,
+    /// Which sources Vector does not read, kept for the agent's posting period (#2101).
+    not_read: NotReadJudge,
 }
 
 /// Milliseconds since the system started, in ns (`GetTickCount64`): the status's `monoNs`, a
@@ -150,6 +155,8 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             deleted: DeletionTotals::default(),
             applied: None,
             deletion: None,
+            read_errors: ReadErrorTracker::default(),
+            not_read: NotReadJudge::default(),
         })
     }
 
@@ -272,6 +279,11 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             self.errors.add(metrics.errors_total);
             self.discarded.add(metrics.discarded_events_total);
         }
+        // The sources Vector reported read errors for since the last pass (#2101).
+        let read_errors = match self.applier.metrics.read_errors() {
+            Ok(errors) => self.read_errors.measure(&errors),
+            Err(_) => Default::default(),
+        };
         status.vector = VectorStatus {
             running: matches!(active, Ok(true)) && metrics.is_ok(),
             errors_total: self.errors.total,
@@ -289,6 +301,8 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             &survey,
             self.deletion.as_ref().map(|(report, _)| report),
         );
+        let not_read = self.not_read.judge(&read_errors, &Default::default(), mono);
+        mark_not_read(&mut status, not_read);
         status
     }
 }

@@ -499,8 +499,8 @@ namespace hsm::agent::vector
         bool removed = false;
         // Everything but Vector's read positions: the logins (shared, and staging and handover, which
         // hold copies of them) go with the service.
-        std::vector<fs::path> dirs{ layout.ConfigDir(), layout.SharedDir(), layout.MetricsDir(), layout.StagingDir(),
-                                    layout.HandoverDir(), layout.AppliedFile() };
+        std::vector<fs::path> dirs{ layout.ConfigDir(), layout.IncomingDir(), layout.SharedDir(), layout.MetricsDir(),
+                                    layout.StagingDir(), layout.HandoverDir(), layout.AppliedFile() };
         if (installed)
         {
             // The previous copy and the staging folder of an update killed half-way go with it.

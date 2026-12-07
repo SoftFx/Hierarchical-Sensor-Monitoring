@@ -12,6 +12,7 @@
 //! | `Product logs/Errors` | Int · count per minute | — |
 //! | `Product logs/Discarded events` | Int · count per minute | — |
 //! | `Product logs/Undelivered files deleted` | Int · count per minute; Error with the last file, its size, age and why in the comment when above 0 | value > 0 → notification, hourly |
+//! | `Product logs/Not read` | Int · count; status Ok, the sources and containers named in the comment | value > 0 → warning notification, hourly |
 //! | `Product logs/Configuration` | String | — |
 //! | `Product logs/Sources/<source>` | String: `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted`, `not applied`, `error`; the detail in the comment | — |
 //!
@@ -20,7 +21,10 @@
 //! unreachable shows here first. Errors are Vector's component errors and failed or refused
 //! requests (each retry counts), per minute. `Undelivered files deleted` counts the files the
 //! delivery-bound retention deleted without their delivery (case 3, `crate::rule`): kept for
-//! their retention and unchanged for longer; `Oldest undelivered` is its early warning.
+//! their retention and unchanged for longer; `Oldest undelivered` is its early warning. `Not read`
+//! (#2101) counts what Vector does not read now: the sources it reported read errors for since
+//! the helper's last pass, and the containers the agent stopped reading because Docker cannot read
+//! their log (Linux); each also turns its source's sensor to `error`.
 
 use std::time::Duration;
 
@@ -71,6 +75,7 @@ pub const OLDEST_UNDELIVERED: &str = "Oldest undelivered";
 pub const ERRORS: &str = "Errors";
 pub const DISCARDED_EVENTS: &str = "Discarded events";
 pub const UNDELIVERED_FILES_DELETED: &str = "Undelivered files deleted";
+pub const NOT_READ: &str = "Not read";
 pub const CONFIGURATION: &str = "Configuration";
 /// The folder of the per-source sensors.
 pub const SOURCES: &str = "Sources";
@@ -90,6 +95,13 @@ pub const UNDELIVERED_DELETED_ALERT_TARGET: i32 = 0;
 /// The notification of that alert.
 pub const UNDELIVERED_DELETED_ALERT_TEMPLATE: &str =
     "[$product]$path: $value log files deleted without delivery after their retention";
+/// The default alert of `Not read`: any (#2101).
+pub const NOT_READ_ALERT_TARGET: i32 = 0;
+/// The notification of that alert: the comment names what is not read and why.
+pub const NOT_READ_ALERT_TEMPLATE: &str =
+    "[$product]$path: Vector does not read $value log source(s) or container(s): $comment";
+/// The most entries `Not read` names in its comment; more read `and N more`.
+pub const NOT_READ_NAMED: usize = 20;
 /// At most this many per-source sensors (the server has no sensor delete).
 pub const MAX_SOURCES: usize = 100;
 
@@ -127,6 +139,14 @@ pub const UNDELIVERED_FILES_DELETED_DESCRIPTION: &str =
      either. Error, with the last file, its size, age and why it was not delivered \
      in the comment, when above 0; the agent's log names every file. Alert above 0. \
      `Oldest undelivered` warns long before.";
+pub const NOT_READ_DESCRIPTION: &str =
+    "Log sources and containers Vector does not read now, each named in the comment with \
+     why: a source Vector keeps failing to read (its read errors grew by 10 or more at once, \
+     or in two passes in a row; a single error, such as one on a log rotation, counts only in \
+     Errors; its own log names the file or the reason), and a container whose log Docker cannot read (Docker \
+     answers with an error line, which Vector re-reads in a loop: the agent stops reading that \
+     container until it is recreated, its log file changes or the hold ends; Linux only). \
+     Status Ok; the source's own sensor is `error` with the same text. Alert above 0.";
 pub const CONFIGURATION_DESCRIPTION: &str =
     "The host configuration the server sent for this host's Vector: its \
      version, and whether all of it is in effect (Error: a part was refused \
@@ -139,7 +159,9 @@ pub const SOURCE_DESCRIPTION: &str =
      file is not delivered and stays for its retention); `undelivered \
      deleted` (the last deletion pass deleted an undelivered file after its \
      retention); `not applied` (the server's configuration was refused); \
-     `error`. The comment names the file or the reason.";
+     `error` (the agent could not look at its files, or Vector does not \
+     read it or one of its containers: see `Not read`). The comment names \
+     the file, the container or the reason.";
 
 /// The description of `Oldest undelivered`, which names its alert's threshold.
 pub fn oldest_undelivered_description() -> String {
@@ -194,6 +216,11 @@ pub fn table(names: &HostNames) -> Value {
                        "target": UNDELIVERED_DELETED_ALERT_TARGET,
                        "template": UNDELIVERED_DELETED_ALERT_TEMPLATE,
                        "repeat": "hourly", "icon": "error", "destination": "fromParent"}},
+            {"name": NOT_READ, "path": path(NOT_READ), "type": "int", "unit": UNIT_COUNT,
+             "description": NOT_READ_DESCRIPTION,
+             "alert": {"kind": "instant", "property": "value", "operation": "greaterThan",
+                       "target": NOT_READ_ALERT_TARGET, "template": NOT_READ_ALERT_TEMPLATE,
+                       "repeat": "hourly", "icon": "warning", "destination": "fromParent"}},
             {"name": CONFIGURATION, "path": path(CONFIGURATION), "type": "string",
              "aggregateData": true, "description": CONFIGURATION_DESCRIPTION}
         ],
@@ -280,6 +307,9 @@ pub struct Readings {
     /// Undelivered files deleted since the previous status, like `errors`; Error with the last
     /// one in the comment when above 0.
     pub undelivered_deleted: Option<Counted>,
+    /// `Not read` (#2101): how many sources and containers Vector does not read now, named in
+    /// the comment. Status Ok: the alert, not the status, tells.
+    pub not_read: Counted,
     /// `None` until the server sent a configuration.
     pub configuration: Option<(String, SensorStatus)>,
     /// (source, state, detail)
@@ -313,6 +343,26 @@ fn undelivered_deleted(status: &Status, previous: Option<&Status>) -> Option<Cou
             comment: None,
         }
     })
+}
+
+/// `Not read` of `status`: how many, each named (`<source>: <why>`), at most
+/// [`NOT_READ_NAMED`].
+fn not_read(status: &Status) -> Counted {
+    let lines: Vec<String> = status.not_read.iter().map(|entry| entry.line()).collect();
+    let mut comment = lines
+        .iter()
+        .take(NOT_READ_NAMED)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    if lines.len() > NOT_READ_NAMED {
+        comment.push_str(&format!("; and {} more", lines.len() - NOT_READ_NAMED));
+    }
+    Counted {
+        value: saturated(lines.len() as u64),
+        status: SensorStatus::Ok,
+        comment: (!lines.is_empty()).then_some(comment),
+    }
 }
 
 fn saturated(value: u64) -> i32 {
@@ -443,6 +493,7 @@ impl Readings {
                 previous.map(|p| p.vector.discarded_events_total),
             ),
             undelivered_deleted: undelivered_deleted(status, previous),
+            not_read: not_read(status),
             configuration,
             sources: status
                 .sources
@@ -675,6 +726,74 @@ mod tests {
             .unwrap();
         assert_eq!(sensor["alert"]["target"], 0);
         assert_eq!(sensor["unit"], UNIT_COUNT);
+    }
+
+    /// #2101: `Not read` is how many entries the status names, Ok, each named in the comment
+    /// (at most 20), and alerts above 0 as a warning.
+    #[test]
+    fn not_read_counts_and_names_what_vector_does_not_read() {
+        use crate::status::NotRead;
+        let quiet = Readings::of(&status(1, true), None, None);
+        assert_eq!(
+            quiet.not_read,
+            Counted {
+                value: 0,
+                status: SensorStatus::Ok,
+                comment: None
+            }
+        );
+        let mut looping = status(1, true);
+        looping.not_read = vec![NotRead {
+            source: "src-containers".into(),
+            container: Some("lingua-seq (a864bf6c3b0f)".into()),
+            detail: "container lingua-seq (a864bf6c3b0f) is not read: Docker cannot read its log"
+                .into(),
+        }];
+        assert_eq!(
+            Readings::of(&looping, None, None).not_read,
+            Counted {
+                value: 1,
+                status: SensorStatus::Ok,
+                comment: Some(
+                    "src-containers: container lingua-seq (a864bf6c3b0f) is not read: Docker \
+                     cannot read its log"
+                        .into()
+                )
+            }
+        );
+        looping.not_read = (0..25)
+            .map(|n| NotRead {
+                source: format!("s{n:02}"),
+                container: None,
+                detail: "x".into(),
+            })
+            .collect();
+        let many = Readings::of(&looping, None, None).not_read;
+        assert_eq!(many.value, 25);
+        assert!(
+            many.comment
+                .as_deref()
+                .unwrap()
+                .ends_with("s19: x; and 5 more"),
+            "{many:?}"
+        );
+        for names in [LINUX, WINDOWS] {
+            let table = table(&names);
+            let sensor = table["sensors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|sensor| sensor["name"] == NOT_READ)
+                .unwrap()
+                .clone();
+            assert_eq!(sensor["path"], "Product logs/Not read");
+            assert_eq!(sensor["alert"]["target"], 0);
+            assert_eq!(sensor["alert"]["icon"], "warning");
+            assert!(sensor["alert"]["template"]
+                .as_str()
+                .unwrap()
+                .contains("$comment"));
+        }
     }
 
     #[test]

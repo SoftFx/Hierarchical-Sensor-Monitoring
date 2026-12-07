@@ -112,7 +112,7 @@ The credentials redaction, the one intended difference, has its own test: the pr
 - `logs/store` shows each class's last disk sample, and with `hits` its lines per day and oldest day, without the store's message.
 - `logs/volumes` links each name to the product that reads it in its tenant (a name `<img src=x onerror=alert(1)>…` attached to none has no product); a window that is not one of three is 400 under `window` and asks the store nothing; with no store the answer is empty and the window a day.
 - `get_log_store` (with `includeHits`) and `get_log_volumes` answer what the service does, and refuse a token that is not an administrator's.
-- `logs/hosts` lists the hosts of two products with platform, versions, state, problem and skipped sources, filtered by product, platform and state and paged; `list_log_hosts` is its twin. A platform, state, offset or limit out of bounds is 400 on its key; without a host configuration service it is 503.
+- `logs/hosts` lists the hosts of two products with platform, versions, state, problem, skipped sources and the sources reported in another state than `ok` (#2101: a source `error` with its comment is listed, an `ok` one is not, nor one last posted an hour before the host's report), filtered by product, platform and state and paged; `list_log_hosts` is its twin. A platform, state, offset or limit out of bounds is 400 on its key; without a host configuration service it is 503.
 
 `ProductLogsApiControllerTests` and `ProductLogsControllerTests` hold the new actions in their operations tables (admin only, GETs change nothing) and the service's seam table. `ProductLogsControllerTests` also opens `?tab=hosts&platform=&state=` (an unknown value is dropped) and answers the page reads' 400 keys as REST.
 
@@ -126,7 +126,7 @@ The credentials redaction, the one intended difference, has its own test: the pr
 Against a local server with no log store: the store's and the hosts' answers are played back with `page.route`.
 
 - **Store.** The classes show retention, max disk, the disk sample and the oldest day kept. No `Volumes` request is made until **Load volumes**; then the rows show, a store name `<img src=x onerror=alert(1)>…` as text (no `img` element, no alert), its product a link, and the window sent is the one chosen.
-- **Hosts.** `?tab=hosts&platform=linux&state=behind` opens the tab with those filters and sends them (offset 0); a host and its problem with markup show as text; Next asks for offset 100; changing a filter starts at offset 0 again and moves the address.
+- **Hosts.** `?tab=hosts&platform=linux&state=behind` opens the tab with those filters and sends them (offset 0); a host and its problem with markup show as text, and a source it reports in error as `src-containers: error — <detail>` (#2101); Next asks for offset 100; changing a filter starts at offset 0 again and moves the address.
 - **The server itself.** Without a store the Store tab and Load volumes say the store is not configured; `AllHosts?limit=501` and `Volumes?window=2h` are 400 under their keys; the Hosts tab says no host matches and the Products tab's own hosts table stays empty.
 
 ## Playwright: `product_logs/rules_preview.spec.ts`

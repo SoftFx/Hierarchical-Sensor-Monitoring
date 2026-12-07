@@ -578,8 +578,8 @@ namespace
         const std::vector<std::string> expected = { "Product logs/Vector running", "Product logs/Undelivered bytes",
                                                     "Product logs/Oldest undelivered", "Product logs/Errors",
                                                     "Product logs/Discarded events", "Product logs/Undelivered files deleted",
-                                                    "Product logs/Configuration" };
-        Check(paths == expected, "the seven sensors, in order");
+                                                    "Product logs/Not read", "Product logs/Configuration" };
+        Check(paths == expected, "the eight sensors, in order");
         bool is_source = false;
         Check(table.SpecFor("Product logs/Sources/app", is_source) == &table.source && is_source, "a source's path");
         Check(table.SpecFor("Product logs/Sources/a/b", is_source) == nullptr, "not a nested one");
@@ -592,6 +592,11 @@ namespace
         Check(expired && expired->alert && expired->alert->target == "0" && expired->alert->icon == "error" &&
                   expired->unit == 1100,
               "Undelivered files deleted: a count, the alert above 0");
+        // #2101: what Vector does not read, a count with a warning above 0.
+        const auto* not_read = table.SpecFor("Product logs/Not read", is_source);
+        Check(not_read && not_read->alert && not_read->alert->target == "0" && not_read->alert->icon == "warning" &&
+                  not_read->unit == 1100,
+              "Not read: a count, the warning above 0");
         Check(!logs::ParseSensorTable("{\"root\":1}", table, error), "a broken table is refused");
     }
 

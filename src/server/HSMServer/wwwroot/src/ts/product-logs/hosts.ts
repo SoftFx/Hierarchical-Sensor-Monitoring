@@ -1,6 +1,7 @@
 // The Hosts tab of the product logs page (#2043, step 8.6): the health of every host that reports its log configuration,
-// across products and platforms, filtered by product, platform and state, a page at a time. Host names, problems and the
-// reasons a source was skipped come from the hosts: they are shown as text only.
+// across products and platforms, filtered by product, platform and state, a page at a time. Host names, problems, the
+// sources a host reports in another state than ok (#2101: error when Vector does not read a source or one of its
+// containers) and the reasons a source was skipped come from the hosts: they are shown as text only.
 
 import * as api from './api';
 import { LogHostsItem, LogHostsList, PageData } from './api';
@@ -119,6 +120,17 @@ export function initHosts(data: PageData, products: ProductsTab, openProduct: (p
         if (host.status)
             state.appendChild(el('div', { className: 'text-muted', text: host.status }));
 
+        // The host's problem, then each source it reports in another state than ok, with its text.
+        const problem = el('td', { className: 'small text-break' });
+
+        if (host.problem)
+            problem.appendChild(el('div', { className: 'text-danger', text: host.problem }));
+
+        for (const source of host.sourceProblems ?? []) {
+            const text = `${source.sourceId ?? source.componentId}: ${source.state}${source.detail ? ` — ${source.detail}` : ''}`;
+            problem.appendChild(el('div', { className: source.state === 'error' ? 'text-danger' : 'text-warning', text }));
+        }
+
         const skipped = el('td', { className: 'small text-break' });
 
         for (const source of host.skippedSources)
@@ -130,7 +142,7 @@ export function initHosts(data: PageData, products: ProductsTab, openProduct: (p
             cell(host.platform ?? 'unknown'),
             version,
             state,
-            cell(host.problem, 'small text-break text-danger'),
+            problem,
             skipped,
             cell(time(host.lastSeen), 'small'));
     }

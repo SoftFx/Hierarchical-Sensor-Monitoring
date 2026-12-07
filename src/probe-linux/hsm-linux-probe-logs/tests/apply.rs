@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use hsm_linux_probe_logs::apply::{
-    AppliedState, Applier, FileOutcome, Layout, Timeouts, Validator, VectorOutcome,
+    AppliedState, Applier, FileOutcome, Layout, StateFs, Timeouts, Validator, VectorOutcome,
 };
 use hsm_linux_probe_logs::host_config::{ConfigFile, HostConfiguration, Secrets};
-use hsm_linux_probe_logs::metrics::{MetricsSource, VectorMetrics};
+use hsm_linux_probe_logs::metrics::{MetricsSource, ReadErrorKey, ReadErrors, VectorMetrics};
 use hsm_linux_probe_logs::policy::Policy;
 use hsm_linux_probe_logs::schema;
 use hsm_linux_probe_logs::service::VectorService;
@@ -45,6 +45,9 @@ struct World {
     reloaded: f64,
     errors: f64,
     calls: Vec<&'static str>,
+    /// The sources' read errors Vector reports (#2101); `None` while that reading is unavailable
+    /// (its metrics connection closed after the scrape).
+    read_errors: Option<ReadErrors>,
 }
 
 type Shared = Rc<RefCell<World>>;
@@ -106,6 +109,18 @@ impl MetricsSource for FakeMetrics {
             discarded_events_total: 0.0,
             uptime_seconds: None,
         })
+    }
+
+    /// As the socket's: no reading while Vector is not running.
+    fn read_errors(&self) -> Result<ReadErrors, String> {
+        let world = self.0.borrow();
+        if !world.active {
+            return Err("Vector has sent no metrics".into());
+        }
+        world
+            .read_errors
+            .clone()
+            .ok_or_else(|| "Vector has sent no metrics".to_string())
     }
 }
 
@@ -183,6 +198,36 @@ impl Validator for FakeValidator {
     }
 }
 
+/// A fresh folder for one host's state.
+fn scratch_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "hsm-apply-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+fn host_policy() -> Policy {
+    Policy::parse(r#"{"sinkHosts": ["logs.example.com"], "journaldUnits": ["nginx.service"]}"#)
+        .unwrap()
+}
+
+/// A Vector that is not running and confirms every reload.
+fn new_world() -> Shared {
+    Rc::new(RefCell::new(World {
+        active: false,
+        reload: Reload::Confirm,
+        dead_after_restart: false,
+        scrapes: 0,
+        reloaded: 0.0,
+        errors: 0.0,
+        calls: Vec::new(),
+        read_errors: Some(ReadErrors::default()),
+    }))
+}
+
 struct Host {
     dir: PathBuf,
     world: Shared,
@@ -198,21 +243,8 @@ impl Host {
     }
 
     fn with_user(vector_user: Option<(u32, u32)>) -> Host {
-        let dir = std::env::temp_dir().join(format!(
-            "hsm-apply-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let world = Rc::new(RefCell::new(World {
-            active: false,
-            reload: Reload::Confirm,
-            dead_after_restart: false,
-            scrapes: 0,
-            reloaded: 0.0,
-            errors: 0.0,
-            calls: Vec::new(),
-        }));
+        let dir = scratch_dir();
+        let world = new_world();
         let validations = Rc::new(RefCell::new(0));
         let seen = Rc::new(RefCell::new(Vec::new()));
         let applier = fake_applier(&dir, &world, &validations, &seen, vector_user);
@@ -221,10 +253,7 @@ impl Host {
             world,
             validations,
             seen,
-            policy: Policy::parse(
-                r#"{"sinkHosts": ["logs.example.com"], "journaldUnits": ["nginx.service"]}"#,
-            )
-            .unwrap(),
+            policy: host_policy(),
             applier,
         }
     }
@@ -996,6 +1025,278 @@ fn new_logins_alone_are_written_and_reloaded() {
     assert_eq!(mode(&host.applier.layout.secrets_file()), 0o600);
 }
 
+/// Vector's configuration folder, name -> text, every entry (a temp file too).
+type Folder = BTreeMap<String, String>;
+
+fn folder(dir: &Path) -> Folder {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let text = fs::read_to_string(entry.path()).unwrap_or_default();
+                    (entry.file_name().to_string_lossy().into_owned(), text)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What the helper did, in order, as Vector's folder watch would see it.
+#[derive(Debug)]
+enum Seen {
+    /// A file being written, its bytes not yet in place (where a slow disk's fsync waits), and
+    /// the configuration folder at that moment.
+    Write { to: PathBuf, config: Folder },
+    /// A written file moved to `to`.
+    Move { to: PathBuf },
+    /// A folder synced.
+    Sync(PathBuf),
+}
+
+/// The real layout, but every write pauses between its temp file and the rename to look at
+/// the configuration folder (#2113).
+#[derive(Clone)]
+struct Watched {
+    layout: Layout,
+    seen: Rc<RefCell<Vec<Seen>>>,
+}
+
+impl Watched {
+    fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let mut temp = std::ffi::OsString::from(".");
+        temp.push(path.file_name().unwrap());
+        temp.push(".tmp");
+        let temp = path.with_file_name(temp);
+        fs::write(&temp, bytes)?;
+        self.seen.borrow_mut().push(Seen::Write {
+            to: path.to_path_buf(),
+            config: folder(&StateFs::config_dir(&self.layout)),
+        });
+        fs::rename(&temp, path)
+    }
+}
+
+impl StateFs for Watched {
+    fn state_dir(&self) -> &Path {
+        &self.layout.state_dir
+    }
+    fn base_file(&self, secrets_file: &Path) -> String {
+        StateFs::base_file(&self.layout, secrets_file)
+    }
+    fn own_dir(&self, path: &Path) -> Result<(), String> {
+        StateFs::own_dir(&self.layout, path)
+    }
+    fn prepare_data_dir(&self, path: &Path) -> Result<(), String> {
+        StateFs::prepare_data_dir(&self.layout, path)
+    }
+    fn write_shared(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.write(path, bytes)
+    }
+    fn write_secrets(&self, path: &Path, secrets: &Secrets) -> std::io::Result<()> {
+        self.write(path, &hsm_linux_probe_logs::secrets::render(secrets))
+    }
+    fn write_private(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.write(path, bytes)
+    }
+    fn move_into(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.seen.borrow_mut().push(Seen::Move {
+            to: to.to_path_buf(),
+        });
+        StateFs::move_into(&self.layout, from, to)
+    }
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        self.seen.borrow_mut().push(Seen::Sync(dir.to_path_buf()));
+        StateFs::sync_dir(&self.layout, dir)
+    }
+}
+
+/// A host whose writes are [`Watched`].
+struct WatchedHost {
+    dir: PathBuf,
+    world: Shared,
+    seen: Rc<RefCell<Vec<Seen>>>,
+    policy: Policy,
+    applier: Applier<FakeValidator, FakeService, FakeMetrics, Watched>,
+}
+
+impl WatchedHost {
+    fn new() -> WatchedHost {
+        let dir = scratch_dir();
+        let world = new_world();
+        let Applier {
+            layout,
+            validator,
+            service,
+            metrics,
+            timeouts,
+        } = fake_applier(
+            &dir,
+            &world,
+            &Rc::new(RefCell::new(0)),
+            &Rc::new(RefCell::new(Vec::new())),
+            None,
+        );
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        WatchedHost {
+            dir,
+            world,
+            seen: Rc::clone(&seen),
+            policy: host_policy(),
+            applier: Applier {
+                layout: Watched { layout, seen },
+                validator,
+                service,
+                metrics,
+                timeouts,
+            },
+        }
+    }
+
+    fn apply(
+        &mut self,
+        configuration: &HostConfiguration,
+    ) -> hsm_linux_probe_logs::apply::ApplyReport {
+        self.world.borrow_mut().scrapes = 0;
+        self.seen.borrow_mut().clear();
+        let policy = self.policy.clone();
+        self.applier.apply(configuration, &policy)
+    }
+
+    fn config(&self) -> Folder {
+        folder(&self.applier.layout.config_dir())
+    }
+
+    /// Every configuration folder a write saw: one of `sets`, and never a temp file. The files
+    /// land in Vector's folder in `moves` runs of moves back to back, each followed by one sync of
+    /// the folder.
+    fn writes_saw_only(&self, sets: &[&Folder], moves: usize) {
+        let seen = self.seen.borrow();
+        let config = self.applier.layout.config_dir();
+        let mut runs = 0;
+        let mut in_run = false;
+        for step in seen.iter() {
+            match step {
+                Seen::Move { to } if to.parent() == Some(config.as_path()) => in_run = true,
+                Seen::Move { to } => panic!("moved elsewhere: {}", to.display()),
+                Seen::Sync(dir) if *dir == config && in_run => {
+                    runs += 1;
+                    in_run = false;
+                }
+                Seen::Sync(dir) => panic!("synced {} with no move before it", dir.display()),
+                Seen::Write { to, .. } if in_run => {
+                    panic!("{} written between two moves into place", to.display())
+                }
+                Seen::Write { .. } => {}
+            }
+        }
+        assert!(!in_run, "moved into place, never synced: {seen:#?}");
+        assert_eq!(runs, moves, "{seen:#?}");
+        let writes: Vec<(&PathBuf, &Folder)> = seen
+            .iter()
+            .filter_map(|step| match step {
+                Seen::Write { to, config } => Some((to, config)),
+                _ => None,
+            })
+            .collect();
+        assert!(!writes.is_empty(), "no write");
+        for (to, config) in writes {
+            assert!(
+                config.keys().all(|name| !name.starts_with('.')),
+                "a temp file in Vector's folder while {} was written: {:?}",
+                to.display(),
+                config.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                sets.contains(&config),
+                "half a set in Vector's folder while {} was written: {:?}",
+                to.display(),
+                config.keys().collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+impl Drop for WatchedHost {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Vector reloads on any change in its folder (#2113): a temp file of the helper's there, or
+/// the first file of a change in place while the next was still being written, made it reload a
+/// set that was not the one applied, and that reload confirmed the apply. Every write here
+/// pauses where a slow disk's fsync would: Vector's folder holds the set before the apply or the
+/// one after it, whole, and nothing else.
+#[test]
+fn vector_sees_no_temp_file_and_no_half_written_set() {
+    let mut host = WatchedHost::new();
+    // The base file, the logins and the application's file, from nothing.
+    let report = host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
+    let first = host.config();
+    assert_eq!(
+        first.keys().collect::<Vec<_>>(),
+        vec!["00-base.json", "app.json"]
+    );
+    // Nothing, then all of it (`applied.json` is written after).
+    host.writes_saw_only(&[&Folder::new(), &first], 1);
+    assert!(host.seen.borrow().iter().any(
+        |step| matches!(step, Seen::Write { to, .. } if *to == host.applier.layout.secrets_file())
+    ));
+
+    // Two files and the logins at once.
+    let changed = app_with("/var/log/hsm/app/*.txt");
+    let more = remap("more", ".more = true");
+    let mut second = configuration(
+        "v2",
+        vec![
+            file("app.json", "r2", changed.clone()),
+            file("more.json", "r1", more.clone()),
+        ],
+    );
+    second
+        .secrets
+        .0
+        .insert("short_password".into(), "rotated-pw".into());
+    let report = host.apply(&second);
+    assert_eq!(report.vector, VectorOutcome::Reloaded, "{report:#?}");
+    let mut expected = first.clone();
+    expected.insert("app.json".into(), rendered(&changed));
+    expected.insert("more.json".into(), rendered(&more));
+    assert_eq!(host.config(), expected);
+    host.writes_saw_only(&[&first, &expected], 1);
+}
+
+/// The way back is written the same way: while the last good files are written again, Vector's
+/// folder holds the whole refused set, then the whole good one.
+#[test]
+fn a_rollback_puts_the_last_good_set_back_whole() {
+    let mut host = WatchedHost::new();
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    let good = host.config();
+    host.world.borrow_mut().reload = Reload::Refuse;
+    let changed = app_with("/var/log/hsm/app/*.out");
+    let more = remap("more", ".more = true");
+    let report = host.apply(&configuration(
+        "v2",
+        vec![
+            file("app.json", "r2", changed.clone()),
+            file("more.json", "r1", more.clone()),
+        ],
+    ));
+    assert!(
+        matches!(report.vector, VectorOutcome::RolledBack { .. }),
+        "{report:#?}"
+    );
+    let mut refused = good.clone();
+    refused.insert("app.json".into(), rendered(&changed));
+    refused.insert("more.json".into(), rendered(&more));
+    // Into place, then back.
+    host.writes_saw_only(&[&good, &refused], 2);
+    assert_eq!(host.config(), good);
+}
+
 #[test]
 fn logins_that_break_the_set_in_effect_are_refused() {
     let mut host = Host::new();
@@ -1397,6 +1698,7 @@ fn every_helper_pass_sweeps_the_read_positions_of_sources_that_are_gone() {
         reloaded: 0.0,
         errors: 0.0,
         calls: Vec::new(),
+        read_errors: Some(ReadErrors::default()),
     }));
     let applier = fake_applier(
         &dir,
@@ -1555,6 +1857,7 @@ fn a_handover_the_helper_cannot_take_is_named_in_its_status() {
         reloaded: 0.0,
         errors: 0.0,
         calls: Vec::new(),
+        read_errors: Some(ReadErrors::default()),
     }));
     let applier = fake_applier(
         &dir,
@@ -1616,5 +1919,295 @@ fn a_handover_the_helper_cannot_take_is_named_in_its_status() {
         status.configuration.as_ref().map(|c| c.version.as_str()),
         Some("aa11")
     );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The container the not-read tests hold (#2101).
+const NOT_READ_ID: &str = "a864bf6c3b0f21e2d8a0e71bd0a5fd7c0e0d2c6b5a4f3e2d1c0b9a8f7e6d5c4b";
+
+fn read_key(source: &str, kind: &str, container: Option<&str>) -> ReadErrorKey {
+    ReadErrorKey {
+        source: source.into(),
+        kind: kind.into(),
+        container: container.map(Into::into),
+    }
+}
+
+type NotReadHelper = hsm_linux_probe_logs::helper::Helper<FakeValidator, FakeService, FakeMetrics>;
+
+/// A helper with no policy, a Docker folder holding container [`NOT_READ_ID`] (`lingua-seq`),
+/// and Vector's state folder, for the not-read tests (#2101).
+fn not_read_helper(name: &str) -> (PathBuf, Shared, NotReadHelper) {
+    use hsm_linux_probe_logs::deletion::Deleter;
+    use hsm_linux_probe_logs::helper::{Helper, Settings};
+
+    let dir = std::env::temp_dir().join(format!(
+        "hsm-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let me = fs::metadata(&dir).unwrap().uid();
+    let world: Shared = Rc::new(RefCell::new(World {
+        active: true,
+        reload: Reload::Confirm,
+        dead_after_restart: false,
+        scrapes: 0,
+        reloaded: 0.0,
+        errors: 0.0,
+        calls: Vec::new(),
+        read_errors: Some(ReadErrors::default()),
+    }));
+    let applier = fake_applier(
+        &dir,
+        &world,
+        &Rc::new(RefCell::new(0)),
+        &Rc::new(RefCell::new(Vec::new())),
+        None,
+    );
+    let settings = Settings {
+        host_configuration: dir.join("host-configuration.json"),
+        policy: dir.join("no-policy.json"),
+        owners: vec![me],
+        unit_folder: None,
+        deletion_period: Duration::from_secs(300),
+        retry_period: Duration::from_secs(300),
+    };
+    let deleter = Deleter::new(
+        Policy::default(),
+        dir.join("logs"),
+        dir.join("proc"),
+        dir.join("deleting.json"),
+    );
+    let folder = dir.join("docker").join("containers").join(NOT_READ_ID);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("config.v2.json"), r#"{"Name": "/lingua-seq"}"#).unwrap();
+    // Vector's state folder, which the package makes.
+    fs::create_dir_all(dir.join("hsm-vector")).unwrap();
+    let mut helper = Helper::new(applier, deleter, settings);
+    helper.containers.docker_root = dir.join("docker");
+    (dir, world, helper)
+}
+
+/// One pass of `helper` `at` seconds after `start`, Vector's error reading being `errors`.
+fn not_read_pass(
+    helper: &mut NotReadHelper,
+    world: &Shared,
+    start: std::time::Instant,
+    at: u64,
+    errors: Option<ReadErrors>,
+) -> hsm_linux_probe_logs::status::Status {
+    use std::time::SystemTime;
+    world.borrow_mut().read_errors = errors;
+    let mut status = hsm_linux_probe_logs::status::Status::new(1, 2);
+    helper.pass(
+        SystemTime::now(),
+        start + Duration::from_secs(at),
+        &mut status,
+        None,
+    );
+    status
+}
+
+/// #2101: a pass reads what Vector failed to read since the last one. A source whose read errors
+/// grow by 10 or more turns `error`, is named in `problems` and in `notRead`; a container whose
+/// timestamp errors loop is held, named by its name from Docker's folder, and its source shows
+/// it, not the loop's errors. A Vector that does not answer measures nothing.
+#[test]
+fn a_pass_names_what_vector_does_not_read() {
+    use hsm_linux_probe_logs::status::SourceState;
+    use std::time::Instant;
+
+    let (dir, world, mut helper) = not_read_helper("not-read");
+    let start = Instant::now();
+    let reading = |globbing: f64, parse: f64| {
+        ReadErrors(BTreeMap::from([
+            (read_key("src-app", "globbing", None), globbing),
+            (
+                read_key("src-containers", "parser_failed", Some(NOT_READ_ID)),
+                parse,
+            ),
+        ]))
+    };
+    let mut pass =
+        |at: u64, errors: Option<ReadErrors>| not_read_pass(&mut helper, &world, start, at, errors);
+
+    // The first reading is the baseline: nothing is said.
+    let status = pass(0, Some(reading(3.0, 100.0)));
+    assert!(status.not_read.is_empty(), "{status:#?}");
+
+    // The error reading is unavailable for one pass (Vector's metrics connection closed between
+    // the scrape and the reading; Codex review): nothing is measured, and the next pass still
+    // sees the growth since the baseline.
+    let status = pass(30, None);
+    assert!(status.not_read.is_empty(), "{status:#?}");
+
+    let status = pass(60, Some(reading(15.0, 2080.0)));
+    assert_eq!(status.not_read.len(), 2, "{status:#?}");
+    let container = status
+        .not_read
+        .iter()
+        .find(|entry| entry.source == "src-containers")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        container.container.as_deref(),
+        Some("lingua-seq (a864bf6c3b0f)")
+    );
+    assert!(
+        container.detail.starts_with(
+            "container lingua-seq (a864bf6c3b0f) is not read: Docker cannot read its log"
+        ),
+        "{}",
+        container.detail
+    );
+    assert_eq!(
+        status.sources["src-containers"].state,
+        Some(SourceState::Error)
+    );
+    assert_eq!(
+        status.sources["src-containers"].detail.as_deref(),
+        Some(container.detail.as_str())
+    );
+    assert_eq!(status.sources["src-app"].state, Some(SourceState::Error));
+    assert!(
+        status
+            .problems
+            .contains(&format!("not read: src-containers: {}", container.detail)),
+        "{:#?}",
+        status.problems
+    );
+    assert!(
+        status.problems.iter().any(|problem| problem
+            .starts_with("not read: src-app: Vector reported 12 read errors for it")),
+        "{:#?}",
+        status.problems
+    );
+    assert!(
+        dir.join("hsm-vector")
+            .join("unread-containers.json")
+            .is_file(),
+        "the hold is kept for a restart"
+    );
+
+    // No new errors for longer than the probe's period: the source is read again, the held
+    // container stays named.
+    let status = pass(200, Some(reading(15.0, 2080.0)));
+    assert_eq!(status.not_read, vec![container.clone()], "{status:#?}");
+    assert_eq!(status.sources.get("src-app").and_then(|s| s.state), None);
+
+    // Vector does not answer: nothing is measured, the hold is still named.
+    world.borrow_mut().active = false;
+    let status = pass(230, Some(reading(50.0, 9000.0)));
+    assert_eq!(status.not_read, vec![container], "{status:#?}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// PR #2113 review: the helper passes every 30 s, the probe reads the status every 60 s. A source
+/// Vector does not read in the pass the probe skips is still in the status the probe reads, so
+/// `Not read`, its `Sources/<id>` and the problem show it; it goes once nothing grew for longer
+/// than the probe's period.
+#[test]
+fn a_source_not_read_stays_until_the_probe_has_read_it() {
+    use hsm_linux_probe_logs::sensors::Readings;
+    use hsm_linux_probe_logs::status::SourceState;
+    use std::time::Instant;
+
+    let (dir, world, mut helper) = not_read_helper("not-read-kept");
+    let start = Instant::now();
+    let reading = |globbing: f64| {
+        ReadErrors(BTreeMap::from([(
+            read_key("src-app", "globbing", None),
+            globbing,
+        )]))
+    };
+    let mut pass =
+        |at: u64, errors: Option<ReadErrors>| not_read_pass(&mut helper, &world, start, at, errors);
+
+    pass(0, Some(reading(3.0)));
+    // The pass the probe does not read: Vector failed to read src-app 20 times.
+    let skipped = pass(30, Some(reading(23.0)));
+    assert_eq!(skipped.not_read.len(), 1, "{skipped:#?}");
+    // The pass the probe reads: nothing new, and it still shows.
+    let read = pass(60, Some(reading(23.0)));
+    assert_eq!(read.not_read, skipped.not_read, "{read:#?}");
+    assert_eq!(read.sources["src-app"].state, Some(SourceState::Error));
+    assert!(read
+        .problems
+        .iter()
+        .any(|problem| problem.starts_with("not read: src-app: ")));
+    let readings = Readings::of(&read, None, None);
+    assert_eq!(readings.not_read.value, 1);
+    assert!(
+        readings
+            .not_read
+            .comment
+            .as_deref()
+            .is_some_and(|comment| comment.starts_with("src-app: Vector reported 20 read errors")),
+        "{:?}",
+        readings.not_read
+    );
+
+    // Nothing grew for longer than the probe's period: it is read again.
+    let status = pass(120, Some(reading(23.0)));
+    assert!(status.not_read.is_empty(), "{status:#?}");
+    assert_eq!(status.sources.get("src-app").and_then(|s| s.state), None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// PR #2113 review: a single routine error is not a source Vector does not read. One
+/// `parser_failed` of a healthy container (a json-file rotation) and one `connection_failed` (a
+/// Docker daemon restart) raise nothing; they stay in the `Errors` counter only. An error that
+/// grows in two passes in a row does.
+#[test]
+fn a_single_routine_error_is_not_a_source_not_read() {
+    use hsm_linux_probe_logs::status::SourceState;
+    use std::time::Instant;
+
+    let (dir, world, mut helper) = not_read_helper("not-read-noise");
+    let start = Instant::now();
+    let healthy = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let reading = |rotation: f64, connection: f64, globbing: f64| {
+        ReadErrors(BTreeMap::from([
+            (
+                read_key("src-containers", "parser_failed", Some(healthy)),
+                rotation,
+            ),
+            (
+                read_key("src-containers", "connection_failed", None),
+                connection,
+            ),
+            (read_key("src-app", "globbing", None), globbing),
+        ]))
+    };
+    let mut pass =
+        |at: u64, errors: Option<ReadErrors>| not_read_pass(&mut helper, &world, start, at, errors);
+
+    pass(0, Some(reading(5.0, 2.0, 3.0)));
+    for (at, errors) in [
+        // A rotation: one error line.
+        (30, reading(6.0, 2.0, 3.0)),
+        // A Docker daemon restart.
+        (60, reading(6.0, 3.0, 3.0)),
+        (90, reading(6.0, 3.0, 3.0)),
+        // A file source fails once.
+        (120, reading(6.0, 3.0, 4.0)),
+    ] {
+        let status = pass(at, Some(errors));
+        assert!(status.not_read.is_empty(), "at {at} s: {status:#?}");
+        assert!(
+            status
+                .sources
+                .values()
+                .all(|source| source.state != Some(SourceState::Error)),
+            "at {at} s: {status:#?}"
+        );
+    }
+    // It fails again in the next pass: Vector keeps failing to read it.
+    let status = pass(150, Some(reading(6.0, 3.0, 5.0)));
+    assert_eq!(status.not_read.len(), 1, "{status:#?}");
+    assert_eq!(status.not_read[0].source, "src-app");
+    assert_eq!(status.sources["src-app"].state, Some(SourceState::Error));
     fs::remove_dir_all(&dir).unwrap();
 }
