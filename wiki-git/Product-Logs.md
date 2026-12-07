@@ -21,13 +21,55 @@ Inside the store, lines are kept apart by **tenant**: a separate space, written 
 
 HSM does not carry the log lines itself. On each host, the HSM agent runs **Vector**, a separate log shipper that comes with the agent, as its own service: `hsm-vector` on Linux, `HsmVector` on Windows. Vector reads the logs, hides passwords in them by the rules you set, and sends them straight to the store.
 
+
+```mermaid
+flowchart LR
+  subgraph host["A host"]
+    apps["Applications<br>write logs"]
+    vector["Vector"]
+    agent["HSM agent"]
+  end
+  hsm["HSM server"]
+  store[("Store<br>VictoriaLogs")]
+  you["You"]
+  apps -- "log lines" --> vector
+  vector -- "log lines" --> store
+  agent -- "fetches its settings" --> hsm
+  agent -- "sets up" --> vector
+  agent -- "reports state and sensors" --> hsm
+  you -- "search" --> store
+```
+
+Two kinds of traffic: log lines go from Vector to the store, and the agent fetches its settings from HSM. The HSM application never handles a log line. With the bundled store, the lines still pass through the web proxy on the HSM machine (the `caddy` service), which is why the hosts send to HSM's host name. You search the store in its web UI: with the bundled store, through the link in HSM.
+
 What Vector does is decided in HSM:
 
 1. You say what each product's hosts read. One thing to read (a folder, some systemd units, some containers, some Windows Event Log channels) is a **source**. Products that run the same software can share their sources and rules through a **product type**: a named set of settings you give to each such product.
 2. HSM turns a product's sources and rules into a **host configuration**: what to read, how to mask it, and where to send it.
-3. The agent on each host fetches its product's host configuration, checks it with Vector, and applies it. If Vector refuses a new one, the last one that worked keeps running.
+3. HSM tells the agent on each host when there is a new version. The agent fetches its product's host configuration, checks it with Vector, and applies it. If Vector refuses a new one, the last one that worked keeps running.
 4. Vector reads the logs, masks them and sends them to the store.
 5. Once the store has every line of a file, the agent deletes the file on the host.
+
+
+```mermaid
+sequenceDiagram
+  actor Admin as Administrator
+  participant HSM as HSM server
+  participant Agent as HSM agent on the host
+  participant Vector
+  Admin->>HSM: Save sources or rules
+  HSM->>Agent: The configuration has a new version
+  Agent->>HSM: Fetch the host configuration
+  Agent->>Vector: Check it
+  alt Vector accepts it
+    Agent->>Vector: Apply it
+  else Vector refuses it
+    Agent->>Agent: Keep the last one that worked
+  end
+  Agent->>HSM: Report the version and each source's state
+```
+
+A saved change becomes a new configuration version, and HSM tells each agent the version it should run. The agent fetches it, has Vector check it, and only then applies it (on Linux its helper, `hsm-linux-probe-logs`, does the applying). Whatever happens, the agent reports back, so the **Hosts** tab and the host's sensors show whether the change arrived.
 
 Every line in the store says whose it is: the product's name (`product`), the host (`host`), the application (`application`) and the log (`log`). When the product has a product type, the line also carries it (`product_type`). No rule can change these fields. All lines of one product, host, application and log form a **stream**.
 
@@ -228,6 +270,26 @@ A change reaches the hosts usually within a minute. Until a host has applied it,
 ---
 
 ## Choose what to read
+
+```mermaid
+flowchart LR
+  conv["Conventional folder<br>app folder / log folder / file"]
+  folder["Another folder<br>a folder source"]
+  journal["systemd units, Linux<br>a journal source"]
+  cont["Docker containers, Linux<br>a containers source"]
+  evt["Event Log channels, Windows<br>a windowsEventLog source"]
+  vector["Vector<br>masks the lines"]
+  streams[("Streams in the store<br>product, host,<br>application, log")]
+  conv --> vector
+  folder --> vector
+  journal --> vector
+  cont --> vector
+  evt --> vector
+  vector --> streams
+```
+
+Each thing a host can read is a source. Whatever the source, Vector masks its lines and they land in the store as streams, named by product, host, application and log. In the conventional folder the application and the log are the two folders above the file; for a container the application is the container's name; for the other sources you set them on the source's card.
+
 
 ### The conventional folder
 
@@ -438,6 +500,23 @@ A log file on a host exists only to be delivered. This holds on Linux and on Win
 | The store does not have all of it | Kept, and Vector keeps trying to send it, for as long as its storage class keeps lines. |
 | Still not delivered after that | Deleted too, because the store would no longer keep its lines anyway. The agent writes this to its log (Linux: `journalctl -u hsm-linux-probe-logs`) and counts it in the sensor `Product logs/Undelivered files deleted`. |
 
+```mermaid
+flowchart TD
+  file["A file a source reads"] --> allowed{"May the agent delete it?<br>see the rules below"}
+  allowed -- no --> kept["Kept"]
+  allowed -- yes --> stored{"Does the store have all of it?"}
+  stored -- yes --> quiet{"Nothing written to it<br>for the quiet period,<br>1 hour by default?"}
+  quiet -- yes --> deleted["Deleted"]
+  quiet -- no --> later["Kept for now"]
+  stored -- no --> old{"Too old for its storage class<br>to keep its lines?"}
+  old -- no --> retry["Kept, Vector keeps sending it"]
+  old -- yes --> policy{"deleteUndelivered<br>in the host's policy?"}
+  policy -- "true, the default" --> gone["Deleted, logged and counted in<br>Undelivered files deleted"]
+  policy -- false --> kept
+```
+
+A file is deleted only when the agent may touch it and either the store has all of it, or it is too old for the store to keep its lines anyway. The agent asks these questions again every 5 minutes, so a file that is kept now can go later.
+
 These rules always hold:
 
 - The agent deletes only files a source reads, and only in the folders the host's policy lists in `deletionRoots`. Outside the conventional root, the source must also allow it (**Delete uploaded files**).
@@ -459,6 +538,24 @@ A storage class whose retention is shorter than a day cannot take folder sources
 
 ## Something is wrong
 
+```mermaid
+flowchart TD
+  start["Logs do not arrive"] --> listed{"Configuration → Product logs,<br>Hosts tab: is the host listed?"}
+  listed -- no --> fetch["It never fetched its configuration: check the key's<br>canSendLogs and productLogs in the agent's config;<br>on Linux, that hsm-linux-probe-logs is enabled"]
+  listed -- yes --> state{"State current?"}
+  state -- no --> problem["not applied: Problem says why,<br>for example the store's host is not in sinkHosts.<br>behind or unknown: wait a minute, then check the agent"]
+  state -- yes --> skipped{"Is your source under<br>Skipped sources?"}
+  skipped -- yes --> reason["The reason is next to it"]
+  skipped -- no --> sensors{"Host sensors: Vector running,<br>Oldest undelivered small?"}
+  sensors -- no --> vector["Vector is down or cannot reach the store:<br>read Errors and Configuration"]
+  sensors -- yes --> sources{"Sources/&lt;source&gt; ok?"}
+  sources -- no --> comment["Its comment says why"]
+  sources -- yes --> query["Lines arrive: check the query,<br>and the .logs sensors of the stream"]
+```
+
+Look in this order: the **Hosts** tab first, then the host's own sensors, then the sensors of each source and stream. The sections below explain each step.
+
+
 ### Start with the Hosts tab
 
 **Configuration → Product logs**, tab **Hosts**, lists every host that reports its logs. A healthy Linux server looks like this:
@@ -469,7 +566,7 @@ A storage class whose retention is shorter than a day cannot take folder sources
 
 - **State** `current`: the host runs the latest configuration. `behind`: it runs an older one. `not applied`: it got a configuration it could not apply; **Problem** says why. `unknown`: it has not reported a version.
 - **Skipped sources**: sources the host's configuration leaves out, with the reason: a source of the other platform, or one that is not complete yet. Here the containers source is left out because no container names are set, which is expected.
-- A host that never fetched its configuration is not listed. Check the key's `canSendLogs`, `productLogs` in the agent's config, and `sinkHosts` in its policy.
+- A host that never fetched its configuration is not listed. Check the key's `canSendLogs` and `productLogs` in the agent's config; on Linux, that `hsm-linux-probe-logs` is enabled. A host whose policy does not list the store's host in `sinkHosts` is listed as `not applied`, and **Problem** names the host.
 
 The **Products** tab, card **Hosts**, shows the same for one product, plus the configuration HSM composed for each platform.
 
