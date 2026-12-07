@@ -231,7 +231,8 @@ pub fn not_read_sources(pass: &PassReadErrors, handled: &BTreeSet<String>) -> Ve
 }
 
 /// Put what Vector does not read into the status (#2101): each source named turns `error` with
-/// the text (several texts of one source joined), and each is a problem.
+/// the text (several texts of one source joined; after the source's own reason when it was in
+/// error already), and each is a problem.
 pub fn mark_not_read(status: &mut Status, not_read: Vec<NotRead>) {
     let mut details: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for entry in &not_read {
@@ -241,13 +242,17 @@ pub fn mark_not_read(status: &mut Status, not_read: Vec<NotRead>) {
             .push(entry.detail.as_str());
     }
     for (source, texts) in details {
-        status.sources.insert(
-            source.to_string(),
-            SourceStatus {
-                state: Some(SourceState::Error),
-                detail: Some(texts.join("; ")),
-            },
-        );
+        let texts = texts.join("; ");
+        let entry = status.sources.entry(source.to_string()).or_default();
+        // A source already in error keeps its own reason, followed by this one.
+        let detail = match (entry.state, entry.detail.take()) {
+            (Some(SourceState::Error), Some(own)) => format!("{own}; {texts}"),
+            _ => texts,
+        };
+        *entry = SourceStatus {
+            state: Some(SourceState::Error),
+            detail: Some(detail),
+        };
     }
     status.problems.extend(
         not_read

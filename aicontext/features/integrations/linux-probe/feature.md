@@ -724,11 +724,13 @@ Modules:
     journal echo stops with it; every other container and source reads on (the reload restarts
     the source's watches for about a second). The journal gets `container <name> (<id12>) is not
     read until <YYYY-MM-DD HH:MM UTC>, until it is recreated or its log file changes: …`. A
-    held container stays in `notRead` and its source `error` with `container <name> (<id12>) is not
+    held container stays in `notRead` and its source `error` (after the source's own reason when
+    it was `error` already) with `container <name> (<id12>) is not
     read: Docker cannot read its log and answers with an error line (<n> times in one pass); not
     read until it is recreated, its log file changes, or <time>`. The hold ends when the
     container's folder under `/var/lib/docker/containers` is gone (a recreated container has a new
-    id), when its `<id>-json.log` changes (another device or inode, or shorter: truncated or
+    id; only for a container whose folder was seen when it was held, and never in the pass that
+    held it: with the data-root elsewhere an old `containers` folder holds none of them), when its `<id>-json.log` changes (another device or inode, or shorter: truncated or
     rotated), or after 1 h, doubled per new hold within 24 h up to 24 h (a Docker `data-root`
     elsewhere: only the time ends it, and the 12-char id names it). The name is the `Name` of the
     container's `config.v2.json` (read `O_NOFOLLOW`, regular, at most 4 MiB, checked as a Docker

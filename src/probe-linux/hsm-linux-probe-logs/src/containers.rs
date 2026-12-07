@@ -20,7 +20,9 @@
 //! A hold ends when
 //!
 //! * the container is gone (its folder under Docker's `containers/` is no longer there): a
-//!   recreated container has a new id, which the exclude never matched;
+//!   recreated container has a new id, which the exclude never matched. Only for a container
+//!   whose folder was seen when it was held (its name or log read there), never in the pass that
+//!   held it: with Docker's data-root elsewhere an old `containers/` folder holds none of them;
 //! * its log file changed: another inode, or shorter than when it was held (truncated, rotated,
 //!   replaced);
 //! * its time is up: 1 h, doubled at each new hold of the same container up to 24 h, so a host
@@ -325,7 +327,9 @@ impl ContainerGuard {
         for id in ids {
             let held = &self.containers[&id];
             let label = Self::label(&id, held);
-            if self.gone(&id) {
+            // Its folder was seen when it was held, and it was not held in this pass.
+            let seen = held.name.is_some() || held.log.is_some();
+            if seen && held.since_ms < now_ms && self.gone(&id) {
                 if held.until_ms > now_ms {
                     notes.push(format!("container {label} is gone: its hold ends"));
                 }

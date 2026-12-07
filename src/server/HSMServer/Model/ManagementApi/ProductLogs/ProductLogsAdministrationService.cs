@@ -280,6 +280,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public const int DefaultHostsPage = 100;
 
+        // A source sensor last posted this long before the host's last report is one the host no longer runs (removed or
+        // renamed; the server keeps its sensor): the agents post every source with the configuration, every minute (#2113).
+        public static readonly TimeSpan StaleSourceReport = TimeSpan.FromMinutes(5);
+
         // The values of ?state= and ?platform= of the hosts list.
         public static readonly IReadOnlyList<string> HostStates = ["current", "behind", "notApplied", "unknown"];
 
@@ -344,7 +348,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                             Status = host.Status.ToString(),
                             SkippedSources = composition is null ? [] : [.. composition.Sources.Where(s => s.Skipped is not null)
                                 .Select(s => new LogHostSkippedSourceDto { SourceId = s.SourceId, Reason = s.Skipped })],
-                            SourceProblems = [.. host.Sources.Where(s => s.State is not null && s.State != "ok")
+                            SourceProblems = [.. host.Sources.Where(s => s.State is not null && s.State != "ok" && s.At >= host.At - StaleSourceReport)
                                 .Select(s => new LogHostSourceProblemDto { ComponentId = s.ComponentId, SourceId = s.SourceId, State = s.State, Detail = s.Detail })],
                             LastSeen = host.At,
                         });
