@@ -29,6 +29,10 @@ pub const OWN_MEMORY: &str = "Own memory";
 pub const MEMORY_PRESSURE: &str = "Memory pressure %";
 pub const MEMORY_LIMIT_HITS: &str = "Memory limit hits per hour";
 pub const SWAP_USED: &str = "Swap used";
+/// One sensor per host, directly under [`ROOT`] beside the project nodes (#2034): the containers
+/// whose json-file log has no `max-size`. A name with spaces cannot be a project node, whose
+/// segments keep `[A-Za-z0-9_-]` only.
+pub const LOG_LIMIT: &str = "Containers without log size limit";
 
 // ---- Cadences ----------------------------------------------------------------------------------
 
@@ -222,6 +226,8 @@ mod tests {
         assert_eq!(BYTES_PER_MB, 1_048_576);
         assert_eq!(UNIT_PERCENTS, 100);
         assert_eq!(UNIT_COUNT, 1100);
+        // #2034: one Int count per host, the containers named in the comment.
+        assert_eq!(LOG_LIMIT, "Containers without log size limit");
     }
 
     #[test]

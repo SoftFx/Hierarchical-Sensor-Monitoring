@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use super::contract::{self, health, service_status};
 use super::identity::ServiceKey;
+use super::log_limit::LogLimit;
 use super::state::{ServiceRecord, State};
 
 /// How far `last_seen` and the OOM latch may lag before the change is worth an SSD write. The
@@ -25,6 +26,8 @@ const PERSIST_GRANULARITY_SECS: i64 = 3600;
 #[derive(Clone, Debug)]
 pub struct ContainerObservation {
     pub id: String,
+    /// The container's name, without Docker's leading `/`.
+    pub name: String,
     /// The listing's `State` (created, restarting, running, removing, paused, exited, dead).
     pub state: String,
     /// `None` when this container's inspect failed this poll.
@@ -41,6 +44,8 @@ pub struct InspectFacts {
     pub exit_code: i64,
     /// `HostConfig.RestartPolicy.Name`; empty means `no`.
     pub restart_policy: String,
+    /// Whether `HostConfig.LogConfig` bounds the container's log file (#2034).
+    pub log_limit: LogLimit,
 }
 
 /// Whether a service is a **completed one-shot job** rather than a service (owner decision,
@@ -380,6 +385,7 @@ mod tests {
     fn container(id: &str, state: &str, restarts: u64) -> ContainerObservation {
         ContainerObservation {
             id: id.into(),
+            name: id.into(),
             state: state.into(),
             inspect: Some(InspectFacts {
                 restart_count: restarts,
@@ -408,6 +414,7 @@ mod tests {
     fn exited(id: &str, exit_code: i64, policy: &str) -> ContainerObservation {
         ContainerObservation {
             id: id.into(),
+            name: id.into(),
             state: "exited".into(),
             inspect: Some(InspectFacts {
                 exit_code,
