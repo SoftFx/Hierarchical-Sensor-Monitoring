@@ -711,11 +711,17 @@ Modules:
     already passed `component_errors_total`; nothing new is read. Observed on Vector 0.63 with a
     fake Docker API (`tests/vector_host.rs`):
     `component_errors_total{component_id="src-containers",component_kind="source",component_type="docker_logs",container_id="a864bf6c3b0f…",error_type="parser_failed",stage="processing"}`.
-  - *State.* A source with read errors in the pass gets `error`, its detail `Vector reported <n>
-    read errors for it since the last pass (<kind> [(container <12-char id>)] x<n>, …); its own log
-    names the file or the reason`; `status.json` gets `notRead` (`{source, container?, detail}`)
-    and `problems` one `not read: <source>: <detail>` per entry. It lasts one pass: a source whose
-    errors stopped is `ok` again at the next.
+  - *State* (`report::NotReadJudge`). A source is one Vector does not read when a series of its
+    read errors (source, kind, container) grew by 10 or more in one pass, or grew in two passes in
+    a row (PR #2113 review). A single routine error — one `parser_failed` on a json-file rotation,
+    one `connection_failed` when Docker restarts, a file that fails once — raises nothing and
+    counts only in `Errors`. Such a source gets `error` (after its own reason when it was `error`
+    already), its detail `Vector reported <n> read errors for it recently (<kind> [(container
+    <12-char id>)] x<n>, …); its own log names the file or the reason` (n: this pass, plus the
+    previous one when it grew in both); `status.json` gets `notRead` (`{source, container?,
+    detail}`) and `problems` one `not read: <source>: <detail>` per entry. It stays so for 60 s
+    (`sensors::PERIOD`) after it was last found so: the passes run every 30 s and the probe reads
+    the status every 60 s, so the probe sees every finding.
   - *Containment, docker only.* A container whose `parser_failed` errors grew by 10 or more in one
     pass (30 s; one error line on a log rotation stays below) is *held*: its full 64-hex id is
     added to `excludeContainers` of each `docker_logs` source that reported it before the
@@ -736,7 +742,8 @@ Modules:
     container's `config.v2.json` (read `O_NOFOLLOW`, regular, at most 4 MiB, checked as a Docker
     name). Holds are kept in `/var/lib/hsm-vector/unread-containers.json` (format
     `hsm-unread-containers` v1; at most 64 held), so a helper restart does not restart the loop; a
-    file that cannot be read or written is a problem. No rate limit, throttle or VRL filter: a
+    file that cannot be read or written is a problem; one that does not parse is written anew at
+    once, and a problem is over (shown no more from the next pass) once the file is written. No rate limit, throttle or VRL filter: a
     narrow exclude of the one container (ADR-0026 amendment 2026-12-07).
   - *Covered:* every error Vector 0.63 counts against a source component, whatever its code — file
     (`reading_line_from_file` aside), journald, docker_logs (per container), and on the Windows

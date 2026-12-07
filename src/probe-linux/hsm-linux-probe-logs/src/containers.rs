@@ -110,6 +110,9 @@ pub struct ContainerGuard {
     loaded: bool,
     /// Why the holds could not be read or kept.
     problem: Option<String>,
+    /// The problem is over (the file was written well since): it goes at the next pass, so it is
+    /// shown once.
+    problem_over: bool,
 }
 
 /// A container id as Docker makes it: 64 lower-case hex digits.
@@ -156,6 +159,7 @@ impl ContainerGuard {
             containers: BTreeMap::new(),
             loaded: false,
             problem: None,
+            problem_over: false,
         }
     }
 
@@ -182,7 +186,8 @@ impl ContainerGuard {
                     self.problem = Some(format!(
                         "{} is not a list of held containers: it is written anew",
                         self.path.display()
-                    ))
+                    ));
+                    self.save();
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -204,20 +209,14 @@ impl ContainerGuard {
         let mut text = serde_json::to_string_pretty(&file).unwrap_or_default();
         text.push('\n');
         match crate::status::write_atomic(&self.path, &text) {
-            Ok(()) => {
-                if self
-                    .problem
-                    .as_deref()
-                    .is_some_and(|p| p.contains("cannot write"))
-                {
-                    self.problem = None;
-                }
-            }
+            // Whatever the file's problem was (not read, not parsed, not written), it is over.
+            Ok(()) => self.problem_over = self.problem.is_some(),
             Err(error) => {
                 self.problem = Some(format!(
                     "cannot write {}: {error}; a helper restart forgets the held containers",
                     self.path.display()
-                ))
+                ));
+                self.problem_over = false;
             }
         }
     }
@@ -268,6 +267,9 @@ impl ContainerGuard {
     /// `pass`, end the holds whose container is gone, whose log changed or whose time is up, and
     /// forget old ones. Returns a line for the journal for each change.
     pub fn update(&mut self, pass: &PassReadErrors, now_ms: i64) -> Vec<String> {
+        if std::mem::take(&mut self.problem_over) {
+            self.problem = None;
+        }
         self.load();
         let mut notes = Vec::new();
         let mut changed = false;

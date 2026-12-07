@@ -31,8 +31,8 @@ use crate::metrics::MetricsSource;
 use crate::platform::{PathFlavor, Platform};
 use crate::policy::Policy;
 use crate::report::{
-    mark_not_read, not_read_sources, pass_problems, problem_of, source_states, Counter,
-    DeletionTotals, LagTracker, ReadErrorTracker,
+    mark_not_read, pass_problems, problem_of, source_states, Counter, DeletionTotals, LagTracker,
+    NotReadJudge, ReadErrorTracker,
 };
 use crate::rule::PassReport;
 use crate::service::VectorService;
@@ -91,6 +91,8 @@ pub struct WindowsAgent<V = WinValidate, S = ScmService, M = FileMetrics> {
     deletion: Option<(PassReport, Instant)>,
     /// The sources' read errors since the last pass (#2101).
     read_errors: ReadErrorTracker,
+    /// Which sources Vector does not read, kept for the agent's posting period (#2101).
+    not_read: NotReadJudge,
 }
 
 /// Milliseconds since the system started, in ns (`GetTickCount64`): the status's `monoNs`, a
@@ -154,6 +156,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             applied: None,
             deletion: None,
             read_errors: ReadErrorTracker::default(),
+            not_read: NotReadJudge::default(),
         })
     }
 
@@ -298,10 +301,8 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             &survey,
             self.deletion.as_ref().map(|(report, _)| report),
         );
-        mark_not_read(
-            &mut status,
-            not_read_sources(&read_errors, &Default::default()),
-        );
+        let not_read = self.not_read.judge(&read_errors, &Default::default(), mono);
+        mark_not_read(&mut status, not_read);
         status
     }
 }

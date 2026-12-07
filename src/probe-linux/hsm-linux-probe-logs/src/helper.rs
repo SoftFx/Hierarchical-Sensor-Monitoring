@@ -16,8 +16,8 @@ use crate::metrics::MetricsSource;
 use crate::policy::{Policy, HELPER_DROP_IN, VECTOR_DROP_IN};
 pub use crate::report::LagTracker;
 use crate::report::{
-    mark_not_read, not_read_sources, pass_problems, problem_of, source_states, Counter,
-    DeletionTotals, PassReadErrors, ReadErrorTracker,
+    mark_not_read, pass_problems, problem_of, source_states, Counter, DeletionTotals, NotReadJudge,
+    PassReadErrors, ReadErrorTracker,
 };
 use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
 use crate::status::{ConfigurationStatus, Status, VectorStatus};
@@ -58,6 +58,8 @@ pub struct Helper<V, S, M> {
     notes: Vec<String>,
     /// The sources' read errors since the last pass (#2101).
     read_errors: ReadErrorTracker,
+    /// Which sources Vector does not read, kept for the probe's period (#2101).
+    not_read: NotReadJudge,
     /// The containers not read because Docker cannot read their log (#2101).
     pub containers: ContainerGuard,
 }
@@ -80,6 +82,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             deletion: None,
             notes: Vec::new(),
             read_errors: ReadErrorTracker::default(),
+            not_read: NotReadJudge::default(),
             containers,
         }
     }
@@ -271,10 +274,10 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         // 6. What Vector does not read: the containers held, and the sources it reported read
         // errors for (#2101).
         let mut not_read = self.containers.not_read(now_ms);
-        not_read.extend(not_read_sources(
-            &read_errors,
-            &self.containers.held_ids(now_ms),
-        ));
+        not_read.extend(
+            self.not_read
+                .judge(&read_errors, &self.containers.held_ids(now_ms), mono),
+        );
         mark_not_read(status, not_read);
         if let Some(problem) = self.containers.problem() {
             status.problems.push(problem.to_string());

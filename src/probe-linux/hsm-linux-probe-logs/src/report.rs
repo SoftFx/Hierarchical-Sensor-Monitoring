@@ -4,7 +4,7 @@
 //! their status with these.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::apply::{ApplyReport, FileOutcome, VectorOutcome};
 use crate::files::{FileId, Survey, Undelivered};
@@ -186,9 +186,65 @@ pub fn short_id(id: &str) -> &str {
     id.get(..12).unwrap_or(id)
 }
 
-/// The sources Vector reported read errors for in this pass (#2101), one entry each: how many, of
-/// which kinds, and the containers named. The errors of `handled` containers (those the agent
-/// reports on their own) are left out; a source left with none is not listed.
+/// Read errors of one series (source, kind, container) that grow by this much in one pass make
+/// its source one Vector does not read (#2101, PR #2113 review).
+pub const NOT_READ_AT_ONCE: u64 = 10;
+
+/// How long a source found not read stays so after it was last found so: the probe and the
+/// Windows agent read the status every [`crate::sensors::PERIOD`] while the passes run every 30 s,
+/// so a finding is in at least one status they read.
+pub const NOT_READ_KEPT: Duration = crate::sensors::PERIOD;
+
+/// Which sources Vector does not read (#2101, PR #2113 review). A series of a source's read errors
+/// counts when it grew by [`NOT_READ_AT_ONCE`] or more in one pass, or grew in two passes in a row
+/// (Vector keeps failing). A single routine error (one `parser_failed` on a json-file rotation, one
+/// `connection_failed` when Docker restarts, a file that fails once) does not: it counts only in
+/// the `Errors` sensor. A source found not read stays so for [`NOT_READ_KEPT`].
+#[derive(Debug, Default)]
+pub struct NotReadJudge {
+    /// The series that grew in the previous pass, and by how much.
+    before: BTreeMap<ReadErrorKey, u64>,
+    /// The sources found not read, and when they were last found so.
+    found: BTreeMap<String, (NotRead, Instant)>,
+}
+
+impl NotReadJudge {
+    /// The sources Vector does not read after `pass`, the errors of the `handled` containers (held,
+    /// reported on their own) left out.
+    pub fn judge(
+        &mut self,
+        pass: &PassReadErrors,
+        handled: &BTreeSet<String>,
+        now: Instant,
+    ) -> Vec<NotRead> {
+        let mut kept_failing = BTreeMap::new();
+        for (key, &count) in &pass.0 {
+            match self.before.get(key) {
+                Some(&before) => {
+                    kept_failing.insert(key.clone(), before + count);
+                }
+                None if count >= NOT_READ_AT_ONCE => {
+                    kept_failing.insert(key.clone(), count);
+                }
+                None => {}
+            }
+        }
+        self.before.clone_from(&pass.0);
+        for entry in not_read_sources(&PassReadErrors(kept_failing), handled) {
+            self.found.insert(entry.source.clone(), (entry, now));
+        }
+        self.found
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) <= NOT_READ_KEPT);
+        self.found
+            .values()
+            .map(|(entry, _)| entry.clone())
+            .collect()
+    }
+}
+
+/// One entry per source of `pass` (#2101): how many read errors, of which kinds, and the
+/// containers named. The errors of `handled` containers (those the agent reports on their own) are
+/// left out; a source left with none is not listed. [`NotReadJudge`] decides which errors count.
 pub fn not_read_sources(pass: &PassReadErrors, handled: &BTreeSet<String>) -> Vec<NotRead> {
     let mut by_source: BTreeMap<&str, BTreeMap<String, u64>> = BTreeMap::new();
     for (key, &count) in &pass.0 {
@@ -221,8 +277,8 @@ pub fn not_read_sources(pass: &PassReadErrors, handled: &BTreeSet<String>) -> Ve
                 source: source.to_string(),
                 container: None,
                 detail: format!(
-                    "Vector reported {total} read errors for it since the last pass ({}); its \
-                     own log names the file or the reason",
+                    "Vector reported {total} read errors for it recently ({}); its own log \
+                     names the file or the reason",
                     kinds.join(", ")
                 ),
             }
@@ -567,6 +623,61 @@ mod tests {
         }
     }
 
+    /// PR #2113 review: a single routine error is no source not read; one that grows by 10 at
+    /// once, or in two passes in a row, is, and stays so for the probe's period.
+    #[test]
+    fn a_source_is_not_read_when_its_errors_persist_and_stays_so_for_a_period() {
+        use crate::metrics::ReadErrorKey;
+        let key = |source: &str, kind: &str| ReadErrorKey {
+            source: source.into(),
+            kind: kind.into(),
+            container: None,
+        };
+        let pass = |entries: &[(&str, &str, u64)]| {
+            PassReadErrors(
+                entries
+                    .iter()
+                    .map(|(source, kind, count)| (key(source, kind), *count))
+                    .collect(),
+            )
+        };
+        let none = BTreeSet::new();
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut judge = NotReadJudge::default();
+
+        // Once each, in different series and passes: nothing.
+        assert!(judge
+            .judge(&pass(&[("src-docker", "parser_failed", 1)]), &none, at(0))
+            .is_empty());
+        assert!(judge
+            .judge(
+                &pass(&[("src-docker", "connection_failed", 1)]),
+                &none,
+                at(30)
+            )
+            .is_empty());
+        assert!(judge.judge(&pass(&[]), &none, at(60)).is_empty());
+        // Ten at once: found.
+        let found = judge.judge(&pass(&[("src-app", "globbing", 10)]), &none, at(90));
+        assert_eq!(found.len(), 1);
+        assert!(found[0]
+            .detail
+            .starts_with("Vector reported 10 read errors for it recently"));
+        // Kept for the probe's period, then gone.
+        assert_eq!(judge.judge(&pass(&[]), &none, at(150)), found);
+        assert!(judge.judge(&pass(&[]), &none, at(151)).is_empty());
+        // Two passes in a row: found, with both passes' errors.
+        assert!(judge
+            .judge(&pass(&[("src-app", "globbing", 1)]), &none, at(180))
+            .is_empty());
+        let found = judge.judge(&pass(&[("src-app", "globbing", 2)]), &none, at(210));
+        assert_eq!(found.len(), 1);
+        assert!(found[0]
+            .detail
+            .starts_with("Vector reported 3 read errors for it recently"));
+    }
+
     /// #2101: what Vector failed to read since the last pass turns the source to `error`, names
     /// it in `problems` and in `notRead`; the first reading is the baseline, a restarted Vector
     /// counts from 0, and a container the agent reports on its own is left out of its source's
@@ -633,14 +744,14 @@ mod tests {
                 NotRead {
                     source: "src-app".into(),
                     container: None,
-                    detail: "Vector reported 2 read errors for it since the last pass \
+                    detail: "Vector reported 2 read errors for it recently \
                              (globbing x2); its own log names the file or the reason"
                         .into(),
                 },
                 NotRead {
                     source: "src-containers".into(),
                     container: None,
-                    detail: "Vector reported 1980 read errors for it since the last pass \
+                    detail: "Vector reported 1980 read errors for it recently \
                              (parser_failed (container a864bf6c3b0f) x1980); its own log names \
                              the file or the reason"
                         .into(),

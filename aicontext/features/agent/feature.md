@@ -773,9 +773,11 @@ in effect (Vector may write a dropped source's checkpoints after the reload), lo
 removes. 0.9.4 (#2101):
 the shared crate reads, each pass, the errors Vector counts against each source
 (`vector_component_errors_total{component_kind="source"}`, by error code; `reading_line_from_file`
-left out, it is `line too long`): a source with read errors since the last pass is `error` with
-`Vector reported <n> read errors for it since the last pass (<kind> x<n>, …); its own log names the
-file or the reason`, the status gets `notRead` and the problem `not read: <source>: <detail>`, and the
+left out, it is `line too long`): a source whose errors of one kind grew by 10 or more in one pass,
+or in two passes in a row, is `error` for at least the 60 s posting period with `Vector reported <n>
+read errors for it recently (<kind> x<n>, …); its own log names the file or the reason` (a single
+routine error counts only in `Errors`; the rule is the Linux one, `linux-probe/feature.md` → *What
+Vector does not read*), the status gets `notRead` and the problem `not read: <source>: <detail>`, and the
 new sensor `Product logs/Not read` (Int, status Ok, the count with `<source>: <detail>; …` in the
 comment; Instant alert > 0 hourly, warning icon) comes from the shared table and `hsm_logs_readings`
 like the others (the C++ registers it from the table; no C++ change but the test). Windows has no

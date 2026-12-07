@@ -141,8 +141,9 @@ pub const UNDELIVERED_FILES_DELETED_DESCRIPTION: &str =
      `Oldest undelivered` warns long before.";
 pub const NOT_READ_DESCRIPTION: &str =
     "Log sources and containers Vector does not read now, each named in the comment with \
-     why: a source Vector reported read errors for since the agent last looked (its own log \
-     names the file or the reason), and a container whose log Docker cannot read (Docker \
+     why: a source Vector keeps failing to read (its read errors grew by 10 or more at once, \
+     or in two passes in a row; a single error, such as one on a log rotation, counts only in \
+     Errors; its own log names the file or the reason), and a container whose log Docker cannot read (Docker \
      answers with an error line, which Vector re-reads in a loop: the agent stops reading that \
      container until it is recreated, its log file changes or the hold ends; Linux only). \
      Status Ok; the source's own sensor is `error` with the same text. Alert above 0.";
