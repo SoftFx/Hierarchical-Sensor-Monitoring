@@ -326,7 +326,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     foreach (var host in states.Hosts)
                     {
                         var composition = host.Platform is { } hostPlatform && states.Compositions.TryGetValue(hostPlatform, out var found) ? found : null;
-                        var current = host.Version is not null && composition?.Version == host.Version;
+                        // Either version of the configuration (with or without knownSources, #2102) is the current one.
+                        var current = states.IsCurrent(host);
 
                         rows.Add(new LogHostsListItemDto
                         {
@@ -335,7 +336,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                             Host = host.Host,
                             Platform = host.Platform?.Name(),
                             Version = host.Version,
-                            CurrentVersion = composition?.Version,
+                            CurrentVersion = current ? host.Version : composition?.Version,
                             Applied = host.Applied,
                             State = host.Version is null ? "unknown" : !host.Applied ? "notApplied" : current ? "current" : "behind",
                             Configuration = composition is null ? null : ProductLogsDtoMapper.CompositionStates[composition.Outcome],

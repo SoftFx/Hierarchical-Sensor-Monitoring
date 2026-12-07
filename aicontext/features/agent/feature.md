@@ -768,7 +768,9 @@ are removed by the shared `Applier` (the Linux rules:
 journal cursor), so a file a source whose id changed read is no longer kept as read in several
 sources; the agent logs each removal at Info (`product logs: removed the read positions src-<id>: …`,
 from the status' `notes`), and a folder that cannot be removed (Vector still holding a file, for
-one) is a pass problem, tried again with the retry period, never a failed apply. 0.9.4 (#2101):
+one) is a pass problem, never a failed apply. Every later pass sweeps again with the configuration
+in effect (Vector may write a dropped source's checkpoints after the reload), logging only what it
+removes. 0.9.4 (#2101):
 the shared crate reads, each pass, the errors Vector counts against each source
 (`vector_component_errors_total{component_kind="source"}`, by error code; `reading_line_from_file`
 left out, it is `line too long`): a source with read errors since the last pass is `error` with

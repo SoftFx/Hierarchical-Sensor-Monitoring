@@ -90,7 +90,7 @@ namespace HSMServer.SensorApi
             foreach (var group in _knownSensorGroups)
                 directives.Add($"{(product.DisabledSensorGroups.Contains(group) ? "sensor-disable" : "sensor-enable")}:{group}");
 
-            if (key is not null && HostPlatforms.TryParse(agentPlatform, out var platform) && _logs?.DirectiveFor(key, platform) is { } logConfiguration)
+            if (key is not null && HostPlatforms.TryParse(agentPlatform, out var platform) && _logs?.DirectiveFor(key, platform, agentVersion) is { } logConfiguration)
                 directives.Add($"{HostLogConfigurationService.Directive}:{logConfiguration}");
 
             return directives;

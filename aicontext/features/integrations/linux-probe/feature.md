@@ -557,7 +557,11 @@ Modules:
   journal source added back without it reads the whole journal again, and a cursor blocks no
   deletion. Each removal is a journal line (`removed the read positions src-<id>: its source is no
   longer configured`; the Windows agent gets the same lines in the status' `notes` and logs them); a folder that cannot be removed is a problem in `status.json` (and the
-  journal) with the reason, never a failed apply, and is tried again with the retry period. The apply
+  journal) with the reason, never a failed apply. Every later pass sweeps again with the
+  configuration in effect (`Applier::sweep_checkpoints`, a listing of the data folder): a `file`
+  source Vector drops writes its checkpoints once more on shutdown, on a blocking task that can
+  finish after the reload is confirmed, so such a folder goes at the next pass; a pass that removes
+  nothing logs nothing, and a folder that could not go is tried again there. The apply
   runs at every helper start, so an upgrade cleans up what earlier ids left. A configuration without
   `knownSources` (a server older than this agent, or the probe's own `none`) removes nothing: such a
   server cannot say which sources are switched off rather than gone. A source switched off and on

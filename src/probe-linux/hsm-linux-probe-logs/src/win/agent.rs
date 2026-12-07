@@ -178,6 +178,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
         };
 
         // 1. The configuration.
+        let mut applied_now = false;
         if let Some(policy) = &policy {
             match read_handover(handover) {
                 Ok(Some(configuration)) => {
@@ -195,6 +196,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
                         // The agent logs each read-position folder removed (#2102).
                         status.notes = report.checkpoint_notes();
                         self.applied = Some((configuration, policy.clone(), report, mono));
+                        applied_now = true;
                     }
                 }
                 // No configuration yet: nothing is shipped; Vector is left as it is.
@@ -204,6 +206,15 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
                     status.problems.push(error);
                 }
             }
+        }
+        // A pass that did not apply sweeps again (#2102): Vector may write the checkpoints of a
+        // dropped source after the apply's sweep. Logged only when something is removed.
+        if let (false, Some(_), Some((configuration, _, report, _))) =
+            (applied_now, &policy, &mut self.applied)
+        {
+            status
+                .notes
+                .extend(self.applier.sweep_checkpoints(configuration, report));
         }
         if let Some((configuration, _, report, _)) = &self.applied {
             status.configuration = Some(ConfigurationStatus {

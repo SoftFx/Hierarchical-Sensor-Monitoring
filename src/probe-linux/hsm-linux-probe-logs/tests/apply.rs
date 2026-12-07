@@ -1309,6 +1309,195 @@ fn without_known_sources_no_checkpoint_is_removed() {
     );
 }
 
+/// #2102, bot's second finding on PR #2107: a `file` source writes its checkpoints once more when
+/// Vector drops it, on a blocking task, which may land after the reload is confirmed and so after
+/// the apply's cleanup. Every pass sweeps again with the configuration in effect: the folder goes
+/// at the next one, a steady state removes (and logs) nothing, and without `knownSources`
+/// nothing is swept.
+#[test]
+fn a_folder_vector_writes_again_after_the_apply_goes_at_the_next_sweep() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", two_sources()));
+    checkpoints(&host, &["src-a", "src-b"]);
+    let v2 = configuration(
+        "v2",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("pipeline.json", "r2", pipeline(&["stamp-a"])),
+        ],
+    );
+    let mut report = host.apply(&v2);
+    assert_eq!(report.checkpoints_removed, vec!["src-b".to_string()]);
+
+    // Vector's last write of the dropped source, after the reload.
+    checkpoints(&host, &["src-b"]);
+    let notes = host.applier.sweep_checkpoints(&v2, &mut report);
+    assert_eq!(
+        notes,
+        vec!["removed the read positions src-b: its source is no longer configured".to_string()]
+    );
+    assert_eq!(data_names(&host), vec!["src-a"]);
+    assert!(report.checkpoint_problems.is_empty(), "{report:#?}");
+    assert!(
+        host.applier.sweep_checkpoints(&v2, &mut report).is_empty(),
+        "a steady state removes nothing"
+    );
+
+    // A configuration that names no known sources sweeps nothing.
+    checkpoints(&host, &["src-b"]);
+    let unknown = HostConfiguration {
+        known_sources: None,
+        ..v2.clone()
+    };
+    assert!(host
+        .applier
+        .sweep_checkpoints(&unknown, &mut report)
+        .is_empty());
+    assert_eq!(data_names(&host), vec!["src-a", "src-b"]);
+
+    // A known source keeps its folder at the sweep too.
+    let known = configuration_knowing("v2", v2.files.clone(), &["src-b"]);
+    assert!(host
+        .applier
+        .sweep_checkpoints(&known, &mut report)
+        .is_empty());
+    assert_eq!(data_names(&host), vec!["src-a", "src-b"]);
+}
+
+/// After a rollback Vector runs the old set: the sweep removes nothing, as the apply did not.
+#[test]
+fn no_sweep_after_a_rolled_back_change() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", two_sources()));
+    checkpoints(&host, &["src-a", "src-b"]);
+    host.world.borrow_mut().reload = Reload::Refuse;
+    let v2 = configuration(
+        "v2",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("pipeline.json", "r2", pipeline(&["stamp-a"])),
+        ],
+    );
+    let mut report = host.apply(&v2);
+    assert!(
+        matches!(report.vector, VectorOutcome::RolledBack { .. }),
+        "{report:#?}"
+    );
+
+    assert!(host.applier.sweep_checkpoints(&v2, &mut report).is_empty());
+    assert_eq!(data_names(&host), vec!["src-a", "src-b"]);
+}
+
+/// The helper sweeps on every pass, not only when it applies: a folder Vector wrote again after
+/// the apply goes at the next pass and is logged once; a pass with nothing to remove logs nothing.
+#[test]
+fn every_helper_pass_sweeps_the_read_positions_of_sources_that_are_gone() {
+    use hsm_linux_probe_logs::deletion::Deleter;
+    use hsm_linux_probe_logs::helper::{Helper, Settings};
+    use hsm_linux_probe_logs::status::Status;
+    use std::time::{Instant, SystemTime};
+
+    let dir = std::env::temp_dir().join(format!(
+        "hsm-sweep-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let me = fs::metadata(&dir).unwrap().uid();
+    let world: Shared = Rc::new(RefCell::new(World {
+        active: false,
+        reload: Reload::Confirm,
+        dead_after_restart: false,
+        scrapes: 0,
+        reloaded: 0.0,
+        errors: 0.0,
+        calls: Vec::new(),
+    }));
+    let applier = fake_applier(
+        &dir,
+        &world,
+        &Rc::new(RefCell::new(0)),
+        &Rc::new(RefCell::new(Vec::new())),
+        None,
+    );
+    let data = applier.layout.data_dir();
+    let handover = dir.join("host-configuration.json");
+    let settings = Settings {
+        host_configuration: handover.clone(),
+        policy: dir.join("no-policy.json"),
+        owners: vec![me],
+        unit_folder: None,
+        deletion_period: Duration::from_secs(300),
+        retry_period: Duration::from_secs(300),
+    };
+    let deleter = Deleter::new(
+        Policy::default(),
+        dir.join("logs"),
+        dir.join("proc"),
+        dir.join("deleting.json"),
+    );
+    let mut helper = Helper::new(applier, deleter, settings);
+    let hand_over = |configuration: &HostConfiguration| {
+        fs::write(&handover, serde_json::to_string(configuration).unwrap()).unwrap();
+        fs::set_permissions(&handover, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let read_positions = |name: &str| {
+        fs::create_dir_all(data.join(name)).unwrap();
+        fs::write(data.join(name).join("checkpoints.json"), b"{}").unwrap();
+    };
+    let removed = |notes: Vec<String>| {
+        notes
+            .into_iter()
+            .filter(|note| note.starts_with("removed the read positions"))
+            .collect::<Vec<_>>()
+    };
+    let pass = |helper: &mut Helper<FakeValidator, FakeService, FakeMetrics>| {
+        let mut status = Status::new(1, 2);
+        helper.pass(SystemTime::now(), Instant::now(), &mut status, None);
+        status
+    };
+
+    hand_over(&configuration(
+        "v1",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("b.json", "r1", source("b", ".b = 1")),
+        ],
+    ));
+    pass(&mut helper);
+    read_positions("src-a");
+    read_positions("src-b");
+
+    hand_over(&configuration(
+        "v2",
+        vec![file("a.json", "r1", source("a", ".a = 1"))],
+    ));
+    let status = pass(&mut helper);
+    assert_eq!(
+        status.configuration.as_ref().map(|c| c.version.as_str()),
+        Some("v2"),
+        "{status:#?}"
+    );
+    assert_eq!(removed(helper.take_notes()).len(), 1);
+    assert!(!data.join("src-b").exists());
+
+    // Vector's late write: the next pass (same configuration, nothing applied) removes it again.
+    read_positions("src-b");
+    pass(&mut helper);
+    assert!(!data.join("src-b").exists(), "swept at the next pass");
+    assert_eq!(
+        removed(helper.take_notes()),
+        vec!["removed the read positions src-b: its source is no longer configured".to_string()]
+    );
+    assert!(data.join("src-a").exists());
+
+    // Nothing to remove: nothing logged.
+    pass(&mut helper);
+    assert!(removed(helper.take_notes()).is_empty());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A folder that cannot be removed is reported, never a failed apply.
 #[test]
 fn a_folder_that_cannot_go_is_reported_and_the_apply_stands() {

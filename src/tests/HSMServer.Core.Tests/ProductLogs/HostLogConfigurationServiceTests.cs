@@ -504,7 +504,8 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             var directive = Directives(hosts, a, key, header).Last();
 
-            Assert.Equal($"log-configuration:{hosts.Get(a.Id, platform).Version}", directive);
+            // The version of the body this agent would be served (#2102: with knownSources from Windows 0.9.3, Linux 0.18.3).
+            Assert.Equal($"log-configuration:{hosts.Get(a.Id, platform).Configuration.VersionFor(HostConfiguration.TakesKnownSources(platform, AgentVersion))}", directive);
         }
 
         [Fact]
@@ -518,7 +519,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var windows = Composed(hosts, a, HostPlatform.Windows);
 
             Assert.NotEqual(linux.Version, windows.Version);
-            Assert.Equal($"log-configuration:{windows.Version}", Directives(hosts, a, key, "windows").Last());
+            Assert.Equal($"log-configuration:{windows.VersionFor(HostConfiguration.TakesKnownSources(HostPlatform.Windows, AgentVersion))}", Directives(hosts, a, key, "windows").Last());
 
             var answer = hosts.Serve(key.Id.ToString(), "10.0.0.9", HostPlatform.Windows);
 
@@ -640,7 +641,66 @@ namespace HSMServer.Core.Tests.ProductLogs
             var result = AgentController(key, agentVersion).GetLogConfiguration(hosts, platform);
 
             var content = Assert.IsType<Microsoft.AspNetCore.Mvc.ContentResult>(result);
-            Assert.Equal(expected, System.Text.Json.Nodes.JsonNode.Parse(content.Content)!.AsObject().ContainsKey("knownSources"));
+            var json = System.Text.Json.Nodes.JsonNode.Parse(content.Content)!.AsObject();
+            Assert.Equal(expected, json.ContainsKey("knownSources"));
+
+            // The body is the version the directive names to that agent.
+            Assert.Equal(hosts.DirectiveFor(key, HostPlatforms.TryParse(platform, out var parsed) ? parsed : HostPlatform.Linux, agentVersion), (string)json["version"]);
+        }
+
+        // #2102, the upgrade path: the version a directive names depends on the body the agent would be served. An agent
+        // that fetched a configuration without knownSources and is then upgraded is named another version, fetches it again
+        // and gets the field; downgraded, it is named the older version again and gets a body it parses.
+        [Theory]
+        [InlineData(HostPlatform.Linux, "0.18.2", "0.18.3")]
+        [InlineData(HostPlatform.Windows, "0.9.2", "0.9.3")]
+        public async Task AnUpgradedAgent_IsNamedTheVersionWithKnownSources_AndADowngradedOneTheOneWithout(HostPlatform platform, string older, string newer)
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            string VersionIn(HostConfigurationAnswer answer) =>
+                (string)System.Text.Json.Nodes.JsonNode.Parse(answer.Configuration.ToJson(answer.KnownSources))!["version"];
+
+            var before = hosts.DirectiveFor(key, platform, older);
+            var first = hosts.Serve(key.Id.ToString(), null, platform, older);
+            Assert.False(first.KnownSources);
+            Assert.Equal(before, VersionIn(first));
+
+            var after = hosts.DirectiveFor(key, platform, newer);
+            Assert.NotEqual(before, after);
+
+            var second = hosts.Serve(key.Id.ToString(), null, platform, newer);
+            Assert.True(second.KnownSources);
+            Assert.Equal(after, VersionIn(second));
+            Assert.Equal(after, Assert.Single(hosts.GetStates(a.Id).Deliveries).Version);
+
+            Assert.Equal(before, hosts.DirectiveFor(key, platform, older));
+            Assert.Equal(before, hosts.DirectiveFor(key, platform));
+        }
+
+        // A host is on the platform and current with either version of the configuration it applied.
+        [Fact]
+        public async Task AHostThatAppliedTheVersionWithKnownSources_IsOnItsPlatform()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+            var linux = Composed(hosts, a, HostPlatform.Linux);
+            var windows = Composed(hosts, a, HostPlatform.Windows);
+
+            await AddValueAsync(key, a, "lin-new/.module/Product logs/Configuration", $"{linux.VersionFor(knownSources: true)} applied");
+            await AddValueAsync(key, a, "lin-old/.module/Product logs/Configuration", $"{linux.Version} applied");
+            await AddValueAsync(key, a, "win-new/.module/Product logs/Configuration", $"{windows.VersionFor(knownSources: true)} applied");
+
+            var states = hosts.GetStates(a.Id);
+            var hostsByName = states.Hosts.ToDictionary(h => h.Host);
+
+            Assert.Equal(HostPlatform.Linux, hostsByName["lin-new/.module"].Platform);
+            Assert.Equal(HostPlatform.Linux, hostsByName["lin-old/.module"].Platform);
+            Assert.Equal(HostPlatform.Windows, hostsByName["win-new/.module"].Platform);
+            Assert.All(states.Hosts, h => Assert.True(states.IsCurrent(h), h.Host));
         }
 
         [Theory]

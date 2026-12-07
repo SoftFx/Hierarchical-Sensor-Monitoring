@@ -698,7 +698,31 @@ namespace HSMServer.Core.Tests.ProductLogs
             var switchedOff = Compose(Input() with { SwitchedOffTypeSourceIds = ["type-off"] }).Configuration;
 
             Assert.Equal(plain.Files.Select(f => f.Version), switchedOff.Files.Select(f => f.Version));
-            Assert.NotEqual(plain.Version, switchedOff.Version);
+            Assert.NotEqual(plain.VersionFor(knownSources: true), switchedOff.VersionFor(knownSources: true));
+
+            // An older agent's version is the one before #2102: files and secrets only.
+            Assert.Equal(plain.Version, switchedOff.Version);
+            Assert.Equal(plain.Version, plain.VersionFor(knownSources: false));
+        }
+
+        // The two bodies never share a version, an empty list of known sources too: an agent upgraded to one that takes
+        // knownSources (or downgraded from it) is named a version it has not applied and fetches its body again (#2102).
+        [Fact]
+        public void TheBodyWithKnownSources_HasAVersionOfItsOwn_AndEachBodyCarriesItsVersion()
+        {
+            var configuration = Compose(Input()).Configuration;
+            var empty = Compose(Input(own: [new LogSource { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" }]))
+                .Configuration;
+
+            Assert.NotEqual(configuration.Version, configuration.VersionFor(knownSources: true));
+            Assert.Empty(empty.KnownSources);
+            Assert.NotEqual(empty.Version, empty.VersionFor(knownSources: true));
+
+            Assert.Equal(configuration.VersionFor(knownSources: true), (string)JsonNode.Parse(configuration.ToJson(knownSources: true))!["version"]);
+            Assert.Equal(configuration.Version, (string)JsonNode.Parse(configuration.ToJson(knownSources: false))!["version"]);
+            Assert.True(configuration.IsVersion(configuration.Version));
+            Assert.True(configuration.IsVersion(configuration.VersionFor(knownSources: true)));
+            Assert.False(configuration.IsVersion(empty.Version));
         }
 
         [Theory]

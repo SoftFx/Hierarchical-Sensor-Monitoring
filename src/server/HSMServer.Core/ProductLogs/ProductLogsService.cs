@@ -354,7 +354,6 @@ namespace HSMServer.Core.ProductLogs
                 if (errors.Any)
                     return ProductLogsResult<ProductLogsView>.Invalid(errors.ToDictionary());
 
-
                 if (_unreadableRows.Contains(ProductRowKey(product.Id)))
                     return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(ProductRowKey(product.Id)));
 
