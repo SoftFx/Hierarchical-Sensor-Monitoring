@@ -41,12 +41,19 @@ LayoutRenderer.Register("infrastructureLogger", logEvent => CommonConstants.Infr
 
 NLogBuilder.ConfigureNLog(NLogConfigFileName);
 
+// The age limit of HSM's own log archives (Logs.RetentionDays), set before the first write so that NLog's cleanup on
+// opening each file already applies it.
+var retainedLogTargets = HSMServer.Logging.LogArchiveRetention.Install(LogManager.LogFactory, serverConfig.Logs.EffectiveRetentionDays);
+
 var logger = LogManager.GetLogger(CommonConstants.InfrastructureLoggerName);
 
 var assembly = Assembly.GetExecutingAssembly();
 var version = assembly.GetName().Version?.ToString();
 
 logger.Info($"HSM Server {version} starting...");
+logger.Info(serverConfig.Logs.EffectiveRetentionDays > 0
+    ? $"Log archives of {string.Join(", ", retainedLogTargets)} are kept {serverConfig.Logs.EffectiveRetentionDays} days ({serverConfig.Logs.EffectiveRetentionSource}), besides the archive count limit of nlog.config."
+    : $"Log archives of {string.Join(", ", retainedLogTargets)} have no age limit ({serverConfig.Logs.EffectiveRetentionSource}), only the archive count limit of nlog.config.");
 
 builder.WebHost.ConfigureWebHost(serverConfig);
 

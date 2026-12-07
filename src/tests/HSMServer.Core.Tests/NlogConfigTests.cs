@@ -207,6 +207,204 @@ namespace HSMServer.Core.Tests
             }
         }
 
+        // Logs:RetentionDays (the delivery principle of ADR-0026): the server sets NLog's MaxArchiveDays on every file
+        // target at startup (LogArchiveRetention), beside the 60-archive cap of nlog.config. This drives the REAL
+        // targets - their file names, the NLog 6 archive naming (<name>_yyyy-MM-dd_NN.zip in Logs/Archives) and the
+        // cleanup NLog runs when it opens a file - in a test folder, and shows that NLog applies BOTH limits:
+        // - the age limit removes archives the count limit alone would keep (a handful of old archives);
+        // - the count limit removes archives the age limit alone would keep (70 archives of yesterday).
+        // Nothing else is touched: the old dated HSM-*-log-YYYY-MM-DD.txt files in Logs/ stay. The rotation is the
+        // daily one, triggered by an active file of yesterday. NLog dates an archive by its creation time; on Linux
+        // .NET has no settable birth time and reports the older of the change and modification times, which
+        // SetCreationTimeUtc sets (the guard in Seed checks that the platform reports the age the test gave).
+        [Fact]
+        public void FileTargetsApplyBothTheAgeAndTheCountLimitToTheirArchives()
+        {
+            const int retentionDays = 3;
+
+            // The age limit: archives 1..10 days old. Only the age limit can remove any of them (11 with the rotated file, cap 60).
+            var aged = RunDailyRotation(retentionDays, (prefix, archives) =>
+            {
+                for (var age = 1; age <= 10; age++)
+                    Seed(Path.Combine(archives, ArchiveName(prefix, LocalNoon(age), 0)), LocalNoon(age), "archive");
+            });
+
+            foreach (var (prefix, remaining) in aged)
+            {
+                for (var age = 1; age <= 10; age++)
+                {
+                    var name = ArchiveName(prefix, LocalNoon(age), 0);
+
+                    // NLog compares calendar days and removes an archive more than retentionDays days old (age 4 and
+                    // up here). Ages 3 and 4 sit on that boundary, which a run crossing midnight moves, and are not
+                    // asserted.
+                    if (age < retentionDays)
+                        Assert.Contains(name, remaining);
+                    else if (age > retentionDays + 1)
+                        Assert.DoesNotContain(name, remaining);
+                }
+
+                Assert.True(remaining.Count < 60, $"{prefix}: {remaining.Count} archives left; the count limit must not have been needed");
+            }
+
+            // The count limit: 70 archives of yesterday, all inside the age limit. The rotation adds one, and NLog
+            // keeps the newest 60 (the cap of nlog.config).
+            var counted = RunDailyRotation(retentionDays, (prefix, archives) =>
+            {
+                for (var sequence = 1; sequence <= 70; sequence++)
+                {
+                    var time = LocalNoon(1).AddMinutes(sequence);
+                    Seed(Path.Combine(archives, ArchiveName(prefix, time, sequence)), time, "archive");
+                }
+            });
+
+            foreach (var (prefix, remaining) in counted)
+            {
+                Assert.Equal(60, remaining.Count);
+                Assert.DoesNotContain(ArchiveName(prefix, LocalNoon(1).AddMinutes(1), 1), remaining);
+                Assert.Contains(ArchiveName(prefix, LocalNoon(1).AddMinutes(70), 70), remaining);
+            }
+        }
+
+        // nlog.config has autoReload: a reloaded configuration comes from the file, without the age limit. Install
+        // applies it to the configuration active now and to every one NLog activates later.
+        [Fact]
+        public void RetentionIsAppliedAgainToAReloadedConfiguration()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "hsm-nlog-reload-" + Guid.NewGuid().ToString("N"));
+            var factory = new LogFactory { ThrowConfigExceptions = true };
+
+            try
+            {
+                factory.Configuration = LoadProductionConfig(factory, root);
+
+                Assert.Equal(3, HSMServer.Logging.LogArchiveRetention.Install(factory, 5).Count);
+                Assert.Equal(5, UnwrapFileTarget(factory.Configuration, "allfile").MaxArchiveDays);
+
+                var reloaded = LoadProductionConfig(factory, root);
+                Assert.Equal(0, UnwrapFileTarget(reloaded, "allfile").MaxArchiveDays);
+
+                factory.Configuration = reloaded;
+
+                foreach (var name in new[] { "errorfile", "allfile", "aspfile" })
+                    Assert.Equal(5, UnwrapFileTarget(factory.Configuration, name).MaxArchiveDays);
+            }
+            finally
+            {
+                factory.Shutdown();
+
+                if (Directory.Exists(root))
+                    Directory.Delete(root, true);
+            }
+        }
+
+        // Seeds every target's archives in a fresh folder, writes one event to each target with the production
+        // configuration (MaxArchiveDays set by the server's own code), and returns each target's archives afterwards
+        // by file-name prefix. Also checks that the rotation produced an archive with the real naming and left the
+        // dated files alone.
+        private static Dictionary<string, List<string>> RunDailyRotation(int retentionDays, Action<string, string> seedArchives)
+        {
+            var root = Path.Combine(Path.GetTempPath(), "hsm-nlog-retention-" + Guid.NewGuid().ToString("N"));
+            var logs = Path.Combine(root, "Logs");
+            var archives = Path.Combine(logs, "Archives");
+            Directory.CreateDirectory(archives);
+
+            var factory = new LogFactory { ThrowConfigExceptions = true };
+
+            try
+            {
+                var production = LoadProductionConfig(factory, root);
+
+                Assert.Equal(
+                    new[] { "allfile", "aspfile", "errorfile" },
+                    HSMServer.Logging.LogArchiveRetention.Apply(production, retentionDays).OrderBy(n => n));
+
+                // One rule per target, so that one event reaches each; the targets themselves are the production ones.
+                var routed = new LoggingConfiguration(factory);
+                var prefixes = new Dictionary<string, string>();
+                var probe = new LogEventInfo(LogLevel.Info, "probe", null);
+
+                foreach (var name in new[] { "errorfile", "allfile", "aspfile" })
+                {
+                    var target = UnwrapFileTarget(production, name);
+                    Assert.Equal(retentionDays, target.MaxArchiveDays);
+                    Assert.Equal(60, target.MaxArchiveFiles);
+
+                    var active = Path.GetFullPath(target.FileName.Render(probe));
+                    Assert.Equal(Path.GetFullPath(logs), Path.GetDirectoryName(active));
+                    var prefix = Path.GetFileNameWithoutExtension(active);
+                    prefixes[name] = prefix;
+
+                    seedArchives(prefix, archives);
+
+                    // A dated file of the pre-ADR-0011 scheme: never removed by the server.
+                    Seed(Path.Combine(logs, $"{prefix}-2025-01-02.txt"), DateTime.UtcNow.AddDays(-400), "dated");
+
+                    // Yesterday's active file: the first write rotates it into Logs/Archives.
+                    Seed(active, LocalNoon(1).AddHours(-1), "yesterday");
+
+                    routed.AddRule(LogLevel.Trace, LogLevel.Fatal, target, $"retention.{name}");
+                }
+
+                factory.Configuration = routed;
+
+                foreach (var name in prefixes.Keys)
+                    factory.GetLogger($"retention.{name}").Info("after the rotation");
+
+                factory.Flush();
+                factory.Shutdown();
+
+                var result = new Dictionary<string, List<string>>();
+
+                foreach (var prefix in prefixes.Values)
+                {
+                    var archiveName = new Regex($@"^{Regex.Escape(prefix)}_\d{{4}}-\d{{2}}-\d{{2}}_\d{{2,}}\.zip$");
+                    var remaining = Directory.GetFiles(archives, prefix + "*").Select(Path.GetFileName).ToList();
+
+                    Assert.All(remaining, name => Assert.Matches(archiveName, name));
+                    Assert.True(File.Exists(Path.Combine(logs, $"{prefix}-2025-01-02.txt")), $"{prefix}: the dated file was removed");
+
+                    var current = File.ReadAllText(Path.Combine(logs, prefix + ".txt"));
+                    Assert.Contains("after the rotation", current);
+                    Assert.DoesNotContain("yesterday", current);
+
+                    // Yesterday's active file was rotated, not overwritten: an archive holds it.
+                    Assert.Contains(remaining, name => File.ReadAllText(Path.Combine(archives, name)) == "yesterday");
+
+                    result[prefix] = remaining;
+                }
+
+                return result;
+            }
+            finally
+            {
+                factory.Shutdown();
+                Directory.Delete(root, true);
+            }
+        }
+
+        // The archive name NLog 6 gives nlog.config's archiveFileName="<prefix>-{#}.zip" with DateAndSequence and
+        // archiveDateFormat yyyy-MM-dd: the legacy {#} is dropped and the suffix _{date}_{sequence:00} added. The
+        // date is the local one, as NLog's default time source.
+        private static string ArchiveName(string prefix, DateTime utc, int sequence) =>
+            $"{prefix}_{utc.ToLocalTime():yyyy-MM-dd}_{sequence:00}.zip";
+
+        // Noon of a local day, in UTC: every time the test seeds stays inside its local day, whatever the hour the
+        // test runs at (NLog dates and ages archives by local calendar days).
+        private static DateTime LocalNoon(int daysAgo) => DateTime.Today.AddDays(-daysAgo).AddHours(12).ToUniversalTime();
+
+        private static void Seed(string path, DateTime time, string content)
+        {
+            File.WriteAllText(path, content);
+            File.SetCreationTimeUtc(path, time);
+            File.SetLastWriteTimeUtc(path, time);
+
+            var reported = File.GetCreationTimeUtc(path);
+            Assert.True(Math.Abs((reported - time).TotalMinutes) < 1,
+                        $"This platform reports {reported:O} as the creation time of {path}, not the {time:O} the test set. " +
+                        "NLog dates archives by it, so the test cannot give an archive an age here.");
+        }
+
         // The 100 MB per-file rotation threshold pinned by the retention-contract test
         // above; the same value sits in every target's archiveAboveSize in nlog.config.
         private const long ArchiveRotationBytes = 104857600L;
@@ -234,7 +432,10 @@ namespace HSMServer.Core.Tests
         // own factory, mutate the returned configuration (e.g. swap targets for
         // in-memory capture), then assign factory.Configuration = config so the
         // factory owns and initializes it.
-        private static LoggingConfiguration LoadProductionConfig(LogFactory factory)
+        //
+        // baseDirectory, when given, replaces ${basedir} so that the targets write under a test folder; nothing else of
+        // the file changes.
+        private static LoggingConfiguration LoadProductionConfig(LogFactory factory, string baseDirectory = null)
         {
             var configPath = RepoFile("src/server/HSMServer/nlog.config");
             var strippedXml = Regex.Replace(
@@ -242,6 +443,12 @@ namespace HSMServer.Core.Tests
                 @"\sinternalLog(Level|File)\s*=\s*(""[^""]*""|'[^']*')",
                 string.Empty);
             Assert.DoesNotContain("internalLog", strippedXml);
+
+            if (baseDirectory is not null)
+            {
+                Assert.Contains("${basedir}", strippedXml);
+                strippedXml = strippedXml.Replace("${basedir}", baseDirectory.Replace('\\', '/'));
+            }
 
             using var reader = new StringReader(strippedXml);
             return new XmlLoggingConfiguration(reader, configPath, factory);
