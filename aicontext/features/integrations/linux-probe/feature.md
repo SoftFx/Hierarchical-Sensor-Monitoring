@@ -599,11 +599,14 @@ Modules:
   matches all of them — the first free one all the same (ADR-0026 point 12, owner decision
   2026-12-07: Vector knows a file by its fingerprint, not its name, so it does not read the renamed
   file again; `tests/vector_host.rs` `a_delivered_file_renamed_to_its_hidden_name_is_not_read_again`
-  pins it on the bundled Vector). Vector keeps read positions per source, so a name some source
-  finds is used only when every source that finds it (an include matched, as a glob walk or a
-  whole path, and no exclude) also reads the original path (`reading_sources`): when another
-  source would find every free one, the file is kept as `HiddenNameReadByOtherSource { source }`
-  and its source shows `deletion off` naming that source. Only when all eight names are taken is
+  pins it on the bundled Vector). Vector keeps read positions per source, so a name is used only
+  when every source that would read it (an include matched as Vector walks a glob, one component
+  per `*`, and no exclude: `Guard::reads`, as `reading_sources`) also reads the original path;
+  the looser match (`*` across `/`) only orders the preference for a pattern-free name. When
+  another source would read every free one, the file is kept as
+  `HiddenNameReadByOtherSource { source }` and its source shows `deletion off` naming that source
+  and the exclude that lets the file go, `<folder>/.*.hsm-deleting*` (an exclude is matched
+  against the whole path; `--explain` prints the same). Only when all eight names are taken is
   the file kept, as `Kept::Error`. Then re-scan writers, compare dev/inode/size/mtime and ctime (the survey's ctime before the rename,
   the rename's own ctime after it; ctime catches a same-length rewrite with mtime restored and is
   never an age), unlink or rename back. Outside `/var/log/hsm` only with `deleteOutsideRoot` and a

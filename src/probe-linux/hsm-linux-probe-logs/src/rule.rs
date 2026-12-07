@@ -20,7 +20,7 @@
 //! the deletion roots and any doubt of the survey still keep the file, and the delete is the same
 //! safe delete as case 1.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -68,8 +68,9 @@ pub enum Kept {
     LineTooLong,
     /// Condition 4.
     OpenForWriting,
-    /// Linux: every free hidden name the delete could give the file is found by `source`, which
-    /// does not read the file itself (an include matches the hidden name, its exclude does not).
+    /// Linux: `source` would read every free hidden name the delete could give the file and does
+    /// not read the file itself (an include matches the hidden name as Vector walks a glob, one
+    /// component per `*`, and its exclude does not).
     /// Vector keeps read positions per source, so should the hidden file stay (a crash between
     /// the rename and the unlink), that source would ship it as a new file. Its source shows
     /// `deletion off` (ADR-0026 point 12, amendment 2026-12-07).
@@ -93,6 +94,16 @@ pub enum Kept {
     Error {
         message: String,
     },
+}
+
+/// The exclude that keeps a source from finding the hidden names of the files in `folder`
+/// ([`Kept::HiddenNameReadByOtherSource`]'s remedy). Vector matches an exclude against the whole
+/// path, so the pattern names the folder (escaped, should its name hold glob characters).
+pub fn hidden_names_exclude(folder: &Path) -> String {
+    format!(
+        "{}/.*.hsm-deleting*",
+        glob::Pattern::escape(&folder.to_string_lossy())
+    )
 }
 
 /// The outcome of one pass.

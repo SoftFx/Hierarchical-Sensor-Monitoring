@@ -806,6 +806,50 @@ fn a_hidden_name_another_source_reads_is_never_used() {
         detail.contains(&file.display().to_string()) && detail.contains("'b'"),
         "{detail}"
     );
+    // The remedy the detail prints works as printed: an exclude is matched against the whole
+    // path, so it names the folder. With it in b's exclude, the file goes.
+    let exclude = detail
+        .split("exclude '")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .unwrap_or_else(|| panic!("no exclude in: {detail}"))
+        .to_string();
+    assert_eq!(exclude, format!("{}/.*.hsm-deleting*", app.display()));
+    host.config["sources"]["b"]["exclude"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(exclude));
+    let report = host.run();
+    assert!(deleted(&report, &file), "{report:#?}");
+    assert!(!file.exists());
+    assert!(host.journal_entries().is_empty());
+}
+
+/// A source that would find a hidden name only if `*` crossed `/` does not read it: Vector walks
+/// a glob one component at a time. The conventional `<root>/*/*` next to a source of `<root>/*`
+/// (files directly in the root) leaves the files below to the first: they are deleted.
+#[test]
+fn a_source_that_finds_a_hidden_name_only_across_folders_does_not_stop_the_delete() {
+    let mut host = Host::any_user();
+    host.config["sources"]["app"]["include"] = json!([format!("{}/*/*", host.root.display())]);
+    host.config["sources"]["b"] = json!({
+        "type": "file",
+        "include": [format!("{}/*", host.root.display())],
+        "max_line_bytes": LIMIT
+    });
+    host.config["transforms"]["route_app"]["inputs"] = json!(["app", "b"]);
+    host.policies.push(SourcePolicy {
+        id: "b".into(),
+        ..host.policies[0].clone()
+    });
+    let file = host.file(&host.app("static.log"), b"static\nlines\n", 2 * DAY);
+    host.delivered(&file);
+    let report = host.run();
+    assert!(deleted(&report, &file), "{report:#?}");
+    assert!(!file.exists());
+    let left: Vec<_> = fs::read_dir(host.root.join("app")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(host.journal_entries().is_empty());
 }
 
 #[test]

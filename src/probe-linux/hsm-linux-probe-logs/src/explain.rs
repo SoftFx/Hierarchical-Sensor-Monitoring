@@ -452,10 +452,11 @@ fn hint(
         }
         Kept::OpenForWriting => "a process holds it open for writing (/proc/*/fd)".into(),
         Kept::HiddenNameReadByOtherSource { source } => format!(
-            "source '{source}' finds every free hidden name a delete could give it but does not \
-             read the file: should the hidden file stay, '{source}' would ship it (Vector keeps \
-             read positions per source); narrow that source's include or exclude \
-             .*.hsm-deleting* there"
+            "source '{source}' would read every free hidden name a delete could give it but does \
+             not read the file: should the hidden file stay, '{source}' would ship it (Vector \
+             keeps read positions per source); narrow that source's include, or add to its \
+             exclude '{}'",
+            crate::rule::hidden_names_exclude(file.path.parent().unwrap_or(Path::new("/")))
         ),
         Kept::ChangedDuringDelete => {
             "it changed since the survey (inode, size or times); the next pass looks again".into()
@@ -543,6 +544,28 @@ mod tests {
             "file src-root /var/log/hsm/fieldtest/static/static-20261207T002147Z.log: size 7292, \
              unchanged for 5400 s, links 1, checksum 42, read position src-root at 7292: KEEP \
              OpenForWriting: a process holds it open for writing (/proc/*/fd)"
+        );
+    }
+
+    /// The remedy names the file's folder: an exclude is matched against the whole path.
+    #[test]
+    fn a_hidden_name_another_source_reads_prints_an_exclude_that_works() {
+        let (file, now) = file(5_400, 7292, 42);
+        let survey = survey(&[("src-root", 42, 7292)]);
+        let (host, policy) = field_policy();
+        let line = file_line(
+            &file,
+            &Err(Kept::HiddenNameReadByOtherSource { source: "b".into() }),
+            &survey,
+            Some(&policy),
+            &host,
+            now,
+            0,
+        );
+        assert!(
+            line.contains("source 'b'")
+                && line.contains("exclude '/var/log/hsm/fieldtest/static/.*.hsm-deleting*'"),
+            "{line}"
         );
     }
 
