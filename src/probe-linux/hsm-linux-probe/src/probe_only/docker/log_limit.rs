@@ -22,12 +22,13 @@
 //! So the rule is: **`json-file` without a `max-size` option** is unlimited; every other driver,
 //! and `json-file` with `max-size`, is not.
 //!
+//! The value is posted with status Ok; the warning is the default alert's notification (value >
+//! 0, `alerts.rs`), as for the other Docker warnings.
+//!
 //! Pure: the state poll's observations in, the value to post out (only when the set changed), so
 //! the edges are unit-tested without Docker or a collector.
 
 use std::collections::{BTreeSet, HashMap};
-
-use hsm_collector::SensorStatus;
 
 use super::contract;
 use super::engine::InspectLogConfig;
@@ -99,17 +100,9 @@ impl Reading {
         i32::try_from(self.unlimited.len()).unwrap_or(i32::MAX)
     }
 
-    /// Warning while some container has no limit, Ok once every container has one. The server
-    /// has no Warning of its own: it stores and shows a posted Warning as Error.
-    pub fn status(&self) -> SensorStatus {
-        if self.unlimited.is_empty() {
-            SensorStatus::Ok
-        } else {
-            SensorStatus::Warning
-        }
-    }
-
-    /// The containers by name; none when there is nothing to name.
+    /// The containers by name; none when there is nothing to name. The value is always posted with
+    /// status Ok: the warning is the alert's notification (`alerts.rs`), as for the other Docker
+    /// warnings.
     pub fn comment(&self) -> Option<String> {
         if self.unlimited.is_empty() {
             return None;
@@ -305,7 +298,6 @@ mod tests {
         ];
         let first = post(&mut watch, &poll).expect("the first poll posts");
         assert_eq!(first.value(), 1);
-        assert_eq!(first.status(), SensorStatus::Warning);
         assert_eq!(first.comment().as_deref(), Some("web-1 (app/web)"));
         assert_eq!(post(&mut watch, &poll), None);
         assert_eq!(post(&mut watch, &poll), None);
@@ -348,7 +340,6 @@ mod tests {
         )
         .expect("the fix is a change");
         assert_eq!(fixed.value(), 0);
-        assert_eq!(fixed.status(), SensorStatus::Ok);
         assert_eq!(fixed.comment(), None);
         // And stays quiet.
         assert_eq!(

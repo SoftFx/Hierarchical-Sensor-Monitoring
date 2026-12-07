@@ -346,9 +346,9 @@ empty nodes.
 **One sensor per host** sits directly under `Docker/`, beside the project nodes (a project segment
 is `[A-Za-z0-9_-]` only, so a name with spaces cannot collide with one):
 
-| Sensor | Type · unit | Cadence | Value | Status | Records/day |
+| Sensor | Type · unit | Cadence | Value | Alert (at registration) | Records/day |
 |---|---|---|---|---|---|
-| `Containers without log size limit` (#2034, 0.17.0) | Int · count | read at the state poll (every 60 s), **posted only when the set changes** (and once after each probe start) | the containers of the monitored services whose log driver is `json-file` **without `max-size`** (`HostConfig.LogConfig` from the inspect the poll already makes: no new Engine API call). The comment names them, `<container> (<project>/<service>)`, sorted, at most 20 and then `and N more` | **Warning** while the value is above 0 — the server has no Warning status and stores and shows it as **Error** (`ApiConverters.Convert`); **Ok**, value 0 and no comment once every container has a limit. No alert, no TTL | ~0 |
+| `Containers without log size limit` (#2034, 0.17.0) | Int · count | read at the state poll (every 60 s), **posted only when the set changes** (and once after each probe start) | the number of containers of the monitored services whose log driver is `json-file` **without `max-size`** (`HostConfig.LogConfig` from the inspect the poll already makes: no new Engine API call). The comment names them, `<container> (<project>/<service>)`, sorted, at most 20 and then `and N more`; no comment at 0. Status always Ok | value > 0 → warning notification (`[$product]$path: $value container(s) without a log size limit: $comment`), no status change; once per posted change, not repeated hourly — like `Restart count`. No TTL | ~0 |
 
 Why: such a log file (`/var/lib/docker/containers/<id>/<id>-json.log`) grows until the container is
 removed — container logs are bounded only by Docker's own rotation, and nothing in HSM deletes them.

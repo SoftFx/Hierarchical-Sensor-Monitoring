@@ -907,14 +907,12 @@ impl<'c, E: EngineApi> DockerSource<'c, E> {
         if self.log_limit_sensor.is_some() {
             return;
         }
-        match sensors::register_log_limit(self.collector, &log_limit::path()) {
-            Ok(sensor) => self.log_limit_sensor = Some(sensor),
-            Err(error) => report_problems(
-                logger,
-                &mut self.log_once,
-                &[format!("{}: not registered: {error}", log_limit::path())],
-            ),
-        }
+        let problems = sensors::ensure_log_limit(
+            &mut self.log_limit_sensor,
+            self.collector,
+            &log_limit::path(),
+        );
+        report_problems(logger, &mut self.log_once, &problems);
     }
 
     /// Post the containers of the monitored services whose log has no size limit, when that set
@@ -932,7 +930,7 @@ impl<'c, E: EngineApi> DockerSource<'c, E> {
             return;
         };
         let comment = reading.comment();
-        match sensor.add_with(reading.value(), reading.status(), comment.as_deref()) {
+        match sensor.add_with(reading.value(), SensorStatus::Ok, comment.as_deref()) {
             Ok(()) => {
                 if self.log_once.clear("post:log-limit") {
                     logger.log(Level::Debug, "docker: log size limit posted again");
@@ -1965,7 +1963,7 @@ pub(crate) mod tests {
             .expect("the first poll posts")
             .clone();
         assert_eq!(first.unlimited, vec!["gitsrv-db-1 (gitsrv/db)".to_string()]);
-        assert_eq!(first.status(), SensorStatus::Warning);
+        assert_eq!(first.comment().as_deref(), Some("gitsrv-db-1 (gitsrv/db)"));
 
         // Unchanged: the next poll has nothing to post.
         let (services, _) = source.observe(&quiet(), &never).unwrap().unwrap();
@@ -1976,7 +1974,6 @@ pub(crate) mod tests {
         source.poll(&quiet(), &never).expect("poll");
         let fixed = source.log_limit.last_posted().unwrap();
         assert_eq!(fixed.value(), 0);
-        assert_eq!(fixed.status(), SensorStatus::Ok);
         assert_eq!(fixed.comment(), None);
         collector.stop().expect("stop");
     }
@@ -2230,10 +2227,21 @@ pub(crate) mod tests {
             assert!(!json.contains("\"Alerts\":[{"), "{path}: {json}");
         }
         assert!(find("hsm/app/Memory limit hits per hour").contains("sent just after the hour"));
-        // The host's log size limit sensor (#2034): a count, no alert, no aggregation.
+        // The host's log size limit sensor (#2034): a count, no aggregation, and its alert: value
+        // > 0 → a warning notification naming the containers, no status change, no repeat.
         let log_limit = find(contract::LOG_LIMIT);
         assert!(log_limit.contains("\"OriginalUnit\":1100"), "{log_limit}");
-        assert!(!log_limit.contains("\"Alerts\":[{"), "{log_limit}");
+        assert!(
+            log_limit.contains(
+                "\"Alerts\":[{\"Conditions\":[{\"Combination\":0,\"Operation\":2,\"Property\":20,\
+                 \"Target\":{\"Type\":0,\"Value\":\"0\"}}],\"Status\":1,\"DestinationMode\":3,\
+                 \"Template\":\"[$product]$path: $value container(s) without a log size limit: \
+                 $comment\",\"Icon\":\"\\u26A0\",\"IsDisabled\":false,\"ConfirmationPeriod\":null,\
+                 \"ScheduledNotificationTime\":null,\"ScheduledRepeatMode\":null,\
+                 \"ScheduledInstantSend\":null}]"
+            ),
+            "{log_limit}"
+        );
         assert!(!log_limit.contains("\"AggregateData\":true"), "{log_limit}");
         assert!(
             log_limit.contains("without the `max-size` option"),

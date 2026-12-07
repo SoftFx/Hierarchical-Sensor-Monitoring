@@ -129,11 +129,12 @@ The probe registers **two separately pinned sets**:
    container runs with; a default added later reaches only new containers. Counted: every container
    of the monitored services (not excluded ones, unlabelled under `composeOnly`, one-offs or
    completed jobs), exited ones included. Posted **only when the set changes** (and once after each
-   probe start; the set is not persisted): value = how many, status **Warning** while above 0 (the
-   server maps Warning to Error, so HSM shows it red), the comment naming them
-   `<container> (<project>/<service>)` (sorted, at most 20, then `and N more`); **Ok**, 0, no
-   comment when every container has a limit. No alert, no TTL. A failed post is posted again at the
-   next poll. A container whose inspect fails, or answers without `LogConfig.Type` (logged once),
+   probe start; the set is not persisted): value = how many, status always Ok, the comment naming
+   them `<container> (<project>/<service>)` (sorted, at most 20, then `and N more`; none at 0).
+   The default alert, value > 0, sends a warning (⚠) notification with no status change, the
+   pattern of the other Docker warnings (the server has no Warning status: a posted Warning would
+   be stored as Error); it fires once per posted change, not hourly. No TTL. A failed post is
+   posted again at the next poll. A container whose inspect fails, or answers without `LogConfig.Type` (logged once),
    keeps its last known limit; one never read leaves that poll unposted (no set that may miss it,
    no Ok 0 for an unknown). No log size sensor: `/var/lib/docker` is root-only and the probe holds no
    capability, and the Engine API reports no log size.

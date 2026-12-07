@@ -407,14 +407,33 @@ fn register_disk_written<'c>(
     collector.double_sensor(path, &options)
 }
 
-/// `Docker/Containers without log size limit` (#2034): one per host, posted on change by the
-/// source. No alert and no TTL: the status of the value is the signal (Warning while some container
-/// has no limit), and a host where nothing changes posts nothing.
-pub fn register_log_limit<'c>(collector: &'c Collector, path: &str) -> Result<IntSensor<'c>> {
+/// Register `Docker/Containers without log size limit` (#2034) into `slot` unless it is, with its
+/// alert (value > 0 → warning notification). One per host, posted on change by the source, always
+/// with status Ok; no TTL: a host where nothing changes posts nothing. Returns what went wrong.
+pub fn ensure_log_limit<'c>(
+    slot: &mut Option<IntSensor<'c>>,
+    collector: &'c Collector,
+    path: &str,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if slot.is_none() {
+        keep(
+            slot,
+            register_log_limit(collector, path),
+            path,
+            &mut problems,
+        );
+    }
+    problems
+}
+
+fn register_log_limit<'c>(collector: &'c Collector, path: &str) -> Registered<IntSensor<'c>> {
     let options = SensorOptions::default()
         .with_description(LOG_LIMIT_DESCRIPTION)
         .with_unit(contract::UNIT_COUNT);
-    collector.int_sensor(path, &options)
+    let sensor = collector.int_sensor(path, &options)?;
+    let alert = alerts::attach(collector, Target::LogLimit(&sensor));
+    Ok((sensor, alert))
 }
 
 /// A 5-minute bar of the stats samples without an alert: the #1818 memory sensors.
@@ -579,9 +598,9 @@ const LOG_LIMIT_DESCRIPTION: &str = "Number of containers of the monitored Compo
 Docker log has **no size limit**: the `json-file` log driver (Docker's default) without the \
 `max-size` option. Such a log file (`/var/lib/docker/containers/<id>/<id>-json.log`) grows until \
 the container is removed: container logs are bounded only by Docker's own rotation, and nothing \
-in HSM deletes them. Posted with status Warning while there is such a container (HSM shows a \
-Warning as Error), the containers named in the comment (`<container> (<project>/<service>)`); Ok \
-with 0 once every container has a limit. The \
+in HSM deletes them. The containers are named in the comment (`<container> (<project>/<service>)`), \
+which is empty at 0; the status is always Ok, and the default alert (value > 0) sends a warning \
+notification when the list changes and is not empty. The \
 `local` driver rotates by default (20 MB × 5 files), and `journald`, `syslog`, `fluentd`, `gelf`, \
 `awslogs`, `none` and the other remote drivers write no growing file, so none of them is counted. \
 To fix it set `max-size` (and `max-file`) in the service's compose `logging.options`, or use the \
@@ -607,6 +626,8 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("sent only when the set changes"), "{text}");
+        assert!(text.contains("the status is always Ok"), "{text}");
+        assert!(!text.contains("Warning as Error"), "{text}");
     }
 
     #[test]
