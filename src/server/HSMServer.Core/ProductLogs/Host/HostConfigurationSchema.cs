@@ -14,9 +14,10 @@ namespace HSMServer.Core.ProductLogs.Host
     /// level), the same component id, input, pattern, header, URI and secret rules, and the same VRL deny-list.
     ///
     /// Only the host's own policy (<c>/etc/hsm-linux-probe/logs-policy.json</c>: the sink hosts, the folders a file source
-    /// may read, the journal units and container name prefixes it allows, the minimum retention) cannot be checked here;
-    /// the retention is checked against the policy's default minimum, one day, and a container filter against what any
-    /// policy refuses (not a container name, or only hex digits, which would also match container ids).
+    /// may read, the journal units and container name prefixes it allows, the quiet period, whether undelivered files may
+    /// be deleted) cannot be checked here; the retention must be at least one day (<see cref="MinRetentionSecs"/>), and a
+    /// container filter is checked against what any policy refuses (not a container name, or only hex digits, which would
+    /// also match container ids).
     ///
     /// A Windows agent (#2040, part W2) takes the same structure with other sources (<see cref="HostPlatform"/>): a
     /// <c>file</c> source names its <c>root</c> (<c>convention</c>, the agent's <c>%ProgramData%\HSM\logs</c>, or a
@@ -59,8 +60,10 @@ namespace HSMServer.Core.ProductLogs.Host
         public const int MaxComponents = 256;
         public const long MaxConfigurationBytes = 16L << 20;
 
-        // The policy's default minRetentionSecs: a host whose policy was not changed refuses a shorter retention.
-        public const long DefaultMinRetentionSecs = 86_400;
+        // The shortest retention a source may carry: one day. A host keeps an undelivered file for its source's retention
+        // and then deletes it (the delivery-bound retention, ADR-0026 point 12 as amended 2026-12-07), so a shorter one is
+        // a mistake here, not a host's choice; a host raises any retention below its own quiet period to that period.
+        public const long MinRetentionSecs = 86_400;
 
         public const string SecretBackend = "store";
 
@@ -264,8 +267,8 @@ namespace HSMServer.Core.ProductLogs.Host
                     if (Number(source, "maxLineBytes") is not (>= 1 and <= 1L << 30))
                         return $"{what}: maxLineBytes 1 to 1 GiB";
 
-                    if (Number(source, "retentionSecs") is not { } retention || retention < DefaultMinRetentionSecs)
-                        return $"{what}: retentionSecs below the policy's default minRetentionSecs {DefaultMinRetentionSecs}";
+                    if (Number(source, "retentionSecs") is not { } retention || retention < MinRetentionSecs)
+                        return $"{what}: retentionSecs below one day ({MinRetentionSecs} s)";
 
                     if (NotBoolean(source, "deleteOutsideRoot"))
                         return $"{what}: deleteOutsideRoot is not a boolean";
@@ -353,8 +356,8 @@ namespace HSMServer.Core.ProductLogs.Host
                     if (Number(source, "maxLineBytes") is not (>= 1 and <= 1L << 30))
                         return $"{what}: maxLineBytes 1 to 1 GiB";
 
-                    if (Number(source, "retentionSecs") is not { } retention || retention < DefaultMinRetentionSecs)
-                        return $"{what}: retentionSecs below the policy's default minRetentionSecs {DefaultMinRetentionSecs}";
+                    if (Number(source, "retentionSecs") is not { } retention || retention < MinRetentionSecs)
+                        return $"{what}: retentionSecs below one day ({MinRetentionSecs} s)";
 
                     if (NotBoolean(source, "deleteOutsideRoot"))
                         return $"{what}: deleteOutsideRoot is not a boolean";

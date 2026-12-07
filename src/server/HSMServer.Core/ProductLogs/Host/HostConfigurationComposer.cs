@@ -148,7 +148,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     return HostComposition.Refuse(problem);
 
                 if ((target.Retention ?? store.RetentionOf(storageClass)) is not { } classRetention)
-                    return HostComposition.Refuse($"The retention of the storage class '{storageClass}' is not set: the guard's time window and the agents' deletion need it.");
+                    return HostComposition.Refuse($"The retention of the storage class '{storageClass}' is not set: the guard's time window and the agents' deletion of undelivered files need it.");
 
                 targets[storageClass] = target;
                 retention[storageClass] = classRetention;
@@ -278,7 +278,8 @@ namespace HSMServer.Core.ProductLogs.Host
                     var include = source.Include is { Count: > 0 } masks ? masks : convention ? [ConventionInclude] : [];
                     var classOfSource = convention ? null : LogClassRoutes.ClassOf(type, source.Application ?? "*", source.Log ?? "*", defaultClass);
 
-                    // The convention root holds every application and log: a file stays as long as the longest class keeps lines.
+                    // The convention root holds every application and log: an undelivered file stays as long as the longest
+                    // class keeps lines (the delivery-bound retention; a delivered one goes after the host's quiet period).
                     var keep = classOfSource is null ? classes.Max(c => retention[c]) : retention[classOfSource];
 
                     definition = new JsonObject
