@@ -20,7 +20,7 @@
 //! the deletion roots and any doubt of the survey still keep the file, and the delete is the same
 //! safe delete as case 1.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -96,13 +96,14 @@ pub enum Kept {
     },
 }
 
-/// The exclude that keeps a source from finding the hidden names of the files in `folder`
-/// ([`Kept::HiddenNameReadByOtherSource`]'s remedy). Vector matches an exclude against the whole
-/// path, so the pattern names the folder (escaped, should its name hold glob characters).
-pub fn hidden_names_exclude(folder: &Path) -> String {
+/// What to do about [`Kept::HiddenNameReadByOtherSource`]: narrow the other source's include. An
+/// exclude of the hidden names cannot be saved: HSM refuses a mask part that starts with `.` and
+/// has a wildcard (the glob would match `..` with it; `schema::check_pattern`, and the server's
+/// `ProductLogsValidator`).
+pub fn hidden_name_remedy(source: &str) -> String {
     format!(
-        "{}/.*.hsm-deleting*",
-        glob::Pattern::escape(&folder.to_string_lossy())
+        "narrow the include of source '{source}' so it does not match the file's hidden names \
+         (.<name>.hsm-deleting): end it with *.log, or name the files"
     )
 }
 

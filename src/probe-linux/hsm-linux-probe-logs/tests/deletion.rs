@@ -806,19 +806,52 @@ fn a_hidden_name_another_source_reads_is_never_used() {
         detail.contains(&file.display().to_string()) && detail.contains("'b'"),
         "{detail}"
     );
-    // The remedy the detail prints works as printed: an exclude is matched against the whole
-    // path, so it names the folder. With it in b's exclude, the file goes.
-    let exclude = detail
-        .split("exclude '")
-        .nth(1)
-        .and_then(|rest| rest.split('\'').next())
-        .unwrap_or_else(|| panic!("no exclude in: {detail}"))
-        .to_string();
-    assert_eq!(exclude, format!("{}/.*.hsm-deleting*", app.display()));
-    host.config["sources"]["b"]["exclude"]
+    // The remedy the detail gives can be saved: HSM refuses an exclude of the hidden names (a
+    // mask part that starts with '.' and has a wildcard), so it says to narrow b's include.
+    assert!(
+        detail.contains("narrow the include of source 'b'")
+            && detail.contains("*.log")
+            && !detail.contains("exclude '"),
+        "{detail}"
+    );
+    let policy = Policy {
+        sink_hosts: vec!["logs.example.com".into()],
+        read_roots: vec![host.dir.clone()],
+        ..Policy::default()
+    };
+    let b_spec = |include: String| {
+        json!({
+            "sources": {
+                "b": {
+                    "type": "file",
+                    "include": [include],
+                    "exclude": [format!("{}/static.log", app.display())],
+                    "maxLineBytes": LIMIT,
+                    "retentionSecs": RETENTION.as_secs()
+                }
+            },
+            "sinks": {
+                "s": {
+                    "type": "http",
+                    "inputs": ["b"],
+                    "uri": "https://logs.example.com/insert/jsonline",
+                    "auth": {"strategy": "basic", "user": "SECRET[store.u]", "password": "SECRET[store.p]"}
+                }
+            }
+        })
+    };
+    let mut refused = b_spec(format!("{}/*", app.display()));
+    refused["sources"]["b"]["exclude"]
         .as_array_mut()
         .unwrap()
-        .push(json!(exclude));
+        .push(json!(format!("{}/.*.hsm-deleting*", app.display())));
+    let error = hsm_linux_probe_logs::schema::render(&refused, &policy).unwrap_err();
+    assert!(error.contains("may not have a wildcard"), "{error}");
+    // Narrowed as the detail says, the configuration is accepted, and the file goes.
+    let narrowed = format!("{}/*.log", app.display());
+    hsm_linux_probe_logs::schema::render(&b_spec(narrowed.clone()), &policy)
+        .unwrap_or_else(|error| panic!("{narrowed}: {error}"));
+    host.config["sources"]["b"]["include"] = json!([narrowed]);
     let report = host.run();
     assert!(deleted(&report, &file), "{report:#?}");
     assert!(!file.exists());
