@@ -253,6 +253,9 @@ confirm_that 'plain http to another machine: exit 1, the token would travel in c
 run_without_input token --server 'https://user:pw@hsm.example.com' --dry-run
 confirm_that 'a password in the address: exit 1, and the password is not repeated' "$([ "$code" -eq 1 ] && has_all "$out" 'without a password' && lacks_all "$out" 'user:pw' && echo "$yes" || echo "$no")" "exit $code: $out"
 
+run_without_input token --server 'https://hsm.example.com/a$b' --dry-run
+confirm_that 'a character a shell would read, in the address: exit 1, and the address is not repeated' "$([ "$code" -eq 1 ] && has_all "$out" 'of letters, digits and -._~:/[] alone' && lacks_all "$out" 'a$b' && echo "$yes" || echo "$no")" "exit $code: $out"
+
 run_without_input bot-token --server "$hsm" --dry-run
 confirm_that 'kind bot-token with a server: exit 1' "$([ "$code" -eq 1 ] && has_all "$out" 'takes no --server' && echo "$yes" || echo "$no")" "exit $code: $out"
 
@@ -409,13 +412,21 @@ confirm_that 'a dry run with --stdin says that the value would be read from stan
 run_without_input token --server "$hsm" --out-file "$file" --dry-run
 confirm_that 'a dry run with a file that exists: exit 5' "$([ "$code" -eq 5 ] && has_all "$out" 'exists already' && echo "$yes" || echo "$no")" "exit $code: $out"
 
-# No terminal to type into: the command for a terminal of the user's own, and nothing else.
+# No terminal to type into: the command for a terminal of the user's own, and nothing else. Its
+# path has a space, a single quote and a $, quoted the way a shell reads them.
 clear_requests
-typed_file="$root/typed/hsm-auth.header"
+typed_file="$root/typed it's \$x/hsm-auth.header"
+quote_open="'"
+quote_inside="'\\''"
+typed_quoted="$quote_open$root/typed it$quote_inside"'s $x/hsm-auth.header'"$quote_open"
 run_without_input token --server "$hsm" --out-file "$typed_file"
-confirm_that 'no terminal: exit 6, and the command for a terminal' "$([ "$code" -eq 6 ] && has_all "$out" 'no terminal here to type into' "bash \"$helper\" token --server \"$hsm\" --out-file \"$typed_file\"" && echo "$yes" || echo "$no")" "exit $code: $out"
+confirm_that 'no terminal: exit 6, and the command for a terminal' "$([ "$code" -eq 6 ] && has_all "$out" 'no terminal here to type into' "bash '$helper' token --server '$hsm' --out-file $typed_quoted" && echo "$yes" || echo "$no")" "exit $code: $out"
 confirm_that 'nothing was asked or sent' "$([ -z "$(requests)" ] && echo "$yes" || echo "$no")" "the requests are: $(requests)"
 confirm_nothing_saved "$typed_file"
+command="${out##*$'\n'    }"
+again="$(eval "$command --dry-run" < /dev/null 2>&1)"
+again_code=$?
+confirm_that 'a shell runs the command as it is printed' "$([ "$again_code" -eq 0 ] && has_all "$again" 'Dry run: nothing is asked, sent or saved.' && echo "$yes" || echo "$no")" "exit $again_code: $again"
 
 run_without_input --help
 confirm_that '--help: exit 0' "$([ "$code" -eq 0 ] && has_all "$out" 'Asks for a secret HSM needs' && echo "$yes" || echo "$no")" "exit $code: $out"

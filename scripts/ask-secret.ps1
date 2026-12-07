@@ -181,7 +181,12 @@ function Get-AddressRoot([string] $Address, [string] $Option) {
     if ($parsed.Query -or $parsed.Fragment) {
         Stop-Script $usage "$Option must have no query and no fragment."
     }
-    return $parsed.GetLeftPart([UriPartial]::Path).TrimEnd('/')
+    $root = $parsed.GetLeftPart([UriPartial]::Path).TrimEnd('/')
+    if ($root -cnotmatch '^[A-Za-z0-9._~:/\[\]-]+$') {
+        # Nothing in it that a shell would read: the address is in the command printed for a terminal.
+        Stop-Script $usage "$Option must be an address like https://<HSM_DOMAIN>, of letters, digits and -._~:/[] alone."
+    }
+    return $root
 }
 
 function Test-IsThere([string] $Path) {
@@ -337,9 +342,13 @@ function Get-FailureKind([Exception] $Failure) {
     $unreached = $false
     $timedOut = $false
     for ($exception = $Failure; $null -ne $exception; $exception = $exception.InnerException) {
-        if ($exception -is [Security.Authentication.AuthenticationException] -or $exception -is [IO.IOException]) {
-            # The TLS handshake failed: on the road of .NET Core with nothing but an IOException.
+        if ($exception -is [Security.Authentication.AuthenticationException]) {
             return 'certificate'
+        }
+        if ($exception -is [IO.IOException]) {
+            # The connection was closed while it was made: by a server that closes it, and on some
+            # roads of .NET by an untrusted certificate, with nothing here to tell the two apart.
+            return 'closed'
         }
         if ($exception -is [TimeoutException] -or $exception -is [Threading.Tasks.TaskCanceledException]) {
             $timedOut = $true
@@ -377,7 +386,8 @@ function Get-FailureKind([Exception] $Failure) {
 
 function Get-RoadProblem([string] $Failure, [string] $Authority) {
     switch ($Failure) {
-        'certificate' { return "the TLS connection failed, most often because the certificate of $Authority is not trusted (with a self-signed one, add -SkipCertificateCheck)" }
+        'certificate' { return "the certificate of $Authority is not trusted (with a self-signed one, add -SkipCertificateCheck)" }
+        'closed'      { return "the connection to $Authority was closed while it was made. Most often the certificate of $Authority is not trusted (with a self-signed one, add -SkipCertificateCheck); a server that closes the connection does the same" }
         'resolve'     { return "the name $Authority cannot be resolved. Check the address" }
         'connect'     { return "nothing answers at $Authority. Check the address and the network" }
         'timeout'     { return "$Authority did not answer within $timeoutSeconds seconds" }
@@ -530,7 +540,8 @@ function Read-Value {
 }
 
 function Quote-Argument([string] $Argument) {
-    # Always quoted: the command is read by a shell the helper does not know.
+    # Always in double quotes: cmd and PowerShell read them the same. A ` or a $ inside them
+    # PowerShell expands: a path with one is not quoted for it.
     return '"' + $Argument + '"'
 }
 
@@ -600,13 +611,19 @@ function Start-InOwnWindow {
     if ($code -eq 0 -and -not (Test-IsThere $target)) {
         $code = $notSaved
     }
-    switch ($code) {
-        0       { Say "Saved $target." }
-        2       { Say 'The helper in the window saved nothing: nothing that looks like the token was entered.' }
-        3       { Say 'The helper in the window saved nothing: the token was rejected.' }
-        4       { Say 'The helper in the window saved nothing: the token could not be checked. The window says why.' }
-        5       { Say 'The helper in the window saved nothing: the file could not be saved. The window says why.' }
-        default { Say 'The window was closed before the token was saved.' }
+    if ($code -notin 0, $notAToken, $rejected, $notChecked, $notSaved) {
+        # Closed before it ended, or ended in a way of its own: a code of the table is answered, for
+        # a closed window is nothing entered.
+        Say 'The window was closed before the token was saved.'
+        $code = $notAToken
+    } else {
+        switch ($code) {
+            0       { Say "Saved $target." }
+            2       { Say 'The helper in the window saved nothing: nothing that looks like the token was entered.' }
+            3       { Say 'The helper in the window saved nothing: the token was rejected.' }
+            4       { Say 'The helper in the window saved nothing: the token could not be checked. The window says why.' }
+            5       { Say 'The helper in the window saved nothing: the file could not be saved. The window says why.' }
+        }
     }
     exit $code
 }
@@ -710,7 +727,7 @@ try {
     Say ''
     Say $(if ($Kind -eq 'token') { 'HSM personal token' } else { 'Telegram bot token' })
     Say $hints[$Kind]
-    Say 'Paste the token and press Enter. Nothing is shown while you paste.'
+    Say 'Paste the token and press Enter. An asterisk is shown for each character, nothing of the token itself.'
     if ($Kind -eq 'token') {
         Say "It is checked with GET $checkUrl, then saved to $target, $accessNote."
     } else {
@@ -729,7 +746,8 @@ try {
         $value = [string] (Read-Value)
         $problem = $null
         $code = $notAToken
-        if ([string]::IsNullOrEmpty($value)) {
+        $nothing = [string]::IsNullOrEmpty($value)
+        if ($nothing) {
             $problem = 'Nothing was entered.'
         } else {
             $value = $value.Trim()
@@ -746,7 +764,7 @@ try {
         }
         $value = $null
         $attempts++
-        if ($attempts -ge $attemptLimit -or $piped -or $problem -eq 'Nothing was entered.') {
+        if ($attempts -ge $attemptLimit -or $piped -or $nothing) {
             Stop-Script $code $problem
         }
         Say $problem

@@ -131,6 +131,11 @@ address_root() {
   case "$1" in *[[:space:]]*|*'@'*|*'?'*|*'#'*)
     fail $exit_usage "$2 must be an address like https://<HSM_DOMAIN>, without a password or a query." ;;
   esac
+  # Nothing in it that a shell would read: the address is in the command printed for a terminal.
+  # (A case pattern, not a parameter expansion: in the latter a / ends the pattern, brackets or not.)
+  case "$1" in *[!]A-Za-z0-9._~:/[-]*)
+    fail $exit_usage "$2 must be an address like https://<HSM_DOMAIN>, of letters, digits and -._~:/[] alone." ;;
+  esac
   rest="${1#*://}"
   authority="${rest%%/*}"
   path="${rest#"$authority"}"
@@ -227,13 +232,34 @@ fi
 
 [ -d "$target_folder" ] || mkdir -p "$target_folder" || fail $exit_not_saved "The folder $target_folder cannot be made."
 
+# A word for a shell the helper does not know: in single quotes, where nothing is read. A single
+# quote inside is written outside them, as '\''. The word is cut at every single quote and put
+# together again: bash 3.2 reads the backslashes of a replacement its own way.
+shell_quote() {
+  local rest head result single outside
+  single="'"
+  outside="'\\''"
+  rest="$1"
+  result="$single"
+  while :; do
+    case "$rest" in
+      *"$single"*)
+        head="${rest%%"$single"*}"
+        rest="${rest#*"$single"}"
+        result="$result$head$outside" ;;
+      *) break ;;
+    esac
+  done
+  printf '%s' "$result$rest$single"
+}
+
 if [ "$use_stdin" -eq 0 ] && [ ! -t 0 ]; then
   # No terminal to type into: the value is typed somewhere else.
   own_path="$0"
   case "$own_path" in /*) ;; *) own_path="$PWD/$own_path" ;; esac
-  own_command="bash \"$own_path\" $kind"
-  [ -z "$server" ] || own_command="$own_command --server \"$server\""
-  [ -z "$out_file" ] || own_command="$own_command --out-file \"$out_file\""
+  own_command="bash $(shell_quote "$own_path") $kind"
+  [ -z "$server" ] || own_command="$own_command --server $(shell_quote "$server")"
+  [ -z "$out_file" ] || own_command="$own_command --out-file $(shell_quote "$out_file")"
   [ "$force" -eq 0 ] || own_command="$own_command --force"
   [ "$skip_certificate_check" -eq 0 ] || own_command="$own_command --skip-certificate-check"
   echo 'There is no terminal here to type into, and no window was opened.'
@@ -306,7 +332,8 @@ road_kind() {
     5|6) echo resolve ;;
     7|52|55|56) echo connect ;;
     28) echo timeout ;;
-    35|51|53|54|58|59|60|64|66|77|80|82|83|90|91) echo certificate ;;
+    35) echo closed ;;
+    51|53|54|58|59|60|64|66|77|80|82|83|90|91) echo certificate ;;
     *) echo "curl exit $1" ;;
   esac
 }
@@ -314,7 +341,8 @@ road_kind() {
 # $1 = the road's kind, $2 = who did not answer, $3 = the option that skips the certificate.
 road_problem() {
   case "$1" in
-    certificate) echo "the TLS connection failed, most often because the certificate of $2 is not trusted (with a self-signed one, add $3)" ;;
+    certificate) echo "the certificate of $2 is not trusted (with a self-signed one, add $3)" ;;
+    closed) echo "the connection to $2 was closed while it was made. Most often the certificate of $2 is not trusted (with a self-signed one, add $3); a server that closes the connection does the same" ;;
     resolve) echo "the name $2 cannot be resolved. Check the address" ;;
     connect) echo "nothing answers at $2. Check the address and the network" ;;
     timeout) echo "$2 did not answer within $timeout_seconds seconds" ;;
@@ -418,6 +446,8 @@ while :; do
   # Spaces around the token, as a paste brings them, are cut away.
   value="${value#"${value%%[![:space:]]*}"}"
   value="${value%"${value##*[![:space:]]}"}"
+  nothing=0
+  [ -n "$value" ] || nothing=1
   problem="$(shape_problem)"
   if [ -z "$problem" ]; then
     if [ "$kind" = token ]; then
@@ -429,7 +459,7 @@ while :; do
   [ -n "$problem" ] || break
   value=''
   attempts=$((attempts + 1))
-  if [ "$attempts" -ge "$attempt_limit" ] || [ "$piped" -eq 1 ] || [ "$problem" = 'Nothing was entered.' ]; then
+  if [ "$attempts" -ge "$attempt_limit" ] || [ "$piped" -eq 1 ] || [ "$nothing" -eq 1 ]; then
     fail "$code" "$problem"
   fi
   echo "$problem"

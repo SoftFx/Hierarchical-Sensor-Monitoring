@@ -44,7 +44,7 @@ function Confirm-That([string] $What, [bool] $Holds, [string] $Unless) {
     }
 }
 
-function Quote-Argument([string] $Argument) {
+function Quote-IfNeeded([string] $Argument) {
     if ($Argument -match '[\s"]') {
         return '"' + $Argument + '"'
     }
@@ -90,7 +90,7 @@ function Invoke-Process([string] $File, [string] $CommandLine, [string] $Value, 
 
 # The helper as an agent starts it: a process of its own, the value on its standard input.
 function Invoke-Helper([string[]] $Arguments, [string] $Value, [hashtable] $Environment = @{}) {
-    $commandLine = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $helper) + $Arguments | ForEach-Object { Quote-Argument $_ }) -join ' '
+    $commandLine = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $helper) + $Arguments | ForEach-Object { Quote-IfNeeded $_ }) -join ' '
     return Invoke-Process $powerShell $commandLine $Value $Environment
 }
 
@@ -283,6 +283,9 @@ try {
     $run = Invoke-Helper @('-Kind', 'token', '-Server', 'https://user:pw@hsm.example.com', '-DryRun') $null
     Confirm-That 'a password in the address: exit 1, and the password is not repeated' ($run.Code -eq 1 -and $run.Out -like '*without a password*' -and -not $run.Out.Contains('user:pw')) "exit $($run.Code): $($run.Out)"
 
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', 'https://hsm.example.com/a$b', '-DryRun') $null
+    Confirm-That 'a character a shell would read, in the address: exit 1, and the address is not repeated' ($run.Code -eq 1 -and $run.Out.Contains('of letters, digits and -._~:/[] alone') -and -not $run.Out.Contains('a$b')) "exit $($run.Code): $($run.Out)"
+
     $run = Invoke-Helper @('-Kind', 'bot-token', '-Server', $hsm, '-DryRun') $null
     Confirm-That 'kind bot-token with a server: exit 1' ($run.Code -eq 1 -and $run.Out -like '*takes no -Server*') "exit $($run.Code): $($run.Out)"
 
@@ -295,6 +298,7 @@ try {
     Confirm-That 'a token the server knows: exit 0' ($run.Code -eq 0) "exit $($run.Code): $($run.Out) $($run.Err)"
     Confirm-That 'it says the check accepted it and what was saved' ($run.Out -like "*accepted (HTTP 200)*" -and $run.Out -like "*Saved $file*: personal token, $($goodToken.Length) characters*") $run.Out
     Confirm-That 'everything it says is on one stream: nothing on the error stream' ($run.Err -eq '') "the error stream holds: $($run.Err)"
+    Confirm-That 'it says what is shown while the token is typed: an asterisk per character, nothing of the token' ($run.Out -like '*An asterisk is shown for each character, nothing of the token itself*') $run.Out
     $requests = Get-Requests
     Confirm-That 'exactly one request reached the server, with the token as its bearer' ($requests.Count -eq 1 -and $requests[0] -eq "GET /api/v1/products [Bearer $goodToken]") "the requests are: $($requests -join '; ')"
     Confirm-SavedFile $file "Authorization: Bearer $goodToken`n"
@@ -451,14 +455,18 @@ try {
     $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-DryRun') $null
     Confirm-That 'a dry run with a file that exists: exit 5' ($run.Code -eq 5 -and $run.Out -like '*exists already*') "exit $($run.Code): $($run.Out)"
 
-    # No terminal to type into: the command for a terminal of the user's own, and nothing else.
+    # No terminal to type into: the command for a terminal of the user's own, and nothing else. Its
+    # path has a $, which cmd reads as it is.
     Clear-Requests
-    $typedFile = Join-Path $root 'typed\hsm-auth.header'
+    $typedFile = Join-Path $root 'typed $name\hsm-auth.header'
     $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $typedFile, '-NoWindow') $null
     Confirm-That 'no terminal, -NoWindow: exit 6, and the command for a terminal' ($run.Code -eq 6 -and $run.Out -like '*no terminal here to type into*' -and $run.Out -like "*-File `"$helper`" -Kind `"token`" -Server `"$hsm`" -OutFile `"$typedFile`"*") "exit $($run.Code): $($run.Out)"
     Confirm-That 'the command carries neither -NoWindow, -StdIn nor -Pause' (-not ($run.Out -match '-NoWindow|-StdIn|-Pause')) $run.Out
     Confirm-That 'nothing was asked or sent' ((Get-Requests).Count -eq 0) "the requests are: $(Get-Requests)"
     Confirm-NothingSaved $typedFile
+    $printed = (@($run.Out -split "`r?`n" | Where-Object { $_ })[-1]).TrimStart()
+    $again = Invoke-CommandLine ($printed + ' -DryRun')
+    Confirm-That 'cmd runs the command as it is printed' ($again.Code -eq 0 -and $again.Out -like '*Dry run: nothing is asked, sent or saved.*') "exit $($again.Code): $($again.Out) $($again.Err)"
 
     $run = Invoke-Helper @('-Help') $null
     Confirm-That '-Help: exit 0' ($run.Code -eq 0 -and $run.Out -like '*asks for a secret*') "exit $($run.Code): $($run.Out)"

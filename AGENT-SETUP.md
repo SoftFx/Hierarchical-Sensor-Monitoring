@@ -139,11 +139,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ask-secret.ps1 -Kind token -
 bash ask-secret.sh token --server https://<HSM_DOMAIN>                                                          # macOS, Linux
 ```
 
-**USER**: paste the token when the helper asks. Nothing is shown while it is pasted. The helper
-checks the token with `GET /api/v1/products`, then saves it where only the user's account can read
-it: `%USERPROFILE%\.hsm\hsm-auth.header` on Windows, `~/.hsm/hsm-auth.header` elsewhere, unless
-`-OutFile` / `--out-file` says otherwise. It prints whether the token was accepted, where the file
-is and how long the token is, never the token itself.
+**USER**: paste the token when the helper asks. The token is not shown while it is pasted (on
+Windows, an asterisk per character). The helper checks the token with `GET /api/v1/products`, then
+saves it to `%USERPROFILE%\.hsm\hsm-auth.header` on Windows or `~/.hsm/hsm-auth.header` elsewhere,
+unless `-OutFile` / `--out-file` says otherwise. The user's account alone can read the file; on
+Windows, SYSTEM and Administrators can too. It prints whether the token was accepted, where the
+file is and how long the token is, never the token itself.
 
 The helper needs a terminal the user can type into. A shell you run commands in is not one. On
 Windows the helper opens a window of its own and waits for it. Elsewhere it exits with code 6 and
@@ -265,21 +266,25 @@ Check for every source: its sensors appear, and the history grows.
    ```
 
    **USER**: paste the token when the helper asks. The helper asks Telegram who owns the token, so
-   the bot's username (`botName`) is not asked of the user. It saves both, where only the user's
-   account can read them: `%USERPROFILE%\.hsm\telegram-bot.json` on Windows,
-   `~/.hsm/telegram-bot.json` elsewhere. That file is `<BOT_FILE>` below. The exit codes are those
-   of step 6. Code 4 also when Telegram cannot be reached from the user's machine: then the
-   **USER** sets the bot in the web UI instead.
+   the bot's username (`botName`) is not asked of the user. It saves both to
+   `%USERPROFILE%\.hsm\telegram-bot.json` on Windows or `~/.hsm/telegram-bot.json` elsewhere,
+   read as the file of step 6 is. That file is `<BOT_FILE>` below. The exit codes are those of
+   step 6. Code 4 also when Telegram cannot be reached from the user's machine: then the **USER**
+   sets the bot in the web UI instead.
 
-   Send the file without printing it, then delete it:
+   Switch the bot on, send the file without printing it, then delete it:
 
    ```bash
+   curl -s -X PATCH https://<HSM_DOMAIN>/api/v1/telegram-bot -H @<AUTH_HEADER> -H "Content-Type: application/json" -d '{"isEnabled": true}'
    curl -s -X PATCH https://<HSM_DOMAIN>/api/v1/telegram-bot -H @<AUTH_HEADER> -H "Content-Type: application/json" -d @<BOT_FILE>
    rm <BOT_FILE>
    ```
 
-   Expected: the bot's status as JSON, `"isRunning": true`. `409` means the server could not reach
-   Telegram: nothing was changed, send it again later.
+   The first call is what **Enable messages** does on the web page: a new server keeps the bot
+   switched off, and a token alone does not switch it on. Expected of the second: the bot's status
+   as JSON, `"isRunning": true` and `"isEnabled": true`. `"isRunning": false` means the token was
+   saved but the bot did not start: the server log says why. `409` means the server could not
+   reach Telegram: the token was not saved, send it again later.
 3. **Telegram chat.** Create a chat, then a Telegram invitation for it (`direct` or `group`). The
    **USER** opens the link or sends the command, within 10 minutes.
 4. **Slack or Mattermost chat.** The webhook URL is a secret: the **USER** adds the chat under
