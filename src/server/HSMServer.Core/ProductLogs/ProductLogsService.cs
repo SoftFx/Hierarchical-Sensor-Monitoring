@@ -342,8 +342,10 @@ namespace HSMServer.Core.ProductLogs
                 if (!TryGetRoot(productId, out var product))
                     return ProductLogsResult<ProductLogsView>.NotFound();
 
+                // A source without an id keeps the id of the source it matches (#2102): the id is the host's read position.
+                var current = ModelOf(product);
                 var errors = new ProductLogsValidator.Errors();
-                var normalized = ProductLogsValidator.NormalizeSources(sources, ofType: false, errors);
+                var normalized = ProductLogsValidator.NormalizeSources(sources, ofType: false, errors, existing: current.Sources);
                 var disabled = (disabledTypeSourceIds ?? []).Distinct(StringComparer.Ordinal).ToList();
 
                 if (disabled.Count > ProductLogsValidator.MaxSources || disabled.Any(id => string.IsNullOrEmpty(id) || id.Length > 128))
@@ -351,8 +353,6 @@ namespace HSMServer.Core.ProductLogs
 
                 if (errors.Any)
                     return ProductLogsResult<ProductLogsView>.Invalid(errors.ToDictionary());
-
-                var current = ModelOf(product);
 
                 if (_unreadableRows.Contains(ProductRowKey(product.Id)))
                     return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(ProductRowKey(product.Id)));
@@ -694,7 +694,7 @@ namespace HSMServer.Core.ProductLogs
                         $"The product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
 
                 var errors = new ProductLogsValidator.Errors();
-                var normalized = ProductLogsValidator.NormalizeSources(sources, ofType: true, errors);
+                var normalized = ProductLogsValidator.NormalizeSources(sources, ofType: true, errors, existing: current.Sources);
 
                 if (errors.Any)
                     return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
@@ -1335,8 +1335,11 @@ namespace HSMServer.Core.ProductLogs
                 if (!model.HasLogs)
                     return ProductLogsResult<Host.HostLogInput>.Ok(null);
 
+                // The type's sources the product switched off: still the product's, so the agents keep their read positions (#2102).
+                var switchedOff = type is null ? [] : type.Sources.Where(s => model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => s.Id).ToList();
+
                 return ProductLogsResult<Host.HostLogInput>.Ok(new Host.HostLogInput(product.Id, product.DisplayName, model.ProductType, TenantOf(product),
-                    EffectiveSources(model), new LogRuleSet(_globalMasking, type is null ? [] : [type])));
+                    EffectiveSources(model), new LogRuleSet(_globalMasking, type is null ? [] : [type]), switchedOff));
             }
         }
 

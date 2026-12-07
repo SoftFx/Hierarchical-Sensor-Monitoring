@@ -141,10 +141,12 @@ namespace HSMServer.Core.ProductLogs
 
 
         /// <summary>
-        /// Checks a list of sources and gives every source without an id a new one. For a product type the convention
-        /// sources cannot be listed (they are a product's).
+        /// Checks a list of sources and gives every source without an id the id of the <paramref name="existing"/> source
+        /// it matches (<see cref="KnownIds"/>), or a new one. For a product type the convention sources cannot be listed
+        /// (they are a product's).
         /// </summary>
-        public static IReadOnlyList<LogSource> NormalizeSources(IReadOnlyList<LogSource> sources, bool ofType, Errors errors, string prefix = "sources")
+        public static IReadOnlyList<LogSource> NormalizeSources(IReadOnlyList<LogSource> sources, bool ofType, Errors errors, string prefix = "sources",
+            IReadOnlyList<LogSource> existing = null)
         {
             sources ??= [];
 
@@ -156,6 +158,7 @@ namespace HSMServer.Core.ProductLogs
 
             var result = new List<LogSource>(sources.Count);
             var ids = new HashSet<string>(StringComparer.Ordinal);
+            var known = KnownIds(sources, existing);
 
             for (var i = 0; i < sources.Count; i++)
             {
@@ -168,7 +171,7 @@ namespace HSMServer.Core.ProductLogs
                     continue;
                 }
 
-                var id = string.IsNullOrEmpty(source.Id) ? Guid.NewGuid().ToString("N") : source.Id;
+                var id = !string.IsNullOrEmpty(source.Id) ? source.Id : known.TryGetValue(i, out var kept) ? kept : Guid.NewGuid().ToString("N");
 
                 if (!SourceIdRegex().IsMatch(id))
                     errors.Add($"{key}.id", "The id must be 1 to 128 letters, digits, '_', '.', ':' or '-'.");
@@ -198,6 +201,67 @@ namespace HSMServer.Core.ProductLogs
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// The ids that sources written without one keep (#2102), by their index in <paramref name="sources"/>. A source id
+        /// is the host's Vector source id and the folder of its read positions: a new id reads the whole journal or folder
+        /// again. The candidates are the existing sources that are not a convention's and whose id no source of the list
+        /// gives. A source without an id keeps the id of the candidate
+        /// <list type="number">
+        /// <item>equal to it in everything but the id, when no other candidate and no other source without an id are; else</item>
+        /// <item>of its kind, application and log (ordinal), when it is the only candidate and the only source without an id
+        /// of that key.</item>
+        /// </list>
+        /// Anything else is not one to one, and is not guessed: such a source gets a new id.
+        /// </summary>
+        public static IReadOnlyDictionary<int, string> KnownIds(IReadOnlyList<LogSource> sources, IReadOnlyList<LogSource> existing)
+        {
+            var known = new Dictionary<int, string>();
+
+            if (sources is null || existing is not { Count: > 0 })
+                return known;
+
+            var given = sources.Where(s => !string.IsNullOrEmpty(s?.Id)).Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+            var candidates = existing.Where(s => s is not null && !string.IsNullOrEmpty(s.Id) && !LogSource.IsConventionId(s.Id) && !given.Contains(s.Id)).ToList();
+            var unnamed = Enumerable.Range(0, sources.Count).Where(i => sources[i] is not null && string.IsNullOrEmpty(sources[i].Id)).ToList();
+            var taken = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var i in unnamed)
+            {
+                var equal = candidates.Where(c => SameContent(c, sources[i])).ToList();
+
+                if (equal.Count == 1 && unnamed.Count(j => SameContent(sources[j], sources[i])) == 1 && taken.Add(equal[0].Id))
+                    known[i] = equal[0].Id;
+            }
+
+            foreach (var i in unnamed.Where(i => !known.ContainsKey(i)))
+            {
+                var key = MatchingKey(sources[i]);
+                var same = candidates.Where(c => MatchingKey(c) == key).ToList();
+
+                if (same.Count == 1 && unnamed.Count(j => MatchingKey(sources[j]) == key) == 1 && taken.Add(same[0].Id))
+                    known[i] = same[0].Id;
+            }
+
+            return known;
+        }
+
+        private static (LogSourceKind Kind, string Application, string Log) MatchingKey(LogSource source) => (source.Kind, source.Application, source.Log);
+
+        /// <summary>Whether two sources are equal in everything but the id; a missing list equals an empty one.</summary>
+        private static bool SameContent(LogSource a, LogSource b)
+        {
+            static bool Same(IReadOnlyList<string> x, IReadOnlyList<string> y) => (x ?? []).SequenceEqual(y ?? [], StringComparer.Ordinal);
+
+            return a.Kind == b.Kind && a.Origin == b.Origin && a.Enabled == b.Enabled &&
+                   a.Application == b.Application && a.Log == b.Log && a.Path == b.Path &&
+                   Same(a.Include, b.Include) && Same(a.Exclude, b.Exclude) && a.DeleteUploaded == b.DeleteUploaded &&
+                   a.FingerprintLines == b.FingerprintLines && a.SkipHeaderLines == b.SkipHeaderLines &&
+                   Same(a.Channels, b.Channels) && a.EventFilter == b.EventFilter && Same(a.Units, b.Units) &&
+                   Same(a.IncludeNames, b.IncludeNames) && Same(a.ExcludeNames, b.ExcludeNames) &&
+                   Same(a.IncludeImages, b.IncludeImages) && Same(a.ExcludeImages, b.ExcludeImages) &&
+                   Same(a.IncludeLabels, b.IncludeLabels) && Same(a.ExcludeLabels, b.ExcludeLabels);
         }
 
         private static void CheckSource(LogSource source, bool isConvention, string key, Errors errors)

@@ -824,6 +824,70 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Contains(service.GetProduct(a.Id).Value.EffectiveSources, s => s.Source.Path == "C:\\HSM\\Logs");
         }
 
+        // #2102: a source id is the host's Vector source id and its read positions; a PUT from a file without ids must
+        // not give every source a new one (each would read its journal or folder again from the start).
+        [Fact]
+        public async Task SetProductSources_TheSameSourcesWithoutIds_KeepTheirIds()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            LogSource[] sources =
+            [
+                new() { Kind = LogSourceKind.Journal, Application = "web", Log = "nginx", Units = ["nginx.service"] },
+                new() { Kind = LogSourceKind.Folder, Path = "/var/log", Include = ["syslog"], Application = "system", Log = "syslog" },
+            ];
+
+            var first = service.SetProductSources(a.Id, sources, [], Admin);
+            Assert.True(first.Success, first.Message);
+            var ids = first.Value.Model.Sources.Select(s => s.Id).ToList();
+
+            var again = service.SetProductSources(a.Id, [.. sources.Reverse()], [], Admin);
+            Assert.True(again.Success, again.Message);
+
+            Assert.Equal(ids.AsEnumerable().Reverse(), again.Value.Model.Sources.Select(s => s.Id));
+        }
+
+        [Fact]
+        public async Task SetTypeSources_TheSameSourcesWithoutIds_KeepTheirIds_SoAProductStillSwitchesThemOff()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            CreateType(service, "gateway");
+            LogSource[] sources = [EventLog(null, "Application", "System")];
+
+            var first = service.SetTypeSources("gateway", sources, Admin);
+            Assert.True(first.Success, first.Message);
+            var id = Assert.Single(first.Value.Sources).Id;
+            Assert.True(service.SetProductType(a.Id, "gateway", Admin).Success);
+            Assert.True(service.SetProductSources(a.Id, [], [id], Admin).Success);
+
+            var again = service.SetTypeSources("gateway", sources, Admin);
+
+            Assert.True(again.Success, again.Message);
+            Assert.Equal(id, Assert.Single(again.Value.Sources).Id);
+            Assert.DoesNotContain(service.GetProduct(a.Id).Value.EffectiveSources, s => s.Source.Kind == LogSourceKind.WindowsEventLog);
+        }
+
+        // The agents keep the read positions of a type source the product switched off (#2102): the host input names it.
+        [Fact]
+        public async Task GetHostInput_NamesTheTypeSourcesTheProductSwitchedOff()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            CreateType(service, "gateway");
+
+            var set = service.SetTypeSources("gateway", [EventLog("app-events", "Application"), EventLog("sys-events", "System")], Admin);
+            Assert.True(set.Success, set.Message);
+            Assert.True(service.SetProductType(a.Id, "gateway", Admin).Success);
+            Assert.True(service.SetProductSources(a.Id, [], ["sys-events"], Admin).Success);
+
+            var input = service.GetHostInput(a.Id);
+
+            Assert.True(input.Success, input.Message);
+            Assert.Equal(["sys-events"], input.Value.SwitchedOffTypeSourceIds);
+            Assert.DoesNotContain(input.Value.Sources, s => s.Source.Id == "sys-events");
+        }
+
         [Fact]
         public async Task DeleteType_InUse_IsRefused()
         {

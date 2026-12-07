@@ -3,7 +3,8 @@
 //! The helper runs as root, so it asks systemd itself (`systemctl`, which talks to PID 1 over its
 //! private socket); the probe, unprivileged, never touches the unit. Vector runs while the applied
 //! configuration has at least one source: enabled and started then, stopped and disabled when
-//! the server takes the last source away. Its data directory is never touched.
+//! the server takes the last source away. Stopping it never touches its data directory (only the
+//! applier removes the read positions of a source that is gone, #2102).
 
 use std::path::Path;
 #[cfg(target_os = "linux")]

@@ -408,7 +408,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     Platform = h.Platform?.Name(),
                     Version = h.Version,
                     Applied = h.Applied,
-                    Current = h.Version is not null && h.Platform is { } platform && h.Version == states.Compositions[platform].Version,
+                    Current = states.IsCurrent(h),
                     Problem = h.Problem,
                     Status = h.Status.ToString(),
                     At = h.At,

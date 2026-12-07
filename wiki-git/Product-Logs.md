@@ -140,7 +140,16 @@ On Linux the helper service is installed disabled. Enable it once: `sudo systemc
 
 A PUT replaces the whole list. A source listed with the id `convention:root` or `convention:containers` changes or switches off that conventional source.
 
-> **Warning: keep the source ids** ([#2102](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/2102)). A source sent without an `id` gets a new random id. The id names Vector's read positions, so a new id makes Vector read the source again from the start: whole journals and whole folders, stored a second time. Old read positions also stay on the host, and a file they still name counts as "read in several sources" and is never deleted as delivered. Always `GET` first, edit, and `PUT` the sources with their ids. The web page keeps the ids for you.
+**Source ids** ([#2102](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/2102); server, Linux agent 0.18.3 and Windows agent 0.9.3). The id names Vector's read positions on the host: a source with a new id is read again from the start (whole journals and folders, stored a second time). A source sent without an `id` keeps the id of the stored source it matches:
+
+1. the stored source equal to it in everything but the id, when exactly one is; else
+2. the stored source of the same kind, `application` and `log`, when exactly one stored source and exactly one source sent without an id have that kind, application and log.
+
+Any other source sent without an id gets a new id: one whose kind, application or log changed, or one of two sources that share a kind, application and log and are not each unchanged. To be sure, send the ids: `GET` first, edit, and `PUT` the sources with their ids. The web page keeps the ids for you. A source sent with an id keeps it.
+
+**Read positions of a removed source.** After a configuration is applied and Vector runs without a file source that was deleted from the product's (or its type's) sources, the agent removes that source's read-position folder (`data/src-<id>` under Vector's state folder) and logs it (`removed the read positions src-<id>: its source is no longer configured`). Without this, the old read positions made a file count as "read in several sources", so it was never deleted as delivered. A journal source's cursor is kept.
+
+A source that is only switched off keeps its read positions: one with `enabled: false`, a type's source the product switched off (`disabledTypeSourceIds`), or one the server skips for now (for example a retention below one day). Switched on again, it reads on where it stopped. Only a source deleted from the configuration loses them; added back later, it reads its folder from the start. The server tells the agent which sources it keeps (`knownSources` in the host configuration, sent to Linux agent 0.18.3 and Windows agent 0.9.3 or later); an agent served by an older server removes nothing.
 
 ---
 
@@ -223,7 +232,7 @@ The verdict is `DELETE` (delivered and quiet), `DELETE UNDELIVERED: … why` (pa
 | `OpenForWriting` | A process holds it open for writing. | Normal for the current log file. It goes after the writer closes it. |
 | `NotFullyRead { position, size }` | The store has not acknowledged all of it. | Check the store and `Errors`. It goes after its retention. |
 | `NoReadPosition` | Vector has no read position for it: nothing is acknowledged. | As above. |
-| `ReadInSeveralSources` | Its first line has read positions in more than one source. Often a stale source after a PUT without ids (#2102). | Keep source ids stable. It goes after its retention. |
+| `ReadInSeveralSources` | Its first line has read positions in more than one source: two sources read it, or (before Linux agent 0.18.3) the read positions of a source whose id changed were left behind (#2102). | Let one source read it. Since 0.18.3 the agent removes the read positions of a source deleted from the configuration at the next apply (or helper start); a source only switched off keeps them. Otherwise it goes after its retention. |
 | `RepeatedFirstLine` | Another file starts with the same line; Vector reads only one of them. | Start files with a unique line. |
 | `LineTooLong` | A line of 4 MiB or more, which Vector discards. | It goes after its retention. |
 | `HiddenNameReadByOtherSource { source }` | See [the hidden-name rule](#the-hidden-name-rule-linux). | Add to that source's exclude a mask ending in `*.hsm-deleting*` for the file's folder, written relative to that source's folder; or narrow its include. |

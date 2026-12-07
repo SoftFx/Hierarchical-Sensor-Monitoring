@@ -11,7 +11,12 @@
 //!   `deleteOutsideRoot` of each `file` source are part of it. The envelope is the same for a
 //!   Windows agent (#2040, part W2); only the specs differ, and `crate::schema` reads them by the
 //!   host's platform;
-//! * `secrets` — the log store's write logins, for Vector's `file` secret backend.
+//! * `secrets` — the log store's write logins, for Vector's `file` secret backend;
+//! * `knownSources` (#2102, server and agent 0.18.3+) — the component ids of the product's sources
+//!   this host does not run now (switched off, switched off from the product type, skipped by the
+//!   server for a reason that may pass). They keep their read positions: the applier removes the
+//!   checkpoint folder only of a source neither in the files nor here. Absent (an older server, or
+//!   the probe's own `none`) means nothing is removed.
 //!
 //! It holds credentials, so the helper reads it only from a regular file that nobody but its owner
 //! can read, owned by root or by the probe's user (`read_from`). What it may ask for is bounded by
@@ -29,6 +34,8 @@ use serde_json::Value;
 pub const BASE_FILE: &str = "00-base.json";
 /// The largest host configuration the helper reads.
 pub const MAX_BYTES: u64 = 16 << 20;
+/// The most known sources a configuration may name (the server's `MaxKnownSources`).
+pub const MAX_KNOWN_SOURCES: usize = 1024;
 
 /// What the deletion rule needs of one `file` source, from its spec.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +86,10 @@ pub struct HostConfiguration {
     pub files: Vec<ConfigFile>,
     #[serde(default)]
     pub secrets: Secrets,
+    /// The component ids of the sources the host keeps the read positions of without running them.
+    /// `None` when the server does not say: then no read positions are removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_sources: Option<BTreeSet<String>>,
 }
 
 impl HostConfiguration {
@@ -146,8 +157,33 @@ impl HostConfiguration {
                 ));
             }
         }
+        if let Some(known) = &self.known_sources {
+            if known.len() > MAX_KNOWN_SOURCES {
+                return Err(format!("more than {MAX_KNOWN_SOURCES} known sources"));
+            }
+            for id in known {
+                if !valid_component_id(id) {
+                    return Err(format!(
+                        "known source '{id}' is not 1-64 of lower-case letters, digits, '_' and '-', or is an hsm_ name"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
+}
+
+/// The rule of `schema::check_id` (`^[a-z0-9][a-z0-9_-]{0,63}$`, no `hsm_`/`hsm-` names), kept
+/// here because this module is built without the `helper` feature that brings `schema`.
+fn valid_component_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+        && !id.starts_with("hsm_")
+        && !id.starts_with("hsm-")
 }
 
 fn valid_file_name(name: &str) -> bool {
@@ -232,6 +268,57 @@ mod tests {
         let error =
             HostConfiguration::parse(&SAMPLE.replace("\"writer\"", r#""wr\"iter""#)).unwrap_err();
         assert!(!error.contains("wr\"iter"), "{error}");
+    }
+
+    /// #2102: the sources the host keeps the read positions of. Absent (an older server) is
+    /// `None`, which removes nothing; an empty list is `Some`, which lets the gone ones go.
+    #[test]
+    fn known_sources_are_component_ids_and_absent_is_not_empty() {
+        assert_eq!(
+            HostConfiguration::parse(SAMPLE).unwrap().known_sources,
+            None
+        );
+        let with = |list: &str| {
+            SAMPLE.replacen(
+                "\"version\": \"rules-7\",",
+                &format!("\"version\": \"rules-7\", \"knownSources\": {list},"),
+                1,
+            )
+        };
+        assert_eq!(
+            HostConfiguration::parse(&with("[]")).unwrap().known_sources,
+            Some(BTreeSet::new())
+        );
+        assert_eq!(
+            HostConfiguration::parse(&with(r#"["src-b", "src-a"]"#))
+                .unwrap()
+                .known_sources,
+            Some(BTreeSet::from(["src-a".to_string(), "src-b".to_string()]))
+        );
+        for bad in [
+            r#"["../src-a"]"#,
+            r#"["Src-a"]"#,
+            r#"[""]"#,
+            r#"["src a"]"#,
+            r#"[17]"#,
+            r#""src-a""#,
+        ] {
+            assert!(HostConfiguration::parse(&with(bad)).is_err(), "{bad}");
+        }
+        let too_many = format!(
+            "[{}]",
+            (0..=MAX_KNOWN_SOURCES)
+                .map(|i| format!("\"src-{i}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(HostConfiguration::parse(&with(&too_many)).is_err());
+        // What the probe hands over is what it was sent: the field survives a round trip.
+        let parsed = HostConfiguration::parse(&with(r#"["src-a"]"#)).unwrap();
+        let again = HostConfiguration::parse(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(again.known_sources, parsed.known_sources);
+        let absent = serde_json::to_string(&HostConfiguration::parse(SAMPLE).unwrap()).unwrap();
+        assert!(!absent.contains("knownSources"), "{absent}");
     }
 
     #[cfg(unix)]

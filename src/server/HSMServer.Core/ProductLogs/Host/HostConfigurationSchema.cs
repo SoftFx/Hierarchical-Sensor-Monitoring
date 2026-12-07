@@ -60,6 +60,9 @@ namespace HSMServer.Core.ProductLogs.Host
         public const int MaxComponents = 256;
         public const long MaxConfigurationBytes = 16L << 20;
 
+        // host_config::MAX_KNOWN_SOURCES: the ids of the sources a host keeps the read positions of (#2102).
+        public const int MaxKnownSources = 1024;
+
         // The shortest retention a source may carry: one day. A host keeps an undelivered file for its source's retention
         // and then deletes it (the delivery-bound retention, ADR-0026 point 12 as amended 2026-12-07), so a shorter one is
         // a mistake here, not a host's choice; a host raises any retention below its own quiet period to that period.
@@ -166,7 +169,22 @@ namespace HSMServer.Core.ProductLogs.Host
                     return $"secret '{key}': the value must be 1-1024 printable ASCII characters without '\"', '\\' or SECRET[";
             }
 
-            if (Encoding.UTF8.GetByteCount(configuration.ToJson()) > MaxConfigurationBytes)
+            // host_config::check: component ids, at most MaxKnownSources, none given twice.
+            if (configuration.KnownSources.Count > MaxKnownSources)
+                return $"more than {MaxKnownSources} known sources";
+
+            var known = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var id in configuration.KnownSources)
+            {
+                if (id is null || !IdRegex().IsMatch(id))
+                    return $"known source '{id}' is not a component id";
+
+                if (!known.Add(id))
+                    return $"known source '{id}' is given twice";
+            }
+
+            if (Encoding.UTF8.GetByteCount(configuration.ToJson(knownSources: true)) > MaxConfigurationBytes)
                 return $"the configuration is larger than {MaxConfigurationBytes} bytes";
 
             return null;

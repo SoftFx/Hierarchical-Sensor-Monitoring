@@ -633,6 +633,117 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === Known sources (#2102) ===
+
+        // A source the product keeps but the host does not run now (switched off, switched off from its type, skipped for a
+        // reason that may pass) keeps its read positions on the host: the agent removes only those of a source it is not told of.
+        [Fact]
+        public void TheSourcesNotRendered_AreKnown_AndTheRenderedOnesAreNot()
+        {
+            var own = new List<LogSource>
+            {
+                new() { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" },
+                new() { Id = "off", Kind = LogSourceKind.Folder, Enabled = false, Path = "/var/log/off", Include = ["*.log"], Application = "off", Log = "main" },
+                new() { Id = "Audit:Journal", Kind = LogSourceKind.Journal, Units = ["gateway-audit.service"], Application = "audit", Log = "journal" },
+                new() { Id = "win-folder", Kind = LogSourceKind.Folder, Path = "C:\\Logs\\Gateway", Include = ["*.log"], Application = "api", Log = "win" },
+            };
+            var input = Input(own: own) with { SwitchedOffTypeSourceIds = ["type-off"] };
+
+            // A retention under a day skips the file sources (a server-side reason that may pass).
+            var composition = Compose(input, store: Store(shortRetention: TimeSpan.FromHours(12)));
+
+            Assert.Equal(HostCompositionOutcome.Composed, composition.Outcome);
+            var known = composition.Configuration.KnownSources;
+            Assert.Contains("src-off", known);           // switched off
+            Assert.Contains("src-type-off", known);      // switched off from its type
+            Assert.Contains("src-srv-logs", known);      // skipped: the retention
+            Assert.Contains("src-win-folder", known);    // skipped: a Windows path on a Linux host
+
+            // Exactly the sources not rendered, sorted.
+            var skipped = composition.Sources.Where(s => !s.Included).Select(s => s.ComponentId);
+            Assert.Equal([.. skipped.Append("src-off").Append("src-type-off").Order(StringComparer.Ordinal)], known);
+            var journal = composition.Sources.Single(s => s.SourceId == "Audit:Journal");
+            Assert.True(journal.Included);
+            Assert.DoesNotContain(journal.ComponentId, known);
+            Assert.DoesNotContain("src-containers", known);
+        }
+
+        [Fact]
+        public void KnownSources_GoToAnAgentThatTakesThem_AndNotToAnOlderOne()
+        {
+            var configuration = Compose(Input() with { SwitchedOffTypeSourceIds = ["type-off"] }).Configuration;
+
+            var with = JsonNode.Parse(configuration.ToJson(knownSources: true))!.AsObject();
+            var without = JsonNode.Parse(configuration.ToJson(knownSources: false))!.AsObject();
+
+            Assert.Contains("src-type-off", with["knownSources"]!.AsArray().Select(n => n!.GetValue<string>()));
+            Assert.False(without.ContainsKey("knownSources"));
+            Assert.Null(HostConfigurationSchema.Check(configuration));
+        }
+
+        [Fact]
+        public void AnEmptyListOfKnownSources_IsStillSent_SoTheAgentCleansUp()
+        {
+            var configuration = Compose(Input(own: [new LogSource { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" }]))
+                .Configuration;
+
+            Assert.Empty(configuration.KnownSources);
+            Assert.Empty(JsonNode.Parse(configuration.ToJson(knownSources: true))!["knownSources"]!.AsArray());
+        }
+
+        [Fact]
+        public void TheVersion_CoversTheKnownSources()
+        {
+            var plain = Compose(Input()).Configuration;
+            var switchedOff = Compose(Input() with { SwitchedOffTypeSourceIds = ["type-off"] }).Configuration;
+
+            Assert.Equal(plain.Files.Select(f => f.Version), switchedOff.Files.Select(f => f.Version));
+            Assert.NotEqual(plain.VersionFor(knownSources: true), switchedOff.VersionFor(knownSources: true));
+
+            // An older agent's version is the one before #2102: files and secrets only.
+            Assert.Equal(plain.Version, switchedOff.Version);
+            Assert.Equal(plain.Version, plain.VersionFor(knownSources: false));
+        }
+
+        // The two bodies never share a version, an empty list of known sources too: an agent upgraded to one that takes
+        // knownSources (or downgraded from it) is named a version it has not applied and fetches its body again (#2102).
+        [Fact]
+        public void TheBodyWithKnownSources_HasAVersionOfItsOwn_AndEachBodyCarriesItsVersion()
+        {
+            var configuration = Compose(Input()).Configuration;
+            var empty = Compose(Input(own: [new LogSource { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" }]))
+                .Configuration;
+
+            Assert.NotEqual(configuration.Version, configuration.VersionFor(knownSources: true));
+            Assert.Empty(empty.KnownSources);
+            Assert.NotEqual(empty.Version, empty.VersionFor(knownSources: true));
+
+            Assert.Equal(configuration.VersionFor(knownSources: true), (string)JsonNode.Parse(configuration.ToJson(knownSources: true))!["version"]);
+            Assert.Equal(configuration.Version, (string)JsonNode.Parse(configuration.ToJson(knownSources: false))!["version"]);
+            Assert.True(configuration.IsVersion(configuration.Version));
+            Assert.True(configuration.IsVersion(configuration.VersionFor(knownSources: true)));
+            Assert.False(configuration.IsVersion(empty.Version));
+        }
+
+        [Theory]
+        [InlineData(HostPlatform.Linux, "0.18.3", true)]
+        [InlineData(HostPlatform.Linux, "0.19.0", true)]
+        [InlineData(HostPlatform.Linux, "1.0.0", true)]
+        [InlineData(HostPlatform.Linux, "0.18.2", false)]
+        [InlineData(HostPlatform.Linux, "0.9.3", false)]
+        [InlineData(HostPlatform.Windows, "0.9.3", true)]
+        [InlineData(HostPlatform.Windows, "0.10.0", true)]
+        [InlineData(HostPlatform.Windows, "0.9.2", false)]
+        [InlineData(HostPlatform.Linux, "0.18.3~trial1", false)]
+        [InlineData(HostPlatform.Linux, "", false)]
+        [InlineData(HostPlatform.Linux, null, false)]
+        public void KnownSources_AreForAgentsThatParseThem(HostPlatform platform, string agentVersion, bool expected)
+        {
+            // Older agents refuse a host configuration with a field they do not know (deny_unknown_fields).
+            Assert.Equal(expected, HostConfiguration.TakesKnownSources(platform, agentVersion));
+        }
+
+
         // === Golden file shared with the Linux agent ===
 
         /// <summary>
@@ -643,7 +754,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [Fact]
         public void TheStandardProduct_MatchesTheGoldenFile()
         {
-            var json = JsonNode.Parse(Compose().Configuration.ToJson())!.ToJsonString(new JsonSerializerOptions
+            var json = JsonNode.Parse(Compose().Configuration.ToJson(knownSources: true))!.ToJsonString(new JsonSerializerOptions
             {
                 WriteIndented = true,
                 Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,

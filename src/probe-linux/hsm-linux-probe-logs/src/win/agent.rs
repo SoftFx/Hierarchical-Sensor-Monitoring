@@ -174,6 +174,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
         };
 
         // 1. The configuration.
+        let mut applied_now = false;
         if let Some(policy) = &policy {
             match read_handover(handover) {
                 Ok(Some(configuration)) => {
@@ -182,13 +183,16 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
                         Some((last, last_policy, report, at)) => {
                             *last != configuration
                                 || last_policy != policy
-                                || (!report.complete()
+                                || (report.retry_wanted()
                                     && mono.saturating_duration_since(*at) >= self.retry_period)
                         }
                     };
                     if due {
                         let report = self.applier.apply(&configuration, policy);
+                        // The agent logs each read-position folder removed (#2102).
+                        status.notes = report.checkpoint_notes();
                         self.applied = Some((configuration, policy.clone(), report, mono));
+                        applied_now = true;
                     }
                 }
                 // No configuration yet: nothing is shipped; Vector is left as it is.
@@ -199,12 +203,24 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
                 }
             }
         }
+        // A pass that did not apply sweeps again (#2102): Vector may write the checkpoints of a
+        // dropped source after the apply's sweep. Logged only when something is removed.
+        if let (false, Some(_), Some((configuration, _, report, _))) =
+            (applied_now, &policy, &mut self.applied)
+        {
+            status
+                .notes
+                .extend(self.applier.sweep_checkpoints(configuration, report));
+        }
         if let Some((configuration, _, report, _)) = &self.applied {
             status.configuration = Some(ConfigurationStatus {
                 version: configuration.version.clone(),
                 complete: report.complete(),
                 problem: problem_of(report),
             });
+            status
+                .problems
+                .extend(report.checkpoint_problems.iter().cloned());
         }
         let policies: Vec<SourcePolicy> = self
             .applied

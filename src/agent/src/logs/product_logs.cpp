@@ -814,6 +814,10 @@ namespace hsm::agent::logs
         if (deps_.log)
             for (const auto& line : said->undelivered_deleted)
                 deps_.log(hc::LogLevel::Error, "product logs: " + line);
+        // Each read-position folder of a source that is gone the pass removed (#2102).
+        if (deps_.log)
+            for (const auto& line : said->notes)
+                deps_.log(hc::LogLevel::Info, "product logs: " + line);
     }
 
     std::optional<PassLog> PassLogOf(const std::string& status)
@@ -828,6 +832,9 @@ namespace hsm::agent::logs
             if (parsed.contains("undeliveredDeleted"))
                 for (const auto& line : parsed.at("undeliveredDeleted"))
                     said.undelivered_deleted.push_back(line.get<std::string>());
+            if (parsed.contains("notes"))
+                for (const auto& line : parsed.at("notes"))
+                    said.notes.push_back(line.get<std::string>());
             return said;
         }
         catch (const std::exception&)

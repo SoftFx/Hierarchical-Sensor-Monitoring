@@ -279,7 +279,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [Fact]
         public void TheStandardWindowsProduct_MatchesTheGoldenFile()
         {
-            var json = JsonNode.Parse(Compose().Configuration.ToJson())!.ToJsonString(new JsonSerializerOptions
+            var json = JsonNode.Parse(Compose().Configuration.ToJson(knownSources: true))!.ToJsonString(new JsonSerializerOptions
             {
                 WriteIndented = true,
                 Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
