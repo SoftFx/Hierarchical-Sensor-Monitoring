@@ -4,11 +4,21 @@
 //! The deletion root is opened with `openat2(RESOLVE_NO_SYMLINKS)`, the folder below it with
 //! `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` relative to the root's descriptor, and the
 //! kernel's own name for the opened folder (`/proc/self/fd/<n>`) must be the folder asked for.
+//!
+//! Where `openat2` fails with `ENOSYS` the same open is done as a walk, one name at a time
+//! (`openat(O_PATH | O_DIRECTORY | O_NOFOLLOW)` relative to the previous folder, `.` and `..`
+//! refused): no link is followed on any step, and nothing but plain names can lead out of the
+//! root. That is the case in the helper's own unit: systemd implements `RestrictSUIDSGID=yes` with
+//! a seccomp filter that cannot read `openat2`'s `struct open_how`, so it fails every `openat2`
+//! with `ENOSYS` (found on Debian 13, systemd 257). `ENOSYS` is also what kernels before 5.6 and
+//! container runtimes' filters answer; it is the only error that means "no `openat2`" (glibc falls
+//! back on it alone), so any other error of `openat2` stays the answer.
+//!
 //! Every later step — `fstatat`, `renameat2`, `unlinkat` — names a file relative to that
 //! descriptor: replacing the folder, or any folder above it, by a link after it was opened changes
 //! nothing about which folder the helper works in.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -39,6 +49,84 @@ fn check_name(name: &OsStr) -> io::Result<CString> {
         ));
     }
     c_name(name)
+}
+
+/// How a folder is opened: `openat2`, with the walk where `openat2` is not available; or only one
+/// of the two (tests).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opener {
+    Auto,
+    #[cfg(test)]
+    Openat2,
+    #[cfg(test)]
+    Walk,
+}
+
+/// Open the folder `path` as `O_PATH | O_DIRECTORY` without following any link: an absolute
+/// `path` from `AT_FDCWD`, a relative one `beneath` the folder `dirfd`.
+fn open_folder(dirfd: RawFd, path: &Path, beneath: bool, opener: Opener) -> io::Result<OwnedFd> {
+    let mut resolve = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+    if beneath {
+        resolve |= libc::RESOLVE_BENEATH;
+    }
+    match opener {
+        Opener::Auto => match openat2(dirfd, path, resolve) {
+            Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => walk(dirfd, path),
+            result => result,
+        },
+        #[cfg(test)]
+        Opener::Openat2 => openat2(dirfd, path, resolve),
+        #[cfg(test)]
+        Opener::Walk => walk(dirfd, path),
+    }
+}
+
+/// `openat(O_PATH | O_DIRECTORY | O_NOFOLLOW)` of one name in `dirfd`.
+fn open_name(dirfd: RawFd, name: &CStr) -> io::Result<OwnedFd> {
+    // SAFETY: a valid descriptor (or AT_FDCWD) and a NUL-terminated name.
+    let fd = unsafe {
+        libc::openat(
+            dirfd,
+            name.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just returned this descriptor; nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// What `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS [| RESOLVE_BENEATH])` does, one name
+/// at a time: an absolute `path` from `/`, a relative one from `dirfd`. Every name is opened with
+/// `O_NOFOLLOW`, so a link (a magic link too) is `ENOTDIR` or `ELOOP`, as `linked` in
+/// `crate::files` expects; `.` and `..` are refused, so no `..` can leave `dirfd` (the paths are
+/// plain, none is needed). Mount points are crossed, as `openat2` without `RESOLVE_NO_XDEV` does.
+fn walk(dirfd: RawFd, path: &Path) -> io::Result<OwnedFd> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    let (mut current, rest) = match bytes.strip_prefix(b"/") {
+        Some(rest) => (open_name(libc::AT_FDCWD, c"/")?, rest),
+        None => (open_name(dirfd, c".")?, bytes),
+    };
+    // Split on the text: `Path::components` would drop an interior `.` silently. An empty name
+    // (a doubled or a trailing `/`) is skipped, as the kernel does.
+    for name in rest
+        .split(|&byte| byte == b'/')
+        .filter(|name| !name.is_empty())
+    {
+        if name == b"." || name == b".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("'{}' in {}", String::from_utf8_lossy(name), path.display()),
+            ));
+        }
+        current = open_name(current.as_raw_fd(), &c_name(OsStr::from_bytes(name))?)?;
+    }
+    Ok(current)
 }
 
 fn openat2(dirfd: RawFd, path: &Path, resolve: u64) -> io::Result<OwnedFd> {
@@ -89,6 +177,10 @@ impl Folder {
     /// [`Folder::open_beneath`] with the system's error: `ELOOP` (or `EXDEV`, `ENOTDIR`) for a
     /// link on the way, `ENOENT` for a name that is gone.
     pub fn try_open_beneath(root: &Path, folder: &Path) -> io::Result<Folder> {
+        Self::open_with(root, folder, Opener::Auto)
+    }
+
+    fn open_with(root: &Path, folder: &Path, opener: Opener) -> io::Result<Folder> {
         let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidInput, what);
         if !is_plain_absolute(root) || !is_plain_absolute(folder) {
             return Err(invalid(format!(
@@ -104,19 +196,11 @@ impl Folder {
                 root.display()
             )));
         };
-        let root_fd = openat2(
-            libc::AT_FDCWD,
-            root,
-            libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
-        )?;
+        let root_fd = open_folder(libc::AT_FDCWD, root, false, opener)?;
         let fd = if below.as_os_str().is_empty() {
             root_fd
         } else {
-            openat2(
-                root_fd.as_raw_fd(),
-                below,
-                libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
-            )?
+            open_folder(root_fd.as_raw_fd(), below, true, opener)?
         };
         let real = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
         if real != folder {
@@ -263,5 +347,189 @@ mod tests {
         assert!(folder.unlink(OsStr::new("../x")).is_err());
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&outside).unwrap();
+    }
+
+    /// The answer as the callers in `crate::files` and `crate::deletion` classify it.
+    fn class(result: &io::Result<Folder>) -> String {
+        match result {
+            Ok(_) => "ok".into(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => "gone".into(),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP | libc::ENOTDIR | libc::EXDEV)
+                ) =>
+            {
+                "linked".into()
+            }
+            Err(error) => format!("other {:?}", error.kind()),
+        }
+    }
+
+    /// A tree with a link at every level, and the answer each (root, folder) must get.
+    struct Tree {
+        root: PathBuf,
+        outside: PathBuf,
+        linked_root: PathBuf,
+        cases: Vec<(PathBuf, PathBuf, &'static str)>,
+    }
+
+    impl Tree {
+        fn new(name: &str) -> Tree {
+            let root = scratch(&format!("{name}-root"));
+            let outside = scratch(&format!("{name}-outside"));
+            fs::create_dir_all(root.join("a/b/c")).unwrap();
+            fs::write(root.join("a/file"), b"x").unwrap();
+            let symlink = |target: &Path, link: PathBuf| std::os::unix::fs::symlink(target, link);
+            symlink(&root.join("a"), root.join("link")).unwrap();
+            symlink(Path::new("b"), root.join("a/link")).unwrap();
+            symlink(Path::new("c"), root.join("a/b/link")).unwrap();
+            symlink(&outside, root.join("out")).unwrap();
+            let linked_root = PathBuf::from(format!("{}-link", root.display()));
+            let _ = fs::remove_file(&linked_root);
+            symlink(&root, linked_root.clone()).unwrap();
+            // `cwd` in /proc is a magic link (to this process's working folder).
+            let magic = PathBuf::from(format!("/proc/{}/cwd", std::process::id()));
+            let r = |below: &str| {
+                if below.is_empty() {
+                    root.clone()
+                } else {
+                    root.join(below)
+                }
+            };
+            let cases = vec![
+                (r(""), r(""), "ok"),
+                (r(""), r("a"), "ok"),
+                (r(""), r("a/b/c"), "ok"),
+                // A link at the first, the second and the last level below the root.
+                (r(""), r("link/b"), "linked"),
+                (r(""), r("a/link/c"), "linked"),
+                (r(""), r("a/b/link"), "linked"),
+                (r(""), r("out"), "linked"),
+                // A link in the root's own path, and a root that is a link.
+                (r("link"), r("link/b"), "linked"),
+                (linked_root.clone(), linked_root.join("a"), "linked"),
+                (magic.clone(), magic.clone(), "linked"),
+                (r(""), r("a/missing"), "gone"),
+                (r(""), r("a/missing/deeper"), "gone"),
+                (r(""), r("a/file"), "linked"),
+                (r(""), r("a/file/x"), "linked"),
+                // Not plain, or not below the root: refused before any open.
+                (r(""), r("a/../a"), "other InvalidInput"),
+                (r(""), r("a/./b"), "other InvalidInput"),
+                (r(""), PathBuf::from("/etc"), "other InvalidInput"),
+            ];
+            Tree {
+                root,
+                outside,
+                linked_root,
+                cases,
+            }
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.linked_root);
+            let _ = fs::remove_dir_all(&self.root);
+            let _ = fs::remove_dir_all(&self.outside);
+        }
+    }
+
+    #[test]
+    fn the_walk_gives_the_answer_openat2_gives() {
+        let tree = Tree::new("same");
+        for (root, folder, expected) in &tree.cases {
+            let by_openat2 = class(&Folder::open_with(root, folder, Opener::Openat2));
+            let by_walk = class(&Folder::open_with(root, folder, Opener::Walk));
+            let what = format!("{} beneath {}", folder.display(), root.display());
+            assert_eq!(by_openat2, *expected, "openat2: {what}");
+            assert_eq!(by_walk, *expected, "walk: {what}");
+        }
+        // The walk opens the very folder openat2 opens.
+        let by_walk =
+            Folder::open_with(&tree.root, &tree.root.join("a/b/c"), Opener::Walk).unwrap();
+        let real = fs::read_link(format!("/proc/self/fd/{}", by_walk.fd.as_raw_fd())).unwrap();
+        assert_eq!(real, tree.root.join("a/b/c"));
+    }
+
+    #[test]
+    fn the_walk_refuses_dot_and_dot_dot() {
+        let tree = Tree::new("dots");
+        let root = open_name(libc::AT_FDCWD, &c_name(tree.root.as_os_str()).unwrap()).unwrap();
+        let walk = |path: &str| walk(root.as_raw_fd(), Path::new(path));
+        for path in ["..", "a/..", "a/../a", "../x", ".", "./a", "a/./b"] {
+            let error = walk(path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path}");
+        }
+        assert_eq!(walk("").unwrap_err().kind(), io::ErrorKind::NotFound);
+        // Empty names are skipped, as the kernel does.
+        assert!(walk("a//b/").is_ok());
+        assert!(walk("/").is_ok());
+    }
+
+    /// Run `work` on a thread under a seccomp filter that fails every `openat2` with `ENOSYS`, as
+    /// systemd's `RestrictSUIDSGID=yes` does in the helper's unit. The filter stays with that
+    /// thread.
+    fn without_openat2<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::spawn(move || {
+            const LOAD_WORD_ABSOLUTE: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+            const JUMP_IF_EQUAL: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+            const RETURN: u16 = 0x06; // BPF_RET | BPF_K
+            let op = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+            let mut filter = [
+                // seccomp_data.nr is at offset 0.
+                op(LOAD_WORD_ABSOLUTE, 0, 0, 0),
+                op(JUMP_IF_EQUAL, 0, 1, libc::SYS_openat2 as u32),
+                op(RETURN, 0, 0, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
+                op(RETURN, 0, 0, libc::SECCOMP_RET_ALLOW),
+            ];
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_mut_ptr(),
+            };
+            // SAFETY: prctl with the documented arguments; the program outlives the call.
+            unsafe {
+                assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+                let set = libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &program as *const libc::sock_fprog,
+                );
+                assert_eq!(set, 0, "seccomp: {}", io::Error::last_os_error());
+            }
+            work()
+        })
+        .join()
+        .unwrap()
+    }
+
+    #[test]
+    fn where_openat2_is_blocked_the_walk_gives_the_same_answers() {
+        let tree = Tree::new("blocked");
+        let cases = tree.cases.clone();
+        let root = tree.root.clone();
+        let answers = without_openat2(move || {
+            // The filter is in place: openat2 itself is ENOSYS.
+            let blocked = Folder::open_with(&root, &root, Opener::Openat2).unwrap_err();
+            assert_eq!(blocked.raw_os_error(), Some(libc::ENOSYS));
+            cases
+                .iter()
+                .map(|(root, folder, _)| class(&Folder::try_open_beneath(root, folder)))
+                .collect::<Vec<_>>()
+        });
+        for ((root, folder, expected), answer) in tree.cases.iter().zip(answers) {
+            let what = format!("{} beneath {}", folder.display(), root.display());
+            assert_eq!(answer, *expected, "{what}");
+        }
+        // Deletion works through the walked folder.
+        let app = tree.root.join("a/b/c");
+        fs::write(app.join("x.log"), b"x\n").unwrap();
+        let (root, folder) = (tree.root.clone(), app.clone());
+        without_openat2(move || {
+            let folder = Folder::try_open_beneath(&root, &folder).unwrap();
+            folder.unlink(OsStr::new("x.log")).unwrap();
+        });
+        assert!(!app.join("x.log").exists());
     }
 }

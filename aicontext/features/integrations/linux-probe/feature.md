@@ -530,7 +530,11 @@ Modules:
   is under a policy deletion root. The writer scan reads `fdinfo` flags first and `stat`s only
   writable descriptors, on a thread given up after 60 s (a stuck scan is a doubt, and no new scan
   starts while it hangs). The parent folder is opened with `openat2(O_PATH|O_DIRECTORY,
-  RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` beneath its deletion root, its
+  RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` beneath its deletion root (where
+  `openat2` is `ENOSYS`, the same open as a walk of `openat(O_PATH|O_DIRECTORY|O_NOFOLLOW)` one name
+  at a time with `.`/`..` refused: the helper's unit has `RestrictSUIDSGID=yes`, whose seccomp
+  filter cannot read `struct open_how` and so fails every `openat2` with `ENOSYS` — found in the
+  field test on Debian 13 / systemd 257, missed by CI, which never runs the helper in its unit), its
   `/proc/self/fd` path must equal the folder, and every later step is `fstatat`/`renameat2`/
   `unlinkat` on that descriptor (`folder`), so a folder swapped for a link meanwhile sends nothing
   elsewhere. The hidden name is written to the journal `/var/lib/hsm-vector/deleting.json`

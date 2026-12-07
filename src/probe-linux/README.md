@@ -1094,7 +1094,10 @@ defence is its input.
   checkpoints, no `remove_after_secs`, `\n` lines), and no line reaches the source's
   `max_line_bytes`, and it is under a deletion folder of the policy. It opens the file's folder
   beneath that deletion folder with `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` and works on that
-  folder descriptor only, so a folder swapped for a link meanwhile changes nothing. Just before the
+  folder descriptor only, so a folder swapped for a link meanwhile changes nothing. Where `openat2`
+  is `ENOSYS` — always so in the helper's unit, as systemd's `RestrictSUIDSGID=yes` filter blocks
+  every `openat2` — the same open is a walk of `openat(O_PATH|O_DIRECTORY|O_NOFOLLOW)`, one name at
+  a time, `.` and `..` refused. Just before the
   rename it checks that device, inode, size, modification time and ctime are still those of the
   survey; it writes the hidden name to a journal (`/var/lib/hsm-vector/deleting.json`), then
   renames the file to a hidden name in the same folder that no source pattern matches
