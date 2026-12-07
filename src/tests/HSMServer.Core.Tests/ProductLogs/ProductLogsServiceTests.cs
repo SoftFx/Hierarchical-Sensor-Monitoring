@@ -868,6 +868,26 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.DoesNotContain(service.GetProduct(a.Id).Value.EffectiveSources, s => s.Source.Kind == LogSourceKind.WindowsEventLog);
         }
 
+        // The agents keep the read positions of a type source the product switched off (#2102): the host input names it.
+        [Fact]
+        public async Task GetHostInput_NamesTheTypeSourcesTheProductSwitchedOff()
+        {
+            var service = CreateService();
+            var a = await AddProductAsync();
+            CreateType(service, "gateway");
+
+            var set = service.SetTypeSources("gateway", [EventLog("app-events", "Application"), EventLog("sys-events", "System")], Admin);
+            Assert.True(set.Success, set.Message);
+            Assert.True(service.SetProductType(a.Id, "gateway", Admin).Success);
+            Assert.True(service.SetProductSources(a.Id, [], ["sys-events"], Admin).Success);
+
+            var input = service.GetHostInput(a.Id);
+
+            Assert.True(input.Success, input.Message);
+            Assert.Equal(["sys-events"], input.Value.SwitchedOffTypeSourceIds);
+            Assert.DoesNotContain(input.Value.Sources, s => s.Source.Id == "sys-events");
+        }
+
         [Fact]
         public async Task DeleteType_InUse_IsRefused()
         {
