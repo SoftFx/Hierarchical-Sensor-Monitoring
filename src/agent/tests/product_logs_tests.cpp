@@ -737,6 +737,21 @@ namespace
         Check(!logs::PassLogOf("{").has_value(), "a broken status says nothing");
     }
 
+    // A pass's notes (#2102: the read positions of a source that is gone, removed) are logged one line each.
+    void PassLogNamesEveryReadPositionFolderRemoved()
+    {
+        json status = json::parse(StatusOfOnePass());
+        status["notes"] = json::array({ "removed the read positions src-15c4: its source is no longer configured",
+                                        "removed the read positions src-a0e4: its source is no longer configured" });
+        const auto said = logs::PassLogOf(status.dump());
+        Check(said.has_value(), "a status parses");
+        CheckEq(said->notes.size(), static_cast<size_t>(2), "one line per folder");
+        Check(said->notes[1].find("src-a0e4") != std::string::npos, "each names its folder");
+        status.erase("notes");
+        const auto quiet = logs::PassLogOf(status.dump());
+        Check(quiet && quiet->notes.empty(), "a pass that removed none says none");
+    }
+
     // --- The worker ---------------------------------------------------------------------------------
 
     void WorkerRunsPassesAndPostsTheSensors()
@@ -873,6 +888,7 @@ namespace
             { "product_logs_sensors_register_from_the_table", SensorsRegisterFromTheTable },
             { "product_logs_failed_post_keeps_its_counter_increments", FailedPostKeepsItsCounterIncrements },
             { "product_logs_pass_log_names_every_undelivered_file_deleted", PassLogNamesEveryUndeliveredFileDeleted },
+            { "product_logs_pass_log_names_every_read_position_folder_removed", PassLogNamesEveryReadPositionFolderRemoved },
             { "product_logs_worker_runs_passes_and_posts_the_sensors", WorkerRunsPassesAndPostsTheSensors },
             { "product_logs_worker_prepares_only_while_vector_is_stopped", WorkerPreparesOnlyWhileVectorIsStopped },
             { "product_logs_disabled_runs_nothing", DisabledRunsNothing },
