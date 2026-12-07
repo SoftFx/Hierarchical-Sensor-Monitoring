@@ -405,6 +405,23 @@ namespace HSMServer.Core.Tests
                         "NLog dates archives by it, so the test cannot give an archive an age here.");
         }
 
+        // NLog's own diagnostics in both configs: errors only, to stderr, and no internal log file. The former
+        // internalLogFile c:\temp\internal-nlog.txt at Info was never rotated, and on Linux it was created under that
+        // literal name in the working directory. Asserted over the raw XML: loading it would change the process-global
+        // InternalLogger (see LoadProductionConfig).
+        [Theory]
+        [InlineData("src/server/HSMServer/nlog.config")]
+        [InlineData("src/module/HSMPingModule/nlog.config")]
+        public void InternalLogStaysErrorsOnlyWithoutAFile(string relativePath)
+        {
+            var root = XDocument.Load(RepoFile(relativePath)).Root!;
+
+            Assert.Equal("Error", (string?)root.Attribute("internalLogLevel"));
+            Assert.Equal("true", (string?)root.Attribute("internalLogToConsoleError"));
+            Assert.Null(root.Attribute("internalLogFile"));
+            Assert.Null(root.Attribute("internalLogToConsole"));
+        }
+
         // The 100 MB per-file rotation threshold pinned by the retention-contract test
         // above; the same value sits in every target's archiveAboveSize in nlog.config.
         private const long ArchiveRotationBytes = 104857600L;
@@ -416,15 +433,14 @@ namespace HSMServer.Core.Tests
         // property NLog 6 removed would otherwise surface only when the released app
         // image boots, not here.
         //
-        // The config's root element carries internalLogLevel/internalLogFile, and
-        // loading the file applies both to NLog's static InternalLogger (the
-        // hard-coded c:\temp path is a relative filename NLog would create in the
-        // working directory on the Linux CI lanes) - process-global state that
-        // parallel test classes can observe. So both attributes are stripped from
-        // the XML before the load: the test process is never touched, and no
-        // save/restore of the InternalLogger is needed. The guard assertion fails
-        // loudly if the production config renames or adds internalLog* attributes,
-        // so the stripping cannot silently stop matching.
+        // The config's root element carries internalLog* attributes (level, console
+        // output), and loading the file applies them to NLog's static
+        // InternalLogger - process-global state that parallel test classes can
+        // observe. So every internalLog* attribute is stripped from the XML before
+        // the load: the test process is never touched, and no save/restore of the
+        // InternalLogger is needed. The guard assertion fails loudly if an
+        // internalLog* text is left, so the stripping cannot silently stop
+        // matching. InternalLogStaysErrorsOnlyWithoutAFile pins the values.
         private static LoggingConfiguration LoadProductionConfig() =>
             LoadProductionConfig(new LogFactory { ThrowConfigExceptions = true });
 
@@ -440,7 +456,7 @@ namespace HSMServer.Core.Tests
             var configPath = RepoFile("src/server/HSMServer/nlog.config");
             var strippedXml = Regex.Replace(
                 File.ReadAllText(configPath),
-                @"\sinternalLog(Level|File)\s*=\s*(""[^""]*""|'[^']*')",
+                @"\sinternalLog\w*\s*=\s*(""[^""]*""|'[^']*')",
                 string.Empty);
             Assert.DoesNotContain("internalLog", strippedXml);
 
