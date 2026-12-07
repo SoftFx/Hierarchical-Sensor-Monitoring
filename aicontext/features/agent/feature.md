@@ -754,7 +754,9 @@ delivery-bound retention (#2034, 2026-12-07): a delivered file goes after the qu
 undelivered one after its retention, logged at Error by the agent (`product logs: deleted undelivered
 …`, one line per file, from the status' `undeliveredDeleted`) and posted as `Product logs/Undelivered
 files deleted`; `Undelivered bytes` and `Oldest undelivered` are Error with `survey incomplete, …`
-while the survey cannot see every file.
+while the survey cannot see every file. 0.9.1: rebuilt on the logs crate after the hidden-name decision
+(ADR-0026 point 12, amended 2026-12-07: a Linux delete uses `.<name>.hsm-deleting` even when a
+pattern matches it). The Windows delete renames nothing, so its behaviour does not change.
 
 **Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 15 cases, the real library linked):
 the directive and its debounce, a failed fetch keeping what is in effect with the back-off, the 304 rule,
