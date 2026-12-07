@@ -45,8 +45,9 @@ struct World {
     reloaded: f64,
     errors: f64,
     calls: Vec<&'static str>,
-    /// The sources' read errors Vector reports (#2101).
-    read_errors: ReadErrors,
+    /// The sources' read errors Vector reports (#2101); `None` while that reading is unavailable
+    /// (its metrics connection closed after the scrape).
+    read_errors: Option<ReadErrors>,
 }
 
 type Shared = Rc<RefCell<World>>;
@@ -111,7 +112,7 @@ impl MetricsSource for FakeMetrics {
     }
 
     fn read_errors(&self) -> ReadErrors {
-        self.0.borrow().read_errors.clone()
+        self.0.borrow().read_errors.clone().unwrap_or_default()
     }
 }
 
@@ -218,7 +219,7 @@ impl Host {
             reloaded: 0.0,
             errors: 0.0,
             calls: Vec::new(),
-            read_errors: ReadErrors::default(),
+            read_errors: Some(ReadErrors::default()),
         }));
         let validations = Rc::new(RefCell::new(0));
         let seen = Rc::new(RefCell::new(Vec::new()));
@@ -1373,7 +1374,7 @@ fn a_handover_the_helper_cannot_take_is_named_in_its_status() {
         reloaded: 0.0,
         errors: 0.0,
         calls: Vec::new(),
-        read_errors: ReadErrors::default(),
+        read_errors: Some(ReadErrors::default()),
     }));
     let applier = fake_applier(
         &dir,
@@ -1465,7 +1466,7 @@ fn a_pass_names_what_vector_does_not_read() {
         reloaded: 0.0,
         errors: 0.0,
         calls: Vec::new(),
-        read_errors: ReadErrors::default(),
+        read_errors: Some(ReadErrors::default()),
     }));
     let applier = fake_applier(
         &dir,
@@ -1507,7 +1508,7 @@ fn a_pass_names_what_vector_does_not_read() {
             (key("src-containers", "parser_failed", Some(id)), parse),
         ]))
     };
-    let mut pass = |errors: ReadErrors| {
+    let mut pass = |errors: Option<ReadErrors>| {
         world.borrow_mut().read_errors = errors;
         let mut status = Status::new(1, 2);
         helper.pass(SystemTime::now(), Instant::now(), &mut status, None);
@@ -1515,10 +1516,16 @@ fn a_pass_names_what_vector_does_not_read() {
     };
 
     // The first reading is the baseline: nothing is said.
-    let status = pass(reading(3.0, 100.0));
+    let status = pass(Some(reading(3.0, 100.0)));
     assert!(status.not_read.is_empty(), "{status:#?}");
 
-    let status = pass(reading(5.0, 2080.0));
+    // The error reading is unavailable for one pass (Vector's metrics connection closed between
+    // the scrape and the reading; Codex review): nothing is measured, and the next pass still
+    // sees the growth since the baseline.
+    let status = pass(None);
+    assert!(status.not_read.is_empty(), "{status:#?}");
+
+    let status = pass(Some(reading(5.0, 2080.0)));
     assert_eq!(status.not_read.len(), 2, "{status:#?}");
     let container = status
         .not_read
@@ -1565,13 +1572,13 @@ fn a_pass_names_what_vector_does_not_read() {
     );
 
     // No new errors: the source is read again, the held container stays named.
-    let status = pass(reading(5.0, 2080.0));
+    let status = pass(Some(reading(5.0, 2080.0)));
     assert_eq!(status.not_read, vec![container.clone()], "{status:#?}");
     assert_eq!(status.sources.get("src-app").and_then(|s| s.state), None);
 
     // Vector does not answer: nothing is measured, the hold is still named.
     world.borrow_mut().active = false;
-    let status = pass(reading(50.0, 9000.0));
+    let status = pass(Some(reading(50.0, 9000.0)));
     assert_eq!(status.not_read, vec![container], "{status:#?}");
     fs::remove_dir_all(&dir).unwrap();
 }
