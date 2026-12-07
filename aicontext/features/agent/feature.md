@@ -192,9 +192,12 @@ more, so a compromised server cannot push code to the fleet. An administrator up
 hand, with one command, over SSH, RDP, PowerShell Remoting, PSExec or an orchestrator. (Until agent
 0.6.7 the agent polled `GET /api/agent/version` and replaced itself when the server allowed it, epic
 #1174; the `update` config section, the server's `Agent.AutoUpdateEnabled` switch and the
-`update-available` directive went with it. An agent of 0.6.7 or earlier is updated by the install
-script run again, or by its own self-update while the server still runs a version that permits it.
-0.6.8 is the first version with the two commands.)
+`update-available` directive went with it. An agent of 0.6.7 reads the manifest of this server as
+well — `updateEnabled` is optional for it — and goes to 0.6.8 by itself at its next daily check, its
+last self-update; one with `allow_untrusted_certificate` never ran the self-update and needs the
+install script. An agent up to 0.6.6 requires the field ("cannot parse version manifest") and stops
+updating itself as soon as this server is live: it is updated with the install script run again, or
+from the previous server first. 0.6.8 is the first version with the two commands.)
 
 ```
 hsm-agent.exe --check-update

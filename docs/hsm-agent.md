@@ -102,13 +102,18 @@ Exit codes, so that a script can tell the outcomes apart:
 | 10 | the server offers a newer version | — |
 | 11 | the server offers an older version | older version: `--allow-downgrade` is needed |
 | 1 | error | error, nothing was changed; or the machine is not as it was, and the message says what is left: the previous version could not be put back or started again, or the new one would not stop for the rollback |
-| 2 | — | the new version did not start and was rolled back; the previous version runs again |
+| 2 | — | the new version did not pass the health gate (it did not start, or did not reach RUNNING within 30 s), was rolled back; the previous version runs again |
 
 A misspelt argument exits with 1 when `--update` was asked for, so that a script never reads a typo
 as an outcome of the update.
 
 The other way to update is to download a fresh archive and run its install script again; that is also
-the way for an agent older than 0.6.8, which has no `--update`.
+the way for an agent older than 0.6.8, which has no `--update`. An agent of 0.6.7 still updates itself
+once it finds a newer version on the server, at its daily check, and 0.6.8 is its last such update —
+except one whose config accepts an untrusted server certificate: the self-update never ran there. An
+agent up to 0.6.6 cannot read the version manifest of a server without self-update (#2026: it has no
+`updateEnabled`, which those versions require) and stops updating itself there: update it from the
+previous server first, or with the install script.
 
 ## Configuration reference
 
