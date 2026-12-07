@@ -686,6 +686,53 @@ Modules:
   doubt reads `survey incomplete: …` (the lag counts only what it saw, nothing is deleted); a doubt
   of the deletion pass's own (the writer scan, a folder it could not reopen) reads `deletion
   skipped: …`.
+- **What Vector does not read** (#2101, since 0.18.4; `metrics::ReadErrors`,
+  `report::{ReadErrorTracker, not_read_sources, mark_not_read}`, `containers`). Field test
+  2026-12-07: one container's damaged json-file log (NUL bytes) made Docker answer every
+  `GET /containers/{id}/logs` with one error frame (`Error grabbing logs: invalid character '\x00'
+  …`, stream type 3, no timestamp) and close; Vector 0.63's `docker_logs` shipped the line, failed
+  to parse its timestamp and asked again at once from the same `since`, about 66 times a second
+  for 8.5 hours: 1 979 525 copies in the store, about 2 million lines of Docker's own journal,
+  `errorsTotal` 1 976 802 — and every source `ok`, `problems []`. Now:
+  - *Signal.* Each pass the helper takes, per source, the growth of every
+    `vector_component_errors_total{component_kind="source"}` series since the last pass, keyed by
+    `component_id`, `error_code` (else `error_type`) and `container_id` when there is one; the
+    first sight of a series is its baseline, a lower value (Vector restarted) counts from 0, and
+    `reading_line_from_file` is left out (it is the `line too long` state). The metric filter
+    already passed `component_errors_total`; nothing new is read. Observed on Vector 0.63 with a
+    fake Docker API (`tests/vector_host.rs`):
+    `component_errors_total{component_id="src-containers",component_kind="source",component_type="docker_logs",container_id="a864bf6c3b0f…",error_type="parser_failed",stage="processing"}`.
+  - *State.* A source with read errors in the pass gets `error`, its detail `Vector reported <n>
+    read errors for it since the last pass (<kind> [(container <12-char id>)] x<n>, …); its own log
+    names the file or the reason`; `status.json` gets `notRead` (`{source, container?, detail}`)
+    and `problems` one `not read: <source>: <detail>` per entry. It lasts one pass: a source whose
+    errors stopped is `ok` again at the next.
+  - *Containment, docker only.* A container whose `parser_failed` errors grew by 10 or more in one
+    pass (30 s; one error line on a log rotation stays below) is *held*: its full 64-hex id is
+    added to `excludeContainers` of each `docker_logs` source that reported it before the
+    configuration is applied (`ContainerGuard::exclude_in`; Vector matches excludes as id
+    prefixes), so Vector reloads that source, stops asking Docker for that log, and Docker's
+    journal echo stops with it; every other container and source reads on (the reload restarts
+    the source's watches for about a second). The journal gets `container <name> (<id12>) is not
+    read until <YYYY-MM-DD HH:MM UTC>, until it is recreated or its log file changes: …`. A
+    held container stays in `notRead` and its source `error` with `container <name> (<id12>) is not
+    read: Docker cannot read its log and answers with an error line (<n> times in one pass); not
+    read until it is recreated, its log file changes, or <time>`. The hold ends when the
+    container's folder under `/var/lib/docker/containers` is gone (a recreated container has a new
+    id), when its `<id>-json.log` changes (another device or inode, or shorter: truncated or
+    rotated), or after 1 h, doubled per new hold within 24 h up to 24 h (a Docker `data-root`
+    elsewhere: only the time ends it, and the 12-char id names it). The name is the `Name` of the
+    container's `config.v2.json` (read `O_NOFOLLOW`, regular, at most 4 MiB, checked as a Docker
+    name). Holds are kept in `/var/lib/hsm-vector/unread-containers.json` (format
+    `hsm-unread-containers` v1; at most 64 held), so a helper restart does not restart the loop; a
+    file that cannot be read or written is a problem. No rate limit, throttle or VRL filter: a
+    narrow exclude of the one container (ADR-0026 amendment 2026-12-07).
+  - *Covered:* every error Vector 0.63 counts against a source component, whatever its code — file
+    (`reading_line_from_file` aside), journald, docker_logs (per container), and on the Windows
+    agent `file` and `windows_event_log`; only the docker loop was reproduced end to end. *Not
+    covered:* which file a file-source error was about (the
+    metric has no file label: the detail sends to Vector's own log); Vector's log lines (the
+    helper does not read Vector's journal); a source that stops without counting an error.
 - Probe side: `probe_only/product_logs.rs`, on with the top-level `productLogs.enabled`; posts every
   60 s `<module>/Product logs/Vector running` (Bool, TTL 5 min), `Undelivered bytes` (Int, saturates
   at `i32::MAX`), `Oldest undelivered` (Int s, Instant alert > 3600 hourly, warning icon; both Error
@@ -693,7 +740,11 @@ Modules:
   `lag.incomplete` is set — field test 2026-12-07: a survey with only doubts posted a confident 0),
   `Errors` and `Discarded events` (per-minute deltas; none after a helper restart), `Undelivered
   files deleted` (since 0.18.0: Int delta like `Errors`, Error with the last file in the comment
-  when above 0, Instant alert > 0 hourly, error icon), `Configuration` (String, Error
+  when above 0, Instant alert > 0 hourly, error icon), `Not read` (since 0.18.4, #2101: Int, how
+  many sources and held containers Vector does not read now, status Ok, the comment `<source>:
+  <detail>; …` for at most 20 then `; and <n> more`; Instant alert value > 0 hourly, warning icon,
+  `[$product]$path: Vector does not read $value log source(s) or container(s): $comment`),
+  `Configuration` (String, Error
   when incomplete), `Sources/<id>` (String state, detail in the comment, at most 100; `undelivered
   deleted` until the next deletion pass). A status older
   than 90 s posts nothing. A counter whose post failed (registration or add) keeps its increments: it

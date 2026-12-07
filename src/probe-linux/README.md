@@ -1184,10 +1184,26 @@ defence is its input.
 | `…/Errors` | Int, per minute | component errors and failed or refused requests (each retry counts) |
 | `…/Discarded events` | Int, per minute | events Vector discarded (a class route's unmatched lines included), except the internal metrics the base file's own filter `hsm_metric_series` drops |
 | `…/Undelivered files deleted` | Int, per minute | files deleted without being delivered, after their retention (0.18.0); Error with the last file, its size, age and why in the comment when above 0; alert above 0, hourly |
+| `…/Not read` | Int | sources and containers Vector does not read now (0.18.4, #2101): a source with errors Vector counted against it since the last pass, and each container held; status Ok, `<source>: <detail>; …` in the comment (20 at most); alert above 0, hourly, warning |
 | `…/Configuration` | String | `<version> applied`, or Error with what was not applied: not fetched (and what is in effect), not taken by the helper, or refused in part |
 | `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted` (until the next deletion pass), `not applied`, `error`; the file or reason in the comment |
 
 A missing or stale status (older than 90 s) posts nothing, so `Vector running` turns to Timeout.
+
+**Troubleshooting: a container that is not read (#2101).** When Docker cannot read a container's
+log (a json-file log with NUL bytes after a crash, say), it answers each request of Vector's with
+one error line, `Error grabbing logs: …`, and Vector 0.63 asks again at once, tens of times a
+second. The helper sees it from Vector's own error counter (`parser_failed` for that container)
+and, at 10 or more in one pass, holds the container: it adds the container's id to that docker
+source's excludes, so Vector stops asking and Docker stops writing the error to its journal; the
+other containers read on. `Product logs/Not read` counts it, the comment and `Sources/<source>`
+(`error`) read `container <name> (<id>) is not read: Docker cannot read its log …; not read until
+it is recreated, its log file changes, or <time>`, and `journalctl -u hsm-linux-probe-logs` has the
+line `container <name> (<id>) is not read until …`. To read it again, recreate the container
+(`docker compose up -d --force-recreate <service>`) or remove the damaged log
+(`truncate -s 0 /var/lib/docker/containers/<id>/<id>-json.log`, which drops what Docker had kept);
+otherwise the hold runs out after an hour (two after the next one, up to a day) and is tried again.
+Holds are kept in `/var/lib/hsm-vector/unread-containers.json`.
 
 **Troubleshooting: why a file is not deleted.** Most reasons a pass keeps a file (changed within
 the quiet period, no read position, read in more than one source, not read to its end, held for

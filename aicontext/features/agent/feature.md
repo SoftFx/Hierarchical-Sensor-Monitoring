@@ -768,7 +768,18 @@ are removed by the shared `Applier` (the Linux rules:
 journal cursor), so a file a source whose id changed read is no longer kept as read in several
 sources; the agent logs each removal at Info (`product logs: removed the read positions src-<id>: …`,
 from the status' `notes`), and a folder that cannot be removed (Vector still holding a file, for
-one) is a pass problem, tried again with the retry period, never a failed apply.
+one) is a pass problem, tried again with the retry period, never a failed apply. 0.9.4 (#2101):
+the shared crate reads, each pass, the errors Vector counts against each source
+(`vector_component_errors_total{component_kind="source"}`, by error code; `reading_line_from_file`
+left out, it is `line too long`): a source with read errors since the last pass is `error` with
+`Vector reported <n> read errors for it since the last pass (<kind> x<n>, …); its own log names the
+file or the reason`, the status gets `notRead` and the problem `not read: <source>: <detail>`, and the
+new sensor `Product logs/Not read` (Int, status Ok, the count with `<source>: <detail>; …` in the
+comment; Instant alert > 0 hourly, warning icon) comes from the shared table and `hsm_logs_readings`
+like the others (the C++ registers it from the table; no C++ change but the test). Windows has no
+`docker_logs` source (the schema refuses it), so the Linux hold of a container Docker cannot read
+(`linux-probe/feature.md` → *What Vector does not read*) does not apply; `file` and
+`windows_event_log` errors do.
 
 **Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 16 cases, the real library linked):
 the directive and its debounce, a failed fetch keeping what is in effect with the back-off, the 304 rule,
@@ -776,7 +787,7 @@ the directive and its debounce, a failed fetch keeping what is in effect with th
 `X-Agent-Version`, a 304, a body past 4 MiB refused); the handover write (a stale temp file not reused,
 replaced under a reader sharing delete, kept when a holder does not share delete, a missing folder, a
 junction refused); the delivery JSON the library reads; the table equal to the golden; the sensors
-registered from it (alert, cap); a failed post of `Errors` whose increments come with the next good post
+registered from it (alert, cap; `Not read` with its warning alert, 0.9.4); a failed post of `Errors` whose increments come with the next good post
 while `Discarded events`, posted, is not repeated (fail-first: with the baseline moved on regardless, 2
 instead of 7); the pass log names every undelivered file deleted, and every read-position folder removed (0.9.3); a whole run against a fake SCM and clock (open, prepare, fetch, handover,
 passes, posts); preparation only while Vector is stopped; disabled makes nothing; a library error
