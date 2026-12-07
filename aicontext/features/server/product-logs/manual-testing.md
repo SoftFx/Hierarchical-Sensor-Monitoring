@@ -228,11 +228,11 @@ There is no safe way to cause a survey doubt by hand: the helper runs as root an
    ```
    Wait until `Configuration` shows the new version `applied`.
 3. Write `f.log` (first line `test-f …`). After a minute (delivered), age it: `sudo touch -d '2 hours ago' $D/f.log`.
-4. `explain f.log`. Expected: the verdict is `KEEP HiddenNameReadByOtherSource { source: "src-hidden-test" }`, with a hint that names `src-hidden-test` and says to narrow that source's include so it does not match the hidden names. The hint suggests no exclude.
-5. Wait 6 minutes. Expected: `f.log` is still there. `<module>/Product logs/Sources/src-root` reads `deletion off`; its comment names `src-hidden-test`, the file and the same advice: narrow that source's include.
-6. Follow the advice: narrow the include of `hidden-test` so it does not match the hidden names, `"include": ["*.txt"]`, and PUT again with the new `expectedRevision`. (Removing the source works too.) Do not use `*.log` here: `hidden-test` would then read `f.log` too, and a file read by two sources is never delivered (`ReadInSeveralSources`).
+4. `explain f.log`. Expected: the verdict is `KEEP HiddenNameReadByOtherSource { source: "src-hidden-test" }`, with a hint that names `src-hidden-test` and gives two remedies: first, add `/var/log/hsm/testapp/main/*.hsm-deleting*` to that source's exclude; second, narrow its include so it no longer matches `.<name>.hsm-deleting*`.
+5. Wait 6 minutes. Expected: `f.log` is still there. `<module>/Product logs/Sources/src-root` reads `deletion off`; its comment names `src-hidden-test`, the file and the same remedies.
+6. Apply the first remedy, the exclude. Masks are relative to the source's folder, so add `"exclude": ["*.hsm-deleting*"]` to `hidden-test` (its include stays `*hsm-deleting*`) and PUT the sources again with the new `expectedRevision`. Expected: 200 with the new revision; `GET .../logs` shows the exclude on `hidden-test`. The composed source excludes `/var/log/hsm/testapp/main/*.hsm-deleting*`.
 
-**Expected after step 6.** Once the new version is `applied`, `explain f.log` reads `DELETE: delivered …`. Within 5 minutes `f.log` is gone, `deletedTotal` is 1 higher, and `Sources/src-root` reads `ok` again.
+**Expected after step 6.** Once the new version is `applied`, `explain f.log` reads `DELETE: delivered …`. Within 5 minutes `f.log` is gone, no `.f.log.hsm-deleting*` is left, `deletedTotal` is 1 higher, and `Sources/src-root` reads `ok` again.
 
 **Clean up.** Remove `hidden-test` from the product's sources (PUT with the remaining ids).
 

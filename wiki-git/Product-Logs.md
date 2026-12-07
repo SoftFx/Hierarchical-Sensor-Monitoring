@@ -15,7 +15,7 @@ HSM does not carry log lines. It only configures the tools that do:
 3. Vector reads the logs, masks them, parses them, and sends them straight to VictoriaLogs.
 4. The agent deletes a log file on the host once the store has all of it (see [Delivery-bound retention](#delivery-bound-retention)).
 
-Every stored line carries five fields that HSM sets and no rule can change: `product`, `product_type`, `host`, `application` and `log`. A **stream** is one product, host, application and log. In the bundled store the stream fields are `product`, `host`, `application` and `log`.
+HSM sets these fields on every line, and no rule can change them: `product` (the product's name), `product_type` (only when the product has a type), `host`, `application` and `log`. An existing store whose name field is not `product` gets the product's name in that field instead, and no `product` field. In the bundled store a **stream** is one product, host, application and log: its stream fields are `product`, `host`, `application` and `log`. An existing store uses the stream fields set for its tenant.
 
 What you need:
 
@@ -192,7 +192,12 @@ Rules that always hold:
 
 ### The hidden-name rule (Linux)
 
-To delete a file safely, the Linux agent first renames it to `.<name>.hsm-deleting` (or `-1` to `-7`) in the same folder, checks it again, and then removes it. It prefers a hidden name that no source pattern matches. When every free hidden name matches a pattern (the conventional root's `/var/log/hsm/*/*/*` matches them all), it uses one all the same: Vector knows a file by its first line, not its name, so it does not read the renamed file again (owner decision A, 2026-12-07). One exception: when **another** source would read the hidden name but not the original file, the file is kept and its source shows `deletion off`. The fix is to narrow that other source's include so it does not match the hidden names, for example end it with `*.log` instead of `*`. The Windows agent renames nothing.
+To delete a file safely, the Linux agent first renames it to `.<name>.hsm-deleting` (or `-1` to `-7`) in the same folder, checks it again, and then removes it. It prefers a hidden name that no source pattern matches. When every free hidden name matches a pattern (the conventional root's `/var/log/hsm/*/*/*` matches them all), it uses one all the same: Vector knows a file by its first line, not its name, so it does not read the renamed file again (owner decision A, 2026-12-07). One exception: when **another** source would read the hidden name but not the original file, the file is kept and its source shows `deletion off`. Two remedies, on that other source, which `--explain` and the source's comment also print:
+
+1. Add `<folder>/*.hsm-deleting*` to its exclude (in HSM the mask is relative to the source's folder: `*.hsm-deleting*`). This changes nothing else it reads. Write it without a leading dot: HSM refuses a mask part that starts with `.` and has a wildcard, and `*` matches the leading dot anyway.
+2. Narrow its include so it no longer matches `.<name>.hsm-deleting*`, for example end it with `*.log` instead of `*`. It then stops reading whatever the narrowed include drops.
+
+The Windows agent renames nothing.
 
 ---
 
@@ -221,7 +226,7 @@ The verdict is `DELETE` (delivered and quiet), `DELETE UNDELIVERED: … why` (pa
 | `ReadInSeveralSources` | Its first line has read positions in more than one source. Often a stale source after a PUT without ids (#2102). | Keep source ids stable. It goes after its retention. |
 | `RepeatedFirstLine` | Another file starts with the same line; Vector reads only one of them. | Start files with a unique line. |
 | `LineTooLong` | A line of 4 MiB or more, which Vector discards. | It goes after its retention. |
-| `HiddenNameReadByOtherSource { source }` | See [the hidden-name rule](#the-hidden-name-rule-linux). | Narrow that source's include. |
+| `HiddenNameReadByOtherSource { source }` | See [the hidden-name rule](#the-hidden-name-rule-linux). | Add `<folder>/*.hsm-deleting*` to that source's exclude, or narrow its include. |
 | `OutsideRoot` | Not below a `deletionRoots` entry, or outside the conventional root without `deleteUploaded`. | Fix the policy or the source. |
 | `HardLinked` | The file has more than one name. | Never deleted. |
 | `SurveyIncomplete` | The survey could not see every file; a `survey doubt:` line says what. | Nothing is deleted in such a pass. Fix the doubt. |
