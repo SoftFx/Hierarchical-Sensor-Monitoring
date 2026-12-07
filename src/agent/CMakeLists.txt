@@ -77,6 +77,14 @@ if(WIN32)
     add_library(hsm_agent_update STATIC src/apply_update.cpp)
     target_link_libraries(hsm_agent_update PUBLIC hsm_agent_paths advapi32)
     hsm_agent_set_warnings(hsm_agent_update)
+
+    # What stands between the server and the binary --update installs (#2026): the version manifest,
+    # the certificate policy and the staged file's SHA-256. A library of its own so the tests drive
+    # the real checks; the commands that use them (update_command.cpp, in the exe) need the HTTP
+    # client and the Event Log.
+    add_library(hsm_agent_update_checks STATIC src/update_checks.cpp)
+    target_link_libraries(hsm_agent_update_checks PUBLIC hsm_agent_config bcrypt)
+    hsm_agent_set_warnings(hsm_agent_update_checks)
 endif()
 
 # The WinHTTP client of the agent's own server (the retired-port probe, --check-update / --update).
@@ -140,10 +148,13 @@ if(HSM_AGENT_BUILD_TESTS)
 
         # The stop / swap / start / health gate / rollback of --update (#2026), on a temp directory
         # with a fake ServiceControl, and the reading of a real service's registration from the SCM
-        # (looked at only).
-        target_link_libraries(hsm_agent_tests PRIVATE hsm_agent_update)
+        # (looked at only). The checks on the binary it installs (update_checks) are driven as they are.
+        target_link_libraries(hsm_agent_tests PRIVATE hsm_agent_update hsm_agent_update_checks)
         foreach(name IN ITEMS
                 agent_update_reads_a_real_service_registration
+                agent_update_manifest_needs_a_version_and_a_hash
+                agent_update_certificate_is_checked_unless_accepted
+                agent_update_staged_binary_is_hashed_and_removed_on_a_mismatch
                 agent_apply_update_swaps_and_starts_the_new_binary
                 agent_apply_update_nothing_staged_changes_nothing
                 agent_apply_update_service_not_stopped_keeps_binary
@@ -156,7 +167,8 @@ if(HSM_AGENT_BUILD_TESTS)
                 agent_apply_update_stopped_before_is_stopped_again
                 agent_apply_update_started_again_by_something_else_is_restarted
                 agent_apply_update_rollback_on_a_stopped_service_starts_nothing
-                agent_apply_update_previous_version_not_running_is_not_rolled_back)
+                agent_apply_update_previous_version_not_running_is_not_rolled_back
+                agent_apply_update_previous_version_still_starting_is_said_so)
             add_test(NAME ${name} COMMAND hsm_agent_tests ${name})
         endforeach()
     endif()
@@ -199,9 +211,9 @@ if(WIN32)
     add_dependencies(hsm-agent hsm_agent_timestamp)
     # hsm_agent_server_http: requests to the agent's own server, the retired-port probe (#1655) and
     # --check-update / --update (#2026), over TLS only;
-    # bcrypt: SHA-256 via Windows CNG;
+    # hsm_agent_update_checks: what --update checks the binary against, and how it is staged (#2026);
     # user32: the interactive-launch message box + window-station check (#1559)
-    target_link_libraries(hsm-agent PRIVATE hsm_agent_config hsm_agent_paths hsm_agent_update hsm_agent_server_http hsm_collector_cpp advapi32 bcrypt user32)
+    target_link_libraries(hsm-agent PRIVATE hsm_agent_config hsm_agent_paths hsm_agent_update hsm_agent_update_checks hsm_agent_server_http hsm_collector_cpp advapi32 user32)
     target_compile_features(hsm-agent PRIVATE cxx_std_17)
     target_compile_definitions(hsm-agent PRIVATE HSM_AGENT_VERSION="${PROJECT_VERSION}")
     hsm_agent_set_warnings(hsm-agent)

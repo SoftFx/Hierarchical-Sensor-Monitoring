@@ -291,7 +291,8 @@ namespace hsm::agent
         enum class StartOutcome
         {
             Started,     // by this process, and running
-            NotStarted,  // the service is not running
+            NotStarted,  // StartService failed (`error` says how): nothing runs, or a process it started still hangs in its start
+            NotRunning,  // started by this process, and not running at the end of the gate
             WouldNotStop // started by something else, and it would not stop: it runs on
         };
 
@@ -303,8 +304,9 @@ namespace hsm::agent
         //
         // A start that fails, or a version that does not reach RUNNING within the gate, gets another
         // try while there is one: what was started is stopped first, so that every try starts from a
-        // stopped service. `error` is the error of the start that failed, or
-        // ERROR_SERVICE_REQUEST_TIMEOUT for a version that did not reach RUNNING.
+        // stopped service. What was started on the last try is not stopped: it is left as it is, and
+        // the caller says what the service is doing then. `error` is the error of the start that
+        // failed; for a version that did not reach RUNNING it is ERROR_SERVICE_REQUEST_TIMEOUT.
         StartOutcome StartOnTheBinaryInPlace(ServiceControl& service, int attempts, DWORD& error, const std::function<void(const std::string&)>& info)
         {
             for (int attempt = 1;; ++attempt)
@@ -327,13 +329,15 @@ namespace hsm::agent
                     continue;
                 }
 
+                // Said before the wait, as it happens: the Event Log is the trail of the update.
+                info("update: health gate: waiting up to 30 s for the service to reach RUNNING");
                 if (service.WaitUntilRunning(kHealthGateMs))
                     return StartOutcome::Started;
 
                 // Started, and not running: it stopped, or is still starting at the end of the gate.
                 error = ERROR_SERVICE_REQUEST_TIMEOUT;
                 if (last)
-                    return StartOutcome::NotStarted;
+                    return StartOutcome::NotRunning;
                 if (!service.Stop(kRollbackStopMs))
                     return StartOutcome::WouldNotStop;
             }
@@ -381,6 +385,29 @@ namespace hsm::agent
 
             failed_removed = DeleteFileW(files.new_exe.c_str()) != FALSE;
             return true;
+        }
+
+        // What the machine is left like when the previous version did not come up on the last try.
+        // What was started then is not stopped (StartOnTheBinaryInPlace): it is the version the
+        // administrator had, and it may still come up. The service is read once more for this, and
+        // "stopped" is said only of one that is: a message that has an operator start a service that
+        // is still starting ends in "already running".
+        std::string HowTheServiceWasLeft(DWORD state)
+        {
+            switch (state)
+            {
+            case SERVICE_STOPPED:
+                return "it is stopped, start it by hand (sc start HSMAgent)";
+            case SERVICE_START_PENDING:
+                return "it is still starting, and may come up by itself: look at it (sc query HSMAgent), and start it by hand"
+                       " (sc start HSMAgent) if it ends stopped";
+            case SERVICE_STOP_PENDING:
+                return "it is still stopping: start it by hand (sc start HSMAgent) once it has stopped";
+            case SERVICE_RUNNING:
+                return "it is running, later than its gate: look at it (sc query HSMAgent)";
+            default:
+                return "its state is another, or could not be read (sc query HSMAgent): start it by hand (sc start HSMAgent) if it is stopped";
+            }
         }
     } // namespace
 
@@ -478,8 +505,9 @@ namespace hsm::agent
                 }
                 if (start != StartOutcome::Started)
                 {
-                    error("update: rollback: the previous binary is back as hsm-agent.exe, but the HSMAgent service could not be started on it"
-                          " (error " + std::to_string(start_error) + "): it is stopped, start it by hand (sc start HSMAgent)");
+                    // What was started on the last try is not stopped: it may still come up.
+                    error("update: rollback: the previous binary is back as hsm-agent.exe, but the HSMAgent service did not come up on it"
+                          " (error " + std::to_string(start_error) + "): " + HowTheServiceWasLeft(service.State()));
                     return 1;
                 }
             }
@@ -581,23 +609,21 @@ namespace hsm::agent
         info("update: binary swapped");
 
         // --- Start, and the health gate ----------------------------------------------------------
-        // Only a start of this own goes through the gate (StartOnTheBinaryInPlace): what reaches
-        // RUNNING is then known to be the new binary.
+        // Only a start of this own goes through the gate (StartOnTheBinaryInPlace, which waits and
+        // says so): what reaches RUNNING is then known to be the new binary.
         DWORD start_error = ERROR_SUCCESS;
         const StartOutcome start = StartOnTheBinaryInPlace(service, 1, start_error, info);
         if (start == StartOutcome::WouldNotStop)
             return left_running("the HSMAgent service, started again by something else during the swap, would not stop within 60 s");
 
-        const bool started = start == StartOutcome::Started;
-        if (started)
-            info("update: health gate: waiting up to 30 s for the service to reach RUNNING");
-        if (!started || !service.WaitUntilRunning(kHealthGateMs))
+        if (start != StartOutcome::Started)
         {
             // Stop whatever the new version is doing, so that its binary can go back. One that is
             // not stopped then is left running: that is not a rollback.
-            error(started ? "update: version " + versions.offered + " did not reach RUNNING within 30 s"
-                          : "update: the HSMAgent service does not start with version " + versions.offered +
-                                " (error " + std::to_string(start_error) + ")");
+            error(start == StartOutcome::NotRunning
+                      ? "update: version " + versions.offered + " did not reach RUNNING within 30 s"
+                      : "update: the HSMAgent service does not start with version " + versions.offered +
+                            " (error " + std::to_string(start_error) + ")");
             if (!service.Stop(kRollbackStopMs))
                 return left_running("the new version is not stopped 15 s after the health gate failed and may still be running");
 

@@ -33,7 +33,8 @@
 // comes over the same connection);
 // --allow-untrusted accepts a certificate that is not trusted for one update. --check-update
 // changes nothing and honours allow_untrusted_certificate, as the sensor data does.
-// SHA-256: Windows BCrypt (CNG).
+// What stands between the server and the binary — the manifest, the certificate policy, the staged
+// file's SHA-256 — is update_checks.hpp, a library of its own so that the tests drive it.
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -51,14 +52,11 @@
 #include "agent/paths.hpp"
 #include "agent/server_http.hpp"
 #include "agent/service_install.hpp"
+#include "agent/update_checks.hpp"
 #include "agent/update_command.hpp"
 #include "agent/version.hpp"
 
-#include <array>
-#include <bcrypt.h>
-#include <cstdio>
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -131,55 +129,10 @@ namespace hsm::agent
             return ParseAgentConfig(text, config, error);
         }
 
-        // What GET /api/agent/version says about the binary the server serves.
-        struct Offered
-        {
-            std::string version;
-            std::string sha256;
-        };
-
-        // Tiny JSON reader: pull a single string field from a flat JSON object. The version
-        // manifest is simple: { "version": "0.6.8", "sha256": "..." }.
-        bool ExtractJsonString(const std::string& json, const std::string& key, std::string& out)
-        {
-            // Find "key": then the next quoted string.
-            std::string needle = "\"" + key + "\"";
-            auto pos = json.find(needle);
-            if (pos == std::string::npos)
-                return false;
-            pos += needle.size();
-            while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == ':'))
-                ++pos;
-            if (pos >= json.size() || json[pos] != '"')
-                return false;
-            ++pos;
-            out.clear();
-            while (pos < json.size() && json[pos] != '"')
-                out += json[pos++];
-            return true;
-        }
-
         // "HTTP 401", or "no answer" for the 0 HttpGet returns when the transport itself failed.
         std::string DescribeStatus(int status)
         {
             return status == 0 ? std::string("no answer") : "HTTP " + std::to_string(status);
-        }
-
-        // What a command makes of a server certificate that is not trusted. --check-update changes
-        // nothing and takes the config's setting, as the sensor data does. --update refuses one
-        // unless --allow-untrusted is on the command line: the binary it installs runs as SYSTEM, and
-        // its SHA-256 comes over the same connection, so an unverified connection would prove nothing
-        // about the binary.
-        enum class UntrustedCertificate
-        {
-            Refused,         // --update without --allow-untrusted
-            AsTheConfigSays  // --update --allow-untrusted, and --check-update
-        };
-
-        // Whether a connection to the server skips the checks of its certificate.
-        bool SkipsCertificateChecks(const AgentConfig& config, UntrustedCertificate policy)
-        {
-            return policy == UntrustedCertificate::AsTheConfigSays && config.allow_untrusted_certificate;
         }
 
         bool FetchOffered(const AgentConfig& config, UntrustedCertificate policy, Offered& offered, std::string& error)
@@ -216,9 +169,8 @@ namespace hsm::agent
             }
 
             const std::string manifest(body.begin(), body.end());
-            // Both there and both said: a SHA-256 that is not in the manifest is not one.
-            if (!ExtractJsonString(manifest, "version", offered.version) || !ExtractJsonString(manifest, "sha256", offered.sha256) ||
-                offered.version.empty() || offered.sha256.empty())
+            // Both there and both said (ParseVersionManifest).
+            if (!ParseVersionManifest(manifest, offered))
             {
                 error = "the answer of GET /api/agent/version on " + where + " carries no version and SHA-256";
                 return false;
@@ -294,81 +246,6 @@ namespace hsm::agent
 
         // ---- Download and stage ----------------------------------------------------------------------
 
-        // The SHA-256 of what is left to read of the open file, as lower-case hex; empty on failure.
-        std::string Sha256OfOpenFile(HANDLE file)
-        {
-            BCRYPT_ALG_HANDLE alg = nullptr;
-            BCRYPT_HASH_HANDLE hash = nullptr;
-            if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0)
-                return {};
-
-            std::string result;
-            do
-            {
-                DWORD hash_len = 0, cb_data = 0;
-                if (BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_len), sizeof(DWORD), &cb_data, 0) != 0)
-                    break;
-
-                if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) != 0)
-                    break;
-
-                // Read in chunks and feed to the hash.
-                bool file_ok = true;
-                std::array<BYTE, 65536> buf;
-                DWORD read = 0;
-                while (ReadFile(file, buf.data(), static_cast<DWORD>(buf.size()), &read, nullptr) && read > 0)
-                {
-                    if (BCryptHashData(hash, buf.data(), read, 0) != 0)
-                    {
-                        file_ok = false;
-                        break;
-                    }
-                }
-                if (!file_ok)
-                    break;
-
-                std::vector<BYTE> digest(hash_len);
-                if (BCryptFinishHash(hash, digest.data(), hash_len, 0) != 0)
-                    break;
-
-                std::ostringstream ss;
-                for (BYTE b : digest)
-                {
-                    char hex[3];
-                    std::snprintf(hex, sizeof(hex), "%02x", b);
-                    ss << hex;
-                }
-                result = ss.str();
-            } while (false);
-
-            if (hash)
-                BCryptDestroyHash(hash);
-            BCryptCloseAlgorithmProvider(alg, 0);
-            return result;
-        }
-
-        // The staged binary, held open without sharing from its creation until the service is
-        // stopped for the swap: the service's start-up cleanup, should the service be started again
-        // meanwhile, cannot delete it, and no rename can touch it either.
-        struct StagedFile
-        {
-            HANDLE handle = INVALID_HANDLE_VALUE;
-
-            StagedFile() = default;
-            StagedFile(const StagedFile&) = delete;
-            StagedFile& operator=(const StagedFile&) = delete;
-            ~StagedFile() { Reset(); }
-
-            void Reset()
-            {
-                if (handle != INVALID_HANDLE_VALUE)
-                {
-                    CloseHandle(handle);
-                    handle = INVALID_HANDLE_VALUE;
-                }
-            }
-        };
-
         // Download the binary with the agent's own access key, check it against the SHA-256 the
         // manifest announces, and stage it as hsm-agent.new.exe — held open in `staged` until the
         // service is stopped. On failure nothing is left behind.
@@ -387,7 +264,7 @@ namespace hsm::agent
             WinHttpSession sess(url.host, url.port, SkipsCertificateChecks(config, policy));
             if (!sess.Valid())
             {
-                LogErr("update: cannot open a connection to " + where);
+                LogErr("update: cannot open a connection to " + where + "; nothing is changed");
                 return false;
             }
 
@@ -400,45 +277,15 @@ namespace hsm::agent
                 LogErr("update: GET /api/agent/exe on " + where + ": " + DescribeStatus(status) + "; nothing is changed");
                 return false;
             }
-            if (exe_body.empty())
-            {
-                LogErr("update: GET /api/agent/exe on " + where + " is empty; nothing is changed");
-                return false;
-            }
 
-            // Held open without sharing from here on: see StagedFile.
-            staged.handle = CreateFileW(new_exe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (staged.handle == INVALID_HANDLE_VALUE)
+            // What was downloaded is checked against the manifest before it is left on the disk
+            // (StageDownloaded says why when it is refused: an empty download too).
+            std::string why;
+            if (!StageDownloaded(exe_body, offered.sha256, new_exe, staged, why))
             {
-                const DWORD code = GetLastError();
-                LogErr("update: cannot write hsm-agent.new.exe (error " + std::to_string(code) + ")");
-                return false;
-            }
-
-            const auto failed = [&](const std::string& why) {
-                staged.Reset();
-                DeleteFileW(new_exe.c_str());
                 LogErr("update: " + why + "; nothing is changed");
                 return false;
-            };
-
-            DWORD written = 0;
-            const BOOL written_ok = WriteFile(staged.handle, exe_body.data(), static_cast<DWORD>(exe_body.size()), &written, nullptr);
-            if (!written_ok || written != static_cast<DWORD>(exe_body.size()))
-                return failed("hsm-agent.new.exe could not be written in full");
-
-            LARGE_INTEGER beginning = {};
-            if (!SetFilePointerEx(staged.handle, beginning, nullptr, FILE_BEGIN))
-                return failed("cannot read hsm-agent.new.exe back to check it");
-
-            const std::string actual_sha256 = Sha256OfOpenFile(staged.handle);
-            if (actual_sha256.empty())
-                return failed("cannot compute the SHA-256 of the downloaded binary");
-
-            // Against the manifest's SHA-256 only (GET /api/agent/version): a hash read off the
-            // response that carries the binary would prove nothing about it.
-            if (actual_sha256 != offered.sha256)
-                return failed("SHA-256 mismatch: the manifest announces " + offered.sha256 + ", the download is " + actual_sha256);
+            }
 
             Log("update: SHA-256 verified, staged as hsm-agent.new.exe");
             return true;

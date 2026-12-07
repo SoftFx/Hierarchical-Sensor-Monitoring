@@ -12,6 +12,7 @@
 #include "agent/dir_acl.hpp"
 #include "agent/paths.hpp"
 #include "agent/server_http.hpp"
+#include "agent/update_checks.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1555,6 +1556,88 @@ namespace
         CloseServiceHandle(scm);
     }
 
+    // --- What stands between the server and the binary --update installs (#2026) -------------------
+    // The checks themselves, as they are: what a later change to them would get past CI otherwise.
+
+    void UpdateManifestCarriesAVersionAndAHash()
+    {
+        using hsm::agent::ParseVersionManifest;
+        hsm::agent::Offered offered;
+        Check(ParseVersionManifest(R"({ "version": "0.6.9", "sha256": "AbC=" })", offered), "a manifest with both");
+        CheckEq(offered.version, std::string("0.6.9"), "the version");
+        CheckEq(offered.sha256, std::string("AbC="), "the SHA-256");
+        Check(ParseVersionManifest(R"({"sha256":"d","version":"1.2.3","updateEnabled":true})", offered) && offered.version == "1.2.3" &&
+                  offered.sha256 == "d",
+              "the fields in another order, and another field beside them");
+
+        // Both there and both said: a SHA-256 that is not in the manifest is not one.
+        Check(!ParseVersionManifest(R"({ "version": "0.6.9" })", offered), "no SHA-256");
+        Check(!ParseVersionManifest(R"({ "sha256": "AbC=" })", offered), "no version");
+        Check(!ParseVersionManifest(R"({ "version": "0.6.9", "sha256": "" })", offered), "an empty SHA-256");
+        Check(!ParseVersionManifest(R"({ "version": "", "sha256": "AbC=" })", offered), "an empty version");
+        Check(!ParseVersionManifest(R"({ "version": "0.6.9", "sha256": 123 })", offered), "a SHA-256 that is not a string");
+        Check(!ParseVersionManifest("", offered), "no answer at all");
+        Check(!ParseVersionManifest("<html>a proxy's page</html>", offered), "not a manifest");
+    }
+
+    void UpdateCertificateIsCheckedUnlessAccepted()
+    {
+        using hsm::agent::SkipsCertificateChecks;
+        using hsm::agent::UntrustedCertificate;
+        AgentConfig config;
+        for (const bool config_allows : { false, true })
+        {
+            config.allow_untrusted_certificate = config_allows;
+            // --update without --allow-untrusted verifies the server's certificate whatever the
+            // config says: the hash the binary is checked against comes over that connection.
+            Check(!SkipsCertificateChecks(config, UntrustedCertificate::Refused), "Refused never skips the checks");
+            CheckEq(SkipsCertificateChecks(config, UntrustedCertificate::AsTheConfigSays), config_allows, "as the config says, and only so");
+        }
+    }
+
+    void UpdateStagedBinaryIsHashedAndRemovedOnAMismatch()
+    {
+        ScratchDir dir{ "stage" };
+        const std::filesystem::path file = dir.path / "hsm-agent.new.exe";
+        const std::wstring path = file.wstring();
+        hsm::agent::StagedFile staged;
+        std::string error;
+        const std::vector<char> download{ 'a', 'b', 'c' };
+        const std::string abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"; // SHA-256("abc")
+
+        Check(hsm::agent::StageDownloaded(download, abc, path, staged, error), "a download whose SHA-256 is the manifest's is staged: " + error);
+        Check(staged.handle != INVALID_HANDLE_VALUE, "and held");
+        // Held without sharing: nothing else opens it, not to read.
+        const HANDLE other = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        Check(other == INVALID_HANDLE_VALUE, "held open without sharing while it is staged");
+        if (other != INVALID_HANDLE_VALUE)
+            CloseHandle(other);
+        staged.Reset();
+        CheckEq(ReadText(file), std::string("abc"), "let go, it is what was downloaded");
+        std::filesystem::remove(file);
+
+        // Larger than one read of the hash: the whole file is hashed, chunk after chunk.
+        // (SHA-256 of a million 'a'.)
+        const std::vector<char> million(1000000, 'a');
+        Check(hsm::agent::StageDownloaded(million, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", path, staged, error),
+              "a download of many chunks is hashed whole: " + error);
+        staged.Reset();
+        std::filesystem::remove(file);
+
+        // Another hash than the manifest's: refused, and nothing is left to swap in.
+        const std::string other_hash(64, '0');
+        Check(!hsm::agent::StageDownloaded(download, other_hash, path, staged, error), "another SHA-256 is refused");
+        Check(error.find("SHA-256 mismatch") != std::string::npos && error.find(abc) != std::string::npos, "the message says both hashes: " + error);
+        Check(staged.handle == INVALID_HANDLE_VALUE, "nothing is held");
+        Check(!std::filesystem::exists(file), "and nothing is left staged");
+
+        // An empty download, and a place the file cannot be written to.
+        Check(!hsm::agent::StageDownloaded({}, abc, path, staged, error) && !std::filesystem::exists(file), "an empty download is refused");
+        const std::wstring nowhere = (dir.path / "no such folder" / "hsm-agent.new.exe").wstring();
+        Check(!hsm::agent::StageDownloaded(download, abc, nowhere, staged, error) && staged.handle == INVALID_HANDLE_VALUE,
+              "a file that cannot be written is refused: " + error);
+    }
+
     // --- The stop / swap / start / health gate / rollback of --update (#2026), on a temp dir -----
     // A scripted service stands in for the SCM: never a real one.
 
@@ -1566,7 +1649,9 @@ namespace
     public:
         explicit FakeService(std::filesystem::path exe) : exe_(std::move(exe)) {}
 
-        DWORD state = SERVICE_RUNNING;                      // what State() says: read once, before the stop
+        DWORD state = SERVICE_RUNNING;                      // what State() says before the stop ...
+        DWORD state_later = SERVICE_STOPPED;                // ... and after the update's tries to start something: it
+                                                            // stopped it by then, unless the test says else
         std::vector<bool> stop_answers{ true };
         std::vector<DWORD> start_answers{ ERROR_SUCCESS };  // ERROR_SUCCESS: started by this call;
                                                             // ERROR_SERVICE_ALREADY_RUNNING: something else had it running
@@ -1576,7 +1661,7 @@ namespace
         int state_calls = 0, stop_calls = 0, start_calls = 0, running_calls = 0, runs_exe_calls = 0;
         std::vector<std::string> started_on; // content of the exe at each TryStart()
 
-        DWORD State() override { ++state_calls; return state; }
+        DWORD State() override { return state_calls++ == 0 ? state : state_later; }
         bool Stop(unsigned) override { return Next(stop_answers, stop_calls++); }
         DWORD TryStart() override
         {
@@ -1746,6 +1831,20 @@ namespace
         Check(fx.Said("start it by hand", true), "the operator is told to start the service by hand");
     }
 
+    void ApplyUpdatePreviousVersionStillStartingIsSaidSo()
+    {
+        // The previous version is left starting after its last try: it is the version the
+        // administrator had, and it may still come up. What the machine is left like is read again
+        // for the message: "start it by hand" would end in "already running".
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.running_answers = { false };
+        service.state_later = SERVICE_START_PENDING;
+        CheckEq(fx.Apply(service), 1, "not 2: the previous version does not run");
+        Check(fx.Said("it is still starting", true), "says that the service is still starting");
+        Check(!fx.Said("it is stopped, start it by hand", true), "and not that it is stopped");
+    }
+
     void ApplyUpdateRefusesAnotherBinary()
     {
         // A copy of the exe somewhere else (a --console run, one taken from a bundle) must not swap
@@ -1866,6 +1965,9 @@ namespace
             { "agent_server_http_speaks_tls_only", ServerHttpSpeaksTlsOnly },
             { "agent_update_paths_follow_running_exe", UpdatePathsFollowRunningExe },
             { "agent_update_reads_a_real_service_registration", UpdateReadsARealServiceRegistration },
+            { "agent_update_manifest_needs_a_version_and_a_hash", UpdateManifestCarriesAVersionAndAHash },
+            { "agent_update_certificate_is_checked_unless_accepted", UpdateCertificateIsCheckedUnlessAccepted },
+            { "agent_update_staged_binary_is_hashed_and_removed_on_a_mismatch", UpdateStagedBinaryIsHashedAndRemovedOnAMismatch },
             { "agent_apply_update_swaps_and_starts_the_new_binary", ApplyUpdateSwapsAndStartsTheNewBinary },
             { "agent_apply_update_nothing_staged_changes_nothing", ApplyUpdateNothingStagedChangesNothing },
             { "agent_apply_update_service_not_stopped_keeps_binary", ApplyUpdateServiceNotStoppedKeepsBinary },
@@ -1874,6 +1976,7 @@ namespace
             { "agent_apply_update_health_gate_rolls_back", ApplyUpdateHealthGateRollsBack },
             { "agent_apply_update_retries_start_after_rollback", ApplyUpdateRetriesStartAfterRollback },
             { "agent_apply_update_previous_version_not_running_is_not_rolled_back", ApplyUpdatePreviousVersionNotRunningIsNotRolledBack },
+            { "agent_apply_update_previous_version_still_starting_is_said_so", ApplyUpdatePreviousVersionStillStartingIsSaidSo },
             { "agent_apply_update_refuses_another_binary", ApplyUpdateRefusesAnotherBinary },
             { "agent_apply_update_unstoppable_new_binary_is_not_reported_as_rolled_back", ApplyUpdateUnstoppableNewBinaryIsNotReportedAsRolledBack },
             { "agent_apply_update_stopped_before_is_stopped_again", ApplyUpdateStoppedBeforeIsStoppedAgain },
