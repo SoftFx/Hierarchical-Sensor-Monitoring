@@ -35,6 +35,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace
@@ -287,6 +288,31 @@ namespace
             scm.start_type = type;
             scm.spec = vec::MakeVectorServiceSpec(layout);
             scm.failure_actions = true;
+        }
+        // Renames of the swap as "from>to" (file names only), and the waits between them, once
+        // ScriptRenames is called; `rename_error` decides each one: a Win32 error to fail with, 0 to rename.
+        std::vector<std::string> renames;
+        std::vector<std::chrono::milliseconds> sleeps;
+        std::function<int(const std::string& from_to)> rename_error;
+        void ScriptRenames()
+        {
+            host->rename = [this](const fs::path& from, const fs::path& to, std::error_code& ec) {
+                const std::string from_to = from.filename().string() + ">" + to.filename().string();
+                renames.push_back(from_to);
+                const int code = rename_error ? rename_error(from_to) : 0;
+                if (code != 0)
+                    ec = std::error_code(code, std::system_category());
+                else
+                    fs::rename(from, to, ec);
+            };
+            host->sleep = [this](std::chrono::milliseconds duration) { sleeps.push_back(duration); };
+        }
+        std::chrono::milliseconds Slept() const
+        {
+            std::chrono::milliseconds total{ 0 };
+            for (const auto d : sleeps)
+                total += d;
+            return total;
         }
         bool Install(const fs::path* source, std::string& error)
         {
@@ -753,6 +779,163 @@ namespace
         Check(!vec::VectorFolderFromCommandLine(L"\"C:\\Windows\\bin\\vector.exe\"").has_value(), "not in a vector folder: refused");
         Check(!vec::VectorFolderFromCommandLine(L"\"vector\\bin\\vector.exe\"").has_value(), "relative: refused");
         Check(!vec::VectorFolderFromCommandLine(L"").has_value(), "empty: refused");
+    }
+
+    // --- The folder swap and transient locks -----------------------------------------------------
+
+    constexpr int kAccessDenied = 5;      // ERROR_ACCESS_DENIED
+    constexpr int kSharingViolation = 32; // ERROR_SHARING_VIOLATION
+    constexpr int kPathNotFound = 3;      // ERROR_PATH_NOT_FOUND
+
+    bool Logged(const std::vector<std::string>& log, const std::string& part)
+    {
+        return std::any_of(log.begin(), log.end(), [&](const std::string& line) { return Contains(line, part); });
+    }
+
+    // Just after the stop Windows may still hold vector.exe's image section, and an antivirus may scan
+    // the new copy: a rename failing with access denied or a sharing violation is tried again.
+    void SwapWaitsOutATransientLock()
+    {
+        Rig rig;
+        WriteFile(rig.layout.Executable(), "old vector");
+        rig.Registered(true, vec::StartType::Manual);
+        rig.ScriptRenames();
+        int aside_failures = 2;
+        int in_failures = 1;
+        rig.rename_error = [&](const std::string& from_to) {
+            if (from_to == "vector>vector.old" && aside_failures-- > 0)
+                return kAccessDenied;
+            if (from_to == "vector.new>vector" && in_failures-- > 0)
+                return kSharingViolation;
+            return 0;
+        };
+
+        std::string error;
+        const bool ok = rig.Install(&rig.bundle, error);
+        Check(ok, "the update waits the locks out: " + error);
+        Check(ReadFile(rig.layout.Executable()) == "new vector", "binary replaced");
+        Check(Joined(rig.renames) == "vector>vector.old,vector>vector.old,vector>vector.old,vector.new>vector,vector.new>vector",
+              "each failed rename tried again: " + Joined(rig.renames));
+        Check(rig.sleeps == std::vector<std::chrono::milliseconds>{ std::chrono::milliseconds(100), std::chrono::milliseconds(200),
+                                                                     std::chrono::milliseconds(100) },
+              "100 ms, doubled, and from 100 ms again for the next rename");
+        Check(Logged(rig.log, "succeeded after 0.3 s of retries"), "the retried move aside is logged: " + Joined(rig.log));
+        Check(Logged(rig.log, "succeeded after 0.1 s of retries"), "the retried move in is logged: " + Joined(rig.log));
+        Check(rig.scm.running && !rig.scm.record, "running again, the record gone");
+    }
+
+    // A lock that stays fails the update after 10 s, saying how long it was retried, and leaves the
+    // installed Vector where it was.
+    void SwapGivesUpOnALastingLock()
+    {
+        {
+            Rig rig;
+            WriteFile(rig.layout.Executable(), "old vector");
+            rig.Registered(true, vec::StartType::Manual);
+            rig.ScriptRenames();
+            rig.rename_error = [](const std::string& from_to) { return from_to == "vector>vector.old" ? kAccessDenied : 0; };
+
+            std::string error;
+            const bool ok = rig.Install(&rig.bundle, error);
+            Check(!ok, "a lasting lock fails the update");
+            Check(Contains(error, "cannot move the installed") && Contains(error, "aside") &&
+                      Contains(error, "still failing after 10 s of retries"),
+                  "the error names the move and how long it was retried: " + error);
+            Check(rig.renames.size() == 8 && rig.Slept() == std::chrono::milliseconds(10000),
+                  "eight attempts over 10 s: " + std::to_string(rig.renames.size()) + " attempts, " +
+                      std::to_string(rig.Slept().count()) + " ms");
+            Check(!rig.sleeps.empty() && rig.sleeps.back() == std::chrono::milliseconds(3700), "the last wait is cut to the budget");
+            Check(ReadFile(rig.layout.Executable()) == "old vector", "the installed Vector is intact");
+            Check(!fs::exists(fs::path(rig.layout.install_dir) += L".new") && !fs::exists(fs::path(rig.layout.install_dir) += L".old"),
+                  "no staging or .old folder left");
+            Check(rig.scm.running, "and started again");
+        }
+        {
+            // The new copy cannot be moved in: the previous one is moved back.
+            Rig rig;
+            WriteFile(rig.layout.Executable(), "old vector");
+            rig.Registered(true, vec::StartType::Manual);
+            rig.ScriptRenames();
+            rig.rename_error = [](const std::string& from_to) { return from_to == "vector.new>vector" ? kSharingViolation : 0; };
+
+            std::string error;
+            const bool ok = rig.Install(&rig.bundle, error);
+            Check(!ok, "a lasting lock on the move in fails the update");
+            Check(Contains(error, "still failing after 10 s of retries") && !Contains(error, "failed too"),
+                  "the error says how long, and the move back worked: " + error);
+            Check(ReadFile(rig.layout.Executable()) == "old vector", "the previous Vector is back in place");
+            Check(!fs::exists(fs::path(rig.layout.install_dir) += L".old"), "nothing left in .old");
+        }
+    }
+
+    // Anything but a lock is not waited for.
+    void SwapDoesNotRetryOtherErrors()
+    {
+        Rig rig;
+        WriteFile(rig.layout.Executable(), "old vector");
+        rig.Registered(true, vec::StartType::Manual);
+        rig.ScriptRenames();
+        rig.rename_error = [](const std::string& from_to) { return from_to == "vector>vector.old" ? kPathNotFound : 0; };
+
+        std::string error;
+        const bool ok = rig.Install(&rig.bundle, error);
+        Check(!ok, "the update fails");
+        Check(rig.renames.size() == 1 && rig.sleeps.empty(), "one attempt, no wait: " + Joined(rig.renames));
+        Check(Contains(error, "aside") && !Contains(error, "retries"), "the error is the rename's own: " + error);
+        Check(ReadFile(rig.layout.Executable()) == "old vector", "the installed Vector is intact");
+    }
+
+    // The real thing: a file inside the installed folder held open without FILE_SHARE_DELETE makes
+    // the folder's real rename fail with access denied (or a sharing violation, should another program
+    // hold it too). The handle is closed on the first such failure, not after a fixed delay, so the
+    // swap must try that rename again to succeed, however slow the machine.
+    void SwapWaitsForARealHandle()
+    {
+        Rig rig;
+        WriteFile(rig.layout.Executable(), "old vector");
+        HANDLE held = CreateFileW(rig.layout.Executable().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        Check(held != INVALID_HANDLE_VALUE, "hold vector.exe");
+        if (held == INVALID_HANDLE_VALUE)
+            return;
+        int locked_failures = 0;
+        std::vector<std::string> other_failures;
+        rig.host->rename = [&](const fs::path& from, const fs::path& to, std::error_code& ec) {
+            fs::rename(from, to, ec);
+            if (!ec)
+                return;
+            if (ec.category() == std::system_category() && (ec.value() == kAccessDenied || ec.value() == kSharingViolation))
+            {
+                ++locked_failures;
+                if (held != INVALID_HANDLE_VALUE)
+                {
+                    CloseHandle(held);
+                    held = INVALID_HANDLE_VALUE;
+                }
+            }
+            else
+            {
+                other_failures.push_back(std::to_string(ec.value()) + " " + ec.message());
+            }
+        };
+
+        std::string error;
+        const bool ok = rig.Install(&rig.bundle, error);
+        if (held != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(held);
+            if (ok && other_failures.empty())
+            {
+                // This file system let the folder go with a file open in it: nothing to wait out here.
+                g_skipped = true;
+                return;
+            }
+        }
+        Check(locked_failures >= 1, "the held file made a real rename fail");
+        Check(other_failures.empty(), "no other rename error: " + Joined(other_failures));
+        Check(ok, "the install waits for the handle: " + error);
+        Check(ReadFile(rig.layout.Executable()) == "new vector", "binary replaced");
+        Check(Logged(rig.log, "of retries: it was locked"), "the wait is logged: " + Joined(rig.log));
     }
 
     // --- Stop (a scripted service) ----------------------------------------------------------------
@@ -1460,6 +1643,10 @@ namespace
             { "vector_service_interrupted_swap_is_undone_before_looking_for_vector", InterruptedSwapIsUndoneBeforeLookingForVector },
             { "vector_service_stop_waits_out_pending_states", StopWaitsOutPendingStatesAndCannotAcceptControl },
             { "vector_service_stop_polls_a_process_it_cannot_open", StopPollsAProcessItCannotOpen },
+            { "vector_service_swap_waits_out_a_transient_lock", SwapWaitsOutATransientLock },
+            { "vector_service_swap_gives_up_on_a_lasting_lock", SwapGivesUpOnALastingLock },
+            { "vector_service_swap_does_not_retry_other_errors", SwapDoesNotRetryOtherErrors },
+            { "vector_service_swap_waits_for_a_real_handle", SwapWaitsForARealHandle },
             { "vector_state_refuses_a_root_owned_by_another_account", StateRefusesARootOwnedByAnotherAccount },
             { "vector_state_refuses_reparse_points_at_every_level", StateRefusesReparsePointsAtEveryLevel },
             { "vector_state_refuses_an_entry_owned_by_another_account", StateRefusesAnEntryOwnedByAnotherAccount },

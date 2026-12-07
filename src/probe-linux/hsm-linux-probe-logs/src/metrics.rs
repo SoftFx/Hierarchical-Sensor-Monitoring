@@ -17,7 +17,11 @@
 //! * every `vector_component_errors_total`, `vector_http_client_errors_total` (a request that got
 //!   no answer, retried) and `vector_http_client_responses_total` with a 4xx or 5xx `status` (a
 //!   request the store refused, retried) — the errors sensor;
-//! * every `vector_component_discarded_events_total` — the discarded events sensor;
+//! * every `vector_component_discarded_events_total` but the base file's own filter's
+//!   ([`METRIC_FILTER_ID`]) — the discarded events sensor. That filter drops every internal metric
+//!   outside [`SENT_SERIES`] (`intentional="true"`), about 165 a scrape: no log line is lost
+//!   there. Other intentional drops still count: a route without `reroute_unmatched` drops the
+//!   lines no class takes, and those are lost lines;
 //! * `vector_uptime_seconds` — a Vector that restarted.
 //!
 //! A counter that Vector has not incremented yet is not sent at all; it reads as 0. A reading is
@@ -41,6 +45,9 @@ pub const SENT_SERIES: &[&str] = &[
     "component_discarded_events_total",
     "uptime_seconds",
 ];
+/// The base file's filter that lets only [`SENT_SERIES`] through to the helper. What it drops is
+/// not counted as discarded events.
+pub const METRIC_FILTER_ID: &str = "hsm_metric_series";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VectorMetrics {
@@ -84,7 +91,12 @@ impl VectorMetrics {
                     self.errors_total += value;
                 }
             }
-            "vector_component_discarded_events_total" => self.discarded_events_total += value,
+            // The metric filter's drops are the series the helper does not read, not events.
+            "vector_component_discarded_events_total" => {
+                if label("component_id").as_deref() != Some(METRIC_FILTER_ID) {
+                    self.discarded_events_total += value;
+                }
+            }
             "vector_uptime_seconds" => {
                 self.uptime_seconds = Some(self.uptime_seconds.unwrap_or(0.0).max(value));
             }
@@ -359,6 +371,37 @@ mod tests {
         format!(r#"{{"name":"{name}","namespace":"vector","tags":{tags},"timestamp":"2026-12-05T07:30:28Z","kind":"absolute","{kind}":{{"value":{value}}}}}"#).into_bytes()
     }
 
+    /// The base file's metric filter drops every series the helper does not read; that is no lost
+    /// event (field test: 48 933 after 5 minutes, no line lost). Any other component's drop counts.
+    #[test]
+    fn the_metric_filters_drops_are_not_discarded_events() {
+        let discarded = |component: &str| {
+            let mut metrics = VectorMetrics::default();
+            metrics.add(
+                "vector_component_discarded_events_total",
+                |key| match key {
+                    "component_id" => Some(component.to_string()),
+                    "intentional" => Some("true".into()),
+                    _ => None,
+                },
+                165.0,
+            );
+            metrics.discarded_events_total
+        };
+        assert_eq!(METRIC_FILTER_ID, "hsm_metric_series");
+        assert_eq!(discarded(METRIC_FILTER_ID), 0.0);
+        assert_eq!(discarded("logs_class"), 165.0);
+        assert_eq!(discarded("app"), 165.0);
+        // The base file's filter is the one with that id.
+        let base: serde_json::Value = serde_json::from_str(&crate::apply::base_file_with(
+            std::path::Path::new("/d"),
+            std::path::Path::new("/s"),
+            serde_json::json!({"type": "blackhole", "inputs": [METRIC_FILTER_ID]}),
+        ))
+        .unwrap();
+        assert_eq!(base["transforms"][METRIC_FILTER_ID]["type"], "filter");
+    }
+
     /// The latest value of each series counts once, as Vector 0.63's json codec writes them.
     #[test]
     fn the_counters_the_helper_needs_are_summed() {
@@ -388,6 +431,20 @@ mod tests {
                 r#"{"component_id":"app"}"#,
                 "counter",
                 3.0,
+            ),
+            // A route's unmatched lines: dropped on purpose, and lost all the same.
+            (
+                "component_discarded_events_total",
+                r#"{"component_id":"logs_class","component_type":"route","intentional":"true"}"#,
+                "counter",
+                6.0,
+            ),
+            // The base file's metric filter dropping the series the helper does not read.
+            (
+                "component_discarded_events_total",
+                r#"{"component_id":"hsm_metric_series","component_type":"filter","intentional":"true"}"#,
+                "counter",
+                48933.0,
             ),
             ("uptime_seconds", r#"{"host":"h"}"#, "gauge", 42.5),
             ("other", r#"{}"#, "gauge", 7.0),
@@ -430,7 +487,7 @@ mod tests {
                 reloaded_total: 2.0,
                 reload_errors_total: 1.0,
                 errors_total: 15.0,
-                discarded_events_total: 3.0,
+                discarded_events_total: 9.0,
                 uptime_seconds: Some(42.5),
             }
         );

@@ -109,8 +109,21 @@ pub trait StateFs {
 
 /// The base file of every host: the data directory, the API off, the `file` secret backend over
 /// `secrets_file`, and Vector's internal metrics (the series the helper reads) into
-/// `metrics_sink`, the host's way to the helper (its input is `hsm_metric_series`).
+/// `metrics_sink`, the host's way to the helper (its input is the filter
+/// [`crate::metrics::METRIC_FILTER_ID`], whose drops are not counted as discarded events).
 pub fn base_file_with(data_dir: &Path, secrets_file: &Path, metrics_sink: Value) -> String {
+    let mut transforms = serde_json::Map::new();
+    transforms.insert(
+        crate::metrics::METRIC_FILTER_ID.into(),
+        json!({
+            "type": "filter",
+            "inputs": ["hsm_internal_metrics"],
+            "condition": format!(
+                "includes({}, .name)",
+                serde_json::to_string(crate::metrics::SENT_SERIES).unwrap_or_default()
+            )
+        }),
+    );
     let base = json!({
         "data_dir": data_dir,
         "api": {"enabled": false},
@@ -123,16 +136,7 @@ pub fn base_file_with(data_dir: &Path, secrets_file: &Path, metrics_sink: Value)
                 "scrape_interval_secs": crate::metrics::SCRAPE_INTERVAL_SECS
             }
         },
-        "transforms": {
-            "hsm_metric_series": {
-                "type": "filter",
-                "inputs": ["hsm_internal_metrics"],
-                "condition": format!(
-                    "includes({}, .name)",
-                    serde_json::to_string(crate::metrics::SENT_SERIES).unwrap_or_default()
-                )
-            }
-        },
+        "transforms": transforms,
         "sinks": {
             "hsm_metrics": metrics_sink
         }

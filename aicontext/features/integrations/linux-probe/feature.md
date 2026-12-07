@@ -530,7 +530,11 @@ Modules:
   is under a policy deletion root. The writer scan reads `fdinfo` flags first and `stat`s only
   writable descriptors, on a thread given up after 60 s (a stuck scan is a doubt, and no new scan
   starts while it hangs). The parent folder is opened with `openat2(O_PATH|O_DIRECTORY,
-  RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` beneath its deletion root, its
+  RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` beneath its deletion root (where
+  `openat2` is `ENOSYS`, the same open as a walk of `openat(O_PATH|O_DIRECTORY|O_NOFOLLOW)` one name
+  at a time with `.`/`..` refused: the helper's unit has `RestrictSUIDSGID=yes`, whose seccomp
+  filter cannot read `struct open_how` and so fails every `openat2` with `ENOSYS` — found in the
+  field test on Debian 13 / systemd 257, missed by CI, which never runs the helper in its unit), its
   `/proc/self/fd` path must equal the folder, and every later step is `fstatat`/`renameat2`/
   `unlinkat` on that descriptor (`folder`), so a folder swapped for a link meanwhile sends nothing
   elsewhere. The hidden name is written to the journal `/var/lib/hsm-vector/deleting.json`
@@ -574,7 +578,10 @@ Modules:
   one descriptor.
 - `status` — `/run/hsm-linux-probe-logs/status.json` every 30 s: Vector running (active + metrics
   answer), errors (component errors + `vector_http_client_errors_total` + responses ≥ 400; retries
-  are not component errors), discarded events, lag (bytes of complete unread lines, age of the oldest
+  are not component errors), discarded events (every `component_discarded_events_total` but that
+  of the base file's metric filter `hsm_metric_series`, `metrics::METRIC_FILTER_ID`, which drops
+  every internal metric the helper does not read — about 10 000 a minute on a field host, no line
+  lost; a class route's unmatched lines, dropped on purpose too, still count), lag (bytes of complete unread lines, age of the oldest
   since it was first seen behind), configuration version/complete/problem, per-source state.
 - Probe side: `probe_only/product_logs.rs`, on with the top-level `productLogs.enabled`; posts every
   60 s `<module>/Product logs/Vector running` (Bool, TTL 5 min), `Undelivered bytes` (Int, saturates

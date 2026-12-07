@@ -213,6 +213,10 @@ if(HSM_AGENT_BUILD_TESTS)
                 vector_service_interrupted_swap_is_undone_before_looking_for_vector
                 vector_service_stop_waits_out_pending_states
                 vector_service_stop_polls_a_process_it_cannot_open
+                vector_service_swap_waits_out_a_transient_lock
+                vector_service_swap_gives_up_on_a_lasting_lock
+                vector_service_swap_does_not_retry_other_errors
+                vector_service_swap_waits_for_a_real_handle
                 vector_state_refuses_a_root_owned_by_another_account
                 vector_state_refuses_reparse_points_at_every_level
                 vector_state_refuses_an_entry_owned_by_another_account

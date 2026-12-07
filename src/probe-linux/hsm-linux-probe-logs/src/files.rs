@@ -10,7 +10,8 @@
 //! surveyed only where Vector's unit sees it too: under a read root of the policy, reached without
 //! any link, as Vector's view binds only those folders and follows no link in them
 //! (`crate::view`). Its folder is opened beneath the root with `openat2(RESOLVE_BENEATH |
-//! RESOLVE_NO_SYMLINKS)` ([`Folder`]), the file in it without following a link and without
+//! RESOLVE_NO_SYMLINKS)`, or the equivalent walk where `openat2` is blocked ([`Folder`]), the
+//! file in it without following a link and without
 //! blocking (a FIFO swapped in is not waited on); the open file must be a regular file with the
 //! device and inode the name had, and its fingerprint and unread complete lines are read from that
 //! open file only.

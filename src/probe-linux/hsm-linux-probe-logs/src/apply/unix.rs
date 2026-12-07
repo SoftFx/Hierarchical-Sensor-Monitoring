@@ -109,7 +109,7 @@ pub fn base_file(layout: &Layout, secrets_file: &Path) -> String {
         // queued, while the helper does not listen.
         json!({
             "type": "socket",
-            "inputs": ["hsm_metric_series"],
+            "inputs": [crate::metrics::METRIC_FILTER_ID],
             "mode": "unix",
             "path": layout.metrics_socket(),
             "encoding": {"codec": "json"},

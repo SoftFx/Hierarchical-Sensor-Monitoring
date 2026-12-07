@@ -112,6 +112,8 @@ ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
 RestrictNamespaces=yes
+# Its seccomp filter fails every openat2 with ENOSYS (it cannot read struct open_how): the
+# helper then opens deletion folders by a walk of openat(O_NOFOLLOW) instead (folder.rs).
 RestrictSUIDSGID=yes
 RestrictRealtime=yes
 LockPersonality=yes
