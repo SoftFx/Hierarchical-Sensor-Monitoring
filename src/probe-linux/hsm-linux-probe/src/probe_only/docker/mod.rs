@@ -696,7 +696,8 @@ impl<'c, E: EngineApi> DockerSource<'c, E> {
                     {
                         logger.info(format!(
                             "docker: container '{}' ({}): the inspect names no log driver \
-                             (HostConfig.LogConfig.Type); its log size limit is not checked",
+                             (HostConfig.LogConfig.Type); its log size limit is unknown, so the \
+                             log size limit sensor keeps what it knew or is not posted",
                             container.name(),
                             short_id(&container.id)
                         ));
@@ -1980,10 +1981,10 @@ pub(crate) mod tests {
         collector.stop().expect("stop");
     }
 
-    /// The demo inspects were captured trimmed of `LogConfig`: no container is counted (nothing is
-    /// invented), the sensor still registers and reports 0.
+    /// The demo inspects were captured trimmed of `LogConfig`: the limits are unknown, so the
+    /// sensor registers but posts nothing (neither a count nor an Ok 0 is invented).
     #[test]
-    fn inspects_without_a_log_config_count_no_container() {
+    fn inspects_without_a_log_config_post_nothing() {
         let collector = test_collector();
         collector.start().expect("start");
         let mut source = demo_source(
@@ -1993,7 +1994,8 @@ pub(crate) mod tests {
             None,
         );
         source.poll(&quiet(), &|| false).expect("poll");
-        assert_eq!(source.log_limit.last_posted().unwrap().value(), 0);
+        assert!(registered(&collector).iter().any(|p| p == LOG_LIMIT_PATH));
+        assert_eq!(source.log_limit.last_posted(), None);
         collector.stop().expect("stop");
     }
 

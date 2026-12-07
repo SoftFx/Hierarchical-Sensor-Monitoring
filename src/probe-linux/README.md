@@ -363,10 +363,10 @@ in `daemon/create.go`), so the inspect shows what the container really runs with
 added later reaches only containers created after the Docker restart: an older container stays
 listed until it is recreated. Edges: excluded services, unlabelled containers under `composeOnly`,
 one-offs and completed jobs are not counted (exited containers of a monitored service are: their
-next start writes the same file); a container whose inspect fails keeps the limit last read for it,
-and one never read leaves the value unposted that poll (the failed inspect is logged once); an
-inspect without `LogConfig.Type` (the daemon always fills it) is not counted and is logged once
-per container. The set is kept in memory only. **No log size sensor:** the file is under
+next start writes the same file); a container whose inspect fails, or answers without
+`LogConfig.Type` (the daemon always fills it), keeps the limit last read for it, and one never read
+leaves the value unposted that poll — no Ok 0 for an unknown (either is logged once per
+container). The set is kept in memory only. **No log size sensor:** the file is under
 `/var/lib/docker/containers/<id>/` (`root:root 0710` all the way down, the file `0640 root:root`;
 seen on Docker Engine 29.8), which the probe (user `hsm-probe`, group `docker`, no
 capability) cannot read, and the Engine API reports no log size (`?size=true` is the container

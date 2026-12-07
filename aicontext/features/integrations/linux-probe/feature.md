@@ -133,9 +133,9 @@ The probe registers **two separately pinned sets**:
    server maps Warning to Error, so HSM shows it red), the comment naming them
    `<container> (<project>/<service>)` (sorted, at most 20, then `and N more`); **Ok**, 0, no
    comment when every container has a limit. No alert, no TTL. A failed post is posted again at the
-   next poll. A container whose inspect fails keeps its last known limit; one never read leaves that
-   poll unposted (no set that may miss it); an inspect without `LogConfig.Type` is not counted,
-   logged once. No log size sensor: `/var/lib/docker` is root-only and the probe holds no
+   next poll. A container whose inspect fails, or answers without `LogConfig.Type` (logged once),
+   keeps its last known limit; one never read leaves that poll unposted (no set that may miss it,
+   no Ok 0 for an unknown). No log size sensor: `/var/lib/docker` is root-only and the probe holds no
    capability, and the Engine API reports no log size.
 4. **Top CPU processes** (#1479, part of the probe-only set; `probe_only/top_cpu/`) —
    `.computer/Top CPU processes/<name>`, the Windows agents' sensor family, **wire-identical** to
@@ -878,8 +878,9 @@ Linux is the only supported target. The initiative is
   container id, interval outside ½…3× the period), a failed or timed-out inspect/stats call, or an
   unreachable daemon posts nothing — never 0, `false` or a stale state — and is logged once per
   condition; one wedged container never blanks the other services. `Containers without log size
-  limit` is not posted while a container whose limit was never read fails its inspect, so a
-  container is never dropped from the list for lack of an answer.
+  limit` is not posted while a container whose limit was never read fails its inspect or names no
+  log driver, so a container is never dropped from the list, or counted as limited, for lack of an
+  answer.
 - **Docker identity is the Compose `(project, service)`,** not the container: nodes survive
   recreate (and restarts: each node is remembered and re-adopted), a restart count never goes
   down, an OOM latch survives recreate, and `docker compose run` one-offs are not replicas. State

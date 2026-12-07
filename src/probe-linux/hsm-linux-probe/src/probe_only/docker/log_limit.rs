@@ -47,7 +47,8 @@ pub enum LogLimit {
     /// A driver that rotates (`local`, `json-file` with `max-size`) or writes no host file.
     Bounded,
     /// The inspect carries no `LogConfig.Type`. The daemon always fills it in at create, so this is
-    /// an unexpected answer: not counted as unlimited (nothing is invented), logged once.
+    /// an unexpected answer, logged once, and treated like a failed inspect: the container keeps
+    /// the limit last read for it, and one never read leaves the poll unposted.
     #[default]
     NotReported,
 }
@@ -126,8 +127,8 @@ impl Reading {
 /// a limit changed since the last successful post (the first poll after start always posts).
 #[derive(Debug, Default)]
 pub struct LogLimitWatch {
-    /// Container id → whether its log is unlimited, from its last successful inspect: a container
-    /// whose inspect fails keeps what it was.
+    /// Container id → whether its log is unlimited, from its last inspect that named a log driver:
+    /// a container whose inspect fails or names none keeps what it was.
     known: HashMap<String, bool>,
     /// What was last posted successfully.
     posted: Option<Reading>,
@@ -135,19 +136,20 @@ pub struct LogLimitWatch {
 
 impl LogLimitWatch {
     /// The reading to post after this poll, or `None` when it is the one already posted, or when a
-    /// container whose limit was never read failed its inspect (the set is not known: nothing is
-    /// posted rather than a set that may miss it; the failed inspect is logged by the caller).
+    /// container whose limit was never read failed its inspect or reported no log driver (the set
+    /// is not known: nothing is posted rather than a set that may miss it; the caller logs why).
     pub fn observe(&mut self, seen: &[Seen]) -> Option<Reading> {
         let mut unlimited = BTreeSet::new();
         let mut complete = true;
         for container in seen {
             let is_unlimited = match container.limit {
-                Some(limit) => {
+                Some(limit @ (LogLimit::Unbounded | LogLimit::Bounded)) => {
                     let is_unlimited = limit == LogLimit::Unbounded;
                     self.known.insert(container.id.clone(), is_unlimited);
                     is_unlimited
                 }
-                None => match self.known.get(&container.id) {
+                // No answer, or one without a log driver: unknown, like a failed inspect.
+                Some(LogLimit::NotReported) | None => match self.known.get(&container.id) {
                     Some(&is_unlimited) => is_unlimited,
                     None => {
                         complete = false;
@@ -431,15 +433,47 @@ mod tests {
     }
 
     #[test]
-    fn a_container_without_a_log_config_is_not_counted() {
+    fn an_inspect_without_a_log_config_keeps_the_known_limit() {
         let mut watch = LogLimitWatch::default();
+        post(
+            &mut watch,
+            &[seen("a", "web-1 (app/web)", Some(LogLimit::Unbounded))],
+        )
+        .unwrap();
+        // The next inspect reports no LogConfig: still unlimited, nothing changed, no Ok 0.
+        assert_eq!(
+            post(
+                &mut watch,
+                &[seen("a", "web-1 (app/web)", Some(LogLimit::NotReported))]
+            ),
+            None
+        );
+        // And it stays known as unlimited: a later removal is a change to 0.
+        let reading = post(&mut watch, &[]).expect("the removal is a change");
+        assert_eq!(reading.value(), 0);
+    }
+
+    #[test]
+    fn a_new_container_without_a_log_config_posts_nothing() {
+        let mut watch = LogLimitWatch::default();
+        // Not counted as safe: the set is not known, so nothing is posted.
+        assert_eq!(
+            watch.observe(&[
+                seen("a", "web-1 (app/web)", Some(LogLimit::Unbounded)),
+                seen("n", "new-1 (app/new)", Some(LogLimit::NotReported)),
+            ]),
+            None
+        );
+        // Once its log config is reported the set is posted.
         let reading = post(
             &mut watch,
-            &[seen("a", "web-1 (app/web)", Some(LogLimit::NotReported))],
+            &[
+                seen("a", "web-1 (app/web)", Some(LogLimit::Unbounded)),
+                seen("n", "new-1 (app/new)", Some(LogLimit::Bounded)),
+            ],
         )
-        .expect("posted");
-        assert_eq!(reading.value(), 0);
-        assert_eq!(reading.status(), SensorStatus::Ok);
+        .expect("known now");
+        assert_eq!(reading.value(), 1);
     }
 
     #[test]
