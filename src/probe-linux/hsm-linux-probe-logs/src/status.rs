@@ -22,10 +22,16 @@ pub enum SourceState {
     Ok,
     /// Some of its files start with the same line: Vector reads only one of them.
     RepeatedFirstLine,
-    /// Applied, but its configuration does not let the agent delete its files.
+    /// Applied, but the agent cannot tell its delivered files (its configuration; on Windows a
+    /// name reached through a link), so they go only after their retention as undelivered ones;
+    /// or it cannot delete them at all (no retention from the server, no POSIX delete).
     DeletionOff,
-    /// A file holds a line longer than `max_line_bytes`: it stays until an administrator acts.
+    /// A file holds a line longer than `max_line_bytes`: Vector discarded that line, so the file
+    /// is not delivered and stays for its retention (then it is deleted undelivered).
     LineTooLong,
+    /// The last deletion pass deleted an undelivered file of this source after its retention
+    /// (the delivery-bound retention, case 3); the detail says which and why.
+    UndeliveredDeleted,
     /// The server's configuration for it was refused; the last good one (if any) runs.
     NotApplied,
     /// The helper could not look at its files.
@@ -39,6 +45,7 @@ impl SourceState {
             SourceState::RepeatedFirstLine => "repeated first line",
             SourceState::DeletionOff => "deletion off",
             SourceState::LineTooLong => "line too long",
+            SourceState::UndeliveredDeleted => "undelivered deleted",
             SourceState::NotApplied => "not applied",
             SourceState::Error => "error",
         }
@@ -86,6 +93,13 @@ pub struct LagStatus {
     pub undelivered_bytes: u64,
     /// How long the oldest of them has waited, as far as the helper has seen (0: none).
     pub oldest_undelivered_secs: u64,
+    /// The survey could not see every followed file (a folder it could not open, Vector's
+    /// checkpoints it could not read): the first thing it could not see, and how many more. The
+    /// two numbers above then count only the files it saw, and the agents post them as Error with
+    /// this in the comment (rule 8: a pass that could not look never reads as "nothing waits").
+    /// `None`: the survey saw everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,8 +115,20 @@ pub struct Status {
     pub configuration: Option<ConfigurationStatus>,
     pub lag: LagStatus,
     pub sources: BTreeMap<String, SourceStatus>,
-    /// Files deleted since the helper started.
+    /// Files deleted since the helper started, delivered or not.
     pub deleted_total: u64,
+    /// Of them, undelivered files deleted after their retention (the delivery-bound retention,
+    /// case 3), since the helper started.
+    #[serde(default)]
+    pub undelivered_deleted_total: u64,
+    /// The last of them ([`crate::rule::ExpiredFile::describe`]): the comment of
+    /// `Undelivered files deleted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_undelivered_deleted: Option<String>,
+    /// The undelivered files this pass deleted, one line each, for the agent's log (the Linux
+    /// helper also writes them to its journal). Empty in a pass that deleted none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undelivered_deleted: Vec<String>,
     /// Why the host configuration the probe handed over is not taken this pass: it could not be
     /// read or was refused as a whole, or the local policy is not good (then nothing is applied).
     /// `None` when it was read, or there is none yet. The probe shows it in `Configuration`.

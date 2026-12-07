@@ -26,10 +26,10 @@
 #      over and applied it (applied.json, the config files), HsmVector automatic and running.
 #   4. Files under HSM\logs\smoke-app\main\: every line delivered to the store (application and log
 #      from the path, the golden's product, the tenant and login); Vector's read position reached
-#      each file's size (checkpoints.json); a delivered file older than the retention deleted by the
-#      agent with POSIX semantics (its name gone while this script still holds a read handle that
-#      shares delete); a file with an open writer kept, and deleted once the writer closes; a file
-#      within its retention kept.
+#      each file's size (checkpoints.json); a delivered file older than the quiet period (the
+#      policy's minRetentionSecs) deleted by the agent with POSIX semantics (its name gone while this
+#      script still holds a read handle that shares delete); a file with an open writer kept, and
+#      deleted once the writer closes; a delivered file within the quiet period kept.
 #   5. The Product logs sensors posted: Configuration "<version> applied", Vector running true,
 #      Sources/src-root ok, and the other paths of the shared table.
 #   6. A second version with the Event Log source (Application, System): fetched, applied with
@@ -465,8 +465,8 @@ try {
     $writer.Dispose(); $writer = $null
     Wait-Until 'held.log deleted once its writer closed' $deletionWait { -not (Test-Path -LiteralPath $held) } | Out-Null
     Ok 'held.log deleted after its writer closed'
-    if (-not (Test-Path -LiteralPath $fresh)) { throw "fresh.log, within its retention, was deleted" }
-    Ok 'fresh.log (within its retention) kept'
+    if (-not (Test-Path -LiteralPath $fresh)) { throw "fresh.log, delivered but within the quiet period (minRetentionSecs), was deleted" }
+    Ok 'fresh.log (delivered, within the quiet period) kept'
 
     # --- 5. the Product logs sensors -----------------------------------------------------------------
     Step 'the Product logs sensors'
@@ -477,7 +477,7 @@ try {
         ($values | Where-Object { $_.Path -match 'Product logs/Sources/src-root$' -and $_.Value -eq 'ok' })
     } | Out-Null
     $values = Read-Jsonl 'sensors.jsonl'
-    foreach ($name in 'Vector running', 'Undelivered bytes', 'Oldest undelivered', 'Errors', 'Discarded events', 'Configuration') {
+    foreach ($name in 'Vector running', 'Undelivered bytes', 'Oldest undelivered', 'Errors', 'Discarded events', 'Undelivered files deleted', 'Configuration') {
         if (-not ($values | Where-Object { $_.Path -match "Product logs/$name$" })) { throw "the sensor Product logs/$name was never posted" }
     }
     $paths = @($values | ForEach-Object { $_.Path -replace '^.*?(Product logs/)', '$1' } | Sort-Object -Unique)

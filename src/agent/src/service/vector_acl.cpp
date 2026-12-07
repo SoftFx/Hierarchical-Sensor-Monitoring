@@ -169,7 +169,8 @@ namespace hsm::agent::vector
         policy["sinkHosts"] = nlohmann::json::array();
         policy["readRoots"] = nlohmann::json::array({ root });
         policy["deletionRoots"] = nlohmann::json::array({ root });
-        policy["minRetentionSecs"] = 86400;
+        policy["minRetentionSecs"] = 3600;
+        policy["deleteUndelivered"] = true;
         policy["eventLogChannels"] = nlohmann::json::array();
         return policy.dump(2) + "\n";
     }

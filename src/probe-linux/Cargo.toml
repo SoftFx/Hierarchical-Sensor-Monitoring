@@ -3,7 +3,7 @@ resolver = "2"
 members = ["hsm-collector-sys", "hsm-collector", "hsm-linux-probe", "hsm-linux-probe-io", "hsm-linux-probe-logs", "hsm-agent-logs-ffi"]
 
 [workspace.package]
-version = "0.17.0"
+version = "0.18.0"
 edition = "2021"
 # Verified against 1.83 (the floor) and current stable; the lockfile format needs >= 1.78.
 rust-version = "1.83"
@@ -11,11 +11,11 @@ license = "MIT"
 repository = "https://github.com/SoftFx/Hierarchical-Sensor-Monitoring"
 
 [workspace.dependencies]
-hsm-collector-sys = { path = "hsm-collector-sys", version = "0.17.0" }
-hsm-collector = { path = "hsm-collector", version = "0.17.0" }
-hsm-linux-probe-io = { path = "hsm-linux-probe-io", version = "0.17.0" }
+hsm-collector-sys = { path = "hsm-collector-sys", version = "0.18.0" }
+hsm-collector = { path = "hsm-collector", version = "0.18.0" }
+hsm-linux-probe-io = { path = "hsm-linux-probe-io", version = "0.18.0" }
 # The probe reads the log helper's status only: without the helper's own dependencies.
-hsm-linux-probe-logs = { path = "hsm-linux-probe-logs", version = "0.17.0", default-features = false }
+hsm-linux-probe-logs = { path = "hsm-linux-probe-logs", version = "0.18.0", default-features = false }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

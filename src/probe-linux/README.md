@@ -996,8 +996,8 @@ few processes above 1 MiB/s — plus at most `2 × count` per day.
 From 0.15.0 the package carries [Vector](https://vector.dev), which reads the host's log files,
 journal and container output and sends them to the product's log store (epic #2034,
 [ADR-0026](../../docs/decisions/0026-product-logs-vector-and-victorialogs-set-up-by-hsm.md)). From
-0.16.0 the root helper `hsm-linux-probe-logs` configures, runs and watches it and deletes delivered
-files (below); what the server sends and how the probe hands it over is the next part of #2040, so
+0.16.0 the root helper `hsm-linux-probe-logs` configures, runs and watches it and deletes log
+files by the delivery-bound retention (below); what the server sends and how the probe hands it over is the next part of #2040, so
 nothing runs on its own yet:
 
 - **The pinned release, unmodified.** `src/vector/vector.pin` names the version and the SHA-256 of
@@ -1062,14 +1062,18 @@ defence is its input.
 
   ```json
   { "sinkHosts": [], "readRoots": ["/var/log/hsm"], "deletionRoots": ["/var/log/hsm"],
-    "minRetentionSecs": 86400, "journaldUnits": [], "containers": [] }
+    "minRetentionSecs": 3600, "deleteUndelivered": true, "journaldUnits": [], "containers": [] }
   ```
 
   `sinkHosts` are the only hosts a sink may post to (none by default: nothing is shipped until the
   log store is named); `readRoots` the folders a `file` source may read under, and the only log
-  folders Vector's unit sees; `deletionRoots` the folders delivered files may be deleted under
+  folders Vector's unit sees; `deletionRoots` the folders log files may be deleted under
   (outside `/var/log/hsm` only when the source also says `deleteOutsideRoot`); `minRetentionSecs`
-  the shortest retention of any source; `journaldUnits` the journal units a `journald` source may
+  the quiet period of the delivery-bound retention (below): how long a delivered file must stay
+  unchanged before it goes, and the shortest retention of any source (a shorter one is raised to
+  it; since 0.18.0, before which it meant only the latter and a policy seeded then says 86400);
+  `deleteUndelivered` whether a file that was never delivered is deleted after its retention
+  (default `true`; `false` keeps such files on this host for good); `journaldUnits` the journal units a `journald` source may
   read (glob patterns such as `app-*.service`; none by default); `containers` the container name
   prefixes a `docker_logs` source may read (none by default, so container logs are refused). A
   policy that is not a root-owned regular file writable by root only, or does not parse, stops the
@@ -1115,14 +1119,20 @@ defence is its input.
   `TimeoutStopSec=75s` ends it); a Vector that does not come back puts the last good configuration back and restarts
   again. `applied.json` records the version and files in effect. An incomplete apply is retried
   every 5 minutes.
-- **Deletion** (every 5 minutes; ADR-0026 points 11–13): a file is deleted only if Vector's read
-  position for its fingerprint exists in exactly one source and equals its size, no other file has
-  that fingerprint, it was last changed longer ago than the source's retention, no process holds it
+- **Deletion** (every 5 minutes; ADR-0026 points 11–13) follows the **delivery-bound retention**
+  (ADR-0026 point 12, amendment 2026-12-07; since 0.18.0): a file on the host exists only to be
+  delivered. A delivered file is deleted once Vector's read position for its fingerprint exists in
+  exactly one source and equals its size, no other file has that fingerprint, and it was last
+  changed longer ago than the quiet period (`minRetentionSecs`). A file that is not delivered (the
+  store has not acknowledged all of it, its fingerprint is shared or missing, it is gzip, or it holds
+  a line Vector discards) is kept for its source's retention and then deleted too, unless the
+  policy says `deleteUndelivered: false`; the helper writes the source, file, size, age, retention
+  and why to its journal (`journalctl -u hsm-linux-probe-logs`), counts it in `…/Undelivered files
+  deleted` and shows its source as `undelivered deleted`. Either way no process holds it
   open for writing (`/proc/*/fd` matched by device and inode, counted only when `fdinfo` shows
   `O_WRONLY`/`O_RDWR`), the source's sink is the acknowledged files sink (http, acknowledgements on,
   memory buffer that blocks, `retry_strategy: all`; the source reads from the beginning, keeps its
-  checkpoints, no `remove_after_secs`, `\n` lines), and no line reaches the source's
-  `max_line_bytes`, and it is under a deletion folder of the policy. It opens the file's folder
+  checkpoints, no `remove_after_secs`, `\n` lines), and it is under a deletion folder of the policy. It opens the file's folder
   beneath that deletion folder with `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` and works on that
   folder descriptor only, so a folder swapped for a link meanwhile changes nothing. Where `openat2`
   is `ENOSYS` — always so in the helper's unit, as systemd's `RestrictSUIDSGID=yes` filter blocks
@@ -1144,9 +1154,11 @@ defence is its input.
   hidden, the source shows `error` and the status names the file, and every pass tries again. A
   journal that cannot be read stops deletion until it can be. Outside `/var/log/hsm` nothing is
   deleted unless the source says so and the policy allows the folder.
-  Symlinks, hard-linked files, gzip files, a source whose settings the agent does not recognise,
+  A source whose settings the agent does not recognise counts none of its files as delivered (they
+  go only after their retention). Symlinks, hard-linked files
   and any doubt in the survey (an unreadable folder, a `/proc` scan error, an unreadable checkpoint)
-  keep every file concerned. The survey follows no link, as Vector does not: it opens a matched
+  keep every file concerned, delivered or not; a survey doubt also makes `…/Undelivered bytes` and
+  `…/Oldest undelivered` Error (`survey incomplete`), as they count only what the survey saw. The survey follows no link, as Vector does not: it opens a matched
   name's folder beneath a read folder of the policy with `RESOLVE_NO_SYMLINKS`, takes the name only
   when it is a regular file there, opens it without following a link or blocking (a FIFO swapped in
   is never waited on), and reads only the regular file it looked at.
@@ -1164,12 +1176,13 @@ defence is its input.
 | Sensor | Type | Meaning |
 |---|---|---|
 | `<module>/Product logs/Vector running` | Bool, TTL 5 min | `hsm-vector.service` is active and its metrics answer |
-| `…/Undelivered bytes` | Int, bytes | complete lines Vector has not had acknowledged (its read position moves on the store's 2xx only); saturates at 2 GiB |
-| `…/Oldest undelivered` | Int, seconds | how long the oldest of them has waited; alert above 3600 s, hourly |
+| `…/Undelivered bytes` | Int, bytes | complete lines Vector has not had acknowledged (its read position moves on the store's 2xx only); saturates at 2 GiB; Error with `survey incomplete, counts only the files it could see: …` while the survey cannot see every file |
+| `…/Oldest undelivered` | Int, seconds | how long the oldest of them has waited; alert above 3600 s, hourly; Error like `Undelivered bytes` |
 | `…/Errors` | Int, per minute | component errors and failed or refused requests (each retry counts) |
 | `…/Discarded events` | Int, per minute | events Vector discarded (a class route's unmatched lines included), except the internal metrics the base file's own filter `hsm_metric_series` drops |
+| `…/Undelivered files deleted` | Int, per minute | files deleted without being delivered, after their retention (0.18.0); Error with the last file, its size, age and why in the comment when above 0; alert above 0, hourly |
 | `…/Configuration` | String | `<version> applied`, or Error with what was not applied: not fetched (and what is in effect), not taken by the helper, or refused in part |
-| `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `not applied`, `error`; the file or reason in the comment |
+| `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted` (until the next deletion pass), `not applied`, `error`; the file or reason in the comment |
 
 A missing or stale status (older than 90 s) posts nothing, so `Vector running` turns to Timeout.
 

@@ -261,12 +261,24 @@ fn status_text(status: SensorStatus) -> &'static str {
 pub fn readings_json(readings: &Readings) -> Value {
     let mut values = vec![
         json!({"path": sensors::path(sensors::RUNNING), "type": "bool",
-               "value": readings.running, "status": "ok"}),
-        json!({"path": sensors::path(sensors::UNDELIVERED_BYTES), "type": "int",
-               "value": readings.undelivered_bytes, "status": "ok"}),
-        json!({"path": sensors::path(sensors::OLDEST_UNDELIVERED), "type": "int",
-               "value": readings.oldest_undelivered_secs, "status": "ok"}),
+                                 "value": readings.running, "status": "ok"}),
     ];
+    // A survey that could not see every file: both lag sensors are Error with why.
+    for (name, lag) in [
+        (sensors::UNDELIVERED_BYTES, readings.undelivered_bytes),
+        (
+            sensors::OLDEST_UNDELIVERED,
+            readings.oldest_undelivered_secs,
+        ),
+    ] {
+        let mut value = json!({"path": sensors::path(name), "type": "int", "value": lag,
+                               "status": "ok"});
+        if let Some(why) = &readings.lag_incomplete {
+            value["status"] = json!("error");
+            value["comment"] = json!(why);
+        }
+        values.push(value);
+    }
     if let Some(errors) = readings.errors {
         values.push(
             json!({"path": sensors::path(sensors::ERRORS), "type": "int",
@@ -278,6 +290,15 @@ pub fn readings_json(readings: &Readings) -> Value {
             json!({"path": sensors::path(sensors::DISCARDED_EVENTS), "type": "int",
                            "value": discarded, "status": "ok"}),
         );
+    }
+    if let Some(counted) = &readings.undelivered_deleted {
+        let mut value = json!({"path": sensors::path(sensors::UNDELIVERED_FILES_DELETED),
+                               "type": "int", "value": counted.value,
+                               "status": status_text(counted.status)});
+        if let Some(comment) = &counted.comment {
+            value["comment"] = json!(comment);
+        }
+        values.push(value);
     }
     if let Some((text, status)) = &readings.configuration {
         values.push(
@@ -629,8 +650,11 @@ mod tests {
         let mut status = Status::new(10, 20);
         status.vector.running = true;
         status.vector.errors_total = 7;
+        status.undelivered_deleted_total = 2;
+        status.last_undelivered_deleted = Some("deleted undelivered C:\\x.log".into());
         let mut previous = status.clone();
         previous.vector.errors_total = 4;
+        previous.undelivered_deleted_total = 1;
         let status_json = CString::new(status.render()).unwrap();
         let previous_json = CString::new(previous.render()).unwrap();
         let delivery = CString::new(
@@ -657,12 +681,54 @@ mod tests {
         };
         assert_eq!(by_path(sensors::RUNNING).unwrap()["value"], true);
         assert_eq!(by_path(sensors::ERRORS).unwrap()["value"], 3);
+        let deleted = by_path(sensors::UNDELIVERED_FILES_DELETED).unwrap();
+        assert_eq!(
+            (&deleted["value"], &deleted["status"], &deleted["comment"]),
+            (
+                &json!(1),
+                &json!("error"),
+                &json!("deleted undelivered C:\\x.log")
+            )
+        );
         let configuration = by_path(sensors::CONFIGURATION).unwrap();
         assert_eq!(configuration["status"], "error");
         assert_eq!(
             configuration["value"],
             "rules-8 not fully applied: the server refused: 403; nothing is in effect"
         );
+        // Both lag sensors are Ok without a comment while the survey sees every file, and
+        // Error with why when it does not.
+        for name in [sensors::UNDELIVERED_BYTES, sensors::OLDEST_UNDELIVERED] {
+            let lag = by_path(name).unwrap();
+            assert_eq!(lag["status"], "ok", "{name}");
+            assert!(lag.get("comment").is_none(), "{name}");
+        }
+        let mut blind = status.clone();
+        blind.lag.incomplete = Some("C:\\logs\\app: access denied".into());
+        let blind_json = CString::new(blind.render()).unwrap();
+        let values = take(unsafe {
+            hsm_logs_readings(
+                blind_json.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut error,
+            )
+        });
+        let values: Value = serde_json::from_str(&values).unwrap();
+        for name in [sensors::UNDELIVERED_BYTES, sensors::OLDEST_UNDELIVERED] {
+            let lag = values
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|value| value["path"] == sensors::path(name))
+                .unwrap();
+            assert_eq!(lag["status"], "error", "{name}");
+            assert_eq!(
+                lag["comment"],
+                "survey incomplete, counts only the files it could see: C:\\logs\\app: access denied",
+                "{name}"
+            );
+        }
         // The first status has no counters yet.
         let values = take(unsafe {
             hsm_logs_readings(

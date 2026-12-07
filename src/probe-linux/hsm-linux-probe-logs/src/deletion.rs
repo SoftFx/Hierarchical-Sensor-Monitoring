@@ -1,15 +1,21 @@
-//! The deletion rule (ADR-0026 points 11 and 12): the agent deletes a log file, Vector never does,
-//! and only when every condition holds:
+//! The deletion rule on Linux (ADR-0026 points 11 and 12, amended 2026-12-07): the agent deletes
+//! a log file, Vector never does, by the delivery-bound retention ([`crate::rule`]). A delivered
+//! file goes when every condition holds:
 //!
 //! 1. Vector's read position for the file's fingerprint exists in exactly one source, the file's
 //!    own, and equals the file's size;
 //! 2. no other file the sources follow has the same fingerprint;
-//! 3. the file was last modified (mtime, not ctime) longer ago than the source's retention (and
-//!    the policy's minimum);
+//! 3. the file was last modified (mtime, not ctime) longer ago than the quiet period (the
+//!    policy's `minRetentionSecs`);
 //! 4. no process holds the file open for writing ([`crate::writers`]);
 //! 5. every sink the source reaches is the files sink of point 7, written by the agent
 //!    ([`crate::topology`]);
 //! 6. no line of the file is as long as the source's `max_line_bytes`.
+//!
+//! A file that is not delivered (1, 2, 5 or 6 fails) goes once it has not changed for longer than
+//! its source's retention, unless the policy says `deleteUndelivered: false`; it is reported in
+//! [`PassReport::expired`] with why it was not delivered. Condition 4 and everything below hold
+//! for both.
 //!
 //! Only under a deletion root of the host's policy (`crate::policy`, default `/var/log/hsm`), and
 //! outside `/var/log/hsm` only when the source also says `deleteOutsideRoot`.
@@ -60,7 +66,7 @@ pub use crate::policy::CONVENTIONAL_ROOT;
 /// The journal of hidden names, in the helper's state folder.
 pub const JOURNAL_FILE: &str = "deleting.json";
 
-pub use crate::rule::{Kept, PassReport};
+pub use crate::rule::{ExpiredFile, Kept, PassReport, Verdict};
 
 /// How many free names [`readable_names`] offers for a file whose name is taken.
 const PUT_BACK_NAMES: u32 = 99;
@@ -164,8 +170,8 @@ impl Journal {
 
 /// The deletion rule over one survey.
 pub struct Deleter {
-    /// The host's policy: deletion roots and the minimum retention. The helper replaces it every
-    /// pass.
+    /// The host's policy: deletion roots, the quiet period and `deleteUndelivered`. The helper
+    /// replaces it every pass.
     pub policy: Policy,
     /// [`CONVENTIONAL_ROOT`]; tests point it elsewhere.
     pub conventional_root: PathBuf,
@@ -209,6 +215,8 @@ type ScanKey = (FileId, u64, SystemTime, (i64, i64), u64);
 
 struct Candidate<'s> {
     file: &'s SurveyedFile,
+    /// Why it may go: delivered, or undelivered past its retention.
+    verdict: Verdict,
     folder: Folder,
     name: String,
     hidden: String,
@@ -467,8 +475,9 @@ impl Deleter {
             .collect();
         let patterns = hidden_name_guards(sources);
 
-        // Conditions 1, 2, 3, 5 and 6, and the link and root rules, file by file.
-        let mut checked = Vec::new();
+        // Conditions 1, 2, 3, 5 and 6 (or the retention of an undelivered file), and the link and
+        // root rules, file by file.
+        let mut checked: Vec<(&SurveyedFile, Verdict)> = Vec::new();
         for file in &survey.files {
             let verdict = match (
                 by_id.get(file.source.as_str()),
@@ -478,7 +487,7 @@ impl Deleter {
                 _ => Err(Kept::NoPolicy),
             };
             match verdict {
-                Ok(()) => checked.push(file),
+                Ok(verdict) => checked.push((file, verdict)),
                 Err(kept) => report
                     .kept
                     .push((file.source.clone(), file.path.clone(), kept)),
@@ -494,19 +503,20 @@ impl Deleter {
                 Ok(scan) => scan,
                 Err(error) => {
                     report.doubts.push(format!("writer scan: {error}"));
-                    keep_all(report, &checked, Kept::Error { message: error });
+                    let files: Vec<&SurveyedFile> = checked.iter().map(|(file, _)| *file).collect();
+                    keep_all(report, &files, Kept::Error { message: error });
                     return;
                 }
             };
         let mut renamed: Vec<Candidate<'_>> = Vec::new();
-        for file in checked {
+        for (file, verdict) in checked {
             if first.holds(file.id) {
                 report
                     .kept
                     .push((file.source.clone(), file.path.clone(), Kept::OpenForWriting));
                 continue;
             }
-            match self.hide_checked(file, &patterns, sources) {
+            match self.hide_checked(file, verdict, &patterns, sources) {
                 Ok(candidate) => renamed.push(candidate),
                 Err(kept) => report
                     .kept
@@ -534,9 +544,12 @@ impl Deleter {
             match unchanged {
                 Ok(true) => match self.unlink_hidden(&candidate.folder, &candidate.entry()) {
                     Ok(forgot) => {
-                        report
-                            .deleted
-                            .push((file.source.clone(), file.path.clone()));
+                        match candidate.verdict.expired(file, now) {
+                            Some(expired) => report.expired.push(expired),
+                            None => report
+                                .deleted
+                                .push((file.source.clone(), file.path.clone())),
+                        }
                         if let Err(message) = forgot {
                             report.doubts.push(message);
                         }
@@ -580,6 +593,7 @@ impl Deleter {
     fn hide_checked<'s>(
         &mut self,
         file: &'s SurveyedFile,
+        verdict: Verdict,
         patterns: &[Pattern],
         sources: &[FileSource],
     ) -> Result<Candidate<'s>, Kept> {
@@ -619,6 +633,7 @@ impl Deleter {
         };
         let mut candidate = Candidate {
             file,
+            verdict,
             folder,
             name: name.to_string(),
             hidden,
@@ -746,22 +761,18 @@ impl Deleter {
         policy: &SourcePolicy,
         survey: &Survey,
         now: SystemTime,
-    ) -> Result<(), Kept> {
+    ) -> Result<Verdict, Kept> {
         let may_delete = self.may_delete(&file.path, policy.delete_outside_root);
-        crate::rule::check_survey(
-            file,
-            source,
-            policy,
-            survey,
-            now,
-            self.policy.min_retention_secs,
-            may_delete,
-        )?;
-        // Condition 6.
-        if self.has_long_line(file, policy.max_line_bytes)? {
-            return Err(Kept::LineTooLong);
+        let verdict =
+            crate::rule::check_survey(file, source, policy, survey, now, &self.policy, may_delete)?;
+        // Condition 6, for a file the survey takes as delivered: a line that long was discarded,
+        // so the file is not delivered after all.
+        if matches!(verdict, Verdict::Delivered { .. })
+            && self.has_long_line(file, policy.max_line_bytes)?
+        {
+            return crate::rule::expire(Kept::LineTooLong, file, policy, now, &self.policy);
         }
-        Ok(())
+        Ok(verdict)
     }
 
     /// Scan the file through a descriptor that is checked to be the surveyed file.

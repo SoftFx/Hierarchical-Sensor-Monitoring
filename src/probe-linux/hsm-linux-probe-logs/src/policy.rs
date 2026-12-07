@@ -16,7 +16,15 @@
 //!   a source deletes outside `/var/log/hsm` only when it also says `deleteOutsideRoot`; the only
 //!   folders the helper's unit may write in ([`Policy::unit_drop_in`], `BindPaths=` from the delete
 //!   view, never `ReadWritePaths=`, which follows a link put in a root's place);
-//! * `minRetentionSecs` — no source keeps a delivered file for less (default one day);
+//! * `minRetentionSecs` — the quiet period of the delivery-bound retention (`crate::rule`): a
+//!   delivered file is deleted only once it has not changed for this long, so a program that
+//!   opens, appends and closes per write keeps its current file between writes; also the floor of
+//!   the retention an undelivered file is kept for (a source's shorter retention is raised to it).
+//!   Default one hour; the server sends nothing for it;
+//! * `deleteUndelivered` — whether an undelivered file is deleted once it has not changed for
+//!   longer than its source's retention (case 3 of the delivery-bound retention; default `true`).
+//!   `false` keeps such files until they are delivered or someone removes them: the host owner's
+//!   local ceiling, as every field here;
 //! * `journaldUnits` — the journal units a `journald` source may read: glob patterns over the unit
 //!   name (`app-*.service`); none by default, so no journal is shipped;
 //! * `containers` — container name prefixes a `docker_logs` source may read (Vector matches its
@@ -52,7 +60,10 @@ pub struct Policy {
     pub sink_hosts: Vec<String>,
     pub read_roots: Vec<PathBuf>,
     pub deletion_roots: Vec<PathBuf>,
+    /// The quiet period, and the floor of a source's retention.
     pub min_retention_secs: u64,
+    /// Case 3 of the delivery-bound retention is allowed on this host.
+    pub delete_undelivered: bool,
     /// Linux only.
     pub journald_units: Vec<String>,
     /// Linux only.
@@ -75,6 +86,8 @@ struct LinuxFile {
     deletion_roots: Vec<PathBuf>,
     #[serde(default = "default_min_retention_secs")]
     min_retention_secs: u64,
+    #[serde(default = "default_delete_undelivered")]
+    delete_undelivered: bool,
     #[serde(default)]
     journald_units: Vec<String>,
     #[serde(default)]
@@ -94,6 +107,8 @@ struct WindowsFile {
     deletion_roots: Option<Vec<PathBuf>>,
     #[serde(default = "default_min_retention_secs")]
     min_retention_secs: u64,
+    #[serde(default = "default_delete_undelivered")]
+    delete_undelivered: bool,
     #[serde(default)]
     event_log_channels: Vec<String>,
 }
@@ -113,8 +128,14 @@ fn default_deletion_roots() -> Vec<PathBuf> {
     vec![PathBuf::from(CONVENTIONAL_ROOT)]
 }
 
+/// One hour: long enough for a program that writes a line now and then, short enough that a
+/// delivered file does not stay a day.
 fn default_min_retention_secs() -> u64 {
-    86_400
+    3_600
+}
+
+fn default_delete_undelivered() -> bool {
+    true
 }
 
 impl Default for Policy {
@@ -164,6 +185,7 @@ impl Policy {
             read_roots: vec![platform.conventional_root.clone()],
             deletion_roots: vec![platform.conventional_root.clone()],
             min_retention_secs: default_min_retention_secs(),
+            delete_undelivered: default_delete_undelivered(),
             journald_units: Vec::new(),
             containers: Vec::new(),
             event_log_channels: Vec::new(),
@@ -188,6 +210,7 @@ impl Policy {
                     read_roots: file.read_roots,
                     deletion_roots: file.deletion_roots,
                     min_retention_secs: file.min_retention_secs,
+                    delete_undelivered: file.delete_undelivered,
                     journald_units: file.journald_units,
                     containers: file.containers,
                     event_log_channels: Vec::new(),
@@ -202,6 +225,7 @@ impl Policy {
                     read_roots: file.read_roots.unwrap_or(defaults.read_roots),
                     deletion_roots: file.deletion_roots.unwrap_or(defaults.deletion_roots),
                     min_retention_secs: file.min_retention_secs,
+                    delete_undelivered: file.delete_undelivered,
                     event_log_channels: file.event_log_channels,
                     ..defaults
                 }
@@ -777,6 +801,25 @@ mod tests {
         assert_eq!(stale.len(), 1);
         assert!(stale[0].contains("hsm-vector.service.d/policy.conf"));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The quiet period defaults to an hour and deleting undelivered files to allowed; both are
+    /// the host owner's (no server field touches them), on Linux and Windows alike.
+    #[test]
+    fn the_quiet_period_and_the_undelivered_switch() {
+        for platform in [Platform::linux(), windows()] {
+            let defaults = Policy::parse_for("{}", platform.clone()).unwrap();
+            assert_eq!(defaults.min_retention_secs, 3600);
+            assert!(defaults.delete_undelivered);
+            let set = Policy::parse_for(
+                r#"{"minRetentionSecs": 86400, "deleteUndelivered": false}"#,
+                platform.clone(),
+            )
+            .unwrap();
+            assert_eq!(set.min_retention_secs, 86_400);
+            assert!(!set.delete_undelivered);
+            assert!(Policy::parse_for(r#"{"deleteUndelivered": "no"}"#, platform).is_err());
+        }
     }
 
     /// The file the package seeds is the defaults, written out.

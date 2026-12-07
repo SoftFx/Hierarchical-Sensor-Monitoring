@@ -13,7 +13,7 @@ use crate::host_config::{HostConfiguration, SourcePolicy};
 use crate::metrics::MetricsSource;
 use crate::policy::{Policy, HELPER_DROP_IN, VECTOR_DROP_IN};
 pub use crate::report::LagTracker;
-use crate::report::{problem_of, source_states, Counter};
+use crate::report::{pass_problems, problem_of, source_states, Counter, DeletionTotals};
 use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
 use crate::status::{ConfigurationStatus, Status, VectorStatus};
 use crate::topology::FileSource;
@@ -43,12 +43,13 @@ pub struct Helper<V, S, M> {
     lag: LagTracker,
     errors: Counter,
     discarded: Counter,
-    deleted_total: u64,
+    deleted: DeletionTotals,
     /// The configuration applied last, the policy it was applied within, and what came of it.
     applied: Option<(HostConfiguration, Policy, ApplyReport, Instant)>,
     /// The last deletion pass and when it ran.
     deletion: Option<(PassReport, Instant)>,
-    /// What deletion passes put back, for the log ([`Helper::take_notes`]).
+    /// What deletion passes put back, and the undelivered files they deleted, for the log
+    /// ([`Helper::take_notes`]).
     notes: Vec<String>,
 }
 
@@ -61,14 +62,15 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             lag: LagTracker::default(),
             errors: Counter::default(),
             discarded: Counter::default(),
-            deleted_total: 0,
+            deleted: DeletionTotals::default(),
             applied: None,
             deletion: None,
             notes: Vec::new(),
         }
     }
 
-    /// What the deletion passes since the last call put back, for the log.
+    /// What the deletion passes since the last call put back, and each undelivered file they
+    /// deleted, for the log.
     pub fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
     }
@@ -169,7 +171,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             .map(|policy| policy.read_roots.clone())
             .unwrap_or_default();
         let survey = Survey::take(&sources, &read_roots);
-        status.lag = self.lag.update(&survey.undelivered(), mono);
+        status.lag = self.lag.measure(&survey, mono);
 
         // 3. Deletion, when due: the first pass with a good policy, with or without sources,
         // puts back what the journal names (a delete that did not finish) before anything is
@@ -182,20 +184,18 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             let report = self
                 .deleter
                 .run(&sources, &policies, &survey, now, after_rename);
-            self.deleted_total += report.deleted.len() as u64;
+            let undelivered = self.deleted.add(&report);
             self.notes.extend(report.notes.iter().cloned());
+            self.notes.extend(undelivered.iter().cloned());
+            status.undelivered_deleted = undelivered;
             self.deletion = Some((report, mono));
         }
-        if let Some((report, _)) = &self.deletion {
-            status.problems.extend(
-                report
-                    .doubts
-                    .iter()
-                    .map(|doubt| format!("deletion skipped: {doubt}")),
-            );
+        let deletion = self.deletion.as_ref().map(|(report, _)| report);
+        status.problems.extend(pass_problems(&survey, deletion));
+        if let Some(report) = deletion {
             status.problems.extend(report.hidden.iter().cloned());
         }
-        status.deleted_total = self.deleted_total;
+        self.deleted.write(status);
 
         // 4. Vector.
         let active = self.applier.service.is_active();

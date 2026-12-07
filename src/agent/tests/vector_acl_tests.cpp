@@ -288,7 +288,8 @@ namespace
                   "  \"deletionRoots\": [\n"
                   "    \"C:\\\\ProgramData\\\\HSM\\\\logs\"\n"
                   "  ],\n"
-                  "  \"minRetentionSecs\": 86400,\n"
+                  "  \"minRetentionSecs\": 3600,\n"
+                  "  \"deleteUndelivered\": true,\n"
                   "  \"eventLogChannels\": []\n"
                   "}\n",
               "the example:\n" + text);

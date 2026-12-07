@@ -13,10 +13,12 @@
 //!    its folders cannot be moved either (both checked by the tests). Vector's own handle only
 //!    reads, and shares read, write and delete, so it never stands in the way;
 //! 2. through that handle: the same file (`FILE_ID_INFO`), one link, the size the survey saw and
-//!    so Vector's read position, the same modification time and still older than the retention
-//!    (never less than the policy's minimum), the same fingerprint, no line at least
-//!    `max_line_bytes` long (condition 6), not read-only, and a final path
-//!    (`GetFinalPathNameByHandleW`) under the deletion root's own final path;
+//!    so Vector's read position, the same modification time and still older than the age the
+//!    verdict needs (the quiet period for a delivered file, the retention for an undelivered one:
+//!    the delivery-bound retention, [`crate::rule`]), the same fingerprint, for a delivered file
+//!    no line at least `max_line_bytes` long (condition 6; such a line makes it undelivered), not
+//!    read-only, and a final path (`GetFinalPathNameByHandleW`) under the deletion root's own
+//!    final path;
 //! 3. `FileDispositionInfoEx` with `DELETE | POSIX_SEMANTICS`: the name goes when the handle
 //!    closes, even while Vector still holds its own handle. A system without POSIX delete (before
 //!    Windows 10 1709 and Server 2019, or a volume that is not NTFS) keeps the file and reports
@@ -29,7 +31,7 @@ use std::io::{Seek, SeekFrom};
 use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
@@ -42,11 +44,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::files::{has_line_of_at_least, FileId, Survey, SurveyedFile};
-use crate::fingerprint::{fingerprint_reader, Fingerprint};
+use crate::fingerprint::fingerprint_reader;
 use crate::host_config::SourcePolicy;
 use crate::platform::{self, PathFlavor};
 use crate::policy::Policy;
-use crate::rule::{check_survey, Kept, PassReport};
+use crate::rule::{check_survey, expire, Kept, PassReport, Verdict};
 use crate::topology::FileSource;
 use crate::win::handles::{final_path, open_file_beneath, open_root, Facts, OpenError};
 
@@ -66,7 +68,8 @@ type ScanKey = (FileId, u64, SystemTime, (i64, i64), u64);
 
 /// What the deletion rule keeps between passes on Windows: only the line scans already done.
 pub struct WinDeleter {
-    /// The host's policy: deletion roots and the minimum retention, replaced every pass.
+    /// The host's policy: deletion roots, the quiet period and `deleteUndelivered`, replaced
+    /// every pass.
     pub policy: Policy,
     /// `%ProgramData%\HSM\logs`, outside which a source deletes only with `deleteOutsideRoot`.
     pub conventional_root: PathBuf,
@@ -129,39 +132,36 @@ impl WinDeleter {
                 policy.delete_outside_root,
                 &self.conventional_root,
             );
-            let verdict = check_survey(
-                file,
-                source,
-                policy,
-                survey,
-                now,
-                self.policy.min_retention_secs,
-                may_delete,
-            )
-            .and_then(|()| {
-                let root = self
-                    .policy
-                    .deletion_root_of(&file.path)
-                    .ok_or(Kept::OutsideRoot)?
-                    .to_path_buf();
-                let real_root = roots
-                    .entry(root.clone())
-                    .or_insert_with(|| {
-                        open_root(&root)
-                            .map_err(|error| format!("{}: {error}", root.display()))
-                            .and_then(|handle| {
-                                final_path(&handle)
-                                    .map_err(|error| format!("{}: {error}", root.display()))
-                            })
-                    })
-                    .clone()
-                    .map_err(|message| Kept::Error { message })?;
-                self.delete(file, source, policy, &root, &real_root, now, &mut hook)
-            });
+            let verdict = check_survey(file, source, policy, survey, now, &self.policy, may_delete)
+                .and_then(|verdict| {
+                    let root = self
+                        .policy
+                        .deletion_root_of(&file.path)
+                        .ok_or(Kept::OutsideRoot)?
+                        .to_path_buf();
+                    let real_root = roots
+                        .entry(root.clone())
+                        .or_insert_with(|| {
+                            open_root(&root)
+                                .map_err(|error| format!("{}: {error}", root.display()))
+                                .and_then(|handle| {
+                                    final_path(&handle)
+                                        .map_err(|error| format!("{}: {error}", root.display()))
+                                })
+                        })
+                        .clone()
+                        .map_err(|message| Kept::Error { message })?;
+                    self.delete(
+                        file, source, policy, verdict, &root, &real_root, now, &mut hook,
+                    )
+                });
             match verdict {
-                Ok(()) => report
-                    .deleted
-                    .push((file.source.clone(), file.path.clone())),
+                Ok(verdict) => match verdict.expired(file, now) {
+                    Some(expired) => report.expired.push(expired),
+                    None => report
+                        .deleted
+                        .push((file.source.clone(), file.path.clone())),
+                },
                 Err(kept) => report
                     .kept
                     .push((file.source.clone(), file.path.clone(), kept)),
@@ -173,18 +173,20 @@ impl WinDeleter {
         report
     }
 
-    /// Open, re-check through the handle and delete (see the module).
+    /// Open, re-check through the handle and delete (see the module). Returns the verdict the
+    /// file went under: a delivered file with a line too long goes only as an undelivered one.
     #[allow(clippy::too_many_arguments)]
     fn delete(
         &mut self,
         file: &SurveyedFile,
         source: &FileSource,
         policy: &SourcePolicy,
+        mut verdict: Verdict,
         root: &Path,
         real_root: &str,
         now: SystemTime,
         hook: &mut Option<Hook<'_>>,
-    ) -> Result<(), Kept> {
+    ) -> Result<Verdict, Kept> {
         let error = |what: &str, error: &dyn std::fmt::Display| Kept::Error {
             message: format!("{what} {}: {error}", file.path.display()),
         };
@@ -213,22 +215,19 @@ impl WinDeleter {
         if facts.size != file.size || facts.modified() != file.modified {
             return Err(Kept::ChangedDuringDelete);
         }
-        let retention =
-            Duration::from_secs(policy.retention_secs.max(self.policy.min_retention_secs));
         match now.duration_since(facts.modified()) {
-            Ok(age) if age > retention => {}
-            _ => return Err(Kept::NotOlderThanRetention),
+            Ok(age) if age > verdict.min_age() => {}
+            _ => return Err(Kept::ChangedDuringDelete),
         }
-        let surveyed = match &file.fingerprint {
-            Ok(Fingerprint::Checksum(checksum)) => *checksum,
-            _ => return Err(Kept::NoFingerprint),
+        let Ok(surveyed) = &file.fingerprint else {
+            return Err(Kept::NoFingerprint);
         };
         handle
             .seek(SeekFrom::Start(0))
             .map_err(|e| error("cannot read", &e))?;
         let now_fingerprint = fingerprint_reader(&handle, &source.fingerprint)
             .map_err(|e| error("cannot fingerprint", &e))?;
-        if now_fingerprint != Fingerprint::Checksum(surveyed) {
+        if now_fingerprint != *surveyed {
             return Err(Kept::ChangedDuringDelete);
         }
         let key = (
@@ -238,7 +237,10 @@ impl WinDeleter {
             file.changed,
             policy.max_line_bytes,
         );
+        let delivered = matches!(verdict, Verdict::Delivered { .. });
         let long = match self.scans.get(&key) {
+            // An undelivered file goes whatever its lines are.
+            _ if !delivered => false,
             Some(found) => *found,
             None => {
                 handle
@@ -251,7 +253,7 @@ impl WinDeleter {
             }
         };
         if long {
-            return Err(Kept::LineTooLong);
+            verdict = expire(Kept::LineTooLong, file, policy, now, &self.policy)?;
         }
         if facts.read_only() {
             return Err(Kept::ReadOnly);
@@ -263,7 +265,7 @@ impl WinDeleter {
         if let Some(hook) = hook.as_mut() {
             hook(Stage::Checked, &file.path);
         }
-        posix_delete(&handle)
+        posix_delete(&handle).map(|()| verdict)
     }
 }
 
@@ -306,12 +308,13 @@ fn posix_delete(handle: &impl AsRawHandle) -> Result<(), Kept> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fingerprint::FingerprintSettings;
+    use crate::fingerprint::{Fingerprint, FingerprintSettings};
     use crate::platform::Platform;
     use crate::win::handles::tests::scratch;
     use serde_json::json;
     use std::fs::{self, File, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_WRITE};
 
     const DAY: Duration = Duration::from_secs(86_400);
@@ -322,6 +325,10 @@ mod tests {
         app: PathBuf,
         data: PathBuf,
         deletion_root: PathBuf,
+        /// The source's retention: 30 days, so the two-day-old files of most tests are kept
+        /// when not delivered.
+        retention_secs: u64,
+        delete_undelivered: bool,
     }
 
     impl Host {
@@ -341,15 +348,22 @@ mod tests {
                 deletion_root: dir.join("logs"),
                 app,
                 dir,
+                retention_secs: 30 * DAY.as_secs(),
+                delete_undelivered: true,
             }
         }
 
         /// A file two days old.
         fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            self.aged(name, bytes, 2 * DAY)
+        }
+
+        /// A file last changed `age` ago.
+        fn aged(&self, name: &str, bytes: &[u8], age: Duration) -> PathBuf {
             let path = self.app.join(name);
             fs::write(&path, bytes).unwrap();
             let file = OpenOptions::new().write(true).open(&path).unwrap();
-            file.set_modified(SystemTime::now() - 2 * DAY).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
             path
         }
 
@@ -399,11 +413,12 @@ mod tests {
                 read_roots: vec![self.dir.clone()],
                 deletion_roots: vec![self.deletion_root.clone()],
                 min_retention_secs: 3600,
+                delete_undelivered: self.delete_undelivered,
                 ..Policy::defaults_for(Platform::windows(r"C:\ProgramData").unwrap())
             };
             let policies = [SourcePolicy {
                 id: "app".into(),
-                retention_secs: 3600,
+                retention_secs: self.retention_secs,
                 max_line_bytes: FingerprintSettings::default().max_line_bytes as u64,
                 delete_outside_root: true,
             }];
@@ -473,6 +488,78 @@ mod tests {
         }
         // Without the writer it goes.
         assert_eq!(host.run(None).deleted.len(), 1);
+        fs::remove_dir_all(&host.dir).unwrap();
+    }
+
+    /// The delivery-bound retention on Windows: a delivered file goes after the quiet period
+    /// (one hour here), not after the retention; an undelivered one stays for the retention and
+    /// goes after it, reported with why; the policy's switch keeps it; a writer keeps it.
+    #[test]
+    fn delivered_files_go_after_the_quiet_period_and_undelivered_after_the_retention() {
+        let mut host = Host::new("principle");
+        let hour = Duration::from_secs(3600);
+        let quiet = host.aged("quiet.log", b"delivered, quiet\n", 2 * hour);
+        let recent = host.aged("recent.log", b"delivered, recent\n", hour / 2);
+        let young = host.aged("young.log", b"not delivered, young\n", 2 * DAY);
+        let old = host.aged("old.log", b"not delivered, old\n", 40 * DAY);
+        let mut long = b"short first line\n".to_vec();
+        long.extend(vec![b'x'; FingerprintSettings::default().max_line_bytes]);
+        long.push(b'\n');
+        let long_young = host.aged("long-young.log", &long, 2 * DAY);
+        long[0] = b'S';
+        let long_old = host.aged("long-old.log", &long, 40 * DAY);
+        host.delivered(&[&quiet, &recent, &long_young, &long_old]);
+        let report = host.run(None);
+        assert_eq!(
+            report.deleted,
+            vec![("app".to_string(), quiet.clone())],
+            "{report:?}"
+        );
+        assert_eq!(kept(&report, &recent), Some(Kept::ChangedRecently));
+        assert_eq!(kept(&report, &young), Some(Kept::NoReadPosition));
+        assert_eq!(kept(&report, &long_young), Some(Kept::LineTooLong));
+        let mut expired: Vec<_> = report.expired.iter().map(|e| e.path.clone()).collect();
+        expired.sort();
+        let mut want = vec![old.clone(), long_old.clone()];
+        want.sort();
+        assert_eq!(expired, want, "{report:?}");
+        let old_entry = report.expired.iter().find(|e| e.path == old).unwrap();
+        assert_eq!(old_entry.size, b"not delivered, old\n".len() as u64);
+        assert!(old_entry.age_secs >= 40 * DAY.as_secs() - 60);
+        assert_eq!(old_entry.retention_secs, 30 * DAY.as_secs());
+        assert!(old_entry.why.contains("no read position"), "{old_entry:?}");
+        assert!(old_entry.describe().contains("old.log"));
+        let long_entry = report.expired.iter().find(|e| e.path == long_old).unwrap();
+        assert!(long_entry.why.contains("max_line_bytes"), "{long_entry:?}");
+        assert!(!quiet.exists() && !old.exists() && !long_old.exists());
+        assert!(recent.exists() && young.exists() && long_young.exists());
+
+        // The switch off: an undelivered file past its retention stays.
+        let kept_old = host.aged("kept-old.log", b"not delivered, kept\n", 40 * DAY);
+        host.delete_undelivered = false;
+        let report = host.run(None);
+        assert!(report.expired.is_empty(), "{report:?}");
+        assert_eq!(kept(&report, &kept_old), Some(Kept::NoReadPosition));
+
+        // A writer keeps it too.
+        host.delete_undelivered = true;
+        let writer = OpenOptions::new()
+            .append(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&kept_old)
+            .unwrap();
+        let report = host.run(None);
+        assert_eq!(kept(&report, &kept_old), Some(Kept::OpenForWriting));
+        drop(writer);
+        // A retention below the quiet period is raised to it.
+        host.retention_secs = 60;
+        let half = host.aged("half-hour.log", b"not delivered, half an hour\n", hour / 2);
+        let report = host.run(None);
+        assert_eq!(kept(&report, &half), Some(Kept::NoReadPosition));
+        assert!(
+            report.expired.iter().any(|e| e.path == kept_old),
+            "{report:?}"
+        );
         fs::remove_dir_all(&host.dir).unwrap();
     }
 

@@ -121,8 +121,9 @@ pub struct FileSourceSpec {
     #[serde(default)]
     pub exclude: Vec<String>,
     pub max_line_bytes: u64,
-    /// The retention of the log's storage class: a delivered file stays at least this long (and
-    /// at least the policy's `minRetentionSecs`).
+    /// The retention of the log's storage class: how long an undelivered file is kept before it
+    /// is deleted undelivered (the delivery-bound retention, `crate::rule`), never less than the
+    /// policy's `minRetentionSecs` (a shorter one is raised to it, not refused).
     pub retention_secs: u64,
     /// Delete delivered files outside `/var/log/hsm` too, inside the policy's `deletionRoots`.
     #[serde(default)]
@@ -706,12 +707,6 @@ impl FileSpec {
                     if file.max_line_bytes == 0 || file.max_line_bytes > 1 << 30 {
                         return Err(format!("{what}: maxLineBytes 1 to 1 GiB"));
                     }
-                    if file.retention_secs < policy.min_retention_secs {
-                        return Err(format!(
-                            "{what}: retentionSecs {} is below the policy's minRetentionSecs {}",
-                            file.retention_secs, policy.min_retention_secs
-                        ));
-                    }
                 }
                 SourceSpec::Journald(journald) => {
                     if journald.include_units.is_empty() {
@@ -1023,12 +1018,6 @@ fn check_windows_file(what: &str, file: &FileSourceSpec, policy: &Policy) -> Res
     }
     if file.max_line_bytes == 0 || file.max_line_bytes > 1 << 30 {
         return Err(format!("{what}: maxLineBytes 1 to 1 GiB"));
-    }
-    if file.retention_secs < policy.min_retention_secs {
-        return Err(format!(
-            "{what}: retentionSecs {} is below the policy's minRetentionSecs {}",
-            file.retention_secs, policy.min_retention_secs
-        ));
     }
     Ok(())
 }
@@ -1379,10 +1368,6 @@ mod tests {
             (
                 "prefix wildcard",
                 Box::new(|v| v["sources"]["app"]["include"] = json!(["/var/log*/x"])),
-            ),
-            (
-                "retention below the minimum",
-                Box::new(|v| v["sources"]["app"]["retentionSecs"] = json!(0)),
             ),
             (
                 "http_request",
@@ -1934,10 +1919,6 @@ mod tests {
             (
                 "template mask",
                 Box::new(|v| v["sources"]["gw"]["include"] = json!(["{{ x }}.log"])),
-            ),
-            (
-                "retention below the minimum",
-                Box::new(|v| v["sources"]["gw"]["retentionSecs"] = json!(60)),
             ),
             (
                 "file data_dir",

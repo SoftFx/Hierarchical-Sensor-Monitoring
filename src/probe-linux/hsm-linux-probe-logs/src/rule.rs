@@ -1,7 +1,24 @@
-//! The deletion rule's conditions that read only the survey (ADR-0026 points 11 and 12), the same
-//! on every host (#2040, part W2): what is decided before a file is opened for its delete. The
-//! delete itself is the host's: `crate::deletion` on Linux (rename, re-check, unlink, with a
-//! journal), `crate::win::deletion` on Windows (one handle, re-check, POSIX delete).
+//! The deletion rule's conditions that read only the survey (ADR-0026 points 11 and 12, amended
+//! 2026-12-07), the same on every host (#2040, part W2): what is decided before a file is opened
+//! for its delete. The delete itself is the host's: `crate::deletion` on Linux (rename, re-check,
+//! unlink, with a journal), `crate::win::deletion` on Windows (one handle, re-check, POSIX delete).
+//!
+//! The rule is the **delivery-bound retention** (`aicontext/glossary.md`): a log file on a host
+//! exists only to be delivered.
+//!
+//! 1. Delivered in full ([`Verdict::Delivered`]): deleted once it has not changed for the quiet
+//!    period, the policy's `minRetentionSecs`, so a program that opens, appends and closes per
+//!    write does not lose its current file between two writes.
+//! 2. Not delivered: kept for the retention the server sends with the source (the retention of
+//!    the log's storage class, never less than the quiet period).
+//! 3. Not delivered and unchanged for longer than that retention ([`Verdict::Expired`]): deleted
+//!    too, with why it was not delivered, which the host logs and posts
+//!    (`Product logs/Undelivered files deleted`). The policy's `deleteUndelivered: false` keeps
+//!    such files instead.
+//!
+//! Case 3 relaxes only "delivered": a file held for writing, a hard-linked file, a file outside
+//! the deletion roots and any doubt of the survey still keep the file, and the delete is the same
+//! safe delete as case 1.
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -11,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::files::{Survey, SurveyedFile};
 use crate::fingerprint::Fingerprint;
 use crate::host_config::SourcePolicy;
+use crate::policy::Policy;
 use crate::topology::FileSource;
 
 /// Why a file was kept.
@@ -44,8 +62,8 @@ pub enum Kept {
         position: u64,
         size: u64,
     },
-    /// Condition 3.
-    NotOlderThanRetention,
+    /// Delivered, but changed within the quiet period (the policy's `minRetentionSecs`).
+    ChangedRecently,
     /// Condition 6.
     LineTooLong,
     /// Condition 4.
@@ -74,7 +92,10 @@ pub enum Kept {
 /// The outcome of one pass.
 #[derive(Clone, Debug, Default)]
 pub struct PassReport {
+    /// Delivered files deleted (case 1).
     pub deleted: Vec<(String, PathBuf)>,
+    /// Undelivered files deleted after their retention (case 3).
+    pub expired: Vec<ExpiredFile>,
     /// (source, path, why)
     pub kept: Vec<(String, PathBuf, Kept)>,
     /// Why nothing was deleted at all, when that is the case for a reason of the whole pass.
@@ -86,19 +107,185 @@ pub struct PassReport {
     pub notes: Vec<String>,
 }
 
-/// Every condition of the rule that the survey answers, in the order the Linux agent always
-/// checked them: the source's blockers, the line limit, hard links, the deletion roots
-/// (`may_delete`, the host's textual check), the fingerprint, conditions 2, 1 and 3 (the age
-/// never less than `min_retention_secs`, the policy's). Condition 4 (no writer) and 6 (no line
-/// too long) need the file open and are the host's.
+/// An undelivered file deleted after its retention (case 3), for the log, the status and the
+/// `Undelivered files deleted` sensor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpiredFile {
+    pub source: String,
+    pub path: PathBuf,
+    pub size: u64,
+    /// How long it had not changed (since its modification time), in seconds.
+    pub age_secs: u64,
+    /// The retention it outlived (the source's, never less than the quiet period), in seconds.
+    pub retention_secs: u64,
+    /// Why it was not delivered, as far as the agent can tell.
+    pub why: String,
+}
+
+impl ExpiredFile {
+    /// One line for the log and the sensor's comment.
+    pub fn describe(&self) -> String {
+        format!(
+            "deleted undelivered {} of source '{}' ({} bytes, unchanged for {} s, retention {} s): {}",
+            self.path.display(),
+            self.source,
+            self.size,
+            self.age_secs,
+            self.retention_secs,
+            self.why
+        )
+    }
+}
+
+/// What the rule lets the host delete, decided on the survey; the host still checks the rest
+/// (no writer, the same file, the line limit of a delivered one) before it deletes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Case 1: delivered in full and unchanged for longer than `quiet`.
+    Delivered { quiet: Duration },
+    /// Case 3: not delivered (`why`) and unchanged for longer than `retention`.
+    Expired { why: String, retention: Duration },
+}
+
+impl Verdict {
+    /// The age (since the modification time) the file must still exceed when it is deleted.
+    pub fn min_age(&self) -> Duration {
+        match self {
+            Verdict::Delivered { quiet } => *quiet,
+            Verdict::Expired { retention, .. } => *retention,
+        }
+    }
+
+    /// The report entry of a file deleted under this verdict: `None` for a delivered one (it goes
+    /// to [`PassReport::deleted`]).
+    pub fn expired(&self, file: &SurveyedFile, now: SystemTime) -> Option<ExpiredFile> {
+        match self {
+            Verdict::Delivered { .. } => None,
+            Verdict::Expired { why, retention } => Some(ExpiredFile {
+                source: file.source.clone(),
+                path: file.path.clone(),
+                size: file.size,
+                age_secs: now
+                    .duration_since(file.modified)
+                    .map_or(0, |age| age.as_secs()),
+                retention_secs: retention.as_secs(),
+                why: why.clone(),
+            }),
+        }
+    }
+}
+
+/// Why a file kept for `kept` is not delivered, when that is why it is kept: such a file goes
+/// once it outlives its retention (case 3). `None` for every reason that keeps a file whatever
+/// its age.
+pub fn undelivered_reason(kept: &Kept) -> Option<String> {
+    Some(match kept {
+        Kept::NoReadPosition => {
+            "Vector has no read position for it: the log store acknowledged none of it".into()
+        }
+        Kept::NotFullyRead { position, size } => format!(
+            "{} of its {size} bytes not acknowledged by the log store (store down or refusing, \
+             or Vector behind)",
+            size.saturating_sub(*position)
+        ),
+        Kept::ReadInSeveralSources => {
+            "its fingerprint has read positions in more than one source: its delivery cannot be \
+             told"
+                .into()
+        }
+        Kept::RepeatedFirstLine => {
+            "another file has the same fingerprint (repeated first line): Vector reads only one \
+             of them"
+                .into()
+        }
+        Kept::NoFingerprint => "shorter than its fingerprint: Vector never read it".into(),
+        Kept::Compressed => "compressed: its delivery cannot be checked".into(),
+        Kept::LineTooLong => "a line at least max_line_bytes long, which Vector discards".into(),
+        Kept::LineLimitMismatch => {
+            "the server's maxLineBytes differs from the configuration's: its delivery cannot be \
+             checked"
+                .into()
+        }
+        Kept::DeletionBlocked { why } => {
+            format!("its source's settings do not let the agent check delivery: {why}")
+        }
+        _ => return None,
+    })
+}
+
+/// Case 3 for a file kept for `why`: [`Verdict::Expired`] when `why` means "not delivered", the
+/// policy allows it (`deleteUndelivered`) and the file has not changed for longer than the
+/// source's retention (never less than the quiet period); else `why` stands.
+pub fn expire(
+    why: Kept,
+    file: &SurveyedFile,
+    policy: &SourcePolicy,
+    now: SystemTime,
+    host: &Policy,
+) -> Result<Verdict, Kept> {
+    let Some(reason) = undelivered_reason(&why) else {
+        return Err(why);
+    };
+    if !host.delete_undelivered {
+        return Err(why);
+    }
+    let retention = Duration::from_secs(policy.retention_secs.max(host.min_retention_secs));
+    match now.duration_since(file.modified) {
+        Ok(age) if age > retention => Ok(Verdict::Expired {
+            why: reason,
+            retention,
+        }),
+        // One in the future is not old.
+        _ => Err(why),
+    }
+}
+
+/// Every condition of the rule that the survey answers. First what keeps a file whatever its
+/// age: a hard link, a file outside the deletion roots (`may_delete`, the host's textual check),
+/// a fingerprint that could not be read. Then whether it is delivered: the source's blockers,
+/// the line limit, the fingerprint, conditions 2 and 1. Delivered: case 1 once the file has not
+/// changed for the quiet period (`host.min_retention_secs`), on the modification time (mtime: a
+/// rename or chmod bumps ctime; one in the future is not old). Not delivered: case 3
+/// ([`expire`]). Condition 4 (no writer) and 6 (no line too long) need the file open and are the
+/// host's.
 pub fn check_survey(
     file: &SurveyedFile,
     source: &FileSource,
     policy: &SourcePolicy,
     survey: &Survey,
     now: SystemTime,
-    min_retention_secs: u64,
+    host: &Policy,
     may_delete: bool,
+) -> Result<Verdict, Kept> {
+    if file.links != 1 {
+        return Err(Kept::HardLinked);
+    }
+    if !may_delete {
+        return Err(Kept::OutsideRoot);
+    }
+    if let Err(message) = &file.fingerprint {
+        return Err(Kept::Error {
+            message: message.clone(),
+        });
+    }
+    match delivered(file, source, policy, survey) {
+        Ok(()) => {
+            let quiet = Duration::from_secs(host.min_retention_secs);
+            match now.duration_since(file.modified) {
+                Ok(age) if age > quiet => Ok(Verdict::Delivered { quiet }),
+                _ => Err(Kept::ChangedRecently),
+            }
+        }
+        Err(why) => expire(why, file, policy, now, host),
+    }
+}
+
+/// Is all of the file delivered, as far as the survey tells: `Err` says why not.
+fn delivered(
+    file: &SurveyedFile,
+    source: &FileSource,
+    policy: &SourcePolicy,
+    survey: &Survey,
 ) -> Result<(), Kept> {
     if let Some(why) = source.deletion_blockers.first() {
         return Err(Kept::DeletionBlocked { why: why.clone() });
@@ -110,12 +297,6 @@ pub fn check_survey(
     }
     if u64::try_from(source.max_line_bytes()).ok() != Some(policy.max_line_bytes) {
         return Err(Kept::LineLimitMismatch);
-    }
-    if file.links != 1 {
-        return Err(Kept::HardLinked);
-    }
-    if !may_delete {
-        return Err(Kept::OutsideRoot);
     }
     let checksum = match &file.fingerprint {
         Ok(Fingerprint::Checksum(checksum)) => *checksum,
@@ -142,13 +323,6 @@ pub fn check_survey(
             position,
             size: file.size,
         });
-    }
-    // Condition 3, on the modification time (mtime: a rename or chmod bumps ctime). One in the
-    // future is not old. Never less than the policy's minimum, whatever the source says.
-    let retention = Duration::from_secs(policy.retention_secs.max(min_retention_secs));
-    match now.duration_since(file.modified) {
-        Ok(age) if age > retention => {}
-        _ => return Err(Kept::NotOlderThanRetention),
     }
     Ok(())
 }

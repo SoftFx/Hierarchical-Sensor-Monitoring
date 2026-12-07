@@ -1,6 +1,8 @@
-//! The deletion rule (ADR-0026 point 12) on real files, real `/proc` and real renames, with the
-//! read positions written the way Vector writes them. Each condition is broken alone and must keep
-//! the file; with all of them holding the file goes. The real Vector writes the positions in
+//! The deletion rule (ADR-0026 point 12, amended 2026-12-07: the delivery-bound retention) on real
+//! files, real `/proc` and real renames, with the read positions written the way Vector writes
+//! them. Each condition is broken alone and must keep the file while it is younger than its
+//! retention; with all of them holding the file goes after the quiet period; an undelivered file
+//! goes after its retention, unless a guard keeps it. The real Vector writes the positions in
 //! `bundled_vector.rs` (`a_delivered_file_is_deleted_and_nothing_else`).
 //!
 //! The tests on the real `/proc` need root: the writer check reads every process's
@@ -22,7 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use hsm_linux_probe_logs::deletion::{
-    AfterRename, Deleter, JournalEntry, Kept, PassReport, SourcePolicy, JOURNAL_FILE,
+    AfterRename, Deleter, ExpiredFile, JournalEntry, Kept, PassReport, SourcePolicy, JOURNAL_FILE,
 };
 use hsm_linux_probe_logs::files::Survey;
 use hsm_linux_probe_logs::fingerprint::{fingerprint_file, Fingerprint, FingerprintSettings};
@@ -32,6 +34,10 @@ use serde_json::{json, Value};
 
 const LIMIT: u64 = 1024;
 const DAY: Duration = Duration::from_secs(86_400);
+const HOUR: Duration = Duration::from_secs(3_600);
+/// The source's retention in most tests: the two-day-old files they use are kept when not
+/// delivered.
+const RETENTION: Duration = Duration::from_secs(30 * 86_400);
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -44,6 +50,9 @@ struct Host {
     config: Value,
     policies: Vec<SourcePolicy>,
     deletion_roots: Vec<PathBuf>,
+    /// The policy's `minRetentionSecs` (the quiet period) and `deleteUndelivered`.
+    quiet_secs: u64,
+    delete_undelivered: bool,
     /// (source, checksum, position) Vector "wrote".
     positions: Vec<(String, u64, u64)>,
     /// Where the writer scan looks: `/proc`, or [`Host::any_user`]'s own.
@@ -95,10 +104,12 @@ impl Host {
             config,
             policies: vec![SourcePolicy {
                 id: "app".into(),
-                retention_secs: DAY.as_secs(),
+                retention_secs: RETENTION.as_secs(),
                 max_line_bytes: LIMIT,
                 delete_outside_root: false,
             }],
+            quiet_secs: HOUR.as_secs(),
+            delete_undelivered: true,
             positions: Vec::new(),
             proc_root: PathBuf::from("/proc"),
         }
@@ -188,6 +199,8 @@ impl Host {
     fn deleter(&self) -> Deleter {
         let policy = Policy {
             deletion_roots: self.deletion_roots.clone(),
+            min_retention_secs: self.quiet_secs,
+            delete_undelivered: self.delete_undelivered,
             ..Policy::default()
         };
         Deleter::new(policy, &self.root, &self.proc_root, self.journal())
@@ -294,6 +307,11 @@ fn deleted(report: &PassReport, path: &Path) -> bool {
     report.deleted.iter().any(|(_, deleted)| deleted == path)
 }
 
+/// The report of an undelivered file deleted after its retention.
+fn expired<'r>(report: &'r PassReport, path: &Path) -> Option<&'r ExpiredFile> {
+    report.expired.iter().find(|expired| expired.path == path)
+}
+
 /// A shell holding `path` open on descriptor 3, for writing (`>>`) or reading (`<`).
 struct Holder(Child);
 
@@ -383,16 +401,20 @@ fn condition_2_a_repeated_fingerprint_is_never_delivered() {
     assert!(a.exists() && b.exists());
 }
 
+/// Condition 3 is the quiet period: a delivered file changed within it stays, one quiet for
+/// longer goes long before the retention (30 days here).
 #[test]
 #[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
-fn condition_3_a_file_younger_than_the_retention_stays() {
+fn condition_3_a_delivered_file_goes_after_the_quiet_period_not_the_retention() {
     let mut host = Host::new();
     let file = host.file(
         &host.app("young.log"),
         b"young\n",
-        DAY - Duration::from_secs(60),
+        HOUR - Duration::from_secs(60),
     );
     host.delivered(&file);
+    let quiet = host.file(&host.app("quiet.log"), b"quiet\n", 2 * HOUR);
+    host.delivered(&quiet);
     let future = host.file(&host.app("future.log"), b"future\n", Duration::ZERO);
     OpenOptions::new()
         .append(true)
@@ -402,8 +424,10 @@ fn condition_3_a_file_younger_than_the_retention_stays() {
         .unwrap();
     host.delivered(&future);
     let report = host.run();
-    assert_eq!(kept(&report, &file), Some(Kept::NotOlderThanRetention));
-    assert_eq!(kept(&report, &future), Some(Kept::NotOlderThanRetention));
+    assert_eq!(kept(&report, &file), Some(Kept::ChangedRecently));
+    assert_eq!(kept(&report, &future), Some(Kept::ChangedRecently));
+    assert!(deleted(&report, &quiet), "{report:#?}");
+    assert!(report.expired.is_empty(), "{report:#?}");
 }
 
 #[test]
@@ -474,20 +498,126 @@ fn outside_the_root_only_when_the_source_says_so() {
     assert!(deleted(&host.run(), &file));
 }
 
-/// Retention below the policy's minimum is raised to it, whatever the source says.
+/// The quiet period is the policy's `minRetentionSecs`, whatever the source's retention; a
+/// retention below it is raised to it for an undelivered file.
 #[test]
 #[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
-fn the_policy_minimum_retention_wins() {
+fn the_policy_minimum_is_the_quiet_period_and_the_floor_of_the_retention() {
     let mut host = Host::new();
-    let file = host.file(
-        &host.app("old.log"),
-        b"an hour old\n",
-        Duration::from_secs(3600),
-    );
-    host.delivered(&file);
+    host.quiet_secs = DAY.as_secs();
+    let delivered = host.file(&host.app("delivered.log"), b"twelve hours\n", 12 * HOUR);
+    host.delivered(&delivered);
+    let undelivered = host.file(&host.app("undelivered.log"), b"never read\n", 12 * HOUR);
     host.policies[0].retention_secs = 60;
-    assert_eq!(kept(&host.run(), &file), Some(Kept::NotOlderThanRetention));
-    assert!(file.exists());
+    let report = host.run();
+    assert_eq!(kept(&report, &delivered), Some(Kept::ChangedRecently));
+    assert_eq!(kept(&report, &undelivered), Some(Kept::NoReadPosition));
+    assert!(delivered.exists() && undelivered.exists());
+    host.quiet_secs = 6 * HOUR.as_secs();
+    let report = host.run();
+    assert!(deleted(&report, &delivered), "{report:#?}");
+    assert!(expired(&report, &undelivered).is_some(), "{report:#?}");
+}
+
+/// Case 3 of the delivery-bound retention: every file that is not delivered, for each reason the
+/// agent can tell, goes once it has not changed for longer than its retention, and the report
+/// says which, how big, how old and why. Younger than the retention it stays.
+#[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
+fn an_undelivered_file_goes_after_its_retention_with_why() {
+    let mut host = Host::new();
+    let old = RETENTION + DAY;
+    let unread = host.file(&host.app("unread.log"), b"never read\n", old);
+    let partly = host.file(&host.app("partly.log"), b"partly read\nrest\n", old);
+    host.read_to("app", &partly, 12);
+    let a = host.file(&host.app("a.log"), b"same banner\nA\n", old);
+    let b = host.file(&host.app("b.log"), b"same banner\nBB\n", old);
+    host.delivered(&a);
+    let mut content = b"short first line\n".to_vec();
+    content.extend(vec![b'x'; LIMIT as usize]);
+    content.push(b'\n');
+    let long = host.file(&host.app("long.log"), &content, old);
+    host.delivered(&long);
+    let young = host.file(&host.app("young.log"), b"never read, young\n", 2 * DAY);
+    let report = host.run();
+    let why = |path: &Path| {
+        expired(&report, path)
+            .unwrap_or_else(|| panic!("{} not deleted: {report:#?}", path.display()))
+            .why
+            .clone()
+    };
+    assert!(why(&unread).contains("no read position"));
+    assert!(why(&partly).contains("5 of its 17 bytes not acknowledged"));
+    assert!(why(&a).contains("same fingerprint") && why(&b).contains("same fingerprint"));
+    assert!(why(&long).contains("max_line_bytes"));
+    let entry = expired(&report, &partly).unwrap();
+    assert_eq!(
+        (entry.source.as_str(), entry.size, entry.retention_secs),
+        ("app", 17, RETENTION.as_secs())
+    );
+    assert!(entry.age_secs >= old.as_secs() - 60, "{entry:?}");
+    assert!(entry.describe().contains("partly.log"));
+    assert!(report.deleted.is_empty(), "none of them was delivered");
+    for file in [&unread, &partly, &a, &b, &long] {
+        assert!(!file.exists(), "{}", file.display());
+    }
+    assert_eq!(kept(&report, &young), Some(Kept::NoReadPosition));
+    assert!(young.exists());
+    // Nothing is left under a hidden name, and the journal is empty.
+    let left: Vec<_> = fs::read_dir(host.root.join("app"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("young.log")]);
+    assert!(!host.journal().exists());
+}
+
+/// Case 3 relaxes "delivered" only: a writer, a file outside the deletion roots, a hard link and
+/// the policy's switch still keep an undelivered file past its retention.
+#[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
+fn an_undelivered_file_keeps_every_other_guard() {
+    let mut host = Host::new();
+    let old = RETENTION + DAY;
+    let written = host.file(&host.app("written.log"), b"held for writing\n", old);
+    let _writer = Holder::new(&written, ">>");
+    age_file(&written, old);
+    let outside = host.file(&host.outside.join("app.log"), b"outside\n", old);
+    let hard = host.file(&host.app("hard.log"), b"two names\n", old);
+    fs::hard_link(&hard, host.dir.join("second-name")).unwrap();
+    let report = host.run();
+    assert_eq!(kept(&report, &written), Some(Kept::OpenForWriting));
+    assert_eq!(kept(&report, &outside), Some(Kept::OutsideRoot));
+    assert_eq!(kept(&report, &hard), Some(Kept::HardLinked));
+    assert!(report.expired.is_empty(), "{report:#?}");
+    assert!(written.exists() && outside.exists() && hard.exists());
+    // The switch off: kept for its reason, whatever its age.
+    let unread = host.file(&host.app("unread.log"), b"never read\n", old);
+    host.delete_undelivered = false;
+    let report = host.run();
+    assert_eq!(kept(&report, &unread), Some(Kept::NoReadPosition));
+    assert!(report.expired.is_empty(), "{report:#?}");
+    assert!(unread.exists());
+    host.delete_undelivered = true;
+    assert!(expired(&host.run(), &unread).is_some());
+}
+
+/// An undelivered file goes by the same safe delete as a delivered one: a line appended between
+/// the rename and the unlink puts it back, whole, and the journal forgets it.
+#[test]
+#[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
+fn an_undelivered_file_changed_during_the_delete_goes_back() {
+    let mut host = Host::new();
+    let file = host.file(&host.app("late.log"), b"never read\n", RETENTION + DAY);
+    let mut hook = |_: &Path, hidden: &Path| {
+        let mut out = OpenOptions::new().append(true).open(hidden).unwrap();
+        out.write_all(b"late line\n").unwrap();
+    };
+    let report = host.run_with(Some(&mut hook));
+    assert_eq!(kept(&report, &file), Some(Kept::ChangedDuringDelete));
+    assert!(report.expired.is_empty(), "{report:#?}");
+    assert_eq!(fs::read(&file).unwrap(), b"never read\nlate line\n");
+    assert!(!host.journal().exists());
 }
 
 /// The folder is swapped for a link to another folder between the rename and the unlink (F6 of

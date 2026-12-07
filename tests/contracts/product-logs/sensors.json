@@ -12,7 +12,7 @@
       "type": "bool"
     },
     {
-      "description": "Bytes of complete lines in the log files Vector follows that the log store has not acknowledged yet (Vector's read position moves only on the store's 2xx).",
+      "description": "Bytes of complete lines in the log files Vector follows that the log store has not acknowledged yet (Vector's read position moves only on the store's 2xx). Error, with what could not be seen in the comment, when the agent could not look at every followed file: the value then counts only the files it saw.",
       "name": "Undelivered bytes",
       "path": "Product logs/Undelivered bytes",
       "type": "int",
@@ -29,7 +29,7 @@
         "target": 3600,
         "template": "[$product]$path: log lines waiting $value s for the log store"
       },
-      "description": "How long the oldest lines of this host's log files have waited for the log store's acknowledgement, in seconds (0: nothing waits). Alert above 3600 s: the host keeps its files while delivery is broken, and this is where it shows.",
+      "description": "How long the oldest lines of this host's log files have waited for the log store's acknowledgement, in seconds (0: nothing waits). Alert above 3600 s: the host keeps an undelivered file only for its storage class's retention, then deletes it (`Undelivered files deleted`), and this is where it shows first. Error, with what could not be seen in the comment, when the agent could not look at every followed file: the value then counts only the files it saw.",
       "name": "Oldest undelivered",
       "path": "Product logs/Oldest undelivered",
       "type": "int",
@@ -50,6 +50,23 @@
       "unit": 1100
     },
     {
+      "alert": {
+        "destination": "fromParent",
+        "icon": "error",
+        "kind": "instant",
+        "operation": "greaterThan",
+        "property": "value",
+        "repeat": "hourly",
+        "target": 0,
+        "template": "[$product]$path: $value log files deleted without delivery after their retention"
+      },
+      "description": "Log files deleted in the last minute without being delivered: kept for their storage class's retention (never less than the host policy's minRetentionSecs) and unchanged for longer, so the log store would no longer keep their lines either. Error, with the last file, its size, age and why it was not delivered in the comment, when above 0; the agent's log names every file. Alert above 0. `Oldest undelivered` warns long before.",
+      "name": "Undelivered files deleted",
+      "path": "Product logs/Undelivered files deleted",
+      "type": "int",
+      "unit": 1100
+    },
+    {
       "aggregateData": true,
       "description": "The host configuration the server sent for this host's Vector: its version, and whether all of it is in effect (Error: a part was refused or Vector did not take it; the last good configuration keeps running).",
       "name": "Configuration",
@@ -59,7 +76,7 @@
   ],
   "source": {
     "aggregateData": true,
-    "description": "The state of this log source on the host: `ok`; `repeated first line` (files start with the same line, Vector reads one of them); `deletion off` (its configuration does not let the agent delete delivered files); `line too long` (a line over max_line_bytes, which Vector discards: the file stays until an administrator acts); `not applied` (the server's configuration was refused); `error`. The comment names the file or the reason.",
+    "description": "The state of this log source on the host: `ok`; `repeated first line` (files start with the same line, Vector reads one of them); `deletion off` (its configuration does not let the agent tell delivered files); `line too long` (a line over max_line_bytes, which Vector discards: the file is not delivered and stays for its retention); `undelivered deleted` (the last deletion pass deleted an undelivered file after its retention); `not applied` (the server's configuration was refused); `error`. The comment names the file or the reason.",
     "folder": "Product logs/Sources",
     "okState": "ok",
     "states": [
@@ -67,6 +84,7 @@
       "repeated first line",
       "deletion off",
       "line too long",
+      "undelivered deleted",
       "not applied",
       "error"
     ],

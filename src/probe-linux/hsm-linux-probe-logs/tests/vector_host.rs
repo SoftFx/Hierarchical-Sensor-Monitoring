@@ -292,7 +292,9 @@ impl Host {
                     "type": "file",
                     "include": [self.logs.join("app").join("*.log")],
                     "maxLineBytes": LIMIT,
-                    "retentionSecs": DAY.as_secs(),
+                    // Thirty days: the two-day-old undelivered files of the tests stay (the
+                    // delivery-bound retention deletes them only after it).
+                    "retentionSecs": 30 * DAY.as_secs(),
                     "globMinimumCooldownMs": 200
                 }
             },
@@ -975,7 +977,7 @@ fn a_delivered_file_is_deleted_and_nothing_else() {
     );
     assert!(!moved.join("old.log").exists());
     assert_eq!(fs::read(&decoy).unwrap(), b"not delivered\n");
-    assert_eq!(kept(&young), Some(Kept::NotOlderThanRetention));
+    assert_eq!(kept(&young), Some(Kept::ChangedRecently));
     assert_eq!(
         kept(&long),
         Some(Kept::LineTooLong),

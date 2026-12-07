@@ -30,7 +30,9 @@ use crate::host_config::{HostConfiguration, SourcePolicy, BASE_FILE, MAX_BYTES};
 use crate::metrics::MetricsSource;
 use crate::platform::{PathFlavor, Platform};
 use crate::policy::Policy;
-use crate::report::{problem_of, source_states, Counter, LagTracker};
+use crate::report::{
+    pass_problems, problem_of, source_states, Counter, DeletionTotals, LagTracker,
+};
 use crate::rule::PassReport;
 use crate::service::VectorService;
 use crate::status::{ConfigurationStatus, Status, VectorStatus};
@@ -83,7 +85,7 @@ pub struct WindowsAgent<V = WinValidate, S = ScmService, M = FileMetrics> {
     lag: LagTracker,
     errors: Counter,
     discarded: Counter,
-    deleted_total: u64,
+    deleted: DeletionTotals,
     applied: Option<(HostConfiguration, Policy, ApplyReport, Instant)>,
     deletion: Option<(PassReport, Instant)>,
 }
@@ -145,7 +147,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             lag: LagTracker::default(),
             errors: Counter::default(),
             discarded: Counter::default(),
-            deleted_total: 0,
+            deleted: DeletionTotals::default(),
             applied: None,
             deletion: None,
         })
@@ -227,7 +229,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             .map(|policy| policy.read_roots.clone())
             .unwrap_or_default();
         let survey = Survey::take(&sources, &read_roots);
-        status.lag = self.lag.update(&survey.undelivered(), mono);
+        status.lag = self.lag.measure(&survey, mono);
 
         // 3. Deletion, when due.
         let due = self
@@ -237,18 +239,15 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
         if let (true, Some(policy)) = (due, policy) {
             self.deleter.policy = policy;
             let report = self.deleter.run(&sources, &policies, &survey, now, None);
-            self.deleted_total += report.deleted.len() as u64;
+            // The agent logs each line (rule 8: an undelivered file is never deleted silently).
+            status.undelivered_deleted = self.deleted.add(&report);
             self.deletion = Some((report, mono));
         }
-        if let Some((report, _)) = &self.deletion {
-            status.problems.extend(
-                report
-                    .doubts
-                    .iter()
-                    .map(|doubt| format!("deletion skipped: {doubt}")),
-            );
-        }
-        status.deleted_total = self.deleted_total;
+        status.problems.extend(pass_problems(
+            &survey,
+            self.deletion.as_ref().map(|(report, _)| report),
+        ));
+        self.deleted.write(&mut status);
 
         // 4. Vector.
         let active = self.applier.service.is_active();
