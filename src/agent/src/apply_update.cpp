@@ -426,9 +426,10 @@ namespace hsm::agent
         // failed one removed: it is not what the service is registered with any more, and a later
         // update stages its own under that name. False when there was no previous binary to put back:
         // the new one then stays where it is — a version that did not pass the gate is still what the
-        // service is registered with. `failed_removed` says whether the failed binary could be
-        // removed; one that could not (it still runs) stays as hsm-agent.new.exe until the next
-        // start of the service.
+        // service is registered with. `failed_removed` says whether the failed binary is gone: it went
+        // back to hsm-agent.new.exe and was removed from there, or it could not go there and was
+        // overwritten by the previous one. One that could not be removed (it still runs) stays as
+        // hsm-agent.new.exe until the next start of the service.
         bool PutPreviousBack(const UpdateFiles& files, bool& failed_removed)
         {
             failed_removed = false;
@@ -436,15 +437,21 @@ namespace hsm::agent
             if (!IsFile(files.old_exe))
                 return false;
 
-            MoveFileExW(files.exe.c_str(), files.new_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+            // The failed binary back to hsm-agent.new.exe, to be removed next. One that cannot go
+            // there — the name is taken by a file something else holds — is overwritten by the
+            // previous binary below instead: the removal it would get. The previous binary is what
+            // must go back, whatever became of the failed one.
+            const bool moved_aside = MoveFileExW(files.exe.c_str(), files.new_exe.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
             if (!MoveFileExW(files.old_exe.c_str(), files.exe.c_str(), MOVEFILE_REPLACE_EXISTING))
             {
-                // The new binary was moved out of the way: it goes back, so that there is one.
-                MoveFileExW(files.new_exe.c_str(), files.exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+                // The new binary was moved out of the way: it goes back, so that there is one. Only
+                // that one: nothing else at that name is put under the service.
+                if (moved_aside)
+                    MoveFileExW(files.new_exe.c_str(), files.exe.c_str(), MOVEFILE_REPLACE_EXISTING);
                 return false;
             }
 
-            failed_removed = DeleteFileW(files.new_exe.c_str()) != FALSE;
+            failed_removed = !moved_aside || DeleteFileW(files.new_exe.c_str()) != FALSE;
             return true;
         }
 
@@ -500,7 +507,7 @@ namespace hsm::agent
         return ERROR_INSUFFICIENT_BUFFER;
     }
 
-    ScopedPrivilege::ScopedPrivilege(const wchar_t* name)
+    ScopedPrivilege::ScopedPrivilege(const wchar_t* name, bool on)
     {
         if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token_))
         {
@@ -509,7 +516,7 @@ namespace hsm::agent
         }
         TOKEN_PRIVILEGES asked = {};
         asked.PrivilegeCount = 1;
-        asked.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        asked.Privileges[0].Attributes = on ? SE_PRIVILEGE_ENABLED : 0;
         if (!LookupPrivilegeValueW(nullptr, name, &asked.Privileges[0].Luid))
         {
             error_ = GetLastError();
@@ -557,12 +564,39 @@ namespace hsm::agent
 
         // Refused for access: once more with the privilege switched on, for this call alone.
         const ScopedPrivilege debug(L"SeDebugPrivilege");
-        if (!debug.enabled())
+        if (!debug.switched())
             return nullptr;
         process = OpenProcess(access, FALSE, process_id);
         if (process == nullptr)
             error = GetLastError();
         return process;
+    }
+
+    UpdateMutex::UpdateMutex()
+    {
+        // No ownership is taken: the mutex stands for "an update runs" by existing, and it exists
+        // for as long as the update holds its handle.
+        SetLastError(ERROR_SUCCESS);
+        mutex_ = CreateMutexW(nullptr, FALSE, kUpdateMutex);
+        if (mutex_ == nullptr)
+        {
+            error_ = GetLastError();
+            return;
+        }
+        if (GetLastError() == ERROR_ALREADY_EXISTS)
+        {
+            CloseHandle(mutex_);
+            mutex_ = nullptr;
+            state_ = State::HeldByAnother;
+            return;
+        }
+        state_ = State::Taken;
+    }
+
+    UpdateMutex::~UpdateMutex()
+    {
+        if (mutex_ != nullptr)
+            CloseHandle(mutex_);
     }
 
     std::unique_ptr<ServiceControl> ScmServiceControlFor(SC_HANDLE service, const ApplyLogFn& log)

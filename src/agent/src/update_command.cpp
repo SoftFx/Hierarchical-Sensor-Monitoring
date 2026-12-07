@@ -11,11 +11,14 @@
 // agent is installed (#1812) — and refuse any other copy (one run from a downloaded bundle): the
 // version they compare is the one compiled into the exe that runs them, and only the service's own
 // binary can be swapped under the service. --update then goes on, in this very process:
-//   1. Refuse a service whose start type is disabled: the health gate could not start it.
-//   2. Download GET /api/agent/exe (Key header), verify the SHA-256 against the manifest, stage
+//   1. One at a time on a machine (UpdateMutex, a named mutex held for the whole command): a second
+//      --update, while one runs, is refused with exit 1 before anything is read. It would stage its
+//      binary while the first is in its health gate, and stop the service under that gate.
+//   2. Refuse a service whose start type is disabled: the health gate could not start it.
+//   3. Download GET /api/agent/exe (Key header), verify the SHA-256 against the manifest, stage
 //      the file as hsm-agent.new.exe — held open until the service is stopped, so that a service
 //      started again meanwhile cannot delete it as a leftover.
-//   3. ApplyStagedUpdate (apply_update.cpp): stop, swap, start, the health gate, the rollback.
+//   4. ApplyStagedUpdate (apply_update.cpp): stop, swap, start, the health gate, the rollback.
 //
 // Exit codes, apart from the agent's usual 1 (error), so that a script or an orchestrator can tell
 // the outcomes apart:
@@ -370,6 +373,15 @@ namespace hsm::agent
 
     int RunUpdate(const std::wstring& config_path, bool allow_downgrade, bool allow_untrusted)
     {
+        // One at a time, for the whole command. A second --update, staging its binary while this one
+        // is in its health gate, would stop the service under the gate: a good version rolled back.
+        const UpdateMutex one;
+        if (one.state() == UpdateMutex::State::HeldByAnother)
+            return Refuse("another --update is running on this machine; nothing is changed. Run it again once that one has ended");
+        if (one.state() == UpdateMutex::State::NotTaken)
+            return Refuse("cannot take the mutex that keeps updates one at a time on this machine (error " + std::to_string(one.error()) +
+                          "); nothing is changed");
+
         ServiceRegistration registration;
         AgentConfig config;
         Offered offered;

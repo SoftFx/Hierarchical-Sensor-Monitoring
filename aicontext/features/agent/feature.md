@@ -292,6 +292,12 @@ names another server, or another key, updates from that server what the service 
      installs nothing: the staged file is removed (`StageDownloaded`).
      The staged file is held open, without sharing, until the service is stopped (`StagedFile`): a
      service started again meanwhile cannot delete it as a leftover.
+     The whole command is one at a time on a machine: a named mutex (`UpdateMutex`,
+     `Global\HSMAgentUpdate`) is held from before anything is read to the end, and a second
+     `--update` is refused with exit 1. It would stage its binary under the first one's swap — the
+     staged file is let go of there — and stop the service under its health gate, which reports a
+     good version as failed and puts the previous one back. `--check-update` takes none: it changes
+     nothing.
   3. Stop the service through the SCM (`SERVICE_CONTROL_STOP`, the same graceful `RequestStop()` the
      agent always had) and wait for `STOPPED`, at most 60 s — and for the process of the service to
      exit: until it does, the previous process still holds the single-instance mutex, and a start in
@@ -317,7 +323,10 @@ names another server, or another key, updates from that server what the service 
      left to wait for. If the service does not get to `RUNNING`, stop it — asked for 15 s, again
      while it is still starting; a process still hung in `START_PENDING` when the time is up is ended,
      it failed the gate; one that is stopping gets 30 s more — put the previous binary back, remove
-     the failed one, and start the previous version again, from a start of the command, with up to
+     the failed one (it goes back to `hsm-agent.new.exe` and is removed from there; one that cannot
+     go there, the name being taken by a file something else holds, is overwritten by the previous
+     one instead — the removal it would get — and not reported as left behind), and start the
+     previous version again, from a start of the command, with up to
      three tries (each one stopped first when it does not come up; what was started on the last try is
      not stopped — it is the version the administrator had, and it may still come up). The gate
      passes the moment `SERVICE_RUNNING` is seen: a
@@ -582,9 +591,10 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   the certificate and from one that would accept any. `ParseServerUrl` gives an `http://` address
   the same host and port as an `https://` one, and the config's port whatever port the address
   names (dropped, as the collector drops it; a bracketed IPv6 literal keeps its colons).
-- Windows-only tests of the update's core (#2026, same exe; 15 cases, `agent_apply_update_*`), through
+- Windows-only tests of the update's core (#2026, same exe; 16 cases, `agent_apply_update_*`), through
   the `ServiceControl` seam of #1812: `ApplyStagedUpdate` runs on a temp directory with an install
-  exe ("old") and a staged one ("new"), against a scripted service whose every answer the test sets.
+  exe ("old") and a staged one ("new"), against a scripted service whose every answer the test sets
+  and a hook into its health gate, for what happens on the machine meanwhile.
   The swap and the start on the new binary; nothing staged changes nothing (the service is neither
   stopped nor started); a service that does not stop is left as it is; a rename that fails starts the
   old binary again; a start that fails and a health gate that fails roll back with exit 2, the failed
@@ -592,7 +602,9 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   runs the exit code is 1 with what the service is doing then — "start it by hand" of one that is
   stopped, "still starting" of one that is; a service registered with another binary, or one
   that cannot be told, is refused before anything is touched; a new version that cannot be stopped is
-  not reported as rolled back (1, "may still be running"); a service stopped before the update is
+  not reported as rolled back (1, "may still be running"); a failed binary that cannot be moved
+  back to `hsm-agent.new.exe`, the name being held by another file meanwhile, is overwritten by the
+  previous one and not reported as left behind; a service stopped before the update is
   stopped again after the gate; one whose state cannot be read is left alone, nothing changed; one
   started again by something else in between is stopped and
   started once more; a rollback on a stopped service starts nothing.
@@ -637,14 +649,21 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   `ERROR_INVALID_PARAMETER`; the refused right then: a token that holds `SeDebugPrivilege` — the
   elevated CI runner — gets the handle, and is refused it again once the call is over, so the
   privilege is not left on; a token without it — an unelevated run — is refused with
-  `ERROR_ACCESS_DENIED`. The DACL is put back, and the right is had plainly again.) With the
-  privilege asked for off instead of on, never switched off again, `enabled()` answering yes
-  whatever happened, a privilege the token lacks reported as had, the plain open skipped and the
-  error of a refused open lost, each fails unelevated. Not told apart unelevated: which error a
-  refused retry answers. Read, not tested: what `ScmServiceControl` says when it cannot wait for
-  the process or end it — that needs a running service this process may stop and a process it
-  cannot open; the manual scenario below checks that the line is absent on a machine where all
-  can be had.
+  `ERROR_ACCESS_DENIED`. The DACL is put back, and the right is had plainly again.) The CI
+  runner's token has `SeDebugPrivilege` switched on from the start — its first run there skipped,
+  the test's process being opened whatever the DACL said — so the test switches it off for its
+  case, and back on after. With on and off swapped, the privilege never switched back,
+  `switched()` answering yes whatever happened, a privilege the token lacks reported as switched,
+  the plain open skipped and the error of a refused open lost, each fails unelevated. Not told
+  apart unelevated: which error a refused retry answers. Read, not tested: what `ScmServiceControl`
+  says when it cannot wait for the process or end it — that needs a running service this process
+  may stop and a process it cannot open; the manual scenario below checks that the line is absent
+  on a machine where all can be had.
+- Windows-only test of one `--update` at a time (#2033, the PR's eleventh review: nothing kept two
+  apart between the stop and the swap): `agent_update_one_update_at_a_time`. A second `UpdateMutex`
+  taken while one lives is `HeldByAnother`; let go of, it is `Taken` again — the mutex exists only
+  while a handle is open. With another update's mutex taken for free, or one that is already there
+  reported as not made, it fails.
 - **CI build lane (W8):** `.github/workflows/agent-windows-build.yml` — windows-latest, vcpkg curl,
   configures + builds `src/agent` Release with warnings-as-errors, runs the agent's `ctest` (the whole
   suite, the Windows-only tests of this section included), and uploads

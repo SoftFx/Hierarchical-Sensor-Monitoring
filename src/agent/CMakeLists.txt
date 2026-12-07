@@ -157,6 +157,7 @@ if(HSM_AGENT_BUILD_TESTS)
                 agent_update_reads_a_real_service_registration
                 agent_update_privilege_is_switched_on_for_a_moment
                 agent_update_process_the_dacl_refuses_is_opened_by_privilege
+                agent_update_one_update_at_a_time
                 agent_update_manifest_needs_a_version_and_a_hash
                 agent_update_certificate_is_checked_unless_accepted
                 agent_update_staged_binary_is_hashed_and_removed_on_a_mismatch
@@ -169,6 +170,7 @@ if(HSM_AGENT_BUILD_TESTS)
                 agent_apply_update_retries_start_after_rollback
                 agent_apply_update_refuses_another_binary
                 agent_apply_update_unstoppable_new_binary_is_not_reported_as_rolled_back
+                agent_apply_update_failed_binary_that_cannot_be_moved_aside_is_overwritten
                 agent_apply_update_stopped_before_is_stopped_again
                 agent_apply_update_started_again_by_something_else_is_restarted
                 agent_apply_update_rollback_on_a_stopped_service_starts_nothing

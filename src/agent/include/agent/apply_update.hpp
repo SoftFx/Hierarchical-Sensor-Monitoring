@@ -113,18 +113,19 @@ namespace hsm::agent
     /// Win32 error when not (a handle without `SERVICE_QUERY_CONFIG` gets `ERROR_ACCESS_DENIED`).
     DWORD ReadServiceRegistration(SC_HANDLE service, ServiceRegistration& registration);
 
-    /// A privilege of this process's token, switched on for as long as the object lives and off again
-    /// when it was off. One the token does not hold is not switched on: `enabled()` is false and
-    /// `error()` says why (`ERROR_NOT_ALL_ASSIGNED` for a privilege the token lacks).
+    /// A privilege of this process's token, switched on — or, for `on` false, off — for as long as
+    /// the object lives, and back as it was when it is gone. One the token does not hold is not
+    /// switched: `switched()` is false and `error()` says why (`ERROR_NOT_ALL_ASSIGNED` for a
+    /// privilege the token lacks).
     class ScopedPrivilege
     {
     public:
-        explicit ScopedPrivilege(const wchar_t* name);
+        explicit ScopedPrivilege(const wchar_t* name, bool on = true);
         ~ScopedPrivilege();
         ScopedPrivilege(const ScopedPrivilege&) = delete;
         ScopedPrivilege& operator=(const ScopedPrivilege&) = delete;
 
-        bool enabled() const { return error_ == ERROR_SUCCESS; }
+        bool switched() const { return error_ == ERROR_SUCCESS; } ///< the privilege is as asked while the object lives
         DWORD error() const { return error_; }
 
     private:
@@ -137,11 +138,44 @@ namespace hsm::agent
     /// `PROCESS_TERMINATE` to end it. --update runs as an administrator and the service as
     /// LocalSystem, and what the process grants that account is the machine's to say: the right is
     /// asked for plainly first and, refused for access, once more with SeDebugPrivilege switched on
-    /// for that call — the privilege an elevated administrator's token holds, off by default, that
-    /// opens a process whatever its DACL grants. Null, and `error` says how the open was refused
-    /// last, when the token holds no such privilege or the process refuses it again. A process that
-    /// is gone answers `ERROR_INVALID_PARAMETER`.
+    /// for that call — the privilege an administrator's elevated token holds, which opens a process
+    /// whatever its DACL grants. (A token that has it switched on already gets the plain open
+    /// granted.) Null, and `error` says how the open was refused last, when the token holds no such
+    /// privilege or the process refuses it again. A process that is gone answers
+    /// `ERROR_INVALID_PARAMETER`.
     HANDLE OpenServiceProcess(DWORD process_id, DWORD access, DWORD& error);
+
+    /// The mutex that makes --update one at a time on a machine (`UpdateMutex`).
+    constexpr const wchar_t* kUpdateMutex = L"Global\\HSMAgentUpdate";
+
+    /// One --update at a time on a machine, taken for the whole command. Two would stage under each
+    /// other's swap, stop the service under each other's health gate and move the same three files:
+    /// one of them would report a good version as failed and put the previous binary back. Named,
+    /// so it holds across sessions; it exists only while a handle is open, so an update that died
+    /// leaves nothing to be cleared. --check-update takes none: it changes nothing.
+    class UpdateMutex
+    {
+    public:
+        enum class State
+        {
+            Taken,         ///< this process runs the update, until the object is gone
+            HeldByAnother, ///< another --update runs: refuse
+            NotTaken       ///< the mutex could not be made on this machine (`error()`)
+        };
+
+        UpdateMutex();
+        ~UpdateMutex();
+        UpdateMutex(const UpdateMutex&) = delete;
+        UpdateMutex& operator=(const UpdateMutex&) = delete;
+
+        State state() const { return state_; }
+        DWORD error() const { return error_; }
+
+    private:
+        HANDLE mutex_ = nullptr;
+        State state_ = State::NotTaken;
+        DWORD error_ = ERROR_SUCCESS;
+    };
 
     /// The HSMAgent service behind the seam. `service` is an open handle to it, with the rights the
     /// swap needs (`SERVICE_QUERY_STATUS`, `SERVICE_QUERY_CONFIG`, `SERVICE_START`,

@@ -38,6 +38,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1706,10 +1707,19 @@ namespace
 
         {
             const hsm::agent::ScopedPrivilege scope(L"SeIncreaseWorkingSetPrivilege");
-            Check(scope.enabled(), "a privilege the token holds is switched on: error " + std::to_string(scope.error()));
+            Check(scope.switched(), "a privilege the token holds is switched on: error " + std::to_string(scope.error()));
             bool now = false;
             TokenHolds(L"SeIncreaseWorkingSetPrivilege", now);
             Check(now, "and the token says so while the scope lives");
+            {
+                // Off for a moment in there: what a token that has it on from the start needs.
+                const hsm::agent::ScopedPrivilege off(L"SeIncreaseWorkingSetPrivilege", false);
+                Check(off.switched(), "and switched off: error " + std::to_string(off.error()));
+                TokenHolds(L"SeIncreaseWorkingSetPrivilege", now);
+                Check(!now, "and the token says so while that lives");
+            }
+            TokenHolds(L"SeIncreaseWorkingSetPrivilege", now);
+            Check(now, "and on again once that is gone, as the outer one asked");
         }
         bool after = true;
         TokenHolds(L"SeIncreaseWorkingSetPrivilege", after);
@@ -1717,7 +1727,7 @@ namespace
 
         const bool tcb = TokenHolds(L"SeTcbPrivilege", before);
         const hsm::agent::ScopedPrivilege none(L"SeTcbPrivilege");
-        CheckEq(none.enabled(), tcb, "a privilege the token does not hold is not switched on");
+        CheckEq(none.switched(), tcb, "a privilege the token does not hold is not switched on");
         if (!tcb)
             CheckEq(none.error(), DWORD(ERROR_NOT_ALL_ASSIGNED), "and says so");
     }
@@ -1737,6 +1747,16 @@ namespace
 
         bool debug_on = false;
         const bool holds_debug = TokenHolds(L"SeDebugPrivilege", debug_on);
+
+        // A token can have SeDebugPrivilege switched on from the start — the CI runner's does — and
+        // then opens whatever the DACL says. For the case here it is switched off, and back on after.
+        std::unique_ptr<hsm::agent::ScopedPrivilege> debug_off;
+        if (holds_debug && debug_on)
+        {
+            debug_off = std::make_unique<hsm::agent::ScopedPrivilege>(L"SeDebugPrivilege", false);
+            TokenHolds(L"SeDebugPrivilege", debug_on);
+            Check(!debug_on, "setup: SeDebugPrivilege is switched off for this case");
+        }
 
         const DWORD pid = GetCurrentProcessId();
         // What the process grants is had without any privilege.
@@ -1788,7 +1808,7 @@ namespace
             CloseHandle(plain);
         if (plainly)
         {
-            std::cout << "  this token's process is opened whatever its DACL says (SeDebugPrivilege is on: " << debug_on << ")\n";
+            std::cout << "  this token's process is opened whatever its DACL says, with SeDebugPrivilege off or absent\n";
             g_skipped = true;
             return;
         }
@@ -1818,6 +1838,38 @@ namespace
         Check(back != nullptr, "and the right is had plainly again, as to begin with");
         if (back != nullptr)
             CloseHandle(back);
+
+        // As it was, where it was switched off above.
+        if (debug_off)
+        {
+            debug_off.reset();
+            TokenHolds(L"SeDebugPrivilege", debug_on);
+            Check(debug_on, "SeDebugPrivilege is back on, as the token had it");
+        }
+    }
+
+    // One --update at a time on a machine (UpdateMutex). The PR's eleventh review found nothing to
+    // keep two apart: a second one, staging its binary while the first is in its health gate, would
+    // stop the service under that gate, and a good version be rolled back. A token that cannot make
+    // a mutex in the global namespace has nothing to show here; elevated — as --update needs, and as
+    // the CI runner is — it must be able to.
+    void UpdateOneUpdateAtATime()
+    {
+        {
+            const hsm::agent::UpdateMutex first;
+            if (first.state() == hsm::agent::UpdateMutex::State::NotTaken && !IsElevatedAdmin())
+            {
+                std::cout << "  this token cannot make a mutex in the global namespace (error " << first.error() << ")\n";
+                g_skipped = true;
+                return;
+            }
+            Check(first.state() == hsm::agent::UpdateMutex::State::Taken, "the update's mutex is taken: error " + std::to_string(first.error()));
+            const hsm::agent::UpdateMutex second;
+            Check(second.state() == hsm::agent::UpdateMutex::State::HeldByAnother, "and one taken meanwhile is another update's");
+        }
+        const hsm::agent::UpdateMutex again;
+        Check(again.state() == hsm::agent::UpdateMutex::State::Taken,
+              "let go of, it is taken again: an update that ended leaves nothing behind");
     }
 
     // --- What stands between the server and the binary --update installs (#2026) -------------------
@@ -1921,6 +1973,7 @@ namespace
                                                             // ERROR_SERVICE_ALREADY_RUNNING: something else had it running
         std::vector<bool> running_answers{ true };
         std::vector<hsm::agent::ServiceBinaryMatch> binary_answers{ hsm::agent::ServiceBinaryMatch::Same };
+        std::function<void()> at_gate; // called as the gate is waited for: what happens meanwhile, on the machine
 
         int state_calls = 0, stop_calls = 0, start_calls = 0, running_calls = 0, runs_exe_calls = 0;
         std::vector<std::string> started_on; // content of the exe at each TryStart()
@@ -1932,7 +1985,12 @@ namespace
             started_on.push_back(ReadText(exe_));
             return Next(start_answers, start_calls++);
         }
-        bool WaitUntilRunning(unsigned) override { return Next(running_answers, running_calls++); }
+        bool WaitUntilRunning(unsigned) override
+        {
+            if (at_gate)
+                at_gate();
+            return Next(running_answers, running_calls++);
+        }
         hsm::agent::ServiceBinaryMatch RunsExe(const std::wstring&) override
         {
             const std::size_t i = static_cast<std::size_t>(runs_exe_calls++);
@@ -2169,6 +2227,36 @@ namespace
         Check(fx.Said("may still be running", true), "the log says the new version may still be running");
     }
 
+    // Something else holds the name hsm-agent.new.exe when the rollback comes: it took it once the
+    // staged file was let go of and renamed away. The failed binary cannot go back under that name
+    // then. It is overwritten by the previous one — the removal it would get — and the update does
+    // not report it as left behind; what is at that name is not the update's to describe.
+    void ApplyUpdateFailedBinaryThatCannotBeMovedAsideIsOverwritten()
+    {
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.running_answers = { false, true }; // the new version fails its gate, the previous one passes
+        HANDLE squatter = INVALID_HANDLE_VALUE;    // a file something else keeps at the staged name
+        service.at_gate = [&] {
+            if (squatter != INVALID_HANDLE_VALUE)
+                return;
+            WriteText(fx.files.new_exe, "someone else's");
+            squatter = CreateFileW(fx.files.new_exe.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        };
+        const int code = fx.Apply(service);
+        if (squatter != INVALID_HANDLE_VALUE)
+            CloseHandle(squatter);
+
+        Check(squatter != INVALID_HANDLE_VALUE, "setup: the staged name was taken and held during the gate");
+        CheckEq(code, 2, "rolled back, and the previous version started again");
+        CheckEq(fx.Exe(), std::string("old"), "the previous binary is back as hsm-agent.exe");
+        Check(!fx.Has(fx.files.old_exe), "and gone from hsm-agent.old.exe");
+        CheckEq(ReadText(fx.files.new_exe), std::string("someone else's"), "the file that took the staged name is where it was");
+        Check(!fx.Said("could not be removed", true), "and the update does not say the failed binary stayed behind");
+        Check(service.started_on.size() == 2 && service.started_on[0] == "new" && service.started_on[1] == "old",
+              "started on the new binary, then on the previous one");
+    }
+
     void ApplyUpdateStoppedBeforeIsStoppedAgain()
     {
         // The gate has to start the service. One that was stopped before the update is stopped again:
@@ -2248,6 +2336,7 @@ namespace
             { "agent_update_reads_a_real_service_registration", UpdateReadsARealServiceRegistration },
             { "agent_update_privilege_is_switched_on_for_a_moment", UpdatePrivilegeIsSwitchedOnForAMoment },
             { "agent_update_process_the_dacl_refuses_is_opened_by_privilege", UpdateProcessTheDaclRefusesIsOpenedByPrivilege },
+            { "agent_update_one_update_at_a_time", UpdateOneUpdateAtATime },
             { "agent_update_manifest_needs_a_version_and_a_hash", UpdateManifestCarriesAVersionAndAHash },
             { "agent_update_certificate_is_checked_unless_accepted", UpdateCertificateIsCheckedUnlessAccepted },
             { "agent_update_staged_binary_is_hashed_and_removed_on_a_mismatch", UpdateStagedBinaryIsHashedAndRemovedOnAMismatch },
@@ -2263,6 +2352,7 @@ namespace
             { "agent_apply_update_unreadable_state_changes_nothing", ApplyUpdateUnreadableStateChangesNothing },
             { "agent_apply_update_refuses_another_binary", ApplyUpdateRefusesAnotherBinary },
             { "agent_apply_update_unstoppable_new_binary_is_not_reported_as_rolled_back", ApplyUpdateUnstoppableNewBinaryIsNotReportedAsRolledBack },
+            { "agent_apply_update_failed_binary_that_cannot_be_moved_aside_is_overwritten", ApplyUpdateFailedBinaryThatCannotBeMovedAsideIsOverwritten },
             { "agent_apply_update_stopped_before_is_stopped_again", ApplyUpdateStoppedBeforeIsStoppedAgain },
             { "agent_apply_update_rollback_on_a_stopped_service_starts_nothing", ApplyUpdateRollbackOnAStoppedServiceStartsNothing },
             { "agent_apply_update_started_again_by_something_else_is_restarted", ApplyUpdateStartedAgainBySomethingElseIsRestarted },
