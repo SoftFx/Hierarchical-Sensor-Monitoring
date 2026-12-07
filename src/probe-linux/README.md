@@ -1188,6 +1188,25 @@ defence is its input.
 
 A missing or stale status (older than 90 s) posts nothing, so `Vector running` turns to Timeout.
 
+**Troubleshooting: why a file is not deleted.** Most reasons a pass keeps a file (changed within
+the quiet period, no read position, read in more than one source, not read to its end, held for
+writing…) reach neither the status nor the journal. `sudo hsm-linux-probe-logs --explain` (same
+`--policy`, `--host-configuration`, `--state-dir` and `--vector` options and defaults as the
+service) runs the deletion pass's own decisions — the rule, the long-line check, the writer scan,
+the folder opened beneath its deletion root, the free hidden name — and stops where a pass would
+write the journal and rename: it never renames, deletes, writes the journal or `status.json`, or
+touches Vector or its units. It prints the policy values, the host configuration's version, each
+file source with the server's retention and line limit and what keeps its files from counting as
+delivered, the journal's entries, the survey's doubts and the sources whose checkpoints it read
+(a stale source folder in `data/` makes a file "read in several sources"), then one line per
+file: source, path, size, how long unchanged, fingerprint checksum and every read position, and
+`DELETE` (delivered), `DELETE UNDELIVERED` (past its retention, with why) or `KEEP <reason>` with
+the reason's details and when it would go. It exits 0. It sees the host's own mount view; to see
+the helper unit's (its deletion roots bound from `/run/hsm-linux-probe-view`), run it in the unit's
+mount namespace: `sudo nsenter -t "$(systemctl show -p MainPID --value hsm-linux-probe-logs)" -m
+hsm-linux-probe-logs --explain`. It does not know when the running helper's next pass is due (5
+minutes after its last).
+
 ## Crate layout
 
 ```
@@ -1204,8 +1223,9 @@ src/probe-linux/
                        clocks) is shared with the probe
   hsm-linux-probe-logs/ product logs (#2040): Vector's file fingerprint and checkpoint reader, tested
                        against the bundled Vector on Linux and Windows (tests/bundled_vector.rs); the root helper
-                       hsm-linux-probe-logs (configuration apply, deletion, status; tests/apply.rs,
-                       tests/deletion.rs, tests/vector_host.rs against the real Vector); platform.rs
+                       hsm-linux-probe-logs (configuration apply, deletion, status, --explain;
+                       tests/apply.rs, tests/deletion.rs, tests/explain.rs, tests/vector_host.rs
+                       against the real Vector); platform.rs
                        (Linux or Windows path rules, a runtime value), apply/ (the portable applier;
                        apply/unix.rs the Linux state folder and vector validate), sensors.rs (the
                        Product logs sensor table and readings the probe posts)

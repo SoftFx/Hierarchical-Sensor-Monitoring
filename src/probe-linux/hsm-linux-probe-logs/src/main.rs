@@ -11,7 +11,14 @@
 //! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --write-unit-drop-ins
 //! hsm-linux-probe-logs [--policy <path>] --prepare-view read|delete
 //! hsm-linux-probe-logs --clear-view read|delete
+//! hsm-linux-probe-logs [--host-configuration <path>] [--policy <path>] [--state-dir <path>]
+//!                      [--vector <path>] --explain
 //! ```
+//!
+//! `--explain` prints to stdout what the next deletion pass would do with every log file and why
+//! (`hsm_linux_probe_logs::explain`), and changes nothing: no rename, no delete, no journal, no
+//! status file, nothing of Vector's. It needs root, as the service does, to read every file and
+//! `/proc`; it exits 0 whatever it finds.
 //!
 //! `--write-unit-drop-ins` writes the two drop-ins made from the policy under the unit folder
 //! (`/etc/systemd/system`): the helper unit's writable deletion roots and the folders Vector's
@@ -49,6 +56,7 @@ mod linux {
 
     use hsm_linux_probe_logs::apply::{Applier, Layout, Timeouts, VectorValidate};
     use hsm_linux_probe_logs::deletion::{Deleter, CONVENTIONAL_ROOT, JOURNAL_FILE};
+    use hsm_linux_probe_logs::explain;
     use hsm_linux_probe_logs::helper::{Helper, Settings};
     use hsm_linux_probe_logs::metrics::SocketMetrics;
     use hsm_linux_probe_logs::policy::{self, Policy, ViewKind};
@@ -88,6 +96,7 @@ mod linux {
         write_unit_drop_ins: bool,
         prepare_view: Option<ViewKind>,
         clear_view: Option<ViewKind>,
+        explain: bool,
     }
 
     fn parse_args() -> Result<Args, String> {
@@ -102,6 +111,7 @@ mod linux {
             write_unit_drop_ins: false,
             prepare_view: None,
             clear_view: None,
+            explain: false,
         };
         let mut list = std::env::args().skip(1);
         while let Some(arg) = list.next() {
@@ -125,6 +135,7 @@ mod linux {
                 "--policy" => args.policy = value(&arg)?.into(),
                 "--write-unit-drop-ins" => args.write_unit_drop_ins = true,
                 "--once" => args.once = true,
+                "--explain" => args.explain = true,
                 "--version" => {
                     println!("hsm-linux-probe-logs {}", env!("CARGO_PKG_VERSION"));
                     std::process::exit(0);
@@ -248,6 +259,23 @@ mod linux {
             for note in view::clear(view::default_dir(), kind) {
                 eprintln!("hsm-linux-probe-logs: {} view: {note}", kind.name());
             }
+            return ExitCode::SUCCESS;
+        }
+        if args.explain {
+            // Before anything the service sets up (the metrics socket, the shared folder): this
+            // mode only reads. `--vector` is accepted for the service's command line; nothing
+            // runs Vector here.
+            let mut owners = vec![0];
+            owners.extend(user_of(PROBE_USER).map(|(uid, _)| uid));
+            let inputs = explain::Inputs {
+                policy: args.policy.clone(),
+                host_configuration: args.host_configuration.clone(),
+                state_dir: args.state_dir.clone(),
+                owners,
+                proc_root: PathBuf::from("/proc"),
+                conventional_root: PathBuf::from(CONVENTIONAL_ROOT),
+            };
+            print!("{}", explain::explain(&inputs, SystemTime::now()));
             return ExitCode::SUCCESS;
         }
         let (Some(vector_user), Some(validate_user)) =

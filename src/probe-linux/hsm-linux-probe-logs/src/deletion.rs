@@ -75,6 +75,21 @@ const PUT_BACK_NAMES: u32 = 99;
 /// second writer scan (original path, hidden path).
 pub type AfterRename<'a> = &'a mut dyn FnMut(&Path, &Path);
 
+/// What a pass would decide now, from [`Deleter::explain`].
+#[derive(Debug)]
+pub struct Explanation<'s> {
+    /// Every surveyed file, in the survey's order: `Ok` when a pass would delete it (and why),
+    /// `Err` why it would keep it.
+    pub files: Vec<(&'s SurveyedFile, Result<Verdict, Kept>)>,
+    /// What keeps every file of the pass, or every file the rule let go (the writer scan).
+    pub doubts: Vec<String>,
+    /// What the journal names: a pass first puts these back, and one that put any back deletes
+    /// nothing.
+    pub journal: Vec<JournalEntry>,
+    /// Why the journal cannot be read (nothing is deleted meanwhile).
+    pub journal_problem: Option<String>,
+}
+
 /// One hidden name between the rename and the unlink or the rename back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEntry {
@@ -307,20 +322,7 @@ impl Deleter {
         after_rename: Option<AfterRename<'_>>,
     ) -> PassReport {
         let mut report = PassReport::default();
-        if let Some(problem) = self.journal.reload_if_unreadable() {
-            let message = format!(
-                "{problem}; nothing is deleted until it can be read (it is never written over)"
-            );
-            report.doubts.push(message.clone());
-            for file in &survey.files {
-                report.kept.push((
-                    file.source.clone(),
-                    file.path.clone(),
-                    Kept::Error {
-                        message: message.clone(),
-                    },
-                ));
-            }
+        if self.journal_unreadable(&mut report, survey) {
             return report;
         }
         let restored = self.recover(sources);
@@ -334,6 +336,82 @@ impl Deleter {
         self.report_hidden(&mut report, sources);
         report.notes.append(&mut self.notes);
         report
+    }
+
+    /// What [`Deleter::run`] would decide for every surveyed file now, changing nothing: the same
+    /// decisions as a pass ([`Deleter::decide`] and [`Deleter::prepare`]: the rule, the line
+    /// check, the writer scan, the folder opened beneath its deletion root, the file compared with
+    /// the survey, a hidden name no pattern matches), stopping where a pass would write the
+    /// journal and rename. The journal is read, never put back or written (`hsm-linux-probe-logs
+    /// --explain`).
+    pub fn explain<'s>(
+        &mut self,
+        sources: &[FileSource],
+        policies: &[SourcePolicy],
+        survey: &'s Survey,
+        now: SystemTime,
+    ) -> Explanation<'s> {
+        let mut report = PassReport::default();
+        let mut deletable = Vec::new();
+        if !self.journal_unreadable(&mut report, survey) {
+            let patterns = hidden_name_guards(sources);
+            for (file, verdict) in self.decide(&mut report, sources, policies, survey, now) {
+                match self.prepare(file, &patterns) {
+                    Ok(_) => deletable.push((file, verdict)),
+                    Err(kept) => report
+                        .kept
+                        .push((file.source.clone(), file.path.clone(), kept)),
+                }
+            }
+        }
+        let mut files = Vec::with_capacity(survey.files.len());
+        for file in &survey.files {
+            let outcome = match deletable
+                .iter()
+                .find(|(ready, _)| std::ptr::eq(*ready, file))
+            {
+                Some((_, verdict)) => Ok(verdict.clone()),
+                None => Err(report
+                    .kept
+                    .iter()
+                    .find(|(source, path, _)| source == &file.source && path == &file.path)
+                    .map_or(
+                        Kept::Error {
+                            message: "no decision (a bug of --explain)".into(),
+                        },
+                        |(_, _, kept)| kept.clone(),
+                    )),
+            };
+            files.push((file, outcome));
+        }
+        Explanation {
+            files,
+            doubts: report.doubts,
+            journal: self.journal.entries.clone(),
+            journal_problem: self.journal.unreadable.clone(),
+        }
+    }
+
+    /// A journal that cannot be read keeps every file (it is never written over): `true` when
+    /// that is so, with the reason in `report`.
+    fn journal_unreadable(&mut self, report: &mut PassReport, survey: &Survey) -> bool {
+        let Some(problem) = self.journal.reload_if_unreadable() else {
+            return false;
+        };
+        let message = format!(
+            "{problem}; nothing is deleted until it can be read (it is never written over)"
+        );
+        report.doubts.push(message.clone());
+        for file in &survey.files {
+            report.kept.push((
+                file.source.clone(),
+                file.path.clone(),
+                Kept::Error {
+                    message: message.clone(),
+                },
+            ));
+        }
+        true
     }
 
     /// Try to put back every file the journal names, under its folder's deletion root of the
@@ -454,68 +532,9 @@ impl Deleter {
         now: SystemTime,
         after_rename: Option<AfterRename<'_>>,
     ) {
-        if !survey.doubts.is_empty() {
-            report.doubts.clone_from(&survey.doubts);
-            for file in &survey.files {
-                report.kept.push((
-                    file.source.clone(),
-                    file.path.clone(),
-                    Kept::SurveyIncomplete,
-                ));
-            }
-            return;
-        }
-        let by_id: HashMap<&str, &FileSource> = sources
-            .iter()
-            .map(|source| (source.id.as_str(), source))
-            .collect();
-        let policy_of: HashMap<&str, &SourcePolicy> = policies
-            .iter()
-            .map(|policy| (policy.id.as_str(), policy))
-            .collect();
         let patterns = hidden_name_guards(sources);
-
-        // Conditions 1, 2, 3, 5 and 6 (or the retention of an undelivered file), and the link and
-        // root rules, file by file.
-        let mut checked: Vec<(&SurveyedFile, Verdict)> = Vec::new();
-        for file in &survey.files {
-            let verdict = match (
-                by_id.get(file.source.as_str()),
-                policy_of.get(file.source.as_str()),
-            ) {
-                (Some(source), Some(policy)) => self.check(file, source, policy, survey, now),
-                _ => Err(Kept::NoPolicy),
-            };
-            match verdict {
-                Ok(verdict) => checked.push((file, verdict)),
-                Err(kept) => report
-                    .kept
-                    .push((file.source.clone(), file.path.clone(), kept)),
-            }
-        }
-        if checked.is_empty() {
-            return;
-        }
-
-        // Condition 4, then the safe delete.
-        let first =
-            match writers::scan_bounded(&self.proc_root, self.scan_timeout, &self.scan_running) {
-                Ok(scan) => scan,
-                Err(error) => {
-                    report.doubts.push(format!("writer scan: {error}"));
-                    let files: Vec<&SurveyedFile> = checked.iter().map(|(file, _)| *file).collect();
-                    keep_all(report, &files, Kept::Error { message: error });
-                    return;
-                }
-            };
         let mut renamed: Vec<Candidate<'_>> = Vec::new();
-        for (file, verdict) in checked {
-            if first.holds(file.id) {
-                report
-                    .kept
-                    .push((file.source.clone(), file.path.clone(), Kept::OpenForWriting));
-                continue;
-            }
+        for (file, verdict) in self.decide(report, sources, policies, survey, now) {
             match self.hide_checked(file, verdict, &patterns, sources) {
                 Ok(candidate) => renamed.push(candidate),
                 Err(kept) => report
@@ -535,6 +554,95 @@ impl Deleter {
             }
         }
         let second = writers::scan_bounded(&self.proc_root, self.scan_timeout, &self.scan_running);
+        self.unlink_or_restore(report, renamed, second, sources, now);
+    }
+
+    /// Every decision of the rule that changes nothing, the same for a pass and for
+    /// [`Deleter::explain`]: a survey doubt keeps every file; then conditions 1, 2, 3, 5 and 6
+    /// (or the retention of an undelivered file), the link and root rules and the line check,
+    /// file by file; then condition 4, one writer scan for all. Returns the files that may go and
+    /// why; every other file is in `report.kept` with its reason.
+    fn decide<'s>(
+        &mut self,
+        report: &mut PassReport,
+        sources: &[FileSource],
+        policies: &[SourcePolicy],
+        survey: &'s Survey,
+        now: SystemTime,
+    ) -> Vec<(&'s SurveyedFile, Verdict)> {
+        if !survey.doubts.is_empty() {
+            report.doubts.clone_from(&survey.doubts);
+            for file in &survey.files {
+                report.kept.push((
+                    file.source.clone(),
+                    file.path.clone(),
+                    Kept::SurveyIncomplete,
+                ));
+            }
+            return Vec::new();
+        }
+        let by_id: HashMap<&str, &FileSource> = sources
+            .iter()
+            .map(|source| (source.id.as_str(), source))
+            .collect();
+        let policy_of: HashMap<&str, &SourcePolicy> = policies
+            .iter()
+            .map(|policy| (policy.id.as_str(), policy))
+            .collect();
+
+        let mut checked: Vec<(&SurveyedFile, Verdict)> = Vec::new();
+        for file in &survey.files {
+            let verdict = match (
+                by_id.get(file.source.as_str()),
+                policy_of.get(file.source.as_str()),
+            ) {
+                (Some(source), Some(policy)) => self.check(file, source, policy, survey, now),
+                _ => Err(Kept::NoPolicy),
+            };
+            match verdict {
+                Ok(verdict) => checked.push((file, verdict)),
+                Err(kept) => report
+                    .kept
+                    .push((file.source.clone(), file.path.clone(), kept)),
+            }
+        }
+        if checked.is_empty() {
+            return checked;
+        }
+
+        // Condition 4.
+        let first =
+            match writers::scan_bounded(&self.proc_root, self.scan_timeout, &self.scan_running) {
+                Ok(scan) => scan,
+                Err(error) => {
+                    report.doubts.push(format!("writer scan: {error}"));
+                    let files: Vec<&SurveyedFile> = checked.iter().map(|(file, _)| *file).collect();
+                    keep_all(report, &files, Kept::Error { message: error });
+                    return Vec::new();
+                }
+            };
+        checked.retain(|(file, _)| {
+            let held = first.holds(file.id);
+            if held {
+                report
+                    .kept
+                    .push((file.source.clone(), file.path.clone(), Kept::OpenForWriting));
+            }
+            !held
+        });
+        checked
+    }
+
+    /// After the rename: the second writer scan and the re-check, then the unlink, or the rename
+    /// back.
+    fn unlink_or_restore(
+        &mut self,
+        report: &mut PassReport,
+        renamed: Vec<Candidate<'_>>,
+        second: Result<writers::Writers, String>,
+        sources: &[FileSource],
+        now: SystemTime,
+    ) {
         for candidate in renamed {
             let file = candidate.file;
             let unchanged = match &second {
@@ -588,21 +696,16 @@ impl Deleter {
         }
     }
 
-    /// Open the file's folder safely, check the file is still the surveyed one and rename it to a
-    /// hidden name, journaled.
-    fn hide_checked<'s>(
-        &mut self,
-        file: &'s SurveyedFile,
-        verdict: Verdict,
-        patterns: &[Pattern],
-        sources: &[FileSource],
-    ) -> Result<Candidate<'s>, Kept> {
+    /// The last decisions before a rename, which change nothing: the file's folder opened beneath
+    /// its deletion root without following a link, the file still the surveyed one (ctime
+    /// included: the conditions were decided on what the survey saw), and a hidden name no
+    /// pattern matches. Returns the folder and the file's name in it.
+    fn prepare(&self, file: &SurveyedFile, patterns: &[Pattern]) -> Result<(Folder, String), Kept> {
         let error = |message: String| Kept::Error { message };
         let root = self
             .policy
             .deletion_root_of(&file.path)
-            .ok_or(Kept::OutsideRoot)?
-            .to_path_buf();
+            .ok_or(Kept::OutsideRoot)?;
         let (Some(parent), Some(name)) = (
             file.path.parent(),
             file.path.file_name().and_then(OsStr::to_str),
@@ -612,9 +715,7 @@ impl Deleter {
                 file.path.display()
             )));
         };
-        let folder = Folder::open_beneath(&root, parent).map_err(error)?;
-        // Nothing changed since the survey, ctime included: the conditions above were decided on
-        // what the survey saw.
+        let folder = Folder::open_beneath(root, parent).map_err(error)?;
         let stat = folder
             .stat(OsStr::new(name))
             .map_err(|e| error(format!("cannot stat {}: {e}", file.path.display())))?;
@@ -629,7 +730,20 @@ impl Deleter {
         if let Some(pattern) = hidden_names_matched(&folder.path, name, patterns) {
             return Err(Kept::NoSafeHiddenName { pattern });
         }
-        let hidden = match self.hide(&folder, name, file.id, &file.source, patterns) {
+        Ok((folder, name.to_string()))
+    }
+
+    /// [`Deleter::prepare`], then rename the file to a hidden name, journaled.
+    fn hide_checked<'s>(
+        &mut self,
+        file: &'s SurveyedFile,
+        verdict: Verdict,
+        patterns: &[Pattern],
+        sources: &[FileSource],
+    ) -> Result<Candidate<'s>, Kept> {
+        let error = |message: String| Kept::Error { message };
+        let (folder, name) = self.prepare(file, patterns)?;
+        let hidden = match self.hide(&folder, &name, file.id, &file.source, patterns) {
             Ok(Some(hidden)) => hidden,
             Ok(None) => {
                 return Err(error(format!(
@@ -643,7 +757,7 @@ impl Deleter {
             file,
             verdict,
             folder,
-            name: name.to_string(),
+            name,
             hidden,
             renamed_changed: (0, 0),
         };

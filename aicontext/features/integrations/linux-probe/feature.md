@@ -611,6 +611,25 @@ Modules:
   swapped in is never waited on), requires a regular file with the device and inode it looked at
   (otherwise a doubt), and reads the fingerprint and the end of the unread complete lines from that
   one descriptor.
+- `explain` — `hsm-linux-probe-logs --explain` (#2034, field test 2026-12-07), read-only diagnosis
+  of why a file stays: most `Kept` reasons reach neither `status.json` nor the journal. It takes
+  the service's `--policy`/`--host-configuration`/`--state-dir`/`--vector` and defaults, reads the
+  policy, the host configuration (its `policies_of`, as a helper that applied it), the
+  configuration in effect (`apply::topology_in` of `<state>/config`) and the survey, and calls
+  `Deleter::explain`, which shares the pass's own steps — `Deleter::decide` (survey doubts, the
+  rule, the long-line check, the writer scan) and `Deleter::prepare` (deletion root, folder opened
+  beneath it, the file still the surveyed one, a hidden name no pattern matches) — and stops before
+  the journal and the rename; a pass is `decide`, then per file `prepare` + journal + rename, so the
+  two cannot drift. The journal is loaded, never put back or written. Prints the policy values, the
+  configuration version, each source (patterns, checkpoint folder, server retention and line limit
+  against the configuration's, deletion blockers), server retentions no source has, the journal
+  entries, survey and deletion doubts, the sources whose checkpoints were read, one line per file
+  (source, path, size, seconds unchanged, links, checksum, every read position, then `DELETE`,
+  `DELETE UNDELIVERED: …why` or `KEEP <Kept as Debug>: hint` with when it would go) and a summary;
+  exit 0, stdout. Root like the service; outside the unit it sees the host's mount view (README:
+  `nsenter -m` into the unit's). Tests: `tests/explain.rs` (the host tree unchanged by inode, size,
+  mode, mtime, ctime and bytes; a pass afterwards deletes exactly what it said; the binary as root),
+  unit tests of the lines in `explain.rs`.
 - `status` — `/run/hsm-linux-probe-logs/status.json` every 30 s: Vector running (active + metrics
   answer), errors (component errors + `vector_http_client_errors_total` + responses ≥ 400; retries
   are not component errors), discarded events (every `component_discarded_events_total` but that
