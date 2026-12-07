@@ -63,6 +63,11 @@ placed as `CreateFileSensor` places it (under the computer and module by default
 
 Stop and Dispose do not wait for an upload: they cut it (the socket is aborted, the file handle closed) and wait for the
 thread at most a second. An idle file connection is closed (1000) before the session; one that carries an upload is aborted with it (the server logs a connection ended without a close handshake), and a routed upload first discards its part. Final refusals are forgotten at Start.
+What an upload tells its owner (the result of a hand-over, a watch's `FilesStored` and `FilesNotSent`) is told only once that upload is no
+longer the one in progress (its file handle is closed too), so a host that stops the collector as soon as it learns a
+file is stored finds nothing to cut: the file connection is closed with 1000. Before 5.0.1 the result could come a
+moment earlier, and such a stop aborted the connection. The native collector has always told it after its upload is
+over (conformance `large_file_contract:a_stop_on_a_stored_result_closes_the_file_connection_with_1000`).
 
 Duplicates: two calls for one sensor path with different options — the first registration stands, the second is said
 once. A path also created by `CreateFileSensor` — allowed; the last registration sent sets the sensor (give both the same
@@ -181,7 +186,15 @@ as soon as it is taken, as a queued value does.
   registration, behind another upload, or against a server whose 404/400 had not come yet) goes back to the file queue
   (`DataProcessor.RequeueFile`, taken whatever the collector's state), whose stop drain sends it the ordinary way: a
   `list` frame when it fits, else dropped and counted as before. DataProcessor's stop drains the file queue only after
-  the uploader's stop has given them back. A value given back to a file queue that is not drained (a Dispose after a
+  the uploader's stop has given them back, and the uploader's stop gives them back only once the file queue's loop is
+  over (stopped, or past its stop bound, in which case the file queue is not drained) (#2013): given back while that
+  loop still ran, a value could be taken and sent by it, its send cut by the queue's stop after the server had stored
+  the frame, and sent again by the drain. So the drain is the only sender of a given-back value: it sends it at most once
+  (not at all when the file queue is not drained, or an earlier value send of the drain failed). A routed value whose
+  upload had begun is dropped and counted as soon as the upload in progress is over, before that wait. The
+  native collector gives them back once its worker is joined (`LargeFiles::StopUploader` before the worker's stop,
+  `LargeFiles::ReleaseRouted` after it). Conformance: `large_file_contract`,
+  `a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only`. A value given back to a file queue that is not drained (a Dispose after a
   failed Start) is dropped at Dispose: one line with the count, counted under the file queue. One whose upload had begun is a dropped file value, as above: a routed upload cut by Stop
   discards its part while the connection is there, otherwise the part expires; one whose `stored` answer was on its way
   is still counted as dropped (Stop over-reports rather than under-reports). The same in the native collector.

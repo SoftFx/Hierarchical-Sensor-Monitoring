@@ -264,12 +264,12 @@ namespace hsm::agent
         try
         {
 #ifdef _WIN32
-            // What an update leaves behind in the install dir: the previous binary, once the new one
-            // runs (the rollback target of --update), and a staged hsm-agent.new.exe of an update that
-            // never got to its swap. Both go now that this version runs.
-            for (const std::wstring& leftover : { OldExePath(), NewExePath() })
-                if (GetFileAttributesW(leftover.c_str()) != INVALID_FILE_ATTRIBUTES)
-                    DeleteFileW(leftover.c_str());
+            // A staged hsm-agent.new.exe of an update that never got to its swap goes now that this
+            // version runs. The previous binary (hsm-agent.old.exe) goes once this run has reported
+            // RUNNING, below.
+            const std::wstring new_exe = NewExePath();
+            if (GetFileAttributesW(new_exe.c_str()) != INVALID_FILE_ATTRIBUTES)
+                DeleteFileW(new_exe.c_str());
 #endif
 
             hc::CollectorOptions opts = BuildOptions();
@@ -472,6 +472,15 @@ namespace hsm::agent
             if (on_started)
                 on_started();
 
+#ifdef _WIN32
+            // hsm-agent.old.exe is the rollback target of --update, so it goes only once this run has
+            // reported RUNNING. Until then the command may still roll back to it; while the --update
+            // process runs, which is the image it runs under, the delete fails anyway. A leftover is
+            // removed at the next start, or by the next update before its swap.
+            const std::wstring old_exe = OldExePath();
+            if (GetFileAttributesW(old_exe.c_str()) != INVALID_FILE_ATTRIBUTES)
+                DeleteFileW(old_exe.c_str());
+#endif
             if (retired_port)
                 WaitForStopWatchingRetiredPort();
             else

@@ -6,6 +6,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using HSMDataCollector.Client.Session;
 using HSMDataCollector.Core;
 using HSMDataCollector.LargeFiles;
@@ -328,6 +329,55 @@ namespace HSMDataCollector.Tests.Transport
 
                 Assert.Equal(1, ListFramesWithTheValue(server));
                 Assert.Contains(server.Accepted, r => r.Op == "list" && r.Body.Contains("\"Value\":[115,109,97,108,108]"));
+                Assert.Equal(0, server.Files.BeginCount("report.txt"));
+            }
+        }
+
+        // #2013: the routed value a stop gives back is sent by the stop drain only. Were it given back while the file queue's
+        // loop still runs, that loop would take it and send it, the stop would cancel that send after the server had stored
+        // the frame, and the drain would send the value again. The stop is held right before the queue loops are stopped:
+        // until the value was given back and the loop's frame reached the server, or, when the value is not given back
+        // then (it waits for the loop's stop), for a while. The server stores that frame and holds its ack, so the stop's
+        // cancellation always finds the send in flight.
+        [Fact]
+        public void A_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only_and_never_by_the_live_file_loop()
+        {
+            using (var server = new ScriptedSessionServer { MaxFrameBytes = 65536 })
+            {
+                var collector = new DataCollector(Unhurried(OptionsFor(server)));
+
+                try
+                {
+                    server.AcceptFileUpgrades();
+
+                    // Every registration faults: the routed value waits for its acknowledgement and never begins.
+                    server.AckWith("commands", 500);
+
+                    var file = collector.CreateFileSensor("session/quarter", "report");
+
+                    collector.Start().Wait();
+                    Assert.True(SpinWait.SpinUntil(() => server.Requests.Any(r => r.Op == "commands" && r.Body.Contains("session/quarter")), Patience));
+
+                    file.AddValue(new string('a', 20000));
+                    Assert.True(SpinWait.SpinUntil(() => collector.LargeFileService != null && collector.LargeFileService.RoutedCount == 1, Patience));
+
+                    server.HoldAcksOfListFramesCarrying("session/quarter", 1);
+
+                    collector.BeforeQueueLoopsStopForTests = () => Task.Run(() =>
+                    {
+                        if (SpinWait.SpinUntil(() => collector.LargeFileService.RoutedCount == 0, TimeSpan.FromSeconds(2)))
+                            SpinWait.SpinUntil(() => server.HeldAcks == 1, Patience);
+
+                        // The drain's frame is answered at once.
+                        server.HoldAcksOfListFramesCarrying("session/quarter", 0);
+                    });
+                }
+                finally
+                {
+                    collector.Dispose();
+                }
+
+                Assert.Equal(1, ListFramesWithTheValue(server));
                 Assert.Equal(0, server.Files.BeginCount("report.txt"));
             }
         }

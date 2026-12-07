@@ -73,5 +73,11 @@ namespace HSMDataCollector.LargeFiles
 
         /// <summary>For tests: the uploader has looked at its folders and queue after the last tick of the clock.</summary>
         internal virtual void Scanned() { }
+
+        /// <summary>
+        /// For tests: an upload is over and is still the current one (a Stop now would cut it). Called on the uploader's
+        /// thread at the end of every upload, before it stops being the current one.
+        /// </summary>
+        internal virtual void UploadEnding() { }
     }
 }

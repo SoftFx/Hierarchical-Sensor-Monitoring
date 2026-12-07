@@ -128,7 +128,7 @@ namespace HSMServer.Core.Tests.SensorApi
                 Update = new Core.Cache.UpdateEntities.SensorUpdate { Id = Guid.Empty },
                 Type = HSMCommon.Model.SensorType.Table,
                 TypeIsExplicit = true,
-                Schema = new HSMTableBlocks.TableSchema([new HSMTableBlocks.TableSchemaColumn("time", HSMTableBlocks.TableColumnType.Time)]),
+                Schema = new HSMTableBlocks.TableSchema([new HSMTableBlocks.TableSchemaColumn("time", ColPack.Batches.TableColumnType.Time)]),
             });
             Assert.True(table.IsOk, table.Error);
 

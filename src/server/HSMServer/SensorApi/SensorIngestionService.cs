@@ -370,18 +370,18 @@ namespace HSMServer.SensorApi
                     return false;
                 }
 
-                HSMTableBlocks.TableColumnType columnType;
+                ColPack.Batches.TableColumnType columnType;
 
                 switch (column.Type)
                 {
                     case HSMSensorDataObjects.SensorRequests.TableColumnType.Time:
-                        columnType = HSMTableBlocks.TableColumnType.Time;
+                        columnType = ColPack.Batches.TableColumnType.Time;
                         break;
                     case HSMSensorDataObjects.SensorRequests.TableColumnType.Int64:
-                        columnType = HSMTableBlocks.TableColumnType.Int64;
+                        columnType = ColPack.Batches.TableColumnType.Int64;
                         break;
                     case HSMSensorDataObjects.SensorRequests.TableColumnType.Double:
-                        columnType = HSMTableBlocks.TableColumnType.Double;
+                        columnType = ColPack.Batches.TableColumnType.Double;
                         break;
                     default:
                         error = $"column {i} has the unknown type {(int)column.Type}";

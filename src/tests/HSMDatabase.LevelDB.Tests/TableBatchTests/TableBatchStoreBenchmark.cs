@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using ColPack.Batches;
 using HSMDatabase.AccessManager.TableBatches;
 using HSMDatabase.LevelDB.TableBatches;
 using HSMDatabase.SealedHistory;
@@ -304,7 +305,7 @@ namespace HSMDatabase.LevelDB.Tests.TableBatchTests
             {
                 foreach (var batch in store.ReadSensor(product, sensor, period, week))
                 {
-                    rows += decode ? TableBatchCodec.Decode(batch.Batch).RowCount : batch.RowCount;
+                    rows += decode ? HsmTableBatchCodec.Decode(batch.Batch).RowCount : batch.RowCount;
                     batches++;
                 }
             }
@@ -315,7 +316,7 @@ namespace HSMDatabase.LevelDB.Tests.TableBatchTests
 
         // === The feed ===
 
-        // The synthetic quotes hour of TableBatchBenchmark (sealed history tests), every share-th table by rank, encoded
+        // The synthetic quotes hour of TableBatchBenchmark (ColPack tests, ADR-0027), every share-th table by rank, encoded
         // with the codec. Returns the batches and the busiest and the median table's sensor ids.
         private static (List<TableBatchToWrite> Hour, Guid Busy, Guid Median) BuildHour(int share)
         {
@@ -372,11 +373,11 @@ namespace HSMDatabase.LevelDB.Tests.TableBatchTests
                     ask[i] = Math.Round((price + spread) * tick, decimals);
                 }
 
-                int count = (n + TableBatchCodec.MaxRows - 1) / TableBatchCodec.MaxRows, size = n / count, larger = n % count, start = 0;
+                int count = (n + HsmTableBatchCodec.MaxRows - 1) / HsmTableBatchCodec.MaxRows, size = n / count, larger = n % count, start = 0;
                 for (int c = 0; c < count; c++)
                 {
                     int m = size + (c < larger ? 1 : 0);
-                    var bytes = TableBatchCodec.Encode(new TableBatch(1, [TableBatchColumn.Time(time[start..(start + m)]),
+                    var bytes = HsmTableBatchCodec.Encode(new TableBatch(1, [TableBatchColumn.Time(time[start..(start + m)]),
                         TableBatchColumn.Double(bid[start..(start + m)]), TableBatchColumn.Double(ask[start..(start + m)])]));
                     result.Add(new TableBatchToWrite(sensor, time[start], time[start + m - 1], m, bytes));
                     start += m;

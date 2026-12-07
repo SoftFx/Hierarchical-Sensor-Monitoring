@@ -20,7 +20,7 @@ namespace HSMDataCollector.Tables
         private readonly object _lock = new object();
         private readonly TablePipeline _pipeline;
         private readonly TableColumn[] _columns;
-        private readonly HSMTableBlocks.TableColumnType[] _types;
+        private readonly ColPack.Batches.TableColumnType[] _types;
 
         // The buffer writers append to, and the one the last tick gave back; swapped by TakeRows.
         private TableRowBuffer _active;
@@ -42,12 +42,12 @@ namespace HSMDataCollector.Tables
             Path = path;
             PathBytes = Encoding.UTF8.GetBytes(path);
             _columns = new TableColumn[columns.Count];
-            _types = new HSMTableBlocks.TableColumnType[columns.Count];
+            _types = new ColPack.Batches.TableColumnType[columns.Count];
 
             for (var i = 0; i < _columns.Length; i++)
             {
                 _columns[i] = columns[i];
-                _types[i] = columns[i].Type == ApiColumnType.Int64 ? HSMTableBlocks.TableColumnType.Int64 : HSMTableBlocks.TableColumnType.Double;
+                _types[i] = columns[i].Type == ApiColumnType.Int64 ? ColPack.Batches.TableColumnType.Int64 : ColPack.Batches.TableColumnType.Double;
             }
 
             Schema = schema;
@@ -55,7 +55,7 @@ namespace HSMDataCollector.Tables
             KeepHistory = keepHistory;
             RowBytes = TableBlockFormatSizes.ValueSize * (1 + _columns.Length);
 
-            var doubleColumns = _doubleColumns = _types.Select(type => type == HSMTableBlocks.TableColumnType.Double).ToArray();
+            var doubleColumns = _doubleColumns = _types.Select(type => type == ColPack.Batches.TableColumnType.Double).ToArray();
 
             _active = new TableRowBuffer(doubleColumns, () => BeforeBufferGrowthForTests);
             _spare = new TableRowBuffer(doubleColumns, () => BeforeBufferGrowthForTests);
@@ -86,7 +86,7 @@ namespace HSMDataCollector.Tables
         /// <summary>The bytes one buffered row counts against the collector's buffer bound.</summary>
         internal int RowBytes { get; }
 
-        internal HSMTableBlocks.TableColumnType ColumnType(int column) => _types[column];
+        internal ColPack.Batches.TableColumnType ColumnType(int column) => _types[column];
 
         /// <summary>For tests: the rows the arrays of both buffers can hold without growing.</summary>
         internal int RetainedRowCapacity
@@ -191,7 +191,7 @@ namespace HSMDataCollector.Tables
                 throw new ArgumentException($"A row of {Path} has {_columns.Length} value column(s); {cells.Length} cell(s) were given.", nameof(cells));
 
             for (var column = 0; column < cells.Length; column++)
-                if (cells[column].Kind == TableCell.KindDouble && _types[column] == HSMTableBlocks.TableColumnType.Int64)
+                if (cells[column].Kind == TableCell.KindDouble && _types[column] == ColPack.Batches.TableColumnType.Int64)
                     throw new ArgumentException($"Column '{_columns[column].Name}' of {Path} holds 64-bit integers; row {row} gives it a double.", nameof(cells));
         }
 

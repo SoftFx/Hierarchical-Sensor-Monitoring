@@ -84,7 +84,9 @@ server image + the install→data→stop run). A plugin system is **not** planne
   running the install script, and a service started meanwhile must not find the mutex taken (exit 3).
   The text comes from the pure `BuildInteractiveLaunchMessage` (`src/launch_hint.cpp`, unit-tested);
   the detection and the box are `ShowLaunchHintIfInteractive` in `src/service/windows_service.cpp`.
-- On-disk layout: exe at `C:\Program Files\HSM Agent\` (placed by the installer, W7); config at
+- On-disk layout: exe at `%ProgramFiles%\HSM Agent\` of the install script's shell (normally
+  `C:\Program Files\HSM Agent\`; a 32-bit shell puts it under `Program Files (x86)`, W7). `--update`
+  works on whatever folder the service's exe is in (#1812). Config at
   `%ProgramData%\HSM Agent\config.json`; logs at `%ProgramData%\HSM Agent\logs\hsm-agent.log` + the
   Windows Application Event Log (source `HSMAgent`, registered at install).
 
@@ -188,10 +190,11 @@ The agent never updates itself. It does not poll the server, reacts to no update
 cannot be made to replace its own binary from the server: the server serves the binary and nothing
 more, so a compromised server cannot push code to the fleet. An administrator updates a machine by
 hand, with one command, over SSH, RDP, PowerShell Remoting, PSExec or an orchestrator. (Until agent
-0.6.6 the agent polled `GET /api/agent/version` and replaced itself when the server allowed it, epic
+0.6.7 the agent polled `GET /api/agent/version` and replaced itself when the server allowed it, epic
 #1174; the `update` config section, the server's `Agent.AutoUpdateEnabled` switch and the
-`update-available` directive went with it. An agent of 0.6.6 or earlier is updated by the install
-script run again, or by its own self-update while the server still runs a version that permits it.)
+`update-available` directive went with it. An agent of 0.6.7 or earlier is updated by the install
+script run again, or by its own self-update while the server still runs a version that permits it.
+0.6.8 is the first version with the two commands.)
 
 ```
 hsm-agent.exe --check-update
@@ -219,12 +222,16 @@ Every request goes over TLS whatever scheme `server.address` names, the retired-
 well: `HttpGet` has no other transport (`server_http.cpp`), and an `http://` address is sent over
 TLS as the collector sends it.
 
-Both must be **the installed exe**: run from another copy, one taken from a downloaded bundle, each
-refuses with exit 1 before anything else. The version they compare is the one built into the exe
-that runs them, so only the installed exe's answer is the installed agent's, and `--update` keeps
-the previous binary as its rollback target only because the installed exe is the image its process
-runs under (see the start-up cleanup below). To move an agent from a bundle, run the bundle's
-install script.
+**The installed exe is the binary the `HSMAgent` service is registered with, wherever the agent is
+installed.** The install directory is the directory of that exe, never `%ProgramFiles%` by
+assumption (#1812): a 64-bit service installed under `Program Files (x86)` sees the other folder as
+`%ProgramFiles%`, staged its download there, and was left without an update. Both commands must be
+run as that exe and refuse any other — one taken from a downloaded bundle — with exit 1 before
+anything else (`Prepare`). The version they compare is the one built into the exe that runs them, so
+only the installed exe's answer is the installed agent's, and only the service's own binary can be
+swapped under the service. `--update` keeps the previous binary as its rollback target only because
+it is the image its own process runs under (see the start-up cleanup below). To move an agent from a
+bundle, run the bundle's install script.
 
 `--config <path>` selects the config the command reads: the server address and the access key it
 talks to. The service goes on reading its own `%ProgramData%\HSM Agent\config.json`. A path that
@@ -234,32 +241,38 @@ names another server, or another key, updates from that server what the service 
   can be inventoried over SSH without restarting anything. It writes to the console only, never to
   the Event Log: an inventory run must not show up as errors in the Windows Error Logs.
 - **`--update`** is synchronous: the process itself stops the service, swaps the file, starts the
-  service, waits for the health gate, prints the result and returns (`src/agent/src/apply_update.cpp`).
+  service, waits for the health gate, prints the result and returns. The download and the staging are
+  `update_command.cpp`; what follows — the stop, the swap, the gate, the rollback — is
+  `ApplyStagedUpdate` in `apply_update.cpp`, a library of its own that reaches the service only
+  through the `ServiceControl` seam (#1812), so the tests run it against a scripted service.
   It goes as far as the swap when the server's version is newer, or older with `--allow-downgrade` (a
   bad release taken back: the server is pointed at the older agent release first):
-  1. The service is the one the swap reaches. The binary registered for `HSMAgent` must be
-     `%ProgramFiles%\HSM Agent\hsm-agent.exe`: the same path, or the same file (`SameFile`: a short
-     name, a link). The binary of a registration is found the way Windows finds it when the
-     service starts (`ExeOfServiceBinaryPath`): what is between the quotes when it is quoted;
-     otherwise the first piece of the text that names a file, the shortest first, a folder not
-     counting. `.exe` is added to a name without an extension, as Windows adds it. A registration
-     that is not fully qualified — a bare name, a path without its drive — is found through the
-     search path of the service's own account and is never taken for the installed exe
-     (`ServiceBinaryIs`, the one decision of the check). A service registered from another folder
-     would go on running its own binary and the health gate would pass on it, so such a
-     registration is refused with exit 1 before anything is downloaded. The message points at the
-     install script, which installs the agent into `%ProgramFiles%\HSM Agent` and registers the
-     service there. So is a service whose start type is disabled: the gate could not start the new
-     version, and a good release would be reported as a bad one on every machine that has it so.
-     The message says to enable the service first.
+  1. The service is the one the swap reaches, and the swap reaches the exe that runs the command.
+     The binary registered for `HSMAgent` must be that exe: the same path, or the same file
+     (`SameFile`: a short name, a link). The binary of a registration is found the way Windows
+     finds it when the service starts (`ExeOfServiceBinaryPath`): what is between the quotes when
+     it is quoted; otherwise the first piece of the text that names a file, the shortest first, a
+     folder not counting. `.exe` is added to a name without an extension, as Windows adds it. A
+     registration that is not fully qualified — a bare name, a path without its drive — is found
+     through the search path of the service's own account and is never taken for the installed exe
+     (`ServiceBinaryIs`, the one decision of the check). A service registered with another binary
+     would go on running that one and the health gate would pass on it, so both commands refuse such
+     a registration with exit 1 before anything else, and `--update` asks once more once the binary
+     is staged (`RunsExe`), for a registration changed meanwhile: still nothing is changed. A
+     check that cannot tell is not taken for a yes. So is a service whose start type is disabled
+     refused, before anything is downloaded: the gate could not start the new version, and a good
+     release would be reported as a bad one on every machine that has it so. The message says to
+     enable the service first.
   2. Download `GET /api/agent/exe` with the `Key` header, verify the SHA-256 against the manifest's,
-     stage the file as `%ProgramFiles%\HSM Agent\hsm-agent.new.exe`. A mismatch installs nothing.
+     stage the file as `hsm-agent.new.exe`, next to the installed exe (`UpdateFiles`). A mismatch
+     installs nothing.
      The staged file is held open, without sharing, until the service is stopped (`StagedFile`): a
      service started again meanwhile cannot delete it as a leftover.
   3. Stop the service through the SCM (`SERVICE_CONTROL_STOP`, the same graceful `RequestStop()` the
-     agent always had) and wait for `STOPPED`, at most 60 s. The stop is asked for again every half
-     second while the service cannot take it yet: one still starting (`START_PENDING`) takes it once
-     it runs.
+     agent always had) and wait for `STOPPED`, at most 60 s — and for the process of the service to
+     exit: until it does, the previous process still holds the single-instance mutex, and a start in
+     that window fails the gate. The stop is asked for again every half second while the service
+     cannot take it yet: one still starting (`START_PENDING`) takes it once it runs.
   4. Rename `hsm-agent.exe` to `hsm-agent.old.exe`, then `hsm-agent.new.exe` to `hsm-agent.exe`.
      Renames, never deletes: the command runs the installed binary itself, which Windows lets be
      renamed but not removed while it runs.
@@ -267,20 +280,26 @@ names another server, or another key, updates from that server what the service 
      the command counts (`StartOnTheBinaryInPlace`): a service already running was started by
      something else since it was stopped — a restart helper that a directive spawned, the SCM's
      recovery — on whichever binary was in place at that moment, and is stopped and started once
-     more, so that what reaches the gate is known to be the new binary. If the service does not get
-     to `RUNNING`, stop it (asked for 15 s: a version still starting at the 30 s is stopped once it
-     runs), put the old binary back and start it again. The gate passes the moment
-     `SERVICE_RUNNING` is seen: a version that reports it and stops right after is not caught by
-     the command; the service's own recovery actions restart it. A service that was stopped before
-     the update is stopped again once the gate is passed: the update leaves the machine as its
-     administrator had it.
+     more, so that what reaches the gate is known to be the new binary. The wait for `RUNNING` ends
+     at once when the service stops instead: there is nothing left to wait for. If the service does
+     not get to `RUNNING`, stop it — asked for 15 s, again while it is still starting; a process
+     still hung in `START_PENDING` when the time is up is ended, it failed the gate; one that is
+     stopping gets 30 s more — put the previous binary back, remove the failed one, and start the
+     previous version again, from a start of the command, with up to three tries (each one stopped
+     first when it does not come up). The gate passes the moment `SERVICE_RUNNING` is seen: a
+     version that reports it and stops right after is not caught by the command; the service's own
+     recovery actions restart it. A service that was stopped before the update is stopped again once
+     the gate is passed: the update leaves the machine as its administrator had it.
 
 Exit 2 promises that the machine is as it was: the previous binary in place and running when it ran
 before. It is 1 when that is not so, and the message says what is left. The previous binary was gone
 or could not be put back: the new one stays as `hsm-agent.exe` — a version that did not pass the
-gate is still what the service is registered with. The new version did not stop within 15 s for the
-rollback: its binary goes back under it for the next start, and it runs on until someone stops it.
-The previous version could not be started again: the service is stopped.
+gate is still what the service is registered with. The new version could not be stopped for the
+rollback: the previous binary is put back for the next start of the service, the new one stays as
+`hsm-agent.new.exe` while it runs, and it runs on until someone stops it. The previous version was
+not running after three tries: the service is stopped, and the message says to start it. The failed
+binary is removed with the rollback (it does not run then); one that cannot be removed is removed
+at the next start of the service.
 
 The server's version equal to the installed one is "already up to date": nothing is changed. An
 older one without `--allow-downgrade` is refused: nothing is changed. A failure before the swap
@@ -301,12 +320,15 @@ the previous one is back in charge. A misspelt argument is 1 as well when `--upd
 it is not an outcome of the update. What `--update` does to the binary and the service also goes to
 the Application Event Log.
 
-On every start `AgentRuntime::Run()` removes what an update leaves behind: `hsm-agent.old.exe`, the
-previous binary and the rollback target (it survives the start that follows the swap itself because
-the `--update` process still runs under that name — which is why the command must be the installed
-exe: a copy run from elsewhere does not hold it, and the new version would delete its own rollback
-target before the health gate), and `hsm-agent.new.exe`, staged by an update that never got to its
-swap.
+On every start `AgentRuntime::Run()` removes what an update can leave behind. A `hsm-agent.new.exe`
+goes first, as the run begins: staged by an update that never got to its swap, or a failed binary
+that could not be removed. (One that `--update` holds open cannot be deleted, so a service started
+meanwhile does no harm.) `hsm-agent.old.exe`, the previous binary and the rollback target, goes only
+once the run reports `RUNNING` (#1812): until then the command may still roll back to it. It survives
+the start that follows the swap itself, because the `--update` process still runs under that name —
+which is why the command must be the installed exe: a copy run from elsewhere does not hold it, and
+the new version would delete its own rollback target before the health gate — and goes at the next
+start, or before the next swap.
 
 **The release channel is unchanged.** The agent ships as a GitHub Release: push an `agent-v<version>`
 tag matching `project(HsmAgent VERSION …)` and `agent-release.yml` builds, smokes, and publishes
@@ -500,14 +522,28 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   arguments, unquoted, without its extension and with forward slashes is accepted, and another file
   of the same folder is not; a bare name, a bare name in quotes and a path without its drive are
   not either, with the current folder holding the installed exe — as it does when `--update` is
-  run from the install folder. `IsExe` is the half of that decision which `--update` also applies to
-  itself (`IsInstalledExe`: the image that runs the command must be the installed exe), and
+  run from the install folder. `IsExe` is the half of that decision which both commands apply to the
+  exe that runs them (`Prepare`): it must be the service's binary, wherever the agent is installed.
   `IsFile` is what tells the rollback whether the previous binary is still there.
 - Windows-only test of the agent's HTTP client (#2033): `agent_server_http_speaks_tls_only`. A
   plain TCP listener on the loopback stands in for the server: what `HttpGet` sends it opens with
   a TLS handshake record and carries no request line in clear text, from a session that verifies
   the certificate and from one that would accept any. `ParseServerUrl` gives an `http://` address
   the same host and port as an `https://` one.
+- Windows-only tests of the update's core (#2026, same exe; 13 cases, `agent_apply_update_*`), through
+  the `ServiceControl` seam of #1812: `ApplyStagedUpdate` runs on a temp directory with an install
+  exe ("old") and a staged one ("new"), against a scripted service whose every answer the test sets.
+  The swap and the start on the new binary; nothing staged changes nothing (the service is neither
+  stopped nor started); a service that does not stop is left as it is; a rename that fails starts the
+  old binary again; a start that fails and a health gate that fails roll back with exit 2, the failed
+  binary removed; the previous version gets up to three tries after a rollback, and when it never
+  runs the exit code is 1 with "start it by hand"; a service registered with another binary, or one
+  that cannot be told, is refused before anything is touched; a new version that cannot be stopped is
+  not reported as rolled back (1, "may still be running"); a service stopped before the update is
+  stopped again after the gate; one started again by something else in between is stopped and
+  started once more; a rollback on a stopped service starts nothing.
+  `agent_update_paths_follow_running_exe` pins the install directory to the running exe, whatever
+  `%ProgramFiles%` says.
 - **CI build lane (W8):** `.github/workflows/agent-windows-build.yml` — windows-latest, vcpkg curl,
   configures + builds `src/agent` Release with warnings-as-errors, runs the config `ctest`, and uploads
   the bundle payload (`hsm-agent.exe` + `config.json` template + `install-hsmagent-service.cmd`/`uninstall-hsmagent-service.cmd`) as an
@@ -528,24 +564,23 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   real bundle.
 - **Manual scenario of the update's service path (#2026, #2033):** `scripts/agent-update-smoke.ps1`,
   by hand, from an elevated PowerShell on a machine with the build installed and a test server (one
-  that no other agent uses) offering a newer version — the stop / swap / start / health gate /
-  rollback sequence works on the real `HSMAgent` service and has no automated test. The server
-  answers `GET /api/agent/version` and `GET /api/agent/exe` from `wwwroot/agent/hsm-agent.exe` and
-  `version.txt`, read at every request, so staging is replacing two files.
+  that no other agent uses) offering a newer version. The seam tests decide; this runs the real SCM:
+  `ScmServiceControl`, the stop, the gate and the rollback against a real `HSMAgent` service. The
+  server answers `GET /api/agent/version` and `GET /api/agent/exe` from `wwwroot/agent/hsm-agent.exe`
+  and `version.txt`, read at every request, so staging is replacing two files.
   - `-Scenario Update -NewExe <the staged file>`: exit 0, the installed binary byte-identical to the
     staged one (SHA-256), the service as it was before — running, or stopped again after the gate.
     `hsm-agent.old.exe` stays until the next start of the service.
   - `-Scenario Rollback`: the server stages a program that is no service (`whoami.exe` will do) as a
-    newer version. Exit 2, the previous binary back by its SHA-256 and running when it ran before.
+    newer version. Exit 2, the previous binary back by its SHA-256, the failed one gone, and the
+    service as it was before.
   Each run first sees that a copy of the exe is refused and that `--check-update` answers 10, then
-  reports, never repairs. It was checked without elevation against a stubbed service and command: a
-  faithful outcome passes, a broken one (another binary, the service left stopped, a leftover
-  `.old.exe` / `.new.exe`, another exit code) fails. The elevated run is the manual step. Not
-  covered: the outcomes that end in exit 1 after the swap (`LeftRunning`, a previous binary that
-  cannot be put back, an interrupted swap) and the two refusals before the download (a service
-  registered from another folder, a disabled service). Open, for a run to show: after a rollback on
-  a service that was stopped before, the refused version has died, and the SCM's recovery action
-  (restart a minute after a failure) may start the service again.
+  reports, never repairs. Not covered by either: `ScmServiceControl` itself (the wait for the process
+  to exit, the end of a process hung in `START_PENDING`), the outcomes that end in exit 1 after the
+  swap against a real service, and the two refusals before the download (a service registered with
+  another binary, a disabled service). Open, for a run to show: after a rollback on a service that
+  was stopped before, the refused version died, and the SCM's recovery action (restart a minute after
+  a failure) may start the service again.
 - Live E2E mirrors the already-proven collector recipe (#1166): against a Dockerized
   `hsmonitoring/hierarchical_sensor_monitoring:latest`, the host sensors land in the tree under
   `<computer>/.computer/...` for the key's product. In HTTP mode `SentCount()` stays 0 (in-memory

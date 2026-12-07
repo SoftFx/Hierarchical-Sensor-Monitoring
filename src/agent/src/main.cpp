@@ -24,6 +24,7 @@ namespace hsm { namespace agent { const char* BuildTimestamp(); } }
 
 #include "agent/agent_runtime.hpp"
 #include "agent/apply_update.hpp"
+#include "agent/update_command.hpp"
 #include "agent/config.hpp"
 #include "agent/event_log.hpp"
 #include "agent/file_logger.hpp"

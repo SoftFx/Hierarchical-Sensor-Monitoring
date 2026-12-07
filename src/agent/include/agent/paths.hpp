@@ -1,8 +1,8 @@
 #pragma once
 
 /// @file
-/// @brief Well-known agent paths under %ProgramData%/%ProgramFiles% and a UTF-8 wide-path file
-/// reader.
+/// @brief Well-known agent paths (data under %ProgramData%, install files next to the running exe)
+/// and a UTF-8 wide-path file reader.
 
 #include <string>
 #include <vector>
@@ -37,18 +37,38 @@ namespace hsm::agent
     /// True when `path` names an existing file. A folder is not one.
     bool IsFile(const std::wstring& path);
 
-    // --- Install paths (%ProgramFiles%) — used by --update (#2026) -----------------------------------
+    // --- Install paths — used by --update (#2026) ---------------------------------------------------
+    //
+    // The install directory is the directory of the RUNNING exe, never %ProgramFiles% (#1812): a
+    // service installed elsewhere (e.g. a 64-bit exe under "Program Files (x86)", whose process sees
+    // the other folder as %ProgramFiles%) stages, swaps, rolls back and cleans up in its own folder.
+    // Both commands run as the service's own exe, and refuse any other (IsInstalledExe), so the
+    // files they touch are the service's.
 
-    /// `%ProgramFiles%\HSM Agent` — the directory the install script places the exe in.
-    std::wstring ProgramFilesAgentDir();
+    /// Full path of the running executable (GetModuleFileNameW), or empty on failure.
+    std::wstring CurrentExePath();
 
-    /// `%ProgramFiles%\HSM Agent\hsm-agent.exe` — the currently-installed (active) binary.
-    std::wstring InstallExePath();
+    /// The files one update touches. All empty when the install directory is unknown; callers
+    /// treat that as "cannot update".
+    struct UpdateFiles
+    {
+        std::wstring dir;     ///< the install directory: the directory of the running exe
+        std::wstring exe;     ///< the active binary: the running exe itself
+        std::wstring new_exe; ///< `<dir>\hsm-agent.new.exe`: the verified download, staged before the swap
+        std::wstring old_exe; ///< `<dir>\hsm-agent.old.exe`: the previous binary, the rollback target
+    };
 
-    /// `%ProgramFiles%\HSM Agent\hsm-agent.new.exe` — downloaded update staged here before swap.
+    /// The update files for an agent whose exe is `running_exe` (a full path). Pure.
+    UpdateFiles UpdateFilesFor(const std::wstring& running_exe);
+
+    /// `UpdateFilesFor(CurrentExePath())`.
+    UpdateFiles CurrentUpdateFiles();
+
+    /// `<dir of the running exe>\hsm-agent.new.exe`.
     std::wstring NewExePath();
 
-    /// `%ProgramFiles%\HSM Agent\hsm-agent.old.exe` — the previous binary kept until health gate.
+    /// `<dir of the running exe>\hsm-agent.old.exe`; removed at the next start of the agent, once
+    /// it reports RUNNING.
     std::wstring OldExePath();
 
     // --- The binary the HSMAgent service was registered with (#2026) --------------------------------

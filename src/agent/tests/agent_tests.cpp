@@ -8,6 +8,7 @@
 #include "agent/version.hpp"
 
 #ifdef _WIN32
+#include "agent/apply_update.hpp"
 #include "agent/dir_acl.hpp"
 #include "agent/paths.hpp"
 #include "agent/server_http.hpp"
@@ -689,6 +690,41 @@ namespace
                 Check(NextRetiredPortStep(state, RetiredPortVerdict::StillAnswers, true).action == RetiredPortAction::Wait,
                       "an answering retired port is never acted on");
         }
+    }
+
+    // --- Scratch files for the update tests ----------------------------------------------------
+
+    // A scratch directory under %TEMP% that the test removes again.
+    struct ScratchDir
+    {
+        std::filesystem::path path;
+
+        explicit ScratchDir(const std::string& tag)
+        {
+            path = std::filesystem::temp_directory_path() /
+                   ("hsm_agent_" + tag + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            std::filesystem::create_directories(path);
+        }
+
+        ~ScratchDir()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+
+    void WriteText(const std::filesystem::path& path, const std::string& content)
+    {
+        std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+        stream << content;
+    }
+
+    std::string ReadText(const std::filesystem::path& path)
+    {
+        std::ifstream stream(path, std::ios::binary);
+        std::ostringstream buffer;
+        buffer << stream.rdbuf();
+        return buffer.str();
     }
 
 #ifdef _WIN32
@@ -1433,6 +1469,319 @@ namespace
                   run + "and the request is not there in clear text");
         }
     }
+
+    // #1812: the update files live next to the running exe, wherever the service was installed (a
+    // 64-bit service under "Program Files (x86)" staged its update in "Program Files" before).
+    std::wstring RunningExeForTest()
+    {
+        std::wstring path(MAX_PATH, L'\0');
+        const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        path.resize(length);
+        return path;
+    }
+
+    void UpdatePathsFollowRunningExe()
+    {
+        const std::wstring exe = RunningExeForTest();
+        const std::wstring dir = exe.substr(0, exe.find_last_of(L"\\/"));
+        const std::string narrow_dir = std::filesystem::path(dir).string();
+
+        // A %ProgramFiles% that names some other folder must not matter.
+        wchar_t* old_value = nullptr;
+        std::size_t old_len = 0;
+        _wdupenv_s(&old_value, &old_len, L"ProgramFiles");
+        _wputenv_s(L"ProgramFiles", L"C:\\Somewhere Else");
+
+        CheckEq(std::filesystem::path(hsm::agent::NewExePath()).string(), narrow_dir + "\\hsm-agent.new.exe", "staged exe next to the running exe");
+        CheckEq(std::filesystem::path(hsm::agent::OldExePath()).string(), narrow_dir + "\\hsm-agent.old.exe", "previous exe next to the running exe");
+
+        _wputenv_s(L"ProgramFiles", old_value != nullptr ? old_value : L"");
+        std::free(old_value);
+
+        // The derivation itself, for the install folder of the bug report.
+        const auto x86 = hsm::agent::UpdateFilesFor(L"C:\\Program Files (x86)\\HSM Agent\\hsm-agent.exe");
+        Check(x86.dir == L"C:\\Program Files (x86)\\HSM Agent", "x86 install dir");
+        Check(x86.exe == L"C:\\Program Files (x86)\\HSM Agent\\hsm-agent.exe", "x86 exe");
+        Check(x86.new_exe == L"C:\\Program Files (x86)\\HSM Agent\\hsm-agent.new.exe", "x86 staged exe");
+        Check(x86.old_exe == L"C:\\Program Files (x86)\\HSM Agent\\hsm-agent.old.exe", "x86 previous exe");
+        Check(hsm::agent::UpdateFilesFor(L"hsm-agent.exe").exe.empty(), "a bare file name has no install dir");
+        Check(hsm::agent::UpdateFilesFor(L"").new_exe.empty(), "an unresolved exe has no update files");
+    }
+    // --- The stop / swap / start / health gate / rollback of --update (#2026), on a temp dir -----
+    // A scripted service stands in for the SCM: never a real one.
+
+    // Scripted stand-in for the SCM. Each call pops the next scripted answer (the last one repeats)
+    // and is counted; TryStart also notes which binary was in place, so a test can tell which
+    // version the service was started on.
+    class FakeService final : public hsm::agent::ServiceControl
+    {
+    public:
+        explicit FakeService(std::filesystem::path exe) : exe_(std::move(exe)) {}
+
+        DWORD state = SERVICE_RUNNING;                      // what State() says: read once, before the stop
+        std::vector<bool> stop_answers{ true };
+        std::vector<DWORD> start_answers{ ERROR_SUCCESS };  // ERROR_SUCCESS: started by this call;
+                                                            // ERROR_SERVICE_ALREADY_RUNNING: something else had it running
+        std::vector<bool> running_answers{ true };
+        std::vector<hsm::agent::ServiceBinaryMatch> binary_answers{ hsm::agent::ServiceBinaryMatch::Same };
+
+        int state_calls = 0, stop_calls = 0, start_calls = 0, running_calls = 0, runs_exe_calls = 0;
+        std::vector<std::string> started_on; // content of the exe at each TryStart()
+
+        DWORD State() override { ++state_calls; return state; }
+        bool Stop(unsigned) override { return Next(stop_answers, stop_calls++); }
+        DWORD TryStart() override
+        {
+            started_on.push_back(ReadText(exe_));
+            return Next(start_answers, start_calls++);
+        }
+        bool WaitUntilRunning(unsigned) override { return Next(running_answers, running_calls++); }
+        hsm::agent::ServiceBinaryMatch RunsExe(const std::wstring&) override
+        {
+            const std::size_t i = static_cast<std::size_t>(runs_exe_calls++);
+            return binary_answers[i < binary_answers.size() ? i : binary_answers.size() - 1];
+        }
+
+    private:
+        template <class T>
+        static T Next(const std::vector<T>& answers, int index)
+        {
+            if (answers.empty())
+                return T{};
+            return answers[static_cast<std::size_t>(index) < answers.size() ? static_cast<std::size_t>(index) : answers.size() - 1];
+        }
+
+        std::filesystem::path exe_;
+    };
+
+    // An install dir with hsm-agent.exe ("old") and, unless said otherwise, a staged
+    // hsm-agent.new.exe ("new"); what the update said is kept.
+    struct ApplyFixture
+    {
+        ScratchDir dir{ "apply" };
+        hsm::agent::UpdateFiles files;
+        std::vector<std::string> said, errors;
+        hsm::agent::ApplyHooks hooks;
+        int released = 0;
+
+        explicit ApplyFixture(bool staged = true)
+        {
+            files = hsm::agent::UpdateFilesFor((dir.path / "hsm-agent.exe").wstring());
+            WriteText(files.exe, "old");
+            if (staged)
+                WriteText(files.new_exe, "new");
+            hooks.log = [this](bool error, const std::string& message) {
+                if (error)
+                    errors.push_back(message);
+                else
+                    said.push_back(message);
+            };
+            hooks.release_staged = [this] { ++released; };
+        }
+
+        int Apply(FakeService& service) { return hsm::agent::ApplyStagedUpdate(files, service, { "0.6.7", "0.6.8" }, hooks); }
+        std::string Exe() const { return ReadText(files.exe); }
+        bool Has(const std::wstring& path) const { return std::filesystem::exists(path); }
+        bool Said(const char* what, bool as_error = false) const
+        {
+            for (const auto& message : as_error ? errors : said)
+                if (message.find(what) != std::string::npos)
+                    return true;
+            return false;
+        }
+    };
+
+    void ApplyUpdateSwapsAndStartsTheNewBinary()
+    {
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        CheckEq(fx.Apply(service), 0, "update applied");
+        CheckEq(fx.Exe(), std::string("new"), "new binary in place");
+        CheckEq(ReadText(fx.files.old_exe), std::string("old"), "previous binary kept as hsm-agent.old.exe");
+        Check(!fx.Has(fx.files.new_exe), "nothing left staged");
+        CheckEq(fx.released, 1, "the staged file was let go of, once");
+        CheckEq(service.stop_calls, 1, "stopped once, for the swap");
+        CheckEq(service.start_calls, 1, "started once");
+        CheckEq(service.started_on.front(), std::string("new"), "started on the new binary");
+        CheckEq(fx.errors.size(), std::size_t{ 0 }, "no errors");
+    }
+
+    void ApplyUpdateNothingStagedChangesNothing()
+    {
+        ApplyFixture fx(/*staged=*/false);
+        FakeService service(fx.files.exe);
+        CheckEq(fx.Apply(service), 1, "nothing to apply");
+        CheckEq(fx.Exe(), std::string("old"), "binary untouched");
+        Check(!fx.Has(fx.files.old_exe), "no rename happened");
+        CheckEq(service.stop_calls, 0, "the service is not stopped for nothing");
+        CheckEq(service.start_calls, 0, "nor started");
+    }
+
+    void ApplyUpdateServiceNotStoppedKeepsBinary()
+    {
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.stop_answers = { false };
+        CheckEq(fx.Apply(service), 1, "abandoned");
+        CheckEq(fx.Exe(), std::string("old"), "binary untouched");
+        Check(!fx.Has(fx.files.new_exe), "staged exe discarded");
+        Check(!fx.Has(fx.files.old_exe), "no rename happened");
+        CheckEq(service.start_calls, 0, "a service that would not stop is left as it is: it may still be stopping");
+    }
+
+    void ApplyUpdateRenameFailureStartsOldBinary()
+    {
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        {
+            // Hold hsm-agent.exe open without FILE_SHARE_DELETE: it cannot be renamed.
+            HANDLE lock = CreateFileW(fx.files.exe.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(lock != INVALID_HANDLE_VALUE, "setup: exe locked");
+            CheckEq(fx.Apply(service), 1, "rename failure reported");
+            CloseHandle(lock);
+        }
+        CheckEq(fx.Exe(), std::string("old"), "old binary in place");
+        Check(!fx.Has(fx.files.new_exe), "staged exe discarded");
+        CheckEq(service.start_calls, 1, "the service is started again");
+        CheckEq(service.started_on.front(), std::string("old"), "on the old binary");
+        Check(!fx.errors.empty(), "the failure is logged");
+    }
+
+    void ApplyUpdateFailedStartRollsBack()
+    {
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.start_answers = { ERROR_SERVICE_REQUEST_TIMEOUT, ERROR_SUCCESS }; // the new binary does not start, the previous one does
+        CheckEq(fx.Apply(service), 2, "rolled back");
+        CheckEq(fx.Exe(), std::string("old"), "rolled back to the old binary");
+        Check(!fx.Has(fx.files.new_exe), "the failed binary is removed");
+        Check(!fx.Has(fx.files.old_exe), "nothing left as hsm-agent.old.exe");
+        CheckEq(service.start_calls, 2, "started twice: new, then old");
+        CheckEq(service.started_on.back(), std::string("old"), "the service ends on the old binary");
+        Check(fx.Said("rolled back to 0.6.7", true), "says what happened, and to which version");
+    }
+
+    void ApplyUpdateHealthGateRollsBack()
+    {
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.running_answers = { false, true }; // the new binary never reaches RUNNING
+        CheckEq(fx.Apply(service), 2, "rolled back");
+        CheckEq(service.stop_calls, 2, "stopped for the swap, then the new version for the rollback");
+        CheckEq(fx.Exe(), std::string("old"), "rolled back to the old binary");
+        Check(!fx.Has(fx.files.new_exe), "the failed binary is removed");
+        CheckEq(service.started_on.back(), std::string("old"), "the service ends on the old binary");
+    }
+
+    void ApplyUpdateRetriesStartAfterRollback()
+    {
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        // The new binary fails the gate; the previous one needs two tries (it did not come up within
+        // the gate at the first) before it runs.
+        service.running_answers = { false, false, true };
+        CheckEq(fx.Apply(service), 2, "rolled back in the end");
+        CheckEq(service.start_calls, 3, "new once, old twice");
+        CheckEq(service.stop_calls, 3, "for the swap, the new version, and the old one's first try");
+        CheckEq(service.started_on.back(), std::string("old"), "the service ends on the old binary");
+    }
+
+    void ApplyUpdatePreviousVersionNotRunningIsNotRolledBack()
+    {
+        // 2 promises an orchestrator that the machine is as it was. When the previous version does
+        // not run in the end, it is 1.
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.running_answers = { false }; // neither the new version nor the previous one comes up
+        CheckEq(fx.Apply(service), 1, "not 2: the previous version does not run again");
+        CheckEq(service.start_calls, 4, "new once, the previous one three times");
+        Check(fx.Said("start it by hand", true), "the operator is told to start the service by hand");
+    }
+
+    void ApplyUpdateRefusesAnotherBinary()
+    {
+        // A copy of the exe somewhere else (a --console run, one taken from a bundle) must not swap
+        // its own folder and report the service updated. The service is left alone.
+        using hsm::agent::ServiceBinaryMatch;
+        {
+            ApplyFixture fx;
+            FakeService service(fx.files.exe);
+            service.binary_answers = { ServiceBinaryMatch::Different };
+            CheckEq(fx.Apply(service), 1, "refused");
+            CheckEq(fx.Exe(), std::string("old"), "binary untouched");
+            Check(!fx.Has(fx.files.new_exe), "staged exe discarded");
+            Check(!fx.Has(fx.files.old_exe), "no rename happened");
+            CheckEq(service.stop_calls, 0, "does not stop a service it cannot update");
+            CheckEq(service.start_calls, 0, "nor start one");
+        }
+
+        // A check that cannot tell is not taken for a yes.
+        {
+            ApplyFixture fx;
+            FakeService service(fx.files.exe);
+            service.binary_answers = { ServiceBinaryMatch::Unknown };
+            CheckEq(fx.Apply(service), 1, "refused");
+            CheckEq(fx.Exe(), std::string("old"), "binary untouched");
+            Check(!fx.Has(fx.files.new_exe), "staged exe discarded");
+            CheckEq(service.stop_calls, 0, "nothing is stopped");
+        }
+    }
+
+    void ApplyUpdateUnstoppableNewBinaryIsNotReportedAsRolledBack()
+    {
+        // The new version cannot be stopped: the previous binary is put back for the next start, and
+        // nothing is started — a start would change nothing next to the one that refuses the stop,
+        // and claim the previous version runs.
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.running_answers = { false };
+        service.stop_answers = { true, false }; // the stop for the swap, then the one the new version refuses
+        CheckEq(fx.Apply(service), 1, "not 2");
+        CheckEq(service.start_calls, 1, "only the new version was started");
+        CheckEq(fx.Exe(), std::string("old"), "the previous binary is back for the next start");
+        Check(fx.Said("may still be running", true), "the log says the new version may still be running");
+    }
+
+    void ApplyUpdateStoppedBeforeIsStoppedAgain()
+    {
+        // The gate has to start the service. One that was stopped before the update is stopped again:
+        // the update leaves the machine as its administrator had it.
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.state = SERVICE_STOPPED;
+        CheckEq(fx.Apply(service), 0, "update applied");
+        CheckEq(fx.Exe(), std::string("new"), "new binary in place");
+        CheckEq(service.start_calls, 1, "started once, for the gate");
+        CheckEq(service.stop_calls, 2, "asked to stop before the swap (it was already) and again after the gate");
+        Check(fx.Said("stopped before the update"), "says why it stops the service it just started");
+    }
+
+    void ApplyUpdateRollbackOnAStoppedServiceStartsNothing()
+    {
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.state = SERVICE_STOPPED;
+        service.running_answers = { false, true };
+        CheckEq(fx.Apply(service), 2, "rolled back, and that is all");
+        CheckEq(fx.Exe(), std::string("old"), "the previous binary is back");
+        CheckEq(service.start_calls, 1, "only the new version was started: the service was stopped before");
+        Check(!fx.Has(fx.files.new_exe), "the refused binary is removed: nothing runs it");
+    }
+
+    void ApplyUpdateStartedAgainBySomethingElseIsRestarted()
+    {
+        // Between the stop and the start, something else started the service (a restart helper, the
+        // SCM's recovery), on whichever binary was in place at that moment. What runs is not known
+        // to be the new binary: it is stopped, and started once more by the update.
+        ApplyFixture fx;
+        FakeService service(fx.files.exe);
+        service.start_answers = { ERROR_SERVICE_ALREADY_RUNNING, ERROR_SUCCESS };
+        CheckEq(fx.Apply(service), 0, "update applied");
+        CheckEq(service.stop_calls, 2, "stopped for the swap, and once more what something else started");
+        CheckEq(service.start_calls, 2, "taken for running once, then started by the update");
+        CheckEq(service.started_on.back(), std::string("new"), "and it is the new binary that runs");
+        Check(fx.Said("started again by something else"), "says what it saw");
+    }
 #endif // _WIN32
 
     const std::map<std::string, std::function<void()>>& Tests()
@@ -1467,6 +1816,20 @@ namespace
             { "agent_dir_acl_refuses_reparse_points", DirAclRefusesReparsePoints },
             { "agent_service_binary_path_names_the_exe", ServiceBinaryPathNamesTheExe },
             { "agent_server_http_speaks_tls_only", ServerHttpSpeaksTlsOnly },
+            { "agent_update_paths_follow_running_exe", UpdatePathsFollowRunningExe },
+            { "agent_apply_update_swaps_and_starts_the_new_binary", ApplyUpdateSwapsAndStartsTheNewBinary },
+            { "agent_apply_update_nothing_staged_changes_nothing", ApplyUpdateNothingStagedChangesNothing },
+            { "agent_apply_update_service_not_stopped_keeps_binary", ApplyUpdateServiceNotStoppedKeepsBinary },
+            { "agent_apply_update_rename_failure_starts_old_binary", ApplyUpdateRenameFailureStartsOldBinary },
+            { "agent_apply_update_failed_start_rolls_back", ApplyUpdateFailedStartRollsBack },
+            { "agent_apply_update_health_gate_rolls_back", ApplyUpdateHealthGateRollsBack },
+            { "agent_apply_update_retries_start_after_rollback", ApplyUpdateRetriesStartAfterRollback },
+            { "agent_apply_update_previous_version_not_running_is_not_rolled_back", ApplyUpdatePreviousVersionNotRunningIsNotRolledBack },
+            { "agent_apply_update_refuses_another_binary", ApplyUpdateRefusesAnotherBinary },
+            { "agent_apply_update_unstoppable_new_binary_is_not_reported_as_rolled_back", ApplyUpdateUnstoppableNewBinaryIsNotReportedAsRolledBack },
+            { "agent_apply_update_stopped_before_is_stopped_again", ApplyUpdateStoppedBeforeIsStoppedAgain },
+            { "agent_apply_update_rollback_on_a_stopped_service_starts_nothing", ApplyUpdateRollbackOnAStoppedServiceStartsNothing },
+            { "agent_apply_update_started_again_by_something_else_is_restarted", ApplyUpdateStartedAgainBySomethingElseIsRestarted },
 #endif
         };
         return tests;

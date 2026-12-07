@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using ColPack.Batches;
 
 namespace HSMTableBlocks
 {

@@ -470,6 +470,18 @@ namespace HSMDataCollector.Tests
                     return true;
                 }
 
+                case "expect_file_close_code":
+                {
+                    // code|timeout_s: the last close frame a file connection of the collector sent carries this code.
+                    var server = FileServer(state, step.Action);
+                    var expected = int.Parse(step.Arg(0), CultureInfo.InvariantCulture);
+
+                    await PollAdvancingAsync(state, () => server.FileCloses.LastOrDefault() == expected, step.Arg(1)).ConfigureAwait(false);
+                    Assert.True(server.FileCloses.LastOrDefault() == expected,
+                                $"expect_file_close_code: the file connections sent [{string.Join(",", server.FileCloses)}], expected {expected} last.");
+                    return true;
+                }
+
                 case "expect_refused_file_upgrades_at_least":
                 {
                     var server = FileServer(state, step.Action);

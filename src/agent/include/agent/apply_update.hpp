@@ -1,49 +1,108 @@
 #pragma once
 
 /// @file
-/// @brief The update commands of hsm-agent: `--check-update` and `--update` (#2026).
+/// @brief The stop / swap / start / health gate / rollback of `--update` (#2026), over the
+/// `ServiceControl` seam, and the `--restart-service` helper.
 ///
-/// An administrator runs them on the machine. The running agent never polls the server and never
-/// replaces its own binary; the binary comes from the agent's own server (`GET /api/agent/exe`).
-/// Both run as the installed exe and refuse any other copy (exit 1): the version they compare is
-/// the one built into the exe that runs them, and the previous binary stays in place for a
-/// rollback only when that exe is the installed one.
+/// The commands themselves (`--check-update`, `--update`) are `update_command.hpp`: they download and
+/// stage the binary, then hand it to `ApplyStagedUpdate`. What that does to the service goes through
+/// `ServiceControl`, the real SCM behind it in the exe and a scripted one in the tests, so the stop,
+/// the swap, the health gate and the rollback run against a temp directory without a real service.
 
+#include "agent/paths.hpp"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <functional>
+#include <memory>
 #include <string>
 
 namespace hsm::agent
 {
-    // Exit codes of the two commands, apart from the agent's usual 1 (error), so that a script or
-    // an orchestrator can tell the outcomes apart.
+    // Exit codes of --update apart from the agent's usual 1 (error), so that a script or an
+    // orchestrator can tell the outcomes apart.
     constexpr int kUpdateOfferedNewerExitCode = 10; ///< --check-update: the server offers a newer version
     constexpr int kUpdateOfferedOlderExitCode = 11; ///< an older version (--update needs --allow-downgrade)
     constexpr int kUpdateRolledBackExitCode = 2;    ///< --update: the new version did not pass the health gate (it did
                                                     ///< not start, or did not reach RUNNING in 30 s), was rolled back,
                                                     ///< and the previous version runs again when it ran before
 
-    /// `--check-update`: fetch `GET /api/agent/version` with the server of `config_path`, print the
-    /// installed and the offered version, change nothing. Exit codes: 0 up to date, 10 the server
-    /// offers a newer version, 11 an older one, 1 error (not elevated, service not installed, config
-    /// or server unreachable).
-    int RunCheckUpdate(const std::wstring& config_path);
+    /// Whether the service's registered binary is a given exe.
+    enum class ServiceBinaryMatch
+    {
+        Same,      ///< the service is registered with this very file
+        Different, ///< the service is registered with another file
+        Unknown,   ///< could not tell (the SCM query failed)
+    };
 
-    /// `--update`: the same comparison, then — for a newer version, or any version with
-    /// `allow_downgrade` — download the binary, verify its SHA-256, stop the HSMAgent service, swap
-    /// the binaries, start the service and wait for it to reach RUNNING (rolling back when it does
-    /// not). It replaces `%ProgramFiles%\HSM Agent\hsm-agent.exe` and refuses (exit 1, nothing
-    /// changed) when the service is registered with another binary: the service would go on
-    /// running that one, or when its start type is disabled: the gate could not start it. A service
-    /// that was stopped before the update is stopped again once the gate is passed. The server's
-    /// certificate is verified whatever the config says (the binary
-    /// runs as SYSTEM, and its SHA-256 comes over the same connection); `allow_untrusted`, the
-    /// `--allow-untrusted` flag, accepts a certificate that is not trusted for this one update.
-    /// Exit codes: 0 updated or already up to date, 11 the server offers an older version and
-    /// `--allow-downgrade` was not given, 2 the new version did not pass the health gate and was
-    /// rolled back, 1 any other error, the agent untouched. A rollback that could not put the
-    /// previous binary back is 1 too: the new one is then left in place. So is an outcome in which
-    /// the previous version does not run in the end (the new one would not stop, or the previous one
-    /// would not start): 2 promises that the machine is as it was.
-    int RunUpdate(const std::wstring& config_path, bool allow_downgrade, bool allow_untrusted);
+    /// The few service-control calls the swap needs: the seam that lets the stop, the swap, the health
+    /// gate and the rollback run against a temp directory in tests, without a real SCM.
+    class ServiceControl
+    {
+    public:
+        virtual ~ServiceControl() = default;
+
+        /// The state of the service now (`SERVICE_RUNNING`, `SERVICE_STOPPED`, ...), 0 when it cannot
+        /// be read.
+        virtual DWORD State() = 0;
+
+        /// Ask the service to stop, and wait up to `timeout_ms` for it to stop and its process to
+        /// exit. A service that is still starting cannot take the stop yet: it is asked again until it
+        /// runs. A process still hung in START_PENDING when the time is up is ended (it failed the
+        /// health gate), one that is stopping gets more time. True when the service stopped.
+        virtual bool Stop(unsigned timeout_ms) = 0;
+
+        /// Ask the SCM to start the service: `ERROR_SUCCESS` when this process started it,
+        /// `ERROR_SERVICE_ALREADY_RUNNING` when something else had it running, another error when it
+        /// did not start.
+        virtual DWORD TryStart() = 0;
+
+        /// Wait until the service reports RUNNING. False on timeout, or when it stopped instead.
+        virtual bool WaitUntilRunning(unsigned timeout_ms) = 0;
+
+        /// Whether the service is registered with the binary `exe_path`.
+        virtual ServiceBinaryMatch RunsExe(const std::wstring& exe_path) = 0;
+    };
+
+    /// Log sink of the update: `error` selects the Event Log type.
+    using ApplyLogFn = std::function<void(bool error, const std::string& message)>;
+
+    /// The versions an update goes from and to, for what it says of itself.
+    struct UpdateVersions
+    {
+        std::string previous; ///< the version of the exe that runs --update
+        std::string offered;  ///< the version the server offered
+    };
+
+    /// What --update gives the swap besides the service.
+    struct ApplyHooks
+    {
+        ApplyLogFn log;                       ///< may be empty
+        std::function<void()> release_staged; ///< lets the staged file go (it is held open until the
+                                              ///< service is stopped); called before the file is renamed or removed
+    };
+
+    /// The staged binary is swapped in, the service started, and the health gate passed — or the
+    /// previous binary put back and started again. `service` is the HSMAgent service;
+    /// `files.new_exe` must be staged. Returns the exit code of --update: 0 updated; 2 the new
+    /// version did not pass the health gate, was rolled back, and the previous version runs again
+    /// (when it ran before); 1 anything else, and the message says what is left: the service is
+    /// registered with another binary (nothing is changed), the new version would not stop for the
+    /// rollback, or the previous one could not be put back or started again.
+    ///
+    /// The service is left as it was: running when it ran, stopped again when it had been stopped
+    /// (the gate has to start it for a moment). Only a start made by this process goes through the
+    /// gate: a service already running was started by something else, on whichever binary was in
+    /// place at that moment, and is stopped and started once more.
+    int ApplyStagedUpdate(const UpdateFiles& files, ServiceControl& service, const UpdateVersions& versions, const ApplyHooks& hooks);
+
+    /// The HSMAgent service behind the seam. `service` is an open handle to it, with the rights the
+    /// swap needs (`SERVICE_QUERY_STATUS`, `SERVICE_QUERY_CONFIG`, `SERVICE_START`,
+    /// `SERVICE_STOP`); it stays the caller's.
+    std::unique_ptr<ServiceControl> ScmServiceControlFor(SC_HANDLE service);
 
     /// Entry point of the `--restart-service` detached helper. Waits up to 60 s for the HSMAgent
     /// service to reach STOPPED, then StartService()s it again. There is NO binary swap — it just

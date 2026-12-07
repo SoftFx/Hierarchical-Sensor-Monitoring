@@ -1917,6 +1917,25 @@ namespace
             return true;
         }
 
+        if (action == "expect_file_close_code")
+        {
+            // code|timeout_s: the last close frame a file connection of the collector sent carries this code.
+            args(2);
+            FileScriptOf(state, action);
+            auto& server = SessionServer(state);
+            const int expected = ToInt(step[1]);
+            const auto last = [&] {
+                const auto codes = server.SideCloseCodes();
+                return codes.empty() ? 0 : codes.back();
+            };
+            PollLargeFiles(state, [&] { return last() == expected; }, step[2]);
+            std::string seen;
+            for (const int code : server.SideCloseCodes())
+                seen += (seen.empty() ? "" : ",") + std::to_string(code);
+            RequireLarge(last() == expected, "expect_file_close_code: the file connections sent [" + seen + "], expected " + step[1] + " last");
+            return true;
+        }
+
         if (action == "expect_refused_file_upgrades_at_least")
         {
             args(2);
@@ -4205,7 +4224,7 @@ namespace
         // the build that has a session transport.
         if (action.rfind("session_server_", 0) == 0 || action.rfind("expect_session_", 0) == 0 || action == "create_collector_on_session" ||
             action == "expect_refused_upgrades_at_least" || action == "expect_no_http_requests" || action == "session_http_request" ||
-            action == "expect_directives_received" || action == "expect_directive_received")
+            action == "expect_directives_received" || action == "expect_directive_received" || action == "stop_waits_before_value_loops_for_list")
         {
 #if defined(HSM_COLLECTOR_HTTP)
             auto& server = SessionServer(state);
@@ -4328,6 +4347,44 @@ namespace
             {
                 Require(step.size() >= 2, "session_server_stay_silent requires a count");
                 server.StaySilentFor(ToInt(step[1]));
+                return;
+            }
+
+            if (action == "session_server_stay_silent_on_list")
+            {
+                // text|count (#2013): the next `count` list frames that contain `text` are recorded and get no ack.
+                Require(step.size() >= 3, "session_server_stay_silent_on_list requires a text and a count");
+                server.StaySilentOnListContaining(step[1], ToInt(step[2]));
+                return;
+            }
+
+            if (action == "stop_waits_before_value_loops_for_list")
+            {
+                // text|timeout_ms (#2013): the next stops, right before they join the worker (which still sends),
+                // wait until the server has a list request that contains `text`, at most `timeout_ms`; then a
+                // session_server_stay_silent_on_list still armed is lifted.
+                Require(step.size() >= 3, "stop_waits_before_value_loops_for_list requires a text and a timeout in ms");
+                Require(state.collector.value != nullptr, "stop_waits_before_value_loops_for_list: no collector");
+#if defined(HSM_COLLECTOR_LARGE_FILES)
+                auto* const scripted = &server;
+                const std::string text = step[1];
+                const int timeout_ms = ToInt(step[2]);
+                hsm::collector::large_files::test::BeforeWorkerStop(state.collector.value, [scripted, text, timeout_ms] {
+                    const auto seen = [&] {
+                        for (const auto& request : scripted->SessionRequests())
+                            if (request.frame.find("\"op\":\"list\"") != std::string::npos && request.frame.find(text) != std::string::npos)
+                                return true;
+                        return false;
+                    };
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+                    while (!seen() && std::chrono::steady_clock::now() < deadline)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    scripted->StaySilentOnListContaining(text, 0);
+                });
+#else
+                // The seam lives with the large file test seams; the one fixture that uses the verb runs in that build.
+                Require(false, "stop_waits_before_value_loops_for_list needs the build with large files");
+#endif
                 return;
             }
 

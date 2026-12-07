@@ -8,11 +8,13 @@
 #                             in any CI lane (no collector / Win32 dep).
 #   hsm_agent_paths   STATIC  agent paths + the protected data-dir DACL (#1279; WIN32 only), shared
 #                             by the exe and the Windows-only ACL tests.
+#   hsm_agent_update  STATIC  the stop / swap / start / health gate / rollback of --update (#2026;
+#                             WIN32 only), shared by the exe and its tests.
 #   hsm_agent_server_http
 #                     STATIC  the WinHTTP client of the agent's own server, TLS only (WIN32 only),
 #                             shared by the exe and the Windows-only tests.
-#   hsm_agent_tests   EXE     name-dispatched config unit tests (+ the ACL, service-check and TLS
-#                             tests on Windows).
+#   hsm_agent_tests   EXE     name-dispatched config unit tests (+ the ACL, service-check, update
+#                             and TLS tests on Windows).
 #   hsm-agent         EXE     the Windows service executable (WIN32 only). Pulls the collector with
 #                             the libcurl HTTP transport (HSM_COLLECTOR_HTTP).
 cmake_minimum_required(VERSION 3.21)
@@ -26,7 +28,7 @@ if(CMAKE_HOST_WIN32 AND NOT DEFINED VCPKG_TARGET_TRIPLET)
     set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "vcpkg triplet for the self-contained agent build")
 endif()
 
-project(HsmAgent VERSION 0.6.7 LANGUAGES CXX)
+project(HsmAgent VERSION 0.6.8 LANGUAGES CXX)
 
 if(MSVC)
     # Static CRT (/MT) to match the static triplet — the exe must run on a clean machine with no VC++
@@ -67,6 +69,14 @@ if(WIN32)
     target_compile_features(hsm_agent_paths PUBLIC cxx_std_17)
     target_link_libraries(hsm_agent_paths PUBLIC advapi32)
     hsm_agent_set_warnings(hsm_agent_paths)
+
+    # The stop / swap / start / health gate / rollback of --update (#2026), a library of its own so
+    # the tests drive the real ApplyStagedUpdate on a temp directory through the ServiceControl seam
+    # (no real SCM). The commands themselves (--check-update, --update: the download, the config) are
+    # update_command.cpp in the exe: they need the HTTP client and the Event Log.
+    add_library(hsm_agent_update STATIC src/apply_update.cpp)
+    target_link_libraries(hsm_agent_update PUBLIC hsm_agent_paths advapi32)
+    hsm_agent_set_warnings(hsm_agent_update)
 endif()
 
 # The WinHTTP client of the agent's own server (the retired-port probe, --check-update / --update).
@@ -122,9 +132,30 @@ if(HSM_AGENT_BUILD_TESTS)
                 agent_config_rewrite_replaces_planted_temp_file
                 agent_dir_acl_refuses_reparse_points
                 agent_service_binary_path_names_the_exe
-                agent_server_http_speaks_tls_only)
+                agent_server_http_speaks_tls_only
+                agent_update_paths_follow_running_exe)
             add_test(NAME ${name} COMMAND hsm_agent_tests ${name})
             set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+
+        # The stop / swap / start / health gate / rollback of --update (#2026), on a temp directory
+        # with a fake ServiceControl: never touches a real service.
+        target_link_libraries(hsm_agent_tests PRIVATE hsm_agent_update)
+        foreach(name IN ITEMS
+                agent_apply_update_swaps_and_starts_the_new_binary
+                agent_apply_update_nothing_staged_changes_nothing
+                agent_apply_update_service_not_stopped_keeps_binary
+                agent_apply_update_rename_failure_starts_old_binary
+                agent_apply_update_failed_start_rolls_back
+                agent_apply_update_health_gate_rolls_back
+                agent_apply_update_retries_start_after_rollback
+                agent_apply_update_refuses_another_binary
+                agent_apply_update_unstoppable_new_binary_is_not_reported_as_rolled_back
+                agent_apply_update_stopped_before_is_stopped_again
+                agent_apply_update_started_again_by_something_else_is_restarted
+                agent_apply_update_rollback_on_a_stopped_service_starts_nothing
+                agent_apply_update_previous_version_not_running_is_not_rolled_back)
+            add_test(NAME ${name} COMMAND hsm_agent_tests ${name})
         endforeach()
     endif()
 endif()
@@ -155,7 +186,7 @@ if(WIN32)
     add_executable(hsm-agent
         src/main.cpp
         src/agent_runtime.cpp
-        src/apply_update.cpp
+        src/update_command.cpp
         src/logging/file_logger.cpp
         src/logging/agent_logger.cpp
         src/service/event_log.cpp
@@ -168,7 +199,7 @@ if(WIN32)
     # --check-update / --update (#2026), over TLS only;
     # bcrypt: SHA-256 via Windows CNG;
     # user32: the interactive-launch message box + window-station check (#1559)
-    target_link_libraries(hsm-agent PRIVATE hsm_agent_config hsm_agent_paths hsm_agent_server_http hsm_collector_cpp advapi32 bcrypt user32)
+    target_link_libraries(hsm-agent PRIVATE hsm_agent_config hsm_agent_paths hsm_agent_update hsm_agent_server_http hsm_collector_cpp advapi32 bcrypt user32)
     target_compile_features(hsm-agent PRIVATE cxx_std_17)
     target_compile_definitions(hsm-agent PRIVATE HSM_AGENT_VERSION="${PROJECT_VERSION}")
     hsm_agent_set_warnings(hsm-agent)

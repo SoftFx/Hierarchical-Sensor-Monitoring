@@ -215,7 +215,7 @@ namespace HSMDataCollector.Tests.Tables
                         var data = table.Columns[column];
 
                         values[column - 1] = data.IsNull(row) ? (double?)null
-                            : data.Type == HSMTableBlocks.TableColumnType.Double ? data.DoubleValues[row]
+                            : data.Type == ColPack.Batches.TableColumnType.Double ? data.DoubleValues[row]
                             : data.Int64Values[row];
                     }
 

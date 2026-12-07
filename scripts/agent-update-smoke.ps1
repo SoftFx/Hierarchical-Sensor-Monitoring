@@ -8,9 +8,10 @@ The stop / swap / start / health gate / rollback path of --update works on the r
 so it has no automated test. This script runs the command the way an administrator does, from an
 elevated PowerShell, and checks the machine afterwards.
 
-The machine: an agent installed with install-hsmagent-service.cmd, the HSMAgent service registered
-with %ProgramFiles%\HSM Agent\hsm-agent.exe, and a config that points at the test server. Agents
-older than 0.6.7 have no --update: install the build under test first.
+The machine: an agent installed with install-hsmagent-service.cmd, its HSMAgent service, and a
+config that points at the test server. The installed exe is the binary the service is registered
+with, wherever the agent is installed. Agents older than 0.6.8 have no --update: install the build
+under test first.
 
 The server: a test server, one that no other agent uses (agents up to 0.6.6 update themselves from
 their server). GET /api/agent/version and GET /api/agent/exe answer from two files of its
@@ -21,8 +22,8 @@ wwwroot/agent/, read at every request, so changing them needs no restart:
              agent's version. It need not be the binary's own: with 99.0.0 the scenario can be run
              again, e.g. with the service stopped.
   Rollback:  any program that is no service, e.g. whoami.exe from System32, as hsm-agent.exe, and a
-             version.txt newer still. The service starts and is gone at once: the health gate fails
-             after its 30 s and --update puts the previous binary back.
+             version.txt newer still. The service starts and stops at once: the health gate sees it
+             and --update puts the previous binary back and starts it.
 
 The service may be running or stopped before either scenario: it must be the same afterwards.
 
@@ -131,8 +132,8 @@ if ($stateBefore -ne 'Running' -and $stateBefore -ne 'Stopped') {
 $versionBefore = (& $installExe --version | Out-String).Trim()
 $hashBefore = Get-Sha256 $installExe
 
-if ($versionBefore -notmatch '(\d+\.\d+\.\d+)' -or [version] $Matches[1] -lt [version] '0.6.7') {
-    Stop-Script "The installed agent is ${versionBefore}: agents older than 0.6.7 have no --update. Install the build under test with its install-hsmagent-service.cmd first."
+if ($versionBefore -notmatch '(\d+\.\d+\.\d+)' -or [version] $Matches[1] -lt [version] '0.6.8') {
+    Stop-Script "The installed agent is ${versionBefore}: agents older than 0.6.8 have no --update. Install the build under test with its install-hsmagent-service.cmd first."
 }
 
 if ($NewExe) {
@@ -241,15 +242,8 @@ if ($Scenario -eq 'Update') {
     }
 } else {
     Confirm-That 'hsm-agent.old.exe is gone: it was put back as hsm-agent.exe' (-not (Test-Path -LiteralPath $previousExe)) 'it is still there'
-    if ($stateBefore -eq 'Running') {
-        # The previous version, started again, removes what an update leaves behind.
-        $deadline = (Get-Date).AddSeconds(10)
-        while ((Test-Path -LiteralPath $stagedExe) -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 500
-        }
-        Confirm-That 'hsm-agent.new.exe (the refused binary) is gone: the service removed it at its start' (-not (Test-Path -LiteralPath $stagedExe)) 'it is still there'
-    } elseif (Test-Path -LiteralPath $stagedExe) {
-        Write-Host "  note  hsm-agent.new.exe (the refused binary) stays until the next start of the service: nothing was started to remove it" -ForegroundColor DarkGray
+    Confirm-That 'hsm-agent.new.exe (the refused binary) is gone: it was removed with the rollback' (-not (Test-Path -LiteralPath $stagedExe)) 'it is still there'
+    if ($stateBefore -eq 'Stopped') {
         Write-Host "  note  look at the service again a minute later (sc query $serviceName): the refused version died, and the SCM's recovery may restart the service then (sc qfailure $serviceName lists its actions)" -ForegroundColor DarkGray
     }
 }
