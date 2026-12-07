@@ -1,6 +1,6 @@
 # Product Logs
 
-> You need an HSM server built with epic [#2034](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/2034) (no release number yet: your server has it when the **Configuration** menu has **Product logs**), and on each host the HSM Linux agent 0.18.3 or later or the HSM Windows agent 0.9.3 or later.
+> You need an HSM server built with epic [#2034](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/2034) (no release number yet: your server has it when the **Configuration** menu has **Product logs**), and on each host the HSM Linux agent 0.18.4 or later or the HSM Windows agent 0.9.4 or later.
 
 ## What you get
 
@@ -83,7 +83,7 @@ This turns product logs on for one product and one Linux server. It takes about 
 
 - HSM runs with Docker Compose, as in [Installation](Installation), and the Linux server reaches it over HTTPS.
 - You are an HSM administrator.
-- A product, here `MyProduct`, gets data from the HSM Linux agent (the package `hsm-linux-probe`, 0.18.3 or later; `hsm-linux-probe --version` prints it) on a Linux server.
+- A product, here `MyProduct`, gets data from the HSM Linux agent (the package `hsm-linux-probe`, 0.18.4 or later; `hsm-linux-probe --version` prints it) on a Linux server.
 - You have a personal API token: user menu, **Personal tokens**, create a token with **Read-only** left unticked. A token acts with your rights, so it must be yours as an administrator.
 
 **1. Start the store.** On the HSM server, in the folder with `docker-compose.yml`:
@@ -384,7 +384,7 @@ Vector remembers how far it has read each file, per source: the source's **read 
 - **Switching a source off** keeps them: untick **Enabled**, or untick a type's source for the product. When you switch it on again, it reads on where it stopped.
 - **Removing a source** removes them. If you add it back later, it reads its whole folder again from the start, and those lines are stored a second time.
 
-Each source has an **id**, shown on its card. The id names the read positions on the host. The page keeps the ids for you. Through the API, read the sources first (`GET /api/v1/products/<id>/logs`), edit them, and send them back with their ids. A source sent without an id keeps its old id when HSM can match it to exactly one stored source; otherwise it gets a new id and is read again from the start.
+Each source has an **id**, shown on its card. The id names the read positions on the host. The page keeps the ids for you. Through the API, read the sources first (`GET /api/v1/products/<id>/logs`), edit them, and send them back with their ids. A source sent without an id keeps its old id when HSM finds the one stored source it stands for: first a source with exactly the same settings, then the only source of the same type with the same application and log. If it finds none, or more than one, the source gets a new id and is read again from the start. So you may change a source's settings without its id, but not its application or log in the same save.
 
 If someone else saved the same list while you edited it, saving shows "Changed by someone else" and keeps your draft.
 
@@ -543,13 +543,13 @@ flowchart TD
   start["Logs do not arrive"] --> listed{"Configuration → Product logs,<br>Hosts tab: is the host listed?"}
   listed -- no --> fetch["It never fetched its configuration: check the key's<br>canSendLogs and productLogs in the agent's config;<br>on Linux, that hsm-linux-probe-logs is enabled"]
   listed -- yes --> state{"State current?"}
-  state -- no --> problem["not applied: Problem says why,<br>for example the store's host is not in sinkHosts.<br>behind or unknown: wait a minute, then check the agent"]
+  state -- no --> problem["not applied: Problems says why,<br>for example the store's host is not in sinkHosts.<br>behind or unknown: wait a minute, then check the agent"]
   state -- yes --> skipped{"Is your source under<br>Skipped sources?"}
   skipped -- yes --> reason["The reason is next to it"]
-  skipped -- no --> sensors{"Host sensors: Vector running,<br>Oldest undelivered small?"}
+  skipped -- no --> sensors{"Host sensors: Vector running,<br>Oldest undelivered small, Not read 0?"}
   sensors -- no --> vector["Vector is down or cannot reach the store:<br>read Errors and Configuration"]
   sensors -- yes --> sources{"Sources/&lt;source&gt; ok?"}
-  sources -- no --> comment["Its comment says why"]
+  sources -- no --> comment["Its comment says why;<br>Problems on the Hosts tab says it too"]
   sources -- yes --> query["Lines arrive: check the query,<br>and the .logs sensors of the stream"]
 ```
 
@@ -560,13 +560,14 @@ Look in this order: the **Hosts** tab first, then the host's own sensors, then t
 
 **Configuration → Product logs**, tab **Hosts**, lists every host that reports its logs. A healthy Linux server looks like this:
 
-| Host | Product | Platform | Version | State | Problem | Skipped sources | Last seen |
+| Host | Product | Platform | Version | State | Problems | Skipped sources | Last seen |
 |---|---|---|---|---|---|---|---|
 | linux-server-1 | MyProduct | linux | 3f2a9c1d0e8b7a65 | current |  | convention:containers: No container names to include: the Linux agent ships only containers given by name (or name prefix). | 07.12.2026, 10:42:00 |
 
-- **State** `current`: the host runs the latest configuration. `behind`: it runs an older one. `not applied`: it got a configuration it could not apply; **Problem** says why. `unknown`: it has not reported a version.
+- **State** `current`: the host runs the latest configuration. `behind`: it runs an older one. `not applied`: it got a configuration it could not apply; **Problems** says why. `unknown`: it has not reported a version.
+- **Problems**: why a configuration was not applied, and every source of the host that is not `ok`, as `<source>: <state> — <reason>`, in red for `error`. A source the host stopped reporting more than 5 minutes ago is not shown.
 - **Skipped sources**: sources the host's configuration leaves out, with the reason: a source of the other platform, or one that is not complete yet. Here the containers source is left out because no container names are set, which is expected.
-- A host that never fetched its configuration is not listed. Check the key's `canSendLogs` and `productLogs` in the agent's config; on Linux, that `hsm-linux-probe-logs` is enabled. A host whose policy does not list the store's host in `sinkHosts` is listed as `not applied`, and **Problem** names the host.
+- A host that never fetched its configuration is not listed. Check the key's `canSendLogs` and `productLogs` in the agent's config; on Linux, that `hsm-linux-probe-logs` is enabled. A host whose policy does not list the store's host in `sinkHosts` is listed as `not applied`, and **Problems** names the host.
 
 The **Products** tab, card **Hosts**, shows the same for one product, plus the configuration HSM composed for each platform.
 
@@ -577,6 +578,7 @@ Each host posts sensors every minute, in the folder `Product logs` under the age
 - `Oldest undelivered`: how long the oldest unsent line has waited. It alerts above an hour. A broken delivery shows here first.
 - `Undelivered bytes`, `Errors`, `Discarded events`: Vector's backlog and its trouble.
 - `Undelivered files deleted`: files deleted without delivery (see above).
+- `Not read`: how many sources or containers Vector does not read now; the comment names them. It alerts while it is above 0, once an hour (see below).
 - `Vector running`: whether Vector runs. It turns to Timeout when the agent stops reporting.
 - `Configuration`: the version applied, or what was not applied.
 - `Sources/<source>`: the state of each source. Anything but `ok` has a comment that says why.
@@ -595,9 +597,27 @@ It only reads: it changes nothing on the host. For each file it prints one line 
 
 The Windows agent has no `--explain`. Read the `Sources/<source>` sensors and their comments, and the agent's log: `%ProgramData%\HSM Agent\logs\hsm-agent.log`, or the Windows Application Event Log, source `HSMAgent`.
 
-### A container sends the same line again and again
+### Vector does not read a source or a container
 
-A container whose log file is damaged can make Vector send the same error line about 66 times a second, without end ([#2101](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/2101)). You see `Errors` far above normal, and the container's `Lines` very high, with one message repeated. The source still shows `ok`. Add the container to **Excluded names** of the containers source until its log is repaired.
+Sometimes Vector keeps failing to read something: a file it cannot open, a journal it cannot read, a container whose log is damaged. The agent watches Vector's read errors. When the errors of one source keep growing (by 10 or more in half a minute, or in two half-minutes in a row), it reports that source as not read. A single error, for example on a log rotation, only counts in `Errors`.
+
+You then see it in three places:
+
+- the source's sensor `Sources/<source>` turns `error`, and its comment says what is not read;
+- the host's sensor `Not read` shows how many sources or containers are not read, with their names in its comment, and alerts;
+- the **Problems** column of the **Hosts** tab lists the source with the same reason.
+
+It clears about a minute after the errors stop. For a file, the comment does not name it: Vector's own log does (on Linux, `journalctl -u hsm-vector`).
+
+**A container whose log is damaged (Linux).** When Docker cannot read a container's log file, it answers each request with one error line, and Vector asks again at once: about 66 times a second, without end ([#2101](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/2101)). The Linux agent stops this by itself. It stops reading that one container: the container is *held*. Every other container is read on. The comment of the containers source reads:
+
+```
+container shop-web (3e8c907de623) is not read: Docker cannot read its log and answers with an error line (21548 times in one pass); not read until it is recreated, its log file changes, or 2026-12-07 20:25 UTC
+```
+
+While a container is held, HSM gets no lines from it. The hold ends by itself when the container is removed or recreated, when its log file is replaced (rotated or cut), or at the time shown, an hour later. A container held again within a day is held twice as long each time, up to a day. To read it again sooner, fix the cause and recreate the container.
+
+The Windows agent reports sources it does not read in the same way. It has no containers to hold.
 
 ### Containers without a log size limit (Linux)
 
