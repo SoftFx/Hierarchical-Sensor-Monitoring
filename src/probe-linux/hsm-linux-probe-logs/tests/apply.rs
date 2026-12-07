@@ -1637,19 +1637,27 @@ fn a_handover_the_helper_cannot_take_is_named_in_its_status() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// #2101: a pass reads what Vector failed to read since the last one. A source with read errors
-/// turns `error`, is named in `problems` and in `notRead`; a container whose timestamp errors
-/// loop is held, named by its name from Docker's folder, and its source shows it, not the loop's
-/// errors. A Vector that does not answer measures nothing.
-#[test]
-fn a_pass_names_what_vector_does_not_read() {
+/// The container the not-read tests hold (#2101).
+const NOT_READ_ID: &str = "a864bf6c3b0f21e2d8a0e71bd0a5fd7c0e0d2c6b5a4f3e2d1c0b9a8f7e6d5c4b";
+
+fn read_key(source: &str, kind: &str, container: Option<&str>) -> ReadErrorKey {
+    ReadErrorKey {
+        source: source.into(),
+        kind: kind.into(),
+        container: container.map(Into::into),
+    }
+}
+
+type NotReadHelper = hsm_linux_probe_logs::helper::Helper<FakeValidator, FakeService, FakeMetrics>;
+
+/// A helper with no policy, a Docker folder holding container [`NOT_READ_ID`] (`lingua-seq`),
+/// and Vector's state folder, for the not-read tests (#2101).
+fn not_read_helper(name: &str) -> (PathBuf, Shared, NotReadHelper) {
     use hsm_linux_probe_logs::deletion::Deleter;
     use hsm_linux_probe_logs::helper::{Helper, Settings};
-    use hsm_linux_probe_logs::status::{SourceState, Status};
-    use std::time::{Instant, SystemTime};
 
     let dir = std::env::temp_dir().join(format!(
-        "hsm-not-read-{}-{}",
+        "hsm-{name}-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::SeqCst)
     ));
@@ -1687,43 +1695,70 @@ fn a_pass_names_what_vector_does_not_read() {
         dir.join("proc"),
         dir.join("deleting.json"),
     );
-    let id = "a864bf6c3b0f21e2d8a0e71bd0a5fd7c0e0d2c6b5a4f3e2d1c0b9a8f7e6d5c4b";
-    let folder = dir.join("docker").join("containers").join(id);
+    let folder = dir.join("docker").join("containers").join(NOT_READ_ID);
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("config.v2.json"), r#"{"Name": "/lingua-seq"}"#).unwrap();
     // Vector's state folder, which the package makes.
     fs::create_dir_all(dir.join("hsm-vector")).unwrap();
     let mut helper = Helper::new(applier, deleter, settings);
     helper.containers.docker_root = dir.join("docker");
+    (dir, world, helper)
+}
+
+/// One pass of `helper` `at` seconds after `start`, Vector's error reading being `errors`.
+fn not_read_pass(
+    helper: &mut NotReadHelper,
+    world: &Shared,
+    start: std::time::Instant,
+    at: u64,
+    errors: Option<ReadErrors>,
+) -> hsm_linux_probe_logs::status::Status {
+    use std::time::SystemTime;
+    world.borrow_mut().read_errors = errors;
+    let mut status = hsm_linux_probe_logs::status::Status::new(1, 2);
+    helper.pass(
+        SystemTime::now(),
+        start + Duration::from_secs(at),
+        &mut status,
+        None,
+    );
+    status
+}
+
+/// #2101: a pass reads what Vector failed to read since the last one. A source whose read errors
+/// grow by 10 or more turns `error`, is named in `problems` and in `notRead`; a container whose
+/// timestamp errors loop is held, named by its name from Docker's folder, and its source shows
+/// it, not the loop's errors. A Vector that does not answer measures nothing.
+#[test]
+fn a_pass_names_what_vector_does_not_read() {
+    use hsm_linux_probe_logs::status::SourceState;
+    use std::time::Instant;
+
+    let (dir, world, mut helper) = not_read_helper("not-read");
+    let start = Instant::now();
     let reading = |globbing: f64, parse: f64| {
-        let key = |source: &str, kind: &str, container: Option<&str>| ReadErrorKey {
-            source: source.into(),
-            kind: kind.into(),
-            container: container.map(Into::into),
-        };
         ReadErrors(BTreeMap::from([
-            (key("src-app", "globbing", None), globbing),
-            (key("src-containers", "parser_failed", Some(id)), parse),
+            (read_key("src-app", "globbing", None), globbing),
+            (
+                read_key("src-containers", "parser_failed", Some(NOT_READ_ID)),
+                parse,
+            ),
         ]))
     };
-    let mut pass = |errors: Option<ReadErrors>| {
-        world.borrow_mut().read_errors = errors;
-        let mut status = Status::new(1, 2);
-        helper.pass(SystemTime::now(), Instant::now(), &mut status, None);
-        status
-    };
+    let mut pass =
+        |at: u64, errors: Option<ReadErrors>| not_read_pass(&mut helper, &world, start, at, errors);
 
     // The first reading is the baseline: nothing is said.
-    let status = pass(Some(reading(3.0, 100.0)));
+    let status = pass(0, Some(reading(3.0, 100.0)));
     assert!(status.not_read.is_empty(), "{status:#?}");
 
     // The error reading is unavailable for one pass (Vector's metrics connection closed between
     // the scrape and the reading; Codex review): nothing is measured, and the next pass still
     // sees the growth since the baseline.
-    let status = pass(None);
+    let status = pass(30, None);
     assert!(status.not_read.is_empty(), "{status:#?}");
 
-    let status = pass(Some(reading(5.0, 2080.0)));
+    let status = pass(60, Some(reading(15.0, 2080.0)));
     assert_eq!(status.not_read.len(), 2, "{status:#?}");
     let container = status
         .not_read
@@ -1758,10 +1793,12 @@ fn a_pass_names_what_vector_does_not_read() {
         "{:#?}",
         status.problems
     );
-    assert!(status
-        .problems
-        .iter()
-        .any(|problem| problem.starts_with("not read: src-app: Vector reported 2 read errors")));
+    assert!(
+        status.problems.iter().any(|problem| problem
+            .starts_with("not read: src-app: Vector reported 12 read errors for it")),
+        "{:#?}",
+        status.problems
+    );
     assert!(
         dir.join("hsm-vector")
             .join("unread-containers.json")
@@ -1769,14 +1806,123 @@ fn a_pass_names_what_vector_does_not_read() {
         "the hold is kept for a restart"
     );
 
-    // No new errors: the source is read again, the held container stays named.
-    let status = pass(Some(reading(5.0, 2080.0)));
+    // No new errors for longer than the probe's period: the source is read again, the held
+    // container stays named.
+    let status = pass(200, Some(reading(15.0, 2080.0)));
     assert_eq!(status.not_read, vec![container.clone()], "{status:#?}");
     assert_eq!(status.sources.get("src-app").and_then(|s| s.state), None);
 
     // Vector does not answer: nothing is measured, the hold is still named.
     world.borrow_mut().active = false;
-    let status = pass(Some(reading(50.0, 9000.0)));
+    let status = pass(230, Some(reading(50.0, 9000.0)));
     assert_eq!(status.not_read, vec![container], "{status:#?}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// PR #2113 review: the helper passes every 30 s, the probe reads the status every 60 s. A source
+/// Vector does not read in the pass the probe skips is still in the status the probe reads, so
+/// `Not read`, its `Sources/<id>` and the problem show it; it goes once nothing grew for longer
+/// than the probe's period.
+#[test]
+fn a_source_not_read_stays_until_the_probe_has_read_it() {
+    use hsm_linux_probe_logs::sensors::Readings;
+    use hsm_linux_probe_logs::status::SourceState;
+    use std::time::Instant;
+
+    let (dir, world, mut helper) = not_read_helper("not-read-kept");
+    let start = Instant::now();
+    let reading = |globbing: f64| {
+        ReadErrors(BTreeMap::from([(
+            read_key("src-app", "globbing", None),
+            globbing,
+        )]))
+    };
+    let mut pass =
+        |at: u64, errors: Option<ReadErrors>| not_read_pass(&mut helper, &world, start, at, errors);
+
+    pass(0, Some(reading(3.0)));
+    // The pass the probe does not read: Vector failed to read src-app 20 times.
+    let skipped = pass(30, Some(reading(23.0)));
+    assert_eq!(skipped.not_read.len(), 1, "{skipped:#?}");
+    // The pass the probe reads: nothing new, and it still shows.
+    let read = pass(60, Some(reading(23.0)));
+    assert_eq!(read.not_read, skipped.not_read, "{read:#?}");
+    assert_eq!(read.sources["src-app"].state, Some(SourceState::Error));
+    assert!(read
+        .problems
+        .iter()
+        .any(|problem| problem.starts_with("not read: src-app: ")));
+    let readings = Readings::of(&read, None, None);
+    assert_eq!(readings.not_read.value, 1);
+    assert!(
+        readings
+            .not_read
+            .comment
+            .as_deref()
+            .is_some_and(|comment| comment.starts_with("src-app: Vector reported 20 read errors")),
+        "{:?}",
+        readings.not_read
+    );
+
+    // Nothing grew for longer than the probe's period: it is read again.
+    let status = pass(120, Some(reading(23.0)));
+    assert!(status.not_read.is_empty(), "{status:#?}");
+    assert_eq!(status.sources.get("src-app").and_then(|s| s.state), None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// PR #2113 review: a single routine error is not a source Vector does not read. One
+/// `parser_failed` of a healthy container (a json-file rotation) and one `connection_failed` (a
+/// Docker daemon restart) raise nothing; they stay in the `Errors` counter only. An error that
+/// grows in two passes in a row does.
+#[test]
+fn a_single_routine_error_is_not_a_source_not_read() {
+    use hsm_linux_probe_logs::status::SourceState;
+    use std::time::Instant;
+
+    let (dir, world, mut helper) = not_read_helper("not-read-noise");
+    let start = Instant::now();
+    let healthy = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let reading = |rotation: f64, connection: f64, globbing: f64| {
+        ReadErrors(BTreeMap::from([
+            (
+                read_key("src-containers", "parser_failed", Some(healthy)),
+                rotation,
+            ),
+            (
+                read_key("src-containers", "connection_failed", None),
+                connection,
+            ),
+            (read_key("src-app", "globbing", None), globbing),
+        ]))
+    };
+    let mut pass =
+        |at: u64, errors: Option<ReadErrors>| not_read_pass(&mut helper, &world, start, at, errors);
+
+    pass(0, Some(reading(5.0, 2.0, 3.0)));
+    for (at, errors) in [
+        // A rotation: one error line.
+        (30, reading(6.0, 2.0, 3.0)),
+        // A Docker daemon restart.
+        (60, reading(6.0, 3.0, 3.0)),
+        (90, reading(6.0, 3.0, 3.0)),
+        // A file source fails once.
+        (120, reading(6.0, 3.0, 4.0)),
+    ] {
+        let status = pass(at, Some(errors));
+        assert!(status.not_read.is_empty(), "at {at} s: {status:#?}");
+        assert!(
+            status
+                .sources
+                .values()
+                .all(|source| source.state != Some(SourceState::Error)),
+            "at {at} s: {status:#?}"
+        );
+    }
+    // It fails again in the next pass: Vector keeps failing to read it.
+    let status = pass(150, Some(reading(6.0, 3.0, 5.0)));
+    assert_eq!(status.not_read.len(), 1, "{status:#?}");
+    assert_eq!(status.not_read[0].source, "src-app");
+    assert_eq!(status.sources["src-app"].state, Some(SourceState::Error));
     fs::remove_dir_all(&dir).unwrap();
 }

@@ -754,6 +754,29 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// PR #2113 review: a holds file that is not one is written anew at once; its problem is
+    /// shown in that pass and is over at the next, as is one of a file that could not be written
+    /// once a write succeeds.
+    #[test]
+    fn a_holds_file_that_does_not_parse_is_written_anew_and_its_problem_ends() {
+        let dir = scratch("garbage");
+        let path = dir.join(STATE_FILE);
+        std::fs::write(&path, b"not json").unwrap();
+        let mut guard = ContainerGuard::new(path.clone(), dir.join("no-docker"));
+        let now = 1_796_656_593_000;
+        assert!(guard.update(&PassReadErrors::default(), now).is_empty());
+        assert!(
+            guard.problem().is_some_and(|p| p.contains("written anew")),
+            "{:?}",
+            guard.problem()
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("hsm-unread-containers"), "{text}");
+        guard.update(&PassReadErrors::default(), now + 30_000);
+        assert_eq!(guard.problem(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn times_read_as_utc_minutes() {
         assert_eq!(utc_minute(0), "1970-01-01 00:00 UTC");
