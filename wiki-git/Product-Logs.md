@@ -147,7 +147,9 @@ A PUT replaces the whole list. A source listed with the id `convention:root` or 
 
 Any other source sent without an id gets a new id: one whose kind, application or log changed, or one of two sources that share a kind, application and log and are not each unchanged. To be sure, send the ids: `GET` first, edit, and `PUT` the sources with their ids. The web page keeps the ids for you. A source sent with an id keeps it.
 
-**Read positions of a removed source.** After a configuration is applied and Vector runs without a file source, the agent removes that source's read-position folder (`data/src-<id>` under Vector's state folder) and logs it (`removed the read positions src-<id>: its source is no longer configured`). Without this, the old read positions made a file count as "read in several sources", so it was never deleted as delivered. A journal source's cursor is kept. A source removed or switched off and added back later with the same id reads its folder from the start again.
+**Read positions of a removed source.** After a configuration is applied and Vector runs without a file source that was deleted from the product's (or its type's) sources, the agent removes that source's read-position folder (`data/src-<id>` under Vector's state folder) and logs it (`removed the read positions src-<id>: its source is no longer configured`). Without this, the old read positions made a file count as "read in several sources", so it was never deleted as delivered. A journal source's cursor is kept.
+
+A source that is only switched off keeps its read positions: one with `enabled: false`, a type's source the product switched off (`disabledTypeSourceIds`), or one the server skips for now (for example a retention below one day). Switched on again, it reads on where it stopped. Only a source deleted from the configuration loses them; added back later, it reads its folder from the start. The server tells the agent which sources it keeps (`knownSources` in the host configuration, sent to Linux agent 0.18.3 and Windows agent 0.9.3 or later); an agent served by an older server removes nothing.
 
 ---
 
@@ -230,7 +232,7 @@ The verdict is `DELETE` (delivered and quiet), `DELETE UNDELIVERED: … why` (pa
 | `OpenForWriting` | A process holds it open for writing. | Normal for the current log file. It goes after the writer closes it. |
 | `NotFullyRead { position, size }` | The store has not acknowledged all of it. | Check the store and `Errors`. It goes after its retention. |
 | `NoReadPosition` | Vector has no read position for it: nothing is acknowledged. | As above. |
-| `ReadInSeveralSources` | Its first line has read positions in more than one source: two sources read it, or (before Linux agent 0.18.3) the read positions of a source whose id changed were left behind (#2102). | Let one source read it. Since 0.18.3 the agent removes the read positions of a source that is gone at the next apply (or helper start). Otherwise it goes after its retention. |
+| `ReadInSeveralSources` | Its first line has read positions in more than one source: two sources read it, or (before Linux agent 0.18.3) the read positions of a source whose id changed were left behind (#2102). | Let one source read it. Since 0.18.3 the agent removes the read positions of a source deleted from the configuration at the next apply (or helper start); a source only switched off keeps them. Otherwise it goes after its retention. |
 | `RepeatedFirstLine` | Another file starts with the same line; Vector reads only one of them. | Start files with a unique line. |
 | `LineTooLong` | A line of 4 MiB or more, which Vector discards. | It goes after its retention. |
 | `HiddenNameReadByOtherSource { source }` | See [the hidden-name rule](#the-hidden-name-rule-linux). | Add to that source's exclude a mask ending in `*.hsm-deleting*` for the file's folder, written relative to that source's folder; or narrow its include. |

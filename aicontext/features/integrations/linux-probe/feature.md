@@ -546,8 +546,10 @@ Modules:
   back. `applied.json` records what is in effect; an incomplete apply is retried every 5 min.
   **Read positions of a source that is gone** (#2102, since 0.18.3; `apply::remove_stale_checkpoints`):
   after an apply that Vector runs (started, reloaded, restarted, stopped or unchanged; never after
-  a rollback or a failure), every folder `data/src-<id>` whose source is neither in effect nor in the
-  configuration sent (a source sent but refused by the policy or by Vector keeps its folder) is
+  a rollback or a failure), every folder `data/src-<id>` whose source is neither in effect, nor in the
+  configuration sent (a source sent but refused by the policy or by Vector keeps its folder), nor in
+  its `knownSources` (the product's sources this host does not run now: switched off, switched off
+  from the type, skipped by the server for a reason that may pass; they keep their folders) is
   removed: a position kept for a gone source counted as one more source reading the file
   (`ReadInSeveralSources`), so a file read by a source whose id changed was never deleted (the field
   host's `src-15c4…`, `src-a0e4…`). Only real folders named `src-` (no link), never `buffer` or
@@ -556,8 +558,13 @@ Modules:
   deletion. Each removal is a journal line (`removed the read positions src-<id>: its source is no
   longer configured`; the Windows agent gets the same lines in the status' `notes` and logs them); a folder that cannot be removed is a problem in `status.json` (and the
   journal) with the reason, never a failed apply, and is tried again with the retry period. The apply
-  runs at every helper start, so an upgrade cleans up what earlier ids left. A source removed or
-  switched off and later added back with the same id reads its folder or archive from the start.
+  runs at every helper start, so an upgrade cleans up what earlier ids left. A configuration without
+  `knownSources` (a server older than this agent, or the probe's own `none`) removes nothing: such a
+  server cannot say which sources are switched off rather than gone. A source switched off and on
+  again reads on where it stopped; only a source deleted from the configuration and added back later
+  reads its folder or archive from the start. `knownSources` is checked with the envelope (at most
+  1 024 component ids, `host_config::check`); the server sends it only to an agent of 0.18.3 or later
+  (the envelope refuses unknown fields).
 - `deletion` (+ `topology`, `files`, `writers`, `rule`) — ADR-0026 points 11–13, all six conditions of
   point 12, under the **delivery-bound retention** (point 12, amendment 2026-12-07; since 0.18.0),
   fail closed. A delivered file (`rule::delivered`): the read position of the fingerprint in exactly

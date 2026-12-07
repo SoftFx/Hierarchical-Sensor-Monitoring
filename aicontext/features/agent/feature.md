@@ -760,8 +760,10 @@ pattern matches it). The Windows delete renames nothing, so its behaviour does n
 rebuilt on the logs crate after the Linux "hidden name read by another source" advice changed to
 one an operator can enter in HSM (an exclude mask ending in `*.hsm-deleting*`, relative to the
 source's folder, or a narrower include); nothing changes on Windows. 0.9.3 (#2102): after an apply
-that Vector runs, the read positions of a source that is gone (`data\src-<id>`, neither in effect
-nor in the configuration sent) are removed by the shared `Applier` (the Linux rules:
+that Vector runs, the read positions of a source that is gone (`data\src-<id>`, neither in effect,
+nor in the configuration sent, nor in its `knownSources`: a source switched off keeps them; nothing
+is removed when the server sends no `knownSources`, which it sends only to an agent of 0.9.3 or later)
+are removed by the shared `Applier` (the Linux rules:
 `linux-probe/feature.md` → *Read positions of a source that is gone*; never `buffer`, a link or a
 journal cursor), so a file a source whose id changed read is no longer kept as read in several
 sources; the agent logs each removal at Info (`product logs: removed the read positions src-<id>: …`,

@@ -1,7 +1,7 @@
 # Manual testing: Product logs on a Linux host
 
 > Owner: server | Last reviewed: 2026-12-07 | Canonical: yes
-> Scope: step-by-step scenarios a tester runs by hand against a real server, a bundled store and a Linux agent: the delivery-bound retention (ADR-0026 point 12, amendments 2026-12-07), the hidden-name rule, masking, the containers-without-log-limit sensor, and source ids kept by a PUT without ids with the read positions of a removed source removed (#2102). The automated tests are in `tests.md`; the user guide is `wiki-git/Product-Logs.md`.
+> Scope: step-by-step scenarios a tester runs by hand against a real server, a bundled store and a Linux agent: the delivery-bound retention (ADR-0026 point 12, amendments 2026-12-07), the hidden-name rule, masking, the containers-without-log-limit sensor, and source ids kept by a PUT without ids with the read positions of a removed source removed and those of a switched-off one kept (#2102). The automated tests are in `tests.md`; the user guide is `wiki-git/Product-Logs.md`.
 
 ---
 
@@ -338,7 +338,7 @@ Not covered by hand: the `; log driver not reported for: <names>` part of the co
 
 ---
 
-## (i) Source ids: a PUT without ids keeps them; a removed source's read positions go
+## (i) Source ids: a PUT without ids keeps them; a switched-off source's read positions stay, a removed source's go
 
 Needs Linux agent 0.18.3 or later (#2102).
 
@@ -377,14 +377,21 @@ seq -f "test-i $(date -Is) line %g" 1 100 | sudo tee /var/log/hsm/idtest/i.log >
 - Two minutes later the vmui query still gives 100 rows: nothing was read again. Before 0.18.3 and the server change, each source got a new id here and `rows` doubled.
 - Changing the source and sending it without an id keeps the id too: add `"exclude": ["*.gz"]` to `idtest` (no id) and PUT. Expected: `idtest` keeps `<id>`; the new version is applied; `rows` stays 100.
 
-4. Remove the `idtest` source: PUT the remaining sources with their ids.
+4. Switch `idtest` off: PUT the sources with their ids and `"enabled": false` on `idtest`. Once the new version is `applied`, add 50 lines (`seq -f "test-i $(date -Is) more %g" 1 50 | sudo tee -a /var/log/hsm/idtest/i.log >/dev/null`), then switch it on again (the same PUT with `"enabled": true`).
 
-**Expected after step 4.** Once the new version is `applied`:
+**Expected after step 4.**
+
+- While it is off: `sudo ls /var/lib/hsm-vector/data` still lists `src-<id>`, and the journal has no `removed the read positions src-<id>` line.
+- Once it is on again and applied, two minutes later the vmui query gives 150 rows: it read on where it stopped (only the 50 new lines). Before the fix of the bot's finding on PR #2107, the switch-off removed `src-<id>` and `rows` became 250.
+
+5. Remove the `idtest` source: PUT the remaining sources with their ids.
+
+**Expected after step 5.** Once the new version is `applied`:
 
 - `sudo ls /var/lib/hsm-vector/data` no longer lists `src-<id>`; `buffer` and the other `src-` folders are still there.
 - `sudo journalctl -u hsm-linux-probe-logs --since -10min | grep 'removed the read positions'` shows `removed the read positions src-<id>: its source is no longer configured`.
 - `status` has no `read positions … not removed` problem.
 
-5. Optional: add the same source back (same `application` and `log`, without an id). It gets a new id and reads `i.log` from the start: `rows` becomes 200. That is expected: a removed source re-added later reads again.
+6. Optional: add the same source back (same `application` and `log`, without an id). It gets a new id and reads `i.log` from the start: `rows` becomes 300. That is expected: a removed source re-added later reads again.
 
 **Clean up.** Remove `idtest` from the product's sources if it is there (PUT with the remaining ids). `sudo rm -r /var/log/hsm/idtest` (the source never deletes it: it is outside the conventional root and `deleteUploaded` is off).
