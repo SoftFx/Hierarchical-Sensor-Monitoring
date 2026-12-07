@@ -451,6 +451,12 @@ fn hint(
             }
         }
         Kept::OpenForWriting => "a process holds it open for writing (/proc/*/fd)".into(),
+        Kept::HiddenNameReadByOtherSource { source } => format!(
+            "source '{source}' finds every free hidden name a delete could give it but does not \
+             read the file: should the hidden file stay, '{source}' would ship it (Vector keeps \
+             read positions per source); narrow that source's include or exclude \
+             .*.hsm-deleting* there"
+        ),
         Kept::ChangedDuringDelete => {
             "it changed since the survey (inode, size or times); the next pass looks again".into()
         }

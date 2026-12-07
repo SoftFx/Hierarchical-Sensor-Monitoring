@@ -206,6 +206,15 @@ pub fn source_states(
                 Kept::DeletionUnsupported { why } => {
                     raise(id, SourceState::DeletionOff, Some(why.clone()))
                 }
+                Kept::HiddenNameReadByOtherSource { source } => raise(
+                    id,
+                    SourceState::DeletionOff,
+                    Some(format!(
+                        "{path} cannot be deleted: source '{source}' would read its hidden name \
+                         (.<name>.hsm-deleting) but does not read the file; narrow that source's \
+                         include or exclude .*.hsm-deleting* there"
+                    )),
+                ),
                 Kept::FinalPathOutsideRoot { path: real } => raise(
                     id,
                     SourceState::Error,

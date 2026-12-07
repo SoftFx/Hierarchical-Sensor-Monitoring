@@ -68,6 +68,14 @@ pub enum Kept {
     LineTooLong,
     /// Condition 4.
     OpenForWriting,
+    /// Linux: every free hidden name the delete could give the file is found by `source`, which
+    /// does not read the file itself (an include matches the hidden name, its exclude does not).
+    /// Vector keeps read positions per source, so should the hidden file stay (a crash between
+    /// the rename and the unlink), that source would ship it as a new file. Its source shows
+    /// `deletion off` (ADR-0026 point 12, amendment 2026-12-07).
+    HiddenNameReadByOtherSource {
+        source: String,
+    },
     /// The file changed between the checks and the delete; it was put back.
     ChangedDuringDelete,
     /// Windows: the file is read-only (an administrator's or an application's choice).

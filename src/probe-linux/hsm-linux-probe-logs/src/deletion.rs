@@ -25,9 +25,11 @@
 //! any link (`crate::folder`), and every step names the file relative to that descriptor. The file
 //! is renamed to a hidden name in the same folder (a writer opening the old path afterwards
 //! creates a new file): one no source's patterns match when there is a free one, otherwise the
-//! first free one all the same (a pattern whose last part is a bare `*` matches them all; Vector
-//! knows a file by its fingerprint, not its name, so it does not read the renamed file again:
-//! ADR-0026 point 12, owner decision 2026-12-07). The writers are then scanned again and the
+//! first free one that only the file's own sources find (a pattern whose last part is a bare `*`
+//! matches them all; Vector knows a file by its fingerprint, not its name, so it does not read
+//! the renamed file again; but it keeps read positions per source, so a name another source finds
+//! is never used: ADR-0026 point 12, owner decision 2026-12-07). The writers are then scanned
+//! again and the
 //! device, inode, size and change time compared, and only then is it unlinked — or renamed back.
 //! Each hidden name is written to a journal in the state folder before the rename and taken out
 //! after the unlink or the rename back. The deleter loads the journal when it is made, and every
@@ -417,13 +419,13 @@ impl Deleter {
                 }
                 journal.push((entry.clone(), back.describe(entry)));
             }
-            let patterns = hidden_name_guards(sources);
+            let guards = hidden_name_guards(sources);
             for (file, verdict) in self.decide(&mut report, sources, policies, survey, now) {
                 let chosen =
                     self.prepare(file).and_then(|(folder, name)| {
-                        match chosen_hidden_name(&folder, &name, &patterns) {
+                        match chosen_hidden_name(&folder, &name, &guards) {
                             Ok(Some(chosen)) => Ok(chosen),
-                            Ok(None) => Err(every_hidden_name_taken(file)),
+                            Ok(None) => Err(no_hidden_name(&folder, &name, file, &guards)),
                             Err(error) => Err(cannot_rename(file, &error)),
                         }
                     });
@@ -622,10 +624,10 @@ impl Deleter {
         now: SystemTime,
         after_rename: Option<AfterRename<'_>>,
     ) {
-        let patterns = hidden_name_guards(sources);
+        let guards = hidden_name_guards(sources);
         let mut renamed: Vec<Candidate<'_>> = Vec::new();
         for (file, verdict) in self.decide(report, sources, policies, survey, now) {
-            match self.hide_checked(file, verdict, &patterns, sources) {
+            match self.hide_checked(file, verdict, &guards, sources) {
                 Ok(candidate) => renamed.push(candidate),
                 Err(kept) => report
                     .kept
@@ -825,14 +827,14 @@ impl Deleter {
         &mut self,
         file: &'s SurveyedFile,
         verdict: Verdict,
-        patterns: &[Pattern],
+        guards: &[Guard],
         sources: &[FileSource],
     ) -> Result<Candidate<'s>, Kept> {
         let error = |message: String| Kept::Error { message };
         let (folder, name) = self.prepare(file)?;
-        let hidden = match self.hide(&folder, &name, file.id, &file.source, patterns) {
+        let hidden = match self.hide(&folder, &name, file.id, &file.source, guards) {
             Ok(Some(hidden)) => hidden,
-            Ok(None) => return Err(every_hidden_name_taken(file)),
+            Ok(None) => return Err(no_hidden_name(&folder, &name, file, guards)),
             Err(e) => return Err(cannot_rename(file, &e)),
         };
         let mut candidate = Candidate {
@@ -865,18 +867,18 @@ impl Deleter {
         }
     }
 
-    /// Rename `name` (the file `id`, deleted for `source`) to a hidden name in `folder` that does
-    /// not exist, one no pattern matches first ([`hidden_names_in_order`]); the name goes into the
-    /// journal first. `Ok(None)` when every hidden name exists.
+    /// Rename `name` (the file `id`, deleted for `source`) to a usable hidden name in `folder` that
+    /// does not exist, one no source finds first ([`hidden_names_for`]); the name goes into the
+    /// journal first. `Ok(None)` when no usable hidden name is free ([`no_hidden_name`] says why).
     fn hide(
         &mut self,
         folder: &Folder,
         name: &str,
         id: FileId,
         source: &str,
-        patterns: &[Pattern],
+        guards: &[Guard],
     ) -> io::Result<Option<String>> {
-        for (hidden, _) in hidden_names_in_order(&folder.path, name, patterns) {
+        for (hidden, _) in hidden_names_for(&folder.path, name, guards).usable {
             if !hidden_name_free(folder, &hidden)? {
                 continue;
             }
@@ -1019,30 +1021,74 @@ fn keep_all(report: &mut PassReport, files: &[&SurveyedFile], kept: Kept) {
     }
 }
 
-/// Every source's include patterns, which a hidden name should not match. Matching is tried with
-/// and without a literal separator, so a hidden name counts as matched when Vector could find it
-/// either way ([`hidden_names_in_order`]).
-fn hidden_name_guards(sources: &[FileSource]) -> Vec<Pattern> {
-    sources
-        .iter()
-        .flat_map(|source| source.include.iter())
-        .filter_map(|pattern| Pattern::new(pattern).ok())
-        .collect()
+/// One source's patterns, compiled once per pass.
+struct Guard {
+    source: String,
+    include: Vec<Pattern>,
+    exclude: Vec<Pattern>,
 }
 
-/// The first of `patterns` that matches `path`, as its text.
-fn matched_by_any(path: &Path, patterns: &[Pattern]) -> Option<String> {
-    let strict = MatchOptions {
-        require_literal_separator: true,
-        ..MatchOptions::default()
-    };
-    patterns
-        .iter()
-        .find(|pattern| {
+/// A glob walk: one path component per `*`.
+const WALK: MatchOptions = MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+};
+
+impl Guard {
+    fn of(source: &FileSource) -> Guard {
+        let compile = |patterns: &[String]| {
+            patterns
+                .iter()
+                .filter_map(|pattern| Pattern::new(pattern).ok())
+                .collect()
+        };
+        Guard {
+            source: source.id.clone(),
+            include: compile(&source.include),
+            exclude: compile(&source.exclude),
+        }
+    }
+
+    fn excludes(&self, path: &Path) -> bool {
+        let text = path.to_string_lossy();
+        self.exclude.iter().any(|pattern| pattern.matches(&text))
+    }
+
+    /// The source reads `path` the way the survey finds it (`crate::files`): an include pattern
+    /// matches it as a glob walk does, and no exclude pattern does.
+    fn reads(&self, path: &Path) -> bool {
+        self.include
+            .iter()
+            .any(|pattern| pattern.matches_path_with(path, WALK))
+            && !self.excludes(path)
+    }
+
+    /// The include pattern by which the source could find `path`, matched with and without a
+    /// literal separator (a glob walk or a whole path), when no exclude pattern matches it. Wider
+    /// than [`Guard::reads`] on purpose: a hidden name counts as found when Vector could find it
+    /// either way.
+    fn finds(&self, path: &Path) -> Option<&str> {
+        let found = self.include.iter().find(|pattern| {
             pattern.matches_path_with(path, MatchOptions::default())
-                || pattern.matches_path_with(path, strict)
-        })
-        .map(|pattern| pattern.as_str().to_string())
+                || pattern.matches_path_with(path, WALK)
+        })?;
+        (!self.excludes(path)).then(|| found.as_str())
+    }
+}
+
+/// Every source's patterns, for the choice of a hidden name ([`hidden_names_for`]).
+fn hidden_name_guards(sources: &[FileSource]) -> Vec<Guard> {
+    sources.iter().map(Guard::of).collect()
+}
+
+/// The first source that could find `path` and the pattern by which it would, as text.
+#[cfg(test)]
+fn matched_by_any(path: &Path, guards: &[Guard]) -> Option<String> {
+    guards
+        .iter()
+        .find_map(|guard| guard.finds(path))
+        .map(str::to_string)
 }
 
 /// The hidden names a delete tries for `name`, in order.
@@ -1053,25 +1099,64 @@ fn hidden_names(name: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// The hidden names for `name` in `folder` in the order a delete tries them, each with the
-/// pattern that matches it: those no pattern matches first, then the others (a pattern whose last
-/// part is a bare `*` matches them all). A matched name is used all the same (owner decision
-/// 2026-12-07, ADR-0026 point 12): Vector keeps a file's read position by its fingerprint, not
-/// its name, so it does not read the renamed file again; `tests/vector_host.rs` pins that on the
-/// bundled Vector.
-fn hidden_names_in_order(
-    folder: &Path,
-    name: &str,
-    patterns: &[Pattern],
-) -> Vec<(String, Option<String>)> {
-    let (mut order, matched): (Vec<_>, Vec<_>) = hidden_names(name)
-        .map(|hidden| {
-            let pattern = matched_by_any(&folder.join(&hidden), patterns);
-            (hidden, pattern)
-        })
-        .partition(|(_, pattern)| pattern.is_none());
-    order.extend(matched);
-    order
+/// The hidden names of a delete of `name` in `folder`.
+struct HiddenNames {
+    /// The names a delete may use, in the order it tries them, each with the pattern that finds
+    /// it, if one does: those no source finds first, then those only the file's own sources find.
+    usable: Vec<(String, Option<String>)>,
+    /// The names a source finds that does not read the file, with that source.
+    refused: Vec<(String, String)>,
+}
+
+/// The hidden names for `name` in `folder` (ADR-0026 point 12, owner decision 2026-12-07). One
+/// that some source's pattern finds (a last part that is a bare `*` finds them all) is used when
+/// none is free of every pattern: Vector keeps a file's read position by its fingerprint, not its
+/// name, so a source that reads the file does not read it again under its hidden name
+/// (`tests/vector_host.rs` pins that on the bundled Vector). But it keeps positions per source: a
+/// source that finds the hidden name and does not read the file would ship it as a new file,
+/// should it stay hidden (a crash between the rename and the unlink). Such a name is refused.
+fn hidden_names_for(folder: &Path, name: &str, guards: &[Guard]) -> HiddenNames {
+    let original = folder.join(name);
+    let readers: Vec<&str> = guards
+        .iter()
+        .filter(|guard| guard.reads(&original))
+        .map(|guard| guard.source.as_str())
+        .collect();
+    let (mut free, mut own, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+    for hidden in hidden_names(name) {
+        let path = folder.join(&hidden);
+        let finders: Vec<(&str, &str)> = guards
+            .iter()
+            .filter_map(|guard| {
+                guard
+                    .finds(&path)
+                    .map(|pattern| (guard.source.as_str(), pattern))
+            })
+            .collect();
+        match finders.iter().find(|(source, _)| !readers.contains(source)) {
+            Some((other, _)) => refused.push((hidden, other.to_string())),
+            None => match finders.first() {
+                None => free.push((hidden, None)),
+                Some((_, pattern)) => own.push((hidden, Some(pattern.to_string()))),
+            },
+        }
+    }
+    free.extend(own);
+    HiddenNames {
+        usable: free,
+        refused,
+    }
+}
+
+/// Why a delete of `file` (`name` in `folder`) found no hidden name: a source that does not read
+/// the file finds a free one ([`Kept::HiddenNameReadByOtherSource`]), or every name is taken.
+fn no_hidden_name(folder: &Folder, name: &str, file: &SurveyedFile, guards: &[Guard]) -> Kept {
+    for (hidden, other) in hidden_names_for(&folder.path, name, guards).refused {
+        if matches!(hidden_name_free(folder, &hidden), Ok(true)) {
+            return Kept::HiddenNameReadByOtherSource { source: other };
+        }
+    }
+    every_hidden_name_taken(file)
 }
 
 /// Nothing in `folder` has the name `hidden`.
@@ -1083,15 +1168,15 @@ fn hidden_name_free(folder: &Folder, hidden: &str) -> io::Result<bool> {
     }
 }
 
-/// The hidden name a delete of `name` would use now and the pattern that matches it, if one does;
-/// `None` when every hidden name exists ([`Deleter::explain`]: [`Deleter::hide`] without the
-/// rename).
+/// The hidden name a delete of `name` would use now and the pattern that finds it, if one does;
+/// `None` when no usable hidden name is free ([`Deleter::explain`]: [`Deleter::hide`] without
+/// the rename).
 fn chosen_hidden_name(
     folder: &Folder,
     name: &str,
-    patterns: &[Pattern],
+    guards: &[Guard],
 ) -> io::Result<Option<(String, Option<String>)>> {
-    for (hidden, pattern) in hidden_names_in_order(&folder.path, name, patterns) {
+    for (hidden, pattern) in hidden_names_for(&folder.path, name, guards).usable {
         if hidden_name_free(folder, &hidden)? {
             return Ok(Some((hidden, pattern)));
         }
@@ -1222,25 +1307,9 @@ fn readable_names(folder: &Path, original: &str, sources: &[FileSource]) -> Vec<
 /// The sources that find `path` the way the survey does (`crate::files`): an `include` pattern
 /// matches it, one path component per `*`, as a glob walk does, and no `exclude` pattern does.
 fn reading_sources<'s>(path: &Path, sources: &'s [FileSource]) -> Vec<&'s str> {
-    let text = path.to_string_lossy();
-    let walk = MatchOptions {
-        require_literal_separator: true,
-        ..MatchOptions::default()
-    };
     sources
         .iter()
-        .filter(|source| {
-            source
-                .include
-                .iter()
-                .filter_map(|pattern| Pattern::new(pattern).ok())
-                .any(|pattern| pattern.matches_path_with(path, walk))
-                && !source
-                    .exclude
-                    .iter()
-                    .filter_map(|pattern| Pattern::new(pattern).ok())
-                    .any(|pattern| pattern.matches(&text))
-        })
+        .filter(|source| Guard::of(source).reads(path))
         .map(|source| source.id.as_str())
         .collect()
 }
@@ -1264,6 +1333,23 @@ mod tests {
         Deleter::new(policy, root, "/proc", root.join(JOURNAL_FILE))
     }
 
+    /// Guards of sources given as (id, include, exclude).
+    fn guards(sources: &[(&str, &[String], &[String])]) -> Vec<Guard> {
+        sources
+            .iter()
+            .map(|(id, include, exclude)| {
+                Guard::of(&FileSource {
+                    id: id.to_string(),
+                    include: include.to_vec(),
+                    exclude: exclude.to_vec(),
+                    fingerprint: Default::default(),
+                    data_dir: None,
+                    deletion_blockers: Vec::new(),
+                })
+            })
+            .collect()
+    }
+
     #[test]
     fn hidden_names_prefer_no_pattern_and_never_replace_a_file() {
         let dir = scratch("hide");
@@ -1275,7 +1361,8 @@ mod tests {
             (metadata.dev(), metadata.ino())
         };
         let folder = Folder::open_beneath(&dir, &dir).unwrap();
-        let star_log = vec![Pattern::new(&format!("{}/*.log", dir.display())).unwrap()];
+        let at = |pattern: &str| format!("{}/{pattern}", dir.display());
+        let star_log = guards(&[("app", &[at("*.log")], &[])]);
         let hidden = deleter
             .hide(&folder, "app.log", id, "app", &star_log)
             .unwrap()
@@ -1301,8 +1388,7 @@ mod tests {
             deleter.journal.remove(&dir, hidden).unwrap();
         };
         // A name no pattern matches is preferred to one a pattern matches, even a later one.
-        let first =
-            vec![Pattern::new(&format!("{}/.app.log.hsm-deleting", dir.display())).unwrap()];
+        let first = guards(&[("app", &[at("*.log"), at(".app.log.hsm-deleting")], &[])]);
         let hidden = deleter
             .hide(&folder, "app.log", id, "app", &first)
             .unwrap()
@@ -1311,7 +1397,7 @@ mod tests {
         put_back(&mut deleter, &hidden);
         // A pattern that matches every name (owner decision 2026-12-07): the first free hidden
         // name all the same, journaled like any other.
-        let everything = vec![Pattern::new(&format!("{}/*", dir.display())).unwrap()];
+        let everything = guards(&[("app", &[at("*")], &[])]);
         let hidden = deleter
             .hide(&folder, "app.log", id, "app", &everything)
             .unwrap()
@@ -1321,8 +1407,11 @@ mod tests {
         assert_eq!(on_disk(&dir.join(JOURNAL_FILE)).len(), 1);
         put_back(&mut deleter, &hidden);
         // The names no pattern matches all taken: a free one a pattern matches.
-        let later =
-            vec![Pattern::new(&format!("{}/.app.log.hsm-deleting-[1-7]", dir.display())).unwrap()];
+        let later = guards(&[(
+            "app",
+            &[at("*.log"), at(".app.log.hsm-deleting-[1-7]")],
+            &[],
+        )]);
         fs::write(dir.join(".app.log.hsm-deleting"), b"other\n").unwrap();
         let hidden = deleter
             .hide(&folder, "app.log", id, "app", &later)
@@ -1330,6 +1419,32 @@ mod tests {
             .expect("a hidden name");
         assert_eq!(hidden, ".app.log.hsm-deleting-1");
         put_back(&mut deleter, &hidden);
+        // A source that finds the hidden names but does not read the file: never one of its
+        // names; a name no source finds still goes, and with none the file stays.
+        let other = guards(&[
+            ("app", &[at("*.log")], &[]),
+            ("b", &[at(".app.log.hsm-deleting*")], &[]),
+        ]);
+        let names = hidden_names_for(&dir, "app.log", &other);
+        assert!(names.usable.is_empty(), "{:?}", names.usable);
+        assert_eq!(names.refused.len(), 8);
+        assert!(names.refused.iter().all(|(_, source)| source == "b"));
+        assert_eq!(
+            deleter.hide(&folder, "app.log", id, "app", &other).unwrap(),
+            None
+        );
+        assert!(file.exists());
+        // Excluded from that source, the hidden names are the file's own again.
+        let excluded = guards(&[
+            ("app", &[at("*")], &[]),
+            ("b", &[at("*")], &[at("app.log"), at(".*.hsm-deleting*")]),
+        ]);
+        let names = hidden_names_for(&dir, "app.log", &excluded);
+        assert!(names.refused.is_empty(), "{:?}", names.refused);
+        assert_eq!(
+            names.usable[1],
+            (".app.log.hsm-deleting-1".to_string(), Some(at("*")))
+        );
         // All eight taken: nothing is renamed and nothing replaced.
         for n in 1..8 {
             fs::write(dir.join(format!(".app.log.hsm-deleting-{n}")), b"other\n").unwrap();

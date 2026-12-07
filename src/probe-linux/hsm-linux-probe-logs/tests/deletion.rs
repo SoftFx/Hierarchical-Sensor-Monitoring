@@ -753,6 +753,61 @@ fn a_pattern_that_matches_every_hidden_name_still_deletes_the_file() {
     assert!(host.journal_entries().is_empty());
 }
 
+/// The fingerprint keeps a renamed file from being read again only within a source: Vector keeps
+/// read positions per source. Source `app` reads `app/static.log`; source `b` reads every name in
+/// `app/` but excludes that file. A hidden name `b` finds would let it ship what its exclude
+/// leaves out, should the hidden file stay (a crash between the rename and the unlink): such a
+/// name is never used. With no other, the file is kept, and the reason names `b`.
+#[test]
+fn a_hidden_name_another_source_reads_is_never_used() {
+    let mut host = Host::any_user();
+    let app = host.root.join("app");
+    host.config["sources"]["b"] = json!({
+        "type": "file",
+        "include": [format!("{}/*", app.display())],
+        "exclude": [format!("{}/static.log", app.display())],
+        "max_line_bytes": LIMIT
+    });
+    host.config["transforms"]["route_app"]["inputs"] = json!(["app", "b"]);
+    host.policies.push(SourcePolicy {
+        id: "b".into(),
+        ..host.policies[0].clone()
+    });
+    let file = host.file(&host.app("static.log"), b"static\nlines\n", 2 * DAY);
+    host.delivered(&file);
+    let report = host.run();
+    let why = format!("{:?}", kept(&report, &file));
+    assert!(
+        why.contains("HiddenNameReadByOtherSource") && why.contains("\"b\""),
+        "{why}: {report:#?}"
+    );
+    assert!(file.exists() && !deleted(&report, &file));
+    let left: Vec<_> = fs::read_dir(&app)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("static.log")]);
+    assert!(host.journal_entries().is_empty());
+    let states = hsm_linux_probe_logs::report::source_states(
+        None,
+        &host.sources(),
+        &host.policies,
+        &Survey::default(),
+        Some(&report),
+    );
+    let state = &states["app"];
+    assert_eq!(
+        state.state,
+        Some(hsm_linux_probe_logs::status::SourceState::DeletionOff),
+        "{state:?}"
+    );
+    let detail = state.detail.as_deref().unwrap_or_default();
+    assert!(
+        detail.contains(&file.display().to_string()) && detail.contains("'b'"),
+        "{detail}"
+    );
+}
+
 #[test]
 #[ignore = "needs root: the writer check scans every process's /proc/<pid>/fd; CI: the probe-linux job's root step"]
 fn without_a_policy_or_with_a_different_line_limit_nothing_goes() {
