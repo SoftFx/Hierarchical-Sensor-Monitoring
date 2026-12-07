@@ -611,7 +611,7 @@ Modules:
   swapped in is never waited on), requires a regular file with the device and inode it looked at
   (otherwise a doubt), and reads the fingerprint and the end of the unread complete lines from that
   one descriptor.
-- `explain` — `hsm-linux-probe-logs --explain` (#2034, field test 2026-12-07), read-only diagnosis
+- `explain` — `hsm-linux-probe-logs --explain` (#2034, field test 2026-12-07; since 0.18.1), read-only diagnosis
   of why a file stays: most `Kept` reasons reach neither `status.json` nor the journal. It takes
   the service's `--policy`/`--host-configuration`/`--state-dir`/`--vector` and defaults, reads the
   policy, the host configuration (its `policies_of`, as a helper that applied it), the
