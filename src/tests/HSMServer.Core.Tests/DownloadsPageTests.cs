@@ -246,6 +246,52 @@ namespace HSMServer.Core.Tests
             Assert.NotNull(typeof(DownloadsController).GetCustomAttributes(typeof(AuthorizeIsAdminAttribute), inherit: true).SingleOrDefault());
         }
 
+        // #2117: the page says whether what is staged carries a release signature, checked against the
+        // key it is given — the test key's public half here, the repository's in the server.
+        [Fact]
+        public void Build_ReportsAStagedSignature_OnlyWhenItIsTheKeys()
+        {
+            WithWebRoot(webRoot =>
+            {
+                var key = TestReleaseKey.PublicPem;
+
+                Assert.False(DownloadsPageBuilder.Build([], webRoot, Address, Port, releasePublicKeyPem: key).AgentSigned); // nothing staged
+
+                StageAgent(webRoot, exe: true, version: null);
+                StageProbe(webRoot, "hsm-linux-probe_0.13.1_amd64.deb");
+                var unsigned = DownloadsPageBuilder.Build([], webRoot, Address, Port, releasePublicKeyPem: key);
+                Assert.True(unsigned.AgentStaged && unsigned.ProbeStaged);
+                Assert.False(unsigned.AgentSigned, "no .sig staged");
+                Assert.False(unsigned.ProbeSigned, "no .sig staged");
+
+                var agent = Path.Combine(webRoot, AgentInstallerBundle.StagingFolder, AgentInstallerBundle.ExeName);
+                var package = Path.Combine(webRoot, LinuxProbeInstallerBundle.StagingFolder, "hsm-linux-probe_0.13.1_amd64.deb");
+                File.WriteAllBytes(agent + ReleaseSignature.Extension, TestReleaseKey.Sign(File.ReadAllBytes(agent)));
+                File.WriteAllBytes(package + ReleaseSignature.Extension, TestReleaseKey.Sign(File.ReadAllBytes(package)));
+
+                // A signature is a release signature of one key only.
+                using var another = System.Security.Cryptography.RSA.Create(3072);
+                var ofAnotherKey = DownloadsPageBuilder.Build([], webRoot, Address, Port,
+                    releasePublicKeyPem: another.ExportSubjectPublicKeyInfoPem());
+                Assert.False(ofAnotherKey.AgentSigned);
+                Assert.False(ofAnotherKey.ProbeSigned);
+
+                var signed = DownloadsPageBuilder.Build([], webRoot, Address, Port, releasePublicKeyPem: key);
+                Assert.True(signed.AgentSigned);
+                Assert.True(signed.ProbeSigned);
+            });
+        }
+
+        [Fact]
+        public void UnsignedMessages_NameWhatRefusesToInstall()
+        {
+            var model = DownloadsPageBuilder.Build([], null, Address, Port);
+
+            Assert.Contains("hsm-agent.exe.sig", model.AgentUnsignedMessage);
+            Assert.Contains("install.sh", model.ProbeUnsignedMessage);
+            Assert.Matches("^[0-9a-f]{64}$", model.ReleaseKeyFingerprint);
+        }
+
 
         private static DownloadsPageService CreateService(List<ProductModel> products, FolderModel folder, string externalUrl, out int fallbackPort)
         {

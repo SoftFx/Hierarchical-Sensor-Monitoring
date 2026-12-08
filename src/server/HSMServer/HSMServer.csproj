@@ -86,6 +86,14 @@
     </EmbeddedResource>
   </ItemGroup>
 
+  <!-- #2117 (ADR-0028): the release key and the Windows verifier of keys/, embedded rather than copied,
+       so the server has one source of them with the agent's CMake and the release lanes. The key is read
+       by Model/Agent/ReleaseSignature.cs; a checkout without it does not build the server. -->
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\..\keys\hsm-release-1.pub.pem" LogicalName="HSMServer.ReleaseKey.pem" />
+    <EmbeddedResource Include="..\..\..\keys\verify-release.ps1" LogicalName="HSMServer.verify-release.ps1" />
+  </ItemGroup>
+
   <Target Name="NpmProdBuild" AfterTargets="Build" Condition="'$(Configuration)'=='Release'">
     <Exec Command="npm install" />
     <Exec Command="npm run build_prod" />

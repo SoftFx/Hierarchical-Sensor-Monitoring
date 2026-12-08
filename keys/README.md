@@ -60,6 +60,30 @@ Linux, with the bundle's files and a copy of `verify-release.sh` and `hsm-releas
 Exit code 0: the artifact is a release. Exit code 1: it is not (or there is no `.sig`) and the message
 says which; install nothing from that folder.
 
+## What the HSM server does with it
+
+The server **hands the signature on and decides nothing** (ADR-0028). It reads `wwwroot/agent/hsm-agent.exe.sig`
+and the `.deb.sig` beside the staged package as they are: `GET /api/agent/version` names the agent's as
+`signature` (or `null` when none is staged), and both bundles carry theirs together with
+`hsm-release-1.pub.pem` — the Windows one with `verify-release.ps1` too. The key and the verifier are
+embedded in the server from this directory (`HSMServer.csproj`), so there is no copy to keep in sync.
+What checks the signature is the machine that would run the code: the agent in `--update`, the install
+script of a bundle, the operator with the scripts here. The server verifies only to say what is
+staged: `server-build.yml`, `scripts/stage-linux-probe.sh` and `scripts/local-docker-build.ps1` refuse
+to stage a release without a valid signature, and the Downloads page shows **Release signature:
+valid / none** for each.
+
+The install scripts of the bundles come from the server like the rest, so they stand between a
+replaced file and an untouched server; against a server that was taken over stands the check made with
+the copies from this directory, as above. A bundle built by a server that stages no `.sig` carries
+none, and its install script installs nothing from it. For an artifact built from source — which no
+release lane signs — the install scripts take `HSM_AGENT_ALLOW_UNSIGNED=1` (Windows) and
+`HSM_PROBE_ALLOW_UNSIGNED=1` (Linux), and say that they skipped the check.
+
+Building the server needs `hsm-release-1.pub.pem` in the checkout. A branch that does not carry it yet
+does not build; a local stand-in under that name — a copy of `test/hsm-release-test.pub.pem`, never
+committed — is the way around it.
+
 ## Make the production key (once)
 
 This needs **admin access to the repository** — its owner, or a collaborator with the Admin role. Write
@@ -149,3 +173,9 @@ bash keys/sign-release.sh -k keys/test/hsm-release-test.pem build/agent/hsm-agen
 Such an agent reports the test key's fingerprint in `--version`, and installs through `--update`
 only a binary signed with that key. A release is never signed with it, and nothing built for release
 trusts it.
+
+The build also copies the exe into `src/agent/packaging/`, with `verify-release.ps1` and the key it was
+given beside it; sign that copy the same way to install it with the folder's
+`install-hsmagent-service.cmd`, which installs nothing unsigned — or set `HSM_AGENT_ALLOW_UNSIGNED=1`
+to skip the check. A server that stages a build from source serves it unsigned: its Windows bundle
+takes the same variable, and its `install.sh` takes `HSM_PROBE_ALLOW_UNSIGNED=1`.

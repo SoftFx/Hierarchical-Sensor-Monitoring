@@ -270,6 +270,10 @@
              (version manifest, no authentication) and <c>GET /api/agent/exe</c> (binary download,
              Key-header auth). An administrator runs <c>hsm-agent.exe --update</c> on the machine; the
              server only serves the binary and never pushes an update to an agent.
+            
+             The release signature (#2117, ADR-0028) is handed on with the binary and decides nothing here:
+             the manifest names the staged <c>hsm-agent.exe.sig</c> and the bundle carries it, and the agent
+             and the install script are what check it.
              </summary>
         </member>
         <member name="M:HSMServer.Controllers.AgentController.LinuxInstaller(System.Guid)">
@@ -286,6 +290,9 @@
             <c>hsm-agent.exe --check-update</c> and <c>--update</c> (#2026). No authentication — version
             info is not sensitive, and the binary itself asks for a key. Returns 503 when no exe is
             staged.
+            <c>signature</c> (#2117) is the staged <c>hsm-agent.exe.sig</c> as base64, or null when none
+            is staged: handed on as it is, for the agent to check. A server that stages none has nothing
+            installed from it by an agent of 0.6.8 or later.
             </summary>
         </member>
         <member name="M:HSMServer.Controllers.AgentController.GetExe">
@@ -1921,6 +1928,23 @@
             install/uninstall scripts + a README.txt (#1559). The exe is NEVER modified — all per-product data lives in
             <c>config.json</c> (Authenticode invariant). Install is 100% native C++ (the exe self-installs);
             no .NET/MSI on the client. Pure + side-effect-free so it is unit-tested without a web host.
+            The release signature (#2117, ADR-0028) travels with the exe: <c>hsm-agent.exe.sig</c> as it is
+            staged, the verifier and the release key, and an install script that runs the exe only after it
+            checked the signature. The script, the verifier and the key come from the server like the rest
+            of the archive, so they stand between a replaced exe and an untouched server; against a server
+            taken over stands the operator's check with the repository's copy, which the README asks for.
+            </summary>
+        </member>
+        <member name="F:HSMServer.Model.Agent.AgentInstallerBundle.VerifyScriptName">
+            <summary>
+            What the install script checks the signature with: <c>keys/verify-release.ps1</c> and the
+            release key, both written into the zip under these names.
+            </summary>
+        </member>
+        <member name="F:HSMServer.Model.Agent.AgentInstallerBundle.AllowUnsignedVariable">
+            <summary>
+            Set to 1, the install script installs without checking the signature: for an exe built from
+            source, which no release lane signed. The script says that it skips the check.
             </summary>
         </member>
         <member name="F:HSMServer.Model.Agent.AgentInstallerBundle.StagingFolder">
@@ -1938,26 +1962,38 @@
         </member>
         <member name="M:HSMServer.Model.Agent.AgentInstallerBundle.BuildInstallScript">
             <summary>
-            Installer script: stops any running service, copies the exe, restricts the data dir to
-            SYSTEM + Administrators (#1279, before the key-bearing config lands in it), copies config on
-            first install only (never overwrites a user-customised config), registers and starts the service.
-            Requires Administrator (prints an error and pauses if not elevated).
+            Installer script: checks the release signature of the exe (#2117), stops any running service,
+            copies the exe, restricts the data dir to SYSTEM + Administrators (#1279, before the
+            key-bearing config lands in it), copies config on first install only (never overwrites a
+            user-customised config), registers and starts the service. Requires Administrator (prints an
+            error and pauses if not elevated).
+            A refusal leaves nothing changed and ends with exit code 1. Each refusal goes through a
+            label to an `exit /b 1` of its own: `exit /b` inside a parenthesized block that has more
+            lines after it does not hand its code to the caller, and an orchestrator reads the code.
+            The verifier's exit code is read as any code but 0, not with `if errorlevel 1`: a verifier
+            that crashed ends with a negative code, which that form lets through.
             </summary>
         </member>
         <member name="M:HSMServer.Model.Agent.AgentInstallerBundle.BuildUninstallScript">
             <summary>Uninstaller script: deregisters the service and removes the installed exe. Requires Administrator.</summary>
         </member>
-        <member name="M:HSMServer.Model.Agent.AgentInstallerBundle.BuildReadme(System.String)">
+        <member name="M:HSMServer.Model.Agent.AgentInstallerBundle.BuildReadme(System.String,System.Boolean)">
             <summary>
             README.txt for the bundle (#1559): what each file is, install/uninstall as Administrator, where
             the config and logs live, the service name, the admin-only data dir (#1279), how to update, and
             that the exe is the same for every product. Plain ASCII with CRLF so Notepad on any Windows
             shows it as written. <paramref name="downloadsPageUrl"/> (optional) is quoted as the place to
-            get fresh bundles.
+            get fresh bundles. <paramref name="signed"/> says whether the archive carries the release
+            signature of the exe (#2117): what the install script then checks, and where the copy to trust
+            it against comes from — or, without one, why the script installs nothing.
             </summary>
         </member>
-        <member name="M:HSMServer.Model.Agent.AgentInstallerBundle.BuildZip(System.Byte[],HSMServer.Model.Agent.AgentBundleOptions)">
-            <summary>Assemble the zip in memory: the unmodified exe + generated config + install scripts + README.</summary>
+        <member name="M:HSMServer.Model.Agent.AgentInstallerBundle.BuildZip(System.Byte[],HSMServer.Model.Agent.AgentBundleOptions,System.Byte[])">
+            <summary>
+            Assemble the zip in memory: the unmodified exe + the release signature with what checks it
+            (<paramref name="signature"/>, when one is staged; #2117) + generated config + install
+            scripts + README.
+            </summary>
         </member>
         <member name="T:HSMServer.Model.Agent.AgentInstallerDownloadLinks">
             <summary>
@@ -2050,6 +2086,28 @@
         <member name="P:HSMServer.Model.Agent.DownloadsViewModel.ProbeVersion">
             <summary>The probe version carried by <see cref="P:HSMServer.Model.Agent.DownloadsViewModel.ProbePackage"/>'s name.</summary>
         </member>
+        <member name="P:HSMServer.Model.Agent.DownloadsViewModel.AgentSigned">
+            <summary>
+            Whether the staged agent exe carries a valid release signature (#2117): what the bundle's
+            install script and <c>--update</c> install it by. Without one the install script installs
+            nothing from the bundle. False when no exe is staged.
+            </summary>
+        </member>
+        <member name="P:HSMServer.Model.Agent.DownloadsViewModel.ProbeSigned">
+            <summary>The same of the staged probe package: without one <c>install.sh</c> installs nothing.</summary>
+        </member>
+        <member name="P:HSMServer.Model.Agent.DownloadsViewModel.ReleaseKeyFingerprint">
+            <summary>
+            The fingerprint of the release key of this server (#2117), lower-case hex: what
+            <c>hsm-agent.exe --version</c> reports on a machine that trusts the same key.
+            </summary>
+        </member>
+        <member name="P:HSMServer.Model.Agent.DownloadsViewModel.AgentUnsignedMessage">
+            <summary>What the Windows card says of a staged exe without a valid signature.</summary>
+        </member>
+        <member name="P:HSMServer.Model.Agent.DownloadsViewModel.ProbeUnsignedMessage">
+            <summary>What the Linux card says of a staged package without a valid signature.</summary>
+        </member>
         <member name="P:HSMServer.Model.Agent.DownloadsViewModel.ServerAddress">
             <summary>The address + port both bundles bake into their config (display only).</summary>
         </member>
@@ -2067,6 +2125,18 @@
             Builds <see cref="T:HSMServer.Model.Agent.DownloadsViewModel"/> from the visible products and the web root. Reads only what
             the download endpoints read (the staged files), with the same "not staged" rules, so the page never
             offers a button the endpoint would answer with 503.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Model.Agent.DownloadsPageBuilder.Build(System.Collections.Generic.IEnumerable{HSMServer.Model.Agent.DownloadProductItem},System.String,System.String,System.Int32,System.Nullable{System.Guid},System.String)">
+            <summary>
+            <paramref name="releasePublicKeyPem"/> is the release key a staged signature is checked
+            against: the one of the repository when null, and a test's own — the test key's — when given.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Model.Agent.DownloadsPageBuilder.IsSigned(System.String,System.String)">
+            <summary>
+            Whether a staged artifact carries a release signature made with the release key of the
+            repository (#2117). False too when the artifact or its signature cannot be read.
             </summary>
         </member>
         <member name="M:HSMServer.Model.Agent.DownloadsPageBuilder.IsAgentStaged(System.String)">
@@ -2101,6 +2171,23 @@
             the product key in its own file + optionally the server's public leaf certificate + install/uninstall
             scripts. The Linux sibling of <see cref="T:HSMServer.Model.Agent.AgentInstallerBundle"/>; pure and side-effect-free so it
             is unit-tested without a web host.
+            The release signature (#2117, ADR-0028) travels with the package: <c>&lt;package&gt;.deb.sig</c> as it
+            is staged, the release key, and an install.sh that changes nothing on the host before it checked
+            the signature. The script and the key come from the server like the rest of the archive, so they
+            stand between a replaced package and an untouched server; against a server taken over stands the
+            operator's check with the repository's <c>keys/verify-release.sh</c>.
+            </summary>
+        </member>
+        <member name="F:HSMServer.Model.Agent.LinuxProbeInstallerBundle.ReleaseKeyFileName">
+            <summary>
+            The release key of keys/, carried next to the package for install.sh to check its
+            signature against (#2117).
+            </summary>
+        </member>
+        <member name="F:HSMServer.Model.Agent.LinuxProbeInstallerBundle.AllowUnsignedVariable">
+            <summary>
+            Set to 1, install.sh installs without checking the signature: for a package built from
+            source, which no release lane signed. The script says that it skips the check.
             </summary>
         </member>
         <member name="F:HSMServer.Model.Agent.LinuxProbeInstallerBundle.StagingFolder">
@@ -2193,6 +2280,8 @@
             The installer. Runs as root, installs the package, places config + key + CA, enables the unit.
             The key is only ever handled as a file: never echoed, never an argument. With
             <paramref name="enableTopCpu"/> it also writes the <see cref="F:HSMServer.Model.Agent.LinuxProbeInstallerBundle.TopCpuDropIn"/> drop-in.
+            Before anything is changed on the host, the release signature of the package is checked
+            (#2117); without a valid one the script exits with 1.
             </summary>
         </member>
         <member name="M:HSMServer.Model.Agent.LinuxProbeInstallerBundle.BuildUninstallScript">
@@ -2201,12 +2290,14 @@
             It never contacts the HSM server, so the sensor history stays where it is.
             </summary>
         </member>
-        <member name="M:HSMServer.Model.Agent.LinuxProbeInstallerBundle.BuildTarGz(System.String,System.String,System.Byte[],HSMServer.Model.Agent.LinuxProbeBundleOptions)">
+        <member name="M:HSMServer.Model.Agent.LinuxProbeInstallerBundle.BuildTarGz(System.String,System.String,System.Byte[],HSMServer.Model.Agent.LinuxProbeBundleOptions,System.Byte[])">
             <summary>
             Assembles the .tar.gz in memory under one <paramref name="folderName"/>/ directory: the
             unmodified .deb (under its release file name), the generated config, the key file, the
             optional CA certificate and both scripts (mode 0755). Fastest compression: the .deb, by far
             the largest entry, is already compressed.
+            With <paramref name="signature"/> (#2117), the release signature as it is staged, under
+            <c>&lt;package&gt;.sig</c>, and the release key install.sh checks it against.
             </summary>
         </member>
         <member name="M:HSMServer.Model.Agent.LinuxProbeInstallerBundle.TopCpuDropInScript(System.Boolean)">
@@ -2305,6 +2396,70 @@
             <paramref name="servedCertificate"/> returns the certificate Kestrel serves and whether it is the
             bundled default; it is only evaluated when the server terminates TLS.
             </summary>
+        </member>
+        <member name="T:HSMServer.Model.Agent.ReleaseSignature">
+            <summary>
+            The release signature of what this server stages (#2117, ADR-0028). A released agent exe and a
+            released probe package each come with <c>&lt;artifact&gt;.sig</c>: RSA PKCS#1 v1.5 over SHA-256 of
+            the artifact's own bytes, made with a private key that is in no HSM server. The server hands
+            the artifact, its hash and its signature on and decides nothing — a server that was taken over
+            can serve any bytes and any signature — the machine that would run the code checks: the agent
+            in <c>--update</c>, the install script of a bundle, and the operator with the repository's
+            <c>keys/verify-release.*</c>. <see cref="M:HSMServer.Model.Agent.ReleaseSignature.Verify(System.Byte[],System.Byte[],System.String)"/> is for the server build, the tests and the
+            Downloads page, which say what is staged.
+            The release key is the one of the repository (<c>keys/hsm-release-1.pub.pem</c>), embedded here:
+            one source with the agent's CMake and the release lanes.
+            </summary>
+        </member>
+        <member name="F:HSMServer.Model.Agent.ReleaseSignature.Extension">
+            <summary>What is appended to an artifact's file name for its signature.</summary>
+        </member>
+        <member name="F:HSMServer.Model.Agent.ReleaseSignature.ReleaseKeyFileName">
+            <summary>The release key's file name: in keys/, and in a bundle next to the verifier that reads it.</summary>
+        </member>
+        <member name="F:HSMServer.Model.Agent.ReleaseSignature.MaxLength">
+            <summary>
+            Longer than any signature: an RSA-4096 one is 512 bytes. A larger <c>.sig</c> is a file that
+            is not a signature, and is handed on as none.
+            </summary>
+        </member>
+        <member name="P:HSMServer.Model.Agent.ReleaseSignature.PublicKeyPem">
+            <summary>The release key: the PEM of its public half, as keys/ carries it.</summary>
+        </member>
+        <member name="P:HSMServer.Model.Agent.ReleaseSignature.PublicKeyFingerprint">
+            <summary>
+            The SHA-256 of the release key's DER, lower-case hex. What <c>hsm-agent.exe --version</c>
+            reports, so the two can be told to be the same key.
+            </summary>
+        </member>
+        <member name="P:HSMServer.Model.Agent.ReleaseSignature.VerifyScript">
+            <summary>
+            <c>keys/verify-release.ps1</c>, which a Windows bundle carries next to the exe: the check of
+            the signature its install script makes.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Model.Agent.ReleaseSignature.ReadSignature(System.String)">
+            <summary>
+            The signature staged next to <paramref name="artifactPath"/> (<c>&lt;artifactPath&gt;.sig</c>), or
+            null when there is none: no file, one that cannot be read, an empty one, or one too long to
+            be a signature.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Model.Agent.ReleaseSignature.Verify(System.Byte[],System.Byte[],System.String)">
+            <summary>
+            Whether <paramref name="signature"/> is a release signature of <paramref name="artifact"/>,
+            made with the private half of <paramref name="publicKeyPem"/>: the release key of the
+            repository when null.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Model.Agent.ReleaseSignature.ReadEmbeddedText(System.String)">
+            <summary>
+            The bytes of an embedded text file of keys/, with LF line ends whatever the checkout gave:
+            a Windows checkout and a Linux one embed the same bytes.
+            </summary>
+        </member>
+        <member name="M:HSMServer.Model.Agent.ReleaseSignature.PemToDer(System.String)">
+            <summary>The DER a SubjectPublicKeyInfo PEM carries.</summary>
         </member>
         <member name="T:HSMServer.Model.Configuration.TelegramBotSettings">
             <summary>
@@ -2957,6 +3112,9 @@
             everything an orchestrator needs to fetch the bundle ON THE TARGET
             MACHINE without the management bearer — the URL carries a single-use
             short-lived token, and the sha256 lets it verify the bytes it curled.
+            What the bytes are is said by their release signature (#2117), which the
+            install script checks; the check to trust is the one made with the
+            repository's verifier, which this server did not write.
             </summary>
         </member>
         <member name="P:HSMServer.Model.ManagementApi.AgentInstaller.AgentInstallerLinkDto.Url">

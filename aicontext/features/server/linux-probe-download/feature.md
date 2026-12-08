@@ -37,6 +37,8 @@ same form (`Prod (EU)` / `Prod EU`) get the same folder name; extract each bundl
 | `config.json` | 0644 | Probe schema: `hsm.address` + `hsm.port` from `AgentConnectionResolver`, `hsm.accessKeyFile` = `/run/credentials/hsm-linux-probe.service/access-key` (the unit's `LoadCredential=` path), and the layout spelled out: **`computerName: ""`, `module: ".probe"`** — no computer node, module node `.probe` (#1493, #1496; one product = one host). Written explicitly, not left to the probe's defaults, which were `LinuxProbe` before 0.6.0 and empty in 0.6.0 (#1495). **No key.** With Configuration → Agent → *Report top processes by CPU* (`AgentConfig.EnableTopCpuProcesses`) also the agent's top-level `topCpu` block, the same object the agent bundle writes (`AgentInstallerBundle.TopCpuBlock`: `enabled:true, periodMs:60000, minPercent:1.0, count:10`; #1479) |
 | `access-key` | 0600 | The product key from `AgentKeySelector` (same selection as Windows), newline-terminated |
 | `server-ca.pem` | 0644 | Optional, the server's leaf certificate (public part only); see *TLS* |
+| `hsm-linux-probe_<ver>_<arch>.deb.sig` | 0644 | Optional (#2117): the package's release signature, **byte-identical** to the staged `.sig`; there only when the server stages one |
+| `hsm-release-1.pub.pem` | 0644 | Optional (#2117): the release key of the repository, beside the `.sig` — what `install.sh` checks the signature against |
 | `install.sh`, `uninstall.sh` | 0755 | LF line endings; shellcheck-clean |
 
 All entries are ustar entries owned by uid/gid 0; the archive is built in memory with
@@ -47,6 +49,22 @@ compressed).
 
 - **Admin-only.** `[AuthorizeIsAdmin]` on `GET /api/agent/linux-installer`; the button renders only for admins, and
   the Downloads menu entry and page are admin-only (see `../agent-download/feature.md` → *Downloads page*).
+- **The package is installed only with a valid release signature (#2117, ADR-0028).** Whoever takes over
+  the server must not run their own code on a host through a bundle. Every `probe-v*` release carries
+  `<deb>.sig` (RSA PKCS#1 v1.5 over SHA-256 of the package, made with a key no HSM server holds). The
+  server hands it on and decides nothing (`ReleaseSignature`, see `../agent-download/feature.md` →
+  *Invariants*); the bundle carries the `.sig` with the release key, and `install.sh` checks the
+  signature with `openssl dgst -sha256 -verify hsm-release-1.pub.pem -signature <deb>.sig <deb>` before
+  anything on the host is changed — before the first directory is made, before `apt-get` runs. Without
+  a valid one — none in the bundle, a changed package, another key — it exits with 1 and says which; a
+  host without `openssl` is refused the same way, with what to install. `HSM_PROBE_ALLOW_UNSIGNED=1`
+  skips the check for a package built from source, and the script says so. The script and the key come
+  from the server like the rest of the archive: against a server taken over stands the operator's own
+  check with the repository's `keys/verify-release.sh`, which the install hint and the RUNBOOK name.
+  Pinned by `ReleaseSignatureBundleCheckTests.LinuxArchive_InstallsOnlyWhatTheKeyOfTheArchiveSigned`
+  (the shipped check, cut out of the archive and run by Git for Windows' bash and openssl on a signature
+  .NET made with the test key) and `LinuxProbeInstallerBundleTests.TarGz_CarriesSignatureAndKey_OnlyWhenGiven`
+  / `InstallScript_ChecksTheSignatureBeforeAnythingIsChanged`.
 - **The key is never in `config.json`**, never an argument, never echoed. install.sh moves it with
   `install -m 0400 -o root -g root` to `/etc/hsm-linux-probe/access-key` (the unit's `LoadCredential=` source)
   and then `shred -u`s the extracted copy.
@@ -118,6 +136,8 @@ explicit admin setting, or probing the resolved address, is the fix if such a to
 
 install.sh (`set -euo pipefail`, refuses non-root, one `hsm-linux-probe_*.deb` expected next to it):
 
+0. Checks the package's release signature (#2117) before anything is changed on the host — see the
+   invariant above. The first line that touches the host is step 1.
 1. Places `config.json` in `/etc/hsm-linux-probe/` as is, **only if none exists** (or with
    `--force-config`). No host name is written into it (#1493 removed the former `"auto"` → host-name
    substitution: the tree has no computer node any more). Places the key if the bundle still has it; a
@@ -217,7 +237,7 @@ Same model as `agent-release.txt` (see `../agent-download/feature.md` → *Packa
 | Pin state | Staging | Guards | Endpoint |
 |---|---|---|---|
 | Empty or missing (no `probe-v*` release yet) | skipped, build green | inactive | 503 |
-| `X.Y.Z` | `gh release download probe-vX.Y.Z` → exactly one `.deb`, named `hsm-linux-probe_X.Y.Z_<arch>.deb` (#1418) → SHA-256 check against its `.deb.sha256` → staged in `wwwroot/probe/` | Windows publish output and Docker image must hold exactly one non-empty `hsm-linux-probe_*.deb` | serves the bundle |
+| `X.Y.Z` | `gh release download probe-vX.Y.Z` → exactly one `.deb`, named `hsm-linux-probe_X.Y.Z_<arch>.deb` (#1418) → SHA-256 check against its `.deb.sha256` → the release signature checked with `keys/verify-release.sh` against the repository's key (#2117) → the `.deb` and its `.sig` staged in `wwwroot/probe/` | Windows publish output and Docker image must hold exactly one non-empty `hsm-linux-probe_*.deb`, with a non-empty `.sig` | serves the bundle |
 
 **Single architecture, deliberately.** Staging, both guards and the endpoint expect exactly one `.deb`, and
 every host gets that package. When #1418 publishes more than one architecture, this becomes an `?arch=`
@@ -229,14 +249,16 @@ provider, which does not map `.deb` (unlike `/agent/hsm-agent.exe`), so `/probe/
 drop-point's `README.md` is served, which is harmless. Everything per-product comes only from the admin endpoint.
 
 Paths: `scripts/stage-linux-probe.sh` (both `server-build.yml` legs) and `scripts/local-docker-build.ps1`.
-The staged `.deb` is gitignored (`wwwroot/probe/.gitignore`). The release is published by
+The staged `.deb` and its `.sig` are gitignored (`wwwroot/probe/.gitignore`). The release is published by
 `.github/workflows/probe-release.yml` (#1418: tag == `src/probe-linux/Cargo.toml` workspace version,
 plain `X.Y.Z` sorting above every earlier `probe-v*`, built and install-smoked in `debian:13`, asset
-+ `sha256sum`-format `.sha256`, `--latest=false`; see `../../integrations/linux-probe/feature.md` →
++ `sha256sum`-format `.sha256` + its `.sig` since #2117, `--latest=false`; see
+`../../integrations/linux-probe/feature.md` →
 *Release channel*). Shipping a newer probe = merge the version bump, push the `probe-v*` tag, then
 bump `probe-release.txt` in a one-line PR. The first release, `probe-v0.8.1`, was published on
 2026-10-06 (owner decision: the download must work; the hold is lifted for the probe channel only),
-and the pin now names `probe-v0.13.0` (server 3.43.0, #1733; the collector session by default, ADR-0019).
+the pin named `probe-v0.13.0` from server 3.43.0 (#1733; the collector session by default, ADR-0019),
+and names `probe-v0.14.0` since #2117 — the first release whose `install.sh` checks a signature.
 
 ## Key components
 
@@ -244,6 +266,7 @@ and the pin now names `probe-v0.13.0` (server 3.43.0, #1733; the collector sessi
 |---|---|
 | Endpoint `GET /api/agent/linux-installer?productId=…` | `HSMServer/Controllers/AgentController.cs` (`LinuxInstaller`) |
 | Bundle builder (config, scripts, tar.gz, staged-package pick, address check; pure) | `HSMServer/Model/Agent/LinuxProbeInstallerBundle.cs` |
+| Release signature (#2117): the staged `.sig`, `Verify`, the embedded key | `HSMServer/Model/Agent/ReleaseSignature.cs` |
 | CA decision + public leaf export | `HSMServer/Model/Agent/LinuxProbeServerCa.cs` |
 | Whether the certificate Kestrel loaded is the bundled default | `ServerConfiguration/Sections/ServerCertificateConfig.cs` (`IsBundledDefault`) |
 | Button | `Views/Product/EditProduct.cshtml` — "HSM Agent" section (admin-only) |

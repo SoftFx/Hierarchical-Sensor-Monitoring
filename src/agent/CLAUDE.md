@@ -57,9 +57,17 @@ compiles this code.
   that is not a release — `agent-windows-build.yml`, `scripts/local-docker-build.ps1 -IncludeAgent` —
   passes the test key `keys/test/hsm-release-test.pub.pem`: what it builds refuses every binary a
   release lane signs.
+- **The install script checks it too:** `install-hsmagent-service.cmd` — the static copy in `packaging/`
+  and the server-generated one, kept identical by a test — runs the exe for the first time only after
+  `verify-release.ps1` said its signature is valid. CMake copies the verifier and the key the build was
+  given into `packaging/` after every build; the signature of a from-source exe is made by hand with
+  the test key (`keys/README.md`), or `HSM_AGENT_ALLOW_UNSIGNED=1` skips the check. A refusal must end
+  in `exit /b 1` reached through a label: inside a parenthesized block with lines after it, `exit /b`
+  does not hand its code to the caller.
 - **Consume:** `server-build.yml` (both the Windows zip and the Docker image legs) and
   `scripts/local-docker-build.ps1` download the release pinned in
-  `src/server/HSMServer/agent-release.txt` and verify its SHA-256. To ship a newer agent to servers,
+  `src/server/HSMServer/agent-release.txt`, verify its SHA-256 and its release signature with
+  `keys/verify-release.*`, and stage the exe with its `.sig`. To ship a newer agent to servers,
   bump that pin in a one-line PR after the release exists.
 - **Why a release, not an in-lane rebuild:** `--update` serves the exe **byte-identical**
   (`aicontext/features/server/agent-download/feature.md`); the signed binary can only be

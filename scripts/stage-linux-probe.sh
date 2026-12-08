@@ -4,9 +4,10 @@
 #
 # Empty or missing pin = no probe release yet: skip, do not fail the build. The download endpoint then
 # answers 503. With a pin: download probe-v<pin> from GitHub Releases, verify the SHA-256 published
-# next to the .deb, and stage exactly one hsm-linux-probe_*.deb.
+# next to the .deb, then its release signature with the repository's key (#2117), and stage exactly
+# one hsm-linux-probe_*.deb with its .sig.
 #
-# Needs: gh (authenticated via GH_TOKEN), sha256sum. Repository: $GITHUB_REPOSITORY or upstream.
+# Needs: gh (authenticated via GH_TOKEN), sha256sum, openssl. Repository: $GITHUB_REPOSITORY or upstream.
 set -euo pipefail
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,10 +27,10 @@ fi
 
 echo "pinned Linux probe release: probe-v$pin"
 mkdir -p "$dir"
-rm -f "$dir"/hsm-linux-probe_*.deb "$dir"/hsm-linux-probe_*.deb.sha256
+rm -f "$dir"/hsm-linux-probe_*.deb "$dir"/hsm-linux-probe_*.deb.sha256 "$dir"/hsm-linux-probe_*.deb.sig
 
 gh release download "probe-v$pin" --repo "$repo" \
-  -p 'hsm-linux-probe_*.deb' -p 'hsm-linux-probe_*.deb.sha256' -D "$dir" --clobber
+  -p 'hsm-linux-probe_*.deb' -p 'hsm-linux-probe_*.deb.sha256' -p 'hsm-linux-probe_*.deb.sig' -D "$dir" --clobber
 
 shopt -s nullglob
 debs=("$dir"/hsm-linux-probe_*.deb)
@@ -65,5 +66,16 @@ if [ "$expected" != "$actual" ]; then
 fi
 
 rm "$sha_file"
+
+# The release signature (#2117), checked with the repository's key before anything serves it: a
+# release without a valid one stages nothing. The .sig stays staged — the bundle carries it, and its
+# install.sh installs nothing without it.
+sig_file="$deb.sig"
+if [ ! -f "$sig_file" ]; then
+  echo "::error::probe-v$pin has no $(basename "$sig_file") next to $(basename "$deb")"
+  exit 1
+fi
+bash "$root/keys/verify-release.sh" "$deb" "$sig_file"
+
 echo "staged Linux probe $pin: $(basename "$deb") (sha256 $actual)"
 ls -l "$dir"

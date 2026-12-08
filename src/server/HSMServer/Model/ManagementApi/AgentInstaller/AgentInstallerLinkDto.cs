@@ -8,8 +8,11 @@ namespace HSMServer.Model.ManagementApi.AgentInstaller
     /// everything an orchestrator needs to fetch the bundle ON THE TARGET
     /// MACHINE without the management bearer — the URL carries a single-use
     /// short-lived token, and the sha256 lets it verify the bytes it curled.
+    /// What the bytes are is said by their release signature (#2117), which the
+    /// install script checks; the check to trust is the one made with the
+    /// repository's verifier, which this server did not write.
     /// </summary>
-    [Description("A one-time download link for the product's agent-installer bundle: fetch `url` on the target machine (no Authorization header — the token in the URL is the credential, valid once), verify the bytes against `sha256`, unpack, run the install script. The link expires at `expiresAt`.")]
+    [Description("A one-time download link for the product's agent-installer bundle: fetch `url` on the target machine (no Authorization header — the token in the URL is the credential, valid once), verify the bytes against `sha256`, unpack, check the release signature of the exe (windows) or the .deb (linux) against its .sig with the repository's keys/verify-release.ps1 (Windows PowerShell 5.1) or keys/verify-release.sh (Linux, openssl) and keys/hsm-release-1.pub.pem — a copy that did not come from this server — then run the install script, which installs nothing without a valid signature. The link expires at `expiresAt`.")]
     public sealed record AgentInstallerLinkDto
     {
         /// <summary>The absolute download URL — single use, short-lived; works without an Authorization header.</summary>

@@ -15,7 +15,8 @@ An admin opens **Configuration → Downloads** (#1550), picks a product and clic
 or opens a product's edit page ("HSM Agent" section) and clicks **Download agent**; the server streams a zip
 containing the byte-identical signed `hsm-agent.exe` + a generated `config.json` (this server's address
 + the product's access key) + silent `install-hsmagent-service.cmd`/`uninstall-hsmagent-service.cmd`
-(`AgentInstallerBundle.InstallScript`/`UninstallScript`) + a `README.txt` (#1559). The client runs `install-hsmagent-service.cmd` as
+(`AgentInstallerBundle.InstallScript`/`UninstallScript`) + a `README.txt` (#1559) — and, when the
+server stages one, the exe's release signature with what the install script checks it by (#2117). The client runs `install-hsmagent-service.cmd` as
 Administrator → the
 **C++ exe self-installs** as an auto-start Windows service and connects — zero configuration.
 
@@ -27,6 +28,32 @@ pure-native exe's own `--install`. No .NET runtime, no C#/MSI installer is produ
 - **Signed-exe invariant.** The bundled `hsm-agent.exe` is served **byte-identical** to the published,
   signed binary. Only `config.json` is generated per product — the PE is never patched (Authenticode).
   Pinned by `AgentInstallerBundleTests.Zip_KeepsExeByteIdentical`.
+- **The exe is installed only with a valid release signature (#2117, ADR-0028).** Whoever takes over the
+  server must not run their own code on a machine through a bundle. Every release carries
+  `hsm-agent.exe.sig` (RSA PKCS#1 v1.5 over SHA-256 of the exe, made with a key no HSM server holds).
+  The server **hands it on and decides nothing** — `ReleaseSignature` in `Model/Agent/` reads the
+  staged `.sig` and carries the release key of the repository (`keys/hsm-release-1.pub.pem`, embedded
+  with `keys/verify-release.ps1` in `HSMServer.csproj`: one source with the agent and the release
+  lanes). With a signature staged, the zip also carries it, the verifier and the key; the generated
+  `install-hsmagent-service.cmd` runs the exe for the first time only after
+  `powershell.exe … verify-release.ps1 -File hsm-agent.exe -Signature hsm-agent.exe.sig` said it is
+  valid. Without one — none staged, a changed exe, another key — the script installs nothing and ends
+  with exit code 1; each refusal goes through a label to an `exit /b 1` of its own, because `exit /b`
+  inside a parenthesized block that has lines after it does not hand its code to the caller. The
+  verifier's exit code is read as any code but 0, never with `if errorlevel 1`: a verifier that
+  crashed ends with a negative code, which that form lets through.
+  `HSM_AGENT_ALLOW_UNSIGNED=1` skips the check for an exe built from source, and the script says so.
+  The script, the verifier and the key come from the server like the rest of the archive: they stand
+  between a replaced file and an untouched server, and against a server taken over stands the
+  operator's own check with the repository's copies, which the README and the install hints ask for.
+  A staged exe without a valid signature still downloads; the Downloads page warns first. Pinned by
+  `ReleaseSignatureBundleCheckTests` (the shipped check, cut out of the archive and run by `cmd.exe`
+  and Windows PowerShell 5.1 on a signature .NET made with the test key;
+  `WindowsArchive_InstallsNothingWhenTheVerifierCrashed` puts a crashed verifier's exit code in its
+  place),
+  `AgentInstallerBundleTests.Zip_WithSignature_*` / `Zip_WithoutSignature_*` /
+  `InstallScript_ChecksTheSignatureBeforeTheExeRuns`, `AgentManualUpdateServerTests` and
+  `DownloadsPageTests.Build_ReportsAStagedSignature_OnlyWhenItIsTheKeys`.
 - **Admin-only (the cookie flow).** `[AuthorizeIsAdmin]` on the endpoint; the UI button renders only for `User.IsAdmin`, and the
   **Downloads** menu entry and page are admin-only too (`UserRoleHelper.IsDownloadsPageAllowed`, `[AuthorizeIsAdmin]`
   on `DownloadsController`).
@@ -80,14 +107,15 @@ pure-native exe's own `--install`. No .NET runtime, no C#/MSI installer is produ
 |---|---|
 | Download endpoint `GET /api/agent/installer?productId=…` | `HSMServer/Controllers/AgentController.cs` |
 | Bundle builder (config.json + scripts + README.txt + zip; pure/testable) | `HSMServer/Model/Agent/AgentInstallerBundle.cs` |
+| Release signature (#2117): the staged `.sig`, `Verify`, the embedded key and verifier | `HSMServer/Model/Agent/ReleaseSignature.cs` |
 | Server settings "Agent connection URL" + "Allow untrusted server certificate" + "Report top processes by CPU" | `HSMServer/ServerConfiguration/Sections/AgentConfig.cs` (`ExternalConnectionUrl`, `AllowUntrustedCertificate`, `EnableTopCpuProcesses`) (+ `IServerConfig`/`ServerConfig`) |
 | Settings UI (Agent tab) | `Views/Configuration/_Agent.cshtml`, `Views/Configuration/Index.cshtml`, `AgentSettingsViewModel`, `ConfigurationController.SaveAgentSettings` |
 | Download button | `Views/Product/EditProduct.cshtml` — "HSM Agent" section (admin-only), which also links to the Downloads page |
 | Downloads page (#1550): Configuration-menu entry, product selector, Windows + Linux cards | `Views/Shared/_Layout.cshtml` (`nav_link_Downloads`), `Controllers/DownloadsController.cs`, `Views/Downloads/Index.cshtml`, `Model/Agent/DownloadsPageService.cs` + `DownloadsViewModel.cs` (`DownloadsPageBuilder`) |
 | Shared UI pieces (both pages) | `Views/Shared/_WindowsAgentInstallHint.cshtml`, `_LinuxProbeInstallHint.cshtml`, `_DownloadBundleScript.cshtml` (`downloadBundle`: fetch + blob, errors as a toast) |
-| Exe drop-point | `HSMServer/wwwroot/agent/hsm-agent.exe` + `version.txt` (gitignored; staged by `server-build.yml` — see *Packaging*) |
+| Exe drop-point | `HSMServer/wwwroot/agent/hsm-agent.exe` + `hsm-agent.exe.sig` + `version.txt` (gitignored; staged by `server-build.yml` — see *Packaging*) |
 | Key selection / URL resolution (pure, testable) | `Model/Agent/AgentKeySelector.cs`, `Model/Agent/AgentConnectionResolver.cs` |
-| Tests | `tests/HSMServer.Core.Tests/DownloadsPageTests.cs` (Downloads page: product order/visibility, staged state, address) + `tests/Autotests/downloads/downloads_menu.spec.ts` (e2e) + `tests/HSMServer.Core.Tests/AgentInstallerBundleTests.cs` (13: incl. topCpu on/off, static-script drift, data-dir ACL before config copy, README contents, the update naming the command and the install script) + `AgentDownloadLogicTests.cs` (13: key selection + URL resolution) |
+| Tests | `tests/HSMServer.Core.Tests/DownloadsPageTests.cs` (Downloads page: product order/visibility, staged state, address) + `tests/Autotests/downloads/downloads_menu.spec.ts` (e2e) + `tests/HSMServer.Core.Tests/AgentInstallerBundleTests.cs` (18: incl. topCpu on/off, static-script drift, data-dir ACL before config copy, README contents, the update naming the command and the install script; since #2117 the archive with and without a signature, the README's check with the repository's copy, and the install script's check before the exe runs) + `AgentDownloadLogicTests.cs` (13: key selection + URL resolution) |
 
 `AgentConfig.EnableTopCpuProcesses` (admin toggle, Configuration → Agent) makes `BuildConfigJson` add a
 `topCpu` block (`enabled:true, periodMs:60000, minPercent:1.0, count:10`) to the generated `config.json`,
@@ -111,6 +139,12 @@ a 503 shows the endpoint's message instead of a button:
 |---|---|---|
 | Windows agent | `wwwroot/agent/hsm-agent.exe` exists | `wwwroot/agent/version.txt` (trimmed), else "unknown" |
 | Linux probe | exactly one `hsm-linux-probe_*.deb` in `wwwroot/probe/` (`SelectStagedPackage`) | from the package name `hsm-linux-probe_<ver>_<arch>.deb` (`PackageVersion`) |
+
+Each card also says **Release signature: valid / none** (#2117): `DownloadsPageBuilder` checks the
+staged exe and package against the release key (`ReleaseSignature.Verify`; a test gives it the test
+key's). "None" comes with a warning above the button that the bundle's install script installs nothing
+from it — the button stays, the bundle is still served, and the script is what refuses. The tooltip of
+"valid" names the key's fingerprint, which `hsm-agent.exe --version` reports on a machine.
 
 The page also shows the address both bundles bake in (`AgentConnectionResolver`, display only). When that
 address is `http://` the Linux card shows the endpoint's https-only refusal text **instead of** its button
@@ -149,34 +183,43 @@ The result is written into the bundle's `config.json`, which the agent maps onto
 The agent ships through its **own release channel**, mirroring the collector's `collector-v*` model:
 pushing an `agent-v<version>` tag runs `agent-release.yml`, which fails unless the tag equals
 `project(HsmAgent VERSION …)`, builds `src/agent` (WERROR), runs ctest + the SCM service smoke, and
-publishes a GitHub Release (`--latest=false`) with `hsm-agent.exe` + `hsm-agent.exe.sha256`.
+publishes a GitHub Release (`--latest=false`) with `hsm-agent.exe` + `hsm-agent.exe.sha256` +
+`hsm-agent.exe.sig`, its release signature (#2117; `keys/README.md`).
 
 The server names the agent it ships in one tracked line — `src/server/HSMServer/agent-release.txt`.
-`hsm-agent.exe` and `version.txt` in `wwwroot/agent/` stay **gitignored staged artifacts**; every
-shippable-server path downloads the pinned release, verifies the SHA-256, and stages the pair before
-`dotnet publish`:
+`hsm-agent.exe`, `hsm-agent.exe.sig` and `version.txt` in `wwwroot/agent/` stay **gitignored staged
+artifacts**; every shippable-server path downloads the pinned release, verifies the SHA-256 and the
+release signature with the repository's key (`keys/verify-release.sh`, or `verify-release.ps1` in the
+PowerShell script), and stages the three before `dotnet publish`:
 
-| Path | How it stages the pair |
+| Path | How it stages the three |
 |---|---|
-| Windows zip artifact / GitHub release (`build`, windows-latest) | `gh release download agent-v<pin>` + sha check, before `dotnet publish` |
+| Windows zip artifact / GitHub release (`build`, windows-latest) | `gh release download agent-v<pin>` + sha check + `keys/verify-release.sh`, before `dotnet publish` |
 | Docker image (`publish-docker-image`, ubuntu-latest) | Same step in its own checkout (a native Windows service cannot be built there) |
-| Local image (`scripts/local-docker-build.ps1`) | Same download by default; `-IncludeAgent` builds from source instead (dev override, needs vcpkg) |
+| Local image (`scripts/local-docker-build.ps1`) | Same download by default; `-IncludeAgent` builds from source instead (dev override, needs vcpkg) — unsigned: its bundle's install script takes it only with `HSM_AGENT_ALLOW_UNSIGNED=1`, and `--update` installs nothing from it |
 
 **Nothing in the server pipeline compiles C++ anymore** — the server lane needs no vcpkg, and both CI
 legs are byte-identical by construction (same release asset, checksum-verified). This is also the
-signing seam (#1167): sign the exe in the release lane, and every consumer ships the signed bytes
-untouched (byte-identical invariant).
+signing seam (#1167), in use since #2117: the exe is signed in the release lane, and every consumer
+ships the signed bytes and their `.sig` untouched (byte-identical invariant).
 
 Both legs are guarded, because a missing binary is otherwise invisible until a user clicks Download:
-the Windows job fails if the publish output lacks either file, and the image job fails if
+the Windows job fails if the publish output lacks any of the three, and the image job fails if
 `/app/wwwroot/agent/` inside the built image lacks them (#1266 — before those guards, every container
-release shipped a UI button that could only answer 503, which is what QA hit on 3.40).
+release shipped a UI button that could only answer 503, which is what QA hit on 3.40; the `.sig`
+joined them with #2117: without it the install script installs nothing).
 
 **`version.txt` is derived from the pin, never hand-maintained.** `GET /api/agent/version` reads it,
 and `hsm-agent.exe --update` decides on that version (#2026: it installs when the text is newer than
 the agent and says "already up to date" when it is not), so a value that does not match the staged
 binary next to it must never be staged. The release lane's tag==CMake guardrail makes pin == exe
 version. With nothing staged, the manifest falls back to `0.0.0`.
+
+**`GET /api/agent/version` names the staged signature (#2117).** `signature` is the `.sig` as base64,
+or `null` when none is staged (`ReleaseSignature.ReadSignature`: no file, an empty one or one longer
+than any signature is none). The field is there either way, so an agent of 0.6.8 or later can tell a
+server that stages none — it refuses `--update` with that said, and `--check-update` warns of it
+(`../../agent/feature.md` → *Update*). The server checks nothing in this path: an agent decides.
 
 **Shipping a newer agent:** bump `project(HsmAgent VERSION …)` in the change PR (rule in
 `src/agent/CLAUDE.md`), push the matching `agent-v*` tag after merge, then bump `agent-release.txt`

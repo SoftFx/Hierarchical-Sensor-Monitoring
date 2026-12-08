@@ -52,7 +52,8 @@ signature made where the release is made travels with those bytes to every serve
    touched; against a server that was taken over it stands nothing, since that server writes the script. What stands
    there is the copy in the repository: `keys/verify-release.sh` and `keys/verify-release.ps1`, run on the extracted
    bundle before its install script, with the key from the same directory. The bundle's README and the installer link's
-   description say so.
+   description say so. A build from source is not signed by any lane; its install is let through by one variable,
+   `HSM_AGENT_ALLOW_UNSIGNED=1` or `HSM_PROBE_ALLOW_UNSIGNED=1`, which the scripts honor loudly, for that case alone.
 7. **A key is replaced in steps, never at once** (`keys/README.md`): an agent release that trusts both keys, signed
    with the old one, carries the new trust to the fleet; releases after it are signed with the new key; the old key
    leaves with a later agent. Nothing can revoke a key an agent has built in — only a newer agent can.

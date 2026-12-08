@@ -198,6 +198,22 @@ Agent). When that setting is empty, it uses the address you called the server by
 - Debian: extract the archive, then run `install.sh` as root. Check:
   `systemctl is-active hsm-linux-probe` prints `active`.
 
+**Check the release signature before the install script.** The bundle can only run code on the
+target machine, so what it carries must be a release: the agent exe and the probe `.deb` come with a
+detached signature (`.sig`) made with a key this server does not hold. The install script checks it
+and installs nothing without a valid one — but the script comes from the server too. Before running
+it, make the check yourself with the verifier and the public key **from the repository**
+(`keys/verify-release.ps1` or `keys/verify-release.sh`, and `keys/hsm-release-1.pub.pem`), which the
+server did not write:
+
+- Windows, in the extracted folder: `powershell -NoProfile -ExecutionPolicy Bypass -File
+  <repo>\keys\verify-release.ps1 -File .\hsm-agent.exe -Signature .\hsm-agent.exe.sig -PublicKeyPem
+  <repo>\keys\hsm-release-1.pub.pem`
+- Debian, in the extracted folder: `<repo>/keys/verify-release.sh ./hsm-linux-probe_<version>_amd64.deb
+  ./hsm-linux-probe_<version>_amd64.deb.sig <repo>/keys/hsm-release-1.pub.pem`
+
+Exit code 0 is a release; anything else: install nothing, and report it to the **USER**.
+
 The target machine must trust the server's certificate. With a self-signed certificate: for the
 Windows agent, the **USER** turns on **Allow untrusted server certificate** on the same tab before
 you get the link; for the Linux probe, install the server's CA certificate on the host first

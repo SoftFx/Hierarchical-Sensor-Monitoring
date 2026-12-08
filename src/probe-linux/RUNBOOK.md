@@ -11,8 +11,8 @@ Commands run as root (`sudo`). `<v>` is a probe version such as `0.8.0`.
 
 | Source | What it is | Use it for |
 |---|---|---|
-| GitHub Release `probe-v<v>` | `hsm-linux-probe_<v>_amd64.deb` + `hsm-linux-probe_<v>_amd64.deb.sha256`, built and install-smoked by `.github/workflows/probe-release.yml` | every real install |
-| The server's **Download Linux probe** bundle | the `.deb` of the release pinned in the server's `probe-release.txt`, byte-identical, plus a generated config, the product key and `install.sh` | the usual first install (below) |
+| GitHub Release `probe-v<v>` | `hsm-linux-probe_<v>_amd64.deb` + `hsm-linux-probe_<v>_amd64.deb.sha256` + its release signature `hsm-linux-probe_<v>_amd64.deb.sig` (from 0.14.0, #2117), built, signed and install-smoked by `.github/workflows/probe-release.yml` | every real install |
+| The server's **Download Linux probe** bundle | the `.deb` of the release pinned in the server's `probe-release.txt`, byte-identical, with its `.sig` and the release key, plus a generated config, the product key and `install.sh` | the usual first install (below) |
 | CI artifact `hsm-linux-probe-deb-ci` (`probe-linux.yml`) | `hsm-linux-probe_<v>~ci_amd64.deb` from a PR or branch | trials only; `~ci` sorts below `<v>`, so the release replaces it on upgrade |
 | `packaging/build-deb.sh <v>~trialN` | a local build ([README](README.md#building-the-deb)) | trials only, same sorting rule |
 
@@ -30,7 +30,24 @@ sudo ./hsm-linux-probe-<product>/install.sh
 rm -f hsm-linux-probe-<product>.tar.gz   # it still contains the product key
 ```
 
-`install.sh` places the config and the key, installs the package and `ca-certificates`, trusts the
+`install.sh` first checks the package's **release signature** (#2117): every release is signed with
+a key the HSM server does not hold, and the script changes nothing on the host before
+`openssl dgst -sha256 -verify` says the `.deb` is a release. Without a valid signature it exits with 1.
+The script and the key it checks against come from the server like the rest of the bundle, so a server
+that was taken over could hand out its own; to stand on something that server did not write, make the
+check yourself first with the repository's `keys/verify-release.sh` and `keys/hsm-release-1.pub.pem`
+(needs `openssl`; exit code 0 is a release, anything else: install nothing):
+
+```bash
+cp /path/to/repo/keys/verify-release.sh /path/to/repo/keys/hsm-release-1.pub.pem hsm-linux-probe-<product>/
+./hsm-linux-probe-<product>/verify-release.sh hsm-linux-probe-<product>/hsm-linux-probe_<v>_amd64.deb \
+  hsm-linux-probe-<product>/hsm-linux-probe_<v>_amd64.deb.sig hsm-linux-probe-<product>/hsm-release-1.pub.pem
+```
+
+A package built from source (`~ci`, `~trial`) is not signed: `HSM_PROBE_ALLOW_UNSIGNED=1` makes
+`install.sh` install it without the check, and the script says that it skipped it.
+
+`install.sh` then places the config and the key, installs the package and `ca-certificates`, trusts the
 server's certificate when the bundle carries one, writes the top-CPU drop-in
 `/etc/systemd/system/hsm-linux-probe.service.d/top-cpu.conf` when the config it leaves in
 `/etc/hsm-linux-probe/` enables `topCpu` (and removes it when that config does not), then
@@ -45,7 +62,11 @@ v=<v>
 base=https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/releases/download/probe-v$v
 curl -fLO "$base/hsm-linux-probe_${v}_amd64.deb"
 curl -fLO "$base/hsm-linux-probe_${v}_amd64.deb.sha256"
+curl -fLO "$base/hsm-linux-probe_${v}_amd64.deb.sig"
 sha256sum -c "hsm-linux-probe_${v}_amd64.deb.sha256"           # must print: OK
+# The release signature (#2117), checked with the repository's verifier and key (a copy of keys/ that
+# did not come from an HSM server). Exit code 0: a release.
+/path/to/repo/keys/verify-release.sh "hsm-linux-probe_${v}_amd64.deb" "hsm-linux-probe_${v}_amd64.deb.sig" /path/to/repo/keys/hsm-release-1.pub.pem
 
 sudo apt-get install -y "./hsm-linux-probe_${v}_amd64.deb"      # creates the hsm-probe user,
                                                                  # seeds /etc/hsm-linux-probe/config.json,

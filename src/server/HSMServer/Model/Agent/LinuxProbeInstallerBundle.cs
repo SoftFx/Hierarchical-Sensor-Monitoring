@@ -23,11 +23,29 @@ namespace HSMServer.Model.Agent
     /// the product key in its own file + optionally the server's public leaf certificate + install/uninstall
     /// scripts. The Linux sibling of <see cref="AgentInstallerBundle"/>; pure and side-effect-free so it
     /// is unit-tested without a web host.
+    /// The release signature (#2117, ADR-0028) travels with the package: <c>&lt;package&gt;.deb.sig</c> as it
+    /// is staged, the release key, and an install.sh that changes nothing on the host before it checked
+    /// the signature. The script and the key come from the server like the rest of the archive, so they
+    /// stand between a replaced package and an untouched server; against a server taken over stands the
+    /// operator's check with the repository's <c>keys/verify-release.sh</c>.
     /// </summary>
     public static class LinuxProbeInstallerBundle
     {
         public const string PackagePrefix = "hsm-linux-probe_";
         public const string PackageExtension = ".deb";
+
+        /// <summary>
+        /// The release key of keys/, carried next to the package for install.sh to check its
+        /// signature against (#2117).
+        /// </summary>
+        public const string ReleaseKeyFileName = ReleaseSignature.ReleaseKeyFileName;
+
+        /// <summary>
+        /// Set to 1, install.sh installs without checking the signature: for a package built from
+        /// source, which no release lane signed. The script says that it skips the check.
+        /// </summary>
+        public const string AllowUnsignedVariable = "HSM_PROBE_ALLOW_UNSIGNED";
+
         public const string ConfigName = "config.json";
         public const string KeyName = "access-key";
         public const string ServerCaName = "server-ca.pem";
@@ -221,6 +239,8 @@ namespace HSMServer.Model.Agent
         /// The installer. Runs as root, installs the package, places config + key + CA, enables the unit.
         /// The key is only ever handled as a file: never echoed, never an argument. With
         /// <paramref name="enableTopCpu"/> it also writes the <see cref="TopCpuDropIn"/> drop-in.
+        /// Before anything is changed on the host, the release signature of the package is checked
+        /// (#2117); without a valid one the script exits with 1.
         /// </summary>
         public static string BuildInstallScript(bool enableTopCpu = false)
         {
@@ -232,6 +252,9 @@ namespace HSMServer.Model.Agent
                 "# pass --force-config to replace that config with the one in this bundle.",
                 "# One product per host: the probe reports at the product root, so a second host with the",
                 "# same product's bundle would write into the same sensors.",
+                "# The package's release signature (#2117) is checked first: nothing is changed on this",
+                "# host before it is. " + AllowUnsignedVariable + "=1 skips the check, for a package built",
+                "# from source.",
                 "set -euo pipefail",
                 "",
                 "UNIT=hsm-linux-probe",
@@ -268,6 +291,29 @@ namespace HSMServer.Model.Agent
                 "if [ ! -f " + KeyName + " ] && [ ! -f \"$CONFIG_DIR/" + KeyName + "\" ]; then",
                 "  echo \"ERROR: " + KeyName + " not found next to this script and no key is installed yet.\" >&2",
                 "  exit 1",
+                "fi",
+                "",
+                "# The release signature (#2117): the package is not installed, and nothing is changed on",
+                "# this host, before its signature is checked against the key next to this script. Both",
+                "# come from where this bundle came from; a copy of keys/verify-release.sh and the key",
+                "# from the repository is what to trust.",
+                "if [ \"${" + AllowUnsignedVariable + ":-}\" = \"1\" ]; then",
+                "  echo \"WARNING: " + AllowUnsignedVariable + " is set: the release signature of ${packages[0]} is NOT checked.\" >&2",
+                "elif ! command -v openssl >/dev/null 2>&1; then",
+                "  echo \"ERROR: openssl is not installed, and it is what checks the release signature of ${packages[0]}.\" >&2",
+                "  echo \"       Install it (apt-get install -y openssl) and run this script again. Nothing was changed.\" >&2",
+                "  exit 1",
+                "elif [ ! -f \"${packages[0]}\".sig ] || [ ! -f " + ReleaseKeyFileName + " ]; then",
+                "  echo \"ERROR: this bundle carries no release signature of ${packages[0]}: its .sig and \" >&2",
+                "  echo \"       " + ReleaseKeyFileName + " are expected next to this script. Nothing is installed from it.\" >&2",
+                "  echo \"       For a package built from source, set " + AllowUnsignedVariable + "=1 and run this script again.\" >&2",
+                "  exit 1",
+                "elif ! openssl dgst -sha256 -verify " + ReleaseKeyFileName + " -signature \"${packages[0]}\".sig \"${packages[0]}\" >/dev/null 2>&1; then",
+                "  echo \"ERROR: ${packages[0]} carries no valid release signature for the key " + ReleaseKeyFileName + ": it is\" >&2",
+                "  echo \"       not what a release published, or it was changed since. Nothing is installed from this folder.\" >&2",
+                "  exit 1",
+                "else",
+                "  echo \"Release signature of ${packages[0]} is valid (key " + ReleaseKeyFileName + ").\"",
                 "fi",
                 "",
                 "install -d -m 0755 -o root -g root \"$CONFIG_DIR\"",
@@ -389,8 +435,10 @@ namespace HSMServer.Model.Agent
         /// unmodified .deb (under its release file name), the generated config, the key file, the
         /// optional CA certificate and both scripts (mode 0755). Fastest compression: the .deb, by far
         /// the largest entry, is already compressed.
+        /// With <paramref name="signature"/> (#2117), the release signature as it is staged, under
+        /// <c>&lt;package&gt;.sig</c>, and the release key install.sh checks it against.
         /// </summary>
-        public static byte[] BuildTarGz(string folderName, string packageFileName, byte[] package, LinuxProbeBundleOptions options)
+        public static byte[] BuildTarGz(string folderName, string packageFileName, byte[] package, LinuxProbeBundleOptions options, byte[] signature = null)
         {
             var modified = DateTimeOffset.UtcNow;
             var prefix = folderName + "/";
@@ -401,6 +449,13 @@ namespace HSMServer.Model.Agent
             {
                 AddEntry(tar, TarEntryType.Directory, prefix, null, ScriptMode, modified);
                 AddEntry(tar, TarEntryType.RegularFile, prefix + packageFileName, package, DataMode, modified);
+
+                if (signature is not null)
+                {
+                    AddEntry(tar, TarEntryType.RegularFile, prefix + packageFileName + ReleaseSignature.Extension, signature, DataMode, modified);
+                    AddEntry(tar, TarEntryType.RegularFile, prefix + ReleaseKeyFileName, Encoding.ASCII.GetBytes(ReleaseSignature.PublicKeyPem), DataMode, modified);
+                }
+
                 AddEntry(tar, TarEntryType.RegularFile, prefix + ConfigName, Encoding.UTF8.GetBytes(BuildConfigJson(options)), DataMode, modified);
                 AddEntry(tar, TarEntryType.RegularFile, prefix + KeyName, Encoding.ASCII.GetBytes(options.AccessKey + "\n"), KeyMode, modified);
 
