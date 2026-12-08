@@ -113,6 +113,17 @@ namespace hsm::agent::vector
     /// `HSM\logs-policy.json`: "O:<owner>D:P(A;;FA;;;<full>)...(A;;FR;;;<users>)".
     std::string PolicyFileSddl(const AclPrincipals& who);
 
+    /// A read root outside `HSM\logs` (`hsm-agent --allow-logs-folder`, #2118 part 7), as SDDL ACEs added to
+    /// the DACLs the folders already have (nothing else in them changes):
+    ///   the folder              (A;OICI;0x1200a9;;;<vector>)  Vector reads and traverses everything below,
+    ///                                                         files created later included
+    ///   each folder above it,   (A;;0x1200a9;;;<vector>)      read and execute of that folder alone: Vector
+    ///   up to the drive's root                                expands every `include` as a glob, which opens
+    ///   (not the root itself)                                 every folder on the way (as on `HSM\vector`)
+    /// The drive's root keeps its DACL: Windows gives Users, which the virtual account is one of, read of it.
+    std::string ReadRootAce(const std::string& vector);
+    std::string ReadRootParentAce(const std::string& vector);
+
     /// The SID of a service's virtual account, `NT SERVICE\<name>` (S-1-5-80-...), as `sc showsid`
     /// prints it. Empty on failure (Windows only: `RtlCreateServiceSid`).
     std::string ServiceSidString(const std::wstring& service_name);

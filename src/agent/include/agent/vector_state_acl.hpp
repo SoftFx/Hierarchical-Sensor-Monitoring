@@ -93,6 +93,23 @@ namespace hsm::agent::vector
     bool WritePolicyFile(const std::filesystem::path& path, const std::string& content, const StateHardening& how,
                          std::string& error);
 
+    /// `HSM\logs-policy.json` replaced with `content` (`hsm-agent --allow-logs-folder`, #2118 part 7): written
+    /// beside it with its security (`PolicyFileSddl`), then moved over it. An existing file is checked as by
+    /// `WritePolicyFile` (no reparse point, folder, second name or untrusted owner); a missing one is created.
+    bool ReplacePolicyFile(const std::filesystem::path& path, const std::string& content, const StateHardening& how,
+                           std::string& error);
+
+    /// Vector's read of a read root outside `HSM\logs` (`hsm-agent --allow-logs-folder`, #2118 part 7; the ACEs
+    /// are vector_acl.hpp's `ReadRootAce` and `ReadRootParentAce`), added to what each folder's DACL already
+    /// holds: on `folder` inheritable, set by name so that what is already below gets it too; on each folder
+    /// above it, up to the drive's root or `stop_at` (neither of them changed; the unit tests pass a scratch
+    /// folder), that folder alone, through its handle. A folder that already has the ACE is left as it is, and
+    /// `log` says so. Every folder of the way is checked first: a missing one, a file or a reparse point
+    /// (junction, symbolic link, mount point) changes nothing. Vector's SID: `how.vector_sid`, else the one of
+    /// `NT SERVICE\<how.vector_service>`.
+    bool GrantVectorRead(const std::filesystem::path& folder, const std::filesystem::path& stop_at, const StateHardening& how,
+                         std::vector<std::string>& log, std::string& error);
+
     /// What `--install` does under `%ProgramData%\HSM` before HsmVector is registered or updated:
     /// `HardenVectorState(state_dir)` with the grants of `NT SERVICE\<service>`, `HSM\logs` and the
     /// policy file (`WindowsPolicyExample` of the folder above `HSM`, when there is none).

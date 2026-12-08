@@ -10,6 +10,7 @@
 //   - a whole run in-process: preparation, open, fetch, handover, passes, readings, posts;
 //   - disabled: nothing is made; an error of the library is reported, never thrown.
 
+#include "agent/allow_logs_folder.hpp"
 #include "agent/product_logs.hpp"
 
 #include "http_capture_server.hpp"
@@ -36,6 +37,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+#include <aclapi.h>
+#include <sddl.h>
 
 namespace
 {
@@ -877,6 +881,100 @@ namespace
               "an unknown reading type is refused");
     }
 
+    // A SID of this process's token (its user, or the owner it gives new objects), as bytes.
+    std::vector<BYTE> TokenSid(TOKEN_INFORMATION_CLASS what)
+    {
+        HANDLE token = nullptr;
+        std::vector<BYTE> sid;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+            return sid;
+        DWORD size = 0;
+        GetTokenInformation(token, what, nullptr, 0, &size);
+        std::vector<BYTE> buffer(size);
+        if (GetTokenInformation(token, what, buffer.data(), size, &size))
+        {
+            const PSID found = reinterpret_cast<TOKEN_OWNER*>(buffer.data())->Owner;
+            sid.resize(GetLengthSid(found));
+            CopySid(static_cast<DWORD>(sid.size()), sid.data(), found);
+        }
+        CloseHandle(token);
+        return sid;
+    }
+
+    // `hsm-agent --allow-logs-folder` (#2118 part 7) as a whole, unelevated: this account stands in for
+    // Administrators (it owns the scratch folders and the policy file), a made-up service SID for HsmVector.
+    // The policy is edited by the real library; Vector's ACE lands on the folder; again, nothing changes;
+    // a relative or missing folder changes nothing.
+    void AllowLogsFolderEditsThePolicyAndGrantsVector()
+    {
+        const fs::path base = Scratch("allow");
+        const fs::path program_data = base / "ProgramData";
+        const fs::path policy = program_data / "HSM" / "logs-policy.json";
+        fs::create_directories(policy.parent_path());
+        WriteFile(policy, "{\n  \"sinkHosts\": [\"logs.example.com\"],\n  \"eventLogChannels\": [\"Application\"]\n}\n");
+        const fs::path folder = base / "Apps" / "Billing" / "logs";
+        fs::create_directories(folder);
+        WriteFile(folder / "app.log", "a line\n");
+
+        std::vector<BYTE> owner = TokenSid(TokenOwner);
+        BYTE system[SECURITY_MAX_SID_SIZE]{};
+        DWORD size = sizeof(system);
+        CreateWellKnownSid(WinLocalSystemSid, nullptr, system, &size);
+        const std::string vector_text = "S-1-5-80-718432771-3830210171-1472546434-2503050517-3538208896"; // HsmVectorSmoke
+        PSID vector = nullptr;
+        Check(!owner.empty() && ConvertStringSidToSidA(vector_text.c_str(), &vector), "setup: the SIDs");
+        hsm::agent::vector::AllowLogsFolderOptions options;
+        options.program_data = program_data;
+        options.stop_at = base;
+        options.how.owner_sid = owner.data();
+        options.how.granted_sids = { system, owner.data() };
+        options.how.vector_sid = vector;
+
+        std::vector<std::string> out;
+        std::string error;
+        const bool ok = hsm::agent::vector::AllowLogsFolder(folder.wstring(), options, out, error);
+        Check(ok, "allowed: ", error);
+        const json written = json::parse(ReadFile(policy), nullptr, false);
+        Check(written.is_object() && written["readRoots"] == json::array({ (program_data / "HSM" / "logs").u8string(), folder.u8string() }),
+              "readRoots: ", ReadFile(policy));
+        Check(written["sinkHosts"] == json::array({ "logs.example.com" }) && written["eventLogChannels"] == json::array({ "Application" }),
+              "the other keys kept: ", ReadFile(policy));
+        Check(!out.empty() && out.back().find("added '" + folder.u8string() + "'") != std::string::npos, "says so: ",
+              out.empty() ? std::string() : out.back());
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        LPSTR text = nullptr;
+        std::string folder_sddl;
+        if (GetNamedSecurityInfoW(folder.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, nullptr,
+                                  &sd) == ERROR_SUCCESS &&
+            ConvertSecurityDescriptorToStringSecurityDescriptorA(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &text, nullptr))
+        {
+            folder_sddl = text;
+            LocalFree(text);
+        }
+        if (sd != nullptr)
+            LocalFree(sd);
+        Check(folder_sddl.find("(A;OICI;0x1200a9;;;" + vector_text + ")") != std::string::npos, "Vector reads the folder: ",
+              folder_sddl);
+
+        const std::string before = ReadFile(policy);
+        out.clear();
+        Check(hsm::agent::vector::AllowLogsFolder((folder / "api").wstring(), options, out, error), "a folder below it: ", error);
+        Check(!out.empty() && out[0].find("already allowed") != std::string::npos && ReadFile(policy) == before,
+              "already allowed, nothing written");
+        for (const auto& [typed, why] : { std::pair<std::wstring, std::string>{ L"logs", "not an absolute folder" },
+                                          { (base / "Apps" / "Missing").wstring(), "does not exist" },
+                                          { (program_data / "HSM Agent").wstring(), "agent's own folder" } })
+        {
+            error.clear();
+            Check(!hsm::agent::vector::AllowLogsFolder(typed, options, out, error) && error.find(why) != std::string::npos,
+                  why + ": ", error);
+            Check(ReadFile(policy) == before, why + ": the policy is unchanged");
+        }
+        LocalFree(vector);
+        std::error_code ec;
+        fs::remove_all(base, ec);
+    }
+
     using TestFn = void (*)();
     const std::map<std::string, TestFn>& Tests()
     {
@@ -898,6 +996,7 @@ namespace
             { "product_logs_worker_prepares_only_while_vector_is_stopped", WorkerPreparesOnlyWhileVectorIsStopped },
             { "product_logs_disabled_runs_nothing", DisabledRunsNothing },
             { "product_logs_library_error_is_reported_not_thrown", LibraryErrorIsReportedNotThrown },
+            { "product_logs_allow_folder_edits_the_policy_and_grants_vector", AllowLogsFolderEditsThePolicyAndGrantsVector },
         };
         return tests;
     }
