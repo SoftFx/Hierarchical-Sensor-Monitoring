@@ -423,6 +423,31 @@ try {
     Confirm-That 'with -Force the file is replaced: exit 0' ($run.Code -eq 0) "exit $($run.Code): $($run.Out)"
     Confirm-SavedFile $file "Authorization: Bearer $goodToken`n"
 
+    # A hard link of the same name: the file is replaced, and what the link led to is not written
+    # through. (Confirm-SavedFile would see the other name as left next to it.)
+    [IO.File]::WriteAllText($file, 'the old token')
+    $otherName = Join-Path (Split-Path -Parent $file) 'other-name.header'
+    $null = New-Item -ItemType HardLink -Path $otherName -Target $file
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn', '-Force') $goodToken
+    Confirm-That 'a hard link of the same name, with -Force: exit 0, and the name holds the new file' ($run.Code -eq 0 -and [IO.File]::ReadAllText($file) -eq "Authorization: Bearer $goodToken`n") "exit $($run.Code): $($run.Out); it is [$([IO.File]::ReadAllText($file))]"
+    Confirm-That 'what the link led to is not written through: the other name still holds the old file' ([IO.File]::ReadAllText($otherName) -eq 'the old token') "it is [$([IO.File]::ReadAllText($otherName))]"
+    Confirm-That 'the new file is private, as every file of the helper is' ((Get-AccessOf $file) -eq $expectedAccess) "access is $(Get-AccessOf $file)"
+    Remove-Item -LiteralPath $otherName -Force
+
+    # What is there is moved aside first, and comes back when the new file cannot go in its place.
+    # A file that is open in another program cannot be moved: with -Force the run ends with exit
+    # 5, the file is as it was, and nothing is left next to it.
+    [IO.File]::WriteAllText($file, 'the file of somebody else')
+    $held = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn', '-Force') $goodToken
+    } finally {
+        $held.Dispose()
+    }
+    Confirm-That 'a file open in another program, with -Force: exit 5, and it is still the other one' ($run.Code -eq 5 -and $run.Out -like "*$file cannot be saved*" -and [IO.File]::ReadAllText($file) -eq 'the file of somebody else') "exit $($run.Code): $($run.Out); it is [$([IO.File]::ReadAllText($file))]"
+    $others = @(Get-ChildItem -LiteralPath (Split-Path -Parent $file) -Force | Where-Object { $_.FullName -ne $file })
+    Confirm-That 'nothing is left next to it' ($others.Count -eq 0) "there are: $(($others | ForEach-Object { $_.Name }) -join ', ')"
+
     # --- A bot token ----------------------------------------------------------------------------------------------
 
     Write-Host "`nA bot token"

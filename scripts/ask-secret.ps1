@@ -315,15 +315,30 @@ function New-PrivateFile([string] $Path) {
 
 function Save-PrivateFile([string] $Path, [string] $Content) {
     # The file is made private while still empty, and takes its content only then. It is moved
-    # into place at the end: a link of the same name is replaced, never written through.
-    $temporary = Join-Path (Split-Path -Parent $Path) ('.' + (Split-Path -Leaf $Path) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    # into place at the end: a link of the same name is replaced, never written through. What is
+    # there is moved aside first, and back when the new file cannot go in its place: it is not
+    # deleted before the new one is there. Not [IO.File]::Replace: it gives the new file the
+    # access rules of the old one, and without a file to keep that one in, one of its failures
+    # leaves neither in place.
+    $folder = Split-Path -Parent $Path
+    $aside = Join-Path $folder ('.' + (Split-Path -Leaf $Path) + '.' + [guid]::NewGuid().ToString('N') + '.old')
+    $temporary = Join-Path $folder ('.' + (Split-Path -Leaf $Path) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $inPlace = $false
     try {
         New-PrivateFile $temporary
         [IO.File]::WriteAllText($temporary, $Content, [Text.UTF8Encoding]::new($false))
         if (Test-IsThere $Path) {
-            Remove-Item -LiteralPath $Path -Force
+            [IO.File]::Move($Path, $aside)
+            try {
+                [IO.File]::Move($temporary, $Path)
+            } catch {
+                [IO.File]::Move($aside, $Path)
+                throw
+            }
+        } else {
+            [IO.File]::Move($temporary, $Path)
         }
-        [IO.File]::Move($temporary, $Path)
+        $inPlace = $true
         if (-not (Assert-IsPrivate $Path $false)) {
             Remove-Item -LiteralPath $Path -Force
             throw 'The file did not stay private.'
@@ -333,6 +348,20 @@ function Save-PrivateFile([string] $Path, [string] $Content) {
     } finally {
         if (Test-IsThere $temporary) {
             Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+        }
+        if ($inPlace -and (Test-IsThere $aside)) {
+            if (Test-IsThere $Path) {
+                # The new file is there and stays: what was there is replaced, and the copy of it
+                # set aside is kept for nobody, for it holds the token that was there before.
+                Remove-Item -LiteralPath $aside -Force -ErrorAction SilentlyContinue
+            } else {
+                # The new file did not stay, and its place is empty: what was there comes back.
+                try {
+                    [IO.File]::Move($aside, $Path)
+                } catch {
+                    # It stays aside then, the only copy of what was there.
+                }
+            }
         }
     }
 }
