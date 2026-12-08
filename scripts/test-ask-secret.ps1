@@ -356,6 +356,28 @@ try {
     Confirm-That 'a proxy in the environment: exit 0, and the token reached this machine alone' ($run.Code -eq 0 -and $requests.Count -eq 1 -and $requests[0] -eq "GET /api/v1/products [Bearer $goodToken]") "exit $($run.Code): $($run.Out); the requests are: $($requests -join '; ')"
     Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
 
+    # Started through a shell that began in PowerShell 7, PSModulePath names the modules of
+    # PowerShell 7 first: Windows PowerShell would load those, and Get-Acl and Set-Acl would fail
+    # on what is saved.
+    $modulesOf7 = $null
+    $pwshOf7 = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ($pwshOf7) {
+        $of7 = @(& $pwshOf7.Source -NoProfile -Command 'Write-Output "$PSHOME\Modules"' | Select-Object -First 1)
+        if ($of7.Count -eq 1 -and (Test-IsThere $of7[0])) {
+            $modulesOf7 = $of7[0]
+        }
+    }
+    if ($modulesOf7) {
+        Clear-Requests
+        $from7 = @{ PSModulePath = "$modulesOf7;$env:PSModulePath" }
+        $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') $goodToken $from7
+        Confirm-That 'PSModulePath with the modules of PowerShell 7 in front, as a shell that began there leaves it: exit 0, and the token was sent' ($run.Code -eq 0 -and (Get-Requests).Count -eq 1) "exit $($run.Code): $($run.Out)"
+        Confirm-SavedFile $file "Authorization: Bearer $goodToken`n"
+    } else {
+        Write-Host '  ..    PowerShell 7 is not installed here: its modules are not put in front of PSModulePath' -ForegroundColor Yellow
+    }
+    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+
     Clear-Requests
     $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') " `t "
     Confirm-That 'spaces alone are nothing entered, as in ask-secret.sh: exit 2, and nothing was sent' ($run.Code -eq 2 -and $run.Out -like '*Nothing was entered.*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"

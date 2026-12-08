@@ -122,6 +122,18 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+    # Started through a shell that began in PowerShell 7, PSModulePath names the modules of
+    # PowerShell 7: Windows PowerShell would load those, and Get-Acl and Set-Acl would fail on
+    # the file that is saved. What Windows PowerShell starts with by itself is set here, before
+    # any cmdlet of a module is called.
+    $modulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+    if (-not $modulePath) {
+        $modulePath = "$env:ProgramFiles\WindowsPowerShell\Modules;$env:SystemRoot\system32\WindowsPowerShell\v1.0\Modules"
+    }
+    $env:PSModulePath = (@($modulePath, [Environment]::GetEnvironmentVariable('PSModulePath', 'User')) | Where-Object { $_ }) -join ';'
+}
+
 if ($Help) {
     Get-Help -Full $PSCommandPath | Out-Host
     exit 0
