@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Text.RegularExpressions;
 using HSMServer.Helpers;
 using Xunit;
 
@@ -96,6 +97,32 @@ namespace HSMServer.Core.Tests.ConverterTests
             const string plain = "plain text, 100% &amp; & more \U0001F525";
 
             Assert.Equal(plain, MarkdownHelper.ToHtml(plain).ToString());
+        }
+
+        // #1994: the HtmlSanitizer upgrade moved AngleSharp from 0.17.1 to
+        // 1.x, where GHSA-pgww-w46g-26qg is fixed (mXSS through the
+        // annotation-xml integration point). Through either path, the
+        // <markdown> whitelist or the tag stripping around it, such a vector
+        // may leave text, never a tag outside the whitelist, a handler or a
+        // scripting URL.
+        [Theory]
+        [InlineData("<math><annotation-xml encoding=\"text/html\"><img src=x onerror=alert(1)></annotation-xml>")]
+        [InlineData("<svg></p><style><a id=\"</style><img src=1 onerror=alert(1)>\">")]
+        [InlineData("<svg><p><style><g title=\"</style><img src=x onerror=alert(1)>\">")]
+        [InlineData("<markdown><svg></p><style><a id=\"</style><img src=1 onerror=alert(1)>\"></markdown>")]
+        [InlineData("<markdown><a href=\"javascript:alert(1)\">x</a></markdown>")]
+        [InlineData("<markdown>[x](javascript:alert(1))</markdown>")]
+        [InlineData("<markdown><b onclick=alert(1)>x</b></markdown>")]
+        public void ToHtml_ActiveContent_IsNotRendered(string input)
+        {
+            var html = MarkdownHelper.ToHtml(input).ToString();
+
+            foreach (Match tag in Regex.Matches(html, "<[^>]*>?"))
+            {
+                Assert.True(Regex.IsMatch(tag.Value, @"^</?(b|strong|i|em|a|markdown|br)(\s[^>]*)?>$"), tag.Value);
+                Assert.DoesNotMatch(@"\son\w+\s*=", tag.Value);
+                Assert.DoesNotMatch(@"href\s*=\s*""\s*(?i:(javascript|vbscript|data)\s*):", tag.Value);
+            }
         }
     }
 }
