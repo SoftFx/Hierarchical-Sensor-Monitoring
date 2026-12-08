@@ -172,8 +172,9 @@ namespace HSMServer.Core.ProductLogs
 
 
     /// <summary>
-    /// A parsing of a product type (#2118): a name, the pattern a record starts with (kept for multi-line records, part 3;
-    /// not rendered yet) and VRL, which runs where the generated parse stage is on the lines of the kinds that choose it.
+    /// A parsing of a product type (#2118): a name, the pattern a record starts with (part 3: the <c>startPattern</c> of the
+    /// sources of the kinds that choose it, which the agents render as Vector's multiline, so a stack trace is one record)
+    /// and VRL, which runs where the generated parse stage is on the lines of the kinds that choose it.
     /// </summary>
     public sealed record LogParsing
     {
