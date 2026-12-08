@@ -27,6 +27,10 @@ namespace HSMServer.Controllers
     /// (version manifest, no authentication) and <c>GET /api/agent/exe</c> (binary download,
     /// Key-header auth). An administrator runs <c>hsm-agent.exe --update</c> on the machine; the
     /// server only serves the binary and never pushes an update to an agent.
+    ///
+    /// The release signature (#2117, ADR-0028) is handed on with the binary and decides nothing here:
+    /// the manifest names the staged <c>hsm-agent.exe.sig</c> and the bundle carries it, and the agent
+    /// and the install script are what check it.
     /// </summary>
     [Authorize]
     [Route("api/[controller]")]
@@ -79,12 +83,16 @@ namespace HSMServer.Controllers
                 return StatusCode(StatusCodes.Status503ServiceUnavailable, AgentInstallerBundle.NotStagedMessage);
             }
 
+            // #2117: the signature staged next to the exe, when there is one. Without it the bundle is
+            // built all the same and says so, and its install script installs nothing from it.
+            var signature = ReleaseSignature.ReadSignature(exePath);
+
             var (address, port) = AgentConnectionResolver.Resolve(
                 _config.Agent.ExternalConnectionUrl, AgentConnectionResolver.FallbackPortFromHost(Request.Host.Port, _config.Kestrel.Port), Request.Scheme, Request.Host.Host);
             // README.txt (#1559) points at the Downloads page this admin can reach, preselecting this product.
             var downloadsPageUrl = Url.Action(ViewConstants.IndexAction, ViewConstants.DownloadsController, new { productId }, Request.Scheme);
             var options = new AgentBundleOptions(address, port, key.Id.ToString(), _config.Agent.AllowUntrustedCertificate, _config.Agent.EnableTopCpuProcesses, downloadsPageUrl);
-            var zip = AgentInstallerBundle.BuildZip(exeBytes, options);
+            var zip = AgentInstallerBundle.BuildZip(exeBytes, options, signature);
 
             _logger.Info($"{CurrentUser?.Name} downloaded the HSM Agent bundle for product '{product.DisplayName}' ({productId}).");
 
@@ -163,9 +171,13 @@ namespace HSMServer.Controllers
                 return StatusCode(StatusCodes.Status503ServiceUnavailable, LinuxProbeInstallerBundle.NotStagedMessage);
             }
 
+            // #2117: the signature staged next to the package, when there is one. install.sh installs
+            // nothing without it.
+            var signature = ReleaseSignature.ReadSignature(Path.Combine(stagingDir, packageName));
+
             var bundle = LinuxProbeInstallerBundle.BuildTarGz(
                 LinuxProbeInstallerBundle.BundleFolderName(product.DisplayName), packageName, package,
-                new LinuxProbeBundleOptions(address, port, key.Id.ToString(), serverCa, _config.Agent.EnableTopCpuProcesses));
+                new LinuxProbeBundleOptions(address, port, key.Id.ToString(), serverCa, _config.Agent.EnableTopCpuProcesses), signature);
 
             _logger.Info($"{CurrentUser?.Name} downloaded the HSM Linux probe bundle for product '{product.DisplayName}' ({productId}).");
 
@@ -178,6 +190,9 @@ namespace HSMServer.Controllers
         /// <c>hsm-agent.exe --check-update</c> and <c>--update</c> (#2026). No authentication — version
         /// info is not sensitive, and the binary itself asks for a key. Returns 503 when no exe is
         /// staged.
+        /// <c>signature</c> (#2117) is the staged <c>hsm-agent.exe.sig</c> as base64, or null when none
+        /// is staged: handed on as it is, for the agent to check. A server that stages none has nothing
+        /// installed from it by an agent of 0.6.8 or later.
         /// </summary>
         [HttpGet("version")]
         [AllowAnonymous]
@@ -200,11 +215,13 @@ namespace HSMServer.Controllers
             }
 
             var version = ReadStagedVersion(_environment.WebRootPath);
+            var signature = ReleaseSignature.ReadSignature(exePath);
 
             return Ok(new
             {
                 version,
                 sha256,
+                signature = signature is null ? null : Convert.ToBase64String(signature),
             });
         }
 

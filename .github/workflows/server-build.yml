@@ -62,8 +62,9 @@ jobs:
           if-no-files-found: ignore
 
       # HSM Agent (#1167/#1298): the served exe is a *released* artifact, not something this lane
-      # compiles. Download the release pinned in agent-release.txt, verify its checksum, and stage it
-      # into wwwroot (included by the dotnet publish below). Bumping the shipped agent = push an
+      # compiles. Download the release pinned in agent-release.txt, verify its checksum and its
+      # release signature (#2117), and stage it into wwwroot (included by the dotnet publish below).
+      # Bumping the shipped agent = push an
       # agent-v* tag (agent-release.yml publishes it) + a one-line pin bump here. version.txt is
       # derived from the pin: both GET /api/agent/version and the data-path update directive
       # (SensorsController) read it, and the release lane guarantees tag == compiled-in version, so
@@ -78,8 +79,11 @@ jobs:
           echo "pinned agent release: agent-v$pin"
           dir=src/server/HSMServer/wwwroot/agent
           mkdir -p "$dir"
+          # #2117: the release signature comes along and is checked with the repository's key before
+          # anything serves it — a release without a valid one stages nothing. Its .sig stays staged:
+          # GET /api/agent/version names it, and the bundle carries it.
           gh release download "agent-v$pin" --repo "$GITHUB_REPOSITORY" \
-            -p hsm-agent.exe -p hsm-agent.exe.sha256 -D "$dir" --clobber
+            -p hsm-agent.exe -p hsm-agent.exe.sha256 -p hsm-agent.exe.sig -D "$dir" --clobber
           expected=$(cut -d' ' -f1 "$dir/hsm-agent.exe.sha256")
           actual=$(sha256sum "$dir/hsm-agent.exe" | cut -d' ' -f1)
           if [ "$expected" != "$actual" ]; then
@@ -87,6 +91,7 @@ jobs:
             exit 1
           fi
           rm "$dir/hsm-agent.exe.sha256"
+          bash keys/verify-release.sh "$dir/hsm-agent.exe" "$dir/hsm-agent.exe.sig"
           printf '%s' "$pin" > "$dir/version.txt"
           echo "staged agent $pin (sha256 $actual)"
           ls -l "$dir"
@@ -110,7 +115,9 @@ jobs:
         shell: pwsh
         run: |
           $dir = Join-Path "${{ env.OUTPUT_FOLDER }}" "wwwroot/agent"
-          foreach ($name in @("hsm-agent.exe", "version.txt")) {
+          # hsm-agent.exe.sig (#2117): without it the bundle's install script installs nothing, and
+          # an agent of 0.6.8 or later installs nothing through --update.
+          foreach ($name in @("hsm-agent.exe", "hsm-agent.exe.sig", "version.txt")) {
             $path = Join-Path $dir $name
             if (-not (Test-Path $path)) { throw "publish output is missing wwwroot/agent/$name" }
             if ((Get-Item $path).Length -eq 0) { throw "publish output has an empty wwwroot/agent/$name" }
@@ -129,6 +136,10 @@ jobs:
           $debs = @(Get-ChildItem -Path $dir -Filter "hsm-linux-probe_*.deb" -File -ErrorAction SilentlyContinue)
           if ($debs.Count -ne 1) { throw "publish output must contain exactly one wwwroot/probe/hsm-linux-probe_*.deb for probe-v$pin, found $($debs.Count)" }
           if ($debs[0].Length -eq 0) { throw "publish output has an empty wwwroot/probe/$($debs[0].Name)" }
+          # Its release signature (#2117): without it the bundle's install.sh installs nothing.
+          $signature = "$($debs[0].FullName).sig"
+          if (-not (Test-Path $signature)) { throw "publish output is missing wwwroot/probe/$($debs[0].Name).sig" }
+          if ((Get-Item $signature).Length -eq 0) { throw "publish output has an empty wwwroot/probe/$($debs[0].Name).sig" }
           Write-Host "staged Linux probe: $($debs[0].Name) ($($debs[0].Length) bytes)"
 
       - id: save-version
@@ -276,8 +287,11 @@ jobs:
           echo "pinned agent release: agent-v$pin"
           dir=src/server/HSMServer/wwwroot/agent
           mkdir -p "$dir"
+          # #2117: the release signature comes along and is checked with the repository's key before
+          # anything serves it — a release without a valid one stages nothing. Its .sig stays staged:
+          # GET /api/agent/version names it, and the bundle carries it.
           gh release download "agent-v$pin" --repo "$GITHUB_REPOSITORY" \
-            -p hsm-agent.exe -p hsm-agent.exe.sha256 -D "$dir" --clobber
+            -p hsm-agent.exe -p hsm-agent.exe.sha256 -p hsm-agent.exe.sig -D "$dir" --clobber
           expected=$(cut -d' ' -f1 "$dir/hsm-agent.exe.sha256")
           actual=$(sha256sum "$dir/hsm-agent.exe" | cut -d' ' -f1)
           if [ "$expected" != "$actual" ]; then
@@ -285,6 +299,7 @@ jobs:
             exit 1
           fi
           rm "$dir/hsm-agent.exe.sha256"
+          bash keys/verify-release.sh "$dir/hsm-agent.exe" "$dir/hsm-agent.exe.sig"
           printf '%s' "$pin" > "$dir/version.txt"
           echo "staged agent $pin (sha256 $actual)"
           ls -l "$dir"
@@ -349,7 +364,7 @@ jobs:
           app="${app:-/app}"
           echo "image app dir: $app"
           docker run --rm --entrypoint /bin/sh "$img" -c \
-            "ls -l '$app/wwwroot/agent' && test -s '$app/wwwroot/agent/hsm-agent.exe' && test -s '$app/wwwroot/agent/version.txt'"
+            "ls -l '$app/wwwroot/agent' && test -s '$app/wwwroot/agent/hsm-agent.exe' && test -s '$app/wwwroot/agent/hsm-agent.exe.sig' && test -s '$app/wwwroot/agent/version.txt'"
 
       # Linux probe guard (#1424), active only once probe-release.txt names a version.
       - name: Verify Linux probe package inside the image
@@ -366,7 +381,7 @@ jobs:
           app="$(docker inspect --format '{{.Config.WorkingDir}}' "$img")"
           app="${app:-/app}"
           docker run --rm --entrypoint /bin/sh "$img" -c \
-            "ls -l '$app/wwwroot/probe' && set -- '$app'/wwwroot/probe/hsm-linux-probe_*.deb && test \$# -eq 1 && test -s \"\$1\""
+            "ls -l '$app/wwwroot/probe' && set -- '$app'/wwwroot/probe/hsm-linux-probe_*.deb && test \$# -eq 1 && test -s \"\$1\" && test -s \"\$1.sig\""
 
       - name: Push VERSION image to remote Docker
         run: docker push "${{ env.DockerMainName }}:${{ needs.build.outputs.VERSION }}"

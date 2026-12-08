@@ -21,14 +21,33 @@ namespace HSMServer.Model.Agent
     /// install/uninstall scripts + a README.txt (#1559). The exe is NEVER modified — all per-product data lives in
     /// <c>config.json</c> (Authenticode invariant). Install is 100% native C++ (the exe self-installs);
     /// no .NET/MSI on the client. Pure + side-effect-free so it is unit-tested without a web host.
+    /// The release signature (#2117, ADR-0028) travels with the exe: <c>hsm-agent.exe.sig</c> as it is
+    /// staged, the verifier and the release key, and an install script that runs the exe only after it
+    /// checked the signature. The script, the verifier and the key come from the server like the rest
+    /// of the archive, so they stand between a replaced exe and an untouched server; against a server
+    /// taken over stands the operator's check with the repository's copy, which the README asks for.
     /// </summary>
     public static class AgentInstallerBundle
     {
         public const string ExeName = "hsm-agent.exe";
+        public const string SignatureName = ExeName + ReleaseSignature.Extension;
         public const string ConfigName = "config.json";
         public const string InstallScript = "install-hsmagent-service.cmd";
         public const string UninstallScript = "uninstall-hsmagent-service.cmd";
         public const string ReadmeName = "README.txt";
+
+        /// <summary>
+        /// What the install script checks the signature with: <c>keys/verify-release.ps1</c> and the
+        /// release key, both written into the zip under these names.
+        /// </summary>
+        public const string VerifyScriptName = "verify-release.ps1";
+        public const string ReleaseKeyFileName = ReleaseSignature.ReleaseKeyFileName;
+
+        /// <summary>
+        /// Set to 1, the install script installs without checking the signature: for an exe built from
+        /// source, which no release lane signed. The script says that it skips the check.
+        /// </summary>
+        public const string AllowUnsignedVariable = "HSM_AGENT_ALLOW_UNSIGNED";
 
         /// <summary>Directory under wwwroot the server build stages the pinned agent exe + version.txt into.</summary>
         public const string StagingFolder = "agent";
@@ -83,10 +102,16 @@ namespace HSMServer.Model.Agent
         };
 
         /// <summary>
-        /// Installer script: stops any running service, copies the exe, restricts the data dir to
-        /// SYSTEM + Administrators (#1279, before the key-bearing config lands in it), copies config on
-        /// first install only (never overwrites a user-customised config), registers and starts the service.
-        /// Requires Administrator (prints an error and pauses if not elevated).
+        /// Installer script: checks the release signature of the exe (#2117), stops any running service,
+        /// copies the exe, restricts the data dir to SYSTEM + Administrators (#1279, before the
+        /// key-bearing config lands in it), copies config on first install only (never overwrites a
+        /// user-customised config), registers and starts the service. Requires Administrator (prints an
+        /// error and pauses if not elevated).
+        /// A refusal leaves nothing changed and ends with exit code 1. Each refusal goes through a
+        /// label to an `exit /b 1` of its own: `exit /b` inside a parenthesized block that has more
+        /// lines after it does not hand its code to the caller, and an orchestrator reads the code.
+        /// The verifier's exit code is read as any code but 0, not with `if errorlevel 1`: a verifier
+        /// that crashed ends with a negative code, which that form lets through.
         /// </summary>
         public static string BuildInstallScript()
         {
@@ -100,6 +125,8 @@ namespace HSMServer.Model.Agent
                 "::   install-hsmagent-service.cmd  <- this file",
                 "::   uninstall-hsmagent-service.cmd",
                 "::   hsm-agent.exe                 <- built by cmake, gitignored",
+                "::   hsm-agent.exe.sig             <- its release signature (#2117)",
+                "::   verify-release.ps1, " + ReleaseKeyFileName + "  <- what checks the signature",
                 "::   config.json                   <- edit before first install if needed",
                 "",
                 "net session >nul 2>&1",
@@ -114,6 +141,19 @@ namespace HSMServer.Model.Agent
                 "  echo Build the project first ^(cmake --build^) — it copies the exe here automatically.",
                 "  pause & exit /b 1",
                 ")",
+                "",
+                ":: The release signature (#2117): " + ExeName + " is not run before its signature is checked",
+                ":: against the key next to this script. Nothing is installed without a valid one.",
+                ":: " + AllowUnsignedVariable + "=1 skips the check, for an exe built from source.",
+                "if \"%" + AllowUnsignedVariable + "%\"==\"1\" (",
+                "  echo WARNING: " + AllowUnsignedVariable + " is set: the release signature of " + ExeName + " is NOT checked.",
+                "  goto signature_ok",
+                ")",
+                "if not exist \"%~dp0" + SignatureName + "\" goto no_signature",
+                ":: Any exit code but 0 refuses: a verifier that crashed ends with a negative one, which \"if errorlevel 1\" lets through.",
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%~dp0" + VerifyScriptName + "\" -File \"%~dp0" + ExeName + "\" -Signature \"%~dp0" + SignatureName + "\" -PublicKeyPem \"%~dp0" + ReleaseKeyFileName + "\"",
+                "if not \"%errorlevel%\"==\"0\" goto bad_signature",
+                ":signature_ok",
                 "",
                 "set \"INSTALL_DIR=%ProgramFiles%\\HSM Agent\"",
                 "set \"DATA_DIR=%ProgramData%\\HSM Agent\"",
@@ -180,7 +220,21 @@ namespace HSMServer.Model.Agent
                 ")",
                 "echo HSM Agent installed and started.",
                 "pause",
-                "endlocal");
+                "endlocal",
+                "exit /b 0",
+                "",
+                ":no_signature",
+                "echo ERROR: " + SignatureName + " is missing next to this script. This archive carries no",
+                "echo release signature, and nothing is installed from it.",
+                "echo For an exe built from source, set " + AllowUnsignedVariable + "=1 and run this script again.",
+                "pause",
+                "exit /b 1",
+                "",
+                ":bad_signature",
+                "echo ERROR: " + ExeName + " carries no valid release signature ^(see above^): it is not what a",
+                "echo release published, or it was changed since. Install nothing from this folder.",
+                "pause",
+                "exit /b 1");
         }
 
         /// <summary>Uninstaller script: deregisters the service and removes the installed exe. Requires Administrator.</summary>
@@ -207,9 +261,11 @@ namespace HSMServer.Model.Agent
         /// the config and logs live, the service name, the admin-only data dir (#1279), how to update, and
         /// that the exe is the same for every product. Plain ASCII with CRLF so Notepad on any Windows
         /// shows it as written. <paramref name="downloadsPageUrl"/> (optional) is quoted as the place to
-        /// get fresh bundles.
+        /// get fresh bundles. <paramref name="signed"/> says whether the archive carries the release
+        /// signature of the exe (#2117): what the install script then checks, and where the copy to trust
+        /// it against comes from — or, without one, why the script installs nothing.
         /// </summary>
-        public static string BuildReadme(string downloadsPageUrl = null)
+        public static string BuildReadme(string downloadsPageUrl = null, bool signed = true)
         {
             var lines = new List<string>
             {
@@ -229,12 +285,28 @@ namespace HSMServer.Model.Agent
                 InstallScript + "    Installs (or reinstalls) and starts the service.",
                 UninstallScript + "  Stops and removes the service.",
                 ReadmeName + "                      This file.",
+            };
+
+            if (signed)
+            {
+                lines.AddRange(new[]
+                {
+                    SignatureName + "          The release signature of " + ExeName + ": what " + InstallScript,
+                    "                                checks before the agent is run once.",
+                    VerifyScriptName + "        Checks the signature. Windows PowerShell 5.1, nothing else needed.",
+                    ReleaseKeyFileName + "       The release key: the public half of the key a release is signed with.",
+                });
+            }
+
+            lines.AddRange(new[]
+            {
                 "",
                 "Install",
                 "-------",
                 "1. Extract the whole archive into one folder.",
                 "2. Right-click " + InstallScript + " and choose \"Run as administrator\".",
-                "   The script copies " + ExeName + " to %ProgramFiles%\\HSM Agent, copies " + ConfigName + " to",
+                "   The script checks the release signature of " + ExeName + " (see below), copies " + ExeName + " to",
+                "   %ProgramFiles%\\HSM Agent, copies " + ConfigName + " to",
                 "   %ProgramData%\\HSM Agent (only when no config is there yet), registers the Windows",
                 "   service HSMAgent (automatic start) and starts it.",
                 "3. The computer then appears in this product's tree on the HSM server.",
@@ -263,6 +335,12 @@ namespace HSMServer.Model.Agent
                 "(stop the service first; Ctrl-C to quit):",
                 "    \"%ProgramFiles%\\HSM Agent\\" + ExeName + "\" --console --config \"%ProgramData%\\HSM Agent\\" + ConfigName + "\"",
                 "",
+            });
+
+            lines.AddRange(signed ? SignedReadme() : UnsignedReadme());
+
+            lines.AddRange(new[]
+            {
                 "Updating",
                 "--------",
                 "The agent never updates itself; an administrator does it, in one of two ways.",
@@ -276,10 +354,10 @@ namespace HSMServer.Model.Agent
                 "  agent is already up to date.",
                 "  --check-update only compares the versions and changes nothing.",
                 "  To install an older version than the running one (the server was pointed back at",
-                "  it), add --allow-downgrade.",
+                "  it), add --allow-downgrade: down to 0.6.8, and no further.",
                 "  --update verifies this server's certificate. If it is not trusted (a self-signed",
-                "  one), add --allow-untrusted: the binary is then checked by its SHA-256 alone,",
-                "  which came over the same connection.",
+                "  one), add --allow-untrusted. From agent 0.6.8 on, --update installs only a",
+                "  binary with a valid release signature, whatever else it was given.",
                 "- From an archive: download a fresh archive and run " + InstallScript + " as Administrator",
                 "  again. It stops the service, replaces " + ExeName + " and starts it again; the existing",
                 "  %ProgramData%\\HSM Agent\\" + ConfigName + " is kept as it is. To move an installed agent to",
@@ -294,7 +372,7 @@ namespace HSMServer.Model.Agent
                 "---------",
                 "Fresh archives for this or any other product (Windows agent and Linux probe) are on the",
                 "Downloads page of the HSM server (main menu > Downloads, administrators only).",
-            };
+            });
 
             if (!string.IsNullOrWhiteSpace(downloadsPageUrl))
                 lines.Add(downloadsPageUrl);
@@ -302,17 +380,72 @@ namespace HSMServer.Model.Agent
             return Join(lines.ToArray());
         }
 
-        /// <summary>Assemble the zip in memory: the unmodified exe + generated config + install scripts + README.</summary>
-        public static byte[] BuildZip(byte[] agentExe, AgentBundleOptions options)
+        // The README's section on the release signature of an archive that carries one (#2117): what
+        // the install script checks, and that the copy to trust the check against is the repository's,
+        // not this server's.
+        private static string[] SignedReadme()
+        {
+            return new[]
+            {
+                "Release signature",
+                "------------------",
+                ExeName + " carries a release signature, " + SignatureName + ", made with a key that is in",
+                "no HSM server (#2117): a server cannot pass off a program of its own as the agent.",
+                InstallScript + " checks the signature before it runs " + ExeName + " once, with",
+                VerifyScriptName + " and " + ReleaseKeyFileName + " from this folder.",
+                "That script, that verifier and that key come from the server the archive was",
+                "downloaded from. To stand on something that server did not write, make the same",
+                "check before the install script, with a copy of keys/verify-release.ps1 and",
+                "keys/hsm-release-1.pub.pem from the repository",
+                "(github.com/SoftFx/Hierarchical-Sensor-Monitoring), in this folder:",
+                "    powershell -NoProfile -ExecutionPolicy Bypass -File .\\" + VerifyScriptName + " -File .\\" + ExeName +
+                    " -Signature .\\" + SignatureName + " -PublicKeyPem .\\" + ReleaseKeyFileName,
+                "Exit code 0: it is a release. Anything else: install nothing from this folder.",
+                "",
+            };
+        }
+
+        // The same section of an archive without a signature: a server that stages no .sig, built
+        // before #2117 or from source. The install script installs nothing from it.
+        private static string[] UnsignedReadme()
+        {
+            return new[]
+            {
+                "Release signature",
+                "------------------",
+                "This archive carries no release signature: this server stages no " + SignatureName + ",",
+                "so " + InstallScript + " installs nothing from it. An agent of 0.6.8 or later updates",
+                "from no such server either. For an exe built from source, the one way in is",
+                "    set " + AllowUnsignedVariable + "=1",
+                "before " + InstallScript + " is run: it then installs without the check, and says so.",
+                "",
+            };
+        }
+
+        /// <summary>
+        /// Assemble the zip in memory: the unmodified exe + the release signature with what checks it
+        /// (<paramref name="signature"/>, when one is staged; #2117) + generated config + install
+        /// scripts + README.
+        /// </summary>
+        public static byte[] BuildZip(byte[] agentExe, AgentBundleOptions options, byte[] signature = null)
         {
             using var memory = new MemoryStream();
             using (var archive = new ZipArchive(memory, ZipArchiveMode.Create, leaveOpen: true))
             {
                 AddEntry(archive, ExeName, agentExe);
+
+                if (signature is not null)
+                {
+                    AddEntry(archive, SignatureName, signature);
+                    // CRLF, whatever the server that built the archive runs on: a script Windows reads.
+                    AddEntry(archive, VerifyScriptName, Encoding.ASCII.GetBytes(ReleaseSignature.VerifyScript.Replace("\n", "\r\n")));
+                    AddEntry(archive, ReleaseKeyFileName, Encoding.ASCII.GetBytes(ReleaseSignature.PublicKeyPem));
+                }
+
                 AddEntry(archive, ConfigName, Encoding.UTF8.GetBytes(BuildConfigJson(options)));
                 AddEntry(archive, InstallScript, Encoding.ASCII.GetBytes(BuildInstallScript()));
                 AddEntry(archive, UninstallScript, Encoding.ASCII.GetBytes(BuildUninstallScript()));
-                AddEntry(archive, ReadmeName, Encoding.ASCII.GetBytes(BuildReadme(options.DownloadsPageUrl)));
+                AddEntry(archive, ReadmeName, Encoding.ASCII.GetBytes(BuildReadme(options.DownloadsPageUrl, signed: signature is not null)));
             }
 
             return memory.ToArray();

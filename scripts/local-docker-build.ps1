@@ -43,6 +43,16 @@ function Invoke-Git {
     }
 }
 
+# The release signature of a downloaded artifact (#2117), checked with the repository's verifier and
+# key before the artifact is staged, as scripts/stage-linux-probe.sh and server-build.yml check it.
+# The .sig stays next to the artifact: the server hands it on.
+function Assert-ReleaseSignature([string]$Artifact) {
+    $signature = "$Artifact.sig"
+    if (-not (Test-Path $signature)) { throw "$([IO.Path]::GetFileName($Artifact)) came without its .sig: a release carries its release signature (#2117)" }
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "keys/verify-release.ps1") -File $Artifact -Signature $signature -PublicKeyPem (Join-Path $repoRoot "keys/hsm-release-1.pub.pem")
+    if ($LASTEXITCODE -ne 0) { throw "$([IO.Path]::GetFileName($Artifact)) carries no valid release signature (keys/verify-release.ps1)" }
+}
+
 # --- Dependency checks ---
 foreach ($tool in @("git", "dotnet", "docker", "node", "npm")) {
     if (-not (Test-Tool $tool)) {
@@ -118,9 +128,11 @@ try {
         $agentVersion = $match.Matches[0].Groups[1].Value
         Set-Content -Path (Join-Path $agentDir "version.txt") -Value $agentVersion -NoNewline -Encoding ascii
         Write-Host "Staged agent $agentVersion (built from source): $($exe.FullName)"
+        Write-Host "Built from source, so staged without a release signature (#2117): its bundle's install script takes it only with HSM_AGENT_ALLOW_UNSIGNED=1 set, and --update installs nothing from it."
     } else {
         # Same source of truth as server-build.yml: download the release named by the pin file and
-        # verify its checksum, so the local image carries the exact released bytes.
+        # verify its checksum and its release signature, so the local image carries the exact released
+        # bytes, with the .sig the server hands on (#2117).
         $pin = (Get-Content (Join-Path $repoRoot "src/server/HSMServer/agent-release.txt") -Raw).Trim()
         if (-not (Test-Tool "gh")) {
             Write-Warning "gh CLI not found — cannot download pinned agent release agent-v$pin; /api/agent/installer will 503. Install gh (and 'gh auth login') or pass -IncludeAgent."
@@ -128,13 +140,14 @@ try {
             Write-Host "Downloading pinned agent release agent-v$pin ..."
             New-Item -ItemType Directory -Force -Path $agentDir | Out-Null
             # Explicit repo: the release lives upstream, and gh must not resolve a fork's origin instead.
-            gh release download "agent-v$pin" --repo SoftFx/Hierarchical-Sensor-Monitoring -p hsm-agent.exe -p hsm-agent.exe.sha256 -D $agentDir --clobber
-            if ($LASTEXITCODE -ne 0) { throw "gh release download agent-v$pin failed — does the release exist and is gh authenticated?" }
+            gh release download "agent-v$pin" --repo SoftFx/Hierarchical-Sensor-Monitoring -p hsm-agent.exe -p hsm-agent.exe.sha256 -p hsm-agent.exe.sig -D $agentDir --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release download agent-v$pin failed — does the release exist, does it carry hsm-agent.exe.sig (#2117), and is gh authenticated?" }
             $shaFile = Join-Path $agentDir "hsm-agent.exe.sha256"
             $expected = ((Get-Content $shaFile -Raw).Trim() -split '\s+')[0]
             $actual = (Get-FileHash (Join-Path $agentDir "hsm-agent.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($expected -ne $actual) { throw "sha256 mismatch for agent-v${pin}: release says $expected, file is $actual" }
             Remove-Item $shaFile
+            Assert-ReleaseSignature (Join-Path $agentDir "hsm-agent.exe")
             Set-Content -Path (Join-Path $agentDir "version.txt") -Value $pin -NoNewline -Encoding ascii
             Write-Host "Staged agent $pin (sha256 $actual)"
         }
@@ -153,8 +166,8 @@ try {
         Write-Host "Downloading pinned Linux probe release probe-v$probePin ..."
         New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
         Get-ChildItem -Path $probeDir -Filter "hsm-linux-probe_*.deb*" -File | Remove-Item -Force
-        gh release download "probe-v$probePin" --repo SoftFx/Hierarchical-Sensor-Monitoring -p "hsm-linux-probe_*.deb" -p "hsm-linux-probe_*.deb.sha256" -D $probeDir --clobber
-        if ($LASTEXITCODE -ne 0) { throw "gh release download probe-v$probePin failed — does the release exist and is gh authenticated?" }
+        gh release download "probe-v$probePin" --repo SoftFx/Hierarchical-Sensor-Monitoring -p "hsm-linux-probe_*.deb" -p "hsm-linux-probe_*.deb.sha256" -p "hsm-linux-probe_*.deb.sig" -D $probeDir --clobber
+        if ($LASTEXITCODE -ne 0) { throw "gh release download probe-v$probePin failed — does the release exist, does it carry the .deb's .sig (#2117), and is gh authenticated?" }
         $debs = @(Get-ChildItem -Path $probeDir -Filter "hsm-linux-probe_*.deb" -File)
         if ($debs.Count -ne 1) { throw "probe-v$probePin must carry exactly one hsm-linux-probe_*.deb, found $($debs.Count)" }
         # Same check as scripts/stage-linux-probe.sh: the asset must be the version the pin names.
@@ -165,6 +178,7 @@ try {
         $actual = (Get-FileHash $debs[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($expected -ne $actual) { throw "sha256 mismatch for probe-v${probePin}: release says $expected, file is $actual" }
         Remove-Item $probeShaFile
+        Assert-ReleaseSignature $debs[0].FullName
         Write-Host "Staged Linux probe $probePin (sha256 $actual): $($debs[0].Name)"
     }
 

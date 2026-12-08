@@ -7,6 +7,8 @@ setlocal
 ::   install-hsmagent-service.cmd  <- this file
 ::   uninstall-hsmagent-service.cmd
 ::   hsm-agent.exe                 <- built by cmake, gitignored
+::   hsm-agent.exe.sig             <- its release signature (#2117)
+::   verify-release.ps1, hsm-release-1.pub.pem  <- what checks the signature
 ::   config.json                   <- edit before first install if needed
 
 net session >nul 2>&1
@@ -21,6 +23,19 @@ if not exist "%~dp0hsm-agent.exe" (
   echo Build the project first ^(cmake --build^) — it copies the exe here automatically.
   pause & exit /b 1
 )
+
+:: The release signature (#2117): hsm-agent.exe is not run before its signature is checked
+:: against the key next to this script. Nothing is installed without a valid one.
+:: HSM_AGENT_ALLOW_UNSIGNED=1 skips the check, for an exe built from source.
+if "%HSM_AGENT_ALLOW_UNSIGNED%"=="1" (
+  echo WARNING: HSM_AGENT_ALLOW_UNSIGNED is set: the release signature of hsm-agent.exe is NOT checked.
+  goto signature_ok
+)
+if not exist "%~dp0hsm-agent.exe.sig" goto no_signature
+:: Any exit code but 0 refuses: a verifier that crashed ends with a negative one, which "if errorlevel 1" lets through.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0verify-release.ps1" -File "%~dp0hsm-agent.exe" -Signature "%~dp0hsm-agent.exe.sig" -PublicKeyPem "%~dp0hsm-release-1.pub.pem"
+if not "%errorlevel%"=="0" goto bad_signature
+:signature_ok
 
 set "INSTALL_DIR=%ProgramFiles%\HSM Agent"
 set "DATA_DIR=%ProgramData%\HSM Agent"
@@ -88,3 +103,17 @@ if %errorlevel% neq 0 (
 echo HSM Agent installed and started.
 pause
 endlocal
+exit /b 0
+
+:no_signature
+echo ERROR: hsm-agent.exe.sig is missing next to this script. This archive carries no
+echo release signature, and nothing is installed from it.
+echo For an exe built from source, set HSM_AGENT_ALLOW_UNSIGNED=1 and run this script again.
+pause
+exit /b 1
+
+:bad_signature
+echo ERROR: hsm-agent.exe carries no valid release signature ^(see above^): it is not what a
+echo release published, or it was changed since. Install nothing from this folder.
+pause
+exit /b 1

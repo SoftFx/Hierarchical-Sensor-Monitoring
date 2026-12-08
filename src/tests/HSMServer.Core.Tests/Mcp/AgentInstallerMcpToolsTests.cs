@@ -1,5 +1,7 @@
 using System;
+using System.ComponentModel;
 using System.IO;
+using System.Reflection;
 using System.Security.Claims;
 using HSMServer.Authentication;
 using HSMServer.Core.Cache;
@@ -122,6 +124,39 @@ namespace HSMServer.Core.Tests.Mcp
                 () => tools.GetAgentInstaller(product.Id, "windows"));
 
             Assert.Equal("The token's owner must hold the ProductManager role at this product.", error.Message);
+        }
+
+
+        // #2117 (ADR-0028): the install script comes from this server, as the rest of the bundle does.
+        // The words an orchestrator acts on send it to the repository's verifier — a copy that did not
+        // come from the server — before that script runs; here and in the REST twin's DTO.
+        [Fact]
+        public void Descriptions_CheckTheReleaseSignatureWithTheRepositorysVerifier_BeforeTheInstallScript()
+        {
+            var tool = typeof(AgentInstallerMcpTools).GetMethod(nameof(AgentInstallerMcpTools.GetAgentInstaller))!
+                .GetCustomAttribute<DescriptionAttribute>()!.Description;
+            var link = typeof(AgentInstallerLinkDto).GetCustomAttribute<DescriptionAttribute>()!.Description;
+
+            foreach (var description in new[] { tool, link })
+            {
+                Assert.Contains("verify the bytes against", description); // the sha256 of the bundle stays checked
+                foreach (var said in new[]
+                         {
+                             "check the release signature",
+                             "keys/verify-release.ps1",
+                             "keys/verify-release.sh",
+                             "keys/hsm-release-1.pub.pem",
+                             "a copy that did not come from this server",
+                             "installs nothing without a valid signature",
+                         })
+                {
+                    Assert.Contains(said, description);
+                }
+
+                var checkAt = description.IndexOf("check the release signature", StringComparison.Ordinal);
+                Assert.True(checkAt >= 0 && description.IndexOf("run the install script", StringComparison.Ordinal) > checkAt,
+                    "the check with the repository's verifier comes before the install script");
+            }
         }
     }
 }

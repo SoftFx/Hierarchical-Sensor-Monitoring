@@ -41,18 +41,24 @@
                 <div class="card-body d-flex flex-column">
                     <h5 class="card-title"><i class="fa-brands fa-windows me-2"></i>Windows agent</h5>
                     <p class="small mb-2">Version: <span id="downloadsAgentVersion" class="fw-medium">@(Model.AgentVersion ?? (Model.AgentStaged ? "unknown" : "not staged"))</span></p>
+                    <p class="small mb-2">Release signature: <span id="downloadsAgentSignature" class="fw-medium" title="@(Model.AgentSigned ? "Valid for the release key " + Model.ReleaseKeyFingerprint + ": what the bundle's install script and --update install by." : Model.AgentUnsignedMessage)">@(Model.AgentStaged ? (Model.AgentSigned ? "valid" : "none") : "not staged")</span></p>
                     @await Html.PartialAsync("~/Views/Shared/_WindowsAgentInstallHint.cshtml")
                     <div class="mt-auto">
-                        @if (Model.AgentStaged)
+                        @if (!Model.AgentStaged)
                         {
+                            <div id="downloadsAgentNotStaged" class="alert alert-warning small mb-0" role="status">@Model.AgentNotStagedMessage</div>
+                        }
+                        else
+                        {
+                            @* Staged without a valid signature: the bundle is still had — its install script is what refuses it (#2117) — and said so here first. *@
+                            @if (!Model.AgentSigned)
+                            {
+                                <div id="downloadsAgentUnsigned" class="alert alert-warning small mb-2" role="status">@Model.AgentUnsignedMessage</div>
+                            }
                             <button id="downloadsAgentButton" class="btn btn-primary downloads-button" type="button" disabled onclick="downloadsAgentClick()"
                                     title="Download a ready-to-run Windows agent for the selected product (server address + key pre-configured)">
                                 <i class="fa-solid fa-download"></i> Download Windows agent
                             </button>
-                        }
-                        else
-                        {
-                            <div id="downloadsAgentNotStaged" class="alert alert-warning small mb-0" role="status">@Model.AgentNotStagedMessage</div>
                         }
                     </div>
                 </div>
@@ -64,6 +70,7 @@
                 <div class="card-body d-flex flex-column">
                     <h5 class="card-title"><i class="fa-brands fa-linux me-2"></i>Linux probe</h5>
                     <p class="small mb-2">Version: <span id="downloadsProbeVersion" class="fw-medium">@(Model.ProbeVersion ?? (Model.ProbeStaged ? "unknown" : "not staged"))</span></p>
+                    <p class="small mb-2">Release signature: <span id="downloadsProbeSignature" class="fw-medium" title="@(Model.ProbeSigned ? "Valid for the release key " + Model.ReleaseKeyFingerprint + ": what the bundle's install.sh installs by." : Model.ProbeUnsignedMessage)">@(Model.ProbeStaged ? (Model.ProbeSigned ? "valid" : "none") : "not staged")</span></p>
                     @await Html.PartialAsync("~/Views/Shared/_LinuxProbeInstallHint.cshtml")
                     <div class="mt-auto">
                         @if (!Model.ProbeStaged)
@@ -77,6 +84,11 @@
                         }
                         else
                         {
+                            @* Staged without a valid signature (#2117): as with the agent — had all the same, and said so here first. *@
+                            @if (!Model.ProbeSigned)
+                            {
+                                <div id="downloadsProbeUnsigned" class="alert alert-warning small mb-2" role="status">@Model.ProbeUnsignedMessage</div>
+                            }
                             <button id="downloadsLinuxProbeButton" class="btn btn-primary downloads-button" type="button" disabled onclick="downloadsLinuxProbeClick()"
                                     title="Download a ready-to-run Linux probe for the selected product (server address + key pre-configured)">
                                 <i class="fa-solid fa-download"></i> Download Linux probe

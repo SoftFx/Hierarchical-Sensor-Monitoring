@@ -9,7 +9,8 @@ name: HSM Agent build (Windows)
 #     and uploads it as an artifact. The server's per-product download (W6/W7) consumes hsm-agent.exe
 #     (wiring the artifact into the server image is the release step, W9). The exe is built with the
 #     test release key, so it refuses every binary a release lane signs (#2117): agent-release.yml
-#     builds with keys/hsm-release-1.pub.pem and signs what it publishes.
+#     builds with keys/hsm-release-1.pub.pem and signs what it publishes. The bundle payload is signed
+#     with the test key, so that its install script — which installs nothing unsigned — takes it.
 
 on:
   push:
@@ -169,6 +170,11 @@ jobs:
           cp src/agent/config.template.json staging/config.json
           cp src/agent/packaging/install-hsmagent-service.cmd staging/install-hsmagent-service.cmd
           cp src/agent/packaging/uninstall-hsmagent-service.cmd staging/uninstall-hsmagent-service.cmd
+          # The install script installs nothing unsigned (#2117): the exe is signed with the test key, the
+          # one this build trusts, and the payload carries what checks it, as a release's bundle does.
+          bash keys/sign-release.sh -k keys/test/hsm-release-test.pem staging/hsm-agent.exe keys/test/hsm-release-test.pub.pem
+          cp keys/verify-release.ps1 staging/verify-release.ps1
+          cp keys/test/hsm-release-test.pub.pem staging/hsm-release-1.pub.pem
           # version.txt consumed by GET /api/agent/version on the server (epic #1174).
           grep 'project(HsmAgent VERSION' src/agent/CMakeLists.txt \
             | sed 's/.*VERSION \([0-9][^ )]*\).*/\1/' > staging/version.txt

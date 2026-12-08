@@ -56,6 +56,31 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.False(root.TryGetProperty("updateEnabled", out _)); // nothing in the manifest tells an agent to update itself
         }
 
+        // #2117: the manifest names the staged release signature, as base64, for the agent to check
+        // before it installs anything — and says there is none, as null, when none is staged.
+        [Fact]
+        public void VersionManifest_CarriesTheStagedSignature_OrNone()
+        {
+            var config = new Mock<IServerConfig>();
+            config.Setup(c => c.Agent).Returns(new AgentConfig());
+            var controller = new AgentController(new Mock<IUserManager>().Object, new Mock<ITreeValuesCache>().Object, config.Object, Environment())
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+            };
+
+            static JsonElement Manifest(AgentController controller) =>
+                JsonDocument.Parse(JsonSerializer.Serialize(Assert.IsType<OkObjectResult>(controller.GetVersion()).Value)).RootElement;
+
+            var none = Manifest(controller);
+            Assert.True(none.TryGetProperty("signature", out var absent), "the field is there, for an agent to be told that this server stages none");
+            Assert.Equal(JsonValueKind.Null, absent.ValueKind);
+
+            var signature = new byte[] { 1, 2, 3, 4, 250, 251 };
+            File.WriteAllBytes(Path.Combine(_webRoot, "agent", AgentInstallerBundle.SignatureName), signature);
+
+            Assert.Equal(Convert.ToBase64String(signature), Manifest(controller).GetProperty("signature").GetString());
+        }
+
         [Fact]
         public void Directives_NeverOfferAnUpdate()
         {

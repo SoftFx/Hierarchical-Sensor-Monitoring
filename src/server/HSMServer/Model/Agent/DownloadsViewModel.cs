@@ -40,6 +40,30 @@ namespace HSMServer.Model.Agent
 
         public bool ProbeStaged => ProbePackage is not null;
 
+        /// <summary>
+        /// Whether the staged agent exe carries a valid release signature (#2117): what the bundle's
+        /// install script and <c>--update</c> install it by. Without one the install script installs
+        /// nothing from the bundle. False when no exe is staged.
+        /// </summary>
+        public bool AgentSigned { get; init; }
+
+        /// <summary>The same of the staged probe package: without one <c>install.sh</c> installs nothing.</summary>
+        public bool ProbeSigned { get; init; }
+
+        /// <summary>
+        /// The fingerprint of the release key of this server (#2117), lower-case hex: what
+        /// <c>hsm-agent.exe --version</c> reports on a machine that trusts the same key.
+        /// </summary>
+        public string ReleaseKeyFingerprint => ReleaseSignature.PublicKeyFingerprint;
+
+        /// <summary>What the Windows card says of a staged exe without a valid signature.</summary>
+        public string AgentUnsignedMessage { get; } =
+            $"This server stages no valid {AgentInstallerBundle.SignatureName} next to the agent. The bundle's install script installs nothing from it, and an agent of 0.6.8 or later installs nothing through --update from this server.";
+
+        /// <summary>What the Linux card says of a staged package without a valid signature.</summary>
+        public string ProbeUnsignedMessage { get; } =
+            "This server stages no valid release signature (.sig) next to the probe package, so the bundle's install.sh installs nothing from it.";
+
         /// <summary>The address + port both bundles bake into their config (display only).</summary>
         public string ServerAddress { get; init; }
 
@@ -67,8 +91,12 @@ namespace HSMServer.Model.Agent
     /// </summary>
     public static class DownloadsPageBuilder
     {
+        /// <summary>
+        /// <paramref name="releasePublicKeyPem"/> is the release key a staged signature is checked
+        /// against: the one of the repository when null, and a test's own — the test key's — when given.
+        /// </summary>
         public static DownloadsViewModel Build(IEnumerable<DownloadProductItem> products, string webRootPath,
-                                               string serverAddress, int serverPort, Guid? selectedProductId = null)
+                                               string serverAddress, int serverPort, Guid? selectedProductId = null, string releasePublicKeyPem = null)
         {
             var ordered = (products ?? [])
                 .Where(p => p is not null)
@@ -83,6 +111,7 @@ namespace HSMServer.Model.Agent
             // The version follows the staged state: a version.txt left behind without the exe must not
             // show a version next to the "not staged" notice (the endpoint answers 503 either way).
             var agentStaged = IsAgentStaged(webRootPath);
+            var agentPath = string.IsNullOrEmpty(webRootPath) ? null : Path.Combine(webRootPath, AgentInstallerBundle.StagingFolder, AgentInstallerBundle.ExeName);
 
             return new DownloadsViewModel
             {
@@ -90,12 +119,33 @@ namespace HSMServer.Model.Agent
                 SelectedProductId = selectedProductId is Guid id && ordered.Any(p => p.Id == id) ? id : null,
                 AgentStaged = agentStaged,
                 AgentVersion = agentStaged ? ReadStagedAgentVersion(webRootPath) : null,
+                // #2117: said as it is staged. The endpoints hand the signature on either way; the
+                // install scripts of the bundles and --update are what refuse it.
+                AgentSigned = agentStaged && IsSigned(agentPath, releasePublicKeyPem),
                 ProbePackage = probePackage,
                 ProbeVersion = LinuxProbeInstallerBundle.PackageVersion(probePackage),
+                ProbeSigned = probePackage is not null && IsSigned(Path.Combine(webRootPath, LinuxProbeInstallerBundle.StagingFolder, probePackage), releasePublicKeyPem),
                 ServerAddress = serverAddress,
                 ServerPort = serverPort,
                 ProbeAddressWarning = LinuxProbeInstallerBundle.ValidateServerAddress(serverAddress),
             };
+        }
+
+        /// <summary>
+        /// Whether a staged artifact carries a release signature made with the release key of the
+        /// repository (#2117). False too when the artifact or its signature cannot be read.
+        /// </summary>
+        private static bool IsSigned(string artifactPath, string releasePublicKeyPem)
+        {
+            try
+            {
+                var signature = ReleaseSignature.ReadSignature(artifactPath);
+                return signature is not null && ReleaseSignature.Verify(File.ReadAllBytes(artifactPath), signature, releasePublicKeyPem);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
         }
 
         /// <summary>Whether the agent exe is staged where <c>AgentController.Installer</c> reads it.</summary>

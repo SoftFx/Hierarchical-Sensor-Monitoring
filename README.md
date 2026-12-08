@@ -51,7 +51,9 @@ flowchart LR
 
 The Windows agent and the Linux probe come as a ready bundle that already holds the product's
 access key: download it under **Configuration → Downloads**, or let your AI agent get a one-time
-link.
+link. Every release carries a release signature, and the bundle's install script installs nothing
+without a valid one. The script comes from the server, so check what it will install with this
+repository's `keys/verify-release.ps1` / `keys/verify-release.sh` first ([keys/README.md](keys/README.md)).
 
 The .NET package is `HSMDataCollector.HSMDataCollector`:
 

@@ -20,6 +20,14 @@ hosts it. The single signed `hsm-agent.exe` is identical across every download �
 > The server only generates and serves the zip. The actual install is the C++ exe's own `--install`;
 > there is no .NET runtime requirement and no MSI/C# installer on the client.
 
+**The release signature (from 0.6.8, #2117).** The zip carries `hsm-agent.exe.sig` too, and
+`install.cmd` runs the agent for the first time only after it checked that signature against the key
+that comes with the zip. Without a valid one it installs nothing. That script, the verifier and the key
+come from the server like the rest of the zip, so a server that was taken over could hand out its own:
+to be sure of the files, check them yourself first with a copy of `keys/verify-release.ps1` and
+`keys/hsm-release-1.pub.pem` from the repository — `README.txt` in the zip has the command. Exit code 0
+is a release; anything else: install nothing from that folder.
+
 For the download button to bake in the right URL, set the **Agent connection URL** under
 *Configuration → Agent* (the externally-reachable Sensor-API base, e.g. `https://hsm.company.com`).
 Behind Docker/NAT the server cannot infer this. When blank, it falls back to the request host and its
@@ -30,7 +38,9 @@ prefix is dropped rather than baked into a config that would not connect.
 
 ## Install — manual
 
-From the build artifact (or any copy of the exe):
+From the build artifact (or any copy of the exe). `install.cmd` of a build from source finds no
+signature: sign the exe with the test key (`keys/README.md`, "Builds made from source"), or set
+`HSM_AGENT_ALLOW_UNSIGNED=1` before running it, which skips the check.
 
 1. Edit `config.json` — set at least `server.address` and `server.accessKey` (see the reference below).
 2. Run `install.cmd` (elevated), or directly:

@@ -40,11 +40,14 @@ option(HSM_AGENT_WERROR "Treat compiler warnings as errors" OFF)
 option(HSM_AGENT_BUILD_TESTS "Build the agent unit tests" ON)
 
 # --- The release key (#2117, ADR-0028) ------------------------------------------------------------
+# keys/ of the repository: the release key, the verifier, the test key.
+set(HSM_KEYS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../keys")
+
 # The public key whose signature --update requires of a binary before it installs it. One file for
 # everything built for release (keys/README.md); its base64 body is generated into
 # agent/release_key.hpp, so there is no copy of the key in a source file. A build that is not a
 # release passes the test key: -DHSM_AGENT_RELEASE_PUBLIC_KEY=<repository>/keys/test/hsm-release-test.pub.pem
-set(HSM_AGENT_RELEASE_PUBLIC_KEY "${CMAKE_CURRENT_SOURCE_DIR}/../../keys/hsm-release-1.pub.pem" CACHE FILEPATH
+set(HSM_AGENT_RELEASE_PUBLIC_KEY "${HSM_KEYS_DIR}/hsm-release-1.pub.pem" CACHE FILEPATH
     "The HSM release public key this agent trusts: a SubjectPublicKeyInfo PEM (keys/README.md)")
 if(NOT EXISTS "${HSM_AGENT_RELEASE_PUBLIC_KEY}")
     message(FATAL_ERROR "HSM_AGENT_RELEASE_PUBLIC_KEY names no file: ${HSM_AGENT_RELEASE_PUBLIC_KEY}. A release build takes "
@@ -278,11 +281,21 @@ if(WIN32)
     target_compile_definitions(hsm-agent PRIVATE HSM_AGENT_VERSION="${PROJECT_VERSION}")
     hsm_agent_set_warnings(hsm-agent)
 
-    # After every build, copy the exe into packaging/ so that folder stays a ready-to-run bundle.
+    # After every build, copy the exe into packaging/ so that folder stays a ready-to-run bundle —
+    # with what its install script checks the exe's release signature with (#2117): the repository's
+    # verifier, and the key this build was given under the name the script reads. The signature
+    # itself is made by hand after the build (keys/README.md, "Builds made from source"): nothing
+    # built here is a release.
     add_custom_command(TARGET hsm-agent POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "$<TARGET_FILE:hsm-agent>"
             "${CMAKE_CURRENT_SOURCE_DIR}/packaging/hsm-agent.exe"
-        COMMENT "Copying hsm-agent.exe -> src/agent/packaging/"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${HSM_KEYS_DIR}/verify-release.ps1"
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/verify-release.ps1"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${HSM_AGENT_RELEASE_PUBLIC_KEY}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/hsm-release-1.pub.pem"
+        COMMENT "Copying hsm-agent.exe and what checks its release signature -> src/agent/packaging/"
     )
 endif()

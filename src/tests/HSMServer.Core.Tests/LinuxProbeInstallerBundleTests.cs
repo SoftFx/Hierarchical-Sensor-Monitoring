@@ -366,6 +366,48 @@ namespace HSMServer.Core.Tests
             Assert.DoesNotContain("$(< access-key", script);
         }
 
+        // #2117: the release signature travels with the package, under its name with .sig, with the
+        // release key install.sh checks it against — and neither is there without a signature.
+        [Fact]
+        public void TarGz_CarriesSignatureAndKey_OnlyWhenGiven()
+        {
+            var signature = new byte[384];
+            new System.Random(2117).NextBytes(signature);
+
+            var without = Read(LinuxProbeInstallerBundle.BuildTarGz(Folder, PackageName, _package, _options));
+            var with = Read(LinuxProbeInstallerBundle.BuildTarGz(Folder, PackageName, _package, _options, signature));
+
+            Assert.False(without.ContainsKey(PackageName + ReleaseSignature.Extension));
+            Assert.False(without.ContainsKey(LinuxProbeInstallerBundle.ReleaseKeyFileName));
+
+            Assert.Equal(signature, with[PackageName + ReleaseSignature.Extension].Content);
+            Assert.Equal(ReleaseSignature.PublicKeyPem, Encoding.ASCII.GetString(with[LinuxProbeInstallerBundle.ReleaseKeyFileName].Content));
+            Assert.All(new[] { PackageName + ReleaseSignature.Extension, LinuxProbeInstallerBundle.ReleaseKeyFileName },
+                name => Assert.Equal(LinuxProbeInstallerBundle.DataMode, with[name].Mode));
+        }
+
+        // #2117: the signature is checked before anything on the host is changed — before the first
+        // directory is made, before the first package is asked for — and every refusal exits with 1.
+        [Fact]
+        public void InstallScript_ChecksTheSignatureBeforeAnythingIsChanged()
+        {
+            var script = LinuxProbeInstallerBundle.BuildInstallScript();
+
+            var checkAt = script.IndexOf("openssl dgst -sha256 -verify " + LinuxProbeInstallerBundle.ReleaseKeyFileName + " -signature \"${packages[0]}\".sig \"${packages[0]}\"", System.StringComparison.Ordinal);
+            Assert.True(checkAt >= 0, "install.sh must check the package's signature against the key next to it");
+            foreach (var firstChange in new[] { "install -d -m 0755 -o root -g root \"$CONFIG_DIR\"", "apt-get update", "apt-get install -y -o Dpkg::Options::=--force-confdef" })
+                Assert.True(script.IndexOf(firstChange, System.StringComparison.Ordinal) > checkAt, firstChange + " must come after the check");
+
+            Assert.Contains("if [ \"${" + LinuxProbeInstallerBundle.AllowUnsignedVariable + ":-}\" = \"1\" ]; then", script);
+            Assert.Contains("elif ! command -v openssl >/dev/null 2>&1; then", script);
+
+            // Three refusals in the check — no openssl, no signature, a bad one — each an exit, and
+            // nothing else in it ends the script.
+            var blockAt = script.IndexOf("# The release signature (#2117):", System.StringComparison.Ordinal);
+            var block = script.Substring(blockAt, script.IndexOf("install -d -m 0755", blockAt, System.StringComparison.Ordinal) - blockAt);
+            Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(block, @"\bexit 1\b").Count);
+        }
+
         [Fact]
         public void UninstallScript_PurgesPackageAndRemovesKeyConfigAndCa()
         {

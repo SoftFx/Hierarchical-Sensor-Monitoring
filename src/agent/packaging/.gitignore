@@ -1,2 +1,7 @@
 *.exe
 *.log
+# Made for the bundle by hand (#2117): the release signature of hsm-agent.exe.
+*.sig
+# Copied here after every build: what the install script checks the signature with.
+verify-release.ps1
+hsm-release-1.pub.pem

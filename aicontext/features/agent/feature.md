@@ -148,7 +148,15 @@ subfolder an inheritable `BUILTIN\Users` read ACE, so before #1279 any local use
   dir, also hits `ACCESS_DENIED` on the DACL (and can no longer read the default config — by design).
   Run console mode elevated.
 - **Install scripts.** `install-hsmagent-service.cmd` (the static copy in `src/agent/packaging/` and
-  the server-generated copy in the download bundle, which must stay identical) runs
+  the server-generated copy in the download bundle, which must stay identical) first checks the
+  **release signature** of the exe (#2117): `powershell.exe … verify-release.ps1 -File hsm-agent.exe
+  -Signature hsm-agent.exe.sig -PublicKeyPem hsm-release-1.pub.pem`, and the exe is run for the first
+  time only after that. Without a valid one it installs nothing and exits with 1, through a label to an
+  `exit /b 1` of its own (inside a parenthesized batch block with lines after it, `exit /b` does not
+  hand its code to the caller); `HSM_AGENT_ALLOW_UNSIGNED=1` skips the check, for an exe built from
+  source. CMake copies the verifier and the key the build was given into `packaging/` next to the exe;
+  the signature of a build from source is made by hand (`keys/README.md`). Then it
+  runs
   `icacls "%DATA_DIR%" /setowner *S-1-5-32-544` and then
   `icacls "%DATA_DIR%" /inheritance:r /grant *S-1-5-18:(OI)(CI)F /grant *S-1-5-32-544:(OI)(CI)F`
   (icacls cannot combine `/setowner` with `/grant`) **before** copying `config.json` in. That removes
@@ -706,8 +714,10 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
 - **CI build lane (W8):** `.github/workflows/agent-windows-build.yml` — windows-latest, vcpkg curl,
   configures + builds `src/agent` Release with warnings-as-errors, runs the agent's `ctest` (the whole
   suite, the Windows-only tests of this section included), and uploads
-  the bundle payload (`hsm-agent.exe` + `config.json` template + `install-hsmagent-service.cmd`/`uninstall-hsmagent-service.cmd`) as an
-  artifact.
+  the bundle payload (`hsm-agent.exe` + `config.json` template + `install-hsmagent-service.cmd`/`uninstall-hsmagent-service.cmd`)
+  as an artifact — the exe signed with the test key and with `verify-release.ps1` and the key beside it,
+  so that its install script, which installs nothing unsigned, takes it (#2117; the lane is built
+  with the test key, see "Update").
 - **Bare-launch smoke (#1559):** the same lane runs the exe with no arguments and stdout/stderr
   redirected to files; it must exit 2 with the "not started by the service control manager" stderr
   line within 30 s (a message box on a redirected run would hang it, so the step fails instead).
