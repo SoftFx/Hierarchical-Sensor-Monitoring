@@ -139,7 +139,7 @@ namespace hsm::agent::vector
 
     std::string ReadRootAce(const std::string& vector) { return Ace("A", "OICI", Hex(rights::kReadExecute), vector); }
 
-    std::string ReadRootParentAce(const std::string& vector) { return Ace("A", "", Hex(rights::kReadExecute), vector); }
+    std::string ReadRootParentAce(const std::string& vector) { return Ace("A", "", Hex(rights::kPassThrough), vector); }
 
     std::string ServiceSidString(const std::wstring& service_name)
     {

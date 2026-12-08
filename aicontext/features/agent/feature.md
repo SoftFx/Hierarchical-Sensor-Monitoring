@@ -653,12 +653,20 @@ folder of product logs on the host. Unelevated it says so and changes nothing (e
    UNC path or the agent's own folders (`%ProgramData%\HSM\vector`, `%ProgramData%\HSM Agent`, and
    any folder above them) are refused.
 2. Every folder of the way is opened itself (`FILE_FLAG_OPEN_REPARSE_POINT`) and checked before
-   anything changes: a missing folder, a file or a junction / symbolic link / mount point refuses.
+   anything changes: a missing folder, a file or a junction / symbolic link / mount point refuses, and
+   so does a folder whose resolved path (`GetFinalPathNameByHandle`) is not its own path in long names
+   (a junction or substituted drive on the way, one put there after the command started included).
+   The handles stay open until the end, and every ACE is set through its folder's handle, so nothing
+   put in a folder's place meanwhile gets it.
 3. `NT SERVICE\HsmVector` is added to the DACLs the folders have (nothing of theirs removed):
-   `(A;OICI;0x1200a9;;;VS)` on the folder, set with `SetNamedSecurityInfo` so that Windows passes it on
-   to what is already below (its protection kept as it was); `(A;;0x1200a9;;;VS)` on each folder above
-   it up to the drive's root, the drive's root excluded (Windows gives Users read of it), set through
-   the folder's handle (`SetKernelObjectSecurity` with `SE_DACL_AUTO_INHERIT_REQ`: its inherited ACEs
+   `(A;OICI;0x1200a9;;;VS)` on the folder, set with `SetSecurityInfo` on its handle, which passes it on
+   to what is already below (its protection kept as it was); `(A;;0x1000a0;;;VS)` (traverse, read
+   attributes, synchronize: not list, so HsmVector sees no sibling's name) on each folder above it up
+   to the drive's root, the drive's root excluded (Windows gives Users read of it). Bypass traverse
+   checking is not enough there: Vector's glob reads the attributes of each named folder of the way,
+   which needs read attributes on that folder or list on its parent (checked on this machine with the
+   glob crate: a folder whose DACL and whose parent's give nothing stops it, read attributes alone
+   lets it through). Set through the folder's handle (`SetKernelObjectSecurity` with `SE_DACL_AUTO_INHERIT_REQ`: its inherited ACEs
    kept, nothing below walked). A folder that already has the ACE is left alone and the output says so.
 4. The policy file is replaced: written beside it as `logs-policy.json.allow.tmp` with its security
    (`PolicyFileSddl`), then moved over it (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`); the

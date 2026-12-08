@@ -76,7 +76,8 @@ hsm-agent --allow-logs-folder <folder>
                                   allow the agent's Vector to read <folder> (product logs, #2118;
                                   Administrator): adds it to readRoots of
                                   %ProgramData%\HSM\logs-policy.json and grants NT SERVICE\HsmVector
-                                  read of it and of the folders above it; idempotent
+                                  read of it (and pass-through, not listing, of the
+                                  folders above it); idempotent
 hsm-agent --config <path>         override the config location
 (no arguments)                    service mode — used by the Windows SCM
 ```

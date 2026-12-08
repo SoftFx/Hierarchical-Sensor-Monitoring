@@ -5,6 +5,7 @@
 #include "agent/vector_acl.hpp"
 
 #include <cstring>
+#include <memory>
 #include <optional>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -930,10 +931,10 @@ namespace hsm::agent::vector
         }
 
         // `dacl` with Vector's ACE merged in (SetEntriesInAcl keeps the order Windows expects). LocalFree it.
-        PACL WithVectorAce(PACL dacl, PSID vector, bool inherit, DWORD& code)
+        PACL WithVectorAce(PACL dacl, PSID vector, ACCESS_MASK mask, bool inherit, DWORD& code)
         {
             EXPLICIT_ACCESS_W entry{};
-            entry.grfAccessPermissions = rights::kReadExecute;
+            entry.grfAccessPermissions = mask;
             entry.grfAccessMode = GRANT_ACCESS;
             entry.grfInheritance = inherit ? SUB_CONTAINERS_AND_OBJECTS_INHERIT : NO_INHERITANCE;
             entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
@@ -1013,26 +1014,114 @@ namespace hsm::agent::vector
             }
         };
 
-        // One folder above the read root: Vector's read of that folder alone, set on this handle, nothing below
-        // it walked. SE_DACL_AUTO_INHERIT_REQ keeps the folder's inherited ACEs as they are (see Apply).
-        bool GrantParent(const fs::path& path, PSID vector, std::vector<std::string>& log, std::string& error)
+        // A path as SamePath compares it: `\\?\` taken off, `\\?\UNC\` made `\\`.
+        std::wstring Plain(const std::wstring& text)
         {
-            FileHandle handle;
-            if (!OpenFolder(path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, handle, "the folder above it", error))
+            if (text.rfind(LR"(\\?\UNC\)", 0) == 0)
+                return LR"(\\)" + text.substr(8);
+            if (text.rfind(LR"(\\?\)", 0) == 0)
+                return text.substr(4);
+            return text;
+        }
+
+        // A string a Win32 call fills (`call(buffer, size)` answers the length, or the size it needs, or 0).
+        template <typename Call>
+        bool Filled(std::wstring& out, Call call)
+        {
+            out.assign(MAX_PATH, L'\0');
+            for (;;)
+            {
+                const DWORD n = call(out.data(), static_cast<DWORD>(out.size()));
+                if (n == 0)
+                    return false;
+                const bool fits = n < out.size();
+                out.resize(n);
+                if (fits)
+                    return true;
+            }
+        }
+
+        // `handle` is the folder `path` names and nothing else: the path Windows reached it by is `path` itself in
+        // long names. A junction, symbolic link or mount point on the way (one put there after the path was
+        // checked included) or a substituted drive makes them differ.
+        bool ReachedDirectly(const fs::path& path, HANDLE handle, std::string& error)
+        {
+            std::wstring wanted;
+            if (!Filled(wanted, [&](wchar_t* buffer, DWORD size) { return GetLongPathNameW(path.c_str(), buffer, size); }))
+            {
+                error = Failed(path, "GetLongPathName", GetLastError());
                 return false;
+            }
+            std::wstring reached;
+            if (!Filled(reached, [&](wchar_t* buffer, DWORD size) {
+                    return GetFinalPathNameByHandleW(handle, buffer, size, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+                }))
+            {
+                error = Failed(path, "GetFinalPathNameByHandle", GetLastError());
+                return false;
+            }
+            if (SamePath(Plain(wanted), Plain(reached)))
+                return true;
+            error = "'" + Utf8(path) + "' is reached through a junction, symbolic link, mount point or substituted drive (it is '" +
+                    Utf8(fs::path(Plain(reached))) + "'): allow that folder; nothing was changed";
+            return false;
+        }
+
+        // The read root itself, through the handle it was checked by: Vector's read, inheritable.
+        bool GrantReadRoot(const fs::path& folder, HANDLE handle, PSID vector, std::vector<std::string>& log, std::string& error)
+        {
             Dacl current;
-            if (const DWORD code = current.Read(handle.h); code != ERROR_SUCCESS)
+            if (const DWORD code = current.Read(handle); code != ERROR_SUCCESS)
+            {
+                error = Failed(folder, "GetSecurityInfo", code);
+                return false;
+            }
+            if (HasExplicitAce(current.dacl, vector, rights::kReadExecute, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))
+            {
+                log.push_back("HsmVector already reads " + Utf8(folder) + " and everything below it");
+                return true;
+            }
+            DWORD code = 0;
+            const PACL merged = WithVectorAce(current.dacl, vector, rights::kReadExecute, /*inherit=*/true, code);
+            if (merged == nullptr)
+            {
+                error = Failed(folder, "SetEntriesInAcl", code);
+                return false;
+            }
+            // Its protection as it is: a folder that inherits keeps inheriting, a protected one stays so. Windows
+            // passes the inheritable ACE on to what is already below, as icacls does.
+            const SECURITY_INFORMATION protection = (current.control & SE_DACL_PROTECTED) != 0
+                ? PROTECTED_DACL_SECURITY_INFORMATION
+                : UNPROTECTED_DACL_SECURITY_INFORMATION;
+            code = SetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | protection, nullptr, nullptr, merged, nullptr);
+            LocalFree(merged);
+            if (code != ERROR_SUCCESS)
+            {
+                error = Failed(folder, "SetSecurityInfo", code);
+                return false;
+            }
+            log.push_back("HsmVector may now read " + Utf8(folder) + " and everything below it, files created later included");
+            return true;
+        }
+
+        // One folder above the read root, through the handle it was checked by: Vector may pass through it and
+        // read its attributes, that folder alone, nothing below walked. SE_DACL_AUTO_INHERIT_REQ keeps the
+        // folder's inherited ACEs as they are (see Apply).
+        bool GrantParent(const fs::path& path, HANDLE handle, PSID vector, std::vector<std::string>& log, std::string& error)
+        {
+            Dacl current;
+            if (const DWORD code = current.Read(handle); code != ERROR_SUCCESS)
             {
                 error = Failed(path, "GetSecurityInfo", code);
                 return false;
             }
-            if (HasExplicitAce(current.dacl, vector, rights::kReadExecute, 0))
+            if (HasExplicitAce(current.dacl, vector, rights::kPassThrough, 0))
             {
-                log.push_back("HsmVector already reads the folder " + Utf8(path));
+                log.push_back("HsmVector already passes through " + Utf8(path));
                 return true;
             }
             DWORD code = 0;
-            const PACL merged = WithVectorAce(current.dacl, vector, /*inherit=*/false, code);
+            const PACL merged = WithVectorAce(current.dacl, vector, rights::kPassThrough, /*inherit=*/false, code);
             if (merged == nullptr)
             {
                 error = Failed(path, "SetEntriesInAcl", code);
@@ -1043,7 +1132,7 @@ namespace hsm::agent::vector
             SetSecurityDescriptorDacl(&sd, TRUE, merged, FALSE);
             const SECURITY_DESCRIPTOR_CONTROL keep = (current.control & SE_DACL_PROTECTED) | SE_DACL_AUTO_INHERIT_REQ;
             SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED | SE_DACL_AUTO_INHERIT_REQ, keep);
-            const bool ok = SetKernelObjectSecurity(handle.h, DACL_SECURITY_INFORMATION, &sd) != 0;
+            const bool ok = SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, &sd) != 0;
             code = GetLastError();
             LocalFree(merged);
             if (!ok)
@@ -1051,7 +1140,7 @@ namespace hsm::agent::vector
                 error = Failed(path, "SetKernelObjectSecurity", code);
                 return false;
             }
-            log.push_back("HsmVector may now list the folder " + Utf8(path) + " (that folder alone)");
+            log.push_back("HsmVector may now pass through " + Utf8(path) + " (that folder alone; it cannot list it)");
             return true;
         }
     } // namespace
@@ -1067,8 +1156,6 @@ namespace hsm::agent::vector
             error = "'" + Utf8(folder) + "' is not an absolute folder below a drive's root; nothing was changed";
             return false;
         }
-        // Every folder is checked before anything is changed: a missing one, a file or a reparse point
-        // anywhere on the way changes nothing.
         std::vector<fs::path> parents;
         for (fs::path parent = folder.parent_path(); !SamePath(parent, parent.root_path()); parent = parent.parent_path())
         {
@@ -1078,55 +1165,32 @@ namespace hsm::agent::vector
             if (!parent.has_parent_path() || parent.parent_path() == parent)
                 break;
         }
+        // One handle per folder from the check to the change: each opened as itself (a reparse point is not
+        // followed, it is refused) and checked to be the folder its path names, all of them before anything
+        // changes; each ACE is then set through the folder's own handle, so nothing put in a folder's place
+        // meanwhile gets it.
+        constexpr DWORD kAccess = READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        if (ctx.how.before_open)
+            ctx.how.before_open(folder);
+        FileHandle handle;
+        if (!OpenFolder(folder, kAccess | FILE_LIST_DIRECTORY, handle, "the folder", error) ||
+            !ReachedDirectly(folder, handle.h, error))
+            return false;
+        std::vector<std::unique_ptr<FileHandle>> above;
         for (const auto& parent : parents)
         {
-            FileHandle handle;
-            if (!OpenFolder(parent, READ_CONTROL | FILE_READ_ATTRIBUTES, handle, "the folder above it", error))
+            if (ctx.how.before_open)
+                ctx.how.before_open(parent);
+            above.push_back(std::make_unique<FileHandle>());
+            if (!OpenFolder(parent, kAccess, *above.back(), "the folder above it", error) ||
+                !ReachedDirectly(parent, above.back()->h, error))
                 return false;
         }
 
-        // The folder: its ACE is inheritable, so it is set by name and Windows passes it on to what is already
-        // below (SetNamedSecurityInfo walks the folder's tree, as icacls does).
-        {
-            FileHandle handle;
-            if (!OpenFolder(folder, READ_CONTROL | FILE_READ_ATTRIBUTES, handle, "the folder", error))
-                return false;
-            Dacl current;
-            if (const DWORD code = current.Read(handle.h); code != ERROR_SUCCESS)
-            {
-                error = Failed(folder, "GetSecurityInfo", code);
-                return false;
-            }
-            handle.Close();
-            if (HasExplicitAce(current.dacl, ctx.vector, rights::kReadExecute, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))
-                log.push_back("HsmVector already reads " + Utf8(folder) + " and everything below it");
-            else
-            {
-                DWORD code = 0;
-                const PACL merged = WithVectorAce(current.dacl, ctx.vector, /*inherit=*/true, code);
-                if (merged == nullptr)
-                {
-                    error = Failed(folder, "SetEntriesInAcl", code);
-                    return false;
-                }
-                std::wstring name = folder.wstring();
-                // Its protection as it is: a folder that inherits keeps inheriting, a protected one stays so.
-                const SECURITY_INFORMATION protection = (current.control & SE_DACL_PROTECTED) != 0
-                    ? PROTECTED_DACL_SECURITY_INFORMATION
-                    : UNPROTECTED_DACL_SECURITY_INFORMATION;
-                code = SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | protection, nullptr,
-                                             nullptr, merged, nullptr);
-                LocalFree(merged);
-                if (code != ERROR_SUCCESS)
-                {
-                    error = Failed(folder, "SetNamedSecurityInfo", code);
-                    return false;
-                }
-                log.push_back("HsmVector may now read " + Utf8(folder) + " and everything below it, files created later included");
-            }
-        }
-        for (const auto& parent : parents)
-            if (!GrantParent(parent, ctx.vector, log, error))
+        if (!GrantReadRoot(folder, handle.h, ctx.vector, log, error))
+            return false;
+        for (std::size_t i = 0; i < parents.size(); ++i)
+            if (!GrantParent(parents[i], above[i]->h, ctx.vector, log, error))
                 return false;
         return true;
     }

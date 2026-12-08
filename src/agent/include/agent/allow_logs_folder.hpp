@@ -9,8 +9,9 @@
 ///   1. the policy is edited by the shared Rust core (`hsm_logs_allow_read_root`, the edit the Linux agent's
 ///      `--allow-folder` makes): a folder a root already covers changes nothing; a folder that cannot be a root
 ///      (not absolute, a short 8.3 name, the agent's own folders) is refused;
-///   2. Vector's read is granted (`GrantVectorRead`): inheritable on the folder, the folder alone on each
-///      folder above it; a missing folder, a file or a junction on the way is refused before anything changes;
+///   2. Vector's read is granted (`GrantVectorRead`): inheritable on the folder, pass-through (not listing) on
+///      each folder above it, each through the handle it was checked by; a missing folder, a file or a junction
+///      on the way is refused before anything changes;
 ///   3. the policy file is replaced with its security (`ReplacePolicyFile`). The agent reads it again on its
 ///      next pass (every 30 s), so nothing is restarted.
 /// The server never runs it and cannot: it is a command for an elevated prompt on the host.

@@ -710,15 +710,17 @@ namespace
         return true;
     }
 
-    // Vector's ACEs are added to the DACLs the folders have (nothing of theirs lost): inheritable on the
-    // folder, so a file already there and one created later get it; the folder alone on each folder above
-    // it, below the stop; again, nothing changes. Unelevated: this account owns the scratch folders.
+    // Vector's ACEs are added to the DACLs the folders have (nothing of theirs lost): inheritable read on the
+    // folder, so a file already there and one created later get it; on each folder above it, below the stop,
+    // pass-through of that folder alone (read attributes, not list: HsmVector sees no sibling's name); again,
+    // nothing changes. Unelevated: this account owns the scratch folders.
     void ReadRootGrantIsAddedToTheFoldersDacls()
     {
         AsThisUser as;
         const fs::path base = ScratchDir("read-root");
         const fs::path folder = base / "Logs" / "Billing";
         WriteFile(folder / "api" / "before.log", "a line\n");
+        fs::create_directories(base / "Logs" / "Sibling");
         const std::string base_before = Sddl(base);
         const std::string logs_before = Sddl(base / "Logs");
         const std::string folder_before = Sddl(folder);
@@ -728,12 +730,16 @@ namespace
         const std::string ace = Normalize("D:" + vec::ReadRootAce(kHsmVectorSmokeSid));
         const std::string parent_ace = Normalize("D:" + vec::ReadRootParentAce(kHsmVectorSmokeSid));
         Check(Contains(vec::ReadRootAce("S-1-5-80-1"), "(A;OICI;0x1200a9;;;S-1-5-80-1)") &&
-                  vec::ReadRootParentAce("S-1-5-80-1") == "(A;;0x1200a9;;;S-1-5-80-1)",
+                  vec::ReadRootParentAce("S-1-5-80-1") == "(A;;0x1000a0;;;S-1-5-80-1)",
               "the documented ACEs");
+        Check(vec::rights::kPassThrough == (FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE) &&
+                  (vec::rights::kPassThrough & FILE_LIST_DIRECTORY) == 0,
+              "pass-through does not list");
         Check(HasEveryAce(Sddl(folder), ace) && HasEveryAce(Sddl(folder), folder_before), "the folder: " + Sddl(folder));
         Check(HasEveryAce(Sddl(base / "Logs"), parent_ace) && HasEveryAce(Sddl(base / "Logs"), logs_before),
               "the folder above it: " + Sddl(base / "Logs"));
         Check(Sddl(base) == base_before, "the stop is not changed: " + Sddl(base));
+        Check(!Contains(Sddl(base / "Logs" / "Sibling"), kHsmVectorSmokeSid), "nor a sibling: " + Sddl(base / "Logs" / "Sibling"));
         const std::string inherited = "(A;ID;0x1200a9;;;" + kHsmVectorSmokeSid + ")";
         Check(Contains(Sddl(folder / "api"), "(A;OICIID;0x1200a9;;;" + kHsmVectorSmokeSid + ")"),
               "a folder already below: " + Sddl(folder / "api"));
@@ -749,7 +755,7 @@ namespace
         Check(Sddl(folder) == folder_now && Sddl(base / "Logs") == logs_now, "again: nothing changes");
         Check(log.size() == 2 && Contains(log[0], "already") && Contains(log[1], "already"), "again: says so");
 
-        // Refused before anything changes: a missing folder, a file, a junction on the way.
+        // Refused before anything changes: a missing folder, a file, a junction on the way or in its place.
         log.clear();
         Check(!vec::GrantVectorRead(base / "Logs" / "missing", base, as.how, log, error) && Contains(error, "does not exist") &&
                   log.empty(),
@@ -759,14 +765,62 @@ namespace
         const fs::path outside = ScratchDir("read-root-target");
         fs::create_directories(outside / "inner");
         const std::string outside_before = Sddl(outside / "inner");
+        const std::string outside_root_before = Sddl(outside);
         Check(MakeJunction(base / "Linked", outside), "setup: a junction");
         Check(!vec::GrantVectorRead(base / "Linked" / "inner", base, as.how, log, error) && Contains(error, "junction"),
               "a junction above it: " + error);
         Check(!vec::GrantVectorRead(base / "Linked", base, as.how, log, error) && Contains(error, "junction"),
               "a junction itself: " + error);
-        Check(Sddl(outside / "inner") == outside_before, "what a junction names is not changed");
+        Check(Sddl(outside / "inner") == outside_before && Sddl(outside) == outside_root_before,
+              "what a junction names is not changed");
+
+        // A junction put in after the path was given, just before a folder is opened (the race of a user who can
+        // replace a folder): in the folder's place, on the way to it, or in place of a folder above it opened
+        // after the folder itself; no junction's target gets an ACE, and nothing else changes either.
+        fs::create_directories(base / "Swapped" / "inner");
+        fs::create_directories(base / "Way" / "inner");
+        fs::create_directories(base / "Up" / "inner");
+        bool up_renamed = false;
+        vec::StateHardening racing = as.how;
+        racing.before_open = [&](const fs::path& path) {
+            std::error_code e;
+            if (path == base / "Swapped" / "inner")
+            {
+                fs::rename(base / "Swapped" / "inner", base / "Swapped" / "moved", e);
+                MakeJunction(base / "Swapped" / "inner", outside / "inner");
+            }
+            else if (path == base / "Way" / "inner")
+            {
+                fs::rename(base / "Way", base / "WayMoved", e);
+                MakeJunction(base / "Way", outside);
+            }
+            else if (path == base / "Up")
+            {
+                fs::rename(base / "Up", base / "UpMoved", e);
+                up_renamed = !e;
+                if (up_renamed)
+                    MakeJunction(base / "Up", outside);
+            }
+        };
+        Check(!vec::GrantVectorRead(base / "Swapped" / "inner", base, racing, log, error) && Contains(error, "junction"),
+              "a junction in its place: " + error);
+        Check(!vec::GrantVectorRead(base / "Way" / "inner", base, racing, log, error) && Contains(error, "junction"),
+              "a junction on the way: " + error);
+        // A folder above one this holds open: Windows refuses to rename it (as it does here), and the grant lands on
+        // the real folders; were it renamed, the junction in its place would be refused.
+        error.clear();
+        const bool up_granted = vec::GrantVectorRead(base / "Up" / "inner", base, racing, log, error);
+        Check(up_renamed ? !up_granted && Contains(error, "junction") : up_granted,
+              "a folder above it replaced: renamed=" + std::to_string(up_renamed) + " " + error);
+        Check(up_renamed || Contains(Sddl(base / "Up"), "(A;;0x1000a0;;;" + kHsmVectorSmokeSid + ")"),
+              "the real folder above it: " + Sddl(base / "Up"));
+        Check(Sddl(outside / "inner") == outside_before && Sddl(outside) == outside_root_before,
+              "what a junction put in names is not changed: " + Sddl(outside / "inner"));
         std::error_code ec;
         fs::remove(base / "Linked", ec);
+        fs::remove(base / "Swapped" / "inner", ec);
+        fs::remove(base / "Way", ec);
+        fs::remove(base / "Up", ec);
         fs::remove_all(base, ec);
         fs::remove_all(outside, ec);
     }
