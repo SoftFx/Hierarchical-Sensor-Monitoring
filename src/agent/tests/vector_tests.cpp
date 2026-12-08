@@ -478,6 +478,9 @@ namespace
         rig.Registered(true, vec::StartType::Manual);
         rig.scm.spec.account = L"LocalSystem";
         rig.scm.spec.required_privileges.clear();
+        // The command line of an agent before 0.9.8: no local folder (#2118 part 8).
+        rig.scm.spec.command_line = L"\"" + rig.layout.Executable().wstring() + L"\" --config-dir \"" +
+                                    rig.layout.ConfigDir().wstring() + L"\" --watch-config --threads 2";
         bool granted_before_reconfigure = false;
         std::string error;
         rig.scm.on_stop = [&] { granted_before_reconfigure = !rig.protected_dirs.empty(); };
@@ -490,6 +493,9 @@ namespace
         Check(rig.scm.spec.account == L"NT SERVICE\\HsmVector", "now the virtual account");
         Check(rig.scm.spec.required_privileges == std::vector<std::wstring>{ L"SeChangeNotifyPrivilege" },
               "with its one privilege");
+        Check(rig.scm.spec.command_line == vec::MakeVectorServiceSpec(rig.layout).command_line &&
+                  rig.scm.spec.command_line.find(rig.layout.LocalDir().wstring()) != std::wstring::npos,
+              "the command line now reads the local folder too");
         Check(rig.scm.running, "running again, as it was");
     }
 
