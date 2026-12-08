@@ -174,8 +174,10 @@ function Get-AddressRoot([string] $Address, [string] $Option) {
     if (-not [Uri]::TryCreate($Address, [UriKind]::Absolute, [ref] $parsed) -or $parsed.UserInfo) {
         Stop-Script $usage "$Option must be an address like https://<HSM_DOMAIN>, without a password or a query."
     }
-    $loopback = 'localhost', '127.0.0.1', '::1'
-    if ($parsed.Scheme -ne 'https' -and -not ($parsed.Scheme -eq 'http' -and $loopback -contains $parsed.Host)) {
+    $loopback = 'localhost', '127.0.0.1'
+    # ::1 is known by what it is: .NET Framework writes the address out in full, [0000:0000:...:0001].
+    $ofThisMachine = ($loopback -contains $parsed.Host) -or ($parsed.HostNameType -eq 'IPv6' -and $parsed.IsLoopback)
+    if ($parsed.Scheme -ne 'https' -and -not ($parsed.Scheme -eq 'http' -and $ofThisMachine)) {
         # The address is not repeated: what was given there is not ours to print.
         Stop-Script $usage "$Option must be https://. Plain http:// is taken from localhost, 127.0.0.1 and ::1 alone."
     }
@@ -183,11 +185,20 @@ function Get-AddressRoot([string] $Address, [string] $Option) {
         Stop-Script $usage "$Option must have no query and no fragment."
     }
     $root = $parsed.GetLeftPart([UriPartial]::Path).TrimEnd('/')
+    if ($parsed.HostNameType -eq 'IPv6') {
+        # The address as it is written, [::1]: Windows PowerShell writes it out in full.
+        $root = $root.Replace($parsed.Host, '[' + [Net.IPAddress]::Parse($parsed.Host.Trim('[', ']')) + ']')
+    }
     if ($root -cnotmatch '^[A-Za-z0-9._~:/\[\]-]+$') {
         # Nothing in it that a shell would read: the address is in the command printed for a terminal.
         Stop-Script $usage "$Option must be an address like https://<HSM_DOMAIN>, of letters, digits and -._~:/[] alone."
     }
     return $root
+}
+
+function Get-Authority([string] $Root) {
+    # The host and the port of an address that came out of Get-AddressRoot, as it is written there.
+    return $Root.Substring($Root.IndexOf('://') + 3) -replace '/.*$', ''
 }
 
 function Test-IsThere([string] $Path) {
@@ -663,14 +674,14 @@ try {
     $script:trustedSids = @($script:account) + @('S-1-5-18', 'S-1-5-32-544' | ForEach-Object { New-Object Security.Principal.SecurityIdentifier($_) })
 
     $telegramRoot = if ($env:HSM_ASK_SECRET_TELEGRAM_API) { Get-AddressRoot $env:HSM_ASK_SECRET_TELEGRAM_API 'HSM_ASK_SECRET_TELEGRAM_API' } else { $telegramApi }
-    $telegramAuthority = ([Uri] $telegramRoot).Authority
+    $telegramAuthority = Get-Authority $telegramRoot
 
     $checkUrl = $null
     $authority = $null
     if ($Kind -eq 'token') {
         $serverRoot = Get-AddressRoot $Server '-Server'
         $checkUrl = "$serverRoot/api/v1/products"
-        $authority = ([Uri] $serverRoot).Authority
+        $authority = Get-Authority $serverRoot
     }
 
     $target = if ($OutFile) {
@@ -755,14 +766,15 @@ try {
             $script:sayWriter.Write('Token: ')
             $script:sayWriter.Flush()
         }
-        $value = [string] (Read-Value)
+        # Spaces around the token, as a paste brings them, are cut away; spaces alone are nothing
+        # entered, as in ask-secret.sh, and not a token to ask about again.
+        $value = ([string] (Read-Value)).Trim()
         $problem = $null
         $code = $notAToken
         $nothing = [string]::IsNullOrEmpty($value)
         if ($nothing) {
             $problem = 'Nothing was entered.'
         } else {
-            $value = $value.Trim()
             $problem = Get-ShapeProblem $value
             if ($null -eq $problem) {
                 $verdict = if ($Kind -eq 'token') { Test-PersonalToken $value } else { Test-BotToken $value }

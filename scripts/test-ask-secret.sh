@@ -80,10 +80,12 @@ root="$(mktemp -d "${TMPDIR:-/tmp}/hsm-ask-secret-test.XXXXXX")"
 stderr_log="$root/stderr.log"
 log="$root/requests.log"
 server_pid=''
+server_pid6=''
+hsm6=''
 
-# The server is waited for as well: bash 3.2 would tell that it was terminated, with its whole
-# command.
-trap 'kill "$server_pid" 2> /dev/null; wait "$server_pid" 2> /dev/null; rm -rf "$root"' EXIT
+# The servers are waited for as well: bash 3.2 would tell that they were terminated, with their
+# whole command.
+trap 'for process in "$server_pid" "$server_pid6"; do [ -n "$process" ] && kill "$process" 2> /dev/null && wait "$process" 2> /dev/null; done; rm -rf "$root"' EXIT
 
 # The helper as an agent starts it, with one value piped to it. $1 = the value, the rest = the
 # helper's arguments. Sets code, out and err.
@@ -164,11 +166,16 @@ bot_no_name='1234567890:AAAAa-bot-whose-user-name-is-missing'
 bot_ok_false='1234567890:AAAAan-answer-that-is-no-token-at'
 bot_other='1234567890:AAAAanother-token-of-another-bot'
 
-"$python" - "$port" "$log" "$good_token" "$forbidden_token" "$bot_good" "$bot_no_name" "$bot_ok_false" <<'PY' &
+# The server of the test, in the background. $1 = the address it listens on: 127.0.0.1, or ::1.
+# The python process takes the place of the job's shell, so that $! is its own process, the one
+# that is stopped at the end.
+server_of_the_test() {
+  exec "$python" - "$1" "$port" "$log" "$good_token" "$forbidden_token" "$bot_good" "$bot_no_name" "$bot_ok_false" <<'PY'
 import http.server
+import socket
 import sys
 
-port, log, good, forbidden, bot_good, bot_no_name, bot_ok_false = sys.argv[1:8]
+host, port, log, good, forbidden, bot_good, bot_no_name, bot_ok_false = sys.argv[1:9]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -213,22 +220,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(data)
 
 
-http.server.HTTPServer(('127.0.0.1', int(port)), Handler).serve_forever()
+class Server(http.server.HTTPServer):
+    address_family = socket.AF_INET6 if ':' in host else socket.AF_INET
+
+
+Server((host, int(port)), Handler).serve_forever()
 PY
+}
+server_of_the_test 127.0.0.1 &
 server_pid=$!
+
+# ::1 as well, where this machine has it: the same port.
+if "$python" -c 'import socket, sys; socket.socket(socket.AF_INET6).bind(("::1", int(sys.argv[1])))' "$port" 2> /dev/null; then
+  server_of_the_test ::1 &
+  server_pid6=$!
+  hsm6="http://[::1]:$port"
+fi
 
 hsm="http://127.0.0.1:$port"
 ready="$no"
 for attempt in $(seq 15); do
-  if curl -s -o /dev/null "$hsm/"; then
+  if curl -s -o /dev/null "$hsm/" && { [ -z "$hsm6" ] || curl -s -o /dev/null "$hsm6/"; }; then
     ready="$yes"
     break
   fi
   sleep 1
 done
 if [ "$ready" != "$yes" ]; then
-  echo "The server of the test did not start."
-  exit 1
+  if curl -s -o /dev/null "$hsm/"; then
+    # Only the one on ::1 did not start: no request goes through it then.
+    kill "$server_pid6" 2> /dev/null
+    server_pid6=''
+    hsm6=''
+  else
+    echo "The server of the test did not start."
+    exit 1
+  fi
 fi
 
 file="$root/token/hsm-auth.header"
@@ -249,6 +276,13 @@ confirm_that 'kind token without a server: exit 1' "$([ "$code" -eq 1 ] && has_a
 
 run_without_input token --server http://hsm.example.com --dry-run
 confirm_that 'plain http to another machine: exit 1, the token would travel in clear' "$([ "$code" -eq 1 ] && has_all "$out" 'Plain http:// is taken from localhost' && echo "$yes" || echo "$no")" "exit $code: $out"
+
+run_without_input token --server 'http://[2001:db8::1]:8080' --out-file "$file" --dry-run
+confirm_that 'plain http from another address of IPv6: exit 1, the token would travel in clear' "$([ "$code" -eq 1 ] && has_all "$out" 'Plain http:// is taken from localhost' && echo "$yes" || echo "$no")" "exit $code: $out"
+
+# Plain http from ::1 is taken, as the help says.
+run_without_input token --server 'http://[::1]:8080' --out-file "$file" --dry-run
+confirm_that 'plain http from ::1: exit 0, taken as 127.0.0.1 is' "$([ "$code" -eq 0 ] && has_all "$out" 'Check with:  GET http://[::1]:8080/api/v1/products' && echo "$yes" || echo "$no")" "exit $code: $out"
 
 run_without_input token --server 'https://user:pw@hsm.example.com' --dry-run
 confirm_that 'a password in the address: exit 1, and the password is not repeated' "$([ "$code" -eq 1 ] && has_all "$out" 'without a password' && lacks_all "$out" 'user:pw' && echo "$yes" || echo "$no")" "exit $code: $out"
@@ -277,6 +311,22 @@ clear_requests
 run_with_secret "  $good_token  " token --server "$hsm" --out-file "$file" --stdin
 confirm_that 'spaces around the token are cut away: exit 0, the token alone is sent' "$([ "$code" -eq 0 ] && [ "$(requests)" = "GET /api/v1/products [Bearer $good_token]" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
 rm -f "$file"
+
+clear_requests
+run_with_secret '   ' token --server "$hsm" --out-file "$file" --stdin
+confirm_that 'spaces alone are nothing entered: exit 2, and nothing was sent' "$([ "$code" -eq 2 ] && has_all "$out" 'Nothing was entered.' && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
+
+# Where the server listens on ::1 as well, the request goes through it.
+if [ -n "$hsm6" ]; then
+  clear_requests
+  run_with_secret "$good_token" token --server "$hsm6" --out-file "$file" --stdin
+  confirm_that 'plain http from ::1: exit 0, and one request reached the server' "$([ "$code" -eq 0 ] && [ "$(requests)" = "GET /api/v1/products [Bearer $good_token]" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
+  rm -f "$file"
+  run_with_secret "$good_token" token --server "http://[::1]:$closed_port" --out-file "$file" --stdin
+  confirm_that 'nothing answers on ::1: exit 4, and the address is said as it was given' "$([ "$code" -eq 4 ] && has_all "$out" "nothing answers at [::1]:$closed_port" && echo "$yes" || echo "$no")" "exit $code: $out"
+else
+  echo '  ..    the server cannot listen on [::1] from here: a request through it is not tried'
+fi
 
 run_with_secret "$other_token" token --server "$hsm" --out-file "$file" --stdin
 confirm_that 'a token the server does not know: exit 3, and no file' "$([ "$code" -eq 3 ] && has_all "$out" 'did not accept the token (HTTP 401)' && echo "$yes" || echo "$no")" "exit $code: $out"

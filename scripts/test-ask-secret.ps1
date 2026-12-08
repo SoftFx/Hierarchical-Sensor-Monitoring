@@ -176,6 +176,19 @@ try {
     $probe.Stop()
     $hsm = "http://127.0.0.1:$port"
 
+    # ::1 as well, where the server can be listened on from it: the same port.
+    $prefix6 = $null
+    $probe = New-Object System.Net.HttpListener
+    $probe.Prefixes.Add("http://[::1]:$port/")
+    try {
+        $probe.Start()
+        $prefix6 = "http://[::1]:$port/"
+    } catch {
+        $prefix6 = $null
+    } finally {
+        $probe.Close()
+    }
+
     # Tokens of the shape the servers give: 77 characters for HSM, 46 for Telegram.
     $goodToken = 'hsm_pat_v1_' + ('A' * 22) + '.' + ('b' * 43)
     $forbiddenToken = 'hsm_pat_v1_' + ('C' * 22) + '.' + ('d' * 43)
@@ -186,11 +199,14 @@ try {
     $botOther = '1234567890:AAAAanother-token-of-another-bot'
 
     $logPath = Join-Path $root 'requests.log'
-    $server = Start-Job -ArgumentList "$hsm/", $logPath, $goodToken, $forbiddenToken, $botGood, $botNoName, $botOkFalse -ScriptBlock {
-        param($Prefix, $LogPath, $GoodToken, $ForbiddenToken, $BotGood, $BotNoName, $BotOkFalse)
+    $server = Start-Job -ArgumentList "$hsm/", $logPath, $goodToken, $forbiddenToken, $botGood, $botNoName, $botOkFalse, $prefix6 -ScriptBlock {
+        param($Prefix, $LogPath, $GoodToken, $ForbiddenToken, $BotGood, $BotNoName, $BotOkFalse, $Prefix6)
 
         $listener = New-Object System.Net.HttpListener
         $listener.Prefixes.Add($Prefix)
+        if ($Prefix6) {
+            $listener.Prefixes.Add($Prefix6)
+        }
         $listener.Start()
         [IO.File]::WriteAllText("$LogPath.ready", '')
         while ($listener.IsListening) {
@@ -309,6 +325,27 @@ try {
     $requests = Get-Requests
     Confirm-That 'spaces around the token are cut away: exit 0, the token alone is sent' ($run.Code -eq 0 -and $requests.Count -eq 1 -and $requests[0] -eq "GET /api/v1/products [Bearer $goodToken]") "exit $($run.Code): $($run.Out); the requests are: $($requests -join '; ')"
     Remove-Item -LiteralPath $file -Force
+
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') " `t "
+    Confirm-That 'spaces alone are nothing entered, as in ask-secret.sh: exit 2, and nothing was sent' ($run.Code -eq 2 -and $run.Out -like '*Nothing was entered.*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
+    Confirm-NothingSaved $file
+
+    # Plain http from ::1 is taken, as the help says. Where the server listens on ::1 as well, the
+    # request goes through it.
+    if ($prefix6) {
+        Clear-Requests
+        $run = Invoke-WithSecret @('-Kind', 'token', '-Server', "http://[::1]:$port", '-OutFile', $file, '-StdIn') $goodToken
+        $requests = Get-Requests
+        Confirm-That 'plain http from ::1: exit 0, and exactly one request reached the server' ($run.Code -eq 0 -and $requests.Count -eq 1 -and $requests[0] -eq "GET /api/v1/products [Bearer $goodToken]") "exit $($run.Code): $($run.Out); the requests are: $($requests -join '; ')"
+        Remove-Item -LiteralPath $file -Force
+
+        $run = Invoke-WithSecret @('-Kind', 'token', '-Server', "http://[::1]:$closedPort", '-OutFile', $file, '-StdIn') $goodToken
+        Confirm-That 'nothing answers on ::1: exit 4, and the address is said as it was given' ($run.Code -eq 4 -and $run.Out.Contains("nothing answers at [::1]:$closedPort")) "exit $($run.Code): $($run.Out)"
+    } else {
+        Write-Host '  ..    the server cannot listen on [::1] from here: a request through it is not tried' -ForegroundColor Yellow
+    }
+    Confirm-NothingSaved $file
 
     $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') $otherToken
     Confirm-That 'a token the server does not know: exit 3, and no file' ($run.Code -eq 3 -and $run.Out -like '*did not accept the token (HTTP 401)*') "exit $($run.Code): $($run.Out)"
@@ -458,6 +495,15 @@ try {
 
     $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $dryFile, '-DryRun', '-SkipCertificateCheck') $null
     Confirm-That 'a dry run says that the certificate would not be checked' ($run.Code -eq 0 -and $run.Out -like '*certificate of the server would not be checked*') "exit $($run.Code): $($run.Out)"
+
+    # Plain http from ::1 is taken, and the address is said as it was given: Windows PowerShell
+    # writes an address of IPv6 out in full. (Brackets are a pattern of -like: the answer is
+    # searched as it is.)
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', 'http://[::1]:8080', '-OutFile', $dryFile, '-DryRun') $null
+    Confirm-That 'plain http from ::1: exit 0, and the address as it was given' ($run.Code -eq 0 -and $run.Out.Contains('Check with:  GET http://[::1]:8080/api/v1/products')) "exit $($run.Code): $($run.Out)"
+
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', 'http://[2001:db8::1]:8080', '-OutFile', $dryFile, '-DryRun') $null
+    Confirm-That 'plain http from another address of IPv6: exit 1, the token would travel in clear' ($run.Code -eq 1 -and $run.Out -like '*Plain http:// is taken from localhost*') "exit $($run.Code): $($run.Out)"
 
     $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-DryRun') $null
     Confirm-That 'a dry run with a file that exists: exit 5' ($run.Code -eq 5 -and $run.Out -like '*exists already*') "exit $($run.Code): $($run.Out)"

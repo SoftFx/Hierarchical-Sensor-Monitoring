@@ -147,7 +147,7 @@ address_root() {
   [ -n "$authority" ] || fail $exit_usage "$2 must be an address like https://<HSM_DOMAIN>, without a password or a query."
   if [ "$scheme" = http ]; then
     case "$authority" in
-      localhost|localhost:*|127.0.0.1|127.0.0.1:*|'\[::1\]'|'\[::1\]':*) ;;
+      localhost|localhost:*|127.0.0.1|127.0.0.1:*|'[::1]'|'[::1]':*) ;;
       *) fail $exit_usage "$2 must be https://. Plain http:// is taken from localhost, 127.0.0.1 and ::1 alone." ;;
     esac
   fi
