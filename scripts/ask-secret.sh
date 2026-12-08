@@ -493,19 +493,22 @@ check_bot_token() {
 
 # The file takes its content in a new file of its folder, the user's alone from its first byte,
 # and is moved into place at the end: a link of the same name is replaced, never written through.
-# $1 = the content, without the line feed at its end.
+# The access is read off the new file before the move, for it is the same file after it: what is
+# there is not replaced by a file that cannot be kept the user's alone. $1 = the content, without
+# the line feed at its end.
 save_file() {
   local mode
   temporary_file="$(mktemp "$target_folder/.ask-secret.XXXXXX")" || fail $exit_not_saved "$target cannot be saved: no file could be made next to it."
   chmod 600 "$temporary_file" 2> /dev/null || { rm -f "$temporary_file"; fail $exit_not_saved "$target cannot be saved: its access could not be made the user's alone."; }
   printf '%s\n' "$1" > "$temporary_file" || { rm -f "$temporary_file"; fail $exit_not_saved "$target cannot be saved: $temporary_file could not be written."; }
-  mv -f "$temporary_file" "$target" || { rm -f "$temporary_file"; fail $exit_not_saved "$target cannot be saved: it could not be moved into place."; }
-  temporary_file=''
-  mode="$(stat -c '%a' "$target" 2> /dev/null || stat -f '%Lp' "$target" 2> /dev/null)"
+  # A file system that keeps no access rights answers the chmod, and keeps another mode.
+  mode="$(stat -c '%a' "$temporary_file" 2> /dev/null || stat -f '%Lp' "$temporary_file" 2> /dev/null)"
   if [ "$mode" != 600 ]; then
-    rm -f "$target"
+    rm -f "$temporary_file"
     fail $exit_not_saved "$target cannot be saved: its access is not the user's alone (mode $mode). Choose a folder of a file system that keeps access rights."
   fi
+  mv -f "$temporary_file" "$target" || { rm -f "$temporary_file"; fail $exit_not_saved "$target cannot be saved: it could not be moved into place."; }
+  temporary_file=''
 }
 
 
