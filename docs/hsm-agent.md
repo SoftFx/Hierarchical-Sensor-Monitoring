@@ -51,6 +51,7 @@ hsm-agent --uninstall          stop + remove the service (Administrator)
 hsm-agent --check-update       print the installed version and the server's (Administrator; see "Update")
 hsm-agent --update             install the version the server offers (Administrator; see "Update")
 hsm-agent --config <path>      use a config file other than the default
+hsm-agent --version            print the version and the release key the agent trusts
 (no arguments)                 service mode — used by the Windows SCM
 ```
 
@@ -78,27 +79,39 @@ instead of the installed agent's, and a copy cannot replace the binary the servi
 
 - **`--check-update`** prints the installed version and the one the server offers, and changes nothing
   — a fleet can be inventoried with it.
-- **`--update`** downloads the version the server offers when it is newer, stops the service, replaces
-  the installed exe, starts the service again and waits up to 30 s until it is running (its health
-  gate). If the new version does not come up, it is stopped — one that hangs while starting is
-  ended — and the previous one is put back and started. The service is left as it was: running when
-  it ran, stopped again when it had been stopped (the gate has to start it for a moment). A disabled
+- **`--update`** downloads the version the server offers when it is newer, checks that it is a
+  release (next point), stops the service, replaces the installed exe, starts the service again and
+  waits up to 30 s until it is running (its health gate). If the new version does not come up, it is
+  stopped — one that hangs while starting is ended — and the previous one is put back and started.
+  The service is left as it was: running when it ran, stopped again when it had been stopped (the
+  gate has to start it for a moment). A disabled
   service is refused. Waiting for the service's process to exit and ending a hung one take the
   rights the administrator's token has to a process that runs as SYSTEM; where it has none,
   `SeDebugPrivilege` is switched on for that call alone. With neither — a token a policy stripped
   of that privilege — the command says so: the update goes on without the wait, and a version that
   hangs is left running (exit 1). `--config <path>` selects the config as in every mode;
   the service itself keeps reading `%ProgramData%\HSM Agent\config.json`.
+- **`--update` installs nothing that is not a release.** Every agent release carries a signature
+  made with a private key that is in no HSM server (#2117). The server hands out the binary, its
+  SHA-256 and that signature together, so it cannot pass off a program of its own: after the
+  SHA-256, the binary's signature is checked against the release key this agent was built with. One
+  without a valid signature — none served, one of another key, a binary changed after it was signed —
+  is refused: exit 1, nothing is changed, and the service is not even stopped. `--version` names the
+  key the agent trusts. A server that stages no `hsm-agent.exe.sig` (one of a version before this
+  check) offers no signature: `--check-update` says that `--update` would refuse.
 - The same version is "already up to date". An **older** version is installed only with
   `--update --allow-downgrade` (to take back a bad release: point the server at the older agent release
-  first). The agent gone back to has the self-update again. By then this version may have
+  first), and never one older than 0.6.8, the first version that checks the signature: one that old
+  installs whatever its server serves, so it is not gone back to from a server — the install script
+  of that release does it. The agent gone back to has the self-update again, and this version may have
   rewritten `config.json` without its `update` section, so 0.6.7 updates itself as if the switch
   was never set: set `"update": { "enabled": false }` again on a machine where it was off. (Not
   on a server whose certificate the config does not trust: 0.6.7 never updated itself there.
   0.6.6 and earlier cannot read the manifest of a server without self-update, see below.)
-- **`--update` verifies the server's certificate.** For a self-signed one add `--allow-untrusted`: the
-  binary is then checked by its SHA-256 alone, which came over the same connection, and the update says
-  so. `--check-update` and the sensor data are not affected. The flag has no effect when the config
+- **`--update` verifies the server's certificate.** For a self-signed one add `--allow-untrusted`. The
+  update then says that the connection proves nothing about the server: the binary is checked by its
+  SHA-256, which came over the same connection, and by its release signature, which the server cannot
+  make. `--check-update` and the sensor data are not affected. The flag has no effect when the config
   does not allow untrusted certificates; the command says so. Every request goes over TLS; an `http://`
   server address too, as the agent always sends it.
 
@@ -108,7 +121,7 @@ Exit codes, so that a script can tell the outcomes apart:
 |---|---|---|
 | 0 | up to date | updated, or already up to date |
 | 10 | the server offers a newer version | — |
-| 11 | the server offers an older version | older version: `--allow-downgrade` is needed |
+| 11 | the server offers an older version (one older than 0.6.8 too) | older version: `--allow-downgrade` is needed; one older than 0.6.8 is refused with 1, whatever the flags |
 | 1 | error | error, nothing was changed; or the machine is not as it was, and the message says what is left: the previous version could not be put back or started again, or the new one would not stop for the rollback |
 | 2 | — | the new version did not pass the health gate (it did not start, or did not reach RUNNING within 30 s), was rolled back; the previous version runs again |
 

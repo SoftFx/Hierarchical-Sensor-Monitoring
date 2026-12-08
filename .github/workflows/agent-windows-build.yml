@@ -7,20 +7,23 @@ name: HSM Agent build (Windows)
 #   - runs the portable config-parser ctest suite,
 #   - stages the publishable bundle payload (hsm-agent.exe + config.json template + install scripts)
 #     and uploads it as an artifact. The server's per-product download (W6/W7) consumes hsm-agent.exe
-#     (wiring the artifact into the server image is the release step, W9). The exe is unsigned here;
-#     code-signing is a later release step.
+#     (wiring the artifact into the server image is the release step, W9). The exe is built with the
+#     test release key, so it refuses every binary a release lane signs (#2117): agent-release.yml
+#     builds with keys/hsm-release-1.pub.pem and signs what it publishes.
 
 on:
   push:
     branches: [master, develop]
     paths:
       - 'src/agent/**'
+      - 'keys/**'
       - '.github/workflows/agent-windows-build.yml'
   pull_request:
     # ready_for_review so the lane runs when a draft is marked ready.
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'src/agent/**'
+      - 'keys/**'
       - '.github/workflows/agent-windows-build.yml'
   workflow_dispatch:
 
@@ -46,12 +49,17 @@ jobs:
         # DLLs). vcpkg manifest install (static curl[ssl]=Schannel + zlib) runs at configure time.
         # Override VCPKG_BINARY_SOURCES to "clear" so the GHA cache backend (whose tokens aren't
         # reliably exported) is not used — curl builds from source. Same fix the collector lane uses.
+        #
+        # The agent trusts the test release key (#2117): this lane is no release, and one is built with
+        # keys/hsm-release-1.pub.pem and signed (agent-release.yml). The unit tests read the test key
+        # from keys/test/ as well.
         env:
           VCPKG_BINARY_SOURCES: clear
         run: >
           cmake -S src/agent -B build/agent
           -DHSM_AGENT_WERROR=ON
           -DHSM_COLLECTOR_WERROR=ON
+          -DHSM_AGENT_RELEASE_PUBLIC_KEY=${{ github.workspace }}/keys/test/hsm-release-test.pub.pem
           -DCMAKE_TOOLCHAIN_FILE=${{ env.VCPKG_ROOT }}/scripts/buildsystems/vcpkg.cmake
 
       - name: Build

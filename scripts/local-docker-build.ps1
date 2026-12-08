@@ -100,7 +100,10 @@ try {
             throw "-IncludeAgent requires CMake on PATH."
         }
         Write-Host "Building HSM Agent from source into wwwroot (vcpkg + curl)..."
-        cmake -S src/agent -B build/agent "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+        # The agent trusts the test release key (#2117): a build from source is no release, and what a
+        # release lane signs is signed with the private half of keys/hsm-release-1.pub.pem.
+        $releaseKey = Join-Path $repoRoot "keys/test/hsm-release-test.pub.pem"
+        cmake -S src/agent -B build/agent "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" "-DHSM_AGENT_RELEASE_PUBLIC_KEY=$releaseKey"
         if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
         cmake --build build/agent --config Release --parallel
         if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }

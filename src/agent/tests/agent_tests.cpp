@@ -11,7 +11,9 @@
 #include "agent/apply_update.hpp"
 #include "agent/dir_acl.hpp"
 #include "agent/paths.hpp"
+#include "agent/release_signature.hpp"
 #include "agent/server_http.hpp"
+#include "agent/sha256.hpp"
 #include "agent/update_checks.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -36,6 +38,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -304,30 +307,30 @@ namespace
 
     // #2026: --update and --check-update compare the version the server offers with the running
     // one. A newer version is installed, an equal one is "already up to date", and an older one
-    // only with --allow-downgrade (to take back a bad release).
+    // only with --allow-downgrade (to take back a bad release) — down to the floor, not below (#2117,
+    // the next test).
     void UpdateVersionJudgedWithAndWithoutDowngrade()
     {
         using hsm::agent::JudgeUpdate;
         using hsm::agent::UpdateVerdict;
 
         const auto judge = [](const char* offered, bool allow_downgrade) {
-            return JudgeUpdate(offered, "0.6.7", allow_downgrade);
+            return JudgeUpdate(offered, "0.6.9", allow_downgrade);
         };
 
         // Without the flag: strictly newer only.
-        Check(judge("0.6.8", false) == UpdateVerdict::Install, "a newer patch is installed");
+        Check(judge("0.6.10", false) == UpdateVerdict::Install, "a newer patch is installed");
         Check(judge("0.7.0", false) == UpdateVerdict::Install, "a newer minor is installed");
         Check(judge("1.0.0", false) == UpdateVerdict::Install, "a newer major is installed");
-        Check(judge("0.6.70", false) == UpdateVerdict::Install, "the parts compare as numbers, not as text (70 is more than 7)");
-        Check(judge("0.6.7", false) == UpdateVerdict::UpToDate, "the same version is up to date");
-        Check(judge("0.6.6", false) == UpdateVerdict::Older, "an older patch is refused");
-        Check(judge("0.5.99", false) == UpdateVerdict::Older, "an older minor is refused");
+        Check(judge("0.6.90", false) == UpdateVerdict::Install, "the parts compare as numbers, not as text (90 is more than 9)");
+        Check(judge("0.6.9", false) == UpdateVerdict::UpToDate, "the same version is up to date");
+        Check(judge("0.6.8", false) == UpdateVerdict::Older, "an older patch is refused");
+        Check(judge("0.5.99", false) == UpdateVerdict::BelowFloor, "an older minor is under the floor");
 
         // With the flag an older version is installed too; an equal one still changes nothing.
-        Check(judge("0.6.6", true) == UpdateVerdict::Install, "an older patch is installed with --allow-downgrade");
-        Check(judge("0.5.99", true) == UpdateVerdict::Install, "an older minor is installed with --allow-downgrade");
-        Check(judge("0.6.8", true) == UpdateVerdict::Install, "a newer version is installed with --allow-downgrade as well");
-        Check(judge("0.6.7", true) == UpdateVerdict::UpToDate, "the same version is up to date with --allow-downgrade too");
+        Check(judge("0.6.8", true) == UpdateVerdict::Install, "the floor itself is installed with --allow-downgrade");
+        Check(judge("0.6.10", true) == UpdateVerdict::Install, "a newer version is installed with --allow-downgrade as well");
+        Check(judge("0.6.9", true) == UpdateVerdict::UpToDate, "the same version is up to date with --allow-downgrade too");
 
         // A text that is not x.y.z, and nothing else but whitespace around it, is neither newer nor
         // older: the commands refuse it. A pre-release is not a release: taken for its number, it
@@ -336,16 +339,39 @@ namespace
         Check(judge("", false) == UpdateVerdict::Unreadable, "an empty version");
         Check(judge("0.6", false) == UpdateVerdict::Unreadable, "a version without its patch part");
         Check(judge("latest", false) == UpdateVerdict::Unreadable, "a word");
-        Check(judge("0.6.8-rc1", false) == UpdateVerdict::Unreadable, "a pre-release");
-        Check(JudgeUpdate("0.6.7-rc1", "0.6.7", false) == UpdateVerdict::Unreadable, "not even next to its own number");
-        Check(judge("v0.6.8", false) == UpdateVerdict::Unreadable, "a leading v");
-        Check(judge("0.6.8 beta", false) == UpdateVerdict::Unreadable, "text after a space");
-        Check(judge("0.6.8.1", false) == UpdateVerdict::Unreadable, "a fourth number");
+        Check(judge("0.6.10-rc1", false) == UpdateVerdict::Unreadable, "a pre-release");
+        Check(JudgeUpdate("0.6.9-rc1", "0.6.9", false) == UpdateVerdict::Unreadable, "not even next to its own number");
+        Check(judge("v0.6.10", false) == UpdateVerdict::Unreadable, "a leading v");
+        Check(judge("0.6.10 beta", false) == UpdateVerdict::Unreadable, "text after a space");
+        Check(judge("0.6.10.1", false) == UpdateVerdict::Unreadable, "a fourth number");
         Check(judge("1.-1.0", false) == UpdateVerdict::Unreadable, "a negative part");
-        Check(judge("+0.6.8", false) == UpdateVerdict::Unreadable, "a plus before a part: digits only");
+        Check(judge("+0.6.10", false) == UpdateVerdict::Unreadable, "a plus before a part: digits only");
         Check(judge("2147483648.0.0", false) == UpdateVerdict::Unreadable, "a part too large to be one");
-        Check(JudgeUpdate("0.6.8", "0.6", false) == UpdateVerdict::Unreadable, "an installed version that is not x.y.z");
-        Check(judge(" 0.6.8\n", false) == UpdateVerdict::Install, "whitespace around the number is not text");
+        Check(JudgeUpdate("0.6.10", "0.6", false) == UpdateVerdict::Unreadable, "an installed version that is not x.y.z");
+        Check(judge(" 0.6.10\n", false) == UpdateVerdict::Install, "whitespace around the number is not text");
+    }
+
+    // #2117: an agent older than kOldestInstallableVersion takes any binary its server serves, so a
+    // downgrade to one and an update after it would be the road back in for whoever took the server
+    // over. Nothing under the floor is installed, whatever the flag says.
+    void UpdateNothingBelowTheFirstVersionThatChecks()
+    {
+        using hsm::agent::JudgeUpdate;
+        using hsm::agent::kOldestInstallableVersion;
+        using hsm::agent::UpdateVerdict;
+
+        CheckEq(std::string(kOldestInstallableVersion), std::string("0.6.8"), "the floor is the first version that checks the signature");
+
+        for (const char* under : { "0.6.7", "0.6.0", "0.5.99", "0.0.1" })
+        {
+            Check(JudgeUpdate(under, "0.6.9", false) == UpdateVerdict::BelowFloor, std::string(under) + " is under the floor");
+            Check(JudgeUpdate(under, "0.6.9", true) == UpdateVerdict::BelowFloor, std::string(under) + " is under the floor with --allow-downgrade too");
+        }
+        // The floor itself is a version this agent installs; an equal version is still up to date,
+        // under the floor or not.
+        Check(JudgeUpdate(kOldestInstallableVersion, "0.6.9", true) == UpdateVerdict::Install, "the floor is not under itself");
+        Check(JudgeUpdate("0.6.7", "0.6.7", false) == UpdateVerdict::UpToDate, "an agent under the floor, offered its own version, is up to date");
+        Check(JudgeUpdate("0.6.9", "0.6.9", false) == UpdateVerdict::UpToDate, "an agent at the floor, offered its own version, is up to date");
     }
 
     // Guards the sensor-group directive name<->field mapping (#1198): a typo (e.g. "disk" pointing at
@@ -1820,7 +1846,7 @@ namespace
             CloseHandle(back);
     }
 
-    // --- What stands between the server and the binary --update installs (#2026) -------------------
+    // --- What stands between the server and the binary --update installs (#2026, #2117) ---------
     // The checks themselves, as they are: what a later change to them would get past CI otherwise.
 
     void UpdateManifestCarriesAVersionAndAHash()
@@ -1844,6 +1870,28 @@ namespace
         Check(!ParseVersionManifest("<html>a proxy's page</html>", offered), "not a manifest");
     }
 
+    // #2117: the manifest carries the detached release signature of the binary, base64. It is read
+    // when it is there and is not when it is not — a manifest without one is still the manifest of a
+    // server, one that offers nothing this agent installs (the staging tests say how that is refused).
+    void UpdateManifestCarriesTheSignature()
+    {
+        using hsm::agent::ParseVersionManifest;
+        hsm::agent::Offered offered;
+
+        Check(ParseVersionManifest(R"({"version":"0.6.9","sha256":"d","signature":"T13w"})", offered), "a manifest with all three");
+        CheckEq(offered.signature, std::string("T13w"), "the signature, as the text gives it");
+        Check(ParseVersionManifest(R"({"signature":"SIG==","version":"0.6.9","sha256":"d"})", offered) && offered.signature == "SIG==" && offered.version == "0.6.9",
+              "the signature first, and the rest read after it");
+
+        // Without one: the manifest is read, and the signature is not left over from an earlier read.
+        Check(ParseVersionManifest(R"({ "version": "0.6.10", "sha256": "e" })", offered) && offered.signature.empty(),
+              "a manifest without a signature is a manifest, with no signature");
+        Check(ParseVersionManifest(R"({ "version": "0.6.10", "sha256": "e", "signature": "" })", offered) && offered.signature.empty(),
+              "an empty signature is none");
+        Check(ParseVersionManifest(R"({ "version": "0.6.10", "sha256": "e", "signature": 123 })", offered) && offered.signature.empty(),
+              "a signature that is not a string is none");
+    }
+
     void UpdateCertificateIsCheckedUnlessAccepted()
     {
         using hsm::agent::SkipsCertificateChecks;
@@ -1859,8 +1907,234 @@ namespace
         }
     }
 
+    // --- The release signature (#2117) -----------------------------------------------------------------
+    //
+    // The test key: keys/test/hsm-release-test.pem and its public half next to it, a private key in
+    // the repository on purpose, for the lanes and for builds made from source. The vectors below
+    // are its signature of the three bytes "abc", and each test gives that key as the one to trust:
+    // the tests run the same whatever key the build was given. The one test that looks at the key of
+    // the build is the last of them.
+
+    std::vector<BYTE> BytesOfHex(const std::string& hex)
+    {
+        std::vector<BYTE> bytes;
+        for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
+            bytes.push_back(static_cast<BYTE>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+        return bytes;
+    }
+
+    std::string HexOfBytes(const BYTE* bytes, std::size_t size)
+    {
+        std::ostringstream hex;
+        for (std::size_t i = 0; i < size; ++i)
+            hex << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(bytes[i]);
+        return hex.str();
+    }
+
+    // The SHA-256 of "abc".
+    const std::vector<BYTE>& AbcSha256()
+    {
+        static const std::vector<BYTE> sha256 = BytesOfHex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        return sha256;
+    }
+
+    // The SHA-256 of "abd": the same three bytes with one changed.
+    const std::vector<BYTE>& AbdSha256()
+    {
+        static const std::vector<BYTE> sha256 = BytesOfHex("a52d159f262b2c6ddb724a61840befc36eb30c88877a4030b65cbe86298449c9");
+        return sha256;
+    }
+
+    // The test key's detached signature of "abc", base64, as `openssl dgst -sha256 -sign` wrote it.
+    const char* const kAbcSignedByTheTestKey =
+        "T13wnZ/TTpQck6aFbgBznpgmbzUf/bQJ+DYIsx9/IauYxZuy+bHYVDdW30mJ7Mh+7v0K+X6/pxRkv7dCbPZurHr2QJR64cKfQ5s57T9RHTTO8PvnCXRUNVZFGdTop9qO/"
+        "MPi2tTZxLS6U4Rt7ZmMN29wPWvV9gZCOLnSN/ju20J8ddDwTcdyNWNeQokb4cG5W1iJ7ywQEoRefuon+1oRmGoOeEFv4CwEmQz78iQ0nsQxpK56kYVSVhn5lBM+VmXqk/"
+        "inR28SARFd4nGZXE5BZfl9QtC2Om1TwPxRn30EwYbabm4m7aPTruDwmaBaF6YxQaFNDrmNSWNev/84QK0CjD4qW85sUdw41dWFadLsUQoXKAKYOczC5hKs5k0g4ZnqNtWdcRFb"
+        "GhrK2VPqDfXLf/oQfeeNhZhg1uDROcd73HSjsdad1/LmGw2jWqFP+XVS5t1tZGXGrrP8GImjy/mp4OId/CoeBgO5vYoELrmhttCdTAOtt/M1aba7JzZDEd/z";
+
+    std::vector<BYTE> AbcSignedByTheTestKey()
+    {
+        std::vector<BYTE> signature;
+        Check(hsm::agent::DecodeBase64(kAbcSignedByTheTestKey, signature) && signature.size() == 384, "the test vector decodes to a 3072-bit signature");
+        return signature;
+    }
+
+    // The public half of the test key: the DER its PEM's body is.
+    std::vector<BYTE> TestKeyDer()
+    {
+        const std::filesystem::path pem = std::filesystem::path(HSM_AGENT_SOURCE_DIR) / "../../keys/test/hsm-release-test.pub.pem";
+        const std::string text = ReadText(pem);
+        const auto begin = text.find("-----BEGIN PUBLIC KEY-----");
+        const auto end = text.find("-----END PUBLIC KEY-----");
+        std::vector<BYTE> der;
+        if (begin == std::string::npos || end == std::string::npos)
+        {
+            std::cerr << "  FAIL: " << pem.string() << " has no PUBLIC KEY block\n";
+            ++g_failures;
+            return der;
+        }
+        Check(hsm::agent::DecodeBase64(text.substr(begin + 26, end - begin - 26), der), "the PEM's body is base64");
+        return der;
+    }
+
+    // A key that is not the test key: the same DER with one byte of its modulus changed. It loads
+    // as a key, and signs nothing that was signed.
+    std::vector<BYTE> AnotherKeyDer()
+    {
+        std::vector<BYTE> der = TestKeyDer();
+        // The modulus is the long INTEGER in the middle of the DER; its last bytes are right before
+        // the five of the public exponent (02 03 01 00 01).
+        if (der.size() > 32)
+            der[der.size() - 32] ^= 0xFF;
+        return der;
+    }
+
+    void UpdateSignatureOfATrustedKeyIsTrusted()
+    {
+        using hsm::agent::SignatureVerdict;
+        using hsm::agent::VerifyReleaseSignature;
+        const std::vector<BYTE> signature = AbcSignedByTheTestKey();
+        const std::vector<BYTE> key = TestKeyDer();
+
+        Check(VerifyReleaseSignature(AbcSha256().data(), signature, key) == SignatureVerdict::Trusted, "the test key's signature of \"abc\" is the test key's");
+        // openssl wrote the vector and Windows CNG checks it: two implementations, one signature.
+        std::string why;
+        Check(hsm::agent::SignatureIsTrustedBy({ key }, AbcSha256().data(), kAbcSignedByTheTestKey, why), "trusted through the manifest's base64: " + why);
+
+        // How a key is replaced (#2117): an agent that trusts the new key and the old one takes a
+        // release signed with either, whichever comes first in its list.
+        Check(hsm::agent::SignatureIsTrustedBy({ AnotherKeyDer(), key }, AbcSha256().data(), kAbcSignedByTheTestKey, why),
+              "trusted when another key comes first in the list: " + why);
+        // A key that cannot be loaded is stepped over, not refused on.
+        Check(hsm::agent::SignatureIsTrustedBy({ std::vector<BYTE>{ 0x30, 0x03 }, key }, AbcSha256().data(), kAbcSignedByTheTestKey, why),
+              "trusted when a key before it cannot be loaded: " + why);
+    }
+
+    void UpdateSignatureOfAnotherKeyOrOtherBytesIsRefused()
+    {
+        using hsm::agent::SignatureVerdict;
+        using hsm::agent::VerifyReleaseSignature;
+        const std::vector<BYTE> signature = AbcSignedByTheTestKey();
+        std::string why;
+
+        Check(VerifyReleaseSignature(AbcSha256().data(), signature, AnotherKeyDer()) == SignatureVerdict::NotTrusted, "a signature is not another key's");
+        Check(VerifyReleaseSignature(AbdSha256().data(), signature, TestKeyDer()) == SignatureVerdict::NotTrusted, "a signature is not of other bytes");
+
+        Check(!hsm::agent::SignatureIsTrustedBy({ AnotherKeyDer() }, AbcSha256().data(), kAbcSignedByTheTestKey, why) &&
+                  why.find("no valid release signature") != std::string::npos,
+              "a key the agent does not trust: said so (" + why + ")");
+        Check(!hsm::agent::SignatureIsTrustedBy({ TestKeyDer() }, AbdSha256().data(), kAbcSignedByTheTestKey, why) &&
+                  why.find("no valid release signature") != std::string::npos,
+              "other bytes: said so (" + why + ")");
+    }
+
+    void UpdateSignatureThatIsNotOneIsRefused()
+    {
+        using hsm::agent::SignatureVerdict;
+        using hsm::agent::VerifyReleaseSignature;
+        const std::vector<BYTE> signature = AbcSignedByTheTestKey();
+        const std::vector<BYTE> key = TestKeyDer();
+        std::string why;
+
+        // No signature at all: a server that stages none. Said apart from a bad one.
+        Check(VerifyReleaseSignature(AbcSha256().data(), {}, key) == SignatureVerdict::NotTrusted, "nothing is not a signature");
+        Check(!hsm::agent::SignatureIsTrustedBy({ key }, AbcSha256().data(), "", why) && why.find("no release signature") != std::string::npos,
+              "an empty signature is the server's missing one (" + why + ")");
+
+        // Changed, cut, longer: none of it is the signature that was made.
+        std::vector<BYTE> changed = signature;
+        changed[changed.size() - 1] ^= 0x01;
+        Check(VerifyReleaseSignature(AbcSha256().data(), changed, key) == SignatureVerdict::NotTrusted, "one bit changed");
+        Check(VerifyReleaseSignature(AbcSha256().data(), std::vector<BYTE>(signature.begin(), signature.begin() + 100), key) == SignatureVerdict::NotTrusted,
+              "cut short");
+        std::vector<BYTE> longer = signature;
+        longer.push_back(0);
+        Check(VerifyReleaseSignature(AbcSha256().data(), longer, key) == SignatureVerdict::NotTrusted, "one byte longer");
+        Check(VerifyReleaseSignature(AbcSha256().data(), std::vector<BYTE>(1025, 0x41), key) == SignatureVerdict::NotTrusted, "a file, not a signature");
+
+        // Text that is not base64 is not a signature either: a character outside the alphabet,
+        // something after the padding, nothing but padding.
+        for (const char* not_base64 : { "T_==", "TQ==TQ==", "====", "*" })
+        {
+            const bool trusted = hsm::agent::SignatureIsTrustedBy({ key }, AbcSha256().data(), not_base64, why);
+            Check(!trusted && why.find("not base64") != std::string::npos, std::string("'") + not_base64 + "' is not base64 (" + why + ")");
+        }
+
+        // A key that is not a key: nothing can be checked against it, which is not a verdict on the
+        // signature. Said so: the agent is the one to install again.
+        Check(VerifyReleaseSignature(AbcSha256().data(), signature, { 0x30, 0x03 }) == SignatureVerdict::CannotCheck, "two bytes are not a key");
+        Check(VerifyReleaseSignature(AbcSha256().data(), signature, {}) == SignatureVerdict::CannotCheck, "no key");
+        Check(!hsm::agent::SignatureIsTrustedBy({ { 0x30, 0x03 } }, AbcSha256().data(), kAbcSignedByTheTestKey, why) &&
+                  why.find("cannot be loaded") != std::string::npos,
+              "a key that cannot be loaded is said to be that (" + why + ")");
+        Check(!hsm::agent::SignatureIsTrustedBy({}, AbcSha256().data(), kAbcSignedByTheTestKey, why) && why.find("cannot be loaded") != std::string::npos,
+              "no key at all is said to be that (" + why + ")");
+    }
+
+    void UpdateBase64IsDecodedStrictly()
+    {
+        using hsm::agent::DecodeBase64;
+        std::vector<BYTE> decoded;
+
+        Check(DecodeBase64("TQ==", decoded) && decoded == std::vector<BYTE>{ 0x4D }, "one byte");
+        Check(DecodeBase64(" T\tQ\r\n== ", decoded) && decoded == std::vector<BYTE>{ 0x4D }, "whitespace is skipped: the line ends of a PEM");
+        Check(DecodeBase64("////", decoded) && decoded == std::vector<BYTE>{ 0xFF, 0xFF, 0xFF }, "every letter of the alphabet");
+
+        // What the system is lenient about: a last group without its padding decodes all the same.
+        Check(DecodeBase64("T13", decoded) && decoded.size() == 2, "two bytes without the padding");
+
+        // What it refuses: the whole text, not the part up to the flaw.
+        Check(!DecodeBase64("", decoded) && decoded.empty(), "nothing is not base64");
+        Check(!DecodeBase64("   ", decoded), "whitespace alone is nothing");
+        Check(!DecodeBase64("T_==", decoded), "a character outside the alphabet");
+        Check(!DecodeBase64("TQ==TQ==", decoded), "something after the padding");
+        Check(!DecodeBase64("TQ=", decoded), "padding cut short");
+        Check(!DecodeBase64("====", decoded), "nothing but padding");
+    }
+
+    // The key of this build: the one CMake was given, whole. A release lane reads the fingerprint
+    // --version prints and tells by it that the agent it built is the one it meant to build.
+    void ReleaseKeyIsTheOneTheBuildWasGiven()
+    {
+        using hsm::agent::ReleaseKeyFingerprint;
+        using hsm::agent::ReleaseKeysDer;
+        using hsm::agent::SignatureVerdict;
+
+        Check(ReleaseKeysDer().size() == 1, "one release key, read");
+        if (ReleaseKeysDer().empty())
+            return;
+
+        // The file the build was given, as the test reads it, against what the agent carries.
+        const std::string pem = ReadText(std::filesystem::path(HSM_AGENT_RELEASE_PUBLIC_KEY_FILE));
+        const std::size_t body = pem.find("-----BEGIN PUBLIC KEY-----") + 26;
+        std::vector<BYTE> der;
+        Check(hsm::agent::DecodeBase64(pem.substr(body, pem.find("-----END PUBLIC KEY-----") - body), der), "the key file's PEM body is base64");
+        Check(ReleaseKeysDer().front() == der, "the agent carries exactly the key the build was given");
+
+        // The fingerprint is of that key: the SHA-256 of its DER, lower-case hex.
+        hsm::agent::Sha256 sha256;
+        BYTE digest[32] = {};
+        Check(sha256.Valid() && sha256.Update(der.data(), der.size()) && sha256.Finish(digest), "the key can be hashed");
+        CheckEq(ReleaseKeyFingerprint(), HexOfBytes(digest, 32), "the fingerprint is the SHA-256 of the key's DER");
+
+        // And it is a key: CNG loads it. A signature it did not make is NotTrusted, never CannotCheck.
+        Check(hsm::agent::VerifyReleaseSignature(AbcSha256().data(), AbcSignedByTheTestKey(), ReleaseKeysDer().front()) != SignatureVerdict::CannotCheck,
+              "the key of the build loads");
+
+        // Built with the test key, as the per-PR lane is: the whole way, from the PEM through CMake
+        // to the check, on a signature made by openssl. Asked of the key itself, read from keys/test/
+        // — not of a fingerprint written out here, which one wrong letter would silence.
+        std::string why;
+        if (ReleaseKeysDer().front() == TestKeyDer())
+        {
+            Check(hsm::agent::SignatureIsTrustedBy(ReleaseKeysDer(), AbcSha256().data(), kAbcSignedByTheTestKey, why),
+                  "built with the test key: its signature is trusted through the keys of the build (" + why + ")");
+        }
+    }
+
     void UpdateStagedBinaryIsHashedAndRemovedOnAMismatch()
     {
+        const std::vector<std::vector<BYTE>> test_key{ TestKeyDer() };
         ScratchDir dir{ "stage" };
         const std::filesystem::path file = dir.path / "hsm-agent.new.exe";
         const std::wstring path = file.wstring();
@@ -1869,7 +2143,8 @@ namespace
         const std::vector<char> download{ 'a', 'b', 'c' };
         const std::string abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"; // SHA-256("abc")
 
-        Check(hsm::agent::StageDownloaded(download, abc, path, staged, error), "a download whose SHA-256 is the manifest's is staged: " + error);
+        Check(hsm::agent::StageDownloadedTrusting(test_key, download, abc, kAbcSignedByTheTestKey, path, staged, error),
+              "a download with the manifest's SHA-256 and the test key's signature is staged: " + error);
         Check(staged.handle != INVALID_HANDLE_VALUE, "and held");
         // Held without sharing: nothing else opens it, not to read.
         const HANDLE other = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -1880,26 +2155,77 @@ namespace
         CheckEq(ReadText(file), std::string("abc"), "let go, it is what was downloaded");
         std::filesystem::remove(file);
 
-        // Larger than one read of the hash: the whole file is hashed, chunk after chunk.
-        // (SHA-256 of a million 'a'.)
+        // Larger than one read of the hash: the whole file is hashed, chunk after chunk. Said by the
+        // hash the refusal names (SHA-256 of a million 'a'), and by what is refused next: not the
+        // hash, of which there is none in this signature, but the signature.
         const std::vector<char> million(1000000, 'a');
-        Check(hsm::agent::StageDownloaded(million, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", path, staged, error),
+        const std::string million_hash = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+        Check(!hsm::agent::StageDownloadedTrusting(test_key, million, abc, kAbcSignedByTheTestKey, path, staged, error) && error.find(million_hash) != std::string::npos,
               "a download of many chunks is hashed whole: " + error);
+        Check(!hsm::agent::StageDownloadedTrusting(test_key, million, million_hash, kAbcSignedByTheTestKey, path, staged, error) &&
+                  error.find("SHA-256") == std::string::npos,
+              "with the hash it announces, it is not the hash that refuses it: " + error);
         staged.Reset();
         std::filesystem::remove(file);
 
         // Another hash than the manifest's: refused, and nothing is left to swap in.
         const std::string other_hash(64, '0');
-        Check(!hsm::agent::StageDownloaded(download, other_hash, path, staged, error), "another SHA-256 is refused");
+        Check(!hsm::agent::StageDownloadedTrusting(test_key, download, other_hash, kAbcSignedByTheTestKey, path, staged, error), "another SHA-256 is refused");
         Check(error.find("SHA-256 mismatch") != std::string::npos && error.find(abc) != std::string::npos, "the message says both hashes: " + error);
         Check(staged.handle == INVALID_HANDLE_VALUE, "nothing is held");
         Check(!std::filesystem::exists(file), "and nothing is left staged");
 
         // An empty download, and a place the file cannot be written to.
-        Check(!hsm::agent::StageDownloaded({}, abc, path, staged, error) && !std::filesystem::exists(file), "an empty download is refused");
+        Check(!hsm::agent::StageDownloadedTrusting(test_key, {}, abc, kAbcSignedByTheTestKey, path, staged, error) && !std::filesystem::exists(file),
+              "an empty download is refused");
         const std::wstring nowhere = (dir.path / "no such folder" / "hsm-agent.new.exe").wstring();
-        Check(!hsm::agent::StageDownloaded(download, abc, nowhere, staged, error) && staged.handle == INVALID_HANDLE_VALUE,
+        Check(!hsm::agent::StageDownloadedTrusting(test_key, download, abc, kAbcSignedByTheTestKey, nowhere, staged, error) && staged.handle == INVALID_HANDLE_VALUE,
               "a file that cannot be written is refused: " + error);
+    }
+
+    // #2117: what the server serves is installed only with a release signature of a key the agent
+    // trusts. The hash and the manifest are the server's own word; the signature is not.
+    void UpdateStagedBinaryIsInstalledOnlyWithAReleaseSignature()
+    {
+        const std::vector<std::vector<BYTE>> test_key{ TestKeyDer() };
+        ScratchDir dir{ "signature" };
+        const std::filesystem::path file = dir.path / "hsm-agent.new.exe";
+        const std::wstring path = file.wstring();
+        hsm::agent::StagedFile staged;
+        std::string error;
+        const std::vector<char> download{ 'a', 'b', 'c' };
+        const std::string abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"; // SHA-256("abc")
+        const auto refused = [&](const std::string& expected, const char* what) {
+            Check(error.find(expected) != std::string::npos, std::string(what) + ": said so (" + error + ")");
+            Check(staged.handle == INVALID_HANDLE_VALUE, std::string(what) + ": nothing is held");
+            Check(!std::filesystem::exists(file), std::string(what) + ": nothing is left staged");
+        };
+
+        // No signature: a server that stages none. Its hash matches — it is the server's own — and
+        // nothing is installed.
+        Check(!hsm::agent::StageDownloadedTrusting(test_key, download, abc, "", path, staged, error), "no signature is refused");
+        refused("no release signature", "no signature");
+
+        // A signature that is not a release key's: the vector with its last letter changed.
+        std::string changed_base64 = kAbcSignedByTheTestKey;
+        changed_base64.back() = changed_base64.back() == 'z' ? 'y' : 'z';
+        Check(!hsm::agent::StageDownloadedTrusting(test_key, download, abc, changed_base64, path, staged, error), "a changed signature is refused");
+        refused("no valid release signature", "a changed signature");
+
+        // Signed by the test key, by an agent that trusts another.
+        Check(!hsm::agent::StageDownloadedTrusting({ AnotherKeyDer() }, download, abc, kAbcSignedByTheTestKey, path, staged, error),
+              "a signature of a key the agent does not trust is refused");
+        refused("no valid release signature", "another key's signature");
+
+        // Text that is not base64.
+        Check(!hsm::agent::StageDownloadedTrusting(test_key, download, abc, "T_==", path, staged, error), "text that is not a signature is refused");
+        refused("not base64", "not base64");
+
+        // The same bytes, signed, with the manifest's hash: installed. The hash is checked first, so
+        // a signature of other bytes does not get as far as the signature: the hash says it.
+        Check(hsm::agent::StageDownloadedTrusting(test_key, download, abc, kAbcSignedByTheTestKey, path, staged, error), "signed by a trusted key: staged (" + error + ")");
+        staged.Reset();
+        std::filesystem::remove(file);
     }
 
     // --- The stop / swap / start / health gate / rollback of --update (#2026), on a temp dir -----
@@ -2229,6 +2555,7 @@ namespace
             { "agent_topcpu_rejects_bad_config", TopCpuRejectsBadConfig },
             { "agent_config_retired_update_section_loads", RetiredUpdateSectionLoads },
             { "agent_update_version_judged_with_and_without_downgrade", UpdateVersionJudgedWithAndWithoutDowngrade },
+            { "agent_update_nothing_below_the_first_version_that_checks", UpdateNothingBelowTheFirstVersionThatChecks },
             { "agent_sensor_group_flag_maps_names", SensorGroupFlagMapsNames },
             { "agent_launch_hint_message_guides_the_operator", LaunchHintMessageGuidesTheOperator },
             { "agent_retired_port_names_only_the_old_two", RetiredPortNamesOnlyTheOldTwo },
@@ -2249,8 +2576,15 @@ namespace
             { "agent_update_privilege_is_switched_on_for_a_moment", UpdatePrivilegeIsSwitchedOnForAMoment },
             { "agent_update_process_the_dacl_refuses_is_opened_by_privilege", UpdateProcessTheDaclRefusesIsOpenedByPrivilege },
             { "agent_update_manifest_needs_a_version_and_a_hash", UpdateManifestCarriesAVersionAndAHash },
+            { "agent_update_manifest_carries_the_signature", UpdateManifestCarriesTheSignature },
             { "agent_update_certificate_is_checked_unless_accepted", UpdateCertificateIsCheckedUnlessAccepted },
             { "agent_update_staged_binary_is_hashed_and_removed_on_a_mismatch", UpdateStagedBinaryIsHashedAndRemovedOnAMismatch },
+            { "agent_update_staged_binary_is_installed_only_with_a_release_signature", UpdateStagedBinaryIsInstalledOnlyWithAReleaseSignature },
+            { "agent_update_signature_of_a_trusted_key_is_trusted", UpdateSignatureOfATrustedKeyIsTrusted },
+            { "agent_update_signature_of_another_key_or_other_bytes_is_refused", UpdateSignatureOfAnotherKeyOrOtherBytesIsRefused },
+            { "agent_update_signature_that_is_not_one_is_refused", UpdateSignatureThatIsNotOneIsRefused },
+            { "agent_update_base64_is_decoded_strictly", UpdateBase64IsDecodedStrictly },
+            { "agent_release_key_is_the_one_the_build_was_given", ReleaseKeyIsTheOneTheBuildWasGiven },
             { "agent_apply_update_swaps_and_starts_the_new_binary", ApplyUpdateSwapsAndStartsTheNewBinary },
             { "agent_apply_update_nothing_staged_changes_nothing", ApplyUpdateNothingStagedChangesNothing },
             { "agent_apply_update_service_not_stopped_keeps_binary", ApplyUpdateServiceNotStoppedKeepsBinary },

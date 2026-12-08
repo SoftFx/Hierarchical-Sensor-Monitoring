@@ -5,8 +5,10 @@ An always-on, CLR-free Windows service that hosts the native collector
 disks, network, and the collector's own self-sensors) to an HSM server.
 
 It is a *probe*: drop it on a machine, it installs as an auto-start service, connects with a
-per-product access key, and reports — **with zero client-side configuration**. The single signed
-`hsm-agent.exe` is byte-identical across every download; only the bundled `config.json` differs
+per-product access key, and reports — **with zero client-side configuration**. The single
+`hsm-agent.exe` is byte-identical across every download, and a release of it carries a signature made
+with a key no HSM server holds ([`keys/README.md`](../../keys/README.md), #2117); only the bundled
+`config.json` differs
 (server address + key). Part of epic
 [#1167](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/1167).
 
@@ -35,10 +37,16 @@ On Windows the build is **statically linked** (`x64-windows-static` triplet + st
 that runs on a clean machine with no libcurl/zlib DLLs or VC++ redistributable (curl uses Schannel,
 so no OpenSSL). Don't pass `-DVCPKG_TARGET_TRIPLET` unless you intend to override this.
 
+The agent trusts a **release key** (#2117): `--update` installs nothing that is not signed with it.
+`HSM_AGENT_RELEASE_PUBLIC_KEY` names the public half's PEM, which CMake reads and generates into the
+build. It defaults to `keys/hsm-release-1.pub.pem`, the production key, and a configure that does not
+find it stops: only a release is built with it. A build that is not a release passes the test key:
+
 ```sh
 cmake -S src/agent -B src/agent/build/debug \
       -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake \
-      -DCMAKE_BUILD_TYPE=Debug -DHSM_AGENT_WERROR=ON -DHSM_COLLECTOR_WERROR=ON
+      -DCMAKE_BUILD_TYPE=Debug -DHSM_AGENT_WERROR=ON -DHSM_COLLECTOR_WERROR=ON \
+      -DHSM_AGENT_RELEASE_PUBLIC_KEY=<repository>/keys/test/hsm-release-test.pub.pem
 cmake --build src/agent/build/debug
 ctest --test-dir src/agent/build/debug --output-on-failure   # config parser unit tests
 ```
@@ -53,16 +61,21 @@ hsm-agent --console               run in the foreground (Ctrl-C to stop) — deb
 hsm-agent --install               register the auto-start service (Administrator)
 hsm-agent --uninstall             stop + remove the service (Administrator)
 hsm-agent --check-update          print the installed version and the server's (Administrator)
-hsm-agent --update                install the version the server offers when it is newer
-                                  (--allow-downgrade: also an older one; --allow-untrusted: a
-                                  server certificate that is not trusted) (Administrator)
+hsm-agent --update                install the version the server offers when it is newer, provided
+                                  it carries a release signature of a key the agent trusts
+                                  (--allow-downgrade: also an older one, never below 0.6.8;
+                                  --allow-untrusted: a server certificate that is not trusted)
+                                  (Administrator)
+hsm-agent --version               print the version and the release key the agent trusts
 hsm-agent --config <path>         override the config location
 (no arguments)                    service mode — used by the Windows SCM
 ```
 
 The agent does not update itself: an administrator runs `--check-update` or `--update` on the machine,
 as the installed exe (a copy is refused) (#2026; both need the installed service; exit codes in
-[docs/hsm-agent.md](../../docs/hsm-agent.md#update)).
+[docs/hsm-agent.md](../../docs/hsm-agent.md#update)). A binary without a valid release signature is
+refused and nothing is changed (#2117); a server that stages no `hsm-agent.exe.sig` has nothing
+installed from it, and `--check-update` says so.
 
 Install drops the service `HSMAgent` as **Automatic (Delayed)** with crash auto-restart, and
 registers the `HSMAgent` Event Log source. Logs go to the Windows **Application** Event Log

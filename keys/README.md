@@ -135,10 +135,17 @@ an agent has built in; only a newer agent can.
 
 ## Builds made from source
 
-What a build made from source stages or installs is signed by hand with the test key:
+A build that is not a release is built with the test key, and what it stages or installs is signed
+with it by hand. The agent takes the key at configure time: `HSM_AGENT_RELEASE_PUBLIC_KEY` names the
+public half's PEM, and without it the default is `keys/hsm-release-1.pub.pem`, which stops a
+configure that finds no such file — only a release is built with it.
 
 ```bash
+cmake -S src/agent -B build/agent -DHSM_AGENT_RELEASE_PUBLIC_KEY="$PWD/keys/test/hsm-release-test.pub.pem" ...
+cmake --build build/agent
 bash keys/sign-release.sh -k keys/test/hsm-release-test.pem build/agent/hsm-agent.exe keys/test/hsm-release-test.pub.pem
 ```
 
-A release is never signed with that key, and nothing built for release trusts it.
+Such an agent reports the test key's fingerprint in `--version`, and installs through `--update`
+only a binary signed with that key. A release is never signed with it, and nothing built for release
+trusts it.
