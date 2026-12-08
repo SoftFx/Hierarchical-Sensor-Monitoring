@@ -146,7 +146,7 @@
                                 <h6 class="card-title">Effective sources</h6>
                                 <p class="text-muted small mb-1">What the product's hosts read: its own sources, its type's and the conventional ones.</p>
                                 <table class="table table-sm mb-0">
-                                    <thead><tr><th>Id</th><th>Kind</th><th>Application / log</th><th>Reads</th><th>From</th><th>Enabled</th></tr></thead>
+                                    <thead><tr><th>Id</th><th>Kind</th><th>Module / kind</th><th>Reads</th><th>From</th><th>Enabled</th></tr></thead>
                                     <tbody id="plEffective"></tbody>
                                 </table>
                             </div>
@@ -259,7 +259,7 @@
                                         <h6 class="card-title mb-0">Parsing rules</h6>
                                         <button id="plRulesRawToggle" class="btn btn-sm btn-outline-secondary ms-auto" type="button">Edit as JSON</button>
                                     </div>
-                                    <p class="text-muted small mb-2">Every rule whose application and log match a line runs, in order; its steps run in order, on the masked text.</p>
+                                    <p class="text-muted small mb-2">Every rule whose module and kind match a line runs, in order; its steps run in order, on the masked text.</p>
                                     <div id="plParsingRules" data-error-key="parsingRules"></div>
                                     <button id="plAddRule" class="btn btn-sm btn-outline-secondary mb-2" type="button">Add rule</button>
                                     <div id="plParsingRulesRaw" class="d-none">
@@ -282,14 +282,14 @@
                             <div class="card mb-3">
                                 <div class="card-body">
                                     <h6 class="card-title">What is not kept</h6>
-                                    <p class="text-muted small mb-2">The drop steps of the rules: a line of these applications and logs whose field holds one of the values is not stored.</p>
+                                    <p class="text-muted small mb-2">The drop steps of the rules: a line of these modules and kinds whose field holds one of the values is not stored.</p>
                                     <table class="table table-sm align-middle mb-2">
-                                        <thead><tr><th>Application / log</th><th>Rule</th><th>Field</th><th>Values</th><th></th></tr></thead>
+                                        <thead><tr><th>Module / kind</th><th>Rule</th><th>Field</th><th>Values</th><th></th></tr></thead>
                                         <tbody id="plDrops"></tbody>
                                     </table>
                                     <div class="row g-2 align-items-end">
-                                        <div class="col-md-2"><label for="plDropApplication" class="form-label small mb-0">Application</label><input id="plDropApplication" class="form-control form-control-sm" placeholder="*" autocomplete="off" /></div>
-                                        <div class="col-md-2"><label for="plDropLog" class="form-label small mb-0">Log</label><input id="plDropLog" class="form-control form-control-sm" placeholder="*" autocomplete="off" /></div>
+                                        <div class="col-md-2"><label for="plDropModule" class="form-label small mb-0">Module</label><input id="plDropModule" class="form-control form-control-sm" placeholder="*" autocomplete="off" /></div>
+                                        <div class="col-md-2"><label for="plDropKind" class="form-label small mb-0">Kind</label><input id="plDropKind" class="form-control form-control-sm" placeholder="*" autocomplete="off" /></div>
                                         <div class="col-md-2"><label for="plDropField" class="form-label small mb-0">Field</label><input id="plDropField" class="form-control form-control-sm" value="message" autocomplete="off" /></div>
                                         <div class="col-md-4"><label for="plDropValues" class="form-label small mb-0">Values, one per line</label><textarea id="plDropValues" class="form-control form-control-sm" rows="1"></textarea></div>
                                         <div class="col-md-2"><button id="plAddDrop" class="btn btn-sm btn-outline-secondary" type="button">Do not keep</button></div>
@@ -313,8 +313,8 @@
                                     </div>
                                     <div id="plPreviewPastedBox">
                                         <div class="row g-2 mb-2">
-                                            <div class="col-md-3"><label for="plPreviewApplication" class="form-label small mb-0">Application</label><input id="plPreviewApplication" class="form-control form-control-sm" placeholder="app" autocomplete="off" data-error-key="lines[0].application" /></div>
-                                            <div class="col-md-3"><label for="plPreviewLog" class="form-label small mb-0">Log</label><input id="plPreviewLog" class="form-control form-control-sm" placeholder="main" autocomplete="off" data-error-key="lines[0].log" /></div>
+                                            <div class="col-md-3"><label for="plPreviewModule" class="form-label small mb-0">Module</label><input id="plPreviewModule" class="form-control form-control-sm" placeholder="app" autocomplete="off" data-error-key="lines[0].module" /></div>
+                                            <div class="col-md-3"><label for="plPreviewKind" class="form-label small mb-0">Kind</label><input id="plPreviewKind" class="form-control form-control-sm" placeholder="main" autocomplete="off" data-error-key="lines[0].kind" /></div>
                                         </div>
                                         <label for="plPreviewLines" class="form-label small mb-0">Lines, one per row (at most 50, each at most 32 KB)</label>
                                         <textarea id="plPreviewLines" class="form-control form-control-sm font-monospace mb-2" rows="4" spellcheck="false" autocomplete="off" data-error-key="lines"></textarea>
@@ -490,7 +490,7 @@
 
             <h6>Volumes</h6>
             <p class="text-muted small mb-1">
-                Lines and bytes per log name, application and log over a window, largest first. Reading them queries the store,
+                Lines and bytes per log name, module and kind over a window, largest first. Reading them queries the store,
                 so they are read only when asked, and an answer is kept for 10 minutes.
             </p>
             <div id="plVolumesForm" class="d-flex flex-wrap align-items-center gap-2 mb-2">
@@ -500,11 +500,11 @@
                     <option value="7d">Last 7 days</option>
                 </select>
                 <button type="button" id="plVolumesLoad" class="btn btn-sm btn-outline-primary">Load volumes</button>
-                <input type="search" id="plVolumesFilter" class="form-control form-control-sm" style="max-width: 300px;" placeholder="Filter by name, product, application or log" autocomplete="off" />
+                <input type="search" id="plVolumesFilter" class="form-control form-control-sm" style="max-width: 300px;" placeholder="Filter by name, product, module or kind" autocomplete="off" />
             </div>
             <p class="text-muted small mb-1 d-none" id="plVolumesNote"></p>
             <table class="table table-sm">
-                <thead><tr><th>Class</th><th>Tenant</th><th>Name</th><th>Product</th><th>Application</th><th>Log</th><th class="text-end">Lines</th><th class="text-end">Size</th></tr></thead>
+                <thead><tr><th>Class</th><th>Tenant</th><th>Name</th><th>Product</th><th>Module</th><th>Kind</th><th class="text-end">Lines</th><th class="text-end">Size</th></tr></thead>
                 <tbody id="plVolumes"></tbody>
             </table>
         </div>
@@ -569,12 +569,12 @@
                     </select>
                 </div>
                 <div class="col-md-3">
-                    <label class="form-label small mb-0" for="plDeletionApplication">Application</label>
-                    <input type="text" id="plDeletionApplication" class="form-control form-control-sm" autocomplete="off" placeholder="Any application" data-error-key="application" />
+                    <label class="form-label small mb-0" for="plDeletionModule">Module</label>
+                    <input type="text" id="plDeletionModule" class="form-control form-control-sm" autocomplete="off" placeholder="Any module" data-error-key="module" />
                 </div>
                 <div class="col-md-3">
-                    <label class="form-label small mb-0" for="plDeletionLog">Log</label>
-                    <input type="text" id="plDeletionLog" class="form-control form-control-sm" autocomplete="off" placeholder="Any log" data-error-key="log" />
+                    <label class="form-label small mb-0" for="plDeletionKind">Kind</label>
+                    <input type="text" id="plDeletionKind" class="form-control form-control-sm" autocomplete="off" placeholder="Any kind" data-error-key="kind" />
                 </div>
                 <div class="col-md-3">
                     <label class="form-label small mb-0" for="plDeletionFrom">From (UTC, inclusive)</label>

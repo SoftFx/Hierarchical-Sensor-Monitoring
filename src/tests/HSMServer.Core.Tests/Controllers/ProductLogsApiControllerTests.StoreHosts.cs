@@ -262,7 +262,7 @@ namespace HSMServer.Core.Tests.Controllers
             new Dictionary<string, string> { ["_time"] = $"{day}T00:00:00Z", ["lines"] = lines.ToString() };
 
         private static IReadOnlyDictionary<string, string> Volume(string name, long bytes) =>
-            new Dictionary<string, string> { ["product"] = name, ["application"] = "app", ["log"] = "main", ["lines"] = "1", ["bytes"] = bytes.ToString() };
+            new Dictionary<string, string> { ["product"] = name, ["module"] = "app", ["kind"] = "main", ["lines"] = "1", ["bytes"] = bytes.ToString() };
 
         private AccessKeyModel AddLogKey(ProductModel product)
         {

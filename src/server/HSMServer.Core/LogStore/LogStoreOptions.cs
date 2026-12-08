@@ -166,7 +166,7 @@ namespace HSMServer.Core.LogStore
         public const string BundledNameField = "product";
 
         // The stream fields of a bundled store (ADR-0026, point 2).
-        public static readonly IReadOnlyList<string> BundledStreamFields = ["product", "host", "application", "log"];
+        public static readonly IReadOnlyList<string> BundledStreamFields = ["product", "host", "module", "kind"];
 
         public static LogStoreOptions Off { get; } = new() { Mode = LogStoreMode.Off, Targets = [] };
 

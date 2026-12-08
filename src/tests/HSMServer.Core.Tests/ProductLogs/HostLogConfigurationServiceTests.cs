@@ -104,7 +104,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var a = await AddProductAsync(logs, CreateType(logs));
             var before = Composed(hosts, a);
 
-            var source = new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" };
+            var source = new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Module = "api", LogKind = "main" };
             var result = logs.SetProductSources(a.Id, [source], null, Admin);
             Assert.True(result.Success, result.Message);
 
@@ -274,7 +274,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             secrets.OnRead = () =>
             {
                 secrets.OnRead = null;
-                var source = new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" };
+                var source = new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Module = "api", LogKind = "main" };
                 Assert.True(logs.SetProductSources(a.Id, [source], null, Admin).Success);
             };
 
@@ -575,7 +575,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var linux = Composed(hosts, a, HostPlatform.Linux);
             var windows = Composed(hosts, a, HostPlatform.Windows);
 
-            var source = new LogSource { Id = "events", Kind = LogSourceKind.WindowsEventLog, Channels = ["Application"], Application = "windows", Log = "application" };
+            var source = new LogSource { Id = "events", Kind = LogSourceKind.WindowsEventLog, Channels = ["Application"], Module = "windows", LogKind = "application" };
             Assert.True(logs.SetProductSources(a.Id, [source], null, Admin).Success);
 
             // A Windows source: a new Windows version at once, and the Linux files stay the same; a Linux host only learns

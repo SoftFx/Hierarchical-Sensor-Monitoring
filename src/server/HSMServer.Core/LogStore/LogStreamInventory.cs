@@ -8,8 +8,8 @@ using System.Threading.Tasks;
 
 namespace HSMServer.Core.LogStore
 {
-    /// <summary>The lines of one (name, application, log) in one class and tenant over the window, every host added up.</summary>
-    public sealed record ObservedLog(string Class, LogTenant Tenant, string Name, string Application, string Log, long Lines);
+    /// <summary>The lines of one (name, module, kind) in one class and tenant over the window, every host added up.</summary>
+    public sealed record ObservedLog(string Class, LogTenant Tenant, string Name, string Module, string Kind, long Lines);
 
 
     /// <summary>
@@ -22,10 +22,10 @@ namespace HSMServer.Core.LogStore
 
     /// <summary>
     /// The logs that exist in the store (#2042, decision D3): the streams of the last 7 days of every class and tenant,
-    /// grouped by (name, application, log) with their line counts added up over the hosts. Read every hour by a hosted
+    /// grouped by (name, module, kind) with their line counts added up over the hosts. Read every hour by a hosted
     /// service; the log catalog (step 7) and the sensors from logs (step 6) read the last snapshot. A class and tenant that
     /// cannot be read keeps what its last read found, and the failure is logged; one whose stream fields lack the name
-    /// field, <c>application</c> or <c>log</c> cannot be grouped and is marked unavailable without a request.
+    /// field, <c>module</c> or <c>kind</c> cannot be grouped and is marked unavailable without a request.
     /// </summary>
     public sealed class LogStreamInventory
     {
@@ -100,7 +100,7 @@ namespace HSMServer.Core.LogStore
                 if (MissingFields(target) is { } missing)
                 {
                     targets.Add(new ObservedTarget(target.ClassName, tenant, null,
-                        $"the stream fields of the tenant lack {missing}: its streams cannot be told apart by log", false, []));
+                        $"the stream fields of the tenant lack {missing}: its streams cannot be told apart by module and kind", false, []));
                     continue;
                 }
 
@@ -145,10 +145,10 @@ namespace HSMServer.Core.LogStore
         }
 
 
-        // The fields a stream must have to be told apart by log: the name field, application and log.
+        // The fields a stream must have to be told apart: the name field, module and kind.
         private static string MissingFields(LogStoreTarget target)
         {
-            var missing = new[] { target.NameField, "application", "log" }
+            var missing = new[] { target.NameField, "module", "kind" }
                 .Distinct(StringComparer.Ordinal)
                 .Where(f => !target.StreamFields.Contains(f, StringComparer.Ordinal))
                 .ToList();
@@ -158,20 +158,20 @@ namespace HSMServer.Core.LogStore
 
         private static List<ObservedLog> Group(LogStoreTarget target, LogTenant tenant, IReadOnlyList<LogStoreStream> streams)
         {
-            var lines = new Dictionary<(string Name, string Application, string Log), long>();
+            var lines = new Dictionary<(string Name, string Module, string Kind), long>();
 
             foreach (var stream in streams)
             {
                 // The streams endpoint answers every stream field; one the line did not carry is absent (empty).
-                var key = (Value(stream, target.NameField), Value(stream, "application"), Value(stream, "log"));
+                var key = (Value(stream, target.NameField), Value(stream, "module"), Value(stream, "kind"));
 
                 lines[key] = lines.GetValueOrDefault(key) + stream.Hits;
             }
 
-            return [.. lines.Select(p => new ObservedLog(target.ClassName, tenant, p.Key.Name, p.Key.Application, p.Key.Log, p.Value))
+            return [.. lines.Select(p => new ObservedLog(target.ClassName, tenant, p.Key.Name, p.Key.Module, p.Key.Kind, p.Value))
                             .OrderBy(l => l.Name, StringComparer.Ordinal)
-                            .ThenBy(l => l.Application, StringComparer.Ordinal)
-                            .ThenBy(l => l.Log, StringComparer.Ordinal)];
+                            .ThenBy(l => l.Module, StringComparer.Ordinal)
+                            .ThenBy(l => l.Kind, StringComparer.Ordinal)];
         }
 
         private static string Value(LogStoreStream stream, string field) =>

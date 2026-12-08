@@ -68,7 +68,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             Write = withLogin ? new LogStoreLogin($"tenant-{account}", secret) : null,
             AccountId = account,
             ProjectId = 0,
-            StreamFields = ["product", "host", "application", "log"],
+            StreamFields = ["product", "host", "module", "kind"],
             NameField = "product",
             ReadUri = new Uri("https://logs.example.com"),
             IsBundled = false,
@@ -98,7 +98,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             [
                 new LogParsingRule
                 {
-                    Id = "json-lines", Application = "api*", Log = "*",
+                    Id = "json-lines", Module = "api*", Kind = "*",
                     Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json }],
                 },
             ],
@@ -119,10 +119,10 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             sources.AddRange((own ??
             [
-                new LogSource { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log", "archive/*.txt"], Exclude = ["*.gz"], Application = "api", Log = "main" },
-                new LogSource { Id = "Audit:Journal", Kind = LogSourceKind.Journal, Units = ["gateway-audit.service"], Application = "audit", Log = "journal" },
-                new LogSource { Id = "win-folder", Kind = LogSourceKind.Folder, Path = "C:\\Logs\\Gateway", Include = ["*.log"], Application = "api", Log = "win" },
-                new LogSource { Id = "events", Kind = LogSourceKind.WindowsEventLog, Channels = ["Application"], Application = "windows", Log = "application" },
+                new LogSource { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log", "archive/*.txt"], Exclude = ["*.gz"], Module = "api", LogKind = "main" },
+                new LogSource { Id = "Audit:Journal", Kind = LogSourceKind.Journal, Units = ["gateway-audit.service"], Module = "audit", LogKind = "journal" },
+                new LogSource { Id = "win-folder", Kind = LogSourceKind.Folder, Path = "C:\\Logs\\Gateway", Include = ["*.log"], Module = "api", LogKind = "win" },
+                new LogSource { Id = "events", Kind = LogSourceKind.WindowsEventLog, Channels = ["Application"], Module = "windows", LogKind = "application" },
             ]).Select(s => new EffectiveLogSource(s, false, false)));
 
             return new HostLogInput(Guid.Parse("2038a1d4-0000-4000-8000-000000002038"), productName, type.Name, Tenant, sources,
@@ -219,8 +219,8 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             Assert.Contains(".product = \"gateway-eu\"", stamp);
             Assert.Contains(".product_type = \"gateway\"", stamp);
-            Assert.Contains(".application = \"api\"", stamp);
-            Assert.Contains(".log = \"main\"", stamp);
+            Assert.Contains(".module = \"api\"", stamp);
+            Assert.Contains(".kind = \"main\"", stamp);
 
             var mask = FileSpec(Compose(), HostConfigurationComposer.PipelineFile)["transforms"]!["logs_mask"]!.AsObject();
 
@@ -246,7 +246,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             var shortSink = sinks["store-short"]!.AsObject();
 
-            Assert.Equal("https://logs.example.com/insert/jsonline?_stream_fields=product,host,application,log&_msg_field=message&_time_field=timestamp", (string)shortSink["uri"]);
+            Assert.Equal("https://logs.example.com/insert/jsonline?_stream_fields=product,host,module,kind&_msg_field=message&_time_field=timestamp", (string)shortSink["uri"]);
             Assert.Equal("SECRET[store.short_user]", (string)shortSink["auth"]!["user"]);
             Assert.Equal("SECRET[store.short_password]", (string)shortSink["auth"]!["password"]);
             Assert.Equal("7", (string)shortSink["headers"]!["AccountID"]);
@@ -476,7 +476,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [Fact]
         public void FingerprintSettings_AreNotSentToALinuxAgent()
         {
-            var input = Input(own: [new LogSource { Id = "banner", Kind = LogSourceKind.Folder, Path = "/var/log/banner", Include = ["*.log"], Application = "a", Log = "b", FingerprintLines = 3 }]);
+            var input = Input(own: [new LogSource { Id = "banner", Kind = LogSourceKind.Folder, Path = "/var/log/banner", Include = ["*.log"], Module = "a", LogKind = "b", FingerprintLines = 3 }]);
 
             var entry = Compose(input).Sources.Single(s => s.SourceId == "banner");
 
@@ -642,10 +642,10 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var own = new List<LogSource>
             {
-                new() { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" },
-                new() { Id = "off", Kind = LogSourceKind.Folder, Enabled = false, Path = "/var/log/off", Include = ["*.log"], Application = "off", Log = "main" },
-                new() { Id = "Audit:Journal", Kind = LogSourceKind.Journal, Units = ["gateway-audit.service"], Application = "audit", Log = "journal" },
-                new() { Id = "win-folder", Kind = LogSourceKind.Folder, Path = "C:\\Logs\\Gateway", Include = ["*.log"], Application = "api", Log = "win" },
+                new() { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Module = "api", LogKind = "main" },
+                new() { Id = "off", Kind = LogSourceKind.Folder, Enabled = false, Path = "/var/log/off", Include = ["*.log"], Module = "off", LogKind = "main" },
+                new() { Id = "Audit:Journal", Kind = LogSourceKind.Journal, Units = ["gateway-audit.service"], Module = "audit", LogKind = "journal" },
+                new() { Id = "win-folder", Kind = LogSourceKind.Folder, Path = "C:\\Logs\\Gateway", Include = ["*.log"], Module = "api", LogKind = "win" },
             };
             var input = Input(own: own) with { SwitchedOffTypeSourceIds = ["type-off"] };
 
@@ -684,7 +684,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [Fact]
         public void AnEmptyListOfKnownSources_IsStillSent_SoTheAgentCleansUp()
         {
-            var configuration = Compose(Input(own: [new LogSource { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" }]))
+            var configuration = Compose(Input(own: [new LogSource { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Module = "api", LogKind = "main" }]))
                 .Configuration;
 
             Assert.Empty(configuration.KnownSources);
@@ -711,7 +711,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         public void TheBodyWithKnownSources_HasAVersionOfItsOwn_AndEachBodyCarriesItsVersion()
         {
             var configuration = Compose(Input()).Configuration;
-            var empty = Compose(Input(own: [new LogSource { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" }]))
+            var empty = Compose(Input(own: [new LogSource { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Module = "api", LogKind = "main" }]))
                 .Configuration;
 
             Assert.NotEqual(configuration.Version, configuration.VersionFor(knownSources: true));
@@ -829,7 +829,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                 ("container filter that also matches container ids", v => v["sources"]!["ctr"]!["includeContainers"] = new JsonArray("app-", "abc123")),
                 ("container filter that is not a name", v => v["sources"]!["ctr"]!["includeContainers"] = new JsonArray("-app")),
                 // VRL that writes event contents to Vector's own log (the helper's review 2, item 5).
-                ("log", v => v["transforms"]!["mask_app"]!["source"] = "log(\"LEAKED: \" + string!(.message), level: \"error\")"),
+                ("kind", v => v["transforms"]!["mask_app"]!["source"] = "log(\"LEAKED: \" + string!(.message), level: \"error\")"),
                 ("assert", v => v["transforms"]!["mask_app"]!["source"] = "assert!(false, string!(.message))"),
                 ("assert_eq", v => v["transforms"]!["keep"]!["condition"] = "assert_eq!(.message, 1, message: string!(.message))"),
             };

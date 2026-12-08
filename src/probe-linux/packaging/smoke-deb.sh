@@ -182,15 +182,15 @@ cat >"$VCONF/00-base.json" <<EOF
     "mask_containers": { "type": "remap", "inputs": ["containers", "journal_*"],
                          "source": ".message = redact(string!(.message), filters: [r'password=\\\\S+'])" },
     "fields_files": { "type": "remap", "inputs": ["mask_files"],
-                      "source": "m, err = parse_regex(to_string(.file) ?? \"\", r'^/var/log/hsm/(?P<application>[^/]+)/(?P<log>[^/]+)/')\nif err == null {\n.application = m.application\n.log = m.log\n}\n.product = \"smoke\"\n.product_type = \"backend\"\n.host = \"smoke-host\"" },
+                      "source": "m, err = parse_regex(to_string(.file) ?? \"\", r'^/var/log/hsm/(?P<module>[^/]+)/(?P<kind>[^/]+)/')\nif err == null {\n.module = m.module\n.kind = m.kind\n}\n.product = \"smoke\"\n.product_type = \"backend\"\n.host = \"smoke-host\"" },
     "fields_containers": { "type": "remap", "inputs": ["mask_containers"],
                            "source": ".product = \"smoke\"\n.product_type = \"backend\"\n.host = \"smoke-host\"" },
     "route_files": { "type": "route", "inputs": ["fields_files"], "reroute_unmatched": false,
-                     "route": { "long": ".log == \"audit\"", "short": ".log != \"audit\"" } }
+                     "route": { "long": ".kind == \"audit\"", "short": ".kind != \"audit\"" } }
   },
   "sinks": {
     "class_short_files": { "type": "http", "inputs": ["route_files.short"],
-                           "uri": "https://logs.invalid/short/insert/jsonline?_stream_fields=product,host,application,log&_msg_field=message&_time_field=timestamp",
+                           "uri": "https://logs.invalid/short/insert/jsonline?_stream_fields=product,host,module,kind&_msg_field=message&_time_field=timestamp",
                            "method": "post", "compression": "zstd",
                            "encoding": { "codec": "json" }, "framing": { "method": "newline_delimited" },
                            "auth": { "strategy": "basic", "user": "SECRET[store.short_user]", "password": "SECRET[store.short_password]" },
@@ -200,7 +200,7 @@ cat >"$VCONF/00-base.json" <<EOF
                            "buffer": { "type": "memory", "max_events": 500, "when_full": "block" },
                            "retry_strategy": { "type": "all" } },
     "class_long_files": { "type": "http", "inputs": ["route_files.long"],
-                          "uri": "https://logs.invalid/long/insert/jsonline?_stream_fields=product,host,application,log&_msg_field=message&_time_field=timestamp",
+                          "uri": "https://logs.invalid/long/insert/jsonline?_stream_fields=product,host,module,kind&_msg_field=message&_time_field=timestamp",
                           "method": "post", "compression": "zstd",
                           "encoding": { "codec": "json" }, "framing": { "method": "newline_delimited" },
                           "auth": { "strategy": "bearer", "token": "SECRET[store.long_token]" },

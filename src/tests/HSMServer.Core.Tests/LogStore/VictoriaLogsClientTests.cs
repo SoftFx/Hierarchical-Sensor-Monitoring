@@ -397,7 +397,7 @@ namespace HSMServer.Core.Tests.LogStore
         public async Task Streams_ReadsEveryStreamOfTheTenant_WithItsFieldsAndLines()
         {
             var (client, handler) = Client(_ => Json(
-                """{"values":[{"value":"{application=\"web\",host=\"h1\",log=\"access\",product=\"billing\"}","hits":12},{"value":"{application=\"\",log=\"x\"}","hits":1}]}"""));
+                """{"values":[{"value":"{module=\"web\",host=\"h1\",kind=\"access\",product=\"billing\"}","hits":12},{"value":"{module=\"\",kind=\"x\"}","hits":1}]}"""));
             var from = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
 
             var result = await client.GetStreamsAsync(Target(read: Reader), from, from.AddDays(7), 10, CancellationToken.None);
@@ -406,9 +406,9 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.False(result.Value.Truncated);
             Assert.Equal(2, result.Value.Streams.Count);
             Assert.Equal(12, result.Value.Streams[0].Hits);
-            Assert.Equal(new Dictionary<string, string> { ["application"] = "web", ["host"] = "h1", ["log"] = "access", ["product"] = "billing" },
+            Assert.Equal(new Dictionary<string, string> { ["module"] = "web", ["host"] = "h1", ["kind"] = "access", ["product"] = "billing" },
                          result.Value.Streams[0].Fields);
-            Assert.Equal("", result.Value.Streams[1].Fields["application"]);
+            Assert.Equal("", result.Value.Streams[1].Fields["module"]);
 
             var request = Assert.Single(handler.Requests);
             Assert.Equal("/vl/select/logsql/streams", request.RequestUri.AbsolutePath);

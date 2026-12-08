@@ -77,9 +77,9 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             RunInVector(rules,
                     Test("a parsed JSON field cannot change whose line it is; JSON keys are masked before parsing",
-                        Line("tts", "webapp", "main", """{"product":"evil","host":"evil","log":"evil","level":"info","apiKey":"k-123"}"""),
+                        Line("tts", "webapp", "main", """{"product":"evil","host":"evil","kind":"evil","level":"info","apiKey":"k-123"}"""),
                         LogVrlGenerator.ClassOutput(router, "long"),
-                        ".product == \"real\"", ".host == \"h1\"", ".log == \"main\"", ".product_type == \"tts\"",
+                        ".product == \"real\"", ".host == \"h1\"", ".kind == \"main\"", ".product_type == \"tts\"",
                         ".level == \"info\"", ".apiKey == \"***\"", "!contains(string!(.message), \"k-123\")",
                         $".note == {LogVrlGenerator.Str(note)}"),
 
@@ -163,7 +163,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                         [
                             new LogParsingRule
                             {
-                                Id = "text", Application = "svc",
+                                Id = "text", Module = "svc",
                                 Steps =
                                 [
                                     new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = @"^(?P<lvl>[a-z]+) (?P<rest>.*)$" },
@@ -184,7 +184,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                             },
                             new LogParsingRule
                             {
-                                Id = "json", Application = "jsapp",
+                                Id = "json", Module = "jsapp",
                                 Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json }],
                             },
                         ],
@@ -345,11 +345,11 @@ namespace HSMServer.Core.Tests.ProductLogs
                 new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json },
                 new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "cmd", Source = "_CMDLINE" },
                 new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "lvl", Source = "level" },
-                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "kind", Value = "a" },
-                new LogRuleStep { Kind = LogRuleStepKind.Convert, Field = "kind", To = "upper" },
-                new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "kind", Field = "category" },
+                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "sort", Value = "a" },
+                new LogRuleStep { Kind = LogRuleStepKind.Convert, Field = "sort", To = "upper" },
+                new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "sort", Field = "category" },
                 new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "copy", Source = "category" },
-                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "gone", Source = "kind" },
+                new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "gone", Source = "sort" },
                 new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "where", Source = "host" },
                 new LogRuleStep { Kind = LogRuleStepKind.Drop, Field = "event_data", Values = ["x-event"] });
 
@@ -365,7 +365,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             RunInVector(rules,
                 Test("a field of the source is not read through a rule",
                     line, LogVrlGenerator.ClassOutput(router, "standard"),
-                    "!exists(.cmd)", ".lvl == \"info\"", ".category == \"A\"", ".copy == \"A\"", "!exists(.kind)", "!exists(.gone)",
+                    "!exists(.cmd)", ".lvl == \"info\"", ".category == \"A\"", ".copy == \"A\"", "!exists(.sort)", "!exists(.gone)",
                     ".where == \"h1\"", "!exists(.hsm_rule_failed)"));
         }
 
@@ -391,7 +391,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                 Test("a reserved key in another case or with spaces does not join the line",
                     Line("tts", "app", "main", """{"HOST":"evil"," product ":"evil","Log":"evil","_MSG":"evil","Message":"evil","level":"info"}"""),
                     LogVrlGenerator.ClassOutput(router, "standard"),
-                    "!exists(.HOST)", "!exists(.\" product \")", "!exists(.Log)", "!exists(._MSG)", "!exists(.Message)",
+                    "!exists(.HOST)", "!exists(.\" product \")", "!exists(.Kind)", "!exists(._MSG)", "!exists(.Message)",
                     ".level == \"info\"", ".host == \"h1\""));
         }
 
@@ -488,13 +488,13 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
-        private static JsonObject Line(string type, string application, string log, string message) => new()
+        private static JsonObject Line(string type, string module, string kind, string message) => new()
         {
             ["product"] = "real",
             ["product_type"] = type,
             ["host"] = "h1",
-            ["application"] = application,
-            ["log"] = log,
+            ["module"] = module,
+            ["kind"] = kind,
             ["message"] = message,
         };
 

@@ -220,7 +220,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         /// <summary>
         /// The volumes of the store over a window (D5: only when an administrator asks): per class, the lines and bytes of the
-        /// message per log name, application and log, largest first, and the product each name belongs to. The queries are
+        /// message per log name, module and kind, largest first, and the product each name belongs to. The queries are
         /// the server's own; nothing of the request but the window's choice reaches them. Kept for 10 minutes per class and
         /// window, one query of a class at a time, each read within its deadline (<see cref="LogStoreUsage"/>).
         /// </summary>
@@ -261,8 +261,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                         {
                             Tenant = v.Tenant.ToString(),
                             Name = v.Name,
-                            Application = v.Application,
-                            Log = v.Log,
+                            Module = v.Module,
+                            Kind = v.Kind,
                             Lines = v.Lines,
                             Bytes = v.Bytes,
                             ProductId = product?.Item1,
@@ -413,7 +413,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     Status = StatusName(c.Status),
                     Lines = c.Lines,
                     Truncated = c.Truncated,
-                    Groups = [.. c.Groups.Select(g => new LogDeletionGroupDto { Name = g.Name, Application = g.Application, Log = g.Log, Lines = g.Lines })],
+                    Groups = [.. c.Groups.Select(g => new LogDeletionGroupDto { Name = g.Name, Module = g.Module, Kind = g.Kind, Lines = g.Lines })],
                 })],
             });
         }
@@ -577,8 +577,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             {
                 Names = names,
                 StorageClass = string.IsNullOrEmpty(request.StorageClass) ? null : request.StorageClass,
-                Application = request.Application,
-                Log = request.Log,
+                Module = request.Module,
+                Kind = request.Kind,
                 From = request.From,
                 To = request.To,
                 Extra = request.Extra,
@@ -663,7 +663,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // The body a preview takes, checked before it is bound (BoundedBodyAttribute on the REST and page actions):
         // - a line: JSON writes a byte of its message in at most 6 bytes (a control character as \u0001) and a UTF-16 unit
-        //   of its application or log in at most 6, plus 256 bytes of keys and punctuation;
+        //   of its module or kind in at most 6, plus 256 bytes of keys and punctuation;
         // - the draft: one the preview accepts passes a save's checks, so its host's transforms are at most
         //   ProductLogsValidator.MaxHostRulesBytes (256 KiB) and hold the values it carries; at 6 bytes a character, plus
         //   its keys, 4 MiB holds it with room. The per-field limits alone bound nothing useful (200 rules of 50 steps with
@@ -739,7 +739,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 };
             }
             else
-                inputs = [.. pasted.Select(l => new LogPreviewInput { Message = l.Message, Application = l.Application, Log = l.Log })];
+                inputs = [.. pasted.Select(l => new LogPreviewInput { Message = l.Message, Module = l.Module, Kind = l.Kind })];
 
             var preview = new LogRulePreview(set.Value.Rules, name, new LogVrlOptions { DefaultClass = _store.DefaultClass }, set.Value.DraftMaskingFrom,
                 draftRules: draft is not null);
@@ -805,17 +805,17 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             else if (System.Text.Encoding.UTF8.GetByteCount(line.Message) > MaxPreviewLineBytes)
                 errors.Add($"{key}.message", $"At most {MaxPreviewLineBytes} bytes (UTF-8).");
 
-            if (line.Application is { Length: > MaxPreviewFieldChars })
-                errors.Add($"{key}.application", $"At most {MaxPreviewFieldChars} characters.");
+            if (line.Module is { Length: > MaxPreviewFieldChars })
+                errors.Add($"{key}.module", $"At most {MaxPreviewFieldChars} characters.");
 
-            if (line.Log is { Length: > MaxPreviewFieldChars })
-                errors.Add($"{key}.log", $"At most {MaxPreviewFieldChars} characters.");
+            if (line.Kind is { Length: > MaxPreviewFieldChars })
+                errors.Add($"{key}.kind", $"At most {MaxPreviewFieldChars} characters.");
         }
 
         private static LogPreviewLineDto PreviewLineDto(LogPreviewInput input, LogPreviewLine line) => new()
         {
-            Application = input.Application,
-            Log = input.Log,
+            Module = input.Module,
+            Kind = input.Kind,
             Product = input.Product,
             Host = input.Host,
             Message = line.Message,

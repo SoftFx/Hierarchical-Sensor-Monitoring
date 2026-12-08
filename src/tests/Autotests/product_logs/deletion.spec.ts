@@ -2,7 +2,7 @@ import { test, expect } from '../fixtures.ts';
 import { type Page, type Route } from '@playwright/test';
 
 // #2043, step 8.7: the Deletion tab. A local server has no log store, so the store's answers are played back with
-// page.route; the last test asks the server itself. Filters, names, applications and logs are written by others (any
+// page.route; the last test asks the server itself. Filters, names, modules and kinds are written by others (any
 // holder of a write login), so markup in them must arrive as text.
 test.describe('Product logs page: deletion', () => {
   const markup = `<img src=x onerror=alert(1)>svc-${Date.now().toString(36)}`;
@@ -44,7 +44,7 @@ test.describe('Product logs page: deletion', () => {
       tasks: [{
         storageClass: 'short', tenant: '0:0', filter: `{product in ("${markup}")} AND _time:[${from},${to}) AND (level:debug)`,
         status: withToken ? 'ok' : 'refused', lines: 42, truncated: false,
-        groups: [{ name: markup, application: 'api', log: 'main', lines: 40 }, { name: markup, application: 'api', log: 'audit', lines: 2 }],
+        groups: [{ name: markup, module: 'api', kind: 'main', lines: 40 }, { name: markup, module: 'api', kind: 'audit', lines: 2 }],
       }],
       confirmationToken: withToken ? token : null,
       expiresAt: withToken ? now : null,
@@ -119,7 +119,7 @@ test.describe('Product logs page: deletion', () => {
     await page.locator('#plDeletionPreview').click();
     await expect(page.locator('#plDeletionConfirm')).toBeVisible();
 
-    await page.locator('#plDeletionLog').fill('main');
+    await page.locator('#plDeletionKind').fill('main');
     await expect(page.locator('#plDeletionConfirm')).toBeHidden();
     await expect(page.locator('#plDeletionNote')).toContainText('preview again');
 

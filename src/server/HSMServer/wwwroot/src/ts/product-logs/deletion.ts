@@ -1,8 +1,8 @@
 // The Deletion tab of the product logs page (#2043, step 8.7, D4): deletion of stored lines by filter in two steps. The
-// preview counts what the server's filter (names AND application AND log AND window AND (extra)) matches per class and
+// preview counts what the server's filter (names AND module AND kind AND window AND (extra)) matches per class and
 // tenant and answers a token that confirms exactly that deletion for this user for 10 minutes, once; the confirmation
 // sends the same request, the window the preview answered and the token. Any change to the form drops the confirmation.
-// Filters, names, applications and logs are text (any holder of a write login writes any of them): textContent only.
+// Filters, names, modules and kinds are text (any holder of a write login writes any of them): textContent only.
 
 import * as api from './api';
 import { LogDeletionPreview, LogDeletionRequest, LogDeletionRun, LogDeletions } from './api';
@@ -27,8 +27,8 @@ export function initDeletion(products: ProductsTab): DeletionTab {
     const nameInput = byId<HTMLInputElement>('plDeletionName');
     const tenantInput = byId<HTMLInputElement>('plDeletionTenant');
     const classPicker = byId<HTMLSelectElement>('plDeletionClass');
-    const applicationInput = byId<HTMLInputElement>('plDeletionApplication');
-    const logInput = byId<HTMLInputElement>('plDeletionLog');
+    const moduleInput = byId<HTMLInputElement>('plDeletionModule');
+    const kindInput = byId<HTMLInputElement>('plDeletionKind');
     const fromInput = byId<HTMLInputElement>('plDeletionFrom');
     const toInput = byId<HTMLInputElement>('plDeletionTo');
     const extraInput = byId<HTMLInputElement>('plDeletionExtra');
@@ -118,8 +118,8 @@ export function initDeletion(products: ProductsTab): DeletionTab {
             name: productId ? null : optional(nameInput),
             tenant: productId ? null : optional(tenantInput),
             storageClass: classPicker.value || null,
-            application: optional(applicationInput),
-            log: optional(logInput),
+            module: optional(moduleInput),
+            kind: optional(kindInput),
             from: utc(fromInput),
             to: utc(toInput),
             extra: optional(extraInput),
@@ -199,7 +199,7 @@ export function initDeletion(products: ProductsTab): DeletionTab {
             return node;
 
         node.appendChild(el('ul', { className: 'mb-0 ps-3' },
-            ...task.groups.map(g => el('li', { text: `${g.name ?? '(no name)'} / ${g.application ?? '(no application)'} / ${g.log ?? '(no log)'}: ${g.lines}` }))));
+            ...task.groups.map(g => el('li', { text: `${g.name ?? '(no name)'} / ${g.module ?? '(no module)'} / ${g.kind ?? '(no kind)'}: ${g.lines}` }))));
 
         if (task.truncated)
             node.appendChild(el('div', { className: 'text-muted', text: 'Only the largest groups are shown.' }));

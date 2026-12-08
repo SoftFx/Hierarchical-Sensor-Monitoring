@@ -2,7 +2,7 @@
   "readPath": "store",
   "storeConfigured": true,
   "observedAt": "2026-12-05T11:00:00Z",
-  "guideVersion": "ca2a48258b60",
+  "guideVersion": "3817c8a70c66",
   "guide": [
     {
       "id": "each-store",
@@ -14,7 +14,7 @@
     },
     {
       "id": "narrow",
-      "text": "Start every query with the store's `filter` (only this product's lines), then narrow by `application`, `log`, `host` and a time range (`_time:1h`, or start and end) before you search the text. Ask for counts (`| stats count()`) before lines, and always pass `limit`."
+      "text": "Start every query with the store's `filter` (only this product's lines), then narrow by `module`, `kind`, `host` and a time range (`_time:1h`, or start and end) before you search the text. Ask for counts (`| stats count()`) before lines, and always pass `limit`."
     },
     {
       "id": "truncation",
@@ -38,7 +38,7 @@
     },
     {
       "id": "parsed-fields",
-      "text": "`fields` names what you can filter on: `store` fields every line has, `stamped` fields HSM's host configuration sets, `markers` on lines that were cut, re-timed or failed a rule, `parsed` fields a rule of the product type adds for the applications and logs its globs match, and `dynamic` where a parser adds whatever fields the line holds (list them with `/select/logsql/field_names`). `logs` lists the applications and logs declared in HSM and observed in the store in the last 7 days."
+      "text": "`fields` names what you can filter on: `store` fields every line has, `stamped` fields HSM's host configuration sets, `markers` on lines that were cut, re-timed or failed a rule, `parsed` fields a rule of the product type adds for the modules and kinds its globs match, and `dynamic` where a parser adds whatever fields the line holds (list them with `/select/logsql/field_names`). `logs` lists the modules and kinds declared in HSM and observed in the store in the last 7 days."
     },
     {
       "id": "saved-queries",
@@ -88,8 +88,8 @@
           "streamFields": [
             "product",
             "host",
-            "application",
-            "log"
+            "module",
+            "kind"
           ],
           "filter": "{product in (\"billing\",\"billing-old\")}",
           "observedAt": "2026-12-05T11:00:00Z",
@@ -117,8 +117,8 @@
           "streamFields": [
             "product",
             "host",
-            "application",
-            "log"
+            "module",
+            "kind"
           ],
           "filter": "{product in (\"billing\",\"billing-old\")}",
           "observedAt": "2026-12-05T11:00:00Z",
@@ -146,8 +146,8 @@
           "streamFields": [
             "product",
             "host",
-            "application",
-            "log"
+            "module",
+            "kind"
           ],
           "filter": "{product in (\"billing\")}",
           "observedAt": "2026-12-05T11:00:00Z",
@@ -157,16 +157,16 @@
       ],
       "classRoutes": [
         {
-          "application": "gateway*",
-          "log": "audit",
+          "module": "gateway*",
+          "kind": "audit",
           "class": "long"
         }
       ],
       "defaultClass": "short",
       "logs": [
         {
-          "application": "api",
-          "log": "journal",
+          "module": "api",
+          "kind": "journal",
           "class": "short",
           "tenant": "0:0",
           "declared": true,
@@ -174,8 +174,8 @@
           "lines": 0
         },
         {
-          "application": "gateway",
-          "log": "audit",
+          "module": "gateway",
+          "kind": "audit",
           "class": "long",
           "tenant": "0:0",
           "declared": true,
@@ -183,8 +183,8 @@
           "lines": 4
         },
         {
-          "application": "gateway",
-          "log": "fix",
+          "module": "gateway",
+          "kind": "fix",
           "class": "short",
           "tenant": "0:0",
           "declared": true,
@@ -192,8 +192,8 @@
           "lines": 125
         },
         {
-          "application": "gateway",
-          "log": "main",
+          "module": "gateway",
+          "kind": "main",
           "class": "short",
           "tenant": "0:0",
           "declared": false,
@@ -201,8 +201,8 @@
           "lines": 30
         },
         {
-          "application": "legacy",
-          "log": "main",
+          "module": "legacy",
+          "kind": "main",
           "class": "short",
           "tenant": "7:0",
           "declared": false,
@@ -222,8 +222,8 @@
           "product",
           "product_type",
           "host",
-          "application",
-          "log"
+          "module",
+          "kind"
         ],
         "markers": [
           "hsm_masking_failed",
@@ -237,27 +237,27 @@
         "parsed": [
           {
             "name": "env",
-            "application": "gateway*",
-            "log": "*",
+            "module": "gateway*",
+            "kind": "*",
             "step": "set"
           },
           {
             "name": "worker",
-            "application": "gateway*",
-            "log": "*",
+            "module": "gateway*",
+            "kind": "*",
             "step": "rename"
           },
           {
             "name": "level",
-            "application": "gateway*",
-            "log": "*",
+            "module": "gateway*",
+            "kind": "*",
             "step": "convert"
           }
         ],
         "dynamic": [
           {
-            "application": "api",
-            "log": "json?",
+            "module": "api",
+            "kind": "json?",
             "parser": "json"
           }
         ]

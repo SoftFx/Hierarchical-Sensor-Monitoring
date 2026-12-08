@@ -8,18 +8,18 @@ namespace HSMServer.Core.Tests.ProductLogs
     /// <summary>
     /// A source written without an id keeps the id of the existing source it matches (#2102): the id is the host's Vector
     /// source id and its read positions, so a new one reads the whole journal or folder again. First a source equal in
-    /// everything but the id, then one of the same kind, application and log; a match that is not one to one gives a new id.
+    /// everything but the id, then one of the same kind, module and kind; a match that is not one to one gives a new id.
     /// </summary>
     public sealed class SourceIdMatchingTests
     {
-        private static LogSource Folder(string id, string application, string log, string path, params string[] include) =>
-            new() { Id = id, Kind = LogSourceKind.Folder, Application = application, Log = log, Path = path, Include = include };
+        private static LogSource Folder(string id, string module, string kind, string path, params string[] include) =>
+            new() { Id = id, Kind = LogSourceKind.Folder, Module = module, LogKind = kind, Path = path, Include = include };
 
-        private static LogSource Journal(string id, string application, string log, params string[] units) =>
-            new() { Id = id, Kind = LogSourceKind.Journal, Application = application, Log = log, Units = units };
+        private static LogSource Journal(string id, string module, string kind, params string[] units) =>
+            new() { Id = id, Kind = LogSourceKind.Journal, Module = module, LogKind = kind, Units = units };
 
-        private static LogSource EventLog(string id, string application, string log, params string[] channels) =>
-            new() { Id = id, Kind = LogSourceKind.WindowsEventLog, Application = application, Log = log, Channels = channels };
+        private static LogSource EventLog(string id, string module, string kind, params string[] channels) =>
+            new() { Id = id, Kind = LogSourceKind.WindowsEventLog, Module = module, LogKind = kind, Channels = channels };
 
         private static IReadOnlyList<LogSource> Normalize(IReadOnlyList<LogSource> sources, IReadOnlyList<LogSource> existing, bool ofType = false)
         {
@@ -71,9 +71,9 @@ namespace HSMServer.Core.Tests.ProductLogs
         [Theory]
         [InlineData("system", "secure")]
         [InlineData("security", "auth")]
-        public void ASourceOfAnotherApplicationOrLog_GetsANewId(string application, string log)
+        public void ASourceOfAnotherApplicationOrLog_GetsANewId(string module, string kind)
         {
-            var result = Normalize([Folder(null, application, log, "/var/log", "auth.log")], Existing);
+            var result = Normalize([Folder(null, module, kind, "/var/log", "auth.log")], Existing);
 
             var id = Assert.Single(result).Id;
             Assert.DoesNotContain(id, Existing.Select(s => s.Id));

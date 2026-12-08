@@ -58,7 +58,7 @@ namespace HSMServer.Core.Tests.LogSensors
         public void TheStreamQuery_IsTheGoldenText()
         {
             Assert.Equal(
-                "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) | stats by (\"product\", application, log) count() lines, sum_len(_msg) bytes, max(_time) last, " +
+                "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) | stats by (\"product\", module, kind) count() lines, sum_len(_msg) bytes, max(_time) last, " +
                 "count() if (hsm_rule_failed:*) rule_failed, count() if (hsm_masking_failed:true) masking_failed | limit 10001",
                 LogSensorQueries.Streams("product", S, E));
         }
@@ -68,7 +68,7 @@ namespace HSMServer.Core.Tests.LogSensors
         {
             var query = LogSensorQueries.Streams("serv\"ice\\name", S, E);
 
-            Assert.Contains("stats by (\"serv\\\"ice\\\\name\", application, log)", query);
+            Assert.Contains("stats by (\"serv\\\"ice\\\\name\", module, kind)", query);
         }
 
         [Fact]
@@ -78,7 +78,7 @@ namespace HSMServer.Core.Tests.LogSensors
             var query = LogSensorQueries.Credentials("service.name", patterns, S, E);
 
             Assert.StartsWith("_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) (_msg:~\"", query);
-            Assert.EndsWith(" | stats by (\"service.name\", application, log) count() lines | limit 10001", query);
+            Assert.EndsWith(" | stats by (\"service.name\", module, kind) count() lines | limit 10001", query);
 
             var at = "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) (_msg:~".Length;
             Assert.Equal(patterns.Json, Unquote(query, at, out var end));
@@ -97,11 +97,11 @@ namespace HSMServer.Core.Tests.LogSensors
 
         [Theory]
         [InlineData(LogSensorStat.Count, null, LogSensorGroup.Stream, "level:=error",
-            "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) (level:=error) | stats by (\"product\", application, log) count() v | limit 10001")]
+            "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) (level:=error) | stats by (\"product\", module, kind) count() v | limit 10001")]
         [InlineData(LogSensorStat.Sum, "bytes", LogSensorGroup.Product, null,
             "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) \"bytes\":* | stats by (\"product\") sum(\"bytes\") v | limit 10001")]
         [InlineData(LogSensorStat.Avg, "req.ms", LogSensorGroup.Stream, "a OR b",
-            "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) (a OR b) \"req.ms\":* | stats by (\"product\", application, log) avg(\"req.ms\") v | limit 10001")]
+            "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) (a OR b) \"req.ms\":* | stats by (\"product\", module, kind) avg(\"req.ms\") v | limit 10001")]
         [InlineData(LogSensorStat.Rate, null, LogSensorGroup.Product, "",
             "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) | stats by (\"product\") rate() v | limit 10001")]
         [InlineData(LogSensorStat.Rate, "n", LogSensorGroup.Product, null,
@@ -129,7 +129,7 @@ namespace HSMServer.Core.Tests.LogSensors
         [Fact]
         public void TheScope_OfAnOrdinaryField_IsAnExtraFilter()
         {
-            var scope = Assert.Single(LogSensorQueries.Scopes(Target("service.name", "host", "application", "log"), ["a\"b"], 8192));
+            var scope = Assert.Single(LogSensorQueries.Scopes(Target("service.name", "host", "module", "kind"), ["a\"b"], 8192));
 
             Assert.Equal("\"service.name\":in(\"a\\\"b\")", scope.ExtraFilters);
             Assert.Null(scope.ExtraStreamFilters);
@@ -162,7 +162,7 @@ namespace HSMServer.Core.Tests.LogSensors
                 "level:=error", S, E);
 
             Assert.StartsWith("https://logs.example.com/select/vmui/#/?query=", link);
-            Assert.Contains(Uri.EscapeDataString("{product in (\"web\")} application:=\"nginx\" log:=\"\" (level:=error)"), link);
+            Assert.Contains(Uri.EscapeDataString("{product in (\"web\")} module:=\"nginx\" kind:=\"\" (level:=error)"), link);
             Assert.Contains("&g0.range_input=5m&g0.end_input=2026-12-05T14%3A05%3A00Z&g0.relative_time=none&accountID=7&projectID=3", link);
         }
 

@@ -202,15 +202,15 @@ namespace HSMServer.Core.LogSensors
         }
 
         /// <summary>The streams of a product as the sensors from logs know them.</summary>
-        public IReadOnlyList<(string Application, string Log, string Class, string Tenant, DateTime Seen, DateTime? LastLine)> StreamsOf(Guid productId)
+        public IReadOnlyList<(string Module, string Kind, string Class, string Tenant, DateTime Seen, DateTime? LastLine)> StreamsOf(Guid productId)
         {
             lock (_lock)
             {
                 LoadState();
 
                 return [.. _state.Streams.Where(s => s.Key.Product == productId)
-                    .OrderBy(s => s.Key.Application, StringComparer.Ordinal).ThenBy(s => s.Key.Log, StringComparer.Ordinal)
-                    .Select(s => (s.Value.Application, s.Value.Log, s.Value.Class, s.Value.Tenant, s.Value.Seen,
+                    .OrderBy(s => s.Key.Module, StringComparer.Ordinal).ThenBy(s => s.Key.Kind, StringComparer.Ordinal)
+                    .Select(s => (s.Value.Module, s.Value.Kind, s.Value.Class, s.Value.Tenant, s.Value.Seen,
                         s.Value.LastLine == DateTime.MinValue ? (DateTime?)null : s.Value.LastLine))];
             }
         }

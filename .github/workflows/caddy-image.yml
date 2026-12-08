@@ -35,7 +35,7 @@ permissions:
 
 env:
   IMAGE: hsmonitoring/hsm-caddy
-  VERSION: 2.11.4-11
+  VERSION: 2.11.4-12
 
 jobs:
   build-test:

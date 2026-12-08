@@ -7,15 +7,15 @@ using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
 namespace HSMServer.Core.LogSensors
 {
     /// <summary>
-    /// A stream of a product as the sensors from logs know it: its path segments (application and log, sanitized), the
+    /// A stream of a product as the sensors from logs know it: its path segments (module and kind, sanitized), the
     /// values it came from (for the link), where it was last seen, its last line, and the sensors posted every window once
     /// created (credentials and count definitions).
     /// </summary>
     public sealed class LogStreamState
     {
-        public string Application { get; set; }
+        public string Module { get; set; }
 
-        public string Log { get; set; }
+        public string Kind { get; set; }
 
         public string Class { get; set; }
 
@@ -50,7 +50,7 @@ namespace HSMServer.Core.LogSensors
 
         public Dictionary<string, DateTime> Cursors { get; } = new(StringComparer.Ordinal);
 
-        public Dictionary<(Guid Product, string Application, string Log), LogStreamState> Streams { get; } = [];
+        public Dictionary<(Guid Product, string Module, string Kind), LogStreamState> Streams { get; } = [];
 
         public HashSet<(Guid Product, string Key)> ProductPosting { get; } = [];
 
@@ -174,12 +174,12 @@ namespace HSMServer.Core.LogSensors
         public LogSensorStateEntity ToEntity() => new()
         {
             Cursors = [.. Cursors.OrderBy(c => c.Key, StringComparer.Ordinal).Select(c => new LogSensorCursorEntity { Job = c.Key, EndTicks = c.Value.Ticks })],
-            Streams = [.. Streams.OrderBy(s => s.Key.Product).ThenBy(s => s.Key.Application, StringComparer.Ordinal).ThenBy(s => s.Key.Log, StringComparer.Ordinal)
+            Streams = [.. Streams.OrderBy(s => s.Key.Product).ThenBy(s => s.Key.Module, StringComparer.Ordinal).ThenBy(s => s.Key.Kind, StringComparer.Ordinal)
                 .Select(s => new LogSensorStreamEntity
                 {
                     ProductId = s.Key.Product,
-                    Application = s.Value.Application,
-                    Log = s.Value.Log,
+                    Module = s.Value.Module,
+                    Kind = s.Value.Kind,
                     Class = s.Value.Class,
                     Tenant = s.Value.Tenant,
                     SeenTicks = s.Value.Seen.Ticks,
@@ -208,8 +208,8 @@ namespace HSMServer.Core.LogSensors
 
                 var value = new LogStreamState
                 {
-                    Application = stream.Application ?? string.Empty,
-                    Log = stream.Log ?? string.Empty,
+                    Module = stream.Module ?? string.Empty,
+                    Kind = stream.Kind ?? string.Empty,
                     Class = stream.Class,
                     Tenant = stream.Tenant,
                     Seen = new DateTime(stream.SeenTicks, DateTimeKind.Utc),
@@ -219,7 +219,7 @@ namespace HSMServer.Core.LogSensors
                 foreach (var key in stream.Posting ?? [])
                     value.Posting.Add(key);
 
-                state.Streams[(stream.ProductId, LogSensorPaths.Segment(value.Application), LogSensorPaths.Segment(value.Log))] = value;
+                state.Streams[(stream.ProductId, LogSensorPaths.Segment(value.Module), LogSensorPaths.Segment(value.Kind))] = value;
             }
 
             foreach (var posting in entity.Products ?? [])

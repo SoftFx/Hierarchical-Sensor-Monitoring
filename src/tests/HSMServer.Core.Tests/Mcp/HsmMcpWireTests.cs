@@ -595,7 +595,7 @@ namespace HSMServer.Core.Tests.Mcp
                 await client.CallToolAsync("preview_log_product_type_rules", new Dictionary<string, object>
                 {
                     ["name"] = "no-such-type",
-                    ["lines"] = new[] { new Dictionary<string, object> { ["message"] = Marker, ["application"] = "app", ["log"] = "main" } },
+                    ["lines"] = new[] { new Dictionary<string, object> { ["message"] = Marker, ["module"] = "app", ["kind"] = "main" } },
                 });
             }
 

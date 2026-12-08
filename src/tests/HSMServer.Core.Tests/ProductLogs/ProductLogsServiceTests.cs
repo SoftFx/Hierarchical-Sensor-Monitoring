@@ -451,11 +451,11 @@ namespace HSMServer.Core.Tests.ProductLogs
             var service = CreateService();
             var type = CreateType(service, "gateway");
 
-            var good = new LogTypeRules { ParsingRules = [Rule(new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "module", Value = "api" })] };
+            var good = new LogTypeRules { ParsingRules = [Rule(new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "component", Value = "api" })] };
             Assert.True(service.SetTypeRules("gateway", good, null, Admin).Success);
             var revision = service.GetProductType("gateway").Value.Revision;
 
-            foreach (var stamped in new[] { "product", "product_type", "host", "application", "log" })
+            foreach (var stamped in new[] { "product", "product_type", "host", "module", "kind" })
             {
                 var bad = new LogTypeRules { ParsingRules = [Rule(new LogRuleStep { Kind = LogRuleStepKind.Set, Field = stamped, Value = "evil" })] };
                 var result = service.SetTypeRules("gateway", bad, null, Admin);
@@ -470,12 +470,12 @@ namespace HSMServer.Core.Tests.ProductLogs
             };
             Assert.Contains("parsingRules[0].steps[0].pattern", service.SetTypeRules("gateway", regexGroup, null, Admin).Errors.Keys);
 
-            var rename = new LogTypeRules { ParsingRules = [Rule(new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "svc", Field = "application" })] };
+            var rename = new LogTypeRules { ParsingRules = [Rule(new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "svc", Field = "module" })] };
             Assert.Contains("parsingRules[0].steps[0].field", service.SetTypeRules("gateway", rename, null, Admin).Errors.Keys);
 
             var after = service.GetProductType("gateway").Value;
             Assert.Equal(revision, after.Revision);
-            Assert.Equal("module", Assert.Single(Assert.Single(after.ParsingRules).Steps).Field);
+            Assert.Equal("component", Assert.Single(Assert.Single(after.ParsingRules).Steps).Field);
         }
 
         [Fact]
@@ -813,10 +813,10 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(ProductLogsOutcome.Invalid, result.Outcome);
             Assert.Contains("sources[0].path", result.Errors.Keys);
             Assert.Contains("sources[0].include", result.Errors.Keys);
-            Assert.Contains("sources[0].application", result.Errors.Keys);
+            Assert.Contains("sources[0].module", result.Errors.Keys);
 
             var ok = service.SetProductSources(a.Id,
-                [new LogSource { Kind = LogSourceKind.Folder, Path = "C:\\HSM\\Logs", Include = ["*.log", "Archives/*.txt"], Application = "hsm", Log = "server" }], [], Admin);
+                [new LogSource { Kind = LogSourceKind.Folder, Path = "C:\\HSM\\Logs", Include = ["*.log", "Archives/*.txt"], Module = "hsm", LogKind = "server" }], [], Admin);
 
             Assert.True(ok.Success);
             Assert.False(Assert.Single(ok.Value.Model.Sources).DeleteUploaded);
@@ -833,8 +833,8 @@ namespace HSMServer.Core.Tests.ProductLogs
             var a = await AddProductAsync();
             LogSource[] sources =
             [
-                new() { Kind = LogSourceKind.Journal, Application = "web", Log = "nginx", Units = ["nginx.service"] },
-                new() { Kind = LogSourceKind.Folder, Path = "/var/log", Include = ["syslog"], Application = "system", Log = "syslog" },
+                new() { Kind = LogSourceKind.Journal, Module = "web", LogKind = "nginx", Units = ["nginx.service"] },
+                new() { Kind = LogSourceKind.Folder, Path = "/var/log", Include = ["syslog"], Module = "system", LogKind = "syslog" },
             ];
 
             var first = service.SetProductSources(a.Id, sources, [], Admin);
@@ -1388,7 +1388,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         private static LogParsingRule Rule(params LogRuleStep[] steps) => new() { Steps = steps };
 
         private static LogSource EventLog(string id, params string[] channels) =>
-            new() { Id = id, Kind = LogSourceKind.WindowsEventLog, Channels = channels, Application = "windows", Log = "events" };
+            new() { Id = id, Kind = LogSourceKind.WindowsEventLog, Channels = channels, Module = "windows", LogKind = "events" };
 
         private async Task<ProductModel> AddProductAsync(Guid? folder = null)
         {

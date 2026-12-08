@@ -42,10 +42,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             Sensors = [.. sensors.Definitions.Select(ToDto)],
         };
 
-        public static ProductLogStreamDto ToDto((string Application, string Log, string Class, string Tenant, DateTime Seen, DateTime? LastLine) stream) => new()
+        public static ProductLogStreamDto ToDto((string Module, string Kind, string Class, string Tenant, DateTime Seen, DateTime? LastLine) stream) => new()
         {
-            Application = stream.Application,
-            Log = stream.Log,
+            Module = stream.Module,
+            Kind = stream.Kind,
             Class = stream.Class,
             Tenant = stream.Tenant,
             Seen = stream.Seen,

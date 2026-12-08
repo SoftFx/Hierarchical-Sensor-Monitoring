@@ -25,7 +25,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                     [
                         new LogParsingRule
                         {
-                            Id = "rule-1", Application = "web*", Log = "*",
+                            Id = "rule-1", Module = "web*", Kind = "*",
                             Steps =
                             [
                                 new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json },
@@ -147,7 +147,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var parse = Source(LogVrlGenerator.Parsing(SampleRules(), "in").Components.First());
 
-            Assert.Contains(@"match((string(.application) ?? """"), r'^web.*$')", parse);
+            Assert.Contains(@"match((string(.module) ?? """"), r'^web.*$')", parse);
         }
 
         [Fact]

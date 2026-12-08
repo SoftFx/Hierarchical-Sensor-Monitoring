@@ -81,16 +81,16 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
         [Description("One entry per storage class and tenant holding one of the product's names. Query every one and merge by _time.")]
         public List<LogCatalogStoreDto> Stores { get; init; } = [];
 
-        [Description("The product type's class routes: application and log globs to a storage class, first match wins.")]
+        [Description("The product type's class routes: module and kind globs to a storage class, first match wins.")]
         public List<LogCatalogClassRouteDto> ClassRoutes { get; init; } = [];
 
-        [Description("The class of every application and log no route matches: the type's default class, else the store's.")]
+        [Description("The class of every module and kind no route matches: the type's default class, else the store's.")]
         public string DefaultClass { get; init; }
 
-        [Description("The applications and logs of the product: declared by its sources and observed in the store in the last 7 days.")]
+        [Description("The modules and kinds of the product: declared by its sources and observed in the store in the last 7 days.")]
         public List<LogCatalogLogDto> Logs { get; init; } = [];
 
-        [Description("Observed applications and logs left out because their names are not plain (letters, digits, '.', '_', '-', at most 64).")]
+        [Description("Observed modules and kinds left out because their names are not plain (letters, digits, '.', '_', '-', at most 64).")]
         public int ObservedSkipped { get; init; }
 
         public LogCatalogFieldsDto Fields { get; init; }
@@ -226,20 +226,20 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
 
     public sealed record LogCatalogClassRouteDto
     {
-        public string Application { get; init; }
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         public string Class { get; init; }
     }
 
 
-    [Description("An application and log of the product in one class and tenant.")]
+    [Description("An module and kind of the product in one class and tenant.")]
     public sealed record LogCatalogLogDto
     {
-        public string Application { get; init; }
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         public string Class { get; init; }
 
@@ -262,13 +262,13 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
         [Description("The store's own fields: _time, _msg, _stream, _stream_id.")]
         public List<string> Store { get; init; } = [];
 
-        [Description("The fields HSM's host configuration sets on every line: the name field, product_type, host, application, log.")]
+        [Description("The fields HSM's host configuration sets on every line: the name field, product_type, host, module, kind.")]
         public List<string> Stamped { get; init; } = [];
 
         [Description("Fields set only on lines that were cut, re-timed or failed a masking or parsing rule.")]
         public List<string> Markers { get; init; } = [];
 
-        [Description("Fields the product type's rules add for the applications and logs their globs match.")]
+        [Description("Fields the product type's rules add for the modules and kinds their globs match.")]
         public List<LogCatalogParsedFieldDto> Parsed { get; init; } = [];
 
         [Description("Where a parser adds whatever fields a line holds (json, logfmt, keyValue).")]
@@ -280,11 +280,11 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
     {
         public string Name { get; init; }
 
-        [Description("Glob of the applications the rule runs on.")]
-        public string Application { get; init; }
+        [Description("Glob of the modules the rule runs on.")]
+        public string Module { get; init; }
 
         [Description("Glob of the logs the rule runs on.")]
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         [Description("The step that adds it: 'regex', 'set', 'rename' or 'convert'.")]
         public string Step { get; init; }
@@ -293,9 +293,9 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
 
     public sealed record LogCatalogDynamicFieldsDto
     {
-        public string Application { get; init; }
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         [Description("'json', 'logfmt' or 'keyValue'.")]
         public string Parser { get; init; }

@@ -32,7 +32,7 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
             [LogVrlOptions.DefaultMaskingFailedField, LogVrlOptions.DefaultFailureField, "time_adjusted", "original_time", "truncated", "original_bytes", "parse_skipped"];
 
         // The stamped fields besides the name field, which is the store's (product, or an existing store's own).
-        private static readonly IReadOnlyList<string> StampedBesidesName = ["product_type", "host", "application", "log"];
+        private static readonly IReadOnlyList<string> StampedBesidesName = ["product_type", "host", "module", "kind"];
 
 
         /// <summary>
@@ -78,7 +78,7 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
                 Tenant = view.Tenant.ToString(),
                 Names = [.. names.Select(n => new LogCatalogNameDto { Name = n.Name, Tenant = n.Tenant.ToString() })],
                 Stores = stores,
-                ClassRoutes = [.. (type?.ClassRoutes ?? []).Select(r => new LogCatalogClassRouteDto { Application = r.Application, Log = r.Log, Class = r.Class })],
+                ClassRoutes = [.. (type?.ClassRoutes ?? []).Select(r => new LogCatalogClassRouteDto { Module = r.Module, Kind = r.Kind, Class = r.Class })],
                 DefaultClass = defaultClass,
                 Logs = logs,
                 ObservedSkipped = skipped,
@@ -218,24 +218,24 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
             return result;
         }
 
-        // The declared logs (sources in effect that name an exact application and log: the hosts stamp them on the own
+        // The declared logs (sources in effect that name an exact module and kind: the hosts stamp them on the own
         // name in the product's tenant) merged with the observed ones of every name. Observed names that are not plain
         // are counted, never shown.
         private static (List<LogCatalogLogDto> Logs, int Skipped) LogsOf(ProductLogsView view, LogProductType type, string defaultClass,
             IReadOnlyList<(string Name, LogTenant Tenant)> names, LogStreamInventory.Snapshot observed)
         {
-            var logs = new Dictionary<(string Application, string Log, string Class, LogTenant Tenant), (bool Declared, bool Observed, long Lines)>();
+            var logs = new Dictionary<(string Module, string Kind, string Class, LogTenant Tenant), (bool Declared, bool Observed, long Lines)>();
 
             foreach (var effective in view.EffectiveSources)
             {
                 var source = effective.Source;
 
-                if (!source.Enabled || string.IsNullOrEmpty(source.Application) || string.IsNullOrEmpty(source.Log))
+                if (!source.Enabled || string.IsNullOrEmpty(source.Module) || string.IsNullOrEmpty(source.LogKind))
                     continue;
 
-                var storageClass = LogClassRoutes.ClassOf(type, source.Application, source.Log, defaultClass);
+                var storageClass = LogClassRoutes.ClassOf(type, source.Module, source.LogKind, defaultClass);
 
-                logs[(source.Application, source.Log, storageClass, view.Tenant)] = (true, false, 0);
+                logs[(source.Module, source.LogKind, storageClass, view.Tenant)] = (true, false, 0);
             }
 
             var skipped = 0;
@@ -243,13 +243,13 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
             foreach (var (name, tenant) in names)
                 foreach (var log in observed.Of(tenant, name))
                 {
-                    if (!IsPlain(log.Application) || !IsPlain(log.Log))
+                    if (!IsPlain(log.Module) || !IsPlain(log.Kind))
                     {
                         skipped++;
                         continue;
                     }
 
-                    var key = (log.Application, log.Log, log.Class, log.Tenant);
+                    var key = (log.Module, log.Kind, log.Class, log.Tenant);
                     var known = logs.GetValueOrDefault(key);
 
                     logs[key] = (known.Declared, true, known.Lines + log.Lines);
@@ -258,16 +258,16 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
             var result = logs
                 .Select(p => new LogCatalogLogDto
                 {
-                    Application = p.Key.Application,
-                    Log = p.Key.Log,
+                    Module = p.Key.Module,
+                    Kind = p.Key.Kind,
                     Class = p.Key.Class,
                     Tenant = p.Key.Tenant.ToString(),
                     Declared = p.Value.Declared,
                     Observed = p.Value.Observed,
                     Lines = p.Value.Lines,
                 })
-                .OrderBy(l => l.Application, StringComparer.Ordinal)
-                .ThenBy(l => l.Log, StringComparer.Ordinal)
+                .OrderBy(l => l.Module, StringComparer.Ordinal)
+                .ThenBy(l => l.Kind, StringComparer.Ordinal)
                 .ThenBy(l => l.Class, StringComparer.Ordinal)
                 .ThenBy(l => l.Tenant, StringComparer.Ordinal)
                 .ToList();
@@ -275,7 +275,7 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
             return (result, skipped);
         }
 
-        private static bool IsPlain(string name) => name is not null && ProductLogsValidator.ApplicationNameRegex().IsMatch(name);
+        private static bool IsPlain(string name) => name is not null && ProductLogsValidator.ModuleNameRegex().IsMatch(name);
 
         private static LogCatalogFieldsDto FieldsOf(LogProductType type, IReadOnlyList<LogCatalogStoreDto> stores)
         {
@@ -306,8 +306,8 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
                         case LogRuleStepKind.Parse:
                             var parser = ParserName(step.Parser);
 
-                            if (!dynamic.Any(d => d.Application == rule.Application && d.Log == rule.Log && d.Parser == parser))
-                                dynamic.Add(new LogCatalogDynamicFieldsDto { Application = rule.Application, Log = rule.Log, Parser = parser });
+                            if (!dynamic.Any(d => d.Module == rule.Module && d.Kind == rule.Kind && d.Parser == parser))
+                                dynamic.Add(new LogCatalogDynamicFieldsDto { Module = rule.Module, Kind = rule.Kind, Parser = parser });
                             break;
 
                         case LogRuleStepKind.Set when step.Field is not null:
@@ -325,7 +325,7 @@ namespace HSMServer.Model.ManagementApi.LogCatalog
                     }
                 }
 
-                parsed.AddRange(produced.Select(p => new LogCatalogParsedFieldDto { Name = p.Name, Application = rule.Application, Log = rule.Log, Step = p.Step }));
+                parsed.AddRange(produced.Select(p => new LogCatalogParsedFieldDto { Name = p.Name, Module = rule.Module, Kind = rule.Kind, Step = p.Step }));
             }
 
             return new LogCatalogFieldsDto

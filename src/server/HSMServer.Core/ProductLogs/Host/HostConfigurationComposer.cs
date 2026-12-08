@@ -75,20 +75,20 @@ namespace HSMServer.Core.ProductLogs.Host
         public const int CutMessageChars = 20_480;
 
 
-        // The convention root's include when none is set: <root>/<application>/<log>/<file>.
+        // The convention root's include when none is set: <root>/<module>/<kind>/<file>.
         private const string ConventionInclude = "*/*/*";
         private const string WindowsConventionInclude = @"*\*\*";
 
         /// <summary>
-        /// Whether an include mask of the conventional root names <c>&lt;application&gt;/&lt;log&gt;/&lt;file&gt;</c>: three
-        /// parts, none of them <c>**</c>. A Windows agent's stamp takes the application and the log from the two parts before
+        /// Whether an include mask of the conventional root names <c>&lt;module&gt;/&lt;kind&gt;/&lt;file&gt;</c>: three
+        /// parts, none of them <c>**</c>. A Windows agent's stamp takes the module and the kind from the two parts before
         /// the file name, so the Windows composition skips the root otherwise; the validator refuses it when it is saved.
         /// </summary>
         public static bool IsConventionalRootInclude(string mask) => mask.Split('\\', '/') is { Length: 3 } parts && !parts.Contains("**");
 
         // What a cut event keeps besides its message (point 9).
         private static readonly string[] KeptFields =
-            ["timestamp", "file", "product", "product_type", "host", "application", "log",
+            ["timestamp", "file", "product", "product_type", "host", "module", "kind",
              LogVrlOptions.DefaultMaskingFailedField, LogVrlOptions.DefaultFailureField, "time_adjusted", "original_time"];
 
         // 1 to 64 characters; a dot separates nested names, none of which is empty.
@@ -301,9 +301,9 @@ namespace HSMServer.Core.ProductLogs.Host
                         return (null, "A Windows folder: read by Windows agents.");
 
                     var include = source.Include is { Count: > 0 } masks ? masks : convention ? [ConventionInclude] : [];
-                    var classOfSource = convention ? null : LogClassRoutes.ClassOf(type, source.Application ?? "*", source.Log ?? "*", defaultClass);
+                    var classOfSource = convention ? null : LogClassRoutes.ClassOf(type, source.Module ?? "*", source.LogKind ?? "*", defaultClass);
 
-                    // The convention root holds every application and log: an undelivered file stays as long as the longest
+                    // The convention root holds every module and kind: an undelivered file stays as long as the longest
                     // class keeps lines (the delivery-bound retention; a delivered one goes after the host's quiet period).
                     var keep = classOfSource is null ? classes.Max(c => retention[c]) : retention[classOfSource];
 
@@ -369,13 +369,13 @@ namespace HSMServer.Core.ProductLogs.Host
 
                     var include = source.Include is { Count: > 0 } masks ? masks : convention ? [WindowsConventionInclude] : [];
 
-                    // The stamp takes the application and the log from the two parts before the file name, so a mask of the
-                    // conventional root names exactly <application>\<log>\<file>.
+                    // The stamp takes the module and the kind from the two parts before the file name, so a mask of the
+                    // conventional root names exactly <module>\<kind>\<file>.
                     if (convention && !include.All(IsConventionalRootInclude))
-                        return (null, "A mask of the conventional root on Windows names <application>\\<log>\\<file> (three parts, no '**'): " +
-                                      "the Windows agent takes the application and the log from the last parts of the path.");
+                        return (null, "A mask of the conventional root on Windows names <module>\\<kind>\\<file> (three parts, no '**'): " +
+                                      "the Windows agent takes the module and the kind from the last parts of the path.");
 
-                    var classOfSource = convention ? null : LogClassRoutes.ClassOf(type, source.Application ?? "*", source.Log ?? "*", defaultClass);
+                    var classOfSource = convention ? null : LogClassRoutes.ClassOf(type, source.Module ?? "*", source.LogKind ?? "*", defaultClass);
                     var keep = classOfSource is null ? classes.Max(c => retention[c]) : retention[classOfSource];
 
                     definition = new JsonObject
@@ -465,25 +465,25 @@ namespace HSMServer.Core.ProductLogs.Host
             switch (source.Kind)
             {
                 case LogSourceKind.Folder when source.Id == LogSource.ConventionRootId && platform == HostPlatform.Windows:
-                    // <root>\<application>\<log>\<file>, the root resolved by the agent: the two parts before the file name,
+                    // <root>\<module>\<kind>\<file>, the root resolved by the agent: the two parts before the file name,
                     // with either separator.
                     vrl.AppendLine($"hsm_p = split(string(.file) ?? \"\", {LogVrlGenerator.Regex(@"[\\/]")})");
-                    vrl.AppendLine(source.Application is null ? ".application = string(hsm_p[-3]) ?? \"\"" : $".application = {LogVrlGenerator.Str(source.Application)}");
-                    vrl.AppendLine(source.Log is null ? ".log = string(hsm_p[-2]) ?? \"\"" : $".log = {LogVrlGenerator.Str(source.Log)}");
+                    vrl.AppendLine(source.Module is null ? ".module = string(hsm_p[-3]) ?? \"\"" : $".module = {LogVrlGenerator.Str(source.Module)}");
+                    vrl.AppendLine(source.LogKind is null ? ".kind = string(hsm_p[-2]) ?? \"\"" : $".kind = {LogVrlGenerator.Str(source.LogKind)}");
                     break;
 
                 case LogSourceKind.Folder when source.Id == LogSource.ConventionRootId:
-                    // <root>/<application>/<log>/<file>
-                    vrl.AppendLine($"hsm_m = parse_regex(string(.file) ?? \"\", {LogVrlGenerator.Regex("^" + Regex.Escape(ConventionalRoot) + "/(?P<application>[^/]+)/(?P<log>[^/]+)/")}) ?? {{}}");
-                    vrl.AppendLine(source.Application is null ? ".application = string(hsm_m.application) ?? \"\"" : $".application = {LogVrlGenerator.Str(source.Application)}");
-                    vrl.AppendLine(source.Log is null ? ".log = string(hsm_m.log) ?? \"\"" : $".log = {LogVrlGenerator.Str(source.Log)}");
+                    // <root>/<module>/<kind>/<file>
+                    vrl.AppendLine($"hsm_m = parse_regex(string(.file) ?? \"\", {LogVrlGenerator.Regex("^" + Regex.Escape(ConventionalRoot) + "/(?P<module>[^/]+)/(?P<kind>[^/]+)/")}) ?? {{}}");
+                    vrl.AppendLine(source.Module is null ? ".module = string(hsm_m.module) ?? \"\"" : $".module = {LogVrlGenerator.Str(source.Module)}");
+                    vrl.AppendLine(source.LogKind is null ? ".kind = string(hsm_m.kind) ?? \"\"" : $".kind = {LogVrlGenerator.Str(source.LogKind)}");
                     break;
 
                 case LogSourceKind.Containers:
-                    vrl.AppendLine(source.Application is null
-                        ? $".application = replace(string(.container_name) ?? \"\", {LogVrlGenerator.Regex("^/")}, \"\")"
-                        : $".application = {LogVrlGenerator.Str(source.Application)}");
-                    vrl.AppendLine(source.Log is null ? ".log = string(.stream) ?? \"\"" : $".log = {LogVrlGenerator.Str(source.Log)}");
+                    vrl.AppendLine(source.Module is null
+                        ? $".module = replace(string(.container_name) ?? \"\", {LogVrlGenerator.Regex("^/")}, \"\")"
+                        : $".module = {LogVrlGenerator.Str(source.Module)}");
+                    vrl.AppendLine(source.LogKind is null ? ".kind = string(.stream) ?? \"\"" : $".kind = {LogVrlGenerator.Str(source.LogKind)}");
 
                     // The administrator's exclusions the Docker source cannot make: the lines are not read on.
                     if (source.ExcludeImages is { Count: > 0 } images)
@@ -506,8 +506,8 @@ namespace HSMServer.Core.ProductLogs.Host
                     break;
 
                 default:
-                    vrl.AppendLine($".application = {LogVrlGenerator.Str(source.Application ?? "")}");
-                    vrl.AppendLine($".log = {LogVrlGenerator.Str(source.Log ?? "")}");
+                    vrl.AppendLine($".module = {LogVrlGenerator.Str(source.Module ?? "")}");
+                    vrl.AppendLine($".kind = {LogVrlGenerator.Str(source.LogKind ?? "")}");
                     break;
             }
 

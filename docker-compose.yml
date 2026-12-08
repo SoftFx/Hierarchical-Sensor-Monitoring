@@ -130,7 +130,7 @@ services:
       - '${HSM_LARGE_FILES:-./LargeFiles}:/app/LargeFiles'
 
   caddy:
-    image: 'hsmonitoring/hsm-caddy:2.11.4-11'
+    image: 'hsmonitoring/hsm-caddy:2.11.4-12'
     container_name: hsm-caddy
     restart: unless-stopped
     logging: *hsm-logging

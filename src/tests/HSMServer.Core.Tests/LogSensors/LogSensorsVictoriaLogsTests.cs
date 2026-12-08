@@ -107,7 +107,7 @@ namespace HSMServer.Core.Tests.LogSensors
 
         public VictoriaLogsClient Client() => new(new HttpClient(), new NoSecrets());
 
-        /// <summary>Writes lines into a tenant, as the hosts do (product, host, application, log are the stream fields), and makes them searchable.</summary>
+        /// <summary>Writes lines into a tenant, as the hosts do (product, host, module, kind are the stream fields), and makes them searchable.</summary>
         public async Task WriteAsync(LogTenant tenant, IEnumerable<IReadOnlyDictionary<string, object>> lines)
         {
             var body = new StringBuilder();
@@ -134,7 +134,7 @@ namespace HSMServer.Core.Tests.LogSensors
         private async Task PostAsync(LogTenant tenant, string body)
         {
             using var request = new HttpRequestMessage(HttpMethod.Post,
-                new Uri(Address, "/insert/jsonline?_stream_fields=product,host,application,log&_time_field=_time&_msg_field=_msg"))
+                new Uri(Address, "/insert/jsonline?_stream_fields=product,host,module,kind&_time_field=_time&_msg_field=_msg"))
             {
                 Content = new StringContent(body, Encoding.UTF8, "application/stream+json"),
             };
@@ -149,7 +149,7 @@ namespace HSMServer.Core.Tests.LogSensors
 
         public void Unpause() => Docker($"unpause {Id}");
 
-        public static Dictionary<string, object> Line(string product, string application, string log, DateTime time, string message,
+        public static Dictionary<string, object> Line(string product, string module, string kind, DateTime time, string message,
             params (string Key, object Value)[] fields)
         {
             var line = new Dictionary<string, object>
@@ -160,11 +160,11 @@ namespace HSMServer.Core.Tests.LogSensors
                 ["_msg"] = message,
             };
 
-            if (application is not null)
-                line["application"] = application;
+            if (module is not null)
+                line["module"] = module;
 
-            if (log is not null)
-                line["log"] = log;
+            if (kind is not null)
+                line["kind"] = kind;
 
             foreach (var (key, value) in fields)
                 line[key] = value;
@@ -232,7 +232,7 @@ namespace HSMServer.Core.Tests.LogSensors
                 VictoriaLogsContainer.Line(name, "gateway", "main", Base + Five - TimeSpan.FromMilliseconds(1), "last of the window"),
                 VictoriaLogsContainer.Line(name, "gateway", "main", Base + Five, "next window"),
                 VictoriaLogsContainer.Line(name, "gateway", "main", Base + TimeSpan.FromMinutes(1), "a rule failed", ("hsm_rule_failed", "parse_json")),
-                VictoriaLogsContainer.Line(name, null, null, Base + TimeSpan.FromMinutes(2), "no application, no log"),
+                VictoriaLogsContainer.Line(name, null, null, Base + TimeSpan.FromMinutes(2), "no module, no kind"),
                 VictoriaLogsContainer.Line(other, "gateway", "main", Base + TimeSpan.FromMinutes(1), "another product"),
             ]);
             await store.WriteAsync(new LogTenant(1, 0), [VictoriaLogsContainer.Line(name, "gateway", "main", Base, "another tenant")]);
@@ -251,7 +251,7 @@ namespace HSMServer.Core.Tests.LogSensors
             Assert.Equal(1, values.Int(product, ".logs/-/-/Lines"));
             // UTF-8 bytes of the messages, not characters: "first é" is 8 bytes, then 18 and 13.
             Assert.Equal(39d, ((DoubleSensorValue)values.Last(product, ".logs/gateway/main/Bytes")).Value);
-            Assert.Equal(22d, ((DoubleSensorValue)values.Last(product, ".logs/-/-/Bytes")).Value);
+            Assert.Equal(18d, ((DoubleSensorValue)values.Last(product, ".logs/-/-/Bytes")).Value);
             Assert.Equal(TimeSpan.FromMilliseconds(1),
                 ((TimeSpanSensorValue)values.Last(product, ".logs/gateway/main/Last line")).Value);
 
@@ -271,7 +271,7 @@ namespace HSMServer.Core.Tests.LogSensors
             await store.WriteAsync(Tenant, lines);
 
             var rows = await QueryAsync(LogSensorQueries.Credentials("product", CredentialPatterns.Default, Base, Base + TimeSpan.FromHours(1)), name);
-            var counted = rows.ToDictionary(r => r["application"], r => long.Parse(r["lines"], CultureInfo.InvariantCulture));
+            var counted = rows.ToDictionary(r => r["module"], r => long.Parse(r["lines"], CultureInfo.InvariantCulture));
 
             var missed = CredentialCorpus.Positives.Select((p, i) => (p, i)).Where(x => counted.GetValueOrDefault($"p{x.i}") != 1).Select(x => x.p.Reason).ToList();
             var wrong = CredentialCorpus.Negatives.Select((n, i) => (n, i)).Where(x => counted.ContainsKey($"n{x.i}")).Select(x => x.n.Reason).ToList();

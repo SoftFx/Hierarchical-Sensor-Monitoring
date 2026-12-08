@@ -140,7 +140,7 @@ namespace HSMServer.Controllers
 
         /// <summary>
         /// The sensors from logs of a product (#2041): its type's log-based sensors with their revision, the streams found in
-        /// its logs (posted under .logs/&lt;application&gt;/&lt;log&gt;), and the jobs that read them: the end of the last
+        /// its logs (posted under .logs/&lt;module&gt;/&lt;kind&gt;), and the jobs that read them: the end of the last
         /// window each posted, its last error and next attempt. Administrators only.
         /// </summary>
         [HttpGet("products/{productId:guid}/logs/sensors")]
@@ -206,7 +206,7 @@ namespace HSMServer.Controllers
 
         /// <summary>
         /// The volumes of the store over a window (1h, 24h or 7d; default 24h): per storage class, the lines and the bytes of
-        /// the message per log name, application and log, largest first (at most 1000 per tenant: truncated), with the product
+        /// the message per log name, module and kind, largest first (at most 1000 per tenant: truncated), with the product
         /// each name belongs to. Read from the store only when asked, kept for 10 minutes per class and window, one query of a
         /// class at a time; a class the store did not answer for says so by its status. Administrators only.
         /// </summary>
@@ -238,11 +238,11 @@ namespace HSMServer.Controllers
         /// <summary>
         /// Step 1 of a deletion of stored lines by filter: counts what it would delete and answers the token that confirms it.
         /// Give exactly one of productId (the product's log names, each in its tenant) or name (one value of the name field,
-        /// in tenant or every tenant); optionally storageClass, application and log (exact), the window from/to (from omitted:
+        /// in tenant or every tenant); optionally storageClass, module and kind (exact), the window from/to (from omitted:
         /// the oldest line; to omitted: now) and extra, a LogsQL filter (at most 4 KB, no '|' even inside quotes, no SECRET[,
-        /// no _time, no '#', balanced quotes and parentheses). The server builds the filter: names AND application AND log
+        /// no _time, no '#', balanced quotes and parentheses). The server builds the filter: names AND module AND kind
         /// AND _time AND (extra), per class and tenant, and counts its lines with the class's read login (the total and the
-        /// largest 100 groups by name, application and log). The answer carries the window as rounded (send it back), the
+        /// largest 100 groups by name, module and kind). The answer carries the window as rounded (send it back), the
         /// filter of each task and confirmationToken, valid for this user for 10 minutes and once; none when a class could
         /// not be counted (its status says why) or there is nothing to delete. Nothing is deleted. A class of an existing
         /// store without a delete login answers 409. Administrators with write rights only.
@@ -414,7 +414,7 @@ namespace HSMServer.Controllers
 
         /// <summary>
         /// Replaces the rules of a product type as a whole: masking rules, parsing rules, class routes and the default
-        /// class. No rule may write a field the host configuration sets (product, product_type, host, application, log)
+        /// class. No rule may write a field the host configuration sets (product, product_type, host, module, kind)
         /// or a reserved one; a refused set leaves the previous one in force. Pass expectedRevision to refuse a change
         /// made over a newer one (409). Administrators only.
         /// </summary>
@@ -432,7 +432,7 @@ namespace HSMServer.Controllers
 
         /// <summary>
         /// Previews a product type's rules (#2043): what a host would make of lines with them. Pass the draft as rules (the
-        /// shape of PUT .../rules; null previews the saved ones) and either up to 50 lines (message at most 32 KB, application,
+        /// shape of PUT .../rules; null previews the saved ones) and either up to 50 lines (message at most 32 KB, module,
         /// log) or fromStore: true for the most recent lines (at most 50, of the last 24 hours) of the type's products, read
         /// with each class's read login. The masking in force always runs first; the draft's masking rules run after it. Per
         /// line the answer has the masked message (never the line as sent), the fields the rules produced, the rules that
@@ -469,7 +469,7 @@ namespace HSMServer.Controllers
         /// <summary>
         /// Replaces the log-based sensors of a product type as a whole (at most 20): each a statistic (count, sum, min, max,
         /// avg, rate) of the lines a LogsQL filter selects (no pipe, no _time filter), over a window that ends at every
-        /// period boundary, posted per stream under .logs/&lt;application&gt;/&lt;log&gt;/&lt;name&gt; or per product under
+        /// period boundary, posted per stream under .logs/&lt;module&gt;/&lt;kind&gt;/&lt;name&gt; or per product under
         /// .logs/&lt;name&gt;. The store runs each query once before the save: a query it refuses answers 422. Saving
         /// changes no host configuration. Pass expectedRevision to refuse a change made over a newer one (409).
         /// Administrators only.

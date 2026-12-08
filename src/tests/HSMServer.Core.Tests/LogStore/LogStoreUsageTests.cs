@@ -39,7 +39,7 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Equal([("short", 0u), ("short", 7u)], client.Calls.Select(c => (c.Target.ClassName, c.Target.AccountId)));
 
             var (_, query, scope, maxRows, timeout) = client.Calls.First();
-            Assert.Equal("_time:[2026-12-06T09:30:00Z,2026-12-06T10:30:00Z) | stats by (\"product\", application, log) count() lines, sum_len(_msg) bytes " +
+            Assert.Equal("_time:[2026-12-06T09:30:00Z,2026-12-06T10:30:00Z) | stats by (\"product\", module, kind) count() lines, sum_len(_msg) bytes " +
                          "| sort by (bytes desc) | limit 1001", query);
             Assert.Equal(((DateTime?)Now.AddHours(-1), (DateTime?)Now, (string)null, (string)null), (scope.Start, scope.End, scope.ExtraFilters, scope.ExtraStreamFilters));
             Assert.Equal((LogStoreUsage.MaxVolumeRows, LogStoreUsage.QueryTimeout), (maxRows, timeout));
@@ -47,7 +47,7 @@ namespace HSMServer.Core.Tests.LogStore
             // Largest first, over both tenants; a name is data, kept as it came.
             Assert.Equal([9000L, 9000L, 300L, 300L], volumes.Volumes.Select(v => v.Bytes));
             Assert.Contains(volumes.Volumes, v => v.Name == "<img src=x onerror=alert(1)>" && v.Tenant == new LogTenant(7, 0) && v.Lines == 9);
-            Assert.Contains(volumes.Volumes, v => v.Name == "gateway-7" && v.Application == "app" && v.Log == "main");
+            Assert.Contains(volumes.Volumes, v => v.Name == "gateway-7" && v.Module == "app" && v.Kind == "main");
         }
 
         [Fact]
@@ -291,12 +291,12 @@ namespace HSMServer.Core.Tests.LogStore
 
         private static LogStoreResult<LogStoreRows> Fail(LogStoreCallStatus status, string message) => LogStoreResult<LogStoreRows>.Fail(status, message);
 
-        private static IReadOnlyDictionary<string, string> Row(string nameField, string name, string application, string log, long lines, long bytes) =>
+        private static IReadOnlyDictionary<string, string> Row(string nameField, string name, string module, string kind, long lines, long bytes) =>
             new Dictionary<string, string>
             {
                 [nameField] = name,
-                ["application"] = application,
-                ["log"] = log,
+                ["module"] = module,
+                ["kind"] = kind,
                 ["lines"] = lines.ToString(),
                 ["bytes"] = bytes.ToString(),
             };

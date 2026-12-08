@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Serialization;
 
 namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
 {
@@ -66,9 +67,12 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
 
         public bool Enabled { get; set; } = true;
 
-        public string Application { get; set; }
+        // Stored under the fields' first names (application, log) of #2037; #2118 renamed the fields to module and kind.
+        [JsonPropertyName("Application")]
+        public string Module { get; set; }
 
-        public string Log { get; set; }
+        [JsonPropertyName("Log")]
+        public string LogKind { get; set; }
 
         // Folder.
         public string Path { get; set; }
@@ -134,9 +138,12 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
     {
         public string Id { get; set; }
 
-        public string Application { get; set; }
+        // Stored under the fields' first names (application, log) of #2037; #2118 renamed the fields to module and kind.
+        [JsonPropertyName("Application")]
+        public string Module { get; set; }
 
-        public string Log { get; set; }
+        [JsonPropertyName("Log")]
+        public string Kind { get; set; }
 
         public List<LogRuleStepEntity> Steps { get; set; } = [];
     }
@@ -185,9 +192,12 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
 
     public sealed class LogClassRouteEntity
     {
-        public string Application { get; set; }
+        // Stored under the fields' first names (application, log) of #2037; #2118 renamed the fields to module and kind.
+        [JsonPropertyName("Application")]
+        public string Module { get; set; }
 
-        public string Log { get; set; }
+        [JsonPropertyName("Log")]
+        public string Kind { get; set; }
 
         public string Class { get; set; }
     }
@@ -318,9 +328,12 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
     {
         public Guid ProductId { get; set; }
 
-        public string Application { get; set; }
+        // Stored under the fields' first names (application, log) of #2037; #2118 renamed the fields to module and kind.
+        [JsonPropertyName("Application")]
+        public string Module { get; set; }
 
-        public string Log { get; set; }
+        [JsonPropertyName("Log")]
+        public string Kind { get; set; }
 
         // The class and tenant (AccountID:ProjectID) the stream was last seen in.
         public string Class { get; set; }

@@ -425,7 +425,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
             return 'No log store is configured: the class names are not checked against it.';
 
         return 'Classes of the store: ' + store.classes.map(c => `${c.name} (${c.retentionDays === null ? 'retention unknown' : `${c.retentionDays} days`}` +
-            `${c.maxDisk ? `, at most ${c.maxDisk}` : ''})`).join(', ') + '. A route sends the lines of matching applications and logs to its class.';
+            `${c.maxDisk ? `, at most ${c.maxDisk}` : ''})`).join(', ') + '. A route sends the lines of matching modules and kinds to its class.';
     }
 
     byId('plAddRule').addEventListener('click', () => {
@@ -435,7 +435,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
     });
 
     byId('plAddRoute').addEventListener('click', () => {
-        rules.items.classRoutes.push({ application: '*', log: '*', class: choices().classes[0] ?? null });
+        rules.items.classRoutes.push({ module: '*', kind: '*', class: choices().classes[0] ?? null });
         rules.setDirty(true);
         renderRules();
     });
@@ -492,8 +492,8 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
     });
 
     byId('plAddDrop').addEventListener('click', () => {
-        const application = byId<HTMLInputElement>('plDropApplication');
-        const log = byId<HTMLInputElement>('plDropLog');
+        const moduleInput = byId<HTMLInputElement>('plDropModule');
+        const kindInput = byId<HTMLInputElement>('plDropKind');
         const field = byId<HTMLInputElement>('plDropField');
         const values = byId<HTMLTextAreaElement>('plDropValues');
         const list = linesOf(values.value);
@@ -502,13 +502,13 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
             return showSummary(typeSummary, 'A drop needs the field it reads and at least one value.', []);
 
         rules.items.parsingRules.push({
-            application: application.value.trim() || '*',
-            log: log.value.trim() || '*',
+            module: moduleInput.value.trim() || '*',
+            kind: kindInput.value.trim() || '*',
             steps: [{ kind: 'drop', field: field.value.trim(), values: list }],
         });
 
-        application.value = '';
-        log.value = '';
+        moduleInput.value = '';
+        kindInput.value = '';
         values.value = '';
         rules.setDirty(true);
         renderRules();
@@ -615,9 +615,9 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
             return showSummary(typeSummary, 'Correct the marked fields first: they are not in the draft.', []);
 
         const fromStore = previewFromStore();
-        const application = byId<HTMLInputElement>('plPreviewApplication').value.trim();
-        const log = byId<HTMLInputElement>('plPreviewLog').value.trim();
-        const lines = fromStore ? [] : pastedLines(byId<HTMLTextAreaElement>('plPreviewLines').value, application, log);
+        const module = byId<HTMLInputElement>('plPreviewModule').value.trim();
+        const kind = byId<HTMLInputElement>('plPreviewKind').value.trim();
+        const lines = fromStore ? [] : pastedLines(byId<HTMLTextAreaElement>('plPreviewLines').value, module, kind);
 
         if (!fromStore && lines.length === 0)
             return showSummary(typeSummary, 'Paste at least one line to preview.', []);

@@ -153,7 +153,7 @@
 				# a field of its choice a stream field. Fields the host could add to every line
 				# beyond its own are not taken. What a host sends in the query or the headers loses.
 				uri query {
-					_stream_fields product,host,application,log
+					_stream_fields product,host,module,kind
 					_msg_field message
 					_time_field timestamp
 					-extra_fields

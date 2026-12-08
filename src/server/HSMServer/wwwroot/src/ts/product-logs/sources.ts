@@ -18,8 +18,8 @@ export const ConventionSources = new Map<string, string>([
 ]);
 
 const CommonFields: FieldDef[] = [
-    ['application', 'Application', 'text'],
-    ['log', 'Log', 'text'],
+    ['module', 'Module', 'text'],
+    ['logKind', 'Kind', 'text'],
 ];
 
 // The kind-specific members of a source (LogSourceDto); the others stay null for the kind.

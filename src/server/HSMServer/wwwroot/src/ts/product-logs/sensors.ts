@@ -16,7 +16,7 @@ const Stats: [string, string][] = [
     ['rate', 'rate (per second)'],
 ];
 
-const Groups: [string, string][] = [['stream', 'per stream (application and log)'], ['product', 'per product']];
+const Groups: [string, string][] = [['stream', 'per stream (module and kind)'], ['product', 'per product']];
 const Operations: [string, string][] = [['>', '>'], ['>=', '>='], ['<', '<'], ['<=', '<='], ['=', '='], ['!=', '!=']];
 
 

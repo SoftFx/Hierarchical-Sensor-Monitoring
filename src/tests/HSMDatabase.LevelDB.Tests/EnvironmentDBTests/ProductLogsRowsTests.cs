@@ -51,13 +51,13 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
                 ProductType = "gateway",
                 LastSeenOwnName = "Alpha",
                 Names = [new LogNameEntity { Name = "alpha-old", Tenant = "0:1", Origin = 1, AddedTicks = 5, AddedBy = "admin" }],
-                Sources = [new LogSourceEntity { Id = "src-1", Kind = 0, Path = @"C:\logs", Application = "web", Log = "main", Enabled = true }],
+                Sources = [new LogSourceEntity { Id = "src-1", Kind = 0, Path = @"C:\logs", Module = "web", LogKind = "main", Enabled = true }],
                 Revision = 3,
             });
             _worker.PutLogProductType(new LogProductTypeEntity
             {
                 Name = "gateway",
-                ParsingRules = [new LogParsingRuleEntity { Id = "rule-1", Application = "*", Log = "*", Steps = [new LogRuleStepEntity { Kind = 1, Field = "module", Value = "api" }] }],
+                ParsingRules = [new LogParsingRuleEntity { Id = "rule-1", Module = "*", Kind = "*", Steps = [new LogRuleStepEntity { Kind = 1, Field = "module", Value = "api" }] }],
                 MaskingRules = [new LogMaskingRuleEntity { Id = "mask-1", Kind = 0, Tags = [554] }],
                 DefaultClass = "long",
                 Revision = 2,
@@ -85,6 +85,28 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
             Assert.Empty(_worker.ReadAllProductLogs().Rows);
             Assert.Empty(_worker.ReadAllLogProductTypes().Rows);
             Assert.Empty(_worker.ReadAllFolderLogTenants().Rows);
+        }
+
+        [Fact]
+        public void ARowWrittenBeforeTheRename_ReadsItsApplicationAndLog_AsModuleAndKind()
+        {
+            // #2118 renamed the fields to module and kind; the rows keep the first names, so a row of an older server reads.
+            var productId = Guid.NewGuid();
+            _adapter.Put(Encoding.UTF8.GetBytes($"ProductLogs_{productId}"), Encoding.UTF8.GetBytes(
+                $$"""{"ProductId":"{{productId}}","Sources":[{"Id":"src-1","Kind":0,"Application":"web","Log":"main"}]}"""));
+            _adapter.Put(Encoding.UTF8.GetBytes("LogProductType_gateway"), Encoding.UTF8.GetBytes(
+                """{"Name":"gateway","ParsingRules":[{"Id":"r","Application":"api*","Log":"audit"}],"ClassRoutes":[{"Application":"a","Log":"b","Class":"long"}]}"""));
+
+            var source = Assert.Single(Assert.Single(_worker.ReadAllProductLogs().Rows).Sources);
+            Assert.Equal(("web", "main"), (source.Module, source.LogKind));
+
+            var type = Assert.Single(_worker.ReadAllLogProductTypes().Rows);
+            Assert.Equal(("api*", "audit"), (type.ParsingRules[0].Module, type.ParsingRules[0].Kind));
+            Assert.Equal(("a", "b"), (type.ClassRoutes[0].Module, type.ClassRoutes[0].Kind));
+
+            var written = JsonSerializer.Serialize(new LogSourceEntity { Module = "web", LogKind = "main" });
+            Assert.Contains("\"Application\":\"web\"", written, StringComparison.Ordinal);
+            Assert.Contains("\"Log\":\"main\"", written, StringComparison.Ordinal);
         }
 
         [Fact]
@@ -235,7 +257,7 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
                 [
                     new LogSensorStreamEntity
                     {
-                        ProductId = productId, Application = "web", Log = "-", Class = "short", Tenant = "0:0",
+                        ProductId = productId, Module = "web", Kind = "-", Class = "short", Tenant = "0:0",
                         SeenTicks = 5, LastLineTicks = 4, Posting = ["credentials", "gateway/sensor-1"],
                     },
                 ],

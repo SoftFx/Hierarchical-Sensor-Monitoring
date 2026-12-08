@@ -38,7 +38,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             Write = new LogStoreLogin(WriteUser, WriteSecret),
             AccountId = account,
             ProjectId = 0,
-            StreamFields = streamFields.Length > 0 ? streamFields : ["product", "host", "application", "log"],
+            StreamFields = streamFields.Length > 0 ? streamFields : ["product", "host", "module", "kind"],
             NameField = nameField,
             ReadUri = new Uri($"http://vl-{storageClass}.internal:9428"),
             Read = new LogStoreLogin(ReadUser, ReadSecret),
@@ -86,8 +86,8 @@ namespace HSMServer.Core.Tests.ProductLogs
                 new LogParsingRule
                 {
                     Id = "rule-1",
-                    Application = "gateway*",
-                    Log = "*",
+                    Module = "gateway*",
+                    Kind = "*",
                     Steps =
                     [
                         new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = ParsingPattern },
@@ -101,8 +101,8 @@ namespace HSMServer.Core.Tests.ProductLogs
                 new LogParsingRule
                 {
                     Id = "rule-2",
-                    Application = "api",
-                    Log = "json?",
+                    Module = "api",
+                    Kind = "json?",
                     Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json }],
                 },
             ],
@@ -125,10 +125,10 @@ namespace HSMServer.Core.Tests.ProductLogs
                 ],
                 Sources =
                 [
-                    new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Application = "gateway", Log = "fix", Path = SourcePath, Include = [SourceMask] },
-                    new LogSource { Id = "audit", Kind = LogSourceKind.Folder, Application = "gateway", Log = "audit", Path = SourcePath, Include = ["audit.log"] },
-                    new LogSource { Id = "units", Kind = LogSourceKind.Journal, Application = "api", Log = "journal", Units = ["api.service"] },
-                    new LogSource { Id = "off", Kind = LogSourceKind.Journal, Application = "api", Log = "disabled", Units = ["x.service"], Enabled = false },
+                    new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Module = "gateway", LogKind = "fix", Path = SourcePath, Include = [SourceMask] },
+                    new LogSource { Id = "audit", Kind = LogSourceKind.Folder, Module = "gateway", LogKind = "audit", Path = SourcePath, Include = ["audit.log"] },
+                    new LogSource { Id = "units", Kind = LogSourceKind.Journal, Module = "api", LogKind = "journal", Units = ["api.service"] },
+                    new LogSource { Id = "off", Kind = LogSourceKind.Journal, Module = "api", LogKind = "disabled", Units = ["x.service"], Enabled = false },
                 ],
                 Revision = 3,
             };
@@ -232,7 +232,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(60, shortStore.RetentionDays);
             Assert.Equal(365, Standard().Stores[1].RetentionDays);
             Assert.Equal("product", shortStore.NameField);
-            Assert.Equal(["product", "host", "application", "log"], shortStore.StreamFields);
+            Assert.Equal(["product", "host", "module", "kind"], shortStore.StreamFields);
         }
 
         [Fact]
@@ -285,8 +285,8 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Empty(catalog.Stores);
             Assert.Equal(3, catalog.Names.Count);
             Assert.Null(catalog.DefaultClass);
-            Assert.Contains(catalog.Logs, l => l.Application == "gateway" && l.Log == "audit" && l.Class == "long" && l.Declared);
-            Assert.Contains(catalog.Logs, l => l.Application == "gateway" && l.Log == "fix" && l.Class == null && l.Declared);
+            Assert.Contains(catalog.Logs, l => l.Module == "gateway" && l.Kind == "audit" && l.Class == "long" && l.Declared);
+            Assert.Contains(catalog.Logs, l => l.Module == "gateway" && l.Kind == "fix" && l.Class == null && l.Declared);
             Assert.Equal("product", catalog.Fields.Stamped[0]);
             Assert.False(page.StoreConfigured);
             Assert.Equal("off", page.ReadPath);
@@ -306,8 +306,8 @@ namespace HSMServer.Core.Tests.ProductLogs
             var byRoute = LogCatalogBuilder.Build(StandardView(routed), routed, false, store, new StoreQueryAddresses(store), null);
             var byTypeDefault = LogCatalogBuilder.Build(StandardView(withDefault), withDefault, false, store, new StoreQueryAddresses(store), null);
 
-            string ClassOf(ProductLogCatalogDto catalog, string application, string log) =>
-                catalog.Logs.Single(l => l.Application == application && l.Log == log && l.Declared).Class;
+            string ClassOf(ProductLogCatalogDto catalog, string module, string kind) =>
+                catalog.Logs.Single(l => l.Module == module && l.Kind == kind && l.Declared).Class;
 
             Assert.Equal("long", ClassOf(byRoute, "gateway", "audit"));
             Assert.Equal("short", ClassOf(byRoute, "gateway", "fix"));
@@ -318,7 +318,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal("long", ClassOf(byTypeDefault, "api", "journal"));
             Assert.Equal("long", byTypeDefault.DefaultClass);
 
-            Assert.Equal([("gateway*", "audit", "long")], byRoute.ClassRoutes.Select(r => (r.Application, r.Log, r.Class)));
+            Assert.Equal([("gateway*", "audit", "long")], byRoute.ClassRoutes.Select(r => (r.Module, r.Kind, r.Class)));
         }
 
         [Fact]
@@ -327,8 +327,8 @@ namespace HSMServer.Core.Tests.ProductLogs
             var catalog = Standard();
 
             Assert.Equal(["api journal", "gateway audit", "gateway fix"],
-                catalog.Logs.Where(l => l.Declared).Select(l => $"{l.Application} {l.Log}").Order(StringComparer.Ordinal));
-            Assert.DoesNotContain(catalog.Logs, l => l.Log == "disabled");
+                catalog.Logs.Where(l => l.Declared).Select(l => $"{l.Module} {l.Kind}").Order(StringComparer.Ordinal));
+            Assert.DoesNotContain(catalog.Logs, l => l.Kind == "disabled");
         }
 
         [Fact]
@@ -336,28 +336,28 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var catalog = Standard();
 
-            var fix = catalog.Logs.Single(l => l.Application == "gateway" && l.Log == "fix" && l.Tenant == "0:0");
+            var fix = catalog.Logs.Single(l => l.Module == "gateway" && l.Kind == "fix" && l.Tenant == "0:0");
             Assert.True(fix.Declared);
             Assert.True(fix.Observed);
             Assert.Equal(125, fix.Lines);
             Assert.Equal("short", fix.Class);
 
-            var main = catalog.Logs.Single(l => l.Log == "main" && l.Tenant == "0:0");
+            var main = catalog.Logs.Single(l => l.Kind == "main" && l.Tenant == "0:0");
             Assert.False(main.Declared);
             Assert.True(main.Observed);
             Assert.Equal(30, main.Lines);
 
-            var audit = catalog.Logs.Single(l => l.Log == "audit");
+            var audit = catalog.Logs.Single(l => l.Kind == "audit");
             Assert.True(audit.Declared && audit.Observed);
             Assert.Equal(("long", 4L), (audit.Class, audit.Lines));
 
-            var journal = catalog.Logs.Single(l => l.Log == "journal");
+            var journal = catalog.Logs.Single(l => l.Kind == "journal");
             Assert.True(journal.Declared);
             Assert.False(journal.Observed);
             Assert.Equal(0, journal.Lines);
 
             // The former tenant's lines are found under the own name there.
-            Assert.Contains(catalog.Logs, l => l.Application == "legacy" && l.Tenant == "7:0" && l.Observed && l.Lines == 50);
+            Assert.Contains(catalog.Logs, l => l.Module == "legacy" && l.Tenant == "7:0" && l.Observed && l.Lines == 50);
 
             // Another product's lines are never counted, and names that are not plain never shown.
             Assert.DoesNotContain(catalog.Logs, l => l.Lines >= 999);
@@ -396,23 +396,23 @@ namespace HSMServer.Core.Tests.ProductLogs
             var fields = Standard().Fields;
 
             Assert.Equal(["_time", "_msg", "_stream", "_stream_id"], fields.Store);
-            Assert.Equal(["product", "product_type", "host", "application", "log"], fields.Stamped);
+            Assert.Equal(["product", "product_type", "host", "module", "kind"], fields.Stamped);
             Assert.Contains("hsm_masking_failed", fields.Markers);
             Assert.Contains("truncated", fields.Markers);
 
             // A regex adds its named groups (both spellings); a rename takes its source away; a later step names the field.
             Assert.Equal([("env", "set"), ("worker", "rename"), ("level", "convert")],
                 fields.Parsed.Select(p => (p.Name, p.Step)));
-            Assert.All(fields.Parsed, p => Assert.Equal(("gateway*", "*"), (p.Application, p.Log)));
+            Assert.All(fields.Parsed, p => Assert.Equal(("gateway*", "*"), (p.Module, p.Kind)));
 
             var dynamic = Assert.Single(fields.Dynamic);
-            Assert.Equal(("api", "json?", "json"), (dynamic.Application, dynamic.Log, dynamic.Parser));
+            Assert.Equal(("api", "json?", "json"), (dynamic.Module, dynamic.Kind, dynamic.Parser));
         }
 
         [Fact]
         public void AStoreWithItsOwnNameField_IsTheStampedNameField()
         {
-            var store = ExistingStore(Existing("short", 0, nameField: "service", streamFields: ["service", "application", "log"]));
+            var store = ExistingStore(Existing("short", 0, nameField: "service", streamFields: ["service", "module", "kind"]));
 
             var catalog = LogCatalogBuilder.Build(StandardView(), StandardType(), false, store, new StoreQueryAddresses(store), null);
 

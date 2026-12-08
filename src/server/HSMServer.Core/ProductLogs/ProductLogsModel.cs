@@ -87,8 +87,9 @@ namespace HSMServer.Core.ProductLogs
 
     /// <summary>
     /// One thing a host reads logs from. The kind decides which of the kind-specific members are set; the others are null.
-    /// <see cref="Application"/> and <see cref="Log"/> name the lines of a source outside the conventional root (the root
-    /// derives them from the path).
+    /// <see cref="Module"/> and <see cref="LogKind"/> are the values of the fields <c>module</c> and <c>kind</c> of the lines of a
+    /// source outside the conventional root (the root derives them from the path). The source's own <see cref="Kind"/> says
+    /// what it reads (a folder, containers, ...).
     /// </summary>
     public sealed record LogSource
     {
@@ -104,9 +105,9 @@ namespace HSMServer.Core.ProductLogs
 
         public bool Enabled { get; init; } = true;
 
-        public string Application { get; init; }
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string LogKind { get; init; }
 
         // Folder.
         public string Path { get; init; }
@@ -233,15 +234,15 @@ namespace HSMServer.Core.ProductLogs
     }
 
 
-    /// <summary>A parsing rule of a product type: its steps run on the lines of the applications and logs it matches.</summary>
+    /// <summary>A parsing rule of a product type: its steps run on the lines of the modules and kinds it matches.</summary>
     public sealed record LogParsingRule
     {
         public string Id { get; init; }
 
-        // Globs over the application and the log of a line (* and ?); "*" matches every one.
-        public string Application { get; init; } = "*";
+        // Globs over the module and the kind of a line (* and ?); "*" matches every one.
+        public string Module { get; init; } = "*";
 
-        public string Log { get; init; } = "*";
+        public string Kind { get; init; } = "*";
 
         public IReadOnlyList<LogRuleStep> Steps { get; init; } = [];
     }
@@ -277,8 +278,8 @@ namespace HSMServer.Core.ProductLogs
     }
 
 
-    /// <summary>Which storage class keeps the lines of the applications and logs a route matches; the first match wins.</summary>
-    public sealed record LogClassRoute(string Application, string Log, string Class);
+    /// <summary>Which storage class keeps the lines of the modules and kinds a route matches; the first match wins.</summary>
+    public sealed record LogClassRoute(string Module, string Kind, string Class);
 
 
     /// <summary>A product type: names the log format of its products; carries their shared sources and rules.</summary>

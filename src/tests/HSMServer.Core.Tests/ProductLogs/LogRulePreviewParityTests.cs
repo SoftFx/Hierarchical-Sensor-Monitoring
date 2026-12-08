@@ -28,7 +28,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         private static readonly LogVrlOptions Options = new() { DefaultClass = "standard" };
 
 
-        public sealed record Case(string Name, string Type, string Application, string Log, string Message);
+        public sealed record Case(string Name, string Type, string Module, string Kind, string Message);
 
 
         // === The corpus ===
@@ -51,7 +51,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                     [
                         new LogParsingRule
                         {
-                            Id = "text", Application = "svc",
+                            Id = "text", Module = "svc",
                             Steps =
                             [
                                 new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = @"^(?P<lvl>[a-z]+) (?P<rest>.*)$" },
@@ -69,10 +69,10 @@ namespace HSMServer.Core.Tests.ProductLogs
                                 new LogRuleStep { Kind = LogRuleStepKind.Drop, Field = "lvl", Values = ["TRACE"] },
                             ],
                         },
-                        new LogParsingRule { Id = "json", Application = "jsapp", Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json }] },
+                        new LogParsingRule { Id = "json", Module = "jsapp", Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json }] },
                         new LogParsingRule
                         {
-                            Id = "kv", Application = "kv*",
+                            Id = "kv", Module = "kv*",
                             Steps =
                             [
                                 new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.KeyValue },
@@ -81,17 +81,17 @@ namespace HSMServer.Core.Tests.ProductLogs
                         },
                         new LogParsingRule
                         {
-                            Id = "opt", Application = "opt",
+                            Id = "opt", Module = "opt",
                             Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = @"^(?P<a>x)?(?P<b>y+)(?P<c>z*)" }],
                         },
                         new LogParsingRule
                         {
-                            Id = "fails", Application = "bad", Log = "?ain",
+                            Id = "fails", Module = "bad", Kind = "?ain",
                             Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = @"^(?P<num>\d+)$" }],
                         },
                         new LogParsingRule
                         {
-                            Id = "dialect", Application = "dialect",
+                            Id = "dialect", Module = "dialect",
                             Steps =
                             [
                                 new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = @"(?-u)^(?P<word>\w+)\s(?P<digits>[[:digit:]]+)(?P<tail>(?u:\D*))" },
@@ -126,14 +126,14 @@ namespace HSMServer.Core.Tests.ProductLogs
             new("a log glob with '?' that does not match runs no rule", "tts", "bad", "mains", "abc"),
             new("a route to a class the store does not have", "tts", "legacy", "x", "plain"),
             new("(?-u), a POSIX class, (?i) and \\x{..}", "tts", "dialect", "main", "word_1 0123 rest TAGA"),
-            new("a line of another application passes as it is", "tts", "other", "main", "nothing to do"),
+            new("a line of another module passes as it is", "tts", "other", "main", "nothing to do"),
         ];
 
         internal static LogRuleSet TimeRules()
         {
             LogParsingRule Rule(string id, string format) => new()
             {
-                Id = id, Application = id,
+                Id = id, Module = id,
                 Steps =
                 [
                     new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Regex, Pattern = @"^(?P<t>.*)$" },
@@ -212,8 +212,8 @@ namespace HSMServer.Core.Tests.ProductLogs
                     MaskingRules = [new LogMaskingRule { Id = "own", Kind = LogMaskingKind.JsonKeys, Keys = ["apiKey"] }],
                     ParsingRules =
                     [
-                        new LogParsingRule { Id = "json", Application = "app", Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json }] },
-                        new LogParsingRule { Id = "lf", Application = "lf", Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Logfmt }] },
+                        new LogParsingRule { Id = "json", Module = "app", Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json }] },
+                        new LogParsingRule { Id = "lf", Module = "lf", Steps = [new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Logfmt }] },
                     ],
                 },
             ]);
@@ -355,8 +355,8 @@ namespace HSMServer.Core.Tests.ProductLogs
         internal static LogPreviewInput Input(Case line) => new()
         {
             Message = line.Message,
-            Application = line.Application,
-            Log = line.Log,
+            Module = line.Module,
+            Kind = line.Kind,
             Product = "real",
             Host = "h1",
         };
@@ -366,8 +366,8 @@ namespace HSMServer.Core.Tests.ProductLogs
             ["product"] = "real",
             ["product_type"] = line.Type,
             ["host"] = "h1",
-            ["application"] = line.Application,
-            ["log"] = line.Log,
+            ["module"] = line.Module,
+            ["kind"] = line.Kind,
             ["message"] = line.Message,
         };
 

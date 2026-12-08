@@ -10,13 +10,13 @@ import { clear, el, setText } from './dom';
 export const MaxPreviewLines = 50;
 
 // The pasted rows as lines: each row is a line as typed (spaces kept), empty rows skipped. A browser sends a text area's
-// line breaks as LF; a CR left at a row's end is the paste's line break, not the line's. An empty application or log is
+// line breaks as LF; a CR left at a row's end is the paste's line break, not the line's. An empty module or kind is
 // sent as none.
-export function pastedLines(text: string, application: string, log: string): { message: string; application: string | null; log: string | null }[] {
+export function pastedLines(text: string, module: string, kind: string): { message: string; module: string | null; kind: string | null }[] {
     return text.split('\n')
         .map(row => row.endsWith('\r') ? row.slice(0, -1) : row)
         .filter(row => row.length > 0)
-        .map(message => ({ message, application: application || null, log: log || null }));
+        .map(message => ({ message, module: module || null, kind: kind || null }));
 }
 
 export function renderPreview(summary: HTMLElement, out: HTMLElement, preview: RulesPreview): void {
@@ -59,7 +59,7 @@ function storeText(store: NonNullable<RulesPreview['store']>): string {
 }
 
 function lineCard(line: PreviewLine, index: number): HTMLElement {
-    const where = [line.product, line.host, `${line.application ?? '*'} / ${line.log ?? '*'}`].filter(part => part).join(' · ');
+    const where = [line.product, line.host, `${line.module ?? '*'} / ${line.kind ?? '*'}`].filter(part => part).join(' · ');
     const badges = el('span', { className: 'ms-auto d-flex gap-1' });
 
     if (line.dropped)

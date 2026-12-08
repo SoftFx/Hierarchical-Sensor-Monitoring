@@ -2,7 +2,7 @@ import { test, expect } from '../fixtures.ts';
 import { type Page, type Route } from '@playwright/test';
 
 // #2043, step 8.6: the Store and Hosts tabs. A local server has no log store and no reporting host, so the answers are
-// played back with page.route where the tab needs them. Store names, applications, logs, host names and problems are
+// played back with page.route where the tab needs them. Store names, modules, kinds, host names and problems are
 // written by others (any holder of a write login, any host), so markup in them must arrive as text.
 test.describe('Product logs page: store and hosts', () => {
   const markup = `<img src=x onerror=alert(1)>svc-${Date.now().toString(36)}`;
@@ -50,8 +50,8 @@ test.describe('Product logs page: store and hosts', () => {
           {
             name: 'short', status: 'ok', from: now, to: now, computedAt: now, truncated: true, failures: [],
             volumes: [
-              { tenant: '0:0', name: 'gateway', application: 'api', log: 'main', lines: 5000, bytes: 3 * 1024 ** 2, productId, productName: 'Gateway' },
-              { tenant: '0:0', name: markup, application: markup, log: 'main', lines: 10, bytes: 900, productId: null, productName: null },
+              { tenant: '0:0', name: 'gateway', module: 'api', kind: 'main', lines: 5000, bytes: 3 * 1024 ** 2, productId, productName: 'Gateway' },
+              { tenant: '0:0', name: markup, module: markup, kind: 'main', lines: 10, bytes: 900, productId: null, productName: null },
             ],
           },
           { name: 'long', status: 'partial', from: now, to: now, computedAt: now, truncated: false, failures: ['7:0: Refused'], volumes: [] },

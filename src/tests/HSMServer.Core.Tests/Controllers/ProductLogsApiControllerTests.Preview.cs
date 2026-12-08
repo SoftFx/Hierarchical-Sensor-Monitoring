@@ -33,7 +33,7 @@ namespace HSMServer.Core.Tests.Controllers
 
         private static PreviewLogProductTypeRulesRequestDto PastedPreview(params string[] messages) => new()
         {
-            Lines = [.. (messages.Length == 0 ? ["a line"] : messages).Select(m => new LogPreviewLineRequestDto { Message = m, Application = "app", Log = "main" })],
+            Lines = [.. (messages.Length == 0 ? ["a line"] : messages).Select(m => new LogPreviewLineRequestDto { Message = m, Module = "app", Kind = "main" })],
         };
 
         private LogRulesPreviewDto Preview(string type, PreviewLogProductTypeRulesRequestDto request, ProductLogsApiController controller = null)
@@ -105,7 +105,7 @@ namespace HSMServer.Core.Tests.Controllers
             // The MCP tool goes through the same gate with the token's caller.
             var tools = new HSMServer.Mcp.ProductLogsMcpTools(Service(), HttpOf(_caller));
             Assert.ThrowsAny<ModelContextProtocol.McpException>(() => tools.PreviewLogProductTypeRules(type,
-                [new LogPreviewLineRequestDto { Message = Secret, Application = "app", Log = "main" }]).GetAwaiter().GetResult());
+                [new LogPreviewLineRequestDto { Message = Secret, Module = "app", Kind = "main" }]).GetAwaiter().GetResult());
 
             Assert.Empty(_records);
         }
@@ -163,7 +163,7 @@ namespace HSMServer.Core.Tests.Controllers
             [
                 (PastedPreview([.. Enumerable.Repeat(Secret, 51)]), "lines"),
                 (PastedPreview(tooLong), "lines[0].message"),
-                (new PreviewLogProductTypeRulesRequestDto { Lines = [new LogPreviewLineRequestDto { Message = Secret, Application = new string('a', 1025) }] }, "lines[0].application"),
+                (new PreviewLogProductTypeRulesRequestDto { Lines = [new LogPreviewLineRequestDto { Message = Secret, Module = new string('a', 1025) }] }, "lines[0].module"),
                 (new PreviewLogProductTypeRulesRequestDto { Lines = [new LogPreviewLineRequestDto()] }, "lines[0].message"),
                 (new PreviewLogProductTypeRulesRequestDto { Lines = [null] }, "lines[0]"),
                 (new PreviewLogProductTypeRulesRequestDto(), "lines"),
@@ -209,8 +209,8 @@ namespace HSMServer.Core.Tests.Controllers
             var line = new LogPreviewLineRequestDto
             {
                 Message = new string('\u0001', ProductLogsAdministrationService.MaxPreviewLineBytes),
-                Application = new string('\u0001', ProductLogsAdministrationService.MaxPreviewFieldChars),
-                Log = new string('\u0001', ProductLogsAdministrationService.MaxPreviewFieldChars),
+                Module = new string('\u0001', ProductLogsAdministrationService.MaxPreviewFieldChars),
+                Kind = new string('\u0001', ProductLogsAdministrationService.MaxPreviewFieldChars),
             };
             var request = new PreviewLogProductTypeRulesRequestDto { Lines = [.. Enumerable.Repeat(line, ProductLogsAdministrationService.MaxPreviewLines)] };
 
@@ -349,7 +349,7 @@ namespace HSMServer.Core.Tests.Controllers
         [Fact]
         public void TheWireShapes_NeverPrintALine()
         {
-            var request = new PreviewLogProductTypeRulesRequestDto { Lines = [new LogPreviewLineRequestDto { Message = Secret, Application = "app", Log = "main" }] };
+            var request = new PreviewLogProductTypeRulesRequestDto { Lines = [new LogPreviewLineRequestDto { Message = Secret, Module = "app", Kind = "main" }] };
             var line = new LogPreviewLineDto { Message = Secret };
 
             // A framework writes an action's arguments with ToString (MVC at Trace): none of these prints a line.
@@ -543,8 +543,8 @@ namespace HSMServer.Core.Tests.Controllers
         {
             ["_time"] = time.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'"),
             ["_msg"] = message,
-            ["application"] = "app",
-            ["log"] = "main",
+            ["module"] = "app",
+            ["kind"] = "main",
             ["host"] = "h1",
             ["product"] = "p",
         };

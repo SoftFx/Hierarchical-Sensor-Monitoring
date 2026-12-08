@@ -573,7 +573,7 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
             body.appendChild(el('tr', {},
                 cell(source.id ?? '', 'text-break'),
                 cell(source.kind),
-                cell([source.application, source.log].filter(Boolean).join(' / ')),
+                cell([source.module, source.logKind].filter(Boolean).join(' / ')),
                 cell(describe(source), 'text-break'),
                 cell(effective.implicit ? 'convention' : effective.fromProductType ? `type ${state.product?.productType ?? ''}` : 'own'),
                 cell(source.enabled === false ? 'no' : 'yes')));

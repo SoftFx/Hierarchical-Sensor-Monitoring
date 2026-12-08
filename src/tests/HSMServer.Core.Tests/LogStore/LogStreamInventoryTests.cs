@@ -10,7 +10,7 @@ using Xunit;
 namespace HSMServer.Core.Tests.LogStore
 {
     // The observed stream inventory (#2042, decision D3): the streams of the last 7 days of every class and tenant,
-    // grouped by (name, application, log) with the hosts' lines added up; a class and tenant that fails keeps its last
+    // grouped by (name, module, kind) with the hosts' lines added up; a class and tenant that fails keeps its last
     // read; one whose stream fields cannot tell logs apart is unavailable without a request.
     public class LogStreamInventoryTests
     {
@@ -23,7 +23,7 @@ namespace HSMServer.Core.Tests.LogStore
             WriteUri = new Uri($"https://{storageClass}.example.com"),
             AccountId = account,
             ProjectId = 0,
-            StreamFields = streamFields.Length > 0 ? streamFields : ["product", "host", "application", "log"],
+            StreamFields = streamFields.Length > 0 ? streamFields : ["product", "host", "module", "kind"],
             NameField = nameField,
             ReadUri = new Uri($"https://{storageClass}.example.com"),
             IsBundled = false,
@@ -31,8 +31,8 @@ namespace HSMServer.Core.Tests.LogStore
 
         private static LogStoreOptions Options(params LogStoreTarget[] targets) => new() { Mode = LogStoreMode.Existing, Targets = targets };
 
-        private static LogStoreStream Stream(string product, string host, string application, string log, long hits) =>
-            new(new Dictionary<string, string> { ["product"] = product, ["host"] = host, ["application"] = application, ["log"] = log }, hits);
+        private static LogStoreStream Stream(string product, string host, string module, string kind, long hits) =>
+            new(new Dictionary<string, string> { ["product"] = product, ["host"] = host, ["module"] = module, ["kind"] = kind }, hits);
 
 
         private sealed class FakeClient : ILogStoreClient
@@ -102,11 +102,11 @@ namespace HSMServer.Core.Tests.LogStore
             var client = new FakeClient
             {
                 Answer = t => t.ClassName == "long"
-                    ? Streams(new LogStoreStream(new Dictionary<string, string> { ["service"] = "billing", ["application"] = "gw", ["log"] = "audit" }, 3))
+                    ? Streams(new LogStoreStream(new Dictionary<string, string> { ["service"] = "billing", ["module"] = "gw", ["kind"] = "audit" }, 3))
                     : Streams(Stream("billing", "h", "gw", "fix", 2)),
             };
 
-            await inventory.RefreshAsync(Options(Target("short", 0), Target("long", 0, "service", "service", "application", "log")), client, default, Now);
+            await inventory.RefreshAsync(Options(Target("short", 0), Target("long", 0, "service", "service", "module", "kind")), client, default, Now);
 
             Assert.Equal(["long", "short"], inventory.Last.Of(new LogTenant(0, 0), "billing").Select(l => l.Class).Order());
         }
@@ -192,8 +192,8 @@ namespace HSMServer.Core.Tests.LogStore
 
         [Theory]
         [InlineData("product,host")]
-        [InlineData("product,host,application")]
-        [InlineData("host,application,log")]
+        [InlineData("product,host,module")]
+        [InlineData("host,module,kind")]
         public async Task ATenantWhoseStreamFieldsCannotTellLogsApart_IsUnavailable_WithoutARequest(string streamFields)
         {
             var inventory = new LogStreamInventory();
@@ -233,7 +233,7 @@ namespace HSMServer.Core.Tests.LogStore
             await inventory.RefreshAsync(Options(Target("short", 0)), client, default, Now);
 
             var log = Assert.Single(inventory.Last.Of(new LogTenant(0, 0), "billing"));
-            Assert.Equal(("", "", 4L), (log.Application, log.Log, log.Lines));
+            Assert.Equal(("", "", 4L), (log.Module, log.Kind, log.Lines));
         }
     }
 }

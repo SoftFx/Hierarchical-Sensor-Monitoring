@@ -24,10 +24,10 @@ namespace HSMServer.Core.Tests.ProductLogs
         // The standard product with the Windows sources of a typical Windows host.
         internal static HostLogInput WindowsInput() => HostConfigurationComposerTests.Input(own:
         [
-            new LogSource { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Application = "api", Log = "main" },
-            new LogSource { Id = "Audit:Journal", Kind = LogSourceKind.Journal, Units = ["gateway-audit.service"], Application = "audit", Log = "journal" },
-            new LogSource { Id = "win-folder", Kind = LogSourceKind.Folder, Path = "C:\\Logs\\Gateway", Include = ["*.log", "archive/*.txt"], Exclude = ["*.gz"], Application = "api", Log = "win" },
-            new LogSource { Id = "events", Kind = LogSourceKind.WindowsEventLog, Channels = ["Application", "System"], EventFilter = "*[System[Level<=3]]", Application = "windows", Log = "events" },
+            new LogSource { Id = "srv-logs", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Module = "api", LogKind = "main" },
+            new LogSource { Id = "Audit:Journal", Kind = LogSourceKind.Journal, Units = ["gateway-audit.service"], Module = "audit", LogKind = "journal" },
+            new LogSource { Id = "win-folder", Kind = LogSourceKind.Folder, Path = "C:\\Logs\\Gateway", Include = ["*.log", "archive/*.txt"], Exclude = ["*.gz"], Module = "api", LogKind = "win" },
+            new LogSource { Id = "events", Kind = LogSourceKind.WindowsEventLog, Channels = ["Application", "System"], EventFilter = "*[System[Level<=3]]", Module = "windows", LogKind = "events" },
         ]);
 
 
@@ -94,8 +94,8 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(["type", "channels", "eventQuery"], source.Select(p => p.Key));
 
             var stamp = Stamp(Compose(), "source-events.json", "stamp-events");
-            Assert.Contains(".application = \"windows\"", stamp);
-            Assert.Contains(".log = \"events\"", stamp);
+            Assert.Contains(".module = \"windows\"", stamp);
+            Assert.Contains(".kind = \"events\"", stamp);
 
             // A message is not cut at a CR: an event's text is not a file's line.
             Assert.DoesNotContain("\\r$", stamp);
@@ -104,7 +104,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [Fact]
         public void AnEventLogSourceWithoutAFilter_HasNoQuery()
         {
-            var input = HostConfigurationComposerTests.Input(own: [new LogSource { Id = "app", Kind = LogSourceKind.WindowsEventLog, Channels = ["Application"], Application = "w", Log = "a" }]);
+            var input = HostConfigurationComposerTests.Input(own: [new LogSource { Id = "app", Kind = LogSourceKind.WindowsEventLog, Channels = ["Application"], Module = "w", LogKind = "a" }]);
 
             Assert.False(Source(Compose(input), "source-app.json", "src-app").ContainsKey("eventQuery"));
         }
@@ -115,8 +115,8 @@ namespace HSMServer.Core.Tests.ProductLogs
             var stamp = Stamp(Compose(), "source-root.json", "stamp-root");
 
             Assert.Contains("hsm_p = split(string(.file) ?? \"\", r'[\\\\/]')", stamp);
-            Assert.Contains(".application = string(hsm_p[-3]) ?? \"\"", stamp);
-            Assert.Contains(".log = string(hsm_p[-2]) ?? \"\"", stamp);
+            Assert.Contains(".module = string(hsm_p[-3]) ?? \"\"", stamp);
+            Assert.Contains(".kind = string(hsm_p[-2]) ?? \"\"", stamp);
             Assert.DoesNotContain("ProgramData", stamp, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain(HostConfigurationComposer.ConventionalRoot, stamp);
 
@@ -177,7 +177,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         public void AProductWithLinuxSourcesOnly_HasNothingToSendToWindows()
         {
             var input = HostConfigurationComposerTests.Input(own:
-                [new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Path = "/var/log/a", Include = ["*.log"], Application = "a", Log = "b" }]);
+                [new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Path = "/var/log/a", Include = ["*.log"], Module = "a", LogKind = "b" }]);
             input = input with { Sources = [.. input.Sources.Where(s => s.Source.Id != LogSource.ConventionRootId)] };
 
             var composition = Compose(input);
@@ -190,7 +190,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         public void FingerprintSettings_AreNotSentToAWindowsAgent()
         {
             var input = HostConfigurationComposerTests.Input(own:
-                [new LogSource { Id = "banner", Kind = LogSourceKind.Folder, Path = "D:\\Banner", Include = ["*.log"], Application = "a", Log = "b", FingerprintLines = 3 }]);
+                [new LogSource { Id = "banner", Kind = LogSourceKind.Folder, Path = "D:\\Banner", Include = ["*.log"], Module = "a", LogKind = "b", FingerprintLines = 3 }]);
 
             Assert.Contains("Fingerprint", Compose(input).Sources.Single(s => s.SourceId == "banner").Skipped);
         }
