@@ -816,6 +816,11 @@ namespace HSMServer.Core.ProductLogs
 
         public const int MaxModules = 100;
         public const int MaxKindsPerModule = 50;
+
+        // All kinds of a type's tree. A product gets at most one generated source per kind (its rows name each module once),
+        // so this also bounds the generated sources of every product of the type: at the agents' per-source sensor cap
+        // (sensors::MAX_SOURCES), well under the configuration's MaxKnownSources and 16 MiB.
+        public const int MaxKinds = 100;
         public const int MaxParsings = 100;
         public const int MaxParsingNameLength = 64;
 
@@ -911,6 +916,12 @@ namespace HSMServer.Core.ProductLogs
             if (modules.Count > MaxModules)
             {
                 errors.Add("modules", $"At most {MaxModules} modules.");
+                return;
+            }
+
+            if (modules.Sum(m => m?.Kinds?.Count ?? 0) > MaxKinds)
+            {
+                errors.Add("modules", $"At most {MaxKinds} kinds in all modules of a type.");
                 return;
             }
 

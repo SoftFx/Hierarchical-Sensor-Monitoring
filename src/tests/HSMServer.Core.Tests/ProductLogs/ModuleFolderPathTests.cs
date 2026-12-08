@@ -361,6 +361,22 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
         [Fact]
+        public void TheKindsOfATree_AreCappedInAll_SoAProductGetsAtMostThatManyGeneratedSources()
+        {
+            static LogTypeModule Module(string name, int kinds) =>
+                new() { Name = name, Kinds = [.. Enumerable.Range(0, kinds).Select(k => new LogTypeKind { Name = $"k{k}", Mask = $"k{k}.log" })] };
+
+            var atCap = new ProductLogsValidator.Errors();
+            ProductLogsValidator.CheckTypeModules([Module("A", 50), Module("B", 50)], [], atCap);
+            Assert.False(atCap.Any, atCap.ToString());
+
+            var overCap = new ProductLogsValidator.Errors();
+            ProductLogsValidator.CheckTypeModules([Module("A", 50), Module("B", 50), Module("C", 1)], [], overCap);
+            Assert.Equal(["modules"], overCap.ToDictionary().Keys);
+            Assert.Contains($"At most {ProductLogsValidator.MaxKinds} kinds", string.Join(" ", overCap.ToDictionary()["modules"]));
+        }
+
+        [Fact]
         public void ATreeOfLogFileMasks_IsAccepted()
         {
             var errors = new ProductLogsValidator.Errors();
