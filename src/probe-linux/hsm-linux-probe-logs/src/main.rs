@@ -9,6 +9,7 @@
 //! hsm-linux-probe-logs [--host-configuration <path>] [--policy <path>] [--status <path>]
 //!                      [--state-dir <path>] [--vector <path>] [--unit-folder <path>] [--once]
 //! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --write-unit-drop-ins
+//! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --allow-folder <folder>
 //! hsm-linux-probe-logs [--policy <path>] --prepare-view read|delete
 //! hsm-linux-probe-logs --clear-view read|delete
 //! hsm-linux-probe-logs [--host-configuration <path>] [--policy <path>] [--state-dir <path>]
@@ -26,6 +27,15 @@
 //! The package's postinst runs it; after editing the policy run it again, then `systemctl
 //! daemon-reload` and `systemctl try-restart hsm-linux-probe-logs hsm-vector`. Until then every
 //! pass reports the drop-ins as out of date.
+//!
+//! `--allow-folder <folder>` (#2118 part 7) is the one action that allows Vector to read a folder
+//! on this host, run by its administrator: it adds the folder to `readRoots` of the policy
+//! (unless a root already covers it; the rest of the file is kept, the file replaced atomically),
+//! writes the drop-ins, and runs `systemctl daemon-reload` and `systemctl try-restart
+//! hsm-linux-probe-logs hsm-vector`. Vector needs no file permission for it: it reads through
+//! `CAP_DAC_READ_SEARCH`, and what it reads is cut down to the roots its unit binds. A folder that
+//! does not exist, or that another user could replace (the view would leave it out), is refused.
+//! It needs root.
 //!
 //! `--prepare-view` and `--clear-view` are the `ExecStart=` and `ExecStop=` of
 //! `hsm-vector-view.service` and `hsm-linux-probe-logs-view.service`, which each unit requires: the
@@ -59,7 +69,8 @@ mod linux {
     use hsm_linux_probe_logs::explain;
     use hsm_linux_probe_logs::helper::{Helper, Settings};
     use hsm_linux_probe_logs::metrics::SocketMetrics;
-    use hsm_linux_probe_logs::policy::{self, Policy, ViewKind};
+    use hsm_linux_probe_logs::platform::Platform;
+    use hsm_linux_probe_logs::policy::{self, Allowed, Policy, ViewKind};
     use hsm_linux_probe_logs::service::Systemd;
     use hsm_linux_probe_logs::status::{write_atomic, Status, DEFAULT_PATH};
     use hsm_linux_probe_logs::view;
@@ -97,6 +108,7 @@ mod linux {
         prepare_view: Option<ViewKind>,
         clear_view: Option<ViewKind>,
         explain: bool,
+        allow_folder: Option<String>,
     }
 
     fn parse_args() -> Result<Args, String> {
@@ -117,6 +129,7 @@ mod linux {
             prepare_view: None,
             clear_view: None,
             explain: false,
+            allow_folder: None,
         };
         let mut list = list.into_iter();
         while let Some(arg) = list.next() {
@@ -139,6 +152,7 @@ mod linux {
                 "--unit-folder" => args.unit_folder = value(&arg)?.into(),
                 "--policy" => args.policy = value(&arg)?.into(),
                 "--write-unit-drop-ins" => args.write_unit_drop_ins = true,
+                "--allow-folder" => args.allow_folder = Some(value(&arg)?),
                 "--once" => args.once = true,
                 "--explain" => args.explain = true,
                 "--version" => {
@@ -154,12 +168,18 @@ mod linux {
             ("--write-unit-drop-ins", args.write_unit_drop_ins),
             ("--prepare-view", args.prepare_view.is_some()),
             ("--clear-view", args.clear_view.is_some()),
+            ("--allow-folder", args.allow_folder.is_some()),
         ];
         if args.explain {
             if let Some((other, _)) = others.iter().find(|(_, set)| *set) {
                 return Err(format!(
                     "--explain only reads and cannot be combined with {other}"
                 ));
+            }
+        }
+        if args.allow_folder.is_some() {
+            if let Some((other, _)) = others[..3].iter().find(|(_, set)| *set) {
+                return Err(format!("--allow-folder cannot be combined with {other}"));
             }
         }
         Ok(args)
@@ -209,6 +229,150 @@ mod linux {
             }
         }
         code
+    }
+
+    /// `--allow-folder`: the folder added to `readRoots` (`policy::allow_read_root`, the edit the
+    /// Windows agent makes too), the drop-ins written, systemd told. What it did goes to stdout.
+    fn allow_folder(
+        policy_path: &std::path::Path,
+        unit_folder: &std::path::Path,
+        folder: &str,
+    ) -> ExitCode {
+        let fail = |message: String| {
+            eprintln!("hsm-linux-probe-logs: {message}");
+            ExitCode::FAILURE
+        };
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return fail(format!(
+                "--allow-folder changes {} and the systemd units: run it as root (sudo hsm-linux-probe-logs --allow-folder {folder})",
+                policy_path.display()
+            ));
+        }
+        let text = match policy::read_text_from(policy_path) {
+            Ok(text) => text,
+            Err(error) => return fail(format!("{error}; nothing was changed")),
+        };
+        let allowed = match policy::allow_read_root(
+            text.as_deref().unwrap_or("{}"),
+            Platform::linux(),
+            folder,
+        ) {
+            Ok(allowed) => allowed,
+            Err(error) => return fail(error),
+        };
+        let folder = match &allowed {
+            Allowed::Added { folder, .. } | Allowed::Covered { folder, .. } => folder.clone(),
+        };
+        // What Vector's view will bind: a folder that is not there, or that another user could
+        // replace, would be left out of it (and reported on every pass), so it is refused here.
+        match view::open_root(&folder) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return fail(format!(
+                    "'{}' does not exist: create it first; nothing was changed",
+                    folder.display()
+                ))
+            }
+            Err(why) => {
+                return fail(format!(
+                    "Vector could not see '{}': {why}; nothing was changed",
+                    folder.display()
+                ))
+            }
+        }
+        match &allowed {
+            Allowed::Covered { root, .. } => {
+                println!(
+                    "'{}' is already allowed: it is under '{}' of readRoots in {}",
+                    folder.display(),
+                    root.display(),
+                    policy_path.display()
+                );
+                let current = match Policy::read_from(policy_path) {
+                    Ok(policy) => policy,
+                    Err(error) => return fail(error),
+                };
+                if current.stale_drop_ins(unit_folder).is_empty() {
+                    println!("the unit drop-ins match it: nothing to do");
+                    return ExitCode::SUCCESS;
+                }
+            }
+            Allowed::Added { text, .. } => {
+                if let Err(error) = write_policy(policy_path, text) {
+                    return fail(format!(
+                        "cannot write {}: {error}; nothing was changed",
+                        policy_path.display()
+                    ));
+                }
+                println!(
+                    "added '{}' to readRoots in {}",
+                    folder.display(),
+                    policy_path.display()
+                );
+            }
+        }
+        if write_unit_drop_ins(policy_path, unit_folder) != ExitCode::SUCCESS {
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "wrote the unit drop-ins under {} (the folders Vector's unit binds)",
+            unit_folder.display()
+        );
+        for command in [
+            &["daemon-reload"][..],
+            &["try-restart", "hsm-linux-probe-logs", "hsm-vector"],
+        ] {
+            let shown = format!("systemctl {}", command.join(" "));
+            let outcome = match std::process::Command::new("systemctl")
+                .args(command)
+                .status()
+            {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(format!("{shown} failed ({status})")),
+                Err(error) => Err(format!("cannot run {shown}: {error}")),
+            };
+            match outcome {
+                Ok(()) => println!("ran {shown}"),
+                Err(error) => {
+                    return fail(format!(
+                        "{error}: the folder is in the policy; run `systemctl daemon-reload` and \
+                         `systemctl try-restart hsm-linux-probe-logs hsm-vector` for Vector to see it"
+                    ))
+                }
+            }
+        }
+        println!(
+            "Vector reads '{}' and every folder below it from now on, through its CAP_DAC_READ_SEARCH: no file permission was changed",
+            folder.display()
+        );
+        ExitCode::SUCCESS
+    }
+
+    /// The policy file replaced atomically: root's, 0644 as the package writes it.
+    fn write_policy(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".allow-folder.tmp");
+        let temp = path.with_file_name(name);
+        let _ = std::fs::remove_file(&temp);
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp)
+            .and_then(|mut file| {
+                // The mode is not left to the umask.
+                file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&temp, path));
+        written.inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+        })
     }
 
     /// `--prepare-view`: the binds of the policy's roots for one unit, before it starts. A root
@@ -267,6 +431,9 @@ mod linux {
                 "hsm-linux-probe-logs: built with insecure-test-sinks (plain HTTP sinks), for tests only"
             );
             return ExitCode::from(2);
+        }
+        if let Some(folder) = &args.allow_folder {
+            return allow_folder(&args.policy, &args.unit_folder, folder);
         }
         if args.write_unit_drop_ins {
             return write_unit_drop_ins(&args.policy, &args.unit_folder);
@@ -463,6 +630,23 @@ mod linux {
                         "{args:?}: {error}"
                     );
                 }
+            }
+            // --allow-folder takes a folder and no other mode.
+            let args = parse(&["--allow-folder", "/srv/logs", "--policy", "/p"]).unwrap();
+            assert_eq!(args.allow_folder.as_deref(), Some("/srv/logs"));
+            assert!(parse(&["--allow-folder"]).is_err());
+            for other in [
+                &["--write-unit-drop-ins"][..],
+                &["--prepare-view", "read"],
+                &["--clear-view", "delete"],
+            ] {
+                let error = parse(&[&["--allow-folder", "/srv/logs"][..], other].concat())
+                    .err()
+                    .unwrap_or_default();
+                assert!(
+                    error.contains("--allow-folder cannot be combined with"),
+                    "{error}"
+                );
             }
             // The other modes alone parse as before.
             assert!(parse(&["--clear-view", "read"])
