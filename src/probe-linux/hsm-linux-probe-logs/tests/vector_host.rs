@@ -694,10 +694,7 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
     let local = host.applier.layout.local_dir();
     assert_eq!(
         report.local,
-        Some(LocalStatus {
-            files: 0,
-            error: None
-        }),
+        Some(LocalStatus::valid(0)),
         "the helper made the empty folder Vector needs"
     );
 
@@ -716,13 +713,7 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
         || host.log().contains("Vector has reloaded"),
     );
     let report = host.apply(&first);
-    assert_eq!(
-        report.local,
-        Some(LocalStatus {
-            files: 1,
-            error: None
-        })
-    );
+    assert_eq!(report.local, Some(LocalStatus::valid(1)));
     assert!(report.complete(), "{report:#?}");
     let config = |host: &Host| -> Vec<(String, String)> {
         let mut files: Vec<(String, String)> = fs::read_dir(host.applier.layout.config_dir())
@@ -810,13 +801,7 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
     let report = host.apply(&second);
     assert_eq!(report.vector, VectorOutcome::Reloaded, "{}", host.log());
     assert!(report.complete(), "{report:#?}");
-    assert_eq!(
-        report.local,
-        Some(LocalStatus {
-            files: 1,
-            error: None
-        })
-    );
+    assert_eq!(report.local, Some(LocalStatus::valid(1)));
     assert_ne!(config(&host), before);
     drop(receiver);
 }

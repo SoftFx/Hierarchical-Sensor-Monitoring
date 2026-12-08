@@ -1458,6 +1458,146 @@ fn a_local_folder_others_may_write_holds_every_change_until_it_is_fixed() {
     assert_eq!(host.config("app.json"), Some(rendered(&changed)));
 }
 
+/// A file of the `local` folder whose sink reads the source of `app()` (a copy of HSM's logs).
+fn local_reading_app(host: &Host) {
+    let rendered: Value = serde_json::from_str(&rendered(&app())).unwrap();
+    let source = rendered["sources"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    let text = json!({"sinks": {"local_copy": {"type": "blackhole", "inputs": [source]}}});
+    fs::write(
+        host.applier.layout.local_dir().join("copy.json"),
+        text.to_string(),
+    )
+    .unwrap();
+}
+
+/// A local file reading a source only the configuration sent has (a fresh host; the same after an
+/// empty configuration or a narrowed policy) is judged with that configuration: applied, not held.
+#[test]
+fn a_local_file_reading_a_source_only_the_configuration_sent_has_is_not_held() {
+    let mut host = Host::new();
+    fs::create_dir_all(host.applier.layout.local_dir()).unwrap();
+    fs::set_permissions(
+        host.applier.layout.local_dir(),
+        fs::Permissions::from_mode(0o750),
+    )
+    .unwrap();
+    local_reading_app(&host);
+    let report = host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
+    assert!(report.complete(), "{report:#?}");
+    assert_eq!(
+        report
+            .local
+            .as_ref()
+            .map(|local| (local.files, local.error.clone())),
+        Some((1, None))
+    );
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
+}
+
+/// When HSM's own set fails (new logins it cannot resolve), a local file reading one of its sources
+/// is not blamed: the logins are refused as before, and the folder is not judged this time.
+#[test]
+fn a_local_file_reading_hsms_source_is_not_blamed_for_logins_that_break_the_set() {
+    let mut host = Host::new();
+    let mut configuration = configuration("v1", vec![file("app.json", "r1", app())]);
+    assert!(host.apply(&configuration).complete());
+    local_reading_app(&host);
+    configuration.secrets.0.remove("short_user");
+    let report = host.apply(&configuration);
+    assert!(
+        matches!(report.secrets, Some(Err(ref reason)) if !reason.starts_with("held:")),
+        "{report:#?}"
+    );
+    assert!(
+        !report.files.values().any(|outcome| matches!(
+            outcome,
+            FileOutcome::Refused { reason, .. } if reason.starts_with("held:")
+        )),
+        "{report:#?}"
+    );
+    assert_eq!(report.local, None, "not judged while HSM's own set fails");
+    assert_eq!(report.vector, VectorOutcome::Unchanged);
+}
+
+/// Two configured sources, the first shipped to `logs.example.com`, so a narrowed policy refuses it.
+fn app_and_web(version: &str) -> HostConfiguration {
+    configuration(
+        version,
+        vec![
+            file("app.json", "r1", app()),
+            file(
+                "other.json",
+                "r1",
+                json!({"sources": {"web": {"type": "journald", "includeUnits": ["nginx.service"]}}}),
+            ),
+        ],
+    )
+}
+
+fn narrow(host: &mut Host) {
+    host.policy = Policy::parse(
+        r#"{"sinkHosts": ["store.example.org"], "journaldUnits": ["nginx.service"]}"#,
+    )
+    .unwrap();
+}
+
+/// A narrowed policy stops Vector for the file it refuses. With a `local` folder that is not
+/// trusted the apply is held, but Vector starts again with what is left, as it did before the
+/// folder existed: it can load that with the folder.
+#[test]
+fn a_hold_starts_vector_again_after_a_narrowed_policy_when_it_can_load_the_rest() {
+    let mut host = Host::new();
+    assert!(host.apply(&app_and_web("v1")).complete());
+    fs::set_permissions(
+        host.applier.layout.local_dir(),
+        fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+    narrow(&mut host);
+    let report = host.apply(&app_and_web("v1"));
+    let local = report.local.clone().unwrap();
+    assert!(local.error.unwrap().starts_with("not trusted: "));
+    assert!(!local.vector_stopped, "{report:#?}");
+    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
+    assert_eq!(host.calls(), vec!["stop", "start"]);
+    assert!(
+        matches!(
+            &report.files["app.json"],
+            FileOutcome::Refused { kept: None, .. }
+        ),
+        "{report:#?}"
+    );
+    assert_eq!(host.config("app.json"), None);
+    assert!(host.config("other.json").is_some());
+}
+
+/// The same with a broken local file: Vector cannot load what is left with it (it would exit), so it
+/// stays stopped, and the folder's line says Vector is stopped, not that it keeps its last good
+/// configuration.
+#[test]
+fn a_hold_after_a_narrowed_policy_says_vector_is_stopped_when_it_cannot_load_the_rest() {
+    let mut host = Host::new();
+    assert!(host.apply(&app_and_web("v1")).complete());
+    broken_local(&host);
+    narrow(&mut host);
+    let report = host.apply(&app_and_web("v1"));
+    assert_eq!(report.vector, VectorOutcome::Stopped, "{report:#?}");
+    assert_eq!(host.calls(), vec!["stop"]);
+    let local = report.local.clone().unwrap();
+    assert!(local.vector_stopped, "{report:#?}");
+    assert!(
+        local.line().contains("Vector is stopped;"),
+        "{}",
+        local.line()
+    );
+}
+
 #[test]
 fn no_files_stop_vector_even_with_a_broken_local_file() {
     let mut host = Host::new();

@@ -500,6 +500,16 @@ namespace hsm::agent::vector
             return false;
         }
 
+        // The `local` folder (#2118 part 8) holds the administrator's own Vector files: the install
+        // secures and judges the folder itself (read zone) and never walks into it, rewrites what is in
+        // it or carries its content file by file. A junction, a hard link, another owner or a loosened
+        // DACL inside is the administrator's to fix; the agent's apply judges each file before Vector
+        // gets it and holds HSM's changes while one is not trusted.
+        bool IsLeaf(const std::optional<StateZone>& zone, const std::wstring& name)
+        {
+            return !zone && _wcsicmp(name.c_str(), L"local") == 0;
+        }
+
         // A file where one of the state folders belongs: refused, Vector or the agent would write
         // elsewhere than the install secured.
         bool CheckStateFolderKind(const std::optional<StateZone>& zone, const fs::path& path, const EntryInfo& info,
@@ -551,7 +561,7 @@ namespace hsm::agent::vector
                         exposure = here;
                 }
                 handle.Close();
-                if (info.is_dir && !CheckTree(ctx, path, here_zone, exposure, error))
+                if (info.is_dir && !IsLeaf(zone, name) && !CheckTree(ctx, path, here_zone, exposure, error))
                     return false;
             }
             return true;
@@ -589,7 +599,7 @@ namespace hsm::agent::vector
                     !Apply(path, handle.h, DescriptorOf(ctx, zone, here_zone, info.is_dir), error))
                     return false;
                 handle.Close();
-                if (info.is_dir && !SecureChildren(ctx, path, here_zone, error))
+                if (info.is_dir && !IsLeaf(zone, name) && !SecureChildren(ctx, path, here_zone, error))
                     return false;
             }
             return true;
@@ -597,7 +607,8 @@ namespace hsm::agent::vector
 
         // Move the trusted content of `from` into the new folder `to`: every folder created anew (so no
         // handle opened in an old one reaches it), every file moved by the handle it was checked through.
-        // What fails the checks now (a user's entry added since the check) is left behind.
+        // What fails the checks now (a user's entry added since the check) is left behind. The `local`
+        // folder is moved whole, by its handle as a file is: its content is not the install's to judge.
         bool MoveTree(Context& ctx, const fs::path& from, const fs::path& to, const std::optional<StateZone>& zone,
                       std::vector<fs::path>& emptied, std::string& error)
         {
@@ -616,7 +627,7 @@ namespace hsm::agent::vector
                 EntryInfo info;
                 if (!CheckEntry(ctx, path, handle.h, info, skip, here_zone))
                     continue;
-                if (info.is_dir)
+                if (info.is_dir && !IsLeaf(zone, name))
                 {
                     handle.Close();
                     if (!CreateDirectoryW(target.c_str(), nullptr))

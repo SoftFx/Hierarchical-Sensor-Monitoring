@@ -250,13 +250,7 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
     // A valid local file: counted, and HSM's configuration applies on top of it.
     let report = applier.apply(&configuration, &policy);
     assert!(report.complete(), "{report:#?}");
-    assert_eq!(
-        report.local,
-        Some(LocalStatus {
-            files: 1,
-            error: None
-        })
-    );
+    assert_eq!(report.local, Some(LocalStatus::valid(1)));
     assert_eq!(
         report.local.as_ref().unwrap().line(),
         "Local Vector config on this host: 1 file, valid. Not managed by HSM."
@@ -326,13 +320,7 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
     assert!(report.local_changed(&local));
     let report = applier.apply(&changed, &policy);
     assert!(report.complete(), "{report:#?}");
-    assert_eq!(
-        report.local,
-        Some(LocalStatus {
-            files: 1,
-            error: None
-        })
-    );
+    assert_eq!(report.local, Some(LocalStatus::valid(1)));
     assert_eq!(
         report.files[&changed.files[0].name],
         FileOutcome::Applied {

@@ -509,14 +509,18 @@ not apply to it (it is the administrator's; root writes it), and it is not check
 Vector's own validate does that across the two folders (a duplicate component id, a second
 `data_dir`).
 Each apply pass first checks that the folder is trusted: the folder, its component folders and its
-files not links, owned by root (or the probe's own uid, for the tests) and not writable by group or
-others; otherwise it fails as `not trusted: <path> is writable by group or others (mode 777)` (or
-`is a link`, `is not root's (uid N)`, `is not a regular file`) without a validate. Each folder is judged
+files not links, no file with a second name (a hard link: its other name may be anywhere), owned by
+root (or the probe's own uid, for the tests) and not writable by group or others; otherwise it fails as
+`not trusted: <path> is writable by group or others (mode 777)` (or `is a link`, `has 2 names (a hard
+link)`, `is not root's (uid N)`, `is not a regular file`) without a validate. Each folder is judged
 before it is listed and each file before it is opened, and only a regular file is opened
 (`O_NOFOLLOW|O_NONBLOCK`), so the probe, as root, never reads past `local` through a linked component
 folder or blocks on a FIFO or a device; the first thing not trusted ends the check. A trusted folder is validated with the set
-in effect (`--config-dir local`; with no file in it, no validate). When the folder is what fails (not
-trusted, or the set without it validates), nothing is changed: no
+the apply would reach (`--config-dir local`; with no file in it, no validate): the folder is blamed
+only when that set validates without it and fails with it, so a local sink reading a source HSM sends
+in the same configuration is not held, and when HSM's own set fails (new logins that break it) the
+folder is not judged that pass. When the folder is what fails (not trusted, or the set without it
+validates), nothing is changed: no
 file written, no reload, no restart, so Vector keeps running its last good configuration (it refuses
 its own reload of the broken file, `reload aborted`, and a restart would not start); every file the
 server sent is reported as it was applied, or refused `held: the local Vector configuration is
@@ -525,7 +529,10 @@ sizes, times, a CRC-64 of each file's content, and whether it is trusted) with t
 the folder applies again at the next tick. The
 state is the comment of the `Configuration` sensor: `Local Vector config on this host: N files, valid.
 Not managed by HSM.`, or `..., invalid: <first error line>. Not managed by HSM. Vector keeps its last
-good configuration; HSM's changes wait until it is fixed.` with the sensor Error. Vector runs only
+good configuration; HSM's changes wait until it is fixed.` with the sensor Error. If a narrowed
+policy has just stopped Vector for a file it no longer allows, the hold starts Vector again with what
+is left when Vector validates that with the folder; when it does not (a broken local file would make
+Vector exit), Vector stays stopped and the comment says `Vector is stopped` instead. Vector runs only
 while HSM sends a configuration, so the folder is read only then: a configuration with no file is not
 held by it (Vector stops, and the folder is neither validated nor reported).
 

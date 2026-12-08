@@ -567,10 +567,7 @@ mod tests {
             Readings::of(&status, None, None).configuration_comment,
             None
         );
-        status.local = Some(crate::status::LocalStatus {
-            files: 2,
-            error: None,
-        });
+        status.local = Some(crate::status::LocalStatus::valid(2));
         let readings = Readings::of(&status, None, None);
         assert_eq!(
             readings.configuration,
@@ -580,10 +577,10 @@ mod tests {
             readings.configuration_comment.as_deref(),
             Some("Local Vector config on this host: 2 files, valid. Not managed by HSM.")
         );
-        status.local = Some(crate::status::LocalStatus {
-            files: 1,
-            error: Some("duplicate sink id found: out".into()),
-        });
+        status.local = Some(crate::status::LocalStatus::invalid(
+            1,
+            "duplicate sink id found: out".into(),
+        ));
         let readings = Readings::of(&status, None, None);
         assert_eq!(
             readings.configuration,
@@ -595,6 +592,17 @@ mod tests {
                 "Local Vector config on this host: 1 file, invalid: duplicate sink id found: out. \
                  Not managed by HSM. Vector keeps its last good configuration; HSM's changes wait \
                  until it is fixed."
+            )
+        );
+        // Vector not running (a narrowed policy stopped it and it cannot load the folder): said so.
+        status.local.as_mut().unwrap().vector_stopped = true;
+        assert_eq!(
+            Readings::of(&status, None, None)
+                .configuration_comment
+                .as_deref(),
+            Some(
+                "Local Vector config on this host: 1 file, invalid: duplicate sink id found: out. \
+                 Not managed by HSM. Vector is stopped; HSM's changes wait until it is fixed."
             )
         );
     }

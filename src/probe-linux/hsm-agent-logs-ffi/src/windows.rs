@@ -752,10 +752,7 @@ mod tests {
         assert!(configuration.get("comment").is_none());
         // The `local` folder's line is the comment of Configuration (#2118 part 8).
         let mut local = status.clone();
-        local.local = Some(hsm_linux_probe_logs::status::LocalStatus {
-            files: 1,
-            error: None,
-        });
+        local.local = Some(hsm_linux_probe_logs::status::LocalStatus::valid(1));
         let local_json = CString::new(local.render()).unwrap();
         let values = take(unsafe {
             hsm_logs_readings(

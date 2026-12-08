@@ -510,17 +510,11 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             .map_err(|reason| redact(&reason, secrets))
     }
 
-    /// Judge the `local` folder on top of the staged set in effect: `Ok(dirs)` (the folders every
-    /// later validate takes) when it validates with it, `Err(error)` when it is what fails. A
-    /// folder that cannot be listed fails (Vector could not load it either), and so does one that
-    /// is not trusted ([`local`]: someone but the administrators could have written it), before
-    /// any validate. When the set in effect fails on its own (new logins it cannot resolve), the
-    /// folder is judged on the base alone and the rest is the logins' check below.
-    fn judge_local(
-        &mut self,
-        secrets: &Secrets,
-        report: &mut ApplyReport,
-    ) -> Result<Vec<PathBuf>, String> {
+    /// The `local` folder's files and whether it is trusted, before any validate: `Ok(files)`, or
+    /// `Err(error)` when it cannot be listed (Vector could not load it either) or is not trusted
+    /// ([`local`]: someone but the administrators could have written it). Whether it validates
+    /// is judged by the apply, against the set it reaches.
+    fn local_files(&mut self, report: &mut ApplyReport) -> Result<u32, String> {
         let dir = self.layout.local_dir();
         let snapshot = self
             .layout
@@ -530,43 +524,215 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                report.local = Some(LocalStatus {
-                    files: 0,
-                    error: Some(error.clone()),
-                });
+                report.local = Some(LocalStatus::invalid(0, error.clone()));
                 return Err(error);
             }
         };
         let files = u32::try_from(snapshot.entries.len()).unwrap_or(u32::MAX);
         if let Some(why) = snapshot.untrusted {
             let error = format!("not trusted: {why}");
-            report.local = Some(LocalStatus {
-                files,
-                error: Some(error.clone()),
-            });
+            report.local = Some(LocalStatus::invalid(files, error.clone()));
             return Err(error);
         }
-        let dirs = vec![dir];
-        let judged = if files == 0 {
-            Ok(())
-        } else {
-            match self.validate_staging(secrets, &dirs) {
-                Ok(()) => Ok(()),
-                Err(with) => match self.validate_staging(secrets, &[]) {
-                    Ok(()) => Err(with),
-                    Err(_) => self.validate_files(secrets, false, &dirs),
-                },
+        Ok(files)
+    }
+
+    /// Make the staging set `set`, file for file.
+    fn stage_set(&self, set: &BTreeMap<String, String>) -> Result<(), String> {
+        for name in read_set(&self.layout.staging_set())?.into_keys() {
+            if !set.contains_key(&name) {
+                self.stage(&name, None)?;
             }
-        };
-        let error = judged.err().map(|reason| local::first_error(&reason));
-        report.local = Some(LocalStatus {
-            files,
-            error: error.clone(),
-        });
-        match error {
-            None => Ok(dirs),
-            Some(error) => Err(error),
         }
+        for (name, text) in set {
+            self.stage(name, Some(text))?;
+        }
+        Ok(())
+    }
+
+    /// The rounds of an apply (see the module): prune the set aimed at, try every change on top of
+    /// the set in effect (staged) with the folders `dirs` until nothing more can be taken, then
+    /// the logins. Records the pruning and the logins' refusal in `report`.
+    fn reach(
+        &mut self,
+        desired: &HostConfiguration,
+        originals: &BTreeMap<String, Result<String, String>>,
+        current: &BTreeMap<String, String>,
+        secrets_changed: bool,
+        dirs: &[PathBuf],
+        report: &mut ApplyReport,
+    ) -> Result<Reached, String> {
+        let mut rendered: BTreeMap<String, Result<String, String>> = originals.clone();
+        let mut reasons: BTreeMap<String, String> = originals
+            .iter()
+            .filter_map(|(name, text)| {
+                text.as_ref()
+                    .err()
+                    .map(|reason| (name.clone(), reason.clone()))
+            })
+            .collect();
+        let removals: Vec<String> = current
+            .keys()
+            .filter(|name| !originals.contains_key(name.as_str()))
+            .cloned()
+            .collect();
+
+        // Rounds: prune the set aimed at, try every change on top of the set in effect until
+        // nothing more can be taken; a file Vector refused leaves the set aimed at, and the files
+        // that read from it are pruned and tried again (one refused source does not stop the
+        // shared pipeline).
+        let mut candidate = current.clone();
+        let mut refused_by_vector: BTreeSet<String> = BTreeSet::new();
+        let mut pending: BTreeSet<String> = BTreeSet::new();
+        let mut emptied: BTreeMap<String, String> = BTreeMap::new();
+        for _round in 0..=originals.len() {
+            let mut aim = BTreeMap::new();
+            for (name, original) in originals {
+                match original {
+                    Ok(text) if !refused_by_vector.contains(name) => {
+                        aim.insert(name.clone(), text.clone());
+                    }
+                    // Refused: what is kept of it in effect, if anything.
+                    _ => {
+                        if let Some(text) = candidate.get(name) {
+                            aim.insert(name.clone(), text.clone());
+                        }
+                    }
+                }
+            }
+            let pruned = prune::prune(&aim);
+            report.pruned.clear();
+            emptied.clear();
+            for (name, original) in originals {
+                if original.is_err() || refused_by_vector.contains(name) {
+                    continue;
+                }
+                let notes = pruned.notes.get(name);
+                let text = if pruned.emptied.contains(name) {
+                    // Nothing of it can run: it goes like a file no longer sent.
+                    let why = notes.map(|notes| notes.join("; ")).unwrap_or_default();
+                    emptied.insert(name.clone(), format!("nothing of it is left to run: {why}"));
+                    Err(String::new())
+                } else {
+                    if let Some(notes) = notes {
+                        report.pruned.insert(name.clone(), notes.clone());
+                    }
+                    Ok(pruned.files[name].clone())
+                };
+                rendered.insert(name.clone(), text);
+            }
+            pending = rendered
+                .iter()
+                .filter(|(name, _)| !refused_by_vector.contains(*name))
+                .filter_map(|(name, text)| {
+                    let text = text.as_ref().ok()?;
+                    (candidate.get(name) != Some(text)).then(|| name.clone())
+                })
+                .chain(
+                    removals
+                        .iter()
+                        .chain(emptied.keys())
+                        .filter(|name| candidate.contains_key(*name))
+                        .cloned(),
+                )
+                .collect();
+            loop {
+                let mut progress = false;
+                for name in pending.clone() {
+                    let new = rendered
+                        .get(&name)
+                        .and_then(|text| text.as_ref().ok())
+                        .map(String::as_str);
+                    self.stage(&name, new)?;
+                    match self.validate_staging(&desired.secrets, dirs) {
+                        Ok(()) => {
+                            match new {
+                                Some(text) => candidate.insert(name.clone(), text.to_string()),
+                                None => candidate.remove(&name),
+                            };
+                            reasons.remove(&name);
+                            pending.remove(&name);
+                            progress = true;
+                        }
+                        Err(reason) => {
+                            self.stage(&name, candidate.get(&name).map(String::as_str))?;
+                            reasons.insert(name.clone(), reason);
+                        }
+                    }
+                }
+                if !progress || pending.is_empty() {
+                    break;
+                }
+            }
+            // The files Vector refused that read from no other refused file are the cause; the
+            // ones reading from a refused file are tried again without it.
+            let failed: Vec<(&String, &str)> = pending
+                .iter()
+                .filter_map(|name| {
+                    rendered
+                        .get(name)
+                        .and_then(|text| text.as_ref().ok())
+                        .map(|text| (name, text.as_str()))
+                })
+                .collect();
+            let causes: Vec<String> = failed
+                .iter()
+                .filter(|(name, reader)| {
+                    !failed
+                        .iter()
+                        .any(|(other, writer)| other != name && prune::reads_from(reader, writer))
+                })
+                .map(|(name, _)| (*name).clone())
+                .collect();
+            let causes = if causes.is_empty() {
+                failed.iter().map(|(name, _)| (*name).clone()).collect()
+            } else {
+                causes
+            };
+            let readers_left = failed.len() > causes.len();
+            refused_by_vector.extend(causes);
+            if !readers_left {
+                break;
+            }
+        }
+        // The logins alone may break the set in effect (a key it uses is gone).
+        let mut secrets_ok = true;
+        if let Err(reason) = self.validate_staging(&desired.secrets, dirs) {
+            if candidate == *current && !secrets_changed {
+                return Err(format!(
+                    "the configuration in effect does not validate: {reason}"
+                ));
+            }
+            secrets_ok = false;
+            report.secrets = Some(Err(reason.clone()));
+            for name in pending.iter().chain(
+                candidate
+                    .iter()
+                    .filter(|(name, text)| current.get(*name) != Some(*text))
+                    .map(|(name, _)| name),
+            ) {
+                reasons
+                    .entry(name.clone())
+                    .or_insert_with(|| format!("refused with the new logins: {reason}"));
+            }
+            candidate = current.clone();
+        }
+        for (name, why) in emptied {
+            let reason = match reasons.remove(&name) {
+                Some(stays) if candidate.contains_key(&name) => {
+                    format!("{why}; the version in effect stays: {stays}")
+                }
+                _ => why,
+            };
+            reasons.insert(name, reason);
+        }
+
+        Ok(Reached {
+            candidate,
+            rendered,
+            reasons,
+            secrets_ok,
+        })
     }
 
     fn stage(&self, name: &str, text: Option<&str>) -> Result<(), String> {
@@ -684,35 +850,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 layout.base_file(&staged_secrets).as_bytes(),
             )
             .map_err(|error| io_error("write", &layout.staging_dir().join(BASE_FILE), error))?;
-        for name in read_set(&layout.staging_set())?.into_keys() {
-            self.stage(&name, None)?;
-        }
-        for (name, text) in &current {
-            self.stage(name, Some(text))?;
-        }
-
-        // The `local` folder, on top of the set in effect: every check below takes it with it,
-        // as Vector loads it with the set; when it is what fails, nothing changes this time. A
-        // configuration with no file stops Vector, which then reads the folder no more: it is
-        // neither judged nor reported, and never holds the stop.
-        let judged = if desired.files.is_empty() {
-            Ok(Vec::new())
-        } else {
-            self.judge_local(&desired.secrets, report)
-        };
-        let dirs = match judged {
-            Ok(dirs) => dirs,
-            Err(error) => {
-                let held = Held {
-                    applied: &applied,
-                    current: &current,
-                    disallowed: &disallowed,
-                    stopped_for_policy,
-                    secrets_changed,
-                };
-                return self.hold(desired, &held, &error, report);
-            }
-        };
+        self.stage_set(&current)?;
 
         // Each file's spec, checked and rendered: a refusal here never reaches `vector validate`.
         let files_sent: BTreeMap<&str, &crate::host_config::ConfigFile> = desired
@@ -725,172 +863,65 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             .iter()
             .map(|file| (file.name.clone(), schema::render(&file.spec, policy)))
             .collect();
-        // What is tried of each file: its rendering, pruned of inputs nothing in effect offers.
-        let mut rendered: BTreeMap<String, Result<String, String>> = originals.clone();
-        let mut reasons: BTreeMap<String, String> = originals
-            .iter()
-            .filter_map(|(name, text)| {
-                text.as_ref()
-                    .err()
-                    .map(|reason| (name.clone(), reason.clone()))
-            })
-            .collect();
-        let removals: Vec<String> = current
-            .keys()
-            .filter(|name| !originals.contains_key(name.as_str()))
-            .cloned()
-            .collect();
 
-        // Rounds: prune the set aimed at, try every change on top of the set in effect until
-        // nothing more can be taken; a file Vector refused leaves the set aimed at, and the files
-        // that read from it are pruned and tried again (one refused source does not stop the
-        // shared pipeline).
-        let mut candidate = current.clone();
-        let mut refused_by_vector: BTreeSet<String> = BTreeSet::new();
-        let mut pending: BTreeSet<String> = BTreeSet::new();
-        let mut emptied: BTreeMap<String, String> = BTreeMap::new();
-        for _round in 0..=originals.len() {
-            let mut aim = BTreeMap::new();
-            for (name, original) in &originals {
-                match original {
-                    Ok(text) if !refused_by_vector.contains(name) => {
-                        aim.insert(name.clone(), text.clone());
-                    }
-                    // Refused: what is kept of it in effect, if anything.
-                    _ => {
-                        if let Some(text) = candidate.get(name) {
-                            aim.insert(name.clone(), text.clone());
-                        }
-                    }
-                }
-            }
-            let pruned = prune::prune(&aim);
-            report.pruned.clear();
-            emptied.clear();
-            for (name, original) in &originals {
-                if original.is_err() || refused_by_vector.contains(name) {
-                    continue;
-                }
-                let notes = pruned.notes.get(name);
-                let text = if pruned.emptied.contains(name) {
-                    // Nothing of it can run: it goes like a file no longer sent.
-                    let why = notes.map(|notes| notes.join("; ")).unwrap_or_default();
-                    emptied.insert(name.clone(), format!("nothing of it is left to run: {why}"));
-                    Err(String::new())
-                } else {
-                    if let Some(notes) = notes {
-                        report.pruned.insert(name.clone(), notes.clone());
-                    }
-                    Ok(pruned.files[name].clone())
-                };
-                rendered.insert(name.clone(), text);
-            }
-            pending = rendered
-                .iter()
-                .filter(|(name, _)| !refused_by_vector.contains(*name))
-                .filter_map(|(name, text)| {
-                    let text = text.as_ref().ok()?;
-                    (candidate.get(name) != Some(text)).then(|| name.clone())
-                })
-                .chain(
-                    removals
-                        .iter()
-                        .chain(emptied.keys())
-                        .filter(|name| candidate.contains_key(*name))
-                        .cloned(),
-                )
-                .collect();
-            loop {
-                let mut progress = false;
-                for name in pending.clone() {
-                    let new = rendered
-                        .get(&name)
-                        .and_then(|text| text.as_ref().ok())
-                        .map(String::as_str);
-                    self.stage(&name, new)?;
-                    match self.validate_staging(&desired.secrets, &dirs) {
-                        Ok(()) => {
-                            match new {
-                                Some(text) => candidate.insert(name.clone(), text.to_string()),
-                                None => candidate.remove(&name),
-                            };
-                            reasons.remove(&name);
-                            pending.remove(&name);
-                            progress = true;
-                        }
-                        Err(reason) => {
-                            self.stage(&name, candidate.get(&name).map(String::as_str))?;
-                            reasons.insert(name.clone(), reason);
-                        }
-                    }
-                }
-                if !progress || pending.is_empty() {
-                    break;
-                }
-            }
-            // The files Vector refused that read from no other refused file are the cause; the
-            // ones reading from a refused file are tried again without it.
-            let failed: Vec<(&String, &str)> = pending
-                .iter()
-                .filter_map(|name| {
-                    rendered
-                        .get(name)
-                        .and_then(|text| text.as_ref().ok())
-                        .map(|text| (name, text.as_str()))
-                })
-                .collect();
-            let causes: Vec<String> = failed
-                .iter()
-                .filter(|(name, reader)| {
-                    !failed
-                        .iter()
-                        .any(|(other, writer)| other != name && prune::reads_from(reader, writer))
-                })
-                .map(|(name, _)| (*name).clone())
-                .collect();
-            let causes = if causes.is_empty() {
-                failed.iter().map(|(name, _)| (*name).clone()).collect()
+        // The `local` folder (see the module). A configuration with no file stops Vector, which then
+        // reads the folder no more: it is neither judged nor reported, and never holds the stop.
+        // Otherwise it must be trusted, and it is blamed only when the set this apply reaches
+        // validates without it and fails with it: a local file may read from a component only the
+        // configuration sent has (a fresh host, the first configuration after an empty one, a file
+        // a narrowed policy removed), and a failure of HSM's own set (new logins) is not its.
+        let with_local = vec![layout.local_dir()];
+        let reached = if desired.files.is_empty() {
+            self.reach(desired, &originals, &current, secrets_changed, &[], report)?
+        } else {
+            let held = Held {
+                applied: &applied,
+                current: &current,
+                disallowed: &disallowed,
+                stopped_for_policy,
+                secrets_changed,
+            };
+            let files = match self.local_files(report) {
+                Ok(files) => files,
+                Err(error) => return self.hold(desired, &held, &error, report),
+            };
+            if files == 0 || self.validate_staging(&desired.secrets, &with_local).is_ok() {
+                // Valid with the set in effect: every change is tried with it, so a change that
+                // clashes with it (a duplicate id) is refused alone.
+                report.local = Some(LocalStatus::valid(files));
+                self.reach(
+                    desired,
+                    &originals,
+                    &current,
+                    secrets_changed,
+                    &with_local,
+                    report,
+                )?
             } else {
-                causes
-            };
-            let readers_left = failed.len() > causes.len();
-            refused_by_vector.extend(causes);
-            if !readers_left {
-                break;
-            }
-        }
-        // The logins alone may break the set in effect (a key it uses is gone).
-        let mut secrets_ok = true;
-        if let Err(reason) = self.validate_staging(&desired.secrets, &dirs) {
-            if candidate == current && !secrets_changed {
-                return Err(format!(
-                    "the configuration in effect does not validate: {reason}"
-                ));
-            }
-            secrets_ok = false;
-            report.secrets = Some(Err(reason.clone()));
-            for name in pending.iter().chain(
-                candidate
-                    .iter()
-                    .filter(|(name, text)| current.get(*name) != Some(*text))
-                    .map(|(name, _)| name),
-            ) {
-                reasons
-                    .entry(name.clone())
-                    .or_insert_with(|| format!("refused with the new logins: {reason}"));
-            }
-            candidate = current.clone();
-        }
-        let secrets_written = secrets_changed && secrets_ok;
-        for (name, why) in emptied {
-            let reason = match reasons.remove(&name) {
-                Some(stays) if candidate.contains_key(&name) => {
-                    format!("{why}; the version in effect stays: {stays}")
+                let without =
+                    self.reach(desired, &originals, &current, secrets_changed, &[], report)?;
+                if without.secrets_ok {
+                    self.stage_set(&without.candidate)?;
+                    if let Err(with) = self.validate_staging(&desired.secrets, &with_local) {
+                        let error = local::first_error(&with);
+                        report.local = Some(LocalStatus::invalid(files, error.clone()));
+                        return self.hold(desired, &held, &error, report);
+                    }
+                    report.local = Some(LocalStatus::valid(files));
+                } else {
+                    // HSM's own set fails with the new logins: the folder cannot be judged now.
+                    report.local = None;
                 }
-                _ => why,
-            };
-            reasons.insert(name, reason);
-        }
+                without
+            }
+        };
+        let Reached {
+            candidate,
+            rendered,
+            reasons,
+            secrets_ok,
+        } = reached;
+        let secrets_written = secrets_changed && secrets_ok;
 
         // Outcomes per file.
         let version_of = |name: &str| applied.files.get(name).cloned();
@@ -1072,9 +1103,11 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
     /// Change nothing while the `local` folder fails (see the module): Vector keeps what it runs,
     /// every file sent that is not in effect as sent is refused with why, the removals wait, new
     /// logins wait. Files a narrowed policy no longer allows are gone already, and what is in
-    /// effect is recorded without them.
+    /// effect is recorded without them; Vector, stopped for them, starts again with what is left
+    /// when it can load that with the folder (one that is not trusted may still load), and the
+    /// folder's line says when it is not running.
     fn hold(
-        &self,
+        &mut self,
         desired: &HostConfiguration,
         held: &Held<'_>,
         error: &str,
@@ -1119,9 +1152,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 .entry(name.clone())
                 .or_insert(FileOutcome::Removed);
         }
-        if held.secrets_changed {
-            report.secrets = Some(Err(reason));
-        }
+        // Nothing of the rounds an apply may have run before it judged the folder stands.
+        report.pruned.clear();
+        report.secrets = held.secrets_changed.then_some(Err(reason));
         if !held.disallowed.is_empty() {
             let state = AppliedState {
                 version: held.applied.version.clone(),
@@ -1140,11 +1173,34 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 )
                 .map_err(|error| io_error("write", &self.layout.applied_file(), error))?;
         }
-        report.vector = if held.stopped_for_policy {
+        report.vector = if held.stopped_for_policy && !held.current.is_empty() {
+            // What Vector would load at a start: the live base, the files left, the folder.
+            let config = self.layout.config_dir();
+            let mut files = vec![config.join(BASE_FILE)];
+            files.extend(held.current.keys().map(|name| config.join(name)));
+            if self
+                .validator
+                .validate(&files, &[self.layout.local_dir()])
+                .is_ok()
+            {
+                self.metrics.forget();
+                self.service.enable_and_start()?;
+                match self.wait_up() {
+                    Ok(()) => VectorOutcome::Started,
+                    Err(reason) => VectorOutcome::Failed { reason },
+                }
+            } else {
+                VectorOutcome::Stopped
+            }
+        } else if held.stopped_for_policy {
             VectorOutcome::Stopped
         } else {
             VectorOutcome::Unchanged
         };
+        let running = self.service.is_active()?;
+        if let Some(local) = report.local.as_mut() {
+            local.vector_stopped = !running;
+        }
         Ok(())
     }
 
@@ -1312,6 +1368,18 @@ enum Reload {
     Confirmed,
     Refused(String),
     Unconfirmed(String),
+}
+
+/// What the rounds of an apply reached ([`Applier::reach`]).
+struct Reached {
+    /// The set this apply puts in effect.
+    candidate: BTreeMap<String, String>,
+    /// What was tried of each file sent: its rendering, pruned; `Err` when refused before validate.
+    rendered: BTreeMap<String, Result<String, String>>,
+    /// Why each file not in effect as sent (or not removed) was refused.
+    reasons: BTreeMap<String, String>,
+    /// Whether the logins validate; when not, the candidate is the set in effect.
+    secrets_ok: bool,
 }
 
 fn mark_rolled_back(

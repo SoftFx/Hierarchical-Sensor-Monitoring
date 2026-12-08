@@ -18,14 +18,19 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    CloseHandle, LocalFree, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, LUID,
 };
-use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::Authorization::{
+    AuthzContextInfoGroupsSids, AuthzFreeContext, AuthzFreeResourceManager,
+    AuthzGetInformationFromContext, AuthzInitializeContextFromSid, AuthzInitializeResourceManager,
+    GetSecurityInfo, AUTHZ_CLIENT_CONTEXT_HANDLE, AUTHZ_RESOURCE_MANAGER_HANDLE,
+    AUTHZ_RM_FLAG_NO_AUDIT, SE_FILE_OBJECT,
+};
 use windows_sys::Win32::Security::{
     EqualSid, GetAce, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
     IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACE_HEADER, ACL,
     DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    PSID, TOKEN_QUERY, TOKEN_USER,
+    PSID, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -65,15 +70,107 @@ fn trusted(sid: PSID, also: PSID) -> bool {
         }
 }
 
+/// Whether the account `sid` is a member of BUILTIN\Administrators, through nested groups too, as
+/// Authz computes the groups of a logon of it. False for a group's SID, an unknown account or one
+/// whose groups cannot be read (a domain account the domain does not answer for).
+fn is_administrator(sid: PSID) -> bool {
+    if sid.is_null() {
+        return false;
+    }
+    let mut manager: AUTHZ_RESOURCE_MANAGER_HANDLE = std::ptr::null_mut();
+    // SAFETY: no callbacks, no name; the handle is freed below.
+    let ok = unsafe {
+        AuthzInitializeResourceManager(
+            AUTHZ_RM_FLAG_NO_AUDIT,
+            None,
+            None,
+            None,
+            std::ptr::null(),
+            &mut manager,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let mut context: AUTHZ_CLIENT_CONTEXT_HANDLE = std::ptr::null_mut();
+    // SAFETY: a valid SID and resource manager; the context is freed below.
+    let ok = unsafe {
+        AuthzInitializeContextFromSid(
+            0,
+            sid,
+            manager,
+            std::ptr::null(),
+            LUID {
+                LowPart: 0,
+                HighPart: 0,
+            },
+            std::ptr::null(),
+            &mut context,
+        )
+    };
+    let member = ok != 0 && {
+        let mut needed = 0u32;
+        // SAFETY: the size query of a valid context.
+        unsafe {
+            AuthzGetInformationFromContext(
+                context,
+                AuthzContextInfoGroupsSids,
+                0,
+                &mut needed,
+                std::ptr::null_mut(),
+            )
+        };
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+        // SAFETY: a buffer of `needed` bytes at least, aligned for TOKEN_GROUPS.
+        let read = unsafe {
+            AuthzGetInformationFromContext(
+                context,
+                AuthzContextInfoGroupsSids,
+                u32::try_from(buffer.len() * 8).unwrap_or(0),
+                &mut needed,
+                buffer.as_mut_ptr().cast(),
+            )
+        };
+        read != 0 && {
+            // SAFETY: Authz wrote a TOKEN_GROUPS with GroupCount entries at the start of the buffer.
+            let groups = buffer.as_ptr().cast::<TOKEN_GROUPS>();
+            let count = unsafe { (*groups).GroupCount } as usize;
+            let first =
+                unsafe { std::ptr::addr_of!((*groups).Groups).cast::<SID_AND_ATTRIBUTES>() };
+            (0..count).any(|index| {
+                // SAFETY: within the GroupCount entries Authz wrote.
+                let group = unsafe { &*first.add(index) };
+                unsafe { IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) != 0 }
+            })
+        }
+    };
+    // SAFETY: handles this function opened.
+    unsafe {
+        if !context.is_null() {
+            AuthzFreeContext(context);
+        }
+        AuthzFreeResourceManager(manager);
+    }
+    member
+}
+
+/// Who is trusted besides SYSTEM and the Administrators group: `also` (a SID, or null), and, when
+/// `members`, any account that is a member of the Administrators group.
+fn trusted_as(sid: PSID, also: PSID, members: bool) -> bool {
+    trusted(sid, also) || (members && is_administrator(sid))
+}
+
 /// The owner and DACL rules of the module, over a security descriptor.
 ///
 /// # Safety
 /// `descriptor` is a valid security descriptor (owner and DACL present).
 pub unsafe fn check_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> Result<(), String> {
-    check_descriptor_trusting(descriptor, std::ptr::null_mut())
+    check_descriptor_trusting(descriptor, std::ptr::null_mut(), false)
 }
 
-/// [`check_descriptor`] with `also` (a SID) trusted besides SYSTEM and the Administrators.
+/// [`check_descriptor`] with `also` (a SID) trusted besides SYSTEM and the Administrators, and,
+/// when `members`, every member of the Administrators group as well: on a Windows client edition
+/// the default owner of what an administrator creates is his own account, not the group.
 ///
 /// # Safety
 /// `descriptor` is a valid security descriptor (owner and DACL present); `also` is null or a
@@ -81,14 +178,19 @@ pub unsafe fn check_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> Result<(), S
 unsafe fn check_descriptor_trusting(
     descriptor: PSECURITY_DESCRIPTOR,
     also: PSID,
+    members: bool,
 ) -> Result<(), String> {
     let mut owner: PSID = std::ptr::null_mut();
     let mut defaulted = 0;
     if GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted) == 0 || owner.is_null() {
         return Err("it has no owner".into());
     }
-    if !trusted(owner, also) {
-        return Err("it is not owned by SYSTEM or the Administrators group".into());
+    if !trusted_as(owner, also, members) {
+        return Err(if members {
+            "it is not owned by SYSTEM, the Administrators group or a member of it".into()
+        } else {
+            "it is not owned by SYSTEM or the Administrators group".into()
+        });
     }
     let mut present = 0;
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -124,8 +226,8 @@ unsafe fn check_descriptor_trusting(
         }
         // A plain allow ACE has its SID after the mask; any other allow type with a write
         // right is refused as it is.
-        let grants_other =
-            kind != ACCESS_ALLOWED_ACE_TYPE || !trusted((ace as *mut u8).add(8).cast(), also);
+        let grants_other = kind != ACCESS_ALLOWED_ACE_TYPE
+            || !trusted_as((ace as *mut u8).add(8).cast(), also, members);
         if grants_other {
             return Err(format!(
                 "its DACL lets someone other than SYSTEM and the Administrators change it (access mask {mask:#x})"
@@ -159,9 +261,11 @@ fn process_user() -> Option<Vec<u64>> {
     (ok != 0).then_some(buffer)
 }
 
-/// Whether nobody but SYSTEM, the Administrators and this process's account could have written
-/// `path`, a folder or a file of the `local` Vector folder (#2118 part 8): not a reparse point, and
-/// the owner and DACL rules of the module. `Err` says why not, to follow the path.
+/// Whether nobody but SYSTEM, the Administrators (the group or a member of it, the owner of what an
+/// administrator creates on a client edition) and this process's account could have written
+/// `path`, a folder or a file of the `local` Vector folder (#2118 part 8): not a reparse point, a
+/// file with one name only (a hard link's other name may be anywhere), and the owner and DACL
+/// rules of the module. `Err` says why not, to follow the path.
 pub fn check_entry(path: &Path) -> Result<(), String> {
     let entry = OpenOptions::new()
         .access_mode(READ_CONTROL)
@@ -172,6 +276,12 @@ pub fn check_entry(path: &Path) -> Result<(), String> {
     let facts = Facts::of(&entry).map_err(|error| format!("it cannot be read: {error}"))?;
     if facts.is_link() {
         return Err("it is a link (a reparse point)".into());
+    }
+    if !facts.directory && facts.links > 1 {
+        return Err(format!(
+            "it has {} names (a hard link): its other names may be written elsewhere",
+            facts.links
+        ));
     }
     let user = process_user().ok_or("it cannot be judged: this process's account is unknown")?;
     // SAFETY: GetTokenInformation wrote a TOKEN_USER at the start of the buffer.
@@ -197,7 +307,7 @@ pub fn check_entry(path: &Path) -> Result<(), String> {
         ));
     }
     // SAFETY: the descriptor GetSecurityInfo returned; `also` points into `user`, alive here.
-    let checked = unsafe { check_descriptor_trusting(descriptor, also) };
+    let checked = unsafe { check_descriptor_trusting(descriptor, also, true) };
     // SAFETY: allocated by GetSecurityInfo with LocalAlloc.
     unsafe { LocalFree(descriptor) };
     checked
@@ -286,6 +396,12 @@ mod tests {
     };
 
     fn sddl(text: &str) -> Result<(), String> {
+        sddl_trusting(text, false)
+    }
+
+    /// [`sddl`], trusting the members of the Administrators group when `members` (the `local`
+    /// folder's rule).
+    fn sddl_trusting(text: &str, members: bool) -> Result<(), String> {
         let text = wide(OsStr::new(text));
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: a NUL-terminated SDDL string; the descriptor is freed below.
@@ -299,7 +415,8 @@ mod tests {
         };
         assert_ne!(ok, 0, "bad SDDL");
         // SAFETY: a valid descriptor.
-        let checked = unsafe { check_descriptor(descriptor) };
+        let checked =
+            unsafe { check_descriptor_trusting(descriptor, std::ptr::null_mut(), members) };
         // SAFETY: allocated by the conversion with LocalAlloc.
         unsafe { LocalFree(descriptor) };
         checked
@@ -383,6 +500,55 @@ mod tests {
             let error = sddl(descriptor).unwrap_err();
             assert!(error.contains(why), "{descriptor}: {error}");
         }
+    }
+
+    /// This process's account as SDDL takes it (`S-1-5-21-...`).
+    fn own_sid() -> String {
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+        let user = process_user().unwrap();
+        // SAFETY: GetTokenInformation wrote a TOKEN_USER at the start of the buffer.
+        let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: a valid SID; the string is freed below.
+        assert_ne!(unsafe { ConvertSidToStringSidW(sid, &mut text) }, 0);
+        // SAFETY: a NUL-terminated string from LocalAlloc.
+        let value = unsafe {
+            let length = (0..).take_while(|&i| *text.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, length))
+        };
+        // SAFETY: allocated by the conversion with LocalAlloc.
+        unsafe { LocalFree(text.cast()) };
+        value
+    }
+
+    /// On a Windows client edition an administrator's new file is owned by his own account
+    /// (#2118 part 8): the `local` folder trusts an owner or a writer that is a member of the
+    /// Administrators group, as Authz computes it; the policy file, which the agent writes, does
+    /// not. Unelevated: this account, a member or not (as `whoami /groups` lists it), stands for
+    /// one; a group's SID is never taken for a member.
+    #[test]
+    fn a_member_of_the_administrators_may_own_or_change_a_local_entry_not_the_policy_file() {
+        let whoami = Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\whoami.exe");
+        let output = std::process::Command::new(whoami)
+            .args(["/groups", "/fo", "csv"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "whoami /groups");
+        let member = String::from_utf8_lossy(&output.stdout).contains("S-1-5-32-544");
+        let me = own_sid();
+        let owned = format!("O:{me}G:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)");
+        let writer = format!("O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FW;;;{me})");
+        for descriptor in [&owned, &writer] {
+            assert_eq!(
+                sddl_trusting(descriptor, true).is_ok(),
+                member,
+                "{descriptor} (member: {member})"
+            );
+            assert!(sddl(descriptor).is_err(), "the policy file: {descriptor}");
+        }
+        let error = sddl_trusting("O:BUG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)", true).unwrap_err();
+        assert!(error.contains("a member of it"), "{error}");
+        assert!(sddl_trusting("O:BAG:SYD:P(A;;FA;;;SY)(A;;FW;;;BU)", true).is_err());
     }
 
     fn platform(dir: &Path) -> Platform {

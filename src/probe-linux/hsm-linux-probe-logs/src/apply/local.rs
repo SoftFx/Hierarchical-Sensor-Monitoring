@@ -9,11 +9,15 @@
 //!
 //! **Trust.** Vector runs what the folder holds with the store's write logins in reach, so the
 //! folder, its component folders and each of its files must be writable by the administrators
-//! only: not a link, owned by root and not writable by group or others on Linux; not a reparse
-//! point, owned by SYSTEM or the Administrators group, with no allow ACE that gives anyone else a
-//! write, delete or security right on Windows. The agent's own account counts as an administrator
-//! (in production it is root and LocalSystem; the tests run as a user). A folder that fails is
-//! reported as not trusted and holds HSM's changes like a file that does not validate.
+//! only: not a link and no file with a second name (a hard link), owned by root and not writable
+//! by group or others on Linux; not a reparse point and no file with a second name, owned by
+//! SYSTEM, the Administrators group or a member of it (on a Windows client edition an
+//! administrator's new file is owned by his own account), with no allow ACE that gives anyone else
+//! a write, delete or security right on Windows. The agent's own account counts as an
+//! administrator (in production it is root and LocalSystem; the tests run as a user). A folder
+//! that fails is reported as not trusted and holds HSM's changes like a file that does not
+//! validate. This check is the only judge of the folder's content: the Windows agent's hardening
+//! of its state folder secures `local` itself and never walks into it.
 
 use std::fs;
 use std::io::Read;
@@ -129,6 +133,13 @@ fn untrusted(path: &Path) -> Option<String> {
             "{} is writable by group or others (mode {:o})",
             path.display(),
             meta.mode() & 0o7777
+        ))
+    } else if !meta.is_dir() && meta.nlink() > 1 {
+        // Its other names may be in a folder anyone writes, as on Windows.
+        Some(format!(
+            "{} has {} names (a hard link)",
+            path.display(),
+            meta.nlink()
         ))
     } else {
         None
@@ -387,6 +398,13 @@ mod tests {
         assert!(why.contains("b.toml is a link"), "{why}");
         fs::remove_file(local.join("b.toml")).unwrap();
 
+        let second = dir.join("second-name.toml");
+        fs::hard_link(local.join("a.toml"), &second).unwrap();
+        let why = snapshot(&local).unwrap().untrusted.unwrap();
+        assert!(why.contains("a.toml has 2 names (a hard link)"), "{why}");
+        fs::remove_file(&second).unwrap();
+        assert_eq!(snapshot(&local).unwrap().untrusted, None);
+
         let linked = dir.join("linked");
         std::os::unix::fs::symlink(&local, &linked).unwrap();
         let snap = snapshot(&linked).unwrap();
@@ -433,6 +451,15 @@ mod tests {
         let why = snapshot(&local).unwrap().untrusted.unwrap();
         assert!(why.contains("a.toml: its DACL"), "{why}");
         icacls(&local.join("a.toml"), &["/remove:g", "*S-1-5-32-545"]);
+        let second = dir.join("second-name.toml");
+        fs::hard_link(local.join("a.toml"), &second).unwrap();
+        let why = snapshot(&local).unwrap().untrusted.unwrap();
+        assert!(
+            why.contains("a.toml: it has 2 names (a hard link)"),
+            "{why}"
+        );
+        fs::remove_file(&second).unwrap();
+        assert_eq!(snapshot(&local).unwrap().untrusted, None);
         let linked = dir.join("linked");
         link_dir(&local, &linked);
         let why = snapshot(&linked).unwrap().untrusted.unwrap();

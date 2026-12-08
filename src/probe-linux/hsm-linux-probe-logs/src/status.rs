@@ -138,9 +138,31 @@ pub struct LocalStatus {
     /// it validates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// While it is invalid: Vector is not running (a narrowed policy stopped it and it cannot load
+    /// the folder, or it was not running), rather than keeping its last good configuration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vector_stopped: bool,
 }
 
 impl LocalStatus {
+    /// A folder that validates with HSM's configuration.
+    pub fn valid(files: u32) -> LocalStatus {
+        LocalStatus {
+            files,
+            error: None,
+            vector_stopped: false,
+        }
+    }
+
+    /// A folder that does not validate, cannot be listed or is not trusted: `error` says why.
+    pub fn invalid(files: u32, error: String) -> LocalStatus {
+        LocalStatus {
+            files,
+            error: Some(error),
+            vector_stopped: false,
+        }
+    }
+
     /// The one line the server shows per host: the comment of the `Configuration` sensor.
     pub fn line(&self) -> String {
         let files = if self.files == 1 {
@@ -148,13 +170,18 @@ impl LocalStatus {
         } else {
             format!("{} files", self.files)
         };
+        let vector = if self.vector_stopped {
+            "Vector is stopped"
+        } else {
+            "Vector keeps its last good configuration"
+        };
         match &self.error {
             None => {
                 format!("Local Vector config on this host: {files}, valid. Not managed by HSM.")
             }
             Some(error) => format!(
                 "Local Vector config on this host: {files}, invalid: {error}. Not managed by HSM. \
-                 Vector keeps its last good configuration; HSM's changes wait until it is fixed."
+                 {vector}; HSM's changes wait until it is fixed."
             ),
         }
     }
