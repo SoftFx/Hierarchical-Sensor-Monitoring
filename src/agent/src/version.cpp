@@ -78,6 +78,10 @@ namespace hsm::agent
         if (order == 0)
             return UpdateVerdict::UpToDate;
 
+        // Before the flag has a say (#2117): an offered version under the floor is never installed.
+        if (Compare(offered_version, ParseVersion(kOldestInstallableVersion)) < 0)
+            return UpdateVerdict::BelowFloor;
+
         return (order > 0 || allow_downgrade) ? UpdateVerdict::Install : UpdateVerdict::Older;
     }
 } // namespace hsm::agent

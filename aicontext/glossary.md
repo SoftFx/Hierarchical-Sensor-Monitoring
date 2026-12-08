@@ -176,12 +176,14 @@ docs, PR descriptions, review comments, and user-facing documentation.
 | Term | Meaning | Notes |
 |---|---|---|
 | HSM Agent | Standalone Windows-service product (`src/agent`) that hosts the native collector and streams a machine's metrics to an HSM Server. | Distinct from the collector library it hosts; epic #1167. |
-| Agent bundle | Per-product zip an admin downloads from the server (signed `hsm-agent.exe` + generated `config.json` + install scripts). | The exe is byte-identical across downloads; only `config.json` differs. |
+| Agent bundle | Per-product zip an admin downloads from the server (the released `hsm-agent.exe` + generated `config.json` + install scripts). | The exe is byte-identical across downloads; only `config.json` differs. |
 | Agent config | `config.json` read by the agent (server address + access key + sensor groups). | Schema lives in `src/agent` + `docs/hsm-agent.md`; the server generates it per product. |
 | Agent connection URL | Admin server setting (`AgentConfig.ExternalConnectionUrl`) — the externally-reachable Sensor-API base baked into bundles. | Behind Docker/NAT the server can't infer it; blank falls back to the request host. |
 | Linux probe | The systemd-hosted Linux host/Docker monitoring process (`hsm-linux-probe`, epic #1413), the Linux counterpart of the HSM Agent. | Say "Linux probe", not "Linux agent": it is a separate product built on the native collector. |
 | Probe bundle | The per-product `.tar.gz` an admin downloads for a Linux host: the released `.deb`, a generated `config.json`, the access key in its own file, optionally `server-ca.pem`, and `install.sh`/`uninstall.sh`. | Built by `LinuxProbeInstallerBundle` (#1424); the Linux sibling of the agent zip. |
 | Probe release pin | `src/server/HSMServer/probe-release.txt` — the one tracked line naming the `probe-v*` release the server stages and serves. | Empty = nothing staged: staging skips and the download answers 503. Mirrors `agent-release.txt`. The release is published by `probe-release.yml` from a `probe-v<X.Y.Z>` tag (#1418). |
+| Release signature | The detached signature `<artifact>.sig` next to a released agent exe or probe package: RSA PKCS#1 v1.5 over the SHA-256 of the artifact's own bytes, made with the private **release key** (#2117, ADR-0028). | Not Authenticode: no certificate chain, no timestamp. The server hands it out and decides nothing; an agent from 0.6.8 installs nothing without a valid one. `keys/README.md`. |
+| Release key | The RSA-3072 pair a release is signed with. Public half: `keys/hsm-release-1.pub.pem`, the one source every agent and server built for release is built with. Private half: only the `HSM_RELEASE_SIGNING_KEY` secret of the `release-signing` GitHub environment — never on an HSM server. The **release key fingerprint** is the SHA-256 of the public key's DER, which `hsm-agent.exe --version` reports. | Not the test key (`keys/test/`, private half published): it signs builds that are no release and nothing released trusts it. An agent trusts the keys it was built with. |
 
 ## Deprecated / Avoid
 
@@ -194,3 +196,4 @@ docs, PR descriptions, review comments, and user-facing documentation.
 | Telemetry (for the server's own health/traffic product) | Self-monitoring | Only when referring to the server-watching-itself product; collector diagnostic sensors ("overflow telemetry") and access-key/request telemetry (`TelemetryCollector`, "key telemetry") keep their names. |
 | Internal metrics (for the server's own health/traffic product) | Self-monitoring | Same scope as the "telemetry" row. |
 | API key | Access key (product data: collectors, Grafana) or API token (management) | Ambiguous blend of two distinct credentials; name the one meant. |
+| Signed (of the agent exe, to mean "byte-identical, not patched per product") | Byte-identical, or release-signed | Since #2117 "signed" is what a release signature makes an artifact; say which is meant. |

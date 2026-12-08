@@ -1,4 +1,4 @@
-// HSM Agent — the update commands, --check-update and --update (#2026).
+// HSM Agent — the update commands, --check-update and --update (#2026, #2117).
 //
 // An administrator runs them on the machine (over SSH, RDP, PowerShell Remoting, PSExec or an
 // orchestrator). The running agent never polls the server and never replaces its own binary: the
@@ -12,29 +12,37 @@
 // version they compare is the one compiled into the exe that runs them, and only the service's own
 // binary can be swapped under the service. --update then goes on, in this very process:
 //   1. Refuse a service whose start type is disabled: the health gate could not start it.
-//   2. Download GET /api/agent/exe (Key header), verify the SHA-256 against the manifest, stage
-//      the file as hsm-agent.new.exe — held open until the service is stopped, so that a service
-//      started again meanwhile cannot delete it as a leftover.
+//   2. Download GET /api/agent/exe (Key header), verify the SHA-256 against the manifest, then the
+//      release signature against the key this agent was built with (#2117) — the hash and the
+//      manifest both come from the server, the signature cannot — and stage the file as
+//      hsm-agent.new.exe — held open until the service is stopped, so that a service started again
+//      meanwhile cannot delete it as a leftover.
 //   3. ApplyStagedUpdate (apply_update.cpp): stop, swap, start, the health gate, the rollback.
 //
 // Exit codes, apart from the agent's usual 1 (error), so that a script or an orchestrator can tell
 // the outcomes apart:
 //   --check-update   10  the server offers a newer version
-//                    11  the server offers an older version
+//                    11  the server offers an older version, one under the floor included
 //   --update         11  the server offers an older version: --allow-downgrade is needed
 //                    2   the new version did not pass the health gate, was rolled back, and the
 //                        previous version runs again (when it ran before)
-// Every other failure is 1, and the message says what the machine is left like (apply_update.hpp).
+// Every other failure is 1, and the message says what the machine is left like (apply_update.hpp):
+// a binary without a valid release signature among them, and the service is not even stopped for it.
 // A misspelt argument is 1 too when --update was asked for: 2 then would read as an outcome of the
 // update.
 //
 // HTTP: WinHTTP, over TLS whatever scheme server.address names. --update verifies the server's
-// certificate whatever the config says (the binary it installs runs as SYSTEM, and its SHA-256
-// comes over the same connection);
-// --allow-untrusted accepts a certificate that is not trusted for one update. --check-update
-// changes nothing and honours allow_untrusted_certificate, as the sensor data does.
+// certificate whatever the config says (the binary it installs runs as SYSTEM);
+// --allow-untrusted accepts a certificate that is not trusted for one update: what the connection
+// then proves about the binary is its SHA-256 alone, and the release signature stands between the
+// server and the service. --check-update changes nothing and honours
+// allow_untrusted_certificate, as the sensor data does.
 // What stands between the server and the binary — the manifest, the certificate policy, the staged
-// file's SHA-256 — is update_checks.hpp, a library of its own so that the tests drive it.
+// file's SHA-256, its release signature — is update_checks.hpp, a library of its own so that the
+// tests drive it.
+//
+// Nothing under kOldestInstallableVersion is installed, --allow-downgrade or not (version.hpp): an
+// agent older than that takes any binary its server serves.
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -247,8 +255,9 @@ namespace hsm::agent
         // ---- Download and stage ----------------------------------------------------------------------
 
         // Download the binary with the agent's own access key, check it against the SHA-256 the
-        // manifest announces, and stage it as hsm-agent.new.exe — held open in `staged` until the
-        // service is stopped. On failure nothing is left behind.
+        // manifest announces and against the release signature (#2117), and stage it as
+        // hsm-agent.new.exe — held open in `staged` until the service is stopped. On failure nothing
+        // is left behind.
         bool Stage(const AgentConfig& config, UntrustedCertificate policy, const Offered& offered, const std::wstring& new_exe, StagedFile& staged)
         {
             const ServerUrl url = ParseServerUrl(config.server_address, config.port);
@@ -257,7 +266,8 @@ namespace hsm::agent
             Log("update: downloading version " + offered.version + " from " + where);
 
             // Said, and written to the Event Log, when the administrator accepted it: what this
-            // connection proves about the binary is its SHA-256, and nothing more.
+            // connection proves about the binary is its SHA-256. The release signature is checked
+            // whatever the connection proved.
             if (SkipsCertificateChecks(config, policy))
                 Log("update: the server's certificate is not trusted (--allow-untrusted was given)");
 
@@ -278,16 +288,17 @@ namespace hsm::agent
                 return false;
             }
 
-            // What was downloaded is checked against the manifest before it is left on the disk
-            // (StageDownloaded says why when it is refused: an empty download too).
+            // What was downloaded is checked against the manifest, and signed by a release key,
+            // before it is left on the disk (StageDownloaded says why when it is refused: an empty
+            // download, another hash, no signature or one of another key).
             std::string why;
-            if (!StageDownloaded(exe_body, offered.sha256, new_exe, staged, why))
+            if (!StageDownloaded(exe_body, offered.sha256, offered.signature, new_exe, staged, why))
             {
                 LogErr("update: " + why + "; nothing is changed");
                 return false;
             }
 
-            Log("update: SHA-256 verified, staged as hsm-agent.new.exe");
+            Log("update: SHA-256 verified, release signature verified (key " + ReleaseKeyFingerprint() + "), staged as hsm-agent.new.exe");
             return true;
         }
 
@@ -332,6 +343,23 @@ namespace hsm::agent
             hooks.release_staged = [&staged] { staged.Reset(); };
             return ApplyStagedUpdate(files, *ScmServiceControlFor(service.svc, hooks.log), UpdateVersions{ HSM_AGENT_VERSION, offered.version }, hooks);
         }
+
+        // Said by both commands of a version under the floor, each in its own words around it.
+        std::string BelowTheFloor(const std::string& offered)
+        {
+            return std::string("the server offers ") + offered + ", older than " + kOldestInstallableVersion +
+                   " — the first version that checks a release signature, and one that old takes any binary"
+                   " its server serves (#2117)";
+        }
+
+        // A manifest without a signature is still a manifest: what is said of it here, so that an
+        // inventory sees why --update would refuse before it runs it.
+        void SayWhenUnsigned(const Offered& offered, const wchar_t* command)
+        {
+            if (offered.signature.empty())
+                std::cerr << "hsm-agent: " << command << ": the server's manifest carries no release signature: --update would refuse"
+                             " version " << offered.version << " (this server stages no hsm-agent.exe.sig)" << std::endl;
+        }
     } // namespace
 
     int RunCheckUpdate(const std::wstring& config_path)
@@ -354,11 +382,16 @@ namespace hsm::agent
             std::cout << "hsm-agent " HSM_AGENT_VERSION " is up to date: the server offers " << offered.version << "." << std::endl;
             return 0;
         case UpdateVerdict::Install: // no downgrade flag: the offered version is newer
+            SayWhenUnsigned(offered, L"--check-update");
             std::cout << "hsm-agent " HSM_AGENT_VERSION ": the server offers a newer version, " << offered.version
                       << " (hsm-agent.exe --update installs it)." << std::endl;
             return kUpdateOfferedNewerExitCode;
         case UpdateVerdict::Older:
             std::cout << "hsm-agent " HSM_AGENT_VERSION ": the server offers an older version, " << offered.version << "." << std::endl;
+            return kUpdateOfferedOlderExitCode;
+        case UpdateVerdict::BelowFloor:
+            std::cout << "hsm-agent " HSM_AGENT_VERSION ": " << BelowTheFloor(offered.version)
+                      << ". --update does not install it, --allow-downgrade or not; its install script does." << std::endl;
             return kUpdateOfferedOlderExitCode;
         case UpdateVerdict::Unreadable:
             std::cerr << "hsm-agent: --check-update: cannot compare the versions: the server offers '" << offered.version
@@ -396,6 +429,9 @@ namespace hsm::agent
             std::cerr << "hsm-agent " HSM_AGENT_VERSION ": the server offers an older version, " << offered.version
                       << "; --allow-downgrade is needed to install it." << std::endl;
             return kUpdateOfferedOlderExitCode;
+        case UpdateVerdict::BelowFloor:
+            // Exit 1, not 11: --allow-downgrade is not what is missing.
+            return Refuse(BelowTheFloor(offered.version) + "; nothing is changed. To go back to it, run the install script of that release");
         case UpdateVerdict::Unreadable:
             return Refuse("cannot compare the versions: the server offers '" + offered.version +
                           "', this agent is " HSM_AGENT_VERSION " (both must be x.y.z).");
@@ -403,6 +439,9 @@ namespace hsm::agent
             break;
         }
 
+        // Said before anything is downloaded, though the refusal itself is made where it is certain:
+        // the signature is checked of the file, not of the manifest.
+        SayWhenUnsigned(offered, L"--update");
         return Install(config, policy, offered, registration);
     }
 } // namespace hsm::agent

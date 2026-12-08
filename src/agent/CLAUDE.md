@@ -22,6 +22,9 @@ The agent version is **not** just a release-time package number — it is the va
   `wwwroot/agent/`. A same-version rebuild, even with real behavior changes, is invisible: every
   deployed agent reports "already up to date" and never receives it. The agent does not update itself
   (#2026 removed the self-update of epic #1174): an administrator runs the command on each machine.
+- **The floor (#2117):** nothing below `kOldestInstallableVersion` (`0.6.8`,
+  `include/agent/version.hpp`) is installed, `--allow-downgrade` or not — an agent that old takes any
+  binary its server serves. Lower it never: a version below it is gone back to with its install script.
 - **Exception:** pure test-only, doc-only, or behavior-neutral refactors that leave the shipped
   binary's observable behavior identical do not need a bump.
 
@@ -46,6 +49,14 @@ compiles this code.
   stops the lane (nothing is published unsigned), and `keys/sign-release.sh` makes and verifies
   the signature. The lane also refuses an agent whose `--version` does not report the fingerprint of
   `keys/hsm-release-1.pub.pem`: an agent built with another key must not leave as a release.
+  This directory holds the other half. The agent trusts the key `HSM_AGENT_RELEASE_PUBLIC_KEY` names
+  (CMake; the default is `keys/hsm-release-1.pub.pem`, so a configure that lacks the file stops),
+  reports its fingerprint in `--version`, and `--update` installs nothing that is not signed with it
+  (`include/agent/release_signature.hpp`, `update_checks.hpp`). The signature tests take their key
+  from `keys/test/` whatever key the build was given, so they pass in a release lane too. A build
+  that is not a release — `agent-windows-build.yml`, `scripts/local-docker-build.ps1 -IncludeAgent` —
+  passes the test key `keys/test/hsm-release-test.pub.pem`: what it builds refuses every binary a
+  release lane signs.
 - **Consume:** `server-build.yml` (both the Windows zip and the Docker image legs) and
   `scripts/local-docker-build.ps1` download the release pinned in
   `src/server/HSMServer/agent-release.txt` and verify its SHA-256. To ship a newer agent to servers,

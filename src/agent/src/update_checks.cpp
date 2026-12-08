@@ -1,4 +1,4 @@
-// HSM Agent — the checks on what --update installs (#2026).
+// HSM Agent — the checks on what --update installs (#2026, #2117).
 //
 // --update (update_command.cpp) downloads the binary the agent's own server offers over a connection
 // whose certificate it verified, unless the administrator accepted otherwise for this one update
@@ -9,7 +9,12 @@
 //      carries the binary itself, which would prove nothing about it.
 //   2. The download is written to hsm-agent.new.exe, held open without sharing, and hashed from the
 //      file. Another hash, and the file is removed: nothing is left to swap in.
-// SHA-256: Windows BCrypt (CNG).
+//   3. The binary carries a release signature made with a key this agent was built with (#2117).
+//      The hash and the manifest both come from the server, so they prove that these are the bytes
+//      the server meant to serve and nothing about who made them; the signature is the one thing
+//      the server cannot make. Without one — none in the manifest, or one of another key — the
+//      staged file is removed the same way.
+// SHA-256: Windows BCrypt (CNG), from `sha256.hpp`. The signature: `release_signature.hpp`.
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -20,17 +25,16 @@
 #endif
 #include <windows.h>
 
+#include "agent/sha256.hpp"
 #include "agent/update_checks.hpp"
 
 #include <array>
-#include <bcrypt.h>
-#include <cstdio>
-#include <sstream>
+#include <cstddef>
 
 namespace
 {
     // Pull a single string field from a flat JSON object. The version manifest is simple:
-    // { "version": "1.2.3", "sha256": "..." }.
+    // { "version": "1.2.3", "sha256": "...", "signature": "..." }.
     bool ExtractJsonString(const std::string& json, const std::string& key, std::string& out)
     {
         // Find "key": then the next quoted string.
@@ -50,57 +54,35 @@ namespace
         return true;
     }
 
-    // The SHA-256 of what is left to read of the open file, as lower-case hex; empty on failure.
-    std::string Sha256OfOpenFile(HANDLE file)
+    // The SHA-256 of what is left to read of the open file, read chunk after chunk. False when the
+    // file cannot be read or hashed.
+    bool Sha256OfOpenFile(HANDLE file, BYTE digest[32])
     {
-        BCRYPT_ALG_HANDLE alg = nullptr;
-        BCRYPT_HASH_HANDLE hash = nullptr;
-        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0)
-            return {};
+        hsm::agent::Sha256 sha256;
+        if (!sha256.Valid())
+            return false;
 
-        std::string result;
-        do
+        std::array<BYTE, 65536> buf = {};
+        bool ok = true;
+        for (;;)
         {
-            DWORD hash_len = 0, cb_data = 0;
-            if (BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_len), sizeof(DWORD), &cb_data, 0) != 0)
-                break;
-
-            if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) != 0)
-                break;
-
-            // Read in chunks and feed to the hash.
-            bool file_ok = true;
-            std::array<BYTE, 65536> buf;
             DWORD read = 0;
-            while (ReadFile(file, buf.data(), static_cast<DWORD>(buf.size()), &read, nullptr) && read > 0)
+            // ReadFile answers true with nothing read at the end of the file, false on an error.
+            if (!ReadFile(file, buf.data(), static_cast<DWORD>(buf.size()), &read, nullptr))
             {
-                if (BCryptHashData(hash, buf.data(), read, 0) != 0)
-                {
-                    file_ok = false;
-                    break;
-                }
+                ok = false;
+                break;
             }
-            if (!file_ok)
+            if (read == 0)
                 break;
-
-            std::vector<BYTE> digest(hash_len);
-            if (BCryptFinishHash(hash, digest.data(), hash_len, 0) != 0)
-                break;
-
-            std::ostringstream ss;
-            for (BYTE b : digest)
+            if (!sha256.Update(buf.data(), read))
             {
-                char hex[3];
-                std::snprintf(hex, sizeof(hex), "%02x", b);
-                ss << hex;
+                ok = false;
+                break;
             }
-            result = ss.str();
-        } while (false);
+        }
 
-        if (hash)
-            BCryptDestroyHash(hash);
-        BCryptCloseAlgorithmProvider(alg, 0);
-        return result;
+        return ok && sha256.Finish(digest);
     }
 } // namespace
 
@@ -108,7 +90,11 @@ namespace hsm::agent
 {
     bool ParseVersionManifest(const std::string& manifest, Offered& offered)
     {
-        // Both there and both said: a SHA-256 that is not in the manifest is not one.
+        // Both there and both said: a SHA-256 that is not in the manifest is not one. The signature
+        // is read when it is there, and left empty when it is not: the refusal is made where it can
+        // be told from a bad one (SignatureIsTrustedBy).
+        offered.signature.clear();
+        ExtractJsonString(manifest, "signature", offered.signature);
         return ExtractJsonString(manifest, "version", offered.version) && ExtractJsonString(manifest, "sha256", offered.sha256) &&
                !offered.version.empty() && !offered.sha256.empty();
     }
@@ -118,8 +104,50 @@ namespace hsm::agent
         return policy == UntrustedCertificate::AsTheConfigSays && config.allow_untrusted_certificate;
     }
 
-    bool StageDownloaded(const std::vector<char>& download, const std::string& expected_sha256, const std::wstring& new_exe,
-                         StagedFile& staged, std::string& error)
+    bool SignatureIsTrustedBy(const std::vector<std::vector<BYTE>>& trusted_keys, const BYTE sha256[32], const std::string& signature,
+                              std::string& why)
+    {
+        // Said apart from a signature that is not valid: the one is a server behind this agent,
+        // the other is bytes nobody released.
+        if (signature.empty())
+        {
+            why = "the server's manifest carries no release signature: this server stages none (no hsm-agent.exe.sig"
+                  " next to its hsm-agent.exe), and this agent installs nothing unsigned (#2117)";
+            return false;
+        }
+
+        std::vector<BYTE> decoded;
+        if (!DecodeBase64(signature, decoded))
+        {
+            why = "the release signature in the server's manifest is not base64";
+            return false;
+        }
+
+        // Trusted when any of the keys made it. One key that cannot be loaded is skipped: another
+        // may sign, and a release is never refused for it alone.
+        bool could_check = false;
+        for (const auto& key : trusted_keys)
+        {
+            const SignatureVerdict verdict = VerifyReleaseSignature(sha256, decoded, key);
+            if (verdict == SignatureVerdict::Trusted)
+                return true;
+            could_check = could_check || verdict == SignatureVerdict::NotTrusted;
+        }
+
+        if (!could_check)
+        {
+            why = "the release key this agent was built with cannot be loaded, so nothing can be checked against it;"
+                  " install this agent again from a release";
+            return false;
+        }
+        why = "the downloaded binary carries no valid release signature: it was not signed with a key this agent trusts,"
+              " so it is not a release, or was changed after its release (#2117)";
+        return false;
+    }
+
+    bool StageDownloadedTrusting(const std::vector<std::vector<BYTE>>& trusted_keys, const std::vector<char>& download,
+                                 const std::string& expected_sha256, const std::string& signature, const std::wstring& new_exe,
+                                 StagedFile& staged, std::string& error)
     {
         // Held open without sharing from here on: see StagedFile.
         staged.handle = CreateFileW(new_exe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -150,15 +178,27 @@ namespace hsm::agent
         if (!SetFilePointerEx(staged.handle, beginning, nullptr, FILE_BEGIN))
             return failed("cannot read hsm-agent.new.exe back to check it");
 
-        const std::string actual_sha256 = Sha256OfOpenFile(staged.handle);
-        if (actual_sha256.empty())
+        std::array<BYTE, 32> digest = {};
+        if (!Sha256OfOpenFile(staged.handle, digest.data()))
             return failed("cannot compute the SHA-256 of the downloaded binary");
 
         // Against the manifest's SHA-256 only (GET /api/agent/version): a hash read off the
         // response that carries the binary would prove nothing about it.
+        const std::string actual_sha256 = HexOfBytes(digest.data(), digest.size());
         if (actual_sha256 != expected_sha256)
             return failed("SHA-256 mismatch: the manifest announces " + expected_sha256 + ", the download is " + actual_sha256);
 
+        // Then who made it (#2117): the hash and the manifest both come from the server.
+        std::string why;
+        if (!SignatureIsTrustedBy(trusted_keys, digest.data(), signature, why))
+            return failed(why);
+
         return true;
+    }
+
+    bool StageDownloaded(const std::vector<char>& download, const std::string& expected_sha256, const std::string& signature,
+                         const std::wstring& new_exe, StagedFile& staged, std::string& error)
+    {
+        return StageDownloadedTrusting(ReleaseKeysDer(), download, expected_sha256, signature, new_exe, staged, error);
     }
 } // namespace hsm::agent

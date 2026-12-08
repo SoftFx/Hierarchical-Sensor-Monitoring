@@ -9,19 +9,22 @@
 //                           nothing (#2026)
 //   --update [--allow-downgrade] [--allow-untrusted]
 //                           install the version the server offers when it is newer (any version
-//                           with the first flag): stops the service, swaps the binary, starts it
-//                           again and waits for the health gate (#2026). The server's certificate
-//                           is verified; the second flag accepts one that is not trusted. Both
-//                           update commands need elevation and an installed service, as --install does
+//                           with the first flag, nothing below 0.6.8): stops the service, swaps the
+//                           binary, starts it again and waits for the health gate (#2026). The
+//                           binary must carry a release signature made with the key this agent was
+//                           built with, whatever the server says (#2117). The server's certificate is
+//                           verified; the second flag accepts one that is not trusted. Both update
+//                           commands need elevation and an installed service, as --install does
 //   --restart-service       detached helper: waits for service to stop, then restarts it (no swap) —
 //                           applies a config change pushed by a server directive (#1198)
 //   --config <path>         override the config.json location (default %ProgramData%\HSM Agent)
+//   --version               print the version and the release key the agent trusts
 //
 // One mode per command: two different mode flags are refused (exit 1). The last one used to win,
 // which let a mistyped --check-update --update update where an inventory was meant (#2033).
 //
-// The single signed binary is identical across every product download; only the bundled config.json
-// differs (epic #1167 signed-exe invariant).
+// The binary is identical across every product download; only the bundled config.json differs (epic
+// #1167 signed-exe invariant). What makes it a release is the signature next to it (#2117).
 
 namespace hsm { namespace agent { const char* BuildTimestamp(); } }
 
@@ -33,7 +36,9 @@ namespace hsm { namespace agent { const char* BuildTimestamp(); } }
 #include "agent/file_logger.hpp"
 #include "agent/logging.hpp"
 #include "agent/paths.hpp"
+#include "agent/release_signature.hpp"
 #include "agent/service_install.hpp"
+#include "agent/version.hpp"
 #include "agent/windows_service.hpp"
 
 #include <atomic>
@@ -79,11 +84,12 @@ namespace
                      "  --uninstall    remove the service (requires elevation)\n"
                      "  --check-update print the installed version and the one the server offers (changes nothing)\n"
                      "  --update       install the version the server offers when it is newer; with\n"
-                     "                 --allow-downgrade also an older one (stops and restarts the service);\n"
-                     "                 the server's certificate is verified unless --allow-untrusted is given\n"
+                     "                 --allow-downgrade also an older one, never one below " << hsm::agent::kOldestInstallableVersion << " (stops and\n"
+                     "                 restarts the service); the server's certificate is verified unless\n"
+                     "                 --allow-untrusted is given, and the binary must carry a release signature\n"
                      "  --restart-service  bounce the service to apply a config change (spawned automatically)\n"
                      "  --config <p>   use config file <p> (default: %ProgramData%\\HSM Agent\\config.json)\n"
-                     "  --version      print version and exit\n";
+                     "  --version      print the version and the release key the agent trusts, and exit\n";
     }
 
     int RunConsole(const std::wstring& config_path)
@@ -181,8 +187,11 @@ int wmain(int argc, wchar_t** argv)
         }
         else if (arg == L"--version" || arg == L"-v")
         {
-            std::cout << "hsm-agent " << HSM_AGENT_VERSION
-                      << " (built " << hsm::agent::BuildTimestamp() << ")\n";
+            // The release key (#2117) is printed for what reads it: a release lane checks that the
+            // agent it built trusts the key that signs the release, an operator tells a machine's
+            // key from the repository's. It is the fingerprint of the key, never the key.
+            std::cout << "hsm-agent " << HSM_AGENT_VERSION << " (built " << hsm::agent::BuildTimestamp() << "; release key "
+                      << hsm::agent::ReleaseKeyFingerprint() << ")\n";
             return 0;
         }
         else if (arg == L"--help" || arg == L"-h" || arg == L"/?")

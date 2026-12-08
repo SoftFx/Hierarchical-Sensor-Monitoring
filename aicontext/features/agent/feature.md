@@ -183,13 +183,14 @@ defaults. Maps onto `CollectorOptions` + runtime group gates:
 - There is no `update` section any more (#2026). A `config.json` written before may still carry one:
   the parser ignores keys it does not know, so the config loads unchanged, and the section
   disappears at the next rewrite of the file. An agent of 0.6.7 or earlier reads the section as
-  its switch of the self-update: gone back to such a version after a rewrite (`--allow-downgrade`,
-  or the install script of an older bundle), it finds none, and its self-update is what it is
+  its switch of the self-update: gone back to such a version after a rewrite (the install script
+  of an older bundle; `--allow-downgrade` reaches no version older than 0.6.8, see "Update"), it
+  finds none, and its self-update is what it is
   without one — on, where the agent has it at all (0.6.7 on a server whose certificate it
   trusts; the rest is under "Update"). The guide says to set the switch off again on a machine
   where it was off.
 
-## Update (#2026)
+## Update (#2026, #2117)
 
 The agent never updates itself. It does not poll the server, reacts to no update directive, and
 cannot be made to replace its own binary from the server: the server serves the binary and nothing
@@ -228,6 +229,36 @@ config that does not say the certificate may be untrusted, the flag has no effec
 says so. `--check-update`
 changes nothing and honours the config setting, as the sensor data does.
 
+**`--update` installs nothing that is not a release (#2117, ADR-0028).** The manifest and the
+SHA-256 come from the server, as the binary does, so a server taken over could serve a program of
+its own with a hash of its own. Every agent release carries a detached signature made with a
+private key that is in no HSM server (`keys/README.md`), and the manifest names it: `signature`,
+the base64 of the release's `hsm-agent.exe.sig`. After the hash, the staged file's SHA-256 is
+checked against that signature with the release key this agent was built with — RSA PKCS#1 v1.5,
+verified by CNG (`BCryptVerifySignature`). The key, a DER SubjectPublicKeyInfo, and the signature
+are decoded from base64 and the key is imported by `release_signature.hpp`; the SHA-256 of the
+file is `Sha256` (`sha256.hpp`), and `SignatureIsTrustedBy` in `update_checks.hpp` decides. No
+signature in the manifest, one that is not base64, one made with another key, one over other
+bytes: refused as a hash mismatch is, with what was wrong said, and the service is not stopped
+for it. `--check-update` says of a manifest without a signature that `--update` would refuse.
+
+The key is in no source file. CMake reads the PEM that `HSM_AGENT_RELEASE_PUBLIC_KEY` names and
+generates `agent/release_key.hpp` from it, as a list of trusted keys (one today; a rotation adds
+one, `keys/README.md`). The default is `keys/hsm-release-1.pub.pem`, the production key, and a
+configure that does not find it stops: only a release is built with it. A build that is not a
+release passes the test key, `keys/test/hsm-release-test.pub.pem`
+(`agent-windows-build.yml`, `scripts/local-docker-build.ps1 -IncludeAgent`, and the commands in
+`src/agent/README.md`); what it builds refuses every binary a release lane signs.
+`hsm-agent.exe --version` ends in `release key <fingerprint>`, the SHA-256 of the key's DER in
+lower-case hex, which is what tells an agent built with another key apart and what the release
+lane compares with the key of the repository.
+
+**Nothing under `kOldestInstallableVersion` is installed, `--allow-downgrade` or not.** The floor
+is 0.6.8, the first version with the check above: an agent that old installs any binary its
+server serves, so one is not sent back to it from a server. `JudgeUpdate` answers `BelowFloor`
+before it looks at the flag: `--check-update` exits 11 and says that `--update` does not install
+it, `--update` exits 1 and names the install script of that release as the way back.
+
 Every request goes over TLS whatever scheme `server.address` names, the retired-port probe as
 well: `HttpGet` has no other transport (`server_http.cpp`), and an `http://` address is sent over
 TLS as the collector sends it. The requests go to `server.port` as the collector's data does too: a
@@ -256,7 +287,7 @@ names another server, or another key, updates from that server what the service 
 - **`--update`** is synchronous: the process itself stops the service, swaps the file, starts the
   service, waits for the health gate, prints the result and returns. The commands are
   `update_command.cpp`; what the download is checked against — the manifest, the certificate policy,
-  the staged file's SHA-256 — is `update_checks.hpp`, a library of its own so that the tests drive
+  the staged file's SHA-256 and its release signature — is `update_checks.hpp`, a library of its own so that the tests drive
   the checks; what follows — the stop, the swap, the gate, the rollback — is `ApplyStagedUpdate` in
   `apply_update.cpp`, a library of its own that reaches the service only through the `ServiceControl`
   seam (#1812), so the tests run it against a scripted service.
@@ -288,6 +319,7 @@ names another server, or another key, updates from that server what the service 
      registration's size before reading it (a call with no buffer fails with
      `ERROR_INSUFFICIENT_BUFFER` by design) and asks again for a buffer that turned out too short.
   2. Download `GET /api/agent/exe` with the `Key` header, verify the SHA-256 against the manifest's,
+     then the release signature over that SHA-256, and
      stage the file as `hsm-agent.new.exe`, next to the installed exe (`UpdateFiles`). A mismatch
      installs nothing: the staged file is removed (`StageDownloaded`).
      The staged file is held open, without sharing, until the service is stopped (`StagedFile`): a
@@ -340,7 +372,8 @@ binary is removed with the rollback (it does not run then); one that cannot be r
 at the next start of the service.
 
 The server's version equal to the installed one is "already up to date": nothing is changed. An
-older one without `--allow-downgrade` is refused: nothing is changed. A failure before the swap
+older one without `--allow-downgrade` is refused: nothing is changed. One under the floor is refused
+with it, exit 1. A failure before the swap
 leaves the agent as it was: the staged file is removed, and a service that was running before the
 command is started again.
 
@@ -348,7 +381,7 @@ command is started again.
 |---|---|---|
 | 0 | up to date | updated, or already up to date |
 | 10 | the server offers a newer version | — |
-| 11 | the server offers an older version | the server offers an older version: `--allow-downgrade` is needed |
+| 11 | the server offers an older version, one under the floor included | the server offers an older version: `--allow-downgrade` is needed (one under the floor is 1) |
 | 1 | error | error, the agent is not touched — or not as it was, and the message says what is left: the previous binary could not be put back, the new version would not stop for the rollback, or the previous one would not start again |
 | 2 | — | the new version did not pass the health gate, was rolled back, and the previous version runs again (when it ran before) |
 
@@ -374,7 +407,7 @@ start, or before the next swap.
 
 **The release channel is unchanged.** The agent ships as a GitHub Release: push an `agent-v<version>`
 tag matching `project(HsmAgent VERSION …)` and `agent-release.yml` builds, smokes, and publishes
-`hsm-agent.exe` + its SHA-256 (#1298). Servers pin that release in `agent-release.txt` and stage it
+`hsm-agent.exe` + its SHA-256 + its release signature (#1298, #2117). Servers pin that release in `agent-release.txt` and stage it
 into `wwwroot/agent/` (`server/agent-download/feature.md`); `GET /api/agent/version` and
 `GET /api/agent/exe` serve it. What `--update` installs is what the server's pin names.
 
@@ -616,6 +649,31 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   hash is refused with both hashes said and nothing left staged or held; an empty download and a
   file that cannot be written are refused). With the hash comparison removed, the policy inverted
   and the manifest's SHA-256 made optional, each fails.
+- Windows-only tests of the release signature (#2117), driven as they are:
+  `agent_update_nothing_below_the_first_version_that_checks` (the floor is 0.6.8; 0.6.7, 0.6.0,
+  0.5.99 and 0.0.1 are under it with and without `--allow-downgrade`, the floor itself is
+  installed, and a version equal to the installed one is up to date wherever it lies);
+  `agent_update_manifest_carries_the_signature` (the manifest's `signature` is read wherever in the
+  text it lies, and is optional: a manifest without it, with an empty one or with one that is not
+  a string is a manifest with no signature); `agent_update_base64_is_decoded_strictly`
+  (`DecodeBase64` decodes the padded and the unpadded form, skips whitespace, and refuses what is
+  not base64 — nothing, whitespace alone, a character outside the alphabet, something after the
+  padding, padding cut short, nothing but padding);
+  `agent_update_signature_of_a_trusted_key_is_trusted` and
+  `agent_update_signature_of_another_key_or_other_bytes_is_refused` (`VerifyReleaseSignature` and
+  `SignatureIsTrustedBy` on a signature of the SHA-256 of `abc` made by openssl with the test key:
+  trusted through the manifest's base64, from the first key of the list and from one behind
+  another; refused with another key, over other bytes, with a bit changed, shortened, lengthened,
+  or a file of 1025 bytes in its place, and with text that is not base64; a key that is no DER and
+  an empty list are `CannotCheck`, which the commands refuse as "cannot be loaded");
+  `agent_update_staged_binary_is_installed_only_with_a_release_signature` (`StageDownloadedTrusting`:
+  a signature of a trusted key stages the file; without a signature, with a changed one, one of
+  another key, or text that is not a signature the download is refused, said why, and nothing is
+  left staged or held); `agent_release_key_is_the_one_the_build_was_given` (the agent carries
+  exactly the key `HSM_AGENT_RELEASE_PUBLIC_KEY` named, its fingerprint is the SHA-256 of that
+  DER, and the key loads in CNG — built with the test key, its signature is trusted the whole way
+  from the PEM through CMake). The signature tests take their key from `keys/test/`, so they pass
+  in a release lane, which is built with the production key, as well.
 - Windows-only test of reading a service's registration from the real SCM, the one call of the
   update that looks at a real service (#2026, #2033): `agent_update_reads_a_real_service_registration`.
   It reads the `EventLog` service's (`ERROR_SUCCESS`, a binary, a start type) and sees it through
@@ -669,20 +727,30 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   that no other agent uses) offering a newer version. The seam tests decide; this runs the real SCM:
   `ScmServiceControl`, the stop, the gate and the rollback against a real `HSMAgent` service. The
   server answers `GET /api/agent/version` and `GET /api/agent/exe` from `wwwroot/agent/hsm-agent.exe`
-  and `version.txt`, read at every request, so staging is replacing two files.
-  - `-Scenario Update -NewExe <the staged file>`: exit 0, the installed binary byte-identical to the
+  and `version.txt`, read at every request, so staging is replacing files, not restarting anything.
+  Every file staged there as `hsm-agent.exe` needs its `hsm-agent.exe.sig` beside it, signed with
+  the key the installed agent trusts (#2117 — the test key of a build from source; the script's help
+  names the command that signs).
+  - `-Scenario Update -NewExe <the staged file> -SignatureFile <its .sig>`: exit 0, the command's
+    log says the release signature was verified, the installed binary byte-identical to the
     staged one (SHA-256), the service as it was before — running, or stopped again after the gate.
-    `hsm-agent.old.exe` stays until the next start of the service. In either scenario nothing in
+    `hsm-agent.old.exe` stays until the next start of the service. In every scenario nothing in
     the command's output says that it could not wait for the service's process to exit: on a
     machine whose administrator is granted neither right to the service's process nor
     `SeDebugPrivilege`, that line is what to look for.
-  - `-Scenario Rollback`: the server stages a program that is no service (`whoami.exe` will do) as a
-    newer version. Exit 2, the previous binary back by its SHA-256, the failed one gone, and the
-    service as it was before.
+  - `-Scenario Rollback`: the server stages a program that is no service (`whoami.exe` will do),
+    signed the same way, as a newer version. Exit 2, the previous binary back by its SHA-256, the
+    failed one gone, and the service as it was before.
+  - `-Scenario Unsigned`: as Update, with no `hsm-agent.exe.sig` on the server. Exit 1, what it says
+    names the release signature and says that nothing is changed, the installed binary and its
+    version are the ones from before, the service is as it was before — and, when it ran, still as
+    the process from before, a refused download being refused before the stop —
+    `hsm-agent.new.exe` is not left behind, and `hsm-agent.old.exe` is as it was before.
   Each run first sees that a copy of the exe is refused and that `--check-update` answers 10, then
-  reports, never repairs. Not covered by either: `ScmServiceControl` itself (the wait for the process
-  to exit, the end of a process hung in `START_PENDING`), the outcomes that end in exit 1 after the
-  swap against a real service, and the two refusals before the download (a service registered with
+  reports, never repairs. Not covered by any scenario: `ScmServiceControl` itself (the wait for the
+  process to exit, the end of a process hung in `START_PENDING`), the outcomes that end in exit 1
+  after the swap against a real service, and the two refusals before the download (a service
+  registered with
   another binary, a disabled service). Open, for a run to show: after a rollback on a service that
   was stopped before, the refused version died, and the SCM's recovery action (restart a minute after
   a failure) may start the service again.

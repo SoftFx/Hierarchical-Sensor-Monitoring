@@ -14,27 +14,39 @@ with, wherever the agent is installed. Agents older than 0.6.8 have no --update:
 under test first.
 
 The server: a test server, one that no other agent uses (agents up to 0.6.6 update themselves from
-their server). GET /api/agent/version and GET /api/agent/exe answer from two files of its
+their server). GET /api/agent/version and GET /api/agent/exe answer from files of its
 wwwroot/agent/, read at every request, so changing them needs no restart:
-  hsm-agent.exe  what --update installs
-  version.txt    the version it is announced as (x.y.z), one line
-  Update:    the build under test as hsm-agent.exe, and a version.txt newer than the installed
-             agent's version. It need not be the binary's own: with 99.0.0 the scenario can be run
-             again, e.g. with the service stopped.
-  Rollback:  any program that is no service, e.g. whoami.exe from System32, as hsm-agent.exe, and a
-             version.txt newer still. The service starts and stops at once: the health gate sees it
-             and --update puts the previous binary back and starts it.
+  hsm-agent.exe      what --update installs
+  hsm-agent.exe.sig  its release signature (#2117): --update installs nothing without one made with
+                     the key the installed agent trusts, which its --version names. The server names
+                     it in GET /api/agent/version.
+  version.txt        the version it is announced as (x.y.z), one line
+A build from source trusts the test key. To sign a file with it, from the root of a copy of the
+repository (it makes <file>.sig):
+  bash keys/sign-release.sh -k keys/test/hsm-release-test.pem <file> keys/test/hsm-release-test.pub.pem
 
-The service may be running or stopped before either scenario: it must be the same afterwards.
+  Update:    the build under test as hsm-agent.exe, with its .sig, and a version.txt newer than the
+             installed agent's version. It need not be the binary's own: with 99.0.0 the scenario can
+             be run again, e.g. with the service stopped.
+  Rollback:  any program that is no service, e.g. whoami.exe from System32, as hsm-agent.exe, signed
+             the same way, and a version.txt newer still. The service starts and stops at once: the
+             health gate sees it and --update puts the previous binary back and starts it.
+  Unsigned:  as Update, but with no hsm-agent.exe.sig on the server. --update refuses: exit 1, and
+             the service is not even stopped for it.
+
+The service may be running or stopped before any scenario: it must be the same afterwards.
 
 .EXAMPLE
-.\agent-update-smoke.ps1 -Scenario Update -NewExe C:\stage\hsm-agent.exe
+.\agent-update-smoke.ps1 -Scenario Update -NewExe C:\stage\hsm-agent.exe -SignatureFile C:\stage\hsm-agent.exe.sig
 
 .EXAMPLE
 .\agent-update-smoke.ps1 -Scenario Rollback
 
 .EXAMPLE
-Stop-Service HSMAgent; .\agent-update-smoke.ps1 -Scenario Update -NewExe C:\stage\hsm-agent.exe
+.\agent-update-smoke.ps1 -Scenario Unsigned -NewExe C:\stage\hsm-agent.exe
+
+.EXAMPLE
+Stop-Service HSMAgent; .\agent-update-smoke.ps1 -Scenario Update -NewExe C:\stage\hsm-agent.exe -SignatureFile C:\stage\hsm-agent.exe.sig
 
 .NOTES
 The script changes nothing itself but through hsm-agent.exe --update. A check that fails is reported,
@@ -44,12 +56,17 @@ Application Event Log (source HSMAgent).
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Update', 'Rollback')]
+    [ValidateSet('Update', 'Rollback', 'Unsigned')]
     [string] $Scenario,
 
     # The file staged on the server as wwwroot/agent/hsm-agent.exe. Given, the installed binary must
     # be byte-identical to it after the Update scenario.
     [string] $NewExe,
+
+    # The release signature of -NewExe (#2117), staged on the server as wwwroot/agent/hsm-agent.exe.sig
+    # beside it: what the Update and the Rollback scenario need. It is checked to be a file that is not
+    # empty; --update verifies it. The Unsigned scenario stages none, so it takes no -SignatureFile.
+    [string] $SignatureFile,
 
     # Pass --allow-untrusted: the server's certificate is not trusted, and the config allows that.
     [switch] $AllowUntrusted,
@@ -136,6 +153,25 @@ if ($versionBefore -notmatch '(\d+\.\d+\.\d+)' -or [version] $Matches[1] -lt [ve
     Stop-Script "The installed agent is ${versionBefore}: agents older than 0.6.8 have no --update. Install the build under test with its install-hsmagent-service.cmd first."
 }
 
+if ($SignatureFile) {
+    if (-not (Test-Path -LiteralPath $SignatureFile -PathType Leaf)) {
+        Stop-Script "-SignatureFile: $SignatureFile is not a file."
+    }
+    if ((Get-Item -LiteralPath $SignatureFile).Length -eq 0) {
+        Stop-Script "-SignatureFile: $SignatureFile is empty."
+    }
+    if ($Scenario -eq 'Unsigned') {
+        Stop-Script "The $Scenario scenario stages no signature the installed agent trusts: do not give -SignatureFile."
+    }
+} elseif ($Scenario -ne 'Unsigned') {
+    # Said here, where it can still be set right, and not by a failed check after the command ran.
+    Write-Warning "No -SignatureFile: the $Scenario scenario installs only through a release signature. The server's wwwroot/agent/ must carry hsm-agent.exe.sig next to its hsm-agent.exe, made with the key the installed agent trusts, or --update refuses with exit 1."
+}
+
+# A refused download leaves no file to look at, so what was there before is known: hsm-agent.old.exe
+# may be one an earlier Update scenario left (it stays until the next start of the service).
+$oldBefore = Test-Path -LiteralPath $previousExe
+
 if ($NewExe) {
     if (-not (Test-Path -LiteralPath $NewExe -PathType Leaf)) {
         Stop-Script "-NewExe: $NewExe is not a file."
@@ -150,6 +186,11 @@ Write-Host "             $versionBefore, SHA-256 $hashBefore"
 if ($NewExe) {
     Write-Host "  staged:    $NewExe"
     Write-Host "             $versionStaged, SHA-256 $hashStaged"
+    if ($SignatureFile) {
+        Write-Host "             signed by $SignatureFile, staged on the server as hsm-agent.exe.sig"
+    } elseif ($Scenario -eq 'Unsigned') {
+        Write-Host "             with no hsm-agent.exe.sig on the server"
+    }
 }
 
 $common = @()
@@ -202,8 +243,17 @@ Write-Host "exit code $($run.ExitCode), $([int] $clock.Elapsed.TotalSeconds) s"
 
 Write-Host "`nWhat is left"
 
-$exitExpected = if ($Scenario -eq 'Update') { 0 } else { 2 }
+$exitExpected = if ($Scenario -eq 'Update') { 0 } elseif ($Scenario -eq 'Rollback') { 2 } else { 1 }
 Confirm-That "the exit code is $exitExpected" ($run.ExitCode -eq $exitExpected) "it is $($run.ExitCode)"
+
+if ($Scenario -eq 'Update') {
+    Confirm-That 'the log says the release signature was verified, with the key of the installed agent' `
+        ($run.Output -match 'release signature verified \(key [0-9a-f]{64}\)') "it does not: $($run.Output)"
+}
+if ($Scenario -eq 'Unsigned') {
+    Confirm-That 'what it says is the release signature, and that nothing is changed' `
+        ($run.Output -match 'release signature' -and $run.Output -match 'nothing is changed') "it says: $($run.Output)"
+}
 
 # The service runs as SYSTEM and the command as the administrator who ran this script. A process
 # it could not open to wait for its exit is said in its output; a start that finds that process
@@ -239,18 +289,28 @@ while ($stateBefore -eq 'Running' -and $service.Status -ne 'Running' -and (Get-D
     $service.Refresh()
 }
 Confirm-That "the service is $stateBefore, as before" ($service.Status.ToString() -eq $stateBefore) "it is $($service.Status)"
+if ($Scenario -eq 'Unsigned' -and $stateBefore -eq 'Running') {
+    # A refused download is refused before the stop: the process of the service is the one from before.
+    $processAfter = (Get-CimInstance Win32_Service -Filter "Name='$serviceName'").ProcessId
+    Confirm-That "the service still runs as the process from before ($($registration.ProcessId)): it was not stopped" `
+        ($processAfter -eq $registration.ProcessId -and $processAfter -ne 0) "it runs as $processAfter now"
+}
 
 if ($Scenario -eq 'Update') {
     Confirm-That 'hsm-agent.new.exe is gone' (-not (Test-Path -LiteralPath $stagedExe)) 'it is still there'
     if (Test-Path -LiteralPath $previousExe) {
         Write-Host "  note  hsm-agent.old.exe stays until the next start of the service: the --update process still runs under it when the new version starts" -ForegroundColor DarkGray
     }
-} else {
+} elseif ($Scenario -eq 'Rollback') {
     Confirm-That 'hsm-agent.old.exe is gone: it was put back as hsm-agent.exe' (-not (Test-Path -LiteralPath $previousExe)) 'it is still there'
     Confirm-That 'hsm-agent.new.exe (the refused binary) is gone: it was removed with the rollback' (-not (Test-Path -LiteralPath $stagedExe)) 'it is still there'
     if ($stateBefore -eq 'Stopped') {
         Write-Host "  note  look at the service again a minute later (sc query $serviceName): the refused version died, and the SCM's recovery may restart the service then (sc qfailure $serviceName lists its actions)" -ForegroundColor DarkGray
     }
+} else {
+    $oldNow = Test-Path -LiteralPath $previousExe
+    Confirm-That 'hsm-agent.old.exe is as it was before: nothing was swapped' ($oldNow -eq $oldBefore) $(if ($oldBefore) { 'it is gone now' } else { 'it is there now' })
+    Confirm-That 'hsm-agent.new.exe is gone: the refused download is not left behind' (-not (Test-Path -LiteralPath $stagedExe)) 'it is still there'
 }
 
 Write-Host ""
