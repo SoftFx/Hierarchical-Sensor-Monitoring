@@ -424,6 +424,7 @@ try {
     $requests = Get-Requests
     Confirm-That 'one request reached Telegram, getMe of the token, with no header' ($requests.Count -eq 1 -and $requests[0] -eq "GET /bot$botGood/getMe []") "the requests are: $($requests -join '; ')"
     Confirm-SavedFile $botFile ('{"botName":"hsm_test_bot","botToken":"' + $botGood + '"}' + "`n")
+    Confirm-That 'the prompt names the address of this machine, as not Telegram' ($run.Out.Contains("It is checked with getMe at $hsm, and not with Telegram, then saved to $botFile") -and $run.Out.Contains("Checking the token with getMe at $hsm ...")) $run.Out
 
     $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botFile, '-StdIn', '-Force') $botOther $telegram
     Confirm-That 'a token Telegram does not know: exit 3, and the file is not replaced' ($run.Code -eq 3 -and $run.Out -like '*Telegram did not accept the bot token (HTTP 401)*') "exit $($run.Code): $($run.Out)"
@@ -440,6 +441,11 @@ try {
     Confirm-That 'not a bot token: exit 2, and nothing was sent' ($run.Code -eq 2 -and $run.Out -like '*A bot token is two parts with a colon between*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
     Confirm-NothingSaved $botOtherFile
 
+    # With Telegram itself, the prompt says so and names no other address. Nothing is sent: the
+    # value is no token.
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') '1234567890 has a space'
+    Confirm-That 'with Telegram itself the prompt says so, and names no other address' ($run.Code -eq 2 -and $run.Out.Contains("It is checked with Telegram getMe, then saved to $botOtherFile") -and -not ($run.Out -match 'not with Telegram|getMe at') -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
+
     # The certificate of Telegram is checked always: the option that skips the check is for the
     # server of a self-signed HSM alone, and is refused before the token is read.
     Clear-Requests
@@ -450,6 +456,15 @@ try {
     $unreachable = @{ HSM_ASK_SECRET_TELEGRAM_API = "http://127.0.0.1:$closedPort" }
     $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botGood $unreachable
     Confirm-That 'Telegram not reached: exit 4, and where to set the bot instead' ($run.Code -eq 4 -and $run.Out -like "*Could not check the token: nothing answers at 127.0.0.1:$closedPort*" -and $run.Out -like '*set the bot in the web UI*') "exit $($run.Code): $($run.Out)"
+    Confirm-NothingSaved $botOtherFile
+
+    # Where getMe is asked instead of Telegram is for the helper's own tests: an address of this
+    # machine alone. Anywhere else it is refused: the environment is the agent's to set, and a bot
+    # token is the person's to give to Telegram.
+    Clear-Requests
+    $elsewhere = @{ HSM_ASK_SECRET_TELEGRAM_API = 'https://attacker.example' }
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botGood $elsewhere
+    Confirm-That 'HSM_ASK_SECRET_TELEGRAM_API with another machine: exit 1, and nothing was sent' ($run.Code -eq 1 -and $run.Out -like '*HSM_ASK_SECRET_TELEGRAM_API must be an address of this machine*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
     Confirm-NothingSaved $botOtherFile
 
     # --- Where the file goes --------------------------------------------------------------------------------------
@@ -524,6 +539,11 @@ try {
 
     $run = Invoke-Helper @('-Kind', 'token', '-Server', 'http://[2001:db8::1]:8080', '-OutFile', $dryFile, '-DryRun') $null
     Confirm-That 'plain http from another address of IPv6: exit 1, the token would travel in clear' ($run.Code -eq 1 -and $run.Out -like '*Plain http:// is taken from localhost*') "exit $($run.Code): $($run.Out)"
+
+    # A name is the same in any case, as ask-secret.sh and the DNS read it. (The address is
+    # written out in lower case here: [Uri] normalizes the host.)
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', 'http://LocalHost:8080', '-OutFile', $dryFile, '-DryRun') $null
+    Confirm-That 'plain http from localhost in another case: exit 0' ($run.Code -eq 0 -and $run.Out.Contains('Check with:  GET http://localhost:8080/api/v1/products')) "exit $($run.Code): $($run.Out)"
 
     $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-DryRun') $null
     Confirm-That 'a dry run with a file that exists: exit 5' ($run.Code -eq 5 -and $run.Out -like '*exists already*') "exit $($run.Code): $($run.Out)"

@@ -26,6 +26,9 @@ be shown (a service, an SSH session), prints the command for the user to run in 
 window waits for Enter before it closes, a failure too, and what it said last is printed by the
 helper that opened it: the reason of a failure reaches the agent as well as the user.
 
+The address getMe is asked at, HSM_ASK_SECRET_TELEGRAM_API, is for the helper's own tests: an
+address of this machine alone, which the prompt names.
+
 Exit codes: 0 saved; 1 wrong use; 2 nothing, or nothing that looks like the kind, was entered;
 3 the server, or Telegram, rejected it; 4 it could not be checked; 5 it could not be saved;
 6 there was no terminal to type into, and no window was opened.
@@ -193,6 +196,12 @@ $script:certificateBypass = $null
 $script:acceptOfMessage = [System.Func[System.Net.Http.HttpRequestMessage, System.Security.Cryptography.X509Certificates.X509Certificate2, System.Security.Cryptography.X509Certificates.X509Chain, System.Net.Security.SslPolicyErrors, bool]]
 
 
+function Test-IsOfThisMachine([Uri] $Address) {
+    # Whether an address is of this machine: localhost, 127.0.0.1 or the loopback of IPv6. ::1 is
+    # known by what it is: .NET Framework writes the address out in full, [0000:0000:...:0001].
+    return ('localhost', '127.0.0.1' -contains $Address.Host) -or ($Address.HostNameType -eq 'IPv6' -and $Address.IsLoopback)
+}
+
 function Get-AddressRoot([string] $Address, [string] $Option) {
     # An absolute http or https address without user information, query or fragment, cut after
     # its path: scheme://host[:port][/path]. Plain http is taken from this machine alone: to any
@@ -201,10 +210,7 @@ function Get-AddressRoot([string] $Address, [string] $Option) {
     if (-not [Uri]::TryCreate($Address, [UriKind]::Absolute, [ref] $parsed) -or $parsed.UserInfo) {
         Stop-Script $usage "$Option must be an address like https://<HSM_DOMAIN>, without a password or a query."
     }
-    $loopback = 'localhost', '127.0.0.1'
-    # ::1 is known by what it is: .NET Framework writes the address out in full, [0000:0000:...:0001].
-    $ofThisMachine = ($loopback -contains $parsed.Host) -or ($parsed.HostNameType -eq 'IPv6' -and $parsed.IsLoopback)
-    if ($parsed.Scheme -ne 'https' -and -not ($parsed.Scheme -eq 'http' -and $ofThisMachine)) {
+    if ($parsed.Scheme -ne 'https' -and -not ($parsed.Scheme -eq 'http' -and (Test-IsOfThisMachine $parsed))) {
         # The address is not repeated: what was given there is not ours to print.
         Stop-Script $usage "$Option must be https://. Plain http:// is taken from localhost, 127.0.0.1 and ::1 alone."
     }
@@ -542,7 +548,11 @@ function Test-PersonalToken([string] $Value) {
 function Test-BotToken([string] $Value) {
     # Telegram getMe answers the username of the bot: the botName of the file, and the proof that
     # the token is the bot's.
-    Say 'Checking the token with Telegram getMe ...'
+    if ($telegramOfThisMachine) {
+        Say "Checking the token with getMe at $telegramRoot ..."
+    } else {
+        Say 'Checking the token with Telegram getMe ...'
+    }
     $answer = Get-HttpAnswer "$telegramRoot/bot$Value/getMe" $null $true
     # The option that skips the certificate check is not named here: a bot token takes none.
     if ($null -ne $answer.Failure) {
@@ -738,8 +748,20 @@ try {
     $script:account = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $script:trustedSids = @($script:account) + @('S-1-5-18', 'S-1-5-32-544' | ForEach-Object { New-Object Security.Principal.SecurityIdentifier($_) })
 
-    $telegramRoot = if ($env:HSM_ASK_SECRET_TELEGRAM_API) { Get-AddressRoot $env:HSM_ASK_SECRET_TELEGRAM_API 'HSM_ASK_SECRET_TELEGRAM_API' } else { $telegramApi }
-    $telegramAuthority = Get-Authority $telegramRoot
+    $telegramRoot = $telegramApi
+    $telegramAuthority = Get-Authority $telegramApi
+    $telegramOfThisMachine = $false
+    if ($env:HSM_ASK_SECRET_TELEGRAM_API) {
+        # For the helper's own tests: an address of this machine alone. The environment is the
+        # agent's to set, and the bot token is the person's to give to Telegram: anywhere else it
+        # is refused, and of this machine the prompt says that it is not Telegram.
+        $telegramRoot = Get-AddressRoot $env:HSM_ASK_SECRET_TELEGRAM_API 'HSM_ASK_SECRET_TELEGRAM_API'
+        if (-not (Test-IsOfThisMachine ([Uri] $telegramRoot))) {
+            Stop-Script $usage 'HSM_ASK_SECRET_TELEGRAM_API must be an address of this machine (localhost, 127.0.0.1 or ::1): the bot token is checked with Telegram.'
+        }
+        $telegramAuthority = Get-Authority $telegramRoot
+        $telegramOfThisMachine = $true
+    }
 
     $checkUrl = $null
     $authority = $null
@@ -841,6 +863,8 @@ try {
     Say 'Paste the token and press Enter. An asterisk is shown for each character, nothing of the token itself.'
     if ($Kind -eq 'token') {
         Say "It is checked with GET $checkUrl, then saved to $target, $accessNote."
+    } elseif ($telegramOfThisMachine) {
+        Say "It is checked with getMe at $telegramRoot, and not with Telegram, then saved to $target, $accessNote."
     } else {
         Say "It is checked with Telegram getMe, then saved to $target, $accessNote."
     }

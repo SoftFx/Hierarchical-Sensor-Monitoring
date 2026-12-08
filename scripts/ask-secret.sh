@@ -35,6 +35,9 @@
 # The value is typed into a terminal, hidden. The shell an agent runs commands in takes no typing:
 # there the helper prints the command for the user to run in a terminal.
 #
+# The address Telegram is asked at instead of its own, HSM_ASK_SECRET_TELEGRAM_API, is for the
+# helper's own tests: an address of this machine alone, which the prompt names.
+#
 # Exit codes: 0 saved; 1 wrong use; 2 nothing, or nothing that looks like the kind, was entered;
 # 3 the server, or Telegram, rejected it; 4 it could not be checked; 5 it could not be saved;
 # 6 there was no terminal to type into.
@@ -120,6 +123,17 @@ else
   [ "$skip_certificate_check" -eq 0 ] || fail $exit_usage 'Kind bot-token takes no --skip-certificate-check: the certificate of Telegram is checked always.'
 fi
 
+# Whether an authority ($1 = host[:port]) is this machine: localhost, 127.0.0.1 or ::1. A name
+# is the same in any case, as the DNS and ask-secret.ps1 read it.
+of_this_machine() {
+  local name
+  name="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+  case "$name" in
+    localhost|localhost:*|127.0.0.1|127.0.0.1:*|'[::1]'|'[::1]':*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # An absolute http or https address without user information, query or fragment, cut after its
 # path: scheme://host[:port][/path]. Plain http is taken from this machine alone: to any other
 # address the token would travel in clear. Sets address_root (the address) and authority (its
@@ -145,11 +159,8 @@ address_root() {
   path="${rest#"$authority"}"
   [ -n "$path" ] || path='/'
   [ -n "$authority" ] || fail $exit_usage "$2 must be an address like https://<HSM_DOMAIN>, without a password or a query."
-  if [ "$scheme" = http ]; then
-    case "$authority" in
-      localhost|localhost:*|127.0.0.1|127.0.0.1:*|'[::1]'|'[::1]':*) ;;
-      *) fail $exit_usage "$2 must be https://. Plain http:// is taken from localhost, 127.0.0.1 and ::1 alone." ;;
-    esac
+  if [ "$scheme" = http ] && ! of_this_machine "$authority"; then
+    fail $exit_usage "$2 must be https://. Plain http:// is taken from localhost, 127.0.0.1 and ::1 alone."
   fi
   address_root="${scheme}://${authority}${path%/}"
 }
@@ -159,10 +170,19 @@ if [ "$kind" = token ]; then
   server_root="$address_root"
   server_authority="$authority"
 fi
-telegram_root="${HSM_ASK_SECRET_TELEGRAM_API:-$telegram_api_default}"
-address_root "$telegram_root" HSM_ASK_SECRET_TELEGRAM_API
-telegram_root="$address_root"
-telegram_authority="$authority"
+telegram_root="$telegram_api_default"
+telegram_authority="${telegram_api_default#*://}"
+telegram_of_this_machine=0
+if [ -n "${HSM_ASK_SECRET_TELEGRAM_API-}" ]; then
+  # Where getMe is asked instead of Telegram: for the helper's own tests, an address of this
+  # machine alone. The environment is the agent's to set, and the bot token is the person's to
+  # give to Telegram: anywhere else it is refused, and of this machine the prompt says so.
+  address_root "$HSM_ASK_SECRET_TELEGRAM_API" HSM_ASK_SECRET_TELEGRAM_API
+  of_this_machine "$authority" || fail $exit_usage 'HSM_ASK_SECRET_TELEGRAM_API must be an address of this machine (localhost, 127.0.0.1 or ::1): the bot token is checked with Telegram.'
+  telegram_root="$address_root"
+  telegram_authority="$authority"
+  telegram_of_this_machine=1
+fi
 
 kind_name='personal token'
 default_file='hsm-auth.header'
@@ -282,7 +302,11 @@ else
   echo 'Telegram bot token'
   echo 'Where to get it: in Telegram, the chat with @BotFather: /mybots, the bot, API Token (/newbot makes a bot).'
   echo 'Paste the token and press Enter. Nothing is shown while you paste.'
-  echo "It is checked with Telegram getMe, then saved to $target, $access_note."
+  if [ "$telegram_of_this_machine" -eq 1 ]; then
+    echo "It is checked with getMe at $telegram_root, and not with Telegram, then saved to $target, $access_note."
+  else
+    echo "It is checked with Telegram getMe, then saved to $target, $access_note."
+  fi
 fi
 
 # The value, hidden: nothing of what is typed or pasted is shown. Sets value.
@@ -400,7 +424,11 @@ check_personal_token() {
 # token is the bot's. Sets username; sets problem and code when the token is not accepted.
 check_bot_token() {
   local ok
-  echo 'Checking the token with Telegram getMe ...'
+  if [ "$telegram_of_this_machine" -eq 1 ]; then
+    echo "Checking the token with getMe at $telegram_root ..."
+  else
+    echo 'Checking the token with Telegram getMe ...'
+  fi
   curl_get < <(printf 'url = "%s/bot%s/getMe"\n' "$telegram_root" "$value")
   problem=''
   code=$exit_not_checked

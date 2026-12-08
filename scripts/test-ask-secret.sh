@@ -284,6 +284,10 @@ confirm_that 'plain http from another address of IPv6: exit 1, the token would t
 run_without_input token --server 'http://[::1]:8080' --out-file "$file" --dry-run
 confirm_that 'plain http from ::1: exit 0, taken as 127.0.0.1 is' "$([ "$code" -eq 0 ] && has_all "$out" 'Check with:  GET http://[::1]:8080/api/v1/products' && echo "$yes" || echo "$no")" "exit $code: $out"
 
+# A name is the same in any case, as ask-secret.ps1 and the DNS read it.
+run_without_input token --server 'http://LocalHost:8080' --out-file "$file" --dry-run
+confirm_that 'plain http from localhost in another case: exit 0' "$([ "$code" -eq 0 ] && has_all "$out" 'Check with:  GET http://LocalHost:8080/api/v1/products' && echo "$yes" || echo "$no")" "exit $code: $out"
+
 run_without_input token --server 'https://user:pw@hsm.example.com' --dry-run
 confirm_that 'a password in the address: exit 1, and the password is not repeated' "$([ "$code" -eq 1 ] && has_all "$out" 'without a password' && lacks_all "$out" 'user:pw' && echo "$yes" || echo "$no")" "exit $code: $out"
 
@@ -384,6 +388,7 @@ confirm_that 'a bot token Telegram knows: exit 0' "$([ "$code" -eq 0 ] && echo "
 confirm_that 'it names the bot getMe answered' "$(has_all "$out" 'the bot is @hsm_test_bot' "Saved $bot_file: bot @hsm_test_bot, token of 46 characters" && echo "$yes" || echo "$no")" "$out"
 confirm_that 'one request reached Telegram, getMe of the token, with no header' "$([ "$(requests)" = "GET /bot$bot_good/getMe []" ] && echo "$yes" || echo "$no")" "the requests are: $(requests)"
 confirm_saved_file "$bot_file" "{\"botName\":\"hsm_test_bot\",\"botToken\":\"$bot_good\"}"
+confirm_that 'the prompt names the address of this machine, as not Telegram' "$(has_all "$out" "It is checked with getMe at $hsm, and not with Telegram, then saved to $bot_file" "Checking the token with getMe at $hsm ..." && echo "$yes" || echo "$no")" "$out"
 
 run_with_secret "$bot_other" bot-token --out-file "$bot_file" --stdin --force
 confirm_that 'a token Telegram does not know: exit 3, and the file is not replaced' "$([ "$code" -eq 3 ] && has_all "$out" 'Telegram did not accept the bot token (HTTP 401)' && echo "$yes" || echo "$no")" "exit $code: $out"
@@ -404,6 +409,11 @@ run_with_secret '1234567890 has a space' bot-token --out-file "$bot_other_file" 
 confirm_that 'not a bot token: exit 2, and nothing was sent' "$([ "$code" -eq 2 ] && has_all "$out" 'A bot token is two parts with a colon between' && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
 confirm_nothing_saved "$bot_other_file"
 
+# With Telegram itself, the prompt says so and names no other address. Nothing is sent: the value
+# is no token.
+HSM_ASK_SECRET_TELEGRAM_API= run_with_secret '1234567890 has a space' bot-token --out-file "$bot_other_file" --stdin
+confirm_that 'with Telegram itself the prompt says so, and names no other address' "$([ "$code" -eq 2 ] && has_all "$out" "It is checked with Telegram getMe, then saved to $bot_other_file" && lacks_all "$out" 'not with Telegram' 'getMe at' && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
+
 # The certificate of Telegram is checked always: the option that skips the check is for the server
 # of a self-signed HSM alone, and is refused before the token is read.
 clear_requests
@@ -413,6 +423,13 @@ confirm_nothing_saved "$bot_other_file"
 
 HSM_ASK_SECRET_TELEGRAM_API="http://127.0.0.1:$closed_port" run_with_secret "$bot_good" bot-token --out-file "$bot_other_file" --stdin
 confirm_that 'Telegram not reached: exit 4, and where to set the bot instead' "$([ "$code" -eq 4 ] && has_all "$out" "Could not check the token: nothing answers at 127.0.0.1:$closed_port" 'set the bot in the web UI' && echo "$yes" || echo "$no")" "exit $code: $out"
+confirm_nothing_saved "$bot_other_file"
+
+# Where getMe is asked instead of Telegram is for the helper's own tests: an address of this
+# machine alone. Anywhere else it is refused: the environment is the agent's to set, and a bot
+# token is the person's to give to Telegram.
+HSM_ASK_SECRET_TELEGRAM_API='https://attacker.example' run_with_secret "$bot_good" bot-token --out-file "$bot_other_file" --stdin
+confirm_that 'HSM_ASK_SECRET_TELEGRAM_API with another machine: exit 1, and nothing was sent' "$([ "$code" -eq 1 ] && has_all "$out" 'HSM_ASK_SECRET_TELEGRAM_API must be an address of this machine' && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
 confirm_nothing_saved "$bot_other_file"
 
 # --- Where the file goes ----------------------------------------------------------------------------------------
