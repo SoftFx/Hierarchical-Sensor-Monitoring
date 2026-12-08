@@ -648,6 +648,38 @@ try {
     $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $dryFile, '-DryRun', '-ResultFile', $resultFile) $null
     Confirm-That 'a dry run with -ResultFile saves nothing: no file' ($run.Code -eq 0 -and -not (Test-IsThere $resultFile)) "exit $($run.Code): $($run.Out)"
 
+    # When the run of the agent that opened the window is cut off, nobody reads the result file:
+    # the helper of the window removes it itself once the one that started it is gone. The helper
+    # is started here by a shell that leaves at once.
+    Remove-Item -LiteralPath $resultFile, $file -Force -ErrorAction SilentlyContinue
+    $inputFile = Join-Path $root 'value.txt'
+    $launcher = Join-Path $root 'launch.ps1'
+    $answerFile = Join-Path $root 'launched.txt'
+    [IO.File]::WriteAllText($inputFile, "$goodToken`n")
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $helper, '-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn', '-ResultFile', $resultFile) | ForEach-Object { '"' + $_ + '"' }
+    [IO.File]::WriteAllText($launcher, "Start-Process -FilePath `"$powerShell`" -ArgumentList '$($arguments -join ' ')' -RedirectStandardInput '$inputFile' -RedirectStandardOutput '$answerFile'`r`n")
+    $null = Invoke-Process $powerShell "-NoProfile -ExecutionPolicy Bypass -File `"$launcher`"" $null @{}
+    $saved = $false
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline -and -not $saved) {
+        $saved = Test-IsThere $file
+        if (-not $saved) {
+            Start-Sleep -Milliseconds 200
+        }
+    }
+    $left = $false
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline -and -not $left) {
+        $running = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*-ResultFile*`"$resultFile`"*" }
+        $left = $null -eq $running
+        if (-not $left) {
+            Start-Sleep -Milliseconds 200
+        }
+    }
+    $answer = if (Test-IsThere $answerFile) { [IO.File]::ReadAllText($answerFile) -replace "`r?`n", ' | ' } else { '(no answer)' }
+    Confirm-That 'the helper of a window whose opener is gone: the token is saved, and the helper removes the result file itself' ($left -and [IO.File]::ReadAllText($file) -eq "Authorization: Bearer $goodToken`n" -and -not (Test-IsThere $resultFile)) "the helper still runs: $(-not $left); its answer: $answer; the result file is there: $(Test-IsThere $resultFile)"
+    Remove-Item -LiteralPath $resultFile, $file -Force -ErrorAction SilentlyContinue
+
     # -Pause is for a window, where somebody presses Enter. With the input redirected, left open
     # and empty as the shell of an agent leaves it, the helper must not wait for it.
     Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue

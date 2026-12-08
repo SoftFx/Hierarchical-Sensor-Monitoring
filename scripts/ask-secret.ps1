@@ -32,6 +32,10 @@ address of this machine alone, which the prompt names.
 A request to an address of this machine goes there directly, whatever proxy the environment names:
 over plain http that proxy would carry the token off the machine.
 
+The wait for the window has no time limit. Run the helper with a long timeout or in the
+background, and should that run be cut off before the helper answers, wait for the file instead of
+starting another: the window goes on.
+
 Exit codes: 0 saved; 1 wrong use; 2 nothing, or nothing that looks like the kind, was entered;
 3 the server, or Telegram, rejected it; 4 it could not be checked; 5 it could not be saved;
 6 there was no terminal to type into, and no window was opened.
@@ -72,7 +76,8 @@ the script ends, with what it said. The helper passes it on itself when it opens
 .PARAMETER ResultFile
 A file that takes what the helper says, one line each. The helper that opened a window reads its
 last line when the window closed: the reason of a failure, which the window would take with it.
-Never the value. The helper passes it on itself when it opens a window.
+Never the value. The helper passes it on itself when it opens a window, and the helper in the
+window removes the file itself when the one that opened it is gone by then.
 
 .PARAMETER Help
 Print this help.
@@ -160,6 +165,11 @@ if ([Console]::IsOutputRedirected) {
 # -ResultFile as a full path: what is said is written there too (Add-SaidLine). Nothing without
 # the parameter.
 $resultPath = $null
+
+# The process that started this helper, known when it writes a result file: the helper that
+# opened the window. Gone once the window closed (the run of the agent that started it was cut
+# off), nobody reads the file: this helper removes it then.
+$startedBy = $null
 
 function Say([string] $Text) {
     $script:sayWriter.WriteLine($Text)
@@ -731,6 +741,9 @@ function Start-InOwnWindow {
         Print-TheCommand $_.Exception.GetBaseException().Message
     }
     Say 'There is no terminal here to type into. A window is opened for the token: it waits for it.'
+    # Said before the wait, and flushed: the run of the helper may be cut off while the window
+    # goes on, and this is what the one that started it reads then.
+    Say "If this run is cut off before it answers, do not start another: wait for $target."
     $process.WaitForExit()
     $code = $process.ExitCode
     $said = Get-LastSaid $windowResult
@@ -823,6 +836,12 @@ try {
         $resultWanted = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ResultFile)
         if ($resultWanted -eq $target) {
             Stop-Script $usage '-ResultFile must be another file than the one the token is saved to.'
+        }
+        try {
+            # What Windows wrote down when this process was made, and does not change since.
+            $startedBy = [int] (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop).ParentProcessId
+        } catch {
+            # Not known then: the file stays.
         }
     }
 
@@ -970,5 +989,10 @@ try {
         } catch {
             # Left without the pause then.
         }
+    }
+    if ($resultPath -and $startedBy -and -not (Get-Process -Id $startedBy -ErrorAction SilentlyContinue)) {
+        # The one that opened the window is gone, and with it the run that would have read the
+        # file: it holds nothing for anybody now.
+        Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
     }
 }

@@ -147,11 +147,16 @@ Windows, SYSTEM and Administrators can too. It prints whether the token was acce
 file is and how long the token is, never the token itself.
 
 The helper needs a terminal the user can type into. A shell you run commands in is not one. On
-Windows the helper opens a window of its own and waits for it. The window stays until the user
-presses Enter, a failure too, and what it said last is printed to you with the exit code: the
-reason of a failure, which the exit code alone does not tell. Elsewhere it exits with code 6 and
-prints a command: give that command to the user, to run in a terminal, and wait for the file
-(`test -f ~/.hsm/hsm-auth.header`). Allow ten minutes: the user may be creating the token still.
+Windows the helper opens a window of its own and waits for it, with no time limit: run the
+command with a long timeout, or in the background. The window stays until the user presses Enter,
+a failure too, and what it said last is printed to you with the exit code: the reason of a
+failure, which the exit code alone does not tell. If your run of the command is cut off before it
+answers, the window may go on. Do not start another: while the first window is open, a second one
+asks the user for the token again; once it has saved, a second run ends with exit code 5. Wait for
+the file instead (`Test-Path "$env:USERPROFILE\.hsm\hsm-auth.header"`). Elsewhere it exits with
+code 6 and prints a command: give that command to the user, to run in a terminal, and wait for the
+file (`test -f ~/.hsm/hsm-auth.header`). Allow ten minutes: the user may be creating the token
+still. If the file has not come then and the user typed the token, run the helper again.
 
 | Exit code | Meaning | What to do |
 |---|---|---|
@@ -273,7 +278,9 @@ Check for every source: its sensors appear, and the history grows.
    read as the file of step 6 is. That file is `<BOT_FILE>` below. The exit codes are those of
    step 6, but the helper refuses `-SkipCertificateCheck` / `--skip-certificate-check` for a bot
    token: the certificate of Telegram is checked always. Code 4 also when Telegram cannot be
-   reached from the user's machine: then the **USER** sets the bot in the web UI instead.
+   reached from the user's machine: then the **USER** sets the bot in the web UI instead. On
+   Windows the window of step 6 is opened here too, and is waited for the same way, for
+   `telegram-bot.json` (`Test-Path "$env:USERPROFILE\.hsm\telegram-bot.json"`).
 
    Switch the bot on, send the file without printing it, then delete it:
 
