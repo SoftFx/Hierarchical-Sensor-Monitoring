@@ -383,9 +383,10 @@ the service name `vector`; the MSI `C:\Program Files\Vector`):
 |---|---|
 | binary + licences | `<agent dir>\vector\` (`%ProgramFiles%\HSM Agent\vector\`) |
 | service | `HsmVector`, `NT SERVICE\HsmVector` (since W2 step 4, below; W1 registered LocalSystem), own process, **manual start**, restart on failure after 5 s / 5 s / 60 s (count reset after a day; a non-zero exit counts) |
-| command line | `"<agent dir>\vector\bin\vector.exe" --config-dir "%ProgramData%\HSM\vector\config" --watch-config --threads 2` (never `--dangerously-allow-env-var-interpolation`) |
+| command line | `"<agent dir>\vector\bin\vector.exe" --config-dir "%ProgramData%\HSM\vector\config" --config-dir "%ProgramData%\HSM\vector\local" --watch-config --threads 2` (never `--dangerously-allow-env-var-interpolation`; the second folder since #2118 part 8, below) |
 | state | `%ProgramData%\HSM\vector\` (the configuration Vector runs and the store's write logins live there): `%ProgramData%\HSM` and the folder are owned by Administrators with a protected SYSTEM + Administrators DACL; the folders inside have the zone DACLs of W2 step 4 (below), everything else owned by Administrators with only the ACEs it inherits (see **State directory** below) |
 | configuration | `%ProgramData%\HSM\vector\config\` (written by the agent only, a later part) |
+| local configuration | `%ProgramData%\HSM\vector\local\` (#2118 part 8): a Vector configuration an administrator of the host writes by hand; the agent creates the empty folder and never writes or deletes in it. Vector reads it with `config` and reloads on a change in either; the agent validates it with its own files and reports it (the **local folder** under Validate below). Kept by `--uninstall`, like `data` |
 | data | `%ProgramData%\HSM\vector\data\` (read positions, buffers; the base configuration, a later part, sets `data_dir` to it) |
 
 
@@ -558,7 +559,17 @@ the SCM callbacks.
   the moves are not followed by one.
 - **Validate** (`win/validate.rs`): `vector.exe validate --no-environment --resolve-secrets` with a
   restricted token (`DISABLE_MAX_PRIVILEGE`, low integrity), in a job object (kill on close, 512 MiB,
-  no breakaway), with an empty environment and a 60 s timeout.
+  no breakaway), with an empty environment and a 60 s timeout. Every validate takes the `local` folder
+  too (`--config-dir`), as Vector loads it.
+- **The local folder** (#2118 part 8, ADR-0026 point 15 as amended): each apply first validates the
+  set in effect with `local`; when `local` is what fails, the apply changes nothing (no file written,
+  no reload, no restart: Vector keeps running its last good configuration, its own reload of the
+  broken file refused), every change the server sent is refused as `held: the local Vector
+  configuration does not validate: <first error line>`, and a change in the folder makes the next pass
+  apply again. A configuration with no file is not held: Vector stops. The state goes to the server as the comment of `Product logs/Configuration`
+  (`Local Vector config on this host: N files, valid. Not managed by HSM.` or `..., invalid: <error>.
+  ...`), and the sensor is Error while it is invalid. The portable code is the Linux probe's
+  `apply/local.rs`; the two agents share it.
 - **Service** (`win/service.rs`): `HsmVector` through the agent's SCM code (callbacks in
   `hsm_logs_host_t`); a service an administrator disabled is never started, stopped into manual or
   restarted. Reload: Vector has no `SIGHUP` on Windows, so the base file is rewritten (same bytes) for
@@ -609,7 +620,7 @@ Administrators, `VS` = `NT SERVICE\HsmVector`:
 |---|---|---|
 | `HSM` | `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` | nothing (traverse only, through `SeChangeNotifyPrivilege`; `%ProgramData%` lets every account open it) |
 | `HSM\vector` | + `(A;;0x1200a9;;;VS)`, on the folder itself, not inherited | read and execute of the folder: Vector expands `--config-dir` as a glob, which opens every folder on the way, and does not start without it (1067 in the first elevated CI run; modify or read and execute on this folder alone let it run, list and read attributes without the rest did not). It sees the names in the folder, nothing in `staging`, `handover` or `applied.json` |
-| `config`, `incoming`, `shared` | + `(A;OICI;0x1200a9;;;VS)` | read and execute: the configuration; where it is written before it is moved into `config` (#2113: a moved file keeps its ACL, so `incoming` has `config`'s); the logins (`shared\secrets.json`, the `file` secret backend) |
+| `config`, `local`, `incoming`, `shared` | + `(A;OICI;0x1200a9;;;VS)` | read and execute: the configuration; the administrator's own configuration (#2118 part 8: like everything in the state directory, its entries get the owner Administrators and only inherited ACEs, so nobody but SYSTEM and Administrators writes what Vector runs); where it is written before it is moved into `config` (#2113: a moved file keeps its ACL, so `incoming` has `config`'s); the logins (`shared\secrets.json`, the `file` secret backend) |
 | `data`, `metrics` | + `(A;OICI;0x1301bf;;;VS)` | modify (no `WRITE_DAC`, `WRITE_OWNER`, delete of the folder itself): read positions, buffers, its internal metrics |
 | `staging`, `handover`, `applied.json` | inherited SY + BA only | nothing: the candidate configuration and its logins before validation, the host configuration the agent fetched, what the last pass applied |
 

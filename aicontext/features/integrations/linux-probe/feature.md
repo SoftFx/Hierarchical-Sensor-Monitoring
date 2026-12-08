@@ -481,6 +481,29 @@ reported `not applied` for that source while the rest is applied. The mark is no
 Vector's file; `readRoots` applies as to any source. An agent before 0.18.5 refuses the field as
 unknown, the same way.
 
+*The local folder (`/var/lib/hsm-vector/local`, since 0.18.6, #2118 part 8; ADR-0026 point 15 as
+amended).* The host administrator's own Vector configuration, beside HSM's: `hsm-vector.service`
+passes it as a second `--config-dir`, so Vector loads both and its `--watch-config` reloads on a change
+in either. postinst creates it empty (root:hsm-vector 0750) when it is missing and never changes it
+after; the probe never writes or deletes in it; remove keeps it, purge deletes it. Vector loads the
+folder's top-level `*.toml`, `*.yaml`, `*.yml` and `*.json` and its `sources/`, `transforms/`,
+`sinks/`, `enrichment_tables/` and `tests/` folders (`apply/local.rs` lists the same). The policy does
+not apply to it (it is the administrator's; root writes it), and it is not checked for conflicts by HSM:
+Vector's own validate does that across the two folders (a duplicate component id, a second
+`data_dir`).
+Each apply pass validates the set in effect with the folder (`--config-dir local`; with no file in it,
+no validate). When the folder is what fails (the set without it validates), nothing is changed: no
+file written, no reload, no restart, so Vector keeps running its last good configuration (it refuses
+its own reload of the broken file, `reload aborted`, and a restart would not start); every file the
+server sent is reported as it was applied, or refused `held: the local Vector configuration does not
+validate: <first error line>` with its last good version kept. Each pass compares the folder's listing
+(names, sizes, times) with the last one, so fixing the folder applies again at the next tick. The
+state is the comment of the `Configuration` sensor: `Local Vector config on this host: N files, valid.
+Not managed by HSM.`, or `..., invalid: <first error line>. Not managed by HSM. Vector keeps its last
+good configuration; HSM's changes wait until it is fixed.` with the sensor Error. Vector runs only
+while HSM sends a configuration, so the folder is read only then: a configuration with no file is not
+held by it (Vector stops, and the folder is neither validated nor reported).
+
 *The local policy (`policy`; `/etc/hsm-linux-probe/logs-policy.json`, root 0644, seeded by postinst
 from `packaging/logs-policy.example.json`).* `{sinkHosts: [], readRoots: ["/var/log/hsm"],
 deletionRoots: ["/var/log/hsm"], minRetentionSecs: 3600, deleteUndelivered: true, journaldUnits: [],
@@ -838,7 +861,7 @@ Modules:
   log folder, or a linked folder matched by a wildcard, shipped root-only files): the unit starts
   from `TemporaryFileSystem=/:ro` and binds read-only `/usr`, `/lib`, `/lib64`, `/bin`, `/sbin`,
   `/etc/ssl/certs`, `resolv.conf`, `nsswitch.conf`, `hosts`, `localtime`, `ld.so.cache`, `passwd`,
-  `group`, `/var/lib/hsm-vector/config` and `/var/lib/hsm-vector/shared` (the logins and the
+  `group`, `/var/lib/hsm-vector/config`, `/var/lib/hsm-vector/local` (from 0.18.6) and `/var/lib/hsm-vector/shared` (the logins and the
   metrics socket; not `staging/`, `applied.json` or `deleting.json`), and read-write only
   `/var/lib/hsm-vector/data`; `/proc` (`ProtectProc=invisible`, and its own PID namespace,
   `PrivatePIDs=yes`), `/dev` (`PrivateDevices`) and a private `/tmp` as before.
