@@ -1,7 +1,8 @@
 // The Hosts tab of the product logs page (#2043, step 8.6): the health of every host that reports its log configuration,
 // across products and platforms, filtered by product, platform and state, a page at a time. Host names, problems, the
 // sources a host reports in another state than ok (#2101: error when Vector does not read a source or one of its
-// containers) and the reasons a source was skipped come from the hosts: they are shown as text only.
+// containers), the host's line about its local Vector folder (#2118 part 8) and the reasons a source was skipped come
+// from the hosts: they are shown as text only.
 
 import * as api from './api';
 import { LogHostsItem, LogHostsList, PageData } from './api';
@@ -130,6 +131,10 @@ export function initHosts(data: PageData, products: ProductsTab, openProduct: (p
             const text = `${source.sourceId ?? source.componentId}: ${source.state}${source.detail ? ` — ${source.detail}` : ''}`;
             problem.appendChild(el('div', { className: source.state === 'error' ? 'text-danger' : 'text-warning', text }));
         }
+
+        // The host's own Vector configuration beside HSM's (#2118 part 8): one line, as the host sent it.
+        if (host.localConfig)
+            problem.appendChild(el('div', { className: host.localConfigValid === false ? 'text-danger' : 'text-muted', text: host.localConfig }));
 
         const skipped = el('td', { className: 'small text-break' });
 

@@ -206,14 +206,14 @@ fn restricted_validate_reads_the_configuration_and_logins_under_the_agents_acls(
     let secrets = state.state_dir.join(r"shared\secrets.json");
     assert!(secrets.is_file(), "{}", secrets.display());
     WinValidate::new(vector.clone())
-        .validate(&files)
+        .validate(&files, &[])
         .expect("the restricted validate reads config\\ and shared\\secrets.json");
 
     // Fail-first: a label that keeps a low-integrity reader out of the logins, and the same
     // validate can no longer resolve them. So the read above went through the ACLs and labels
     // the agent left, and nothing else is needed for the child.
     set_label(&secrets, "S:(ML;;NRNW;;;ME)");
-    let refused = WinValidate::new(vector).validate(&files);
+    let refused = WinValidate::new(vector).validate(&files, &[]);
     set_label(&secrets, "S:(ML;;NW;;;ME)");
     let error = refused.expect_err("a low-integrity child reads a file labelled no-read-up");
     eprintln!("refused as expected: {error}");

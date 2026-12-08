@@ -310,10 +310,13 @@ pub fn readings_json(readings: &Readings) -> Value {
     }
     values.push(not_read);
     if let Some((text, status)) = &readings.configuration {
-        values.push(
-            json!({"path": sensors::path(sensors::CONFIGURATION), "type": "string",
-                           "value": text, "status": status_text(*status)}),
-        );
+        let mut value = json!({"path": sensors::path(sensors::CONFIGURATION), "type": "string",
+                               "value": text, "status": status_text(*status)});
+        // The `local` folder's line (#2118 part 8).
+        if let Some(comment) = &readings.configuration_comment {
+            value["comment"] = json!(comment);
+        }
+        values.push(value);
     }
     for (id, state, detail) in &readings.sources {
         let mut value = json!({"path": source_path(id), "type": "string", "value": state,
@@ -745,6 +748,30 @@ mod tests {
         assert_eq!(
             configuration["value"],
             "rules-8 not fully applied: the server refused: 403; nothing is in effect"
+        );
+        assert!(configuration.get("comment").is_none());
+        // The `local` folder's line is the comment of Configuration (#2118 part 8).
+        let mut local = status.clone();
+        local.local = Some(hsm_linux_probe_logs::status::LocalStatus::valid(1));
+        let local_json = CString::new(local.render()).unwrap();
+        let values = take(unsafe {
+            hsm_logs_readings(
+                local_json.as_ptr(),
+                std::ptr::null(),
+                delivery.as_ptr(),
+                &mut error,
+            )
+        });
+        let values: Value = serde_json::from_str(&values).unwrap();
+        let configuration = values
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|value| value["path"] == sensors::path(sensors::CONFIGURATION))
+            .unwrap();
+        assert_eq!(
+            configuration["comment"],
+            "Local Vector config on this host: 1 file, valid. Not managed by HSM."
         );
         // Both lag sensors are Ok without a comment while the survey sees every file, and
         // Error with why when it does not.

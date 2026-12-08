@@ -262,10 +262,12 @@ namespace
         // Where the configuration is written before it is moved into config (#2113): a moved file keeps
         // its ACL, so it gets config's.
         Check(vec::ZoneOf(L"incoming") == vec::StateZone::Read, "incoming: as config");
+        // The administrator's own Vector configuration (#2118 part 8): Vector reads it as config.
+        Check(vec::ZoneOf(L"local") == vec::StateZone::Read, "local: as config");
         Check(vec::ZoneOf(L"data") == vec::StateZone::Write && vec::ZoneOf(L"Metrics") == vec::StateZone::Write, "write");
         for (const wchar_t* name : { L"staging", L"handover", L"applied.json", L"data.old", L"configs", L"" })
             Check(vec::ZoneOf(name) == vec::StateZone::Private, Narrow(name) + ": nothing for Vector");
-        Check(vec::StateFolders().size() == 7, "seven folders");
+        Check(vec::StateFolders().size() == 8, "eight folders");
     }
 
     // RtlCreateServiceSid gives what `sc showsid` prints.
@@ -500,8 +502,14 @@ namespace
         // In place: the grants stay, an explicit ACE on a file in config goes.
         Check(_wsystem((L"icacls \"" + (state / "shared" / "secrets.json").wstring() + L"\" /grant *S-1-1-0:R >nul").c_str()) == 0,
               "setup: an explicit Everyone read ACE");
+        // The local folder (#2118 part 8) is set again on every pass, not only when it is created.
+        Check(_wsystem((L"icacls \"" + (state / "local").wstring() + L"\" /grant *S-1-1-0:R >nul").c_str()) == 0,
+              "setup: an explicit Everyone read ACE on local");
+        Check(Sddl(state / "local") != Normalize(vec::ZoneFolderSddl(vec::StateZone::Read, as.who)), "setup: local changed");
         Check(vec::HardenVectorState(state, as.how, error), "in place: " + error);
         Check(Sddl(state / "shared" / "secrets.json") == file(vec::StateZone::Read), "the explicit ACE is gone: " + Sddl(state / "shared" / "secrets.json"));
+        Check(Sddl(state / "local") == Normalize(vec::ZoneFolderSddl(vec::StateZone::Read, as.who)),
+              "local has its DACL again: " + Sddl(state / "local"));
         Check(Sddl(state / "data") == Normalize(vec::ZoneFolderSddl(vec::StateZone::Write, as.who)), "data keeps Vector's grant");
 
         // Vector's write grant is accepted in data only: the same ACE on staging is refused.

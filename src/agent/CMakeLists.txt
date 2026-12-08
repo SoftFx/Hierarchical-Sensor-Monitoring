@@ -26,7 +26,7 @@ if(CMAKE_HOST_WIN32 AND NOT DEFINED VCPKG_TARGET_TRIPLET)
     set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "vcpkg triplet for the self-contained agent build")
 endif()
 
-project(HsmAgent VERSION 0.9.7 LANGUAGES CXX)
+project(HsmAgent VERSION 0.9.8 LANGUAGES CXX)
 
 if(MSVC)
     # Static CRT (/MT) to match the static triplet — the exe must run on a clean machine with no VC++
@@ -225,6 +225,7 @@ if(HSM_AGENT_BUILD_TESTS)
                 vector_state_refuses_what_others_could_change
                 vector_state_skips_entries_that_vanish
                 vector_state_refuses_hard_links
+                vector_state_leaves_the_local_folder_content_alone
                 vector_state_children_inherit_its_aces
                 vector_state_is_hardened)
             add_test(NAME ${name} COMMAND hsm_agent_vector_tests ${name})

@@ -35,6 +35,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         /var/lib/hsm-vector/shared/metrics.sock /var/lib/hsm-vector/secrets.json \
         /var/lib/hsm-vector/metrics.sock
     rmdir /var/lib/hsm-vector/shared 2>/dev/null || true
+    # The local folder (#2118 part 8) is the administrator's: it stays until purge.
     # The views prerm cleared: only folders, only empty ones, never across a mount. If anything is
     # still mounted there (a log folder of the host), it is left alone: rm -r would reach into it.
     if [ -d /run/hsm-linux-probe-view ]; then

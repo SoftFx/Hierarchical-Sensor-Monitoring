@@ -352,8 +352,9 @@ namespace
         const vec::ServiceSpec spec = vec::MakeVectorServiceSpec(layout);
         Check(spec.name == L"HsmVector", "service name HsmVector, not Vector's own 'vector'");
         Check(spec.command_line ==
-                  L"\"C:\\Program Files\\HSM Agent\\vector\\bin\\vector.exe\" --config-dir \"C:\\ProgramData\\HSM\\vector\\config\" --watch-config --threads 2",
-              "command line");
+                  L"\"C:\\Program Files\\HSM Agent\\vector\\bin\\vector.exe\" --config-dir \"C:\\ProgramData\\HSM\\vector\\config\""
+                  L" --config-dir \"C:\\ProgramData\\HSM\\vector\\local\" --watch-config --threads 2",
+              "command line: HSM's folder, then the local one (#2118 part 8)");
         Check(spec.command_line.find(L"interpolation") == std::wstring::npos, "no env interpolation flag");
         Check(spec.start_type == vec::StartType::Manual, "registered with manual start: not started until configured");
         Check(spec.restart_delays.size() == 3 && spec.restart_delays[0].count() == 5000 && spec.restart_delays[2].count() == 60000,
@@ -477,6 +478,9 @@ namespace
         rig.Registered(true, vec::StartType::Manual);
         rig.scm.spec.account = L"LocalSystem";
         rig.scm.spec.required_privileges.clear();
+        // The command line of an agent before 0.9.8: no local folder (#2118 part 8).
+        rig.scm.spec.command_line = L"\"" + rig.layout.Executable().wstring() + L"\" --config-dir \"" +
+                                    rig.layout.ConfigDir().wstring() + L"\" --watch-config --threads 2";
         bool granted_before_reconfigure = false;
         std::string error;
         rig.scm.on_stop = [&] { granted_before_reconfigure = !rig.protected_dirs.empty(); };
@@ -489,6 +493,9 @@ namespace
         Check(rig.scm.spec.account == L"NT SERVICE\\HsmVector", "now the virtual account");
         Check(rig.scm.spec.required_privileges == std::vector<std::wstring>{ L"SeChangeNotifyPrivilege" },
               "with its one privilege");
+        Check(rig.scm.spec.command_line == vec::MakeVectorServiceSpec(rig.layout).command_line &&
+                  rig.scm.spec.command_line.find(rig.layout.LocalDir().wstring()) != std::wstring::npos,
+              "the command line now reads the local folder too");
         Check(rig.scm.running, "running again, as it was");
     }
 
@@ -1427,6 +1434,70 @@ namespace
         fs::remove_all(base, ec);
     }
 
+    // The `local` folder (#2118 part 8) is the administrator's: the install secures the folder itself
+    // and never walks into it. A junction, a file others may write, a file with two names and one
+    // another account owns, all inside it, neither fail the install nor are rewritten, in place and in a
+    // rebuild (where the folder is moved whole). The agent's apply judges them instead.
+    void StateLeavesTheLocalFolderContentAlone()
+    {
+        AsThisUser as;
+        const fs::path base = ScratchDir("state-local");
+        const fs::path state = base / "HSM" / "vector";
+        const fs::path local = state / "local";
+        const fs::path elsewhere = base / "elsewhere";
+        std::string error;
+        Check(vec::HardenVectorState(state, as.how, error), "setup: created: " + error);
+        WriteFile(elsewhere / "keep.txt", "not ours");
+        Check(MakeJunction(local / "linked", elsewhere), "setup: a junction in local");
+        WriteFile(local / "loose.toml", "loose");
+        Check(Icacls(local / "loose.toml", L"*S-1-5-32-545:(W,D)"), "setup: Users may write a local file");
+        WriteFile(local / "named.toml", "two names");
+        Check(CreateHardLinkW((base / "second-name.toml").c_str(), (local / "named.toml").c_str(), nullptr) != 0,
+              "setup: a hard link");
+        WriteFile(local / "theirs.toml", "another owner");
+        const std::string loose_before = Sddl(local / "loose.toml");
+        const std::string theirs_before = Sddl(local / "theirs.toml");
+        const ULONGLONG local_id = FileId(local);
+        const ULONGLONG named_id = FileId(local / "named.toml");
+        // Another account's file stands for one unelevated: its owner is not trusted (a hook, as in
+        // StateRefusesAnEntryOwnedByAnotherAccount, which shows the same file elsewhere is refused).
+        vec::StateHardening how = as.how;
+        std::vector<fs::path> judged;
+        how.trusted_owner = [&](const fs::path& path, void* sid) {
+            judged.push_back(path);
+            return path != local / "theirs.toml" &&
+                   (EqualSid(sid, as.user.data()) != 0 || IsWellKnownSid(sid, WinLocalSystemSid) != 0);
+        };
+
+        Check(vec::HardenVectorState(state, how, error), "in place: content in local does not fail it: " + error);
+        Check(std::find(judged.begin(), judged.end(), local) != judged.end(), "the folder itself is judged");
+        Check(std::none_of(judged.begin(), judged.end(), [&](const fs::path& p) { return p.parent_path() == local; }),
+              "nothing inside it is");
+        Check(Sddl(local) == Sddl(state / "config"), "the folder has the read zone's DACL: " + Sddl(local));
+        Check(Sddl(local / "loose.toml") == loose_before, "a loosened file is not rewritten: " + Sddl(local / "loose.toml"));
+        Check(Sddl(local / "theirs.toml") == theirs_before, "nor another owner's");
+        Check(FileId(local) == local_id && FileId(local / "named.toml") == named_id, "nothing moved");
+        Check(ReadFile(elsewhere / "keep.txt") == "not ours" &&
+                  std::distance(fs::directory_iterator(elsewhere), fs::directory_iterator()) == 1,
+              "the junction's target is untouched");
+
+        // A rebuild (Users may add to data) moves the folder whole, by its handle.
+        Check(Icacls(state / "data", L"*S-1-5-32-545:(AD)"), "setup: Users may add to data");
+        const ULONGLONG state_id = FileId(state);
+        Check(vec::HardenVectorState(state, how, error), "rebuilt: " + error);
+        Check(FileId(state) != state_id, "setup: vector is a new folder");
+        Check(FileId(local) == local_id, "local is the same folder, moved whole");
+        Check(FileId(local / "named.toml") == named_id && ReadFile(local / "named.toml") == "two names", "its files with it");
+        Check(Sddl(local / "loose.toml") == loose_before && Sddl(local / "theirs.toml") == theirs_before, "not rewritten");
+        Check(fs::is_symlink(fs::symlink_status(local / "linked")) || (GetFileAttributesW((local / "linked").c_str()) &
+                                                                       FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+              "the junction is still a junction");
+        Check(ReadFile(elsewhere / "keep.txt") == "not ours", "and its target untouched");
+        RemoveDirectoryW((local / "linked").c_str());
+        std::error_code ec;
+        fs::remove_all(base, ec);
+    }
+
     // Every ACE of the entry's DACL is an inherited one (flag ID), and there is at least one.
     bool OnlyInherited(const std::string& sddl)
     {
@@ -1654,6 +1725,7 @@ namespace
             { "vector_state_refuses_what_others_could_change", StateRefusesWhatOthersCouldChange },
             { "vector_state_skips_entries_that_vanish", StateSkipsEntriesThatVanish },
             { "vector_state_refuses_hard_links", StateRefusesHardLinks },
+            { "vector_state_leaves_the_local_folder_content_alone", StateLeavesTheLocalFolderContentAlone },
             { "vector_state_children_inherit_its_aces", StateChildrenInheritItsAces },
             { "vector_state_is_hardened", StateIsHardened },
         };

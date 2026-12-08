@@ -24,7 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hsm_linux_probe_logs::apply::{
-    Applier, ApplyReport, FileOutcome, Layout, Timeouts, Validator, VectorOutcome, VectorValidate,
+    Applier, ApplyReport, FileOutcome, Layout, StateFs, Timeouts, Validator, VectorOutcome,
+    VectorValidate,
 };
 use hsm_linux_probe_logs::checkpoints::CheckpointIndex;
 use hsm_linux_probe_logs::deletion::{Deleter, Kept, JOURNAL_FILE};
@@ -35,6 +36,7 @@ use hsm_linux_probe_logs::metrics::{MetricsSource, SocketMetrics};
 use hsm_linux_probe_logs::policy::Policy;
 use hsm_linux_probe_logs::schema;
 use hsm_linux_probe_logs::service::VectorService;
+use hsm_linux_probe_logs::status::LocalStatus;
 use serde_json::{json, Value};
 
 const LIMIT: usize = 1024;
@@ -87,6 +89,8 @@ fn validator() -> VectorValidate {
 struct ChildVector {
     binary: PathBuf,
     config_dir: PathBuf,
+    /// The unit's second `--config-dir`, the `local` folder (#2118 part 8); the receiver has none.
+    local_dir: Option<PathBuf>,
     log: PathBuf,
     child: Option<Child>,
     /// Its environment (the unit's is empty); the Docker tests point `DOCKER_HOST` at a fake.
@@ -98,6 +102,7 @@ impl ChildVector {
         ChildVector {
             binary: vector_bin(),
             config_dir,
+            local_dir: None,
             log,
             child: None,
             env: Vec::new(),
@@ -158,6 +163,11 @@ impl VectorService for ChildVector {
         let child = Command::new(&self.binary)
             .args(["--threads", "2", "--watch-config", "--config-dir"])
             .arg(&self.config_dir)
+            .args(
+                self.local_dir
+                    .iter()
+                    .flat_map(|dir| [Path::new("--config-dir"), dir.as_path()]),
+            )
             .env_clear()
             .envs(self.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::null())
@@ -271,7 +281,8 @@ impl Host {
             vector_bin: vector_bin(),
             vector_user: None,
         };
-        let service = ChildVector::new(layout.config_dir(), dir.join("vector.log"));
+        let mut service = ChildVector::new(layout.config_dir(), dir.join("vector.log"));
+        service.local_dir = Some(layout.local_dir());
         layout.prepare_shared().unwrap();
         // Vector runs as the test here, so any peer is read.
         let metrics = SocketMetrics::listen(&layout.metrics_socket(), None, None).unwrap();
@@ -419,7 +430,7 @@ fn validate_refuses_bad_files_and_missing_logins_and_quotes_nothing() {
     };
     let good = write("app.json", &host.app_spec("http://127.0.0.1:1/"));
     validator
-        .validate(&[base.clone(), good.clone()])
+        .validate(&[base.clone(), good.clone()], &[])
         .unwrap_or_else(|error| panic!("the standard file is refused: {error}"));
     // Every component type and option the schema renders is one Vector takes.
     let all = json!({
@@ -454,7 +465,7 @@ fn validate_refuses_bad_files_and_missing_logins_and_quotes_nothing() {
     });
     let all = write("all.json", &all);
     validator
-        .validate(&[base.clone(), good.clone(), all])
+        .validate(&[base.clone(), good.clone(), all], &[])
         .unwrap_or_else(|error| panic!("the schema's components are refused: {error}"));
     // VRL that does not compile: refused, and what Vector quoted of it is not passed on (F4).
     let mut bad_vrl = host.app_spec("http://127.0.0.1:1/");
@@ -465,7 +476,9 @@ fn validate_refuses_bad_files_and_missing_logins_and_quotes_nothing() {
     });
     bad_vrl["transforms"]["route_app"]["inputs"] = json!(["mask"]);
     let bad_vrl = write("vrl.json", &bad_vrl);
-    let error = validator.validate(&[base.clone(), bad_vrl]).unwrap_err();
+    let error = validator
+        .validate(&[base.clone(), bad_vrl], &[])
+        .unwrap_err();
     assert!(!error.contains("TOPSECRET"), "{error}");
     assert!(error.contains("error[E"), "{error}");
     let missing_login = host
@@ -474,12 +487,12 @@ fn validate_refuses_bad_files_and_missing_logins_and_quotes_nothing() {
         .replace("store.short_user", "store.nobody");
     let missing_login = write("login.json", &missing_login.parse::<Value>().unwrap());
     let error = validator
-        .validate(&[base.clone(), missing_login])
+        .validate(&[base.clone(), missing_login], &[])
         .unwrap_err();
     assert!(error.contains("nobody"), "{error}");
     // Two files defining one component.
     let twin = write("twin.json", &host.app_spec("http://127.0.0.1:1/"));
-    assert!(validator.validate(&[base, good, twin]).is_err());
+    assert!(validator.validate(&[base, good, twin], &[]).is_err());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -504,7 +517,7 @@ fn a_spec_outside_the_schema_never_reaches_vector_validate() {
     let control_marker = host.dir.join("CONTROL");
     let control = host.dir.join("control.json");
     fs::write(&control, exec_secret(&control_marker).to_string()).unwrap();
-    let _ = validator().validate(&[control]);
+    let _ = validator().validate(&[control], &[]);
     assert!(
         control_marker.exists(),
         "the exec backend did not run: no proof"
@@ -662,6 +675,135 @@ fn vector_starts_reloads_and_stops_as_the_configuration_says() {
     let report = host.apply(&host.configuration("v4", Vec::new()));
     assert_eq!(report.vector, VectorOutcome::Stopped);
     assert!(!host.applier.service.is_active().unwrap());
+}
+
+/// The `local` folder (#2118 part 8) with the running Vector and its folder watch, as the unit runs
+/// it (two `--config-dir`). A valid hand-made file there is read with HSM's set; a broken one is
+/// reported, Vector's own reload of it is refused and it keeps running what it had; HSM's
+/// configuration in effect stays as it was and a change the server sends waits; once the file is
+/// gone the change is applied and confirmed.
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
+    let mut host = Host::new("local", Duration::from_secs(30));
+    let receiver = Receiver::start(&host.dir);
+    let first = host.configuration("v1", vec![("app.json", host.app_spec(&receiver.uri()))]);
+    let report = host.apply(&first);
+    assert_eq!(report.vector, VectorOutcome::Started, "{}", host.log());
+    assert!(report.complete(), "{report:#?}");
+    let local = host.applier.layout.local_dir();
+    assert_eq!(
+        report.local,
+        Some(LocalStatus::valid(0)),
+        "the helper made the empty folder Vector needs"
+    );
+
+    // A valid hand-made file: Vector's own watch reloads it; the next pass judges it valid.
+    fs::write(
+        local.join("my.toml"),
+        "[sources.my_demo]\ntype = \"demo_logs\"\nformat = \"syslog\"\ninterval = 1.0\n\n\
+         [sinks.my_out]\ntype = \"blackhole\"\ninputs = [\"my_demo\"]\n",
+    )
+    .unwrap();
+    assert!(report.local_changed(&local));
+    wait_for(
+        "Vector's reload of the local file",
+        Duration::from_secs(30),
+        &host,
+        || host.log().contains("Vector has reloaded"),
+    );
+    let report = host.apply(&first);
+    assert_eq!(report.local, Some(LocalStatus::valid(1)));
+    assert!(report.complete(), "{report:#?}");
+    let config = |host: &Host| -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = fs::read_dir(host.applier.layout.config_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read_to_string(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = config(&host);
+
+    // A broken one: Vector refuses its own reload and keeps running; the pass reports it.
+    let refused_before = host
+        .applier
+        .metrics
+        .scrape()
+        .expect("metrics on the socket")
+        .reload_errors_total;
+    fs::write(
+        local.join("zz-broken.toml"),
+        "[sinks.local_broken]\ntype = \"blackhole\"\ninputs = [\"does_not_exist\"]\n",
+    )
+    .unwrap();
+    wait_for(
+        "Vector's refusal of the broken file",
+        Duration::from_secs(30),
+        &host,
+        || host.log().contains("reload aborted"),
+    );
+    // Its count reaches the helper with the next metrics sample: an apply that starts before it
+    // would take that refusal for its own reload's (the last step below).
+    wait_for(
+        "Vector's refusal counted in its metrics",
+        Duration::from_secs(30),
+        &host,
+        || {
+            host.applier
+                .metrics
+                .scrape()
+                .is_ok_and(|metrics| metrics.reload_errors_total > refused_before)
+        },
+    );
+    assert!(host.applier.service.is_active().unwrap());
+    let report = host.apply(&first);
+    let judged = report.local.clone().unwrap();
+    assert_eq!(judged.files, 2);
+    let error = judged.error.clone().expect("the broken file is reported");
+    assert!(
+        error.contains("does_not_exist") && error.contains("local_broken"),
+        "{error}"
+    );
+    assert!(report.complete(), "{report:#?}");
+    assert_eq!(report.vector, VectorOutcome::Unchanged);
+    assert_eq!(config(&host), before);
+
+    // A change the server sends meanwhile waits: nothing written, Vector not touched.
+    let mut second = first.clone();
+    second.version = "v2".into();
+    second.files[0].version = "v2".into();
+    second.files[0].spec["sources"]["app"]["globMinimumCooldownMs"] = json!(300);
+    let report = host.apply(&second);
+    match &report.files["app.json"] {
+        FileOutcome::Refused { reason, kept, .. } => {
+            assert!(
+                reason.starts_with("held: the local Vector configuration is invalid"),
+                "{reason}"
+            );
+            assert_eq!(kept.as_deref(), Some("v1"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(report.vector, VectorOutcome::Unchanged);
+    assert_eq!(config(&host), before);
+    assert!(host.applier.service.is_active().unwrap());
+
+    // Fixed: the change goes in and Vector confirms its reload.
+    fs::remove_file(local.join("zz-broken.toml")).unwrap();
+    assert!(report.local_changed(&local));
+    let report = host.apply(&second);
+    assert_eq!(report.vector, VectorOutcome::Reloaded, "{}", host.log());
+    assert!(report.complete(), "{report:#?}");
+    assert_eq!(report.local, Some(LocalStatus::valid(1)));
+    assert_ne!(config(&host), before);
+    drop(receiver);
 }
 
 /// direct.md Q1: a changed sink whose request is in retry never finishes reloading; the helper
@@ -892,7 +1034,7 @@ fn the_servers_host_configuration_validates_in_vector() {
         files.push(path);
     }
     validator()
-        .validate(&files)
+        .validate(&files, &[])
         .unwrap_or_else(|error| panic!("Vector refuses the golden configuration: {error}"));
 }
 

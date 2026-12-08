@@ -8,7 +8,7 @@
 # Checks, in order:
 #   1. --install --vector-from: Vector copied beside the exe, HsmVector registered as NT SERVICE\HsmVector
 #      with SeChangeNotifyPrivilege only and an unrestricted SID, manual start,
-#      `--config-dir ... --watch-config --threads 2`, restart on failure, NOT started;
+#      `--config-dir <config> --config-dir <local> --watch-config --threads 2`, restart on failure, NOT started;
 #      %ProgramData%\HSM and the state dir %ProgramData%\HSM\vector are owned by Administrators with a
 #      protected DACL of SYSTEM + Administrators, the state dir plus HsmVector's read of the folder itself
 #      (not inherited); config and data add HsmVector (read, modify);
@@ -33,6 +33,7 @@ $service = 'HsmVector'
 $installed = Join-Path (Split-Path -Parent $Exe) 'vector'
 $state = Join-Path $env:ProgramData 'HSM\vector'
 $config = Join-Path $state 'config'
+$local = Join-Path $state 'local'
 $data = Join-Path $state 'data'
 
 function Invoke-Agent([string[]] $arguments) {
@@ -69,7 +70,7 @@ if (($privileges -join ',') -ne 'SeChangeNotifyPrivilege') { throw "$service pri
 $qsidtype = (sc.exe qsidtype $service | Out-String)
 Write-Host $qsidtype
 if ($qsidtype -notmatch 'SERVICE_SID_TYPE\s*:\s*UNRESTRICTED') { throw "$service must have an unrestricted service SID" }
-$expectedPath = '"' + (Join-Path $installed 'bin\vector.exe') + '" --config-dir "' + $config + '" --watch-config --threads 2'
+$expectedPath = '"' + (Join-Path $installed 'bin\vector.exe') + '" --config-dir "' + $config + '" --config-dir "' + $local + '" --watch-config --threads 2'
 if (-not $qc.Contains($expectedPath)) { throw "$service command line is not: $expectedPath" }
 $qfailure = (sc.exe qfailure $service | Out-String)
 Write-Host $qfailure

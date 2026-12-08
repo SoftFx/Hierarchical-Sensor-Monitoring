@@ -13,15 +13,19 @@
 #![cfg(all(windows, feature = "helper"))]
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use hsm_linux_probe_logs::apply::{Applier, StateFs, Timeouts, Validator};
+use hsm_linux_probe_logs::apply::{
+    Applier, FileOutcome, StateFs, Timeouts, Validator, VectorOutcome,
+};
 use hsm_linux_probe_logs::host_config::HostConfiguration;
 use hsm_linux_probe_logs::metrics::{MetricsSource, VectorMetrics};
 use hsm_linux_probe_logs::platform::Platform;
 use hsm_linux_probe_logs::policy::Policy;
 use hsm_linux_probe_logs::schema;
 use hsm_linux_probe_logs::service::VectorService;
+use hsm_linux_probe_logs::status::LocalStatus;
 use hsm_linux_probe_logs::win::validate::WinValidate;
 use hsm_linux_probe_logs::win::writes::WinState;
 
@@ -75,19 +79,42 @@ fn scratch(name: &str) -> PathBuf {
     let dir = base.join(format!("hsm-windows-vector-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    protect(&dir);
     dir
 }
 
-#[test]
-#[ignore = "needs vector.exe in HSM_VECTOR_BIN"]
-fn vector_for_windows_takes_the_windows_golden_as_the_agent_writes_it() {
+/// Only SYSTEM, the Administrators and this account on `dir` and below, as on the agent's state
+/// directory: a %TEMP% may grant others more (here a sandbox's users), which the trust check of
+/// the `local` folder (#2118 part 8) refuses.
+fn protect(dir: &Path) {
+    let user = format!(
+        "{}\\{}:(OI)(CI)F",
+        std::env::var("USERDOMAIN").unwrap(),
+        std::env::var("USERNAME").unwrap()
+    );
+    let status = std::process::Command::new("icacls")
+        .arg(dir)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            &user,
+        ])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "icacls {}", dir.display());
+}
+
+/// The server's Windows golden and a policy that allows what it reads (as in tests/contract.rs).
+fn golden() -> (HostConfiguration, Policy) {
     let golden = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../tests/contracts/product-logs/host-configuration.windows.json");
     let configuration =
         HostConfiguration::parse(&std::fs::read_to_string(&golden).unwrap()).unwrap();
     let platform = Platform::windows(r"C:\ProgramData").unwrap();
 
-    // A policy that allows what the golden reads (as in tests/contract.rs).
     let mut read_roots = BTreeSet::from([platform.conventional_root.display().to_string()]);
     let mut channels = BTreeSet::new();
     for file in &configuration.files {
@@ -117,7 +144,13 @@ fn vector_for_windows_takes_the_windows_golden_as_the_agent_writes_it() {
         platform,
     )
     .unwrap();
+    (configuration, policy)
+}
 
+#[test]
+#[ignore = "needs vector.exe in HSM_VECTOR_BIN"]
+fn vector_for_windows_takes_the_windows_golden_as_the_agent_writes_it() {
+    let (configuration, policy) = golden();
     let dir = scratch("golden");
     let state = WinState {
         state_dir: dir.join("vector"),
@@ -156,11 +189,143 @@ fn the_restricted_validate_answers_as_vector_does() {
             "sinks": {"y": {"type": "blackhole", "inputs": ["x"]}}}"#,
     )
     .unwrap();
-    WinValidate::new(vector()).validate(&[good]).unwrap();
+    WinValidate::new(vector()).validate(&[good], &[]).unwrap();
     let broken = dir.join("broken.json");
     std::fs::write(&broken, r#"{"sources": {"x": {"type": "no_such_source"}}}"#).unwrap();
-    let error = WinValidate::new(vector()).validate(&[broken]).unwrap_err();
+    let error = WinValidate::new(vector())
+        .validate(&[broken], &[])
+        .unwrap_err();
     eprintln!("refused: {error}");
     assert!(error.starts_with("vector validate exited"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The `local` folder (#2118 part 8) is Vector's second `--config-dir`: validated with HSM's set
+/// by the real Vector. A valid file there is counted and HSM's configuration applies; a broken one
+/// is reported with Vector's first error line, and HSM's configuration in effect stays exactly as
+/// it was (its files, their versions, Vector left alone) while a change the server sends waits;
+/// once the file is fixed the next apply takes the change.
+#[test]
+#[ignore = "needs vector.exe in HSM_VECTOR_BIN"]
+fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
+    let (configuration, policy) = golden();
+    let dir = scratch("local");
+    let state = WinState {
+        state_dir: dir.join("vector"),
+    };
+    let local = state.local_dir();
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(
+        local.join("my.toml"),
+        "[sources.my_demo]\ntype = \"demo_logs\"\nformat = \"syslog\"\n\n\
+         [sinks.my_out]\ntype = \"blackhole\"\ninputs = [\"my_demo\"]\n",
+    )
+    .unwrap();
+    let mut applier = Applier {
+        layout: state.clone(),
+        validator: WinValidate::new(vector()),
+        service: Service(false),
+        metrics: Metrics,
+        timeouts: Timeouts {
+            reload: Duration::from_secs(1),
+            start: Duration::from_secs(1),
+            poll: Duration::from_millis(100),
+        },
+    };
+    let in_effect = |state: &WinState| -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = std::fs::read_dir(state.config_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read_to_string(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    };
+
+    // A valid local file: counted, and HSM's configuration applies on top of it.
+    let report = applier.apply(&configuration, &policy);
+    assert!(report.complete(), "{report:#?}");
+    assert_eq!(report.local, Some(LocalStatus::valid(1)));
+    assert_eq!(
+        report.local.as_ref().unwrap().line(),
+        "Local Vector config on this host: 1 file, valid. Not managed by HSM."
+    );
+    assert!(applier.service.0, "Vector was started");
+    assert!(!report.local_changed(&local));
+    let before = in_effect(&state);
+    let applied_before = std::fs::read_to_string(state.applied_file()).unwrap();
+
+    // A broken local file: the next pass sees the folder changed and judges it again.
+    std::fs::write(
+        local.join("zz-broken.toml"),
+        "[sinks.local_broken]\ntype = \"blackhole\"\ninputs = [\"does_not_exist\"]\n",
+    )
+    .unwrap();
+    assert!(report.local_changed(&local));
+    let report = applier.apply(&configuration, &policy);
+    eprintln!("{report:#?}");
+    let judged = report.local.clone().unwrap();
+    assert_eq!(judged.files, 2);
+    let error = judged.error.clone().expect("the broken file is reported");
+    assert!(
+        error.contains("does_not_exist") && error.contains("local_broken"),
+        "{error}"
+    );
+    eprintln!("{}", judged.line());
+    assert!(
+        judged.line().contains("2 files, invalid: "),
+        "{}",
+        judged.line()
+    );
+    // Nothing of HSM's changed: in effect as sent, so complete, and Vector left alone.
+    assert!(report.complete(), "{report:#?}");
+    assert_eq!(report.vector, VectorOutcome::Unchanged);
+    assert_eq!(in_effect(&state), before);
+
+    // A change the server sends meanwhile waits: refused as held, the version in effect kept.
+    let mut changed = configuration.clone();
+    changed.version = "changed".into();
+    changed.files[0].version = "changed".into();
+    let report = applier.apply(&changed, &policy);
+    eprintln!("{report:#?}");
+    assert!(!report.complete());
+    match &report.files[&changed.files[0].name] {
+        FileOutcome::Refused { reason, kept, .. } => {
+            assert!(
+                reason.starts_with("held: the local Vector configuration is invalid"),
+                "{reason}"
+            );
+            assert_eq!(
+                kept.as_deref(),
+                Some(configuration.files[0].version.as_str())
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(report.vector, VectorOutcome::Unchanged);
+    assert_eq!(in_effect(&state), before);
+    assert_eq!(
+        std::fs::read_to_string(state.applied_file()).unwrap(),
+        applied_before,
+        "the record of what is in effect is untouched"
+    );
+
+    // Fixed: the folder changed, and the next apply takes the change.
+    std::fs::remove_file(local.join("zz-broken.toml")).unwrap();
+    assert!(report.local_changed(&local));
+    let report = applier.apply(&changed, &policy);
+    assert!(report.complete(), "{report:#?}");
+    assert_eq!(report.local, Some(LocalStatus::valid(1)));
+    assert_eq!(
+        report.files[&changed.files[0].name],
+        FileOutcome::Applied {
+            version: "changed".into()
+        }
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

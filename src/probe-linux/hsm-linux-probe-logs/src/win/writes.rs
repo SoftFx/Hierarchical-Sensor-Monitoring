@@ -221,6 +221,12 @@ impl StateFs for WinState {
         plain_dir(path)
     }
 
+    /// The agent's `PrepareVectorState` makes it before every pass, with Vector's read grant; here
+    /// it is only made when missing (as in the tests) and a link there is refused.
+    fn prepare_local_dir(&self, path: &Path) -> Result<(), String> {
+        plain_dir(path)
+    }
+
     fn write_shared(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         write_atomic(path, bytes)
     }

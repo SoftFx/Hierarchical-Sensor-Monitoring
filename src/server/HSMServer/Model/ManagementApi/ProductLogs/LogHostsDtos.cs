@@ -60,6 +60,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // of its containers), with the host's text: the file, the container or the reason.
         public IReadOnlyList<LogHostSourceProblemDto> SourceProblems { get; init; } = [];
 
+        // The host's line about its local Vector folder (#2118 part 8), a configuration made by hand on the host that HSM does
+        // not manage: "Local Vector config on this host: N files, valid. Not managed by HSM." or the error; null when the
+        // agent sends none (an agent older than the folder).
+        public string LocalConfig { get; init; }
+
+        // Whether the local folder validates with HSM's configuration; null with LocalConfig.
+        public bool? LocalConfigValid { get; init; }
+
         // When the host last reported.
         public DateTime LastSeen { get; init; }
     }

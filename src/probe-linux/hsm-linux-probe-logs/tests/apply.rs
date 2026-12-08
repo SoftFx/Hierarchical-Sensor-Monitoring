@@ -133,8 +133,21 @@ struct FakeValidator {
 }
 
 impl Validator for FakeValidator {
-    fn validate(&mut self, files: &[PathBuf]) -> Result<(), String> {
+    fn validate(&mut self, files: &[PathBuf], dirs: &[PathBuf]) -> Result<(), String> {
         *self.calls.borrow_mut() += 1;
+        // Like Vector, every file of a configuration folder (the `local` folder) joins the set;
+        // the fake reads only JSON.
+        let mut files = files.to_vec();
+        for dir in dirs {
+            let mut local: Vec<PathBuf> = fs::read_dir(dir)
+                .map_err(|error| format!("Config file not found in path: {error}"))?
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|e| e == "json"))
+                .collect();
+            local.sort();
+            files.extend(local);
+        }
+        let files = files.as_slice();
         let base = fs::read_to_string(&files[0]).unwrap();
         let base: Value = serde_json::from_str(&base).unwrap();
         let secrets_path = base["secret"]["store"]["path"].as_str().unwrap();
@@ -1332,6 +1345,313 @@ fn no_files_stop_vector_and_keep_its_data() {
         checkpoint.exists(),
         "only the read positions of a source that is gone leave the data directory"
     );
+}
+
+/// A file of the `local` folder whose sink reads a component nobody has.
+fn broken_local(host: &Host) -> PathBuf {
+    let path = host.applier.layout.local_dir().join("broken.json");
+    let text =
+        json!({"sinks": {"local_broken": {"type": "blackhole", "inputs": ["does_not_exist"]}}});
+    fs::write(&path, text.to_string()).unwrap();
+    path
+}
+
+#[test]
+fn a_broken_local_file_holds_every_change_until_it_is_fixed() {
+    let mut host = Host::new();
+    let first = host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    assert_eq!(
+        first
+            .local
+            .as_ref()
+            .map(|local| (local.files, local.error.clone())),
+        Some((0, None)),
+        "{first:#?}"
+    );
+    let broken = broken_local(&host);
+    assert!(first.local_changed(&host.applier.layout.local_dir()));
+    let changed = app_with("/var/log/hsm/app/*.txt");
+    let report = host.apply(&configuration(
+        "v2",
+        vec![file("app.json", "r2", changed.clone())],
+    ));
+    let local = report.local.clone().unwrap();
+    assert_eq!(local.files, 1);
+    let error = local.error.unwrap();
+    assert!(error.contains("does not exist"), "{error}");
+    match &report.files["app.json"] {
+        FileOutcome::Refused { kept, reason, .. } => {
+            assert_eq!(kept.as_deref(), Some("r1"));
+            assert!(
+                reason.starts_with("held: the local Vector configuration"),
+                "{reason}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(report.vector, VectorOutcome::Unchanged);
+    assert!(
+        host.calls().is_empty(),
+        "no reload, no restart: {:?}",
+        host.calls()
+    );
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
+    assert!(!report.local_changed(&host.applier.layout.local_dir()));
+
+    fs::remove_file(broken).unwrap();
+    assert!(report.local_changed(&host.applier.layout.local_dir()));
+    let fixed = host.apply(&configuration(
+        "v2",
+        vec![file("app.json", "r2", changed.clone())],
+    ));
+    assert_eq!(fixed.vector, VectorOutcome::Reloaded, "{fixed:#?}");
+    assert_eq!(host.config("app.json"), Some(rendered(&changed)));
+}
+
+/// A `local` folder others may write is not trusted: reported with why, HSM's changes held without
+/// a validate, and applied once the folder is the administrators' again (a permission fixed is a
+/// change of the folder).
+#[test]
+fn a_local_folder_others_may_write_holds_every_change_until_it_is_fixed() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    let local = host.applier.layout.local_dir();
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o777)).unwrap();
+    let validations = *host.validations.borrow();
+    let changed = app_with("/var/log/hsm/app/*.txt");
+    let report = host.apply(&configuration(
+        "v2",
+        vec![file("app.json", "r2", changed.clone())],
+    ));
+    let error = report.local.clone().unwrap().error.unwrap();
+    assert!(
+        error.starts_with("not trusted: ") && error.contains("writable by group or others"),
+        "{error}"
+    );
+    match &report.files["app.json"] {
+        FileOutcome::Refused { kept, reason, .. } => {
+            assert_eq!(kept.as_deref(), Some("r1"));
+            assert!(reason.contains("not trusted"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        *host.validations.borrow(),
+        validations,
+        "nothing is validated against a folder that is not trusted"
+    );
+    assert_eq!(report.vector, VectorOutcome::Unchanged);
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
+    assert!(!report.local_changed(&local));
+
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(
+        report.local_changed(&local),
+        "a permission fixed is a change"
+    );
+    let fixed = host.apply(&configuration(
+        "v2",
+        vec![file("app.json", "r2", changed.clone())],
+    ));
+    assert_eq!(fixed.vector, VectorOutcome::Reloaded, "{fixed:#?}");
+    assert_eq!(fixed.local.unwrap().error, None);
+    assert_eq!(host.config("app.json"), Some(rendered(&changed)));
+}
+
+/// A file of the `local` folder whose sink reads the source of `app()` (a copy of HSM's logs).
+fn local_reading_app(host: &Host) {
+    let rendered: Value = serde_json::from_str(&rendered(&app())).unwrap();
+    let source = rendered["sources"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    let text = json!({"sinks": {"local_copy": {"type": "blackhole", "inputs": [source]}}});
+    fs::write(
+        host.applier.layout.local_dir().join("copy.json"),
+        text.to_string(),
+    )
+    .unwrap();
+}
+
+/// A local file reading a source only the configuration sent has (a fresh host; the same after an
+/// empty configuration or a narrowed policy) is judged with that configuration: applied, not held.
+#[test]
+fn a_local_file_reading_a_source_only_the_configuration_sent_has_is_not_held() {
+    let mut host = Host::new();
+    fs::create_dir_all(host.applier.layout.local_dir()).unwrap();
+    fs::set_permissions(
+        host.applier.layout.local_dir(),
+        fs::Permissions::from_mode(0o750),
+    )
+    .unwrap();
+    local_reading_app(&host);
+    let report = host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
+    assert!(report.complete(), "{report:#?}");
+    assert_eq!(
+        report
+            .local
+            .as_ref()
+            .map(|local| (local.files, local.error.clone())),
+        Some((1, None))
+    );
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
+}
+
+/// When HSM's own set fails (new logins it cannot resolve), a local file reading one of its sources
+/// is not blamed: the logins are refused as before, and the folder is not judged this time.
+#[test]
+fn a_local_file_reading_hsms_source_is_not_blamed_for_logins_that_break_the_set() {
+    let mut host = Host::new();
+    let mut configuration = configuration("v1", vec![file("app.json", "r1", app())]);
+    assert!(host.apply(&configuration).complete());
+    local_reading_app(&host);
+    configuration.secrets.0.remove("short_user");
+    let report = host.apply(&configuration);
+    assert!(
+        matches!(report.secrets, Some(Err(ref reason)) if !reason.starts_with("held:")),
+        "{report:#?}"
+    );
+    assert!(
+        !report.files.values().any(|outcome| matches!(
+            outcome,
+            FileOutcome::Refused { reason, .. } if reason.starts_with("held:")
+        )),
+        "{report:#?}"
+    );
+    assert_eq!(report.local, None, "not judged while HSM's own set fails");
+    assert_eq!(report.vector, VectorOutcome::Unchanged);
+}
+
+/// Two configured sources, the first shipped to `logs.example.com`, so a narrowed policy refuses it.
+fn app_and_web(version: &str) -> HostConfiguration {
+    configuration(
+        version,
+        vec![
+            file("app.json", "r1", app()),
+            file(
+                "other.json",
+                "r1",
+                json!({"sources": {"web": {"type": "journald", "includeUnits": ["nginx.service"]}}}),
+            ),
+        ],
+    )
+}
+
+fn narrow(host: &mut Host) {
+    host.policy = Policy::parse(
+        r#"{"sinkHosts": ["store.example.org"], "journaldUnits": ["nginx.service"]}"#,
+    )
+    .unwrap();
+}
+
+/// A narrowed policy stops Vector for the file it refuses. A trusted `local` file that reads a login
+/// the configuration sent drops is held (it fails with the set the apply reaches), but what is left
+/// still loads with it and the logins in effect, so Vector starts again on what it ran before.
+#[test]
+fn a_hold_starts_vector_again_after_a_narrowed_policy_when_a_trusted_folder_loads_with_the_rest() {
+    let mut host = Host::new();
+    assert!(host.apply(&app_and_web("v1")).complete());
+    let text = json!({"sinks": {"local_login": {
+        "type": "blackhole", "inputs": [], "user": "SECRET[store.short_user]"
+    }}});
+    fs::write(
+        host.applier.layout.local_dir().join("login.json"),
+        text.to_string(),
+    )
+    .unwrap();
+    narrow(&mut host);
+    let mut configuration = app_and_web("v1");
+    configuration.secrets.0.remove("short_user");
+    let report = host.apply(&configuration);
+    let local = report.local.clone().unwrap();
+    assert!(
+        local.error.as_deref().unwrap().contains("short_user"),
+        "{report:#?}"
+    );
+    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
+    assert!(!local.vector_stopped, "{report:#?}");
+    assert_eq!(host.calls(), vec!["stop", "start"]);
+    assert!(
+        matches!(
+            &report.files["app.json"],
+            FileOutcome::Refused { kept: None, .. }
+        ),
+        "{report:#?}"
+    );
+    assert_eq!(host.config("app.json"), None);
+    assert!(host.config("other.json").is_some());
+    let written = fs::read_to_string(host.applier.layout.secrets_file()).unwrap();
+    assert!(written.contains("short_user"), "the logins in effect stay");
+}
+
+/// The same with a `local` folder that is not trusted (others may write it) but whose file would
+/// load: Vector is never started on it, since it would run that content with the store's logins.
+/// It stays stopped, and the folder's line says so.
+#[test]
+fn a_hold_for_an_untrusted_folder_leaves_vector_stopped_after_a_narrowed_policy_even_if_it_loads() {
+    let mut host = Host::new();
+    assert!(host.apply(&app_and_web("v1")).complete());
+    let text = json!({"sinks": {"local_fine": {"type": "blackhole", "inputs": []}}});
+    fs::write(
+        host.applier.layout.local_dir().join("fine.json"),
+        text.to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(
+        host.applier.layout.local_dir(),
+        fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+    narrow(&mut host);
+    let report = host.apply(&app_and_web("v1"));
+    let local = report.local.clone().unwrap();
+    assert!(local.error.as_deref().unwrap().starts_with("not trusted: "));
+    assert_eq!(report.vector, VectorOutcome::Stopped, "{report:#?}");
+    assert_eq!(host.calls(), vec!["stop"]);
+    assert!(local.vector_stopped, "{report:#?}");
+    assert!(
+        local.line().contains("Vector is stopped;"),
+        "{}",
+        local.line()
+    );
+    assert_eq!(host.config("app.json"), None);
+    assert!(host.config("other.json").is_some());
+}
+
+/// The same with a broken local file: Vector cannot load what is left with it (it would exit), so it
+/// stays stopped, and the folder's line says Vector is stopped, not that it keeps its last good
+/// configuration.
+#[test]
+fn a_hold_after_a_narrowed_policy_says_vector_is_stopped_when_it_cannot_load_the_rest() {
+    let mut host = Host::new();
+    assert!(host.apply(&app_and_web("v1")).complete());
+    broken_local(&host);
+    narrow(&mut host);
+    let report = host.apply(&app_and_web("v1"));
+    assert_eq!(report.vector, VectorOutcome::Stopped, "{report:#?}");
+    assert_eq!(host.calls(), vec!["stop"]);
+    let local = report.local.clone().unwrap();
+    assert!(local.vector_stopped, "{report:#?}");
+    assert!(
+        local.line().contains("Vector is stopped;"),
+        "{}",
+        local.line()
+    );
+}
+
+#[test]
+fn no_files_stop_vector_even_with_a_broken_local_file() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    broken_local(&host);
+    let report = host.apply(&configuration("v2", Vec::new()));
+    assert_eq!(report.vector, VectorOutcome::Stopped, "{report:#?}");
+    assert_eq!(report.files["app.json"], FileOutcome::Removed);
+    assert_eq!(report.local, None, "a stopped Vector reads no local folder");
+    assert_eq!(host.config_names(), vec!["00-base.json"]);
 }
 
 /// The checkpoint folders `data/src-<id>` of the sources of `names`, each with a read position,

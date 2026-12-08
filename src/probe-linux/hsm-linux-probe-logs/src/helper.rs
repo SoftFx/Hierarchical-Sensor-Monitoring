@@ -159,6 +159,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                             || (report.retry_wanted()
                                 && mono.saturating_duration_since(*at)
                                     >= self.settings.retry_period)
+                            // The `local` folder changed (#2118 part 8): judged again.
+                            || report.local_changed(&self.applier.layout.local_dir())
                     }
                 };
                 if due {
@@ -192,6 +194,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                 complete: report.complete(),
                 problem: problem_of(report),
             });
+            status.local.clone_from(&report.local);
             status
                 .problems
                 .extend(report.checkpoint_problems.iter().cloned());

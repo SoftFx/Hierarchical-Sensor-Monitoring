@@ -323,7 +323,9 @@ try {
             }
         }
     }
+    # The command line of an agent before 0.9.8, without the local folder: the install must add it (#2118 part 8).
     $binary = '"' + (Join-Path $installDir 'vector\bin\vector.exe') + '" --config-dir "' + (Join-Path $state 'config') + '" --watch-config --threads 2'
+    $upgradedBinary = '"' + (Join-Path $installDir 'vector\bin\vector.exe') + '" --config-dir "' + (Join-Path $state 'config') + '" --config-dir "' + (Join-Path $state 'local') + '" --watch-config --threads 2'
     New-Service -Name $vectorService -BinaryPathName $binary -DisplayName 'HSM Log Shipper' -StartupType Manual | Out-Null
     $qc = (sc.exe qc $vectorService | Out-String)
     if ($qc -notmatch 'SERVICE_START_NAME\s*:\s*LocalSystem') { throw "setup: the W1 HsmVector is not LocalSystem: $qc" }
@@ -365,7 +367,7 @@ try {
     Step 'HsmVector converted to its virtual account'
     $qc = (sc.exe qc $vectorService | Out-String); Write-Host $qc
     if ($qc -notmatch 'SERVICE_START_NAME\s*:\s*NT SERVICE\\HsmVector') { throw "the install did not convert the W1 HsmVector to NT SERVICE\HsmVector: $qc" }
-    if (-not $qc.Contains($binary)) { throw "HsmVector's command line is not: $binary" }
+    if (-not $qc.Contains($upgradedBinary)) { throw "HsmVector's command line is not: $upgradedBinary" }
     $qprivs = (sc.exe qprivs $vectorService | Out-String); Write-Host $qprivs
     $privileges = [regex]::Matches($qprivs, 'Se\w+Privilege') | ForEach-Object { $_.Value }
     if (($privileges -join ',') -ne 'SeChangeNotifyPrivilege') { throw "HsmVector's required privileges are '$($privileges -join ',')', not SeChangeNotifyPrivilege only" }
@@ -380,6 +382,7 @@ try {
     Ok "$root is $rootSddl"
     Assert-Descriptor $state 'state-dir'
     Assert-Descriptor (Join-Path $state 'config') 'zone-read'
+    Assert-Descriptor (Join-Path $state 'local') 'zone-read'
     Assert-Descriptor (Join-Path $state 'incoming') 'zone-read'
     Assert-Descriptor (Join-Path $state 'shared') 'zone-read'
     Assert-Descriptor (Join-Path $state 'data') 'zone-write'

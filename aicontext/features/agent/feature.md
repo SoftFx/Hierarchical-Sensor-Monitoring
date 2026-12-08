@@ -383,9 +383,10 @@ the service name `vector`; the MSI `C:\Program Files\Vector`):
 |---|---|
 | binary + licences | `<agent dir>\vector\` (`%ProgramFiles%\HSM Agent\vector\`) |
 | service | `HsmVector`, `NT SERVICE\HsmVector` (since W2 step 4, below; W1 registered LocalSystem), own process, **manual start**, restart on failure after 5 s / 5 s / 60 s (count reset after a day; a non-zero exit counts) |
-| command line | `"<agent dir>\vector\bin\vector.exe" --config-dir "%ProgramData%\HSM\vector\config" --watch-config --threads 2` (never `--dangerously-allow-env-var-interpolation`) |
+| command line | `"<agent dir>\vector\bin\vector.exe" --config-dir "%ProgramData%\HSM\vector\config" --config-dir "%ProgramData%\HSM\vector\local" --watch-config --threads 2` (never `--dangerously-allow-env-var-interpolation`; the second folder since #2118 part 8, below) |
 | state | `%ProgramData%\HSM\vector\` (the configuration Vector runs and the store's write logins live there): `%ProgramData%\HSM` and the folder are owned by Administrators with a protected SYSTEM + Administrators DACL; the folders inside have the zone DACLs of W2 step 4 (below), everything else owned by Administrators with only the ACEs it inherits (see **State directory** below) |
 | configuration | `%ProgramData%\HSM\vector\config\` (written by the agent only, a later part) |
+| local configuration | `%ProgramData%\HSM\vector\local\` (#2118 part 8): a Vector configuration an administrator of the host writes by hand; the agent creates the empty folder and never writes or deletes in it. Vector reads it with `config` and reloads on a change in either; the agent validates it with its own files and reports it (the **local folder** under Validate below). Kept by `--uninstall`, like `data` |
 | data | `%ProgramData%\HSM\vector\data\` (read positions, buffers; the base configuration, a later part, sets `data_dir` to it) |
 
 
@@ -497,7 +498,14 @@ that writes it is LocalSystem), so:
 - Then `HSM` and `HSM\vector` get owner Administrators and the protected DACL, the folders Vector uses
   their zone DACLs (W2 step 4, below), and every other entry inside owner Administrators and only the
   ACEs it inherits (explicit ACEs are dropped).
-  A folder is secured before it is listed, so nothing is added to it unseen. Every DACL is marked
+  A folder is secured before it is listed, so nothing is added to it unseen.
+- **`local` is a leaf** (#2118 part 8): the folder itself is checked (not a reparse point, its owner),
+  judged and given the read-zone DACL like the other state folders, but the walk never goes into it:
+  nothing inside is checked, rewritten or refused, and a rebuild moves the folder whole through its
+  handle, as it moves a file. What an administrator keeps there (a junction, a second name, a loosened
+  DACL, his own account as owner) is his; the agent's apply judges each file before Vector gets it and
+  holds HSM's changes while one is not trusted (*The local folder* below), and never fails the install
+  over it. Every DACL is marked
   auto-inherited (`SE_DACL_AUTO_INHERITED`, set by a second `SetKernelObjectSecurity` with
   `SE_DACL_AUTO_INHERIT_REQ`; creation and a plain set drop the mark): without it what is created later
   (the install's `config` and `data`, Vector's own files) got the ACEs as explicit ones, not inherited,
@@ -558,7 +566,43 @@ the SCM callbacks.
   the moves are not followed by one.
 - **Validate** (`win/validate.rs`): `vector.exe validate --no-environment --resolve-secrets` with a
   restricted token (`DISABLE_MAX_PRIVILEGE`, low integrity), in a job object (kill on close, 512 MiB,
-  no breakaway), with an empty environment and a 60 s timeout.
+  no breakaway), with an empty environment and a 60 s timeout. Every validate takes the `local` folder
+  too (`--config-dir`), as Vector loads it.
+- **The local folder** (#2118 part 8, ADR-0026 point 15 as amended): each apply first judges
+  `local`. It must be trusted: the folder, its component folders and its files not reparse points, no
+  file with a second name (a hard link), owned by SYSTEM, the Administrators group or a member of it
+  (on a client edition an administrator's new file is owned by his own account; membership as Authz
+  computes it, nested groups included) or the agent's own account, and with no allow ACE that gives
+  anyone else a write, delete or security right (`win/policy_file.rs` `check_entry`; the policy file
+  itself keeps the stricter rule, group only). Membership is looked up only for an account SID
+  (`S-1-5-21-…`, `S-1-12-…`), once per SID for the life of the agent process, since Authz may ask a
+  domain controller and the check runs every pass: a verdict once reached stands until the agent
+  restarts (an administrator demoted meanwhile stays trusted until then). A lookup that fails (a
+  controller that does not answer) is not kept: the entry is not trusted that pass (`not trusted:
+  <path>: membership of <SID> could not be checked: <error>`), and the next pass tries again. Each folder is judged before it is listed and each file
+  before it is opened, and a file is opened without following a reparse point, so nothing behind a
+  linked component folder is read; `--install` (`PrepareVectorState`) sets the read-zone DACL on the
+  folder on every install and upgrade, not only when it creates it, and never walks into it (*State
+  directory* above). A trusted folder is validated with the set the apply would reach: `local` is
+  blamed only when that set validates without it and fails with it, so a local file reading a source
+  HSM sends in the same configuration is not held. When `local` is what fails (not trusted, or Vector
+  refuses it), the apply changes nothing (no file written, no reload, no restart: Vector keeps running
+  its last good configuration, its own reload of a broken file refused), every change the server sent
+  is refused as `held: the local Vector configuration is invalid: <why>` (`not trusted: <path>: its
+  DACL lets someone other ...`, or Vector's first error line), and a change in the folder (a file
+  added, removed or edited, its content checksum included, or its trust) makes the next pass apply
+  again. If a narrowed policy has just stopped Vector for a file it no longer allows, a hold starts
+  Vector again with what is left only when `local` is trusted (the hold is for a file of it that does
+  not validate with the set the apply reaches) and Vector can load what is left with it. A folder that
+  is not trusted or cannot be read never gets Vector started on it, even when it would load: Vector
+  would run its content with the store's logins. Otherwise Vector stays stopped and the state says
+  so. A configuration with no
+  file is not held: Vector stops. The state goes to the server as the comment of `Product
+  logs/Configuration` (`Local Vector config on this host: N files, valid. Not managed by HSM.` or `...,
+  invalid: <error>. Not managed by HSM. Vector keeps its last good configuration; HSM's changes wait
+  until it is fixed.`, `Vector is stopped` in place of the middle sentence when it is), and the sensor
+  is Error while it is invalid. The portable code is the Linux probe's
+  `apply/local.rs`; the two agents share it.
 - **Service** (`win/service.rs`): `HsmVector` through the agent's SCM code (callbacks in
   `hsm_logs_host_t`); a service an administrator disabled is never started, stopped into manual or
   restarted. Reload: Vector has no `SIGHUP` on Windows, so the base file is rewritten (same bytes) for
@@ -609,7 +653,7 @@ Administrators, `VS` = `NT SERVICE\HsmVector`:
 |---|---|---|
 | `HSM` | `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` | nothing (traverse only, through `SeChangeNotifyPrivilege`; `%ProgramData%` lets every account open it) |
 | `HSM\vector` | + `(A;;0x1200a9;;;VS)`, on the folder itself, not inherited | read and execute of the folder: Vector expands `--config-dir` as a glob, which opens every folder on the way, and does not start without it (1067 in the first elevated CI run; modify or read and execute on this folder alone let it run, list and read attributes without the rest did not). It sees the names in the folder, nothing in `staging`, `handover` or `applied.json` |
-| `config`, `incoming`, `shared` | + `(A;OICI;0x1200a9;;;VS)` | read and execute: the configuration; where it is written before it is moved into `config` (#2113: a moved file keeps its ACL, so `incoming` has `config`'s); the logins (`shared\secrets.json`, the `file` secret backend) |
+| `config`, `local`, `incoming`, `shared` | + `(A;OICI;0x1200a9;;;VS)` | read and execute: the configuration; the administrator's own configuration (#2118 part 8: the folder only; the install never walks into it, and its entries keep what the administrator gave them, judged by the apply instead); where it is written before it is moved into `config` (#2113: a moved file keeps its ACL, so `incoming` has `config`'s); the logins (`shared\secrets.json`, the `file` secret backend) |
 | `data`, `metrics` | + `(A;OICI;0x1301bf;;;VS)` | modify (no `WRITE_DAC`, `WRITE_OWNER`, delete of the folder itself): read positions, buffers, its internal metrics |
 | `staging`, `handover`, `applied.json` | inherited SY + BA only | nothing: the candidate configuration and its logins before validation, the host configuration the agent fetched, what the last pass applied |
 
@@ -850,6 +894,8 @@ it (`linux-probe/feature.md` → *Multi-line records*). `tests/bundled_vector.rs
 agent lanes. No C++ change.
 
 0.9.7 (#2118 part 7): `hsm-agent --allow-logs-folder <folder>`, run elevated by the host's administrator, adds the folder to `readRoots` of `vector\policy.json` (through the shared crate's `hsm_logs_allow_read_root`) and grants `NT SERVICE\HsmVector` read of it, below; see *`hsm-agent --allow-logs-folder`* above.
+
+0.9.8 (#2118 part 8): Vector also reads `%ProgramData%\HSM\vector\local\`, the host administrator's own configuration (a second `--config-dir`); `--install` gives it the read-zone ACL every time, and the shared crate holds HSM's changes while that folder is not trusted or does not validate (see *The local folder* above).
 
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 

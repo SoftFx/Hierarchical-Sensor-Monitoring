@@ -47,10 +47,29 @@ namespace HSMServer.Core.ProductLogs.Host
     /// <summary>
     /// What an agent reports through its sensors (<c>Product logs/Configuration</c>, <c>Product logs/Sources/&lt;id&gt;</c>).
     /// <see cref="Platform"/>: the platform whose configuration has the version reported (the one composed now, else the
-    /// one last delivered with that version); null when no platform's has it.
+    /// one last delivered with that version); null when no platform's has it. <see cref="Local"/>: the host's line about
+    /// its <c>local</c> Vector folder (#2118 part 8), the comment of <c>Configuration</c>; null when the agent sends none.
     /// </summary>
     public sealed record HostReportedState(string Host, string Version, bool Applied, string Problem, string Text, SensorStatus Status, DateTime At,
-        IReadOnlyList<HostReportedSource> Sources, HostPlatform? Platform = null);
+        IReadOnlyList<HostReportedSource> Sources, HostPlatform? Platform = null, HostLocalConfig Local = null);
+
+    /// <summary>
+    /// The <c>local</c> folder beside the one HSM writes on a host (#2118 part 8): a Vector configuration made by hand on
+    /// the host, which HSM does not manage. <see cref="Text"/>: the agent's line, shown as it is; <see cref="Valid"/>:
+    /// whether it validates with HSM's configuration (while it does not, the host keeps its last good configuration and
+    /// HSM's changes wait).
+    /// </summary>
+    public sealed record HostLocalConfig(string Text, bool Valid)
+    {
+        // The agents' line (status.rs, LocalStatus::line): "<Prefix> N files, valid. ..." or "<Prefix> N files, invalid: ...".
+        public const string Prefix = "Local Vector config on this host:";
+
+        /// <summary>The line of a <c>Configuration</c> comment; null for any other comment (or none).</summary>
+        public static HostLocalConfig Parse(string comment) =>
+            comment is not null && comment.StartsWith(Prefix, StringComparison.Ordinal)
+                ? new HostLocalConfig(comment, !comment.Contains(", invalid: ", StringComparison.Ordinal))
+                : null;
+    }
 
     public sealed record HostReportedSource(string ComponentId, string SourceId, string State, string Detail, DateTime At);
 
@@ -336,7 +355,7 @@ namespace HSMServer.Core.ProductLogs.Host
                         .ToList();
 
                     hosts.Add(new HostReportedState(host, version, applied, problem, text, value?.Status ?? SensorStatus.Ok, value?.LastUpdateTime ?? DateTime.MinValue, sources,
-                        PlatformOf(version, compositions, deliveries)));
+                        PlatformOf(version, compositions, deliveries), HostLocalConfig.Parse(value?.Comment)));
                 }
             }
 

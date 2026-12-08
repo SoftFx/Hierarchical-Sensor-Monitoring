@@ -192,6 +192,8 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
                                 || last_policy != policy
                                 || (report.retry_wanted()
                                     && mono.saturating_duration_since(*at) >= self.retry_period)
+                                // The `local` folder changed (#2118 part 8): judged again.
+                                || report.local_changed(&self.applier.layout.local_dir())
                         }
                     };
                     if due {
@@ -225,6 +227,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
                 complete: report.complete(),
                 problem: problem_of(report),
             });
+            status.local.clone_from(&report.local);
             status
                 .problems
                 .extend(report.checkpoint_problems.iter().cloned());

@@ -497,6 +497,48 @@ source has no limit on a joined record (its `max_line_bytes` holds per line); th
 shared pipeline cuts a record too long for the store. An agent before 0.18.6 refuses the field as
 unknown, per file.
 
+*The local folder (`/var/lib/hsm-vector/local`, since 0.18.8, #2118 part 8; ADR-0026 point 15 as
+amended).* The host administrator's own Vector configuration, beside HSM's: `hsm-vector.service`
+passes it as a second `--config-dir`, so Vector loads both and its `--watch-config` reloads on a change
+in either. postinst creates it empty when it is missing and sets the folder itself (not what is in
+it) to root:hsm-vector 0750 on every configure; a link there is left alone (the probe refuses it); the
+probe never writes or deletes in it; remove keeps it, purge deletes it. Vector loads the
+folder's top-level `*.toml`, `*.yaml`, `*.yml` and `*.json` and its `sources/`, `transforms/`,
+`sinks/`, `enrichment_tables/` and `tests/` folders (`apply/local.rs` lists the same). The policy does
+not apply to it (it is the administrator's; root writes it), and it is not checked for conflicts by HSM:
+Vector's own validate does that across the two folders (a duplicate component id, a second
+`data_dir`).
+Each apply pass first checks that the folder is trusted: the folder, its component folders and its
+files not links, no file with a second name (a hard link: its other name may be anywhere), owned by
+root (or the probe's own uid, for the tests) and not writable by group or others; otherwise it fails as
+`not trusted: <path> is writable by group or others (mode 777)` (or `is a link`, `has 2 names (a hard
+link)`, `is not root's (uid N)`, `is not a regular file`) without a validate. Each folder is judged
+before it is listed and each file before it is opened, and only a regular file is opened
+(`O_NOFOLLOW|O_NONBLOCK`), so the probe, as root, never reads past `local` through a linked component
+folder or blocks on a FIFO or a device; the first thing not trusted ends the check. A trusted folder is validated with the set
+the apply would reach (`--config-dir local`; with no file in it, no validate): the folder is blamed
+only when that set validates without it and fails with it, so a local sink reading a source HSM sends
+in the same configuration is not held, and when HSM's own set fails (new logins that break it) the
+folder is not judged that pass. When the folder is what fails (not trusted, or the set without it
+validates), nothing is changed: no
+file written, no reload, no restart, so Vector keeps running its last good configuration (it refuses
+its own reload of the broken file, `reload aborted`, and a restart would not start); every file the
+server sent is reported as it was applied, or refused `held: the local Vector configuration is
+invalid: <why>` with its last good version kept. Each pass compares the folder's snapshot (names,
+sizes, times, a CRC-64 of each file's content, and whether it is trusted) with the last one, so fixing
+the folder applies again at the next tick. The
+state is the comment of the `Configuration` sensor: `Local Vector config on this host: N files, valid.
+Not managed by HSM.`, or `..., invalid: <first error line>. Not managed by HSM. Vector keeps its last
+good configuration; HSM's changes wait until it is fixed.` with the sensor Error. If a narrowed
+policy has just stopped Vector for a file it no longer allows, the hold starts Vector again with what
+is left only when the folder is trusted (the hold is for a file of it that does not validate with the
+set the apply reaches) and Vector validates what is left with it. A folder that is not trusted or
+cannot be read never gets Vector started on it, even when it would load (Vector would run its content
+with the store's logins); then, or when the rest does not validate with the folder, Vector stays
+stopped and the comment says `Vector is stopped` instead. Vector runs only
+while HSM sends a configuration, so the folder is read only then: a configuration with no file is not
+held by it (Vector stops, and the folder is neither validated nor reported).
+
 *The local policy (`policy`; `/etc/hsm-linux-probe/logs-policy.json`, root 0644, seeded by postinst
 from `packaging/logs-policy.example.json`).* `{sinkHosts: [], readRoots: ["/var/log/hsm"],
 deletionRoots: ["/var/log/hsm"], minRetentionSecs: 3600, deleteUndelivered: true, journaldUnits: [],
@@ -862,7 +904,7 @@ Modules:
   log folder, or a linked folder matched by a wildcard, shipped root-only files): the unit starts
   from `TemporaryFileSystem=/:ro` and binds read-only `/usr`, `/lib`, `/lib64`, `/bin`, `/sbin`,
   `/etc/ssl/certs`, `resolv.conf`, `nsswitch.conf`, `hosts`, `localtime`, `ld.so.cache`, `passwd`,
-  `group`, `/var/lib/hsm-vector/config` and `/var/lib/hsm-vector/shared` (the logins and the
+  `group`, `/var/lib/hsm-vector/config`, `/var/lib/hsm-vector/local` (from 0.18.8) and `/var/lib/hsm-vector/shared` (the logins and the
   metrics socket; not `staging/`, `applied.json` or `deleting.json`), and read-write only
   `/var/lib/hsm-vector/data`; `/proc` (`ProtectProc=invisible`, and its own PID namespace,
   `PrivatePIDs=yes`), `/dev` (`PrivateDevices`) and a private `/tmp` as before.

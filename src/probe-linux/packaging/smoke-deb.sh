@@ -263,6 +263,9 @@ VPASSWD="$(getent passwd hsm-vector)" || fail "postinst did not create the hsm-v
 [[ "$VPASSWD" == *":/nonexistent:/usr/sbin/nologin" ]] || fail "hsm-vector has an unexpected home or shell"
 [[ "$(stat -c '%U:%G %a' /var/lib/hsm-vector)" == "root:hsm-vector 750" ]] ||
     fail "/var/lib/hsm-vector is $(stat -c '%U:%G %a' /var/lib/hsm-vector), expected root:hsm-vector 750"
+# The local folder (#2118 part 8): Vector's second --config-dir, empty, root's, Vector's group reads.
+[[ "$(stat -c '%U:%G %a' /var/lib/hsm-vector/local)" == "root:hsm-vector 750" ]] ||
+    fail "/var/lib/hsm-vector/local is $(stat -c '%U:%G %a' /var/lib/hsm-vector/local), expected root:hsm-vector 750"
 cmp /usr/share/hsm-linux-probe/logs-policy.example.json /etc/hsm-linux-probe/logs-policy.json ||
     fail "postinst did not seed /etc/hsm-linux-probe/logs-policy.json"
 [[ "$(stat -c '%U %a' /etc/hsm-linux-probe/logs-policy.json)" == "root 644" ]] ||
@@ -286,7 +289,7 @@ grep -qx 'TemporaryFileSystem=/:ro' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service does not start from an empty root"
 grep -qx 'PrivatePIDs=yes' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service shares the host's PID namespace"
-grep -qx 'BindReadOnlyPaths=/var/lib/hsm-vector/config /var/lib/hsm-vector/shared' /lib/systemd/system/hsm-vector.service ||
+grep -qx 'BindReadOnlyPaths=/var/lib/hsm-vector/config /var/lib/hsm-vector/local /var/lib/hsm-vector/shared' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service binds more of the helper's state than config/ and shared/"
 # Each unit requires the unit that makes its view, which is part of it.
 for unit in hsm-vector:read hsm-linux-probe-logs:delete; do
@@ -384,7 +387,16 @@ fi
 echo "==> reinstall keeps an edited config (no conffile prompt)"
 sed -i 's/"level": "info"/"level": "warn"/' /etc/hsm-linux-probe/config.json
 EDITED="$(sha256sum /etc/hsm-linux-probe/config.json)"
+# The local folder (#2118 part 8) loosened by hand, with a file in it: the configure puts the
+# folder back to root:hsm-vector 0750 and leaves the file as it is.
+chown nobody /var/lib/hsm-vector/local
+chmod 0777 /var/lib/hsm-vector/local
+printf '# kept\n' > /var/lib/hsm-vector/local/kept.toml
 apt-get install -y -qq --reinstall "$DEB" </dev/null >/dev/null
+[[ "$(stat -c '%U:%G %a' /var/lib/hsm-vector/local)" == "root:hsm-vector 750" ]] ||
+    fail "the reinstall left /var/lib/hsm-vector/local $(stat -c '%U:%G %a' /var/lib/hsm-vector/local)"
+[[ "$(cat /var/lib/hsm-vector/local/kept.toml)" == "# kept" ]] || fail "the reinstall changed a local file"
+rm /var/lib/hsm-vector/local/kept.toml
 [[ "$(sha256sum /etc/hsm-linux-probe/config.json)" == "$EDITED" ]] || fail "the reinstall changed the operator's config"
 if ls /etc/hsm-linux-probe/*.dpkg-* >/dev/null 2>&1; then
     fail "dpkg left conffile debris: $(ls /etc/hsm-linux-probe/)"
@@ -421,6 +433,7 @@ apt-get remove -y -qq hsm-linux-probe >/dev/null
 [[ ! -e /var/lib/hsm-vector/incoming ]] || fail "remove left the folder Vector's configuration is written in"
 [[ ! -e /var/lib/hsm-vector/secrets.json ]] || fail "remove left the log store's write login in secrets.json"
 [[ ! -e /var/lib/hsm-vector/shared ]] || fail "remove left the shared folder: $(ls -A /var/lib/hsm-vector/shared)"
+[[ -d /var/lib/hsm-vector/local ]] || fail "remove dropped the administrator's local Vector folder"
 [[ ! -e /run/hsm-linux-probe-view ]] || fail "remove left the views: $(find /run/hsm-linux-probe-view)"
 [[ -e /var/lib/hsm-vector/data/files_root/checkpoints.json ]] || fail "remove dropped Vector's read positions"
 [[ ! -e /var/lib/hsm-vector/applied.json ]] || fail "remove left the record of the applied configuration"
