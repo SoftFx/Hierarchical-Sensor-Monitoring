@@ -10,7 +10,8 @@
 //!
 //! * sources: `file` (absolute include and exclude patterns, no `.` or `..`, under the policy's
 //!   `readRoots`; a source marked `logFilesOnly`, a module's folder of #2118, reads only the
-//!   extensions of [`LOG_FILE_EXTENSIONS`]), `journald` (units only, at least one), `docker_logs` (name, image and label
+//!   extensions of [`LOG_FILE_EXTENSIONS`]; a `startPattern`, a regex the helper compiles, becomes
+//!   Vector's `multiline`), `journald` (units only, at least one), `docker_logs` (name, image and label
 //!   filters only: the default socket, no TLS);
 //! * a Windows agent's sources instead (#2040, part W2; the policy's [`Platform`] says which,
 //!   [`FileSpec::parse_for`]): `file` with a `root` (`convention`, the agent's
@@ -89,6 +90,14 @@ pub const MAX_COMPONENTS: usize = 256;
 /// must end with one of them (any case) and hold no `[`, `]`, `{` or `}`, so a `*` or `?` before
 /// the extension is the only wildcard and no name with another extension can match.
 pub const LOG_FILE_EXTENSIONS: &[&str] = &[".log", ".csv"];
+/// Longest start pattern of a `file` source (#2118, part 3), in characters: the server's limit on
+/// the start pattern of a parsing (`ProductLogsValidator.MaxPatternLength`).
+pub const MAX_START_PATTERN_CHARS: usize = 2000;
+/// How long Vector waits for the next line of a multi-line record before it sends the record as
+/// it has it (`multiline.timeout_ms`, which Vector requires). One second: the lines of one record,
+/// a stack trace, are written at once, so a longer wait only delays the last record of a file that
+/// stopped growing, and a much shorter one could cut a record its writer flushes in parts.
+pub const MULTILINE_TIMEOUT_MS: u64 = 1000;
 /// A Windows `file` source's `root` that names the agent's conventional root
 /// (`%ProgramData%\HSM\logs`), as the server writes it.
 pub const CONVENTION_ROOT: &str = "convention";
@@ -140,6 +149,11 @@ pub struct FileSourceSpec {
     /// A module's log folder (#2118): only files of [`LOG_FILE_EXTENSIONS`] are read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log_files_only: bool,
+    /// The regex a record starts with (#2118, part 3): rendered as Vector's `multiline`, so the
+    /// lines up to the next line that matches it (a stack trace) are one event
+    /// ([`check_start_pattern`], [`MULTILINE_TIMEOUT_MS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_pattern: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +229,8 @@ mod linux {
         pub glob_minimum_cooldown_ms: Option<u64>,
         #[serde(default)]
         pub log_files_only: bool,
+        #[serde(default)]
+        pub start_pattern: Option<String>,
     }
 
     impl From<Spec> for FileSpec {
@@ -233,6 +249,7 @@ mod linux {
                             delete_outside_root: file.delete_outside_root,
                             glob_minimum_cooldown_ms: file.glob_minimum_cooldown_ms,
                             log_files_only: file.log_files_only,
+                            start_pattern: file.start_pattern,
                         }),
                         Source::Journald(journald) => SourceSpec::Journald(journald),
                         Source::DockerLogs(docker) => SourceSpec::DockerLogs(docker),
@@ -290,6 +307,8 @@ mod windows {
         pub glob_minimum_cooldown_ms: Option<u64>,
         #[serde(default)]
         pub log_files_only: bool,
+        #[serde(default)]
+        pub start_pattern: Option<String>,
     }
 
     impl From<Spec> for FileSpec {
@@ -308,6 +327,7 @@ mod windows {
                             delete_outside_root: file.delete_outside_root,
                             glob_minimum_cooldown_ms: file.glob_minimum_cooldown_ms,
                             log_files_only: file.log_files_only,
+                            start_pattern: file.start_pattern,
                         }),
                         Source::WindowsEventLog(events) => SourceSpec::WindowsEventLog(events),
                     };
@@ -600,6 +620,32 @@ pub fn check_log_file_pattern(what: &str, pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The start pattern of a `file` source (#2118, part 3): 1 to [`MAX_START_PATTERN_CHARS`]
+/// characters, no control characters, no `SECRET[`, and a regex the `regex` crate compiles, as
+/// Vector compiles it when the source starts. `vector validate` does not compile it, so this is
+/// the only check before Vector runs it.
+pub fn check_start_pattern(what: &str, pattern: &str) -> Result<(), String> {
+    if pattern.is_empty() || pattern.chars().count() > MAX_START_PATTERN_CHARS {
+        return Err(format!(
+            "{what}: empty or longer than {MAX_START_PATTERN_CHARS} characters"
+        ));
+    }
+    if pattern.chars().any(char::is_control) {
+        return Err(format!("{what}: control characters"));
+    }
+    if pattern.contains("SECRET[") {
+        return Err(format!("{what}: SECRET[ is allowed in auth only"));
+    }
+    if let Err(error) = Regex::new(pattern) {
+        let error = error.to_string();
+        return Err(format!(
+            "{what}: not a valid regex ({})",
+            error.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+        ));
+    }
+    Ok(())
+}
+
 /// The folder a pattern reads under: the part before its first wildcard, up to its last `/`.
 pub fn pattern_folder(pattern: &str) -> &str {
     platform::pattern_folder(pattern, PathFlavor::Posix)
@@ -744,6 +790,9 @@ impl FileSpec {
                     if file.max_line_bytes == 0 || file.max_line_bytes > 1 << 30 {
                         return Err(format!("{what}: maxLineBytes 1 to 1 GiB"));
                     }
+                    if let Some(pattern) = &file.start_pattern {
+                        check_start_pattern(&format!("{what}: startPattern"), pattern)?;
+                    }
                 }
                 SourceSpec::Journald(journald) => {
                     if journald.include_units.is_empty() {
@@ -878,6 +927,17 @@ impl FileSpec {
                     });
                     if let Some(cooldown) = file.glob_minimum_cooldown_ms {
                         table["glob_minimum_cooldown_ms"] = json!(cooldown);
+                    }
+                    if let Some(pattern) = &file.start_pattern {
+                        // A record is a line that matches the pattern and the lines after it up
+                        // to the next one that does (`halt_before`); a line before the first
+                        // match is a record of its own.
+                        table["multiline"] = json!({
+                            "start_pattern": pattern,
+                            "condition_pattern": pattern,
+                            "mode": "halt_before",
+                            "timeout_ms": MULTILINE_TIMEOUT_MS,
+                        });
                     }
                     table
                 }
@@ -1058,6 +1118,9 @@ fn check_windows_file(what: &str, file: &FileSourceSpec, policy: &Policy) -> Res
     }
     if file.max_line_bytes == 0 || file.max_line_bytes > 1 << 30 {
         return Err(format!("{what}: maxLineBytes 1 to 1 GiB"));
+    }
+    if let Some(pattern) = &file.start_pattern {
+        check_start_pattern(&format!("{what}: startPattern"), pattern)?;
     }
     Ok(())
 }
@@ -2119,5 +2182,105 @@ mod tests {
         linux["sources"]["app"]["include"] = json!(["/var/log/billing/api/*.log"]);
         let error = render(&linux, &policy()).unwrap_err();
         assert!(error.contains("readRoots"), "{error}");
+    }
+
+    /// #2118, part 3: a start pattern becomes Vector's `multiline` on that `file` source, on
+    /// both platforms; a source without one renders as before.
+    #[test]
+    fn a_start_pattern_renders_as_multiline_on_its_file_source() {
+        let pattern = r"^\d{4}-\d{2}-\d{2} ";
+        let multiline = json!({
+            "start_pattern": pattern, "condition_pattern": pattern,
+            "mode": "halt_before", "timeout_ms": MULTILINE_TIMEOUT_MS
+        });
+
+        let before = render(&standard(), &policy()).unwrap();
+        let mut spec = standard();
+        spec["sources"]["app"]["startPattern"] = json!(pattern);
+        let text = render(&spec, &policy()).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["sources"]["app"]["multiline"], multiline);
+        assert!(!text.contains("startPattern"));
+        check_rendered(&text, &policy()).unwrap();
+        // The rest of the file is what it was.
+        let mut without: Value = value.clone();
+        without["sources"]["app"]
+            .as_object_mut()
+            .unwrap()
+            .remove("multiline");
+        assert_eq!(
+            without,
+            serde_json::from_str::<Value>(&before).unwrap(),
+            "only multiline is added"
+        );
+        assert!(!before.contains("multiline"));
+        // The deletion rule follows the source as before.
+        let topology = crate::topology::Topology::from_files([
+            (
+                "00-base.json",
+                r#"{"data_dir": "/var/lib/hsm-vector/data"}"#,
+            ),
+            ("app.json", text.as_str()),
+        ])
+        .unwrap();
+        assert!(topology.file_sources()[0].deletion_blockers.is_empty());
+
+        let mut windows = windows_standard();
+        windows["sources"]["gw"]["startPattern"] = json!(pattern);
+        let text = render(&windows, &windows_policy()).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["sources"]["gw"]["multiline"], multiline);
+        assert!(value["sources"]["root"].get("multiline").is_none());
+    }
+
+    /// A start pattern the agent would render into a source Vector cannot start is refused
+    /// before `vector validate`, which does not compile it.
+    #[test]
+    fn a_start_pattern_that_is_not_a_plain_regex_is_refused() {
+        for (name, pattern) in [
+            ("not a string", json!(42)),
+            ("empty", json!("")),
+            ("unbalanced", json!(r"^(\d{4}-")),
+            ("unknown escape", json!(r"^\q")),
+            ("backreference", json!(r"^(a)\1")),
+            ("line break", json!("^a\nb")),
+            ("tab", json!("^a\tb")),
+            ("secret", json!("^SECRET[store.x]")),
+            ("too long", json!("a".repeat(MAX_START_PATTERN_CHARS + 1))),
+        ] {
+            let mut spec = standard();
+            spec["sources"]["app"]["startPattern"] = pattern.clone();
+            let error = render(&spec, &policy());
+            assert!(error.is_err(), "{name}: accepted {pattern}");
+            let mut windows = windows_standard();
+            windows["sources"]["gw"]["startPattern"] = pattern.clone();
+            assert!(
+                render(&windows, &windows_policy()).is_err(),
+                "{name}: a Windows agent accepted {pattern}"
+            );
+        }
+        let mut spec = standard();
+        spec["sources"]["app"]["startPattern"] = json!(r"^(\d{4}-");
+        let error = render(&spec, &policy()).unwrap_err();
+        assert!(
+            error.starts_with("source 'app': startPattern: not a valid regex (")
+                && !error.contains('\n'),
+            "{error}"
+        );
+        // What a start pattern may be besides: any characters that are not control ones, up to
+        // the limit.
+        for pattern in [
+            r"^\[\d{2}:\d{2}:\d{2}\]",
+            r"^(?:INFO|WARN|ERROR)\b",
+            "^Ошибка",
+            &"a".repeat(MAX_START_PATTERN_CHARS),
+        ] {
+            spec["sources"]["app"]["startPattern"] = json!(pattern);
+            render(&spec, &policy()).unwrap_or_else(|error| panic!("{pattern}: {error}"));
+        }
+        // On a source that is not a file: an unknown field.
+        let mut spec = standard();
+        spec["sources"]["web"]["startPattern"] = json!("^a");
+        assert!(render(&spec, &policy()).is_err());
     }
 }
