@@ -52,6 +52,14 @@ services:
     container_name: hsm-server
     restart: unless-stopped
     user: '0'
+    # Cap what Docker keeps of the container's stdout/stderr (`docker logs`). The json-file
+    # driver has no size limit by default, so that file grows for as long as the container
+    # lives. HSM's own logs under Logs/ (nlog.config) are separate and are capped there.
+    logging:
+      driver: json-file
+      options:
+        max-size: '50m'
+        max-file: '3'
     # No ports: HSM is reachable only through caddy.
     healthcheck:
       # Byte-identical to the one the image itself now carries (#1465, see
@@ -103,6 +111,12 @@ services:
     image: 'hsmonitoring/hsm-caddy:2.11.4-9'
     container_name: hsm-caddy
     restart: unless-stopped
+    # Same cap as app: without it Caddy's log grows for as long as the container lives.
+    logging:
+      driver: json-file
+      options:
+        max-size: '50m'
+        max-file: '3'
     depends_on:
       app:
         condition: service_healthy
