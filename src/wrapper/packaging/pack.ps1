@@ -10,7 +10,7 @@
   Called by .github/workflows/hsm-wrapper-release.yml on a `wrapper-v*` tag push (cuts a GitHub
   Release) or a manual dispatch (uploads the zip as a workflow artifact). Run it locally the same way:
 
-    pwsh src/wrapper/packaging/pack.ps1 -BuildDir build/wrapper -Version 2.1.0
+    pwsh src/wrapper/packaging/pack.ps1 -BuildDir build/wrapper -Version 2.2.0
 
   Expects the wrapper to have been CMake-built for BOTH configs first, with a vcpkg checkout at the
   builtin-baseline of src/wrapper/vcpkg.json (see packaging/README.md, "Building the bundle locally"):
@@ -187,6 +187,12 @@ bytes: it is larger than a collector session frame (M bytes)." (in `.module/Coll
 counted in `Queue overflow`. Over HTTP files up to 10 MiB are posted. If your host sends larger files,
 turn the server's file connections on or call `proxy.UseHttpTransport()` (raising `MaxFrameBytes` helps
 little: the collector uses at most 8 MiB of a frame, about 2 MiB of file in the worst case). Large files as a feature: HSM epic #1882.
+
+**The module's log folder (2.2.0).** `proxy.ReportLogFolder(folder)` names the folder the module writes
+its logs to, so the server can read them; false when the folder or the module is empty. Sent by every
+`Start` (and at once while running) in a request of its own; the report names no host (the wrapper has no
+computer name), so the server reads the folder on every host of the product. A server older than log
+folder reports refuses it with 400: logged, nothing else is lost.
 
 **Table sensors** come through `proxy.Native()`: `#include <hsm_collector/tables.hpp>` and call
 `proxy.Native().CreateTableSensor(path, options)`. They need the session and a server with the table
