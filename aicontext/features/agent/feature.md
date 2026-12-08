@@ -574,7 +574,12 @@ the SCM callbacks.
   (on a client edition an administrator's new file is owned by his own account; membership as Authz
   computes it, nested groups included) or the agent's own account, and with no allow ACE that gives
   anyone else a write, delete or security right (`win/policy_file.rs` `check_entry`; the policy file
-  itself keeps the stricter rule, group only). Each folder is judged before it is listed and each file
+  itself keeps the stricter rule, group only). Membership is looked up only for an account SID
+  (`S-1-5-21-…`, `S-1-12-…`), once per SID for the life of the agent process, since Authz may ask a
+  domain controller and the check runs every pass: a verdict once reached stands until the agent
+  restarts (an administrator demoted meanwhile stays trusted until then). A lookup that fails (a
+  controller that does not answer) is not kept: the entry is not trusted that pass (`not trusted:
+  <path>: membership of <SID> could not be checked: <error>`), and the next pass tries again. Each folder is judged before it is listed and each file
   before it is opened, and a file is opened without following a reparse point, so nothing behind a
   linked component folder is read; `--install` (`PrepareVectorState`) sets the read-zone DACL on the
   folder on every install and upgrade, not only when it creates it, and never walks into it (*State
