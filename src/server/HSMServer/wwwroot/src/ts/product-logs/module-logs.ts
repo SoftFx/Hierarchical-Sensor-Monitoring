@@ -1,0 +1,523 @@
+// The simple path of product logs (#2118), two tabs of the page:
+// - "Logs of a product": the product's module table (Module | Log folder | Set by | State), the folder each module writes
+//   its logs to, entered by an administrator;
+// - "Logs of a type": the type's tree module -> kind, and the kind editor (name, file mask, parsing with its start pattern
+//   and VRL). A parsing is shared by the kinds that choose it; "New parsing" gives the kind its own copy.
+// Each Save writes the whole table or tree with the revision it was read at; a concurrent change is refused (409).
+
+import { failed, get, ModuleFolder, ModuleLog, PageData, Parsing, post, ProductModuleLogs, ProductType, TypeKind, TypeModule } from './api';
+import { reportFailure, showSummary } from './errors';
+import { button, byId, cell, clear, el, noteRow, setText, show, whileSaving } from './dom';
+
+export interface ModuleLogsTabs {
+    loadProduct(): Promise<void>;
+    loadType(): Promise<void>;
+}
+
+const StateNames: Record<string, string> = {
+    noKinds: 'No kinds',
+    notAllowed: 'Not allowed on this host',
+    problem: 'Problem',
+    notSent: 'Not sent',
+    waiting: 'Waiting for hosts',
+    read: 'Read',
+};
+
+const StateClasses: Record<string, string> = {
+    noKinds: 'bg-secondary',
+    notAllowed: 'bg-warning text-dark',
+    problem: 'bg-danger',
+    notSent: 'bg-secondary',
+    waiting: 'bg-info text-dark',
+    read: 'bg-success',
+};
+
+function stateBadge(state: string | null | undefined, detail: string | null | undefined): HTMLElement {
+    const badge = el('span', { className: `badge ${StateClasses[state ?? ''] ?? 'bg-secondary'}`, text: StateNames[state ?? ''] ?? state ?? '' });
+
+    if (detail)
+        badge.title = detail;
+
+    return badge;
+}
+
+function originName(origin: string | null | undefined): string {
+    return origin === 'collector' ? 'Collector' : 'Administrator';
+}
+
+function fillSelect(select: HTMLSelectElement, items: { value: string; text: string }[], selected: string | null, placeholder?: string): void {
+    clear(select);
+
+    if (placeholder !== undefined)
+        select.appendChild(el('option', { text: placeholder, attrs: { value: '' } }));
+
+    for (const item of items)
+        select.appendChild(el('option', { text: item.text, attrs: { value: item.value } }));
+
+    select.value = selected ?? '';
+}
+
+export function initModuleLogs(data: PageData): ModuleLogsTabs {
+    return {
+        loadProduct: initProductTab(data),
+        loadType: initTypeTab(data),
+    };
+}
+
+
+// === Logs of a product ===
+
+function initProductTab(data: PageData): () => Promise<void> {
+    const select = byId<HTMLSelectElement>('plModProductSelect');
+    const empty = byId('plModEmpty');
+    const pane = byId('plMod');
+    const rowsBody = byId('plModRows');
+    const summary = byId('plModSummary');
+    const dirtyNote = byId('plModDirty');
+    let productId: string | null = data.productId ?? null;
+    let answer: ProductModuleLogs | null = null;
+    let rows: (ModuleFolder & { state?: ModuleLog })[] = [];
+    let filled = false;
+
+    function markDirty(dirty: boolean): void {
+        show(dirtyNote, dirty);
+    }
+
+    function render(): void {
+        clear(rowsBody);
+
+        if (rows.length === 0)
+            rowsBody.appendChild(noteRow('No module folder yet.', 5));
+
+        rows.forEach((row, index) => {
+            const module = el('input', { className: 'form-control form-control-sm', attrs: { placeholder: 'Api', 'data-error-key': `modules[${index}].module`, autocomplete: 'off' } });
+            const folder = el('input', { className: 'form-control form-control-sm font-monospace', attrs: { placeholder: 'D:\\Logs\\Billing\\Api', 'data-error-key': `modules[${index}].folder`, autocomplete: 'off' } });
+            module.value = row.module;
+            folder.value = row.folder;
+            module.addEventListener('input', () => { row.module = module.value; row.state = undefined; markDirty(true); });
+            folder.addEventListener('input', () => { row.folder = folder.value; row.state = undefined; markDirty(true); });
+
+            const state = el('td');
+
+            if (row.state) {
+                state.appendChild(stateBadge(row.state.state, row.state.detail));
+
+                if (row.state.detail)
+                    state.appendChild(el('div', { className: 'small text-muted', text: row.state.detail }));
+            }
+            else
+                state.appendChild(el('span', { className: 'small text-muted', text: 'Not saved' }));
+
+            rowsBody.appendChild(el('tr', {},
+                el('td', {}, module),
+                el('td', {}, folder),
+                cell(originName(row.origin)),
+                state,
+                el('td', {}, button('Remove', 'btn btn-sm btn-outline-danger', () => { rows.splice(index, 1); markDirty(true); render(); }))));
+        });
+    }
+
+    async function open(id: string | null): Promise<void> {
+        productId = id;
+        show(summary, false);
+        show(pane, !!id);
+        show(empty, !id);
+
+        if (!id)
+            return;
+
+        const result = await get<ProductModuleLogs>('ProductModules', { productId: id });
+
+        if (id !== productId)
+            return;
+
+        if (failed(result)) {
+            reportFailure(pane, result, summary);
+            answer = null;
+            rows = [];
+            render();
+            return;
+        }
+
+        answer = result.data;
+        setText(byId('plModProductName'), answer.productName);
+        setText(byId('plModProductType'), answer.productType ?? '(none: no kinds, nothing is read)');
+        rows = answer.modules.map(m => ({ module: m.module, folder: m.folder, origin: m.origin, state: m }));
+        markDirty(false);
+        render();
+    }
+
+    byId('plModAdd').addEventListener('click', () => {
+        rows.push({ module: '', folder: '', origin: 'administrator' });
+        markDirty(true);
+        render();
+    });
+
+    byId('plModSave').addEventListener('click', () => void whileSaving(pane, async () => {
+        if (!productId || !answer)
+            return;
+
+        const body = { modules: rows.map(r => ({ module: r.module.trim(), folder: r.folder.trim() })), expectedRevision: answer.revision };
+        const result = await post<unknown>('SetProductModules', { productId }, body);
+
+        if (failed(result)) {
+            reportFailure(pane, result, summary);
+            return;
+        }
+
+        await open(productId);
+    }));
+
+    select.addEventListener('change', () => void open(select.value || null));
+
+    // Reopening the tab keeps an unsaved table.
+    return async () => {
+        if (!dirtyNote.classList.contains('d-none'))
+            return;
+
+        if (!filled) {
+            fillSelect(select, data.products.map(p => ({ value: p.productId, text: p.productName })), productId);
+            filled = true;
+        }
+
+        await open(select.value || null);
+    };
+}
+
+
+// === Logs of a type ===
+
+function initTypeTab(data: PageData): () => Promise<void> {
+    const typeSelect = byId<HTMLSelectElement>('plKindTypeSelect');
+    const tree = byId('plKindTree');
+    const stateOf = byId<HTMLSelectElement>('plKindStateOf');
+    const modulesList = byId('plKindModules');
+    const newModule = byId<HTMLInputElement>('plKindNewModule');
+    const emptyNote = byId('plKindEmpty');
+    const summary = byId('plKindSummary');
+    const editor = byId('plKind');
+    const saveBar = byId('plKindSaveBar');
+    const dirtyNote = byId('plKindDirty');
+    const name = byId<HTMLInputElement>('plKindName');
+    const mask = byId<HTMLInputElement>('plKindMask');
+    const parsingSelect = byId<HTMLSelectElement>('plKindParsing');
+    const usedBy = byId('plKindUsedBy');
+    const parsingFields = byId('plKindParsingFields');
+    const parsingName = byId<HTMLInputElement>('plKindParsingName');
+    const start = byId<HTMLInputElement>('plKindStart');
+    const vrl = byId<HTMLTextAreaElement>('plKindVrl');
+    let type: ProductType | null = null;
+    let modules: TypeModule[] = [];
+    let parsings: Parsing[] = [];
+    let selected: { module: number; kind: number } | null = null;
+    let states: Map<string, ModuleLog> = new Map();
+    let filled = false;
+
+    function markDirty(dirty: boolean): void {
+        show(dirtyNote, dirty);
+    }
+
+    function currentKind(): TypeKind | null {
+        return selected ? modules[selected.module]?.kinds[selected.kind] ?? null : null;
+    }
+
+    function parsingOf(kind: TypeKind | null): Parsing | null {
+        return kind?.parsing ? parsings.find(p => p.name === kind.parsing) ?? null : null;
+    }
+
+    function usersOf(parsing: string): number {
+        return modules.reduce((sum, m) => sum + m.kinds.filter(k => k.parsing === parsing).length, 0);
+    }
+
+    function uniqueParsingName(base: string): string {
+        for (let n = 1; ; n++) {
+            const candidate = n === 1 ? base : `${base} ${n}`;
+
+            if (!parsings.some(p => p.name === candidate))
+                return candidate;
+        }
+    }
+
+    function renderTree(): void {
+        clear(modulesList);
+
+        if (modules.length === 0)
+            modulesList.appendChild(el('li', { className: 'text-muted', text: 'No module yet.' }));
+
+        modules.forEach((module, m) => {
+            const state = states.get(module.name);
+            const kinds = el('ul', { className: 'list-unstyled ms-3 mb-1' });
+
+            if (module.kinds.length === 0)
+                kinds.appendChild(el('li', { className: 'text-muted', text: 'No kind: the module is not read.' }));
+
+            module.kinds.forEach((kind, k) => {
+                const active = selected?.module === m && selected?.kind === k;
+                const kindState = state?.kinds.find(s => s.kind === kind.name);
+                const hosts = kindState ? kindState.hosts.filter(h => h.state === 'ok').length + '/' + kindState.hosts.length + ' hosts ok' : '';
+
+                kinds.appendChild(el('li', {},
+                    button(kind.name || '(unnamed)', `btn btn-link btn-sm p-0 ${active ? 'fw-bold' : ''}`, () => { selected = { module: m, kind: k }; renderAll(); }),
+                    el('span', { className: 'text-muted ms-2', text: kind.mask }),
+                    hosts ? el('span', { className: 'text-muted ms-2', text: hosts }) : null));
+            });
+
+            modulesList.appendChild(el('li', { className: 'mb-1' },
+                el('span', { className: 'fw-medium me-2', text: module.name }),
+                state ? stateBadge(state.state, state.detail) : null,
+                button('+ Kind', 'btn btn-link btn-sm p-0 ms-2', () => {
+                    module.kinds.push({ name: '', mask: '', parsing: null });
+                    selected = { module: m, kind: module.kinds.length - 1 };
+                    markDirty(true);
+                    renderAll();
+                }),
+                button('Remove', 'btn btn-link btn-sm p-0 ms-2 text-danger', () => {
+                    modules.splice(m, 1);
+                    selected = null;
+                    markDirty(true);
+                    renderAll();
+                }),
+                kinds));
+        });
+    }
+
+    function renderEditor(): void {
+        const kind = currentKind();
+        show(editor, !!kind);
+        show(emptyNote, !kind);
+
+        if (!kind || !selected)
+            return;
+
+        setText(byId('plKindTitle'), `${modules[selected.module].name} / ${kind.name || '(new kind)'}`);
+        name.value = kind.name;
+        mask.value = kind.mask;
+        fillSelect(parsingSelect, parsings.map(p => ({ value: p.name, text: p.name })), kind.parsing, '(no parsing: lines are stored as they are)');
+
+        const parsing = parsingOf(kind);
+        show(parsingFields, !!parsing);
+        setText(usedBy, parsing ? `used by ${usersOf(parsing.name)} kind(s)` : '');
+
+        if (parsing) {
+            parsingName.value = parsing.name;
+            start.value = parsing.startPattern ?? '';
+            vrl.value = parsing.vrl ?? '';
+        }
+    }
+
+    function renderAll(): void {
+        renderTree();
+        renderEditor();
+    }
+
+    name.addEventListener('input', () => {
+        const kind = currentKind();
+
+        if (kind) {
+            kind.name = name.value;
+            markDirty(true);
+            renderTree();
+        }
+    });
+
+    mask.addEventListener('input', () => {
+        const kind = currentKind();
+
+        if (kind) {
+            kind.mask = mask.value;
+            markDirty(true);
+            renderTree();
+        }
+    });
+
+    parsingSelect.addEventListener('change', () => {
+        const kind = currentKind();
+
+        if (kind) {
+            kind.parsing = parsingSelect.value || null;
+            markDirty(true);
+            renderEditor();
+        }
+    });
+
+    // The kind gets a parsing of its own: a copy of the one it had (or an empty one), so the other kinds keep theirs.
+    byId('plKindNewParsing').addEventListener('click', () => {
+        const kind = currentKind();
+
+        if (!kind)
+            return;
+
+        const from = parsingOf(kind);
+        const parsing: Parsing = { name: uniqueParsingName(kind.name || 'parsing'), startPattern: from?.startPattern ?? null, vrl: from?.vrl ?? '' };
+        parsings.push(parsing);
+        kind.parsing = parsing.name;
+        markDirty(true);
+        renderEditor();
+    });
+
+    // A rename follows into every kind that chose the parsing.
+    parsingName.addEventListener('change', () => {
+        const parsing = parsingOf(currentKind());
+        const next = parsingName.value.trim();
+
+        if (!parsing || !next || next === parsing.name)
+            return;
+
+        if (parsings.some(p => p.name === next)) {
+            showSummary(summary, `A parsing named '${next}' exists already.`, []);
+            parsingName.value = parsing.name;
+            return;
+        }
+
+        for (const module of modules)
+            for (const kind of module.kinds.filter(k => k.parsing === parsing.name))
+                kind.parsing = next;
+
+        parsing.name = next;
+        markDirty(true);
+        renderEditor();
+    });
+
+    start.addEventListener('input', () => {
+        const parsing = parsingOf(currentKind());
+
+        if (parsing) {
+            parsing.startPattern = start.value || null;
+            markDirty(true);
+        }
+    });
+
+    vrl.addEventListener('input', () => {
+        const parsing = parsingOf(currentKind());
+
+        if (parsing) {
+            parsing.vrl = vrl.value;
+            markDirty(true);
+        }
+    });
+
+    byId('plKindRemove').addEventListener('click', () => {
+        if (!selected)
+            return;
+
+        modules[selected.module].kinds.splice(selected.kind, 1);
+        selected = null;
+        markDirty(true);
+        renderAll();
+    });
+
+    byId('plKindAddModule').addEventListener('click', () => {
+        const moduleName = newModule.value.trim();
+
+        if (!moduleName)
+            return;
+
+        if (modules.some(m => m.name === moduleName)) {
+            showSummary(summary, `The module '${moduleName}' is in the tree already.`, []);
+            return;
+        }
+
+        modules.push({ name: moduleName, kinds: [] });
+        newModule.value = '';
+        markDirty(true);
+        renderAll();
+    });
+
+    // The whole tree with the parsings some kind chose; a parsing no kind chooses is dropped.
+    byId('plKindSave').addEventListener('click', () => void whileSaving([tree, editor, saveBar], async () => {
+        if (!type)
+            return;
+
+        const used = new Set(modules.flatMap(m => m.kinds.map(k => k.parsing)).filter(p => !!p));
+        const body = {
+            modules: modules.map(m => ({ name: m.name, kinds: m.kinds.map(k => ({ name: k.name.trim(), mask: k.mask.trim(), parsing: k.parsing })) })),
+            parsings: parsings.filter(p => used.has(p.name)),
+            expectedRevision: type.revision,
+        };
+        const result = await post<ProductType>('SetProductTypeModules', { name: type.name }, body);
+
+        if (failed(result)) {
+            reportFailure([tree, editor], result, summary);
+            return;
+        }
+
+        apply(result.data);
+    }));
+
+    function apply(next: ProductType): void {
+        type = next;
+        modules = (next.modules ?? []).map(m => ({ name: m.name, kinds: m.kinds.map(k => ({ ...k })) }));
+        parsings = (next.parsings ?? []).map(p => ({ ...p }));
+        selected = null;
+        show(summary, false);
+        markDirty(false);
+
+        const products = data.products.filter(p => next.productIds.includes(p.productId));
+        const keep = products.some(p => p.productId === stateOf.value) ? stateOf.value : null;
+        fillSelect(stateOf, products.map(p => ({ value: p.productId, text: p.productName })), keep, '(no product)');
+        void loadStates();
+        renderAll();
+    }
+
+    async function loadStates(): Promise<void> {
+        const productId = stateOf.value;
+        states = new Map();
+
+        if (productId) {
+            const result = await get<ProductModuleLogs>('ProductModules', { productId });
+
+            if (productId !== stateOf.value)
+                return;
+
+            if (!failed(result))
+                for (const module of result.data.modules)
+                    if (!states.has(module.module))
+                        states.set(module.module, module);
+        }
+
+        renderTree();
+    }
+
+    async function openType(typeName: string | null): Promise<void> {
+        show(tree, !!typeName);
+        show(saveBar, !!typeName);
+        show(summary, false);
+
+        if (!typeName) {
+            type = null;
+            modules = [];
+            parsings = [];
+            selected = null;
+            renderAll();
+            return;
+        }
+
+        const result = await get<ProductType>('ProductType', { name: typeName });
+
+        if (typeName !== typeSelect.value)
+            return;
+
+        if (failed(result)) {
+            reportFailure(tree, result, summary);
+            return;
+        }
+
+        apply(result.data);
+    }
+
+    typeSelect.addEventListener('change', () => void openType(typeSelect.value || null));
+    stateOf.addEventListener('change', () => void loadStates());
+
+    // Reopening the tab keeps an unsaved tree.
+    return async () => {
+        if (!dirtyNote.classList.contains('d-none'))
+            return;
+
+        if (!filled) {
+            fillSelect(typeSelect, data.productTypes.map(t => ({ value: t, text: t })), data.typeName, '(choose a product type)');
+            filled = true;
+        }
+
+        await openType(typeSelect.value || null);
+    };
+}

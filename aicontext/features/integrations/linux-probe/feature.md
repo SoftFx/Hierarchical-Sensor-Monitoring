@@ -1,6 +1,6 @@
 # Feature: Linux Probe (`hsm-linux-probe`)
 
-> Owner: integrations | Last reviewed: 2026-12-05 | Canonical: yes
+> Owner: integrations | Last reviewed: 2026-12-08 | Canonical: yes
 > Scope: The systemd-hosted Linux host probe in `src/probe-linux/` — a Rust process that hosts the native collector through its stable C ABI. Owns the host wiring (config, secrets, logging, lifecycle, packaging), the sensor set it registers, and the acquisition of its probe-only sensors; owns no wire semantics.
 
 ---
@@ -470,6 +470,16 @@ or `disk` 1 GiB, both `when_full: block` (ADR-0026 point 7). Nothing else can be
 `exec`, `lua`, `remap.file(s)`, `proxy`, `tls`, `docker_host`, `journalctl_path`,
 `journal_directory`, `extra_args`, and no top-level `secret`, `data_dir`, `api`,
 `enrichment_tables`, `schema`, `provider` or `tests`.
+
+*Module folders (`logFilesOnly`, since 0.18.5, #2118).* A `file` source the server marks
+`logFilesOnly: true` (the folder of a product's module: `aicontext/features/server/product-logs/feature.md`
+→ *The module-folder path*) reads only the built-in extensions `schema::LOG_FILE_EXTENSIONS`, `.log`
+and `.csv`, which the configuration cannot widen: an include pattern whose file name (after the last
+`/` or `\`) does not end with one of them in any case, has nothing before it, or holds `[`, `]`, `{` or
+`}` refuses the source's file (`only files ending with .log or .csv are read from a module's folder`),
+reported `not applied` for that source while the rest is applied. The mark is not rendered into
+Vector's file; `readRoots` applies as to any source. An agent before 0.18.5 refuses the field as
+unknown, the same way.
 
 *The local policy (`policy`; `/etc/hsm-linux-probe/logs-policy.json`, root 0644, seeded by postinst
 from `packaging/logs-policy.example.json`).* `{sinkHosts: [], readRoots: ["/var/log/hsm"],

@@ -112,6 +112,36 @@ namespace HSMServer.Controllers
             _service.SetProductSources(productId, request, User).ToActionResult();
 
         /// <summary>
+        /// The product's module table (#2118) with the state of each module: its kinds in the product's type, what the server
+        /// composed for the folder's platform and what each host reports. Administrators only.
+        /// </summary>
+        [HttpGet("products/{productId:guid}/logs/modules")]
+        [ProducesResponseType(typeof(ProductModuleLogsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public IActionResult GetProductLogModules(Guid productId) =>
+            _service.GetProductModules(productId, User).ToActionResult();
+
+        /// <summary>
+        /// Replaces the product's module table (#2118): rows of a module name and its log folder (an absolute Linux or
+        /// Windows folder). A module is read through the kinds its product type names for it. Pass expectedRevision (of the
+        /// product's log model, from GET) to refuse a change made over a newer one (409). Administrators only.
+        /// </summary>
+        [HttpPut("products/{productId:guid}/logs/modules")]
+        [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public IActionResult SetProductLogModules(Guid productId, [FromBody] SetProductLogModulesRequestDto request) =>
+            _service.SetProductModules(productId, request, User).ToActionResult();
+
+        /// <summary>
         /// The transforms of the host Vector configuration the product's rules make (masking first, then parsing, then
         /// the class routes), with their revision. Administrators only.
         /// </summary>
@@ -411,6 +441,25 @@ namespace HSMServer.Controllers
         [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
         public IActionResult SetLogProductTypeSources(string name, [FromBody] SetLogProductTypeSourcesRequestDto request) =>
             _service.SetProductTypeSources(name, request, User).ToActionResult();
+
+        /// <summary>
+        /// Replaces the tree of a product type (#2118): modules, each with its kinds (a name, the value of the field kind; a
+        /// file mask under the module's folder naming .log or .csv files; the parsing it chose by name), and the parsings (a
+        /// name, the start of a record, VRL). The VRL is checked against the agents' deny-list; whether it compiles is
+        /// checked by each host. Pass expectedRevision (of the type) to refuse a change made over a newer one (409).
+        /// Administrators only.
+        /// </summary>
+        [HttpPut("logProductTypes/{name}/modules")]
+        [ProducesResponseType(typeof(LogProductTypeDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public IActionResult SetLogProductTypeModules(string name, [FromBody] SetLogProductTypeModulesRequestDto request) =>
+            _service.SetProductTypeModules(name, request, User).ToActionResult();
 
         /// <summary>
         /// Replaces the rules of a product type as a whole: masking rules, parsing rules, class routes and the default

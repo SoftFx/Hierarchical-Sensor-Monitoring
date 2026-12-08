@@ -104,8 +104,12 @@ namespace HSMServer.Core.ProductLogs.Host
     public sealed record HostConfigurationFile(string Name, string Version, JsonObject Spec);
 
 
-    /// <summary>What became of one log source of the product in the host configuration.</summary>
-    public sealed record HostSourceEntry(string SourceId, LogSourceKind Kind, bool FromProductType, string ComponentId, string FileName, string Skipped)
+    /// <summary>
+    /// What became of one log source of the product in the host configuration. <see cref="ModuleFolder"/>: a source the
+    /// server generated from a module's folder (#2118).
+    /// </summary>
+    public sealed record HostSourceEntry(string SourceId, LogSourceKind Kind, bool FromProductType, string ComponentId, string FileName, string Skipped,
+        bool ModuleFolder = false)
     {
         public bool Included => Skipped is null;
     }

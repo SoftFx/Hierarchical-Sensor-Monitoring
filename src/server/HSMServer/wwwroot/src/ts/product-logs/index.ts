@@ -1,4 +1,4 @@
-// The product logs administration page (#2043): reads the page's JSON block, starts its tabs and keeps the address in
+// The product logs administration page (#2043; the tabs modules and kinds are the simple path of #2118): reads the page's JSON block, starts its tabs and keeps the address in
 // step with the open tab, product, type and section, so ?tab=products&product=<id>, ?tab=names and
 // ?tab=types&type=<name>&section=rules|sources|masking|sensors|queries, ?tab=store and
 // ?tab=hosts&product=<id>&platform=<p>&state=<s> and ?tab=deletion deep-link. Runs only on that page.
@@ -9,6 +9,7 @@ import { HostsTab, initHosts } from './hosts';
 import { initNames, NamesTab } from './names';
 import { initProducts } from './products';
 import { initDeletion } from './deletion';
+import { initModuleLogs } from './module-logs';
 import { initStore } from './store';
 import { initTypes, TypesTab } from './types';
 
@@ -19,7 +20,7 @@ function start(): void {
     // A JSON block, never markup: its text is parsed as data.
     const data = JSON.parse(byId('productLogsData').textContent || '{}') as PageData;
     const banner = byId('plBanner');
-    let currentTab = data.tab || 'products';
+    let currentTab = data.tab || 'modules';
     let currentProduct: string | null = data.productId ?? null;
     let types: TypesTab | null = null;
     let hosts: HostsTab | null = null;
@@ -83,8 +84,15 @@ function start(): void {
     const store = initStore(openProduct);
     hosts = initHosts(data, products, openProduct, syncAddress);
     const deletion = initDeletion(products);
+    const moduleLogs = initModuleLogs(data);
 
     function opened(tab: string): void {
+        if (tab === 'modules')
+            void moduleLogs.loadProduct();
+
+        if (tab === 'kinds')
+            void moduleLogs.loadType();
+
         if (tab === 'names')
             void names.load();
 

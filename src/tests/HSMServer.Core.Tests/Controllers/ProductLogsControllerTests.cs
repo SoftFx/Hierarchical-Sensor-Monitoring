@@ -606,9 +606,11 @@ namespace HSMServer.Core.Tests.Controllers
 
             Assert.Equal("names", Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index("NAMES")).Model).Tab);
 
-            // An unknown tab or product opens the products tab with nothing selected.
+            // No tab, or an unknown tab or product, opens the "Logs of a product" tab (#2118) with nothing selected.
+            Assert.Equal("modules", Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index()).Model).Tab);
+
             var unknown = Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index("</script>", Guid.NewGuid())).Model);
-            Assert.Equal("products", unknown.Tab);
+            Assert.Equal("modules", unknown.Tab);
             Assert.Null(unknown.ProductId);
         }
 
@@ -687,6 +689,9 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.ProductTypeSensors), false, c => c.ProductTypeSensors(type)),
             new(nameof(ProductLogsController.ProductTypeQueries), false, c => c.ProductTypeQueries(type)),
             new(nameof(ProductLogsController.ProductQueryLinks), false, c => c.ProductQueryLinks(product)),
+            new(nameof(ProductLogsController.ProductModules), false, c => c.ProductModules(product)),
+            new(nameof(ProductLogsController.SetProductModules), true, c => c.SetProductModules(product, new SetProductLogModulesRequestDto { Modules = [] })),
+            new(nameof(ProductLogsController.SetProductTypeModules), true, c => c.SetProductTypeModules(type, new SetLogProductTypeModulesRequestDto { Modules = [], Parsings = [] })),
             new(nameof(ProductLogsController.HostRules), false, c => c.HostRules(product)),
             new(nameof(ProductLogsController.Deletions), false, c => c.Deletions(CancellationToken.None).GetAwaiter().GetResult()),
 

@@ -35,10 +35,56 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
 
         public List<string> DisabledTypeSourceIds { get; set; } = [];
 
+        // The module table (#2118): added to the row; a server before it ignores the field and drops it on its next write
+        // of the row.
+        public List<LogModuleFolderEntity> ModuleFolders { get; set; }
+
         public long Revision { get; set; }
 
 
         public override string ToString() => $"log model of product {ProductId}";
+    }
+
+
+    /// <summary>A row of a product's module table (#2118): a module and its log folder.</summary>
+    public sealed class LogModuleFolderEntity
+    {
+        public string Module { get; set; }
+
+        public string Folder { get; set; }
+
+        public byte Origin { get; set; }
+    }
+
+
+    /// <summary>A module of a product type's tree (#2118) and its kinds.</summary>
+    public sealed class LogTypeModuleEntity
+    {
+        public string Name { get; set; }
+
+        public List<LogTypeKindEntity> Kinds { get; set; } = [];
+    }
+
+
+    public sealed class LogTypeKindEntity
+    {
+        public string Name { get; set; }
+
+        public string Mask { get; set; }
+
+        // The name of the type's parsing the kind chose; null: none.
+        public string Parsing { get; set; }
+    }
+
+
+    /// <summary>A parsing of a product type (#2118): its name, the start of a record and VRL.</summary>
+    public sealed class LogParsingEntity
+    {
+        public string Name { get; set; }
+
+        public string StartPattern { get; set; }
+
+        public string Vrl { get; set; }
     }
 
 
@@ -126,6 +172,11 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         public List<LogClassRouteEntity> ClassRoutes { get; set; } = [];
 
         public string DefaultClass { get; set; }
+
+        // The tree module -> kind -> parsing (#2118): added to the row, as the module table is to a product's.
+        public List<LogTypeModuleEntity> Modules { get; set; }
+
+        public List<LogParsingEntity> Parsings { get; set; }
 
         public long Revision { get; set; }
 

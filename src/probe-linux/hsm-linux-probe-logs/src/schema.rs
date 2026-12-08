@@ -9,7 +9,8 @@
 //! can be expressed here:
 //!
 //! * sources: `file` (absolute include and exclude patterns, no `.` or `..`, under the policy's
-//!   `readRoots`), `journald` (units only, at least one), `docker_logs` (name, image and label
+//!   `readRoots`; a source marked `logFilesOnly`, a module's folder of #2118, reads only the
+//!   extensions of [`LOG_FILE_EXTENSIONS`]), `journald` (units only, at least one), `docker_logs` (name, image and label
 //!   filters only: the default socket, no TLS);
 //! * a Windows agent's sources instead (#2040, part W2; the policy's [`Platform`] says which,
 //!   [`FileSpec::parse_for`]): `file` with a `root` (`convention`, the agent's
@@ -83,6 +84,11 @@ pub const CONTAINER_BUFFER_BYTES: u64 = 1 << 30;
 pub const MAX_VRL_BYTES: usize = 64 * 1024;
 /// Most components in one file.
 pub const MAX_COMPONENTS: usize = 256;
+/// The extensions a `file` source marked `logFilesOnly` (a module's log folder, #2118) may read:
+/// a list built into the agent, so a server cannot widen it. Each include pattern's file name
+/// must end with one of them (any case) and hold no `[`, `]`, `{` or `}`, so a `*` or `?` before
+/// the extension is the only wildcard and no name with another extension can match.
+pub const LOG_FILE_EXTENSIONS: &[&str] = &[".log", ".csv"];
 /// A Windows `file` source's `root` that names the agent's conventional root
 /// (`%ProgramData%\HSM\logs`), as the server writes it.
 pub const CONVENTION_ROOT: &str = "convention";
@@ -131,6 +137,9 @@ pub struct FileSourceSpec {
     /// How often Vector looks for new files (Vector's default when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glob_minimum_cooldown_ms: Option<u64>,
+    /// A module's log folder (#2118): only files of [`LOG_FILE_EXTENSIONS`] are read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_files_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +213,8 @@ mod linux {
         pub delete_outside_root: bool,
         #[serde(default)]
         pub glob_minimum_cooldown_ms: Option<u64>,
+        #[serde(default)]
+        pub log_files_only: bool,
     }
 
     impl From<Spec> for FileSpec {
@@ -221,6 +232,7 @@ mod linux {
                             retention_secs: file.retention_secs,
                             delete_outside_root: file.delete_outside_root,
                             glob_minimum_cooldown_ms: file.glob_minimum_cooldown_ms,
+                            log_files_only: file.log_files_only,
                         }),
                         Source::Journald(journald) => SourceSpec::Journald(journald),
                         Source::DockerLogs(docker) => SourceSpec::DockerLogs(docker),
@@ -276,6 +288,8 @@ mod windows {
         pub delete_outside_root: bool,
         #[serde(default)]
         pub glob_minimum_cooldown_ms: Option<u64>,
+        #[serde(default)]
+        pub log_files_only: bool,
     }
 
     impl From<Spec> for FileSpec {
@@ -293,6 +307,7 @@ mod windows {
                             retention_secs: file.retention_secs,
                             delete_outside_root: file.delete_outside_root,
                             glob_minimum_cooldown_ms: file.glob_minimum_cooldown_ms,
+                            log_files_only: file.log_files_only,
                         }),
                         Source::WindowsEventLog(events) => SourceSpec::WindowsEventLog(events),
                     };
@@ -566,6 +581,25 @@ fn check_pattern(what: &str, pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A pattern of a `logFilesOnly` source (#2118): its file name (the part after the last
+/// separator, either one) ends with one of [`LOG_FILE_EXTENSIONS`] in any case, has something
+/// before it, and holds no `[`, `]`, `{` or `}`.
+pub fn check_log_file_pattern(what: &str, pattern: &str) -> Result<(), String> {
+    let name = pattern.rsplit(['/', '\\']).next().unwrap_or(pattern);
+    let lower = name.to_ascii_lowercase();
+    if name.contains(['[', ']', '{', '}'])
+        || !LOG_FILE_EXTENSIONS
+            .iter()
+            .any(|extension| lower.len() > extension.len() && lower.ends_with(extension))
+    {
+        return Err(format!(
+            "{what} '{pattern}': only files ending with {} are read from a module's folder (no '[' or '{{' in the file name)",
+            LOG_FILE_EXTENSIONS.join(" or ")
+        ));
+    }
+    Ok(())
+}
+
 /// The folder a pattern reads under: the part before its first wildcard, up to its last `/`.
 pub fn pattern_folder(pattern: &str) -> &str {
     platform::pattern_folder(pattern, PathFlavor::Posix)
@@ -697,6 +731,9 @@ impl FileSpec {
                     }
                     for pattern in &file.include {
                         check_pattern(&format!("{what}: include"), pattern)?;
+                        if file.log_files_only {
+                            check_log_file_pattern(&format!("{what}: include"), pattern)?;
+                        }
                         policy
                             .check_read(Path::new(pattern_folder(pattern)))
                             .map_err(|error| format!("{what}: {error}"))?;
@@ -1007,6 +1044,9 @@ fn check_windows_file(what: &str, file: &FileSourceSpec, policy: &Policy) -> Res
         // platform's, which nothing above checked.
         let pattern = platform::join(root, mask, PathFlavor::Windows);
         check_windows_pattern(&format!("{what}: pattern"), &pattern)?;
+        if include && file.log_files_only {
+            check_log_file_pattern(&format!("{what}: pattern"), mask)?;
+        }
         if include {
             policy
                 .check_read(Path::new(platform::pattern_folder(
@@ -2014,5 +2054,70 @@ mod tests {
             &policy()
         )
         .is_err());
+    }
+
+    #[test]
+    fn log_file_patterns_end_with_a_log_file_extension() {
+        for pattern in [
+            "/var/log/hsm/app/*.log",
+            "/var/log/hsm/app/* Info.log",
+            "/var/log/hsm/app/**/*.LOG",
+            "/var/log/hsm/app/trades-?.csv",
+            r"Core\*.log",
+            "app.log",
+        ] {
+            assert!(check_log_file_pattern("x", pattern).is_ok(), "{pattern}");
+        }
+        for pattern in [
+            "/var/log/hsm/app/*",
+            "/var/log/hsm/app/*.txt",
+            "/var/log/hsm/app/*.log*",
+            "/var/log/hsm/app/*.log.1",
+            "/var/log/hsm/app/*.lo?",
+            "/var/log/hsm/app/*.l[o]g",
+            "/var/log/hsm/app/*[.]log",
+            "/var/log/hsm/app/{a,b}.log",
+            "/var/log/hsm/app/.log",
+            "/var/log/hsm/app/*.log/x",
+            r"Core\*.txt",
+        ] {
+            assert!(check_log_file_pattern("x", pattern).is_err(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_module_folder_source_reads_log_files_only() {
+        // Marked logFilesOnly (a module's folder, #2118): a wrong extension is refused, on both
+        // platforms; the same mask without the mark is read as before.
+        let mut spec = standard();
+        spec["sources"]["app"]["logFilesOnly"] = json!(true);
+        assert!(render(&spec, &policy()).is_ok());
+        spec["sources"]["app"]["include"] = json!(["/var/log/hsm/app/*.txt"]);
+        let error = render(&spec, &policy()).unwrap_err();
+        assert!(
+            error.contains("only files ending with .log or .csv"),
+            "{error}"
+        );
+        spec["sources"]["app"]["logFilesOnly"] = json!(false);
+        assert!(render(&spec, &policy()).is_ok());
+
+        let mut windows = windows_standard();
+        windows["sources"]["gw"]["logFilesOnly"] = json!(true);
+        let error = render(&windows, &windows_policy()).unwrap_err();
+        assert!(error.contains("archive\\*.txt"), "{error}");
+        windows["sources"]["gw"]["include"] = json!(["*.log", "Core\\* Info.log", "*.csv"]);
+        let text = render(&windows, &windows_policy()).unwrap();
+        // The mark is the agent's: Vector's own file source never sees it.
+        assert!(!text.contains("log_files_only") && !text.contains("logFilesOnly"));
+
+        // The folder is still checked against readRoots: the server cannot widen it.
+        windows["sources"]["gw"]["root"] = json!("D:\\Logs\\Billing\\Api");
+        let error = render(&windows, &windows_policy()).unwrap_err();
+        assert!(error.contains("readRoots"), "{error}");
+        let mut linux = standard();
+        linux["sources"]["app"]["logFilesOnly"] = json!(true);
+        linux["sources"]["app"]["include"] = json!(["/var/log/billing/api/*.log"]);
+        let error = render(&linux, &policy()).unwrap_err();
+        assert!(error.contains("readRoots"), "{error}");
     }
 }

@@ -207,6 +207,57 @@ namespace HSMServer.Core.ProductLogs.Vrl
             ], restampId);
         }
 
+        /// <summary>
+        /// The program of one kind's parsing on the module-folder path (#2118), placed in the file of the kind's source
+        /// between its stamp and the shared pipeline, so that it compiles alone: a parsing Vector refuses refuses that one
+        /// file (that kind), and nothing it does reaches another kind's lines. In order:
+        /// 1. the masking of the product (<see cref="Masking"/>, the pipeline's own program with this file's ids): the
+        ///    parsing never sees a line unmasked;
+        /// 2. the parsing's VRL as the administrator wrote it, in a remap of its own; <c>abort</c> drops the line, a runtime
+        ///    error passes it on as it came in (unparsed); a line whose masking failed skips it;
+        /// 3. whose line it is, set again from values written here, which the VRL cannot reach: product, product type, the
+        ///    host's name (as every source's stamp sets it), the module; <c>kind</c> keeps a text of 1 to
+        ///    <see cref="MaxParsedKindChars"/> characters the VRL set (else the kind's name); the metadata
+        ///    the pipeline keeps its snapshot and storage class in is cleared, so nothing the VRL wrote there survives.
+        /// The pipeline then masks the line again (anything the VRL wrote into the message included) and runs the rest of
+        /// its stages as for every line.
+        /// </summary>
+        /// <summary>How the host's name is stamped on a line: by every source's stamp and again after a parsing (#2118).</summary>
+        public const string HostStamp = ".host = get_hostname() ?? (string(.host) ?? \"\")";
+
+        /// <summary>
+        /// The longest <c>kind</c> a parsing may set, in characters (#2118): the limit of a kind's name in the type's tree. A
+        /// longer or empty one, or one that is not text, becomes the kind's name: <c>kind</c> is a stream field, so each
+        /// value is a stream of its own.
+        /// </summary>
+        public const int MaxParsedKindChars = 64;
+
+        public static VrlStage ModuleParsing(LogRuleSet rules, string inputId, string idPrefix, string productName, string productType, string module,
+            string kind, string parsingVrl)
+        {
+            var masking = Masking(rules, [inputId], new LogVrlOptions { IdPrefix = idPrefix });
+
+            var parseId = idPrefix + "parse";
+            var outId = idPrefix + "out";
+
+            var stamp = new StringBuilder();
+            stamp.AppendLine($".product = {Str(productName)}");
+            stamp.AppendLine(productType is null ? "del(.product_type)" : $".product_type = {Str(productType)}");
+            stamp.AppendLine(HostStamp);
+            stamp.AppendLine($".module = {Str(module)}");
+            stamp.AppendLine("hsm_kind = string(.kind) ?? \"\"");
+            stamp.AppendLine($"if hsm_kind == \"\" || strlen(hsm_kind) > {MaxParsedKindChars} {{ .kind = {Str(kind)} }} else {{ .kind = hsm_kind }}");
+            stamp.AppendLine($"{StampMetadata} = null");
+            stamp.AppendLine($"{ClassMetadata} = null");
+
+            return new VrlStage(
+            [
+                .. masking.Components,
+                Remap(parseId, [masking.Outputs[0]], parsingVrl.Replace("\r\n", "\n"), dropOnAbort: true),
+                Remap(outId, [parseId, masking.Outputs[1]], stamp.ToString(), dropOnAbort: false),
+            ], outId);
+        }
+
         public static VrlStage ClassRoutes(LogRuleSet rules, string inputId, LogVrlOptions options = null) =>
             ClassRoutes(rules, [inputId], options);
 

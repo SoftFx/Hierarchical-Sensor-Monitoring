@@ -13,10 +13,14 @@ namespace HSMServer.Model.ProductLogsPage
     /// </summary>
     public sealed class ProductLogsPageViewModel
     {
+        public const string ModulesTab = "modules";
+
         public const string ProductsTab = "products";
 
-        // The order of the page's tabs; ids of the tab panes and the values of ?tab=.
-        public static readonly IReadOnlyList<string> Tabs = [ProductsTab, "names", "types", "store", "hosts", "deletion"];
+        // The order of the page's tabs; ids of the tab panes and the values of ?tab=. The first two are the simple path of
+        // #2118 (a product's module folders, a type's modules and kinds), and the first is the one opened by default (owner,
+        // 2026-12-08); every other tab stays reachable by its own link.
+        public static readonly IReadOnlyList<string> Tabs = [ModulesTab, "kinds", ProductsTab, "names", "types", "store", "hosts", "deletion"];
 
         // The sections of a product type on the types tab; the values of ?section=. The first opens by default.
         public static readonly IReadOnlyList<string> TypeSections = ["rules", "sources", "masking", "sensors", "queries"];
@@ -47,7 +51,7 @@ namespace HSMServer.Model.ProductLogsPage
         public ProductLogsPageViewModel(string tab, Guid? productId, IReadOnlyList<ProductLogsListItemDto> products, IReadOnlyList<string> productTypes,
             string typeName = null, string section = null, string hostPlatform = null, string hostState = null)
         {
-            Tab = Tabs.FirstOrDefault(t => string.Equals(t, tab, StringComparison.OrdinalIgnoreCase)) ?? ProductsTab;
+            Tab = Tabs.FirstOrDefault(t => string.Equals(t, tab, StringComparison.OrdinalIgnoreCase)) ?? ModulesTab;
             ProductId = productId is Guid id && products.Any(p => p.ProductId == id) ? id : null;
             TypeName = typeName is not null && productTypes.Contains(typeName, StringComparer.Ordinal) ? typeName : null;
             Section = TypeSections.FirstOrDefault(s => string.Equals(s, section, StringComparison.OrdinalIgnoreCase)) ?? TypeSections[0];

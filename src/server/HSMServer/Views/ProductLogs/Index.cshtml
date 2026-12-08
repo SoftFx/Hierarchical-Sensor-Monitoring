@@ -6,6 +6,8 @@
 
     var labels = new Dictionary<string, string>
     {
+        ["modules"] = "Logs of a product",
+        ["kinds"] = "Logs of a type",
         ["products"] = "Products",
         ["names"] = "Names",
         ["types"] = "Product types",
@@ -45,6 +47,108 @@
     </ul>
 
     <div class="tab-content pt-3">
+        @* The simple path (#2118): where each module of a product keeps its logs, and how a type reads them. *@
+        <div class="tab-pane fade @(Model.Tab == "modules" ? "show active" : null)" id="pl-pane-modules" role="tabpanel" aria-labelledby="pl-tab-modules">
+            <div class="row g-3">
+                <div class="col-lg-3">
+                    <label for="plModProductSelect" class="form-label fw-medium">Product</label>
+                    <select id="plModProductSelect" class="form-select form-select-sm" size="16" aria-label="Product"></select>
+                </div>
+
+                <div class="col-lg-9">
+                    <p id="plModEmpty" class="text-muted">Choose a product.</p>
+
+                    <div id="plMod" class="d-none">
+                        <h5 class="mb-0"><span id="plModProductName"></span> / Logs</h5>
+                        <p class="text-muted small mb-2">Product type: <span id="plModProductType"></span></p>
+                        <div id="plModSummary" class="alert alert-danger d-none" role="alert"></div>
+
+                        <table class="table table-sm align-middle mb-2">
+                            <thead><tr><th>Module</th><th>Log folder</th><th>Set by</th><th>State</th><th></th></tr></thead>
+                            <tbody id="plModRows"></tbody>
+                        </table>
+                        <div class="d-flex gap-2 align-items-center">
+                            <button id="plModAdd" class="btn btn-sm btn-outline-secondary" type="button">+ Add module folder</button>
+                            <button id="plModSave" class="btn btn-sm btn-primary" type="button">Save</button>
+                            <span id="plModDirty" class="text-muted small d-none">Unsaved changes</span>
+                        </div>
+                        <p class="text-muted small mt-2 mb-0">
+                            Save sends the configuration to the product's hosts. A host reads a folder only when its administrator allowed it on the
+                            host (readRoots of the host's policy file); until then the row says "Not allowed on this host". Only .log and .csv files are read.
+                        </p>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="tab-pane fade @(Model.Tab == "kinds" ? "show active" : null)" id="pl-pane-kinds" role="tabpanel" aria-labelledby="pl-tab-kinds">
+            <div class="row g-3">
+                <div class="col-lg-4">
+                    <label for="plKindTypeSelect" class="form-label fw-medium">Product type</label>
+                    <select id="plKindTypeSelect" class="form-select form-select-sm mb-2" aria-label="Product type"></select>
+
+                    <div id="plKindTree" class="d-none">
+                        <label for="plKindStateOf" class="form-label small mb-0">State of</label>
+                        <select id="plKindStateOf" class="form-select form-select-sm mb-2" aria-label="State of product"></select>
+                        <h6 class="small fw-medium mb-1">Modules and kinds</h6>
+                        <ul id="plKindModules" class="list-unstyled small mb-2"></ul>
+                        <div class="input-group input-group-sm">
+                            <input id="plKindNewModule" class="form-control" placeholder="Module name" aria-label="New module" autocomplete="off" />
+                            <button id="plKindAddModule" class="btn btn-outline-secondary" type="button">+ Module</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="col-lg-8">
+                    <p id="plKindEmpty" class="text-muted">Choose a product type, then a kind.</p>
+                    <div id="plKindSummary" class="alert alert-danger d-none" role="alert"></div>
+
+                    <div id="plKind" class="d-none">
+                        <h6 id="plKindTitle"></h6>
+                        <div class="row g-2 mb-2">
+                            <div class="col-md-4">
+                                <label for="plKindName" class="form-label small mb-0">Kind (the field kind)</label>
+                                <input id="plKindName" class="form-control form-control-sm" autocomplete="off" />
+                                <div class="form-text">Renaming a kind or its module makes the hosts read its files again from the start.</div>
+                            </div>
+                            <div class="col-md-8">
+                                <label for="plKindMask" class="form-label small mb-0">Files to read (under the module's folder)</label>
+                                <input id="plKindMask" class="form-control form-control-sm" placeholder="* Info.log" autocomplete="off" />
+                            </div>
+                        </div>
+                        <div class="row g-2 mb-2 align-items-end">
+                            <div class="col-md-5">
+                                <label for="plKindParsing" class="form-label small mb-0">Parsing</label>
+                                <select id="plKindParsing" class="form-select form-select-sm"></select>
+                            </div>
+                            <div class="col-md-4"><span id="plKindUsedBy" class="small text-muted"></span></div>
+                            <div class="col-md-3"><button id="plKindNewParsing" class="btn btn-sm btn-outline-secondary w-100" type="button">New parsing</button></div>
+                        </div>
+                        <div id="plKindParsingFields">
+                            <label for="plKindParsingName" class="form-label small mb-0">Parsing name</label>
+                            <input id="plKindParsingName" class="form-control form-control-sm mb-2" autocomplete="off" />
+                            <label for="plKindStart" class="form-label small mb-0">A record starts with (kept for multi-line records; not used yet)</label>
+                            <input id="plKindStart" class="form-control form-control-sm font-monospace mb-2" placeholder="^\d{4}-\d{2}-\d{2} " autocomplete="off" />
+                            <label for="plKindVrl" class="form-label small mb-0">VRL</label>
+                            <textarea id="plKindVrl" class="form-control form-control-sm font-monospace mb-2" rows="10" spellcheck="false"></textarea>
+                        </div>
+                        <div class="d-flex gap-2">
+                            <button id="plKindRemove" class="btn btn-sm btn-outline-danger" type="button">Remove the kind</button>
+                        </div>
+                    </div>
+
+                    <div id="plKindSaveBar" class="d-none mt-3">
+                        <button id="plKindSave" class="btn btn-sm btn-primary" type="button">Save</button>
+                        <span id="plKindDirty" class="text-muted small ms-2 d-none">Unsaved changes</span>
+                        <p class="text-muted small mt-2 mb-0">
+                            Save sends the configuration to the hosts of every product of the type. The VRL runs on the lines of the kinds that
+                            choose its parsing; a host that cannot compile it keeps its last good configuration and the product's page shows why.
+                        </p>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <div class="tab-pane fade @(Model.Tab == "products" ? "show active" : null)" id="pl-pane-products" role="tabpanel" aria-labelledby="pl-tab-products">
             <div class="row g-3">
                 <div class="col-lg-3">

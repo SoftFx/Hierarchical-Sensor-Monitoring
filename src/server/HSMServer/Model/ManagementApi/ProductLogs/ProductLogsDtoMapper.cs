@@ -91,6 +91,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 FromProductType = s.FromProductType,
                 Implicit = s.Implicit,
             })],
+            ModuleFolders = [.. view.Model.ModuleFolders.Select(ToDto)],
             Revision = view.Model.Revision,
             ProductTypeRevision = view.ProductTypeRevision,
             UnreadableRows = view.UnreadableRows.Count > 0 ? view.UnreadableRows : null,
@@ -130,9 +131,47 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             MaskingRules = [.. type.MaskingRules.Select(ToDto)],
             ClassRoutes = [.. type.ClassRoutes.Select(r => new LogClassRouteDto { Module = r.Module, Kind = r.Kind, Class = r.Class })],
             DefaultClass = type.DefaultClass,
+            Modules = [.. type.Modules.Select(m => new LogTypeModuleDto
+            {
+                Name = m.Name,
+                Kinds = [.. m.Kinds.Select(k => new LogTypeKindDto { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
+            })],
+            Parsings = [.. type.Parsings.Select(p => new LogParsingDto { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
             Revision = type.Revision,
             ProductIds = products,
         };
+
+        public static string ModuleStateName(ModuleLogState state) => state switch
+        {
+            ModuleLogState.NoKinds => "noKinds",
+            ModuleLogState.NotAllowed => "notAllowed",
+            ModuleLogState.Problem => "problem",
+            ModuleLogState.NotSent => "notSent",
+            ModuleLogState.Waiting => "waiting",
+            _ => "read",
+        };
+
+        public static LogModuleFolderDto ToDto(LogModuleFolder row) => new()
+        {
+            Module = row.Module,
+            Folder = row.Folder,
+            Origin = SourceOrigins[row.Origin],
+        };
+
+        // The wire's origin of a module folder is answered, not read: every row written through this surface is an
+        // administrator's (#2118; a collector's rows are part 4).
+        public static IReadOnlyList<LogModuleFolder> ToModel(IReadOnlyList<LogModuleFolderDto> rows) =>
+            [.. (rows ?? []).Select(r => r is null ? null : new LogModuleFolder { Module = r.Module, Folder = r.Folder, Origin = LogSourceOrigin.Administrator })];
+
+        public static IReadOnlyList<LogTypeModule> ToModel(IReadOnlyList<LogTypeModuleDto> modules) =>
+            [.. (modules ?? []).Select(m => m is null ? null : new LogTypeModule
+            {
+                Name = m.Name,
+                Kinds = [.. (m.Kinds ?? []).Select(k => k is null ? null : new LogTypeKind { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
+            })];
+
+        public static IReadOnlyList<LogParsing> ToModel(IReadOnlyList<LogParsingDto> parsings) =>
+            [.. (parsings ?? []).Select(p => p is null ? null : new LogParsing { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })];
 
         public static LogParsingRuleDto ToDto(LogParsingRule rule) => new()
         {

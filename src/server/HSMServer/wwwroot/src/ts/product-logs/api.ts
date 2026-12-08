@@ -86,8 +86,65 @@ export interface ProductType {
     maskingRules?: MaskingRule[];
     classRoutes?: ClassRoute[];
     defaultClass?: string | null;
+    modules?: TypeModule[];
+    parsings?: Parsing[];
     revision: number;
     productIds: string[];
+}
+
+// The simple path (#2118): a type's tree module -> kind -> parsing, and a product's module table with its states.
+export interface TypeKind {
+    name: string;
+    mask: string;
+    parsing: string | null;
+}
+
+export interface TypeModule {
+    name: string;
+    kinds: TypeKind[];
+}
+
+export interface Parsing {
+    name: string;
+    startPattern: string | null;
+    vrl: string | null;
+}
+
+export interface ModuleFolder {
+    module: string;
+    folder: string;
+    origin?: string | null;
+}
+
+export interface ModuleKindHost {
+    host: string;
+    state: string | null;
+    detail: string | null;
+}
+
+export interface ModuleKindState {
+    kind: string;
+    sourceId: string;
+    componentId: string | null;
+    skipped: string | null;
+    hosts: ModuleKindHost[];
+}
+
+export interface ModuleLog {
+    module: string;
+    folder: string;
+    origin: string;
+    state: string;
+    detail: string | null;
+    kinds: ModuleKindState[];
+}
+
+export interface ProductModuleLogs {
+    productId: string;
+    productName: string;
+    productType: string | null;
+    revision: number;
+    modules: ModuleLog[];
 }
 
 // A step of a parsing rule (LogRuleStepDto): the kind decides which members apply. Members the page does not know are kept

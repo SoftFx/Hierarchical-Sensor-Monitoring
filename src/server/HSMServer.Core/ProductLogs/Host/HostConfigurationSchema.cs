@@ -242,6 +242,28 @@ namespace HSMServer.Core.ProductLogs.Host
             return null;
         }
 
+        /// <summary>
+        /// The extensions a <c>file</c> source marked <c>logFilesOnly</c> (a module's folder, #2118) reads: the agents'
+        /// built-in list (<c>schema::LOG_FILE_EXTENSIONS</c>), which the server cannot widen.
+        /// </summary>
+        public static readonly IReadOnlyList<string> LogFileExtensions = [".log", ".csv"];
+
+        /// <summary>
+        /// A pattern or mask of a <c>logFilesOnly</c> source as the agents check it (<c>schema::check_log_file_pattern</c>):
+        /// its file name (after the last separator, either one) ends with one of <see cref="LogFileExtensions"/> in any case,
+        /// has something before it, and holds no <c>[</c>, <c>]</c>, <c>{</c> or <c>}</c>; null when it does.
+        /// </summary>
+        public static string CheckLogFileMask(string pattern)
+        {
+            var name = pattern[(pattern.LastIndexOfAny(['/', '\\']) + 1)..];
+
+            if (name.IndexOfAny(['[', ']', '{', '}']) >= 0 ||
+                !LogFileExtensions.Any(e => name.Length > e.Length && name.EndsWith(e, StringComparison.OrdinalIgnoreCase)))
+                return $"only files ending with {string.Join(" or ", LogFileExtensions)} are read from a module's folder (no '[' or '{{' in the file name)";
+
+            return null;
+        }
+
         /// <summary>VRL as the helper takes it: printable text and line breaks, no <c>SECRET[</c>, no denied function.</summary>
         public static string CheckVrl(string what, string text)
         {
@@ -269,7 +291,7 @@ namespace HSMServer.Core.ProductLogs.Host
             switch (Text(source, "type"))
             {
                 case "file":
-                    if (Unknown(source, "type", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs") is { } unknown)
+                    if (Unknown(source, "type", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly") is { } unknown)
                         return $"{what}: unknown field '{unknown}'";
 
                     var include = Strings(source, "include");
@@ -281,6 +303,9 @@ namespace HSMServer.Core.ProductLogs.Host
                     foreach (var pattern in include.Concat(exclude))
                         if (CheckPattern($"{what}: pattern", pattern) is { } bad)
                             return bad;
+
+                    if (LogFilesOnlyProblem(what, source, include) is { } notLogFiles)
+                        return notLogFiles;
 
                     if (Number(source, "maxLineBytes") is not (>= 1 and <= 1L << 30))
                         return $"{what}: maxLineBytes 1 to 1 GiB";
@@ -333,6 +358,20 @@ namespace HSMServer.Core.ProductLogs.Host
             }
         }
 
+        // logFilesOnly (#2118): a boolean; when true, every include names log files only.
+        private static string LogFilesOnlyProblem(string what, JsonObject source, IReadOnlyList<string> include)
+        {
+            if (NotBoolean(source, "logFilesOnly"))
+                return $"{what}: logFilesOnly is not a boolean";
+
+            if (source["logFilesOnly"]?.GetValueKind() == System.Text.Json.JsonValueKind.True)
+                foreach (var pattern in include)
+                    if (CheckLogFileMask(pattern) is { } problem)
+                        return $"{what}: include '{pattern}': {problem}";
+
+            return null;
+        }
+
         // A Windows agent's sources: files under a root it resolves, and Event Log channels.
         private static string CheckWindowsSource(string what, JsonObject source)
         {
@@ -342,7 +381,7 @@ namespace HSMServer.Core.ProductLogs.Host
             switch (Text(source, "type"))
             {
                 case "file":
-                    if (Unknown(source, "type", "root", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs") is { } unknown)
+                    if (Unknown(source, "type", "root", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly") is { } unknown)
                         return $"{what}: unknown field '{unknown}'";
 
                     var root = Text(source, "root");
@@ -370,6 +409,9 @@ namespace HSMServer.Core.ProductLogs.Host
                         if (WindowsPaths.CheckMask(pattern) is { } badMask)
                             return $"{what}: pattern '{pattern}': {badMask}";
                     }
+
+                    if (LogFilesOnlyProblem(what, source, include) is { } notLogFiles)
+                        return notLogFiles;
 
                     if (Number(source, "maxLineBytes") is not (>= 1 and <= 1L << 30))
                         return $"{what}: maxLineBytes 1 to 1 GiB";

@@ -110,6 +110,9 @@ namespace HSMServer.Controllers
         [HttpGet]
         public IActionResult HostRules(Guid productId) => _service.GetHostRules(productId, CurrentUser, Access).ToActionResult();
 
+        [HttpGet]
+        public IActionResult ProductModules(Guid productId) => _service.GetProductModules(productId, CurrentUser, Access).ToActionResult();
+
 
         // === Writes ===
 
@@ -132,6 +135,16 @@ namespace HSMServer.Controllers
         [ValidateAntiForgeryToken]
         public IActionResult SetProductSources(Guid productId, [FromBody] SetProductLogSourcesRequestDto request) =>
             _service.SetProductSources(productId, request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SetProductModules(Guid productId, [FromBody] SetProductLogModulesRequestDto request) =>
+            _service.SetProductModules(productId, request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SetProductTypeModules(string name, [FromBody] SetLogProductTypeModulesRequestDto request) =>
+            _service.SetProductTypeModules(name, request, CurrentUser, Access).ToActionResult();
 
         [HttpPost]
         [ValidateAntiForgeryToken]

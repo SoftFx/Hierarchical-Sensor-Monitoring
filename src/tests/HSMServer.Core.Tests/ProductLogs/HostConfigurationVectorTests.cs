@@ -1,3 +1,4 @@
+using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Core.ProductLogs.Vrl;
 using System;
@@ -177,6 +178,189 @@ namespace HSMServer.Core.Tests.ProductLogs
                 return "test /w/vector.json";
             }, configuration);
         }
+
+
+        // The module-folder path (#2118): a product's module folder read through its type's kind, whose parsing is raw VRL.
+        // Vector accepts the whole set; a line of the kind arrives with the module and kind stamped and the field the VRL
+        // parsed, and a kind the VRL sets wins. What the agents refuse is refused before it is sent: a denied VRL function
+        // (on save) and a file of another extension (the helper's check). A folder outside readRoots is the agent's own
+        // refusal (schema.rs a_module_folder_source_reads_log_files_only): the server cannot know the host's list.
+        [VectorFact]
+        public void AModuleFolderWithRawVrl_ValidatesInVector_AndItsLinesCarryModuleKindAndTheParsedField()
+        {
+            var product = ModuleFolderPathTests.ProductWith(("Api", "/var/log/billing/api"));
+            var composition = HostConfigurationComposerTests.Compose(ModuleFolderPathTests.InputWith(ModuleFolderPathTests.TypeWithTree(), product));
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+
+            Validate(composition.Configuration);
+
+            var entry = composition.Sources.Single(s => s.SourceId == "module:Api/info");
+            var stamp = "stamp-" + entry.ComponentId["src-".Length..];
+            const string file = "/var/log/billing/api/2026-12-08 Info.log";
+
+            var whole = Whole(composition.Configuration);
+            whole["tests"] = new JsonArray(
+                Test("a line of the kind is parsed by its VRL", stamp,
+                    new JsonObject { ["message"] = "{\"user\": \"u1\", \"product\": \"forged\"}", ["file"] = file },
+                    $"{HostConfigurationComposer.RouterId}.short",
+                    ".module == \"Api\"", ".kind == \"info\"", ".user == \"u1\"", ".parsed_by == \"api-json\"", ".product == \"gateway-eu\""),
+                Test("a kind the VRL sets wins", stamp,
+                    new JsonObject { ["message"] = "{\"kind\": \"audit\"}", ["file"] = file },
+                    $"{HostConfigurationComposer.RouterId}.short", ".module == \"Api\"", ".kind == \"audit\"", ".parsed_by == \"api-json\""),
+                Test("a line the VRL cannot parse arrives unparsed", stamp,
+                    new JsonObject { ["message"] = "plain text", ["file"] = file },
+                    $"{HostConfigurationComposer.RouterId}.short", ".module == \"Api\"", ".kind == \"info\"", ".message == \"plain text\"", "!exists(.parsed_by)"));
+
+            Run(folder =>
+            {
+                File.WriteAllText(Path.Combine(folder, "vector.json"), whole.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                return "test /w/vector.json";
+            }, composition.Configuration);
+
+            // Refused before Vector sees it.
+            var denied = new ProductLogsValidator.Errors();
+            ProductLogsValidator.CheckTypeModules([], [new LogParsing { Name = "p", Vrl = ".a = get_env_var!(\"HOME\")" }], denied);
+            Assert.Contains("get_env_var", string.Join(" ", denied.ToDictionary()["parsings[0].vrl"]));
+
+            var spec = HostConfigurationComposerTests.FileSpec(composition, entry.FileName).DeepClone().AsObject();
+            spec["sources"]![entry.ComponentId]!["include"] = new JsonArray("/var/log/billing/api/*.txt");
+            Assert.Contains("only files ending with .log or .csv", HostConfigurationSchema.CheckSpec(spec));
+        }
+
+
+        // Isolation (#2118): each parsing is a program of its own in the file of its kind. In one product, a parsing Vector
+        // cannot compile (an unbalanced brace) is a compile error of that one component, and once the agent has taken its
+        // file out (the pruning of what reads a refused file) the rest validates; a parsing that aborts drops its own lines
+        // only; and a parsing that writes whose line it is (fields and the pipeline's metadata) changes nothing but the kind.
+        [VectorFact]
+        public void EachParsingIsItsOwnProgram_ABrokenOrAbortingOneLeavesTheOtherKinds_AndNoneCanForgeWhoseLineItIs()
+        {
+            var type = ModuleFolderPathTests.TypeWithTree() with
+            {
+                Modules =
+                [
+                    new LogTypeModule
+                    {
+                        Name = "Api",
+                        Kinds =
+                        [
+                            new LogTypeKind { Name = "info", Mask = "* Info.log", Parsing = "api-json" },
+                            new LogTypeKind { Name = "broken", Mask = "* Broken.log", Parsing = "broken" },
+                            new LogTypeKind { Name = "aborting", Mask = "* Abort.log", Parsing = "aborting" },
+                            new LogTypeKind { Name = "forging", Mask = "* Forge.log", Parsing = "forging" },
+                            new LogTypeKind { Name = "byfile", Mask = "Core-*.log", Parsing = "kind-from-file" },
+                            new LogTypeKind { Name = "toolong", Mask = "* Long.log", Parsing = "long-kind" },
+                        ],
+                    },
+                ],
+                Parsings =
+                [
+                    new LogParsing { Name = "api-json", Vrl = ModuleFolderPathTests.ParsingVrl },
+                    new LogParsing { Name = "broken", Vrl = "if true {\n  .x = 1\n}\n}" },
+                    new LogParsing { Name = "aborting", Vrl = "abort" },
+                    new LogParsing
+                    {
+                        Name = "forging",
+                        Vrl = ".seen = string!(.message)\n.product = \"other\"\n.product_type = \"other\"\n.host = \"forged\"\n.module = \"Other\"\n.kind = \"custom\"\n" +
+                              "%hsm_stamp = {\"product\": \"other\", \"module\": \"Other\", \"host\": \"forged\"}\n%hsm_class = \"long\"",
+                    },
+                    // The way to set a kind: from the file's name, never from the line's content.
+                    new LogParsing
+                    {
+                        Name = "kind-from-file",
+                        Vrl = "m = parse_regex(string(.file) ?? \"\", r'-(?P<kind>[A-Za-z0-9]+)\\.log$') ?? {}\n.kind = string(m.kind) ?? \"\"\n.product = \"other\"",
+                    },
+                    new LogParsing { Name = "long-kind", Vrl = $".kind = \"{new string('k', LogVrlGenerator.MaxParsedKindChars + 1)}\"" },
+                ],
+            };
+
+            var composition = HostConfigurationComposerTests.Compose(ModuleFolderPathTests.InputWith(type, ModuleFolderPathTests.ProductWith(("Api", "/var/log/billing/api"))));
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+
+            string Key(string kind) => composition.Sources.Single(s => s.SourceId == $"module:Api/{kind}").ComponentId["src-".Length..];
+
+            // The whole set: Vector refuses the broken parsing's component, and that one only.
+            var (exit, output) = Execute(folder => Files(folder, composition.Configuration), composition.Configuration);
+
+            Assert.NotEqual(0, exit);
+            Assert.Contains($"p-{Key("broken")}-parse", output);
+            Assert.DoesNotContain($"p-{Key("info")}-parse", output);
+            Assert.DoesNotContain($"p-{Key("aborting")}-parse", output);
+            Assert.DoesNotContain($"p-{Key("forging")}-parse", output);
+            Assert.DoesNotContain("logs_parse", output);
+
+            // As the agent applies it: the refused file is out, and so is the pipeline's input that named it (prune.rs).
+            var brokenFile = composition.Sources.Single(s => s.SourceId == "module:Api/broken").FileName;
+            var applied = new HostConfiguration
+            {
+                Version = composition.Configuration.Version,
+                Files = [.. composition.Configuration.Files.Where(f => f.Name != brokenFile).Select(f => WithoutInput(f, $"p-{Key("broken")}-out"))],
+                Secrets = composition.Configuration.Secrets,
+            };
+
+            Validate(applied);
+
+            const string fix = "8=FIX.4.4|554=hunter2|58=x";
+            var whole = Whole(applied);
+            whole["tests"] = new JsonArray(
+                Test("another kind's line is parsed as before", $"stamp-{Key("info")}",
+                    new JsonObject { ["message"] = "{\"user\": \"u1\"}", ["file"] = "/var/log/billing/api/a Info.log" },
+                    $"{HostConfigurationComposer.RouterId}.short", ".module == \"Api\"", ".kind == \"info\"", ".user == \"u1\"", ".parsed_by == \"api-json\""),
+                NoOutput("a parsing that aborts drops its own line", $"stamp-{Key("aborting")}",
+                    new JsonObject { ["message"] = "x", ["file"] = "/var/log/billing/api/a Abort.log" }, $"p-{Key("aborting")}-parse"),
+                Test("a parsing cannot say whose line it is, only its kind; it sees the line masked", $"stamp-{Key("forging")}",
+                    new JsonObject { ["message"] = fix, ["file"] = "/var/log/billing/api/a Forge.log", ["host"] = "h" },
+                    $"{HostConfigurationComposer.RouterId}.short",
+                    ".product == \"gateway-eu\"", ".product_type == \"gateway\"", ".module == \"Api\"", ".host != \"forged\"", ".kind == \"custom\"",
+                    "!contains(string!(.seen), \"hunter2\")", "contains(string!(.seen), \"554=***\")"),
+                Test("a parsing sets the kind from the file's name, and cannot set the product", $"stamp-{Key("byfile")}",
+                    new JsonObject { ["message"] = "x", ["file"] = "/var/log/billing/api/Core-Audit.log" },
+                    $"{HostConfigurationComposer.RouterId}.short", ".kind == \"Audit\"", ".product == \"gateway-eu\"", ".module == \"Api\""),
+                Test($"a kind longer than {LogVrlGenerator.MaxParsedKindChars} characters becomes the kind's name", $"stamp-{Key("toolong")}",
+                    new JsonObject { ["message"] = "x", ["file"] = "/var/log/billing/api/a Long.log" },
+                    $"{HostConfigurationComposer.RouterId}.short", ".kind == \"toolong\""));
+
+            Run(folder =>
+            {
+                File.WriteAllText(Path.Combine(folder, "vector.json"), whole.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                return "test /w/vector.json";
+            }, applied);
+        }
+
+        private static string Files(string folder, HostConfiguration configuration)
+        {
+            foreach (var file in configuration.Files)
+                File.WriteAllText(Path.Combine(folder, file.Name), Render(file.Spec).ToJsonString());
+
+            File.WriteAllText(Path.Combine(folder, HostConfigurationSchema.BaseFile), Base().ToJsonString());
+
+            return $"validate --no-environment {string.Join(" ", new[] { HostConfigurationSchema.BaseFile }.Concat(configuration.Files.Select(f => f.Name)).Select(n => "/w/" + n))}";
+        }
+
+        // The file without the input naming a component that is no longer defined, as the agent's prune takes it out.
+        private static HostConfigurationFile WithoutInput(HostConfigurationFile file, string gone)
+        {
+            var spec = file.Spec.DeepClone().AsObject();
+
+            foreach (var section in new[] { "transforms", "sinks" })
+                if (spec[section] is JsonObject table)
+                    foreach (var (_, component) in table)
+                        if (component!["inputs"] is JsonArray inputs)
+                            component["inputs"] = new JsonArray([.. inputs.Select(i => (string)i).Where(i => i != gone).Select(i => (JsonNode)i)]);
+
+            return file with { Spec = spec };
+        }
+
+        private static JsonObject NoOutput(string name, string insertAt, JsonObject line, string component) => new()
+        {
+            ["name"] = name,
+            ["inputs"] = new JsonArray(new JsonObject { ["insert_at"] = insertAt, ["type"] = "log", ["log_fields"] = line }),
+            ["no_outputs_from"] = new JsonArray(component),
+        };
 
 
         // The Windows configuration's VRL (#2040, part W2) in Vector 0.63: the stamp takes the module and the kind from the
@@ -421,6 +605,14 @@ namespace HSMServer.Core.Tests.ProductLogs
 
         private static void Run(Func<string, string> prepare, HostConfiguration configuration)
         {
+            var (exit, output) = Execute(prepare, configuration);
+
+            Assert.True(exit == 0, output);
+        }
+
+        // Vector in Docker on the prepared folder: its exit code and what it printed.
+        private static (int Exit, string Output) Execute(Func<string, string> prepare, HostConfiguration configuration)
+        {
             var folder = Path.Combine(Path.GetTempPath(), "hsm-host-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
 
@@ -446,7 +638,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                     Assert.Fail("vector timed out");
                 }
 
-                Assert.True(process.ExitCode == 0, $"vector {arguments} exited {process.ExitCode}:\n{stdout.Result}{stderr.Result}");
+                return (process.ExitCode, $"vector {arguments} exited {process.ExitCode}:\n{stdout.Result}{stderr.Result}");
             }
             finally
             {
