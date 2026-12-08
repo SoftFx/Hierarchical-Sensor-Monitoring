@@ -349,10 +349,24 @@ mod linux {
         ExitCode::SUCCESS
     }
 
-    /// The policy file replaced atomically: root's, 0644 as the package writes it.
+    /// The policy file replaced atomically. The file it replaces keeps its mode and owner (a 0600 policy
+    /// stays 0600); a new one is 0644, as the package writes it, and the caller's (root's).
     fn write_policy(path: &std::path::Path, text: &str) -> std::io::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let kept = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                Some((meta.mode() & 0o7777, meta.uid(), meta.gid()))
+            }
+            Ok(_) => {
+                return Err(std::io::Error::other(
+                    "it is not a regular file (a link or a folder)",
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let mode = kept.map_or(0o644, |(mode, _, _)| mode);
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".allow-folder.tmp");
         let temp = path.with_file_name(name);
@@ -360,12 +374,16 @@ mod linux {
         let written = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o644)
+            .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temp)
             .and_then(|mut file| {
-                // The mode is not left to the umask.
-                file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+                // The owner, then the mode, before the text: neither is left to the umask, and the text is
+                // never readable by more than the file it replaces was.
+                if let Some((_, uid, gid)) = kept {
+                    std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
+                }
+                file.set_permissions(std::fs::Permissions::from_mode(mode))?;
                 file.write_all(text.as_bytes())?;
                 file.sync_all()
             })
@@ -658,6 +676,54 @@ mod linux {
                     .unwrap()
                     .write_unit_drop_ins
             );
+        }
+
+        // --allow-folder replaces the policy keeping the file's mode and owner: a 0600 policy does not
+        // become world-readable; a new one is 0644; a link in its place is refused and left alone.
+        #[test]
+        fn the_replaced_policy_keeps_its_mode_and_owner() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let dir =
+                std::env::temp_dir().join(format!("hsm-logs-allow-mode-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let policy = dir.join("logs-policy.json");
+            std::fs::write(&policy, "{}\n").unwrap();
+            std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let before = std::fs::metadata(&policy).unwrap();
+
+            write_policy(&policy, "{\"readRoots\": [\"/srv/logs\"]}\n").unwrap();
+            let after = std::fs::metadata(&policy).unwrap();
+            assert_eq!(after.mode() & 0o7777, 0o600);
+            assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+            assert_ne!(
+                after.ino(),
+                before.ino(),
+                "replaced, not rewritten in place"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&policy).unwrap(),
+                "{\"readRoots\": [\"/srv/logs\"]}\n"
+            );
+
+            std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o640)).unwrap();
+            write_policy(&policy, "{}\n").unwrap();
+            assert_eq!(std::fs::metadata(&policy).unwrap().mode() & 0o7777, 0o640);
+
+            let fresh = dir.join("new-policy.json");
+            write_policy(&fresh, "{}\n").unwrap();
+            assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o7777, 0o644);
+
+            let link = dir.join("linked-policy.json");
+            std::os::unix::fs::symlink(&policy, &link).unwrap();
+            assert!(write_policy(&link, "{\"x\": 1}\n").is_err());
+            assert_eq!(std::fs::read_to_string(&policy).unwrap(), "{}\n");
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(!dir.join("linked-policy.json.allow-folder.tmp").exists());
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

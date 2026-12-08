@@ -507,8 +507,8 @@ running unit has. `--allow-folder <folder>` (#2118 part 7, 0.18.6; root only) is
 read folder in one action: the Rust core's `policy::allow_read_root` (shared with the Windows agent's
 `--allow-logs-folder`) appends it to `readRoots` unless a root covers it, keeping every other key; a
 folder that does not exist or that `view::open_root` would leave out of Vector's view (a link on the
-way, a parent another user may write) is refused first; then the file is replaced atomically (root,
-0644), the drop-ins written, and `systemctl daemon-reload` and `systemctl try-restart
+way, a parent another user may write) is refused first; then the file is replaced atomically (keeping
+the mode and owner of the file it replaces; a new one is root's, 0644), the drop-ins written, and `systemctl daemon-reload` and `systemctl try-restart
 hsm-linux-probe-logs hsm-vector` run. Vector needs no file permission for it (`CAP_DAC_READ_SEARCH`);
 a covered folder changes nothing unless the drop-ins are out of date. `packaging/smoke-deb.sh` runs it
 on the installed package (a recording `systemctl`). **Owner decision (2026-12-05):** sink hosts come from this file only; the server does

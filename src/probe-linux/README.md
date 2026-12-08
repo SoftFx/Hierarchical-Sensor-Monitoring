@@ -1088,7 +1088,7 @@ defence is its input.
   /srv/billing/logs` does all of the above for one folder in one action: it adds the folder to
   `readRoots` (unless a listed root already covers it: then it changes nothing; allowing a parent
   folder covers the modules that appear under it later), keeps every other key of the file and
-  replaces it atomically (root, 0644), writes the drop-ins, and runs `systemctl daemon-reload` and
+  replaces it atomically (keeping the file's mode and owner), writes the drop-ins, and runs `systemctl daemon-reload` and
   `systemctl try-restart hsm-linux-probe-logs hsm-vector`. No file permission is changed: Vector
   reads through `CAP_DAC_READ_SEARCH`, and what it reads is cut down to the roots its unit binds. It
   refuses, changing nothing, a relative folder, one that does not exist, one another user could
