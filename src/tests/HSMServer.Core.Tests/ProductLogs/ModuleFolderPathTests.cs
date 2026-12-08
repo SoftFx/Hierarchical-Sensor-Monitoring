@@ -464,6 +464,30 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(ModuleLogState.Waiting, ModuleLogStates.Of(product, type, States(composition)).Single().State);
         }
 
+        // The writes keep a product at MaxKinds module sources; stored data past it (written before the cap) composes the
+        // first MaxKinds in the table's order, and the rest are shown as not sent: the configuration stays one the agents take.
+        [Fact]
+        public void StoredRowsPastTheCapOfModuleSources_ComposeTheFirstHundred_AndTheRestAreNotSent()
+        {
+            var type = TypeWithTree();
+            var rows = Enumerable.Range(0, 150).Select(i => Reported("Api", "/var/log/api", $"host-{i:D3}")).ToList();
+            var product = ProductWith() with { ModuleFolders = rows };
+
+            var sources = ProductLogsService.ModuleSources(product, type).ToList();
+            Assert.Equal(ProductLogsValidator.MaxKinds, sources.Count);
+            Assert.Equal(Enumerable.Range(0, 50).Select(i => $"host-{i:D3}"), sources.Select(s => s.ModuleFolder.Host).Distinct());
+
+            var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+            Assert.True(composition.Configuration.KnownSources.Count <= HostConfigurationSchema.MaxKnownSources);
+
+            var states = ModuleLogStates.Of(product, type, States(composition));
+            Assert.All(states.Take(50), s => Assert.Equal(ModuleLogState.Waiting, s.State));
+            Assert.All(states.Skip(50), s => Assert.Equal(ModuleLogState.NotSent, s.State));
+            Assert.All(states.Skip(50), s => Assert.Contains($"more than {ProductLogsValidator.MaxKinds} module sources", s.Detail));
+        }
+
         [Theory]
         [InlineData("host-a", true)]
         [InlineData("Host_A.example.com", true)]

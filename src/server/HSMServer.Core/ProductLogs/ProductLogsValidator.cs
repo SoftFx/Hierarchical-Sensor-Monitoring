@@ -817,14 +817,16 @@ namespace HSMServer.Core.ProductLogs
         public const int MaxModules = 100;
         public const int MaxKindsPerModule = 50;
 
-        // All kinds of a type's tree. An administrator's rows give a product at most one generated source per kind (they
-        // name each module once), so this also bounds those sources of every product of the type: at the agents' per-source
-        // sensor cap (sensors::MAX_SOURCES), well under the configuration's MaxKnownSources and 16 MiB. A collector's rows
-        // (part 4) add one per kind and host, each read by its host alone: MaxReportedModuleFolders bounds them.
+        // All kinds of a type's tree, and all module sources of a product (one per effective row of its module table and kind
+        // of the row's module; ProductLogsService.ModuleSourcesProblem): at the agents' per-source sensor cap
+        // (sensors::MAX_SOURCES), well under the configuration's MaxKnownSources and 16 MiB. An administrator's rows name each
+        // module once, so they alone stay under it; a collector's rows (part 4) add one per kind and host, so every write that
+        // adds sources (a report, the module table, the product's type, the type's tree) is checked against it.
         public const int MaxKinds = 100;
 
         // The rows collectors may report for one product (#2118, part 4): one per module and host. A report past it is
-        // refused; the configuration every host of the product gets grows with them (a file per row and kind).
+        // refused. MaxKinds bounds what the rows generate; this bounds the rows stored, those that generate nothing too (a
+        // product without a type, a module without kinds).
         public const int MaxReportedModuleFolders = 200;
         public const int MaxParsings = 100;
         public const int MaxParsingNameLength = 64;

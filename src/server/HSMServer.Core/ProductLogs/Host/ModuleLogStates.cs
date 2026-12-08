@@ -55,6 +55,7 @@ namespace HSMServer.Core.ProductLogs.Host
         public static IReadOnlyList<ModuleFolderState> Of(ProductLogs model, LogProductType type, HostLogStates hosts)
         {
             var result = new List<ModuleFolderState>();
+            var overCap = model is null ? null : ProductLogsService.ModuleSourcesOverCap(model, type);
 
             foreach (var row in model?.ModuleFolders ?? [])
             {
@@ -96,7 +97,10 @@ namespace HSMServer.Core.ProductLogs.Host
                     var entry = composition?.Sources.FirstOrDefault(s => s.ModuleFolder && s.SourceId == sourceId);
                     var reports = new List<ModuleKindHostState>();
 
-                    if (composition is null || composition.Outcome != HostCompositionOutcome.Composed)
+                    // Stored rows past the product's cap of module sources are not generated (part 4).
+                    if (overCap?.Contains(sourceId) == true)
+                        Note(ModuleLogState.NotSent, $"{kind.Name}: not sent, the product has more than {ProductLogsValidator.MaxKinds} module sources (one per module folder and kind).");
+                    else if (composition is null || composition.Outcome != HostCompositionOutcome.Composed)
                         Note(ModuleLogState.NotSent, composition?.Reason ?? "No host configuration is composed.");
                     else if (entry is null)
                         Note(ModuleLogState.NotSent, $"{kind.Name}: not in the host configuration.");

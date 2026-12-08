@@ -279,6 +279,9 @@ namespace HSMServer.Core.ProductLogs
                 if (ProductLogsValidator.ChannelConflicts(EffectiveSources(next).Select(s => s.Source)) is { Count: > 0 } conflicts)
                     return ProductLogsResult<ProductLogsView>.Invalid(new Dictionary<string, string[]> { ["productType"] = [.. conflicts] });
 
+                if (ModuleSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
+                    return ProductLogsResult<ProductLogsView>.Invalid("productType", $"The product type is refused: {tooMany}.");
+
                 if (Save(product, next, initiator, [new("Product type", current.ProductType ?? "", typeName ?? "")]) is { } failure)
                     return ProductLogsResult<ProductLogsView>.Conflict(failure);
 
@@ -453,7 +456,12 @@ namespace HSMServer.Core.ProductLogs
                 if (changes.Count == 0)
                     return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
 
-                if (Save(product, current with { ModuleFolders = [.. normalized, .. reported] }, initiator, changes) is { } failure)
+                var next = current with { ModuleFolders = [.. normalized, .. reported] };
+
+                if (ModuleSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
+                    return ProductLogsResult<ProductLogsView>.Invalid("modules", $"The module table is refused: {tooMany}.");
+
+                if (Save(product, next, initiator, changes) is { } failure)
                     return ProductLogsResult<ProductLogsView>.Conflict(failure);
 
                 SourcesChanged?.Invoke(productId);
@@ -503,8 +511,14 @@ namespace HSMServer.Core.ProductLogs
                 else
                     rows[index] = next;
 
+                var type = TypeOfModel(current);
+                var nextModel = current with { ModuleFolders = rows };
+
+                if (ModuleSourcesProblem(current, type, nextModel, type) is { } tooMany)
+                    return $"The log folder report is refused: {tooMany}.";
+
                 // A failure of the database is the server's own: thrown, so that the collector sends the report again.
-                if (Save(product, current with { ModuleFolders = rows }, initiator, [change]) is { } failure)
+                if (Save(product, nextModel, initiator, [change]) is { } failure)
                     throw new InvalidOperationException(failure);
 
                 SourcesChanged?.Invoke(productId);
@@ -945,6 +959,17 @@ namespace HSMServer.Core.ProductLogs
 
                 if (changes.Count == 0)
                     return ProductLogsResult<LogProductType>.Ok(current);
+
+                // The products of the type get one module source per row and kind (part 4: a row per reporting host), each
+                // at most MaxKinds of them.
+                var tooMany = new List<string>();
+
+                foreach (var product in _products.Values.Where(p => p.OrphanedAt is null && p.ProductType == name))
+                    if (ModuleSourcesProblem(product, current, product, next) is { } problem)
+                        tooMany.Add($"Product '{NameOf(product)}': {problem}.");
+
+                if (tooMany.Count > 0)
+                    return ProductLogsResult<LogProductType>.Invalid(new Dictionary<string, string[]> { ["modules"] = [.. tooMany.Take(20)] });
 
                 var result = SaveType(current, next, initiator, changes);
 
@@ -1902,9 +1927,37 @@ namespace HSMServer.Core.ProductLogs
         /// kind. A module the type has no kind for is not read. Their ids (<see cref="LogSource.ModuleSourceId"/>) follow the
         /// module and kind names, so the hosts keep their read positions while the names stay; they hold a '/', which no
         /// written source id has (<see cref="ProductLogsValidator.SourceIdRegex"/>). An id <paramref name="taken"/> holds
-        /// already (a stored row that was never checked) is not generated: the stored source keeps it, as it was.
+        /// already (a stored row that was never checked) is not generated: the stored source keeps it, as it was. At most
+        /// <see cref="ProductLogsValidator.MaxKinds"/> are generated, the first in the table's order: the writes keep a
+        /// product under it (<see cref="ModuleSourcesProblem"/>), so only stored data written past them is cut, and the rows
+        /// cut are shown as not sent (<see cref="ModuleSourcesOverCap"/>).
         /// </summary>
-        public static IEnumerable<EffectiveLogSource> ModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null)
+        public static IEnumerable<EffectiveLogSource> ModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null) =>
+            AllModuleSources(model, type, taken).Take(ProductLogsValidator.MaxKinds);
+
+        /// <summary>The ids of the module sources past <see cref="ProductLogsValidator.MaxKinds"/>, not generated (#2118, part 4).</summary>
+        public static IReadOnlySet<string> ModuleSourcesOverCap(ProductLogs model, LogProductType type) =>
+            AllModuleSources(model, type).Skip(ProductLogsValidator.MaxKinds).Select(s => s.Source.Id).ToHashSet(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Why a write that turns <paramref name="current"/> into <paramref name="next"/> is refused, or null (#2118, part 4):
+        /// a product's module sources (one per effective row and kind of its module, after an administrator's row wins) are
+        /// at most <see cref="ProductLogsValidator.MaxKinds"/>, which keeps its host configuration under the agents' limits
+        /// however many hosts report. A write that does not add to them is taken, so stored data past the cap can be cut down.
+        /// </summary>
+        public static string ModuleSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType)
+        {
+            var after = AllModuleSources(next, nextType).Count();
+
+            return after > ProductLogsValidator.MaxKinds && after > AllModuleSources(current, currentType).Count()
+                ? $"the product would get {after} module sources (one per module folder and kind of its module), at most {ProductLogsValidator.MaxKinds}"
+                : null;
+        }
+
+        private LogProductType TypeOfModel(ProductLogs model) =>
+            model.ProductType is not null && _types.TryGetValue(model.ProductType, out var type) ? type : null;
+
+        private static IEnumerable<EffectiveLogSource> AllModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null)
         {
             if (model is null || type is null)
                 yield break;

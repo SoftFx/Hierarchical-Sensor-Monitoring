@@ -1518,6 +1518,125 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(ProductLogsValidator.MaxReportedModuleFolders, service.GetProduct(product.Id).Value.Model.ModuleFolders.Count);
         }
 
+        // === The cap of a product's module sources (#2118, part 4): one per effective row and kind, at most MaxKinds ===
+
+        private static LogTypeModule ModuleOf(string name, int kinds) =>
+            new() { Name = name, Kinds = [.. Enumerable.Range(0, kinds).Select(k => new LogTypeKind { Name = $"k{k}", Mask = $"*.{k}.log" })] };
+
+        private static void SetTree(ProductLogsService service, string type, params LogTypeModule[] modules) =>
+            Assert.True(service.SetTypeModules(type, modules, [], null, Admin).Success);
+
+        private static int ModuleSourceCount(ProductLogsService service, Guid productId) =>
+            service.GetProduct(productId).Value.EffectiveSources.Count(s => s.ModuleFolder is not null);
+
+        [Fact]
+        public async Task AReport_IsRefusedPastTheProductsCapOfModuleSources_AndTheRowsAlreadyTakenStay()
+        {
+            var service = CreateService();
+            var type = CreateType(service, Unique("type")).Name;
+            SetTree(service, type, ModuleOf("Api", 1));
+            var product = await AddProductAsync();
+            Assert.True(service.SetProductType(product.Id, type, Admin).Success);
+            var collector = InitiatorInfo.AsCollector("api-key", false);
+
+            for (var i = 0; i < ProductLogsValidator.MaxKinds; i++)
+                Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector));
+
+            Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, product.Id));
+
+            var refused = service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector);
+            Assert.Contains($"{ProductLogsValidator.MaxKinds + 1} module sources", refused);
+            Assert.Contains($"at most {ProductLogsValidator.MaxKinds}", refused);
+            Assert.Equal(ProductLogsValidator.MaxKinds, service.GetProduct(product.Id).Value.Model.ModuleFolders.Count);
+
+            // A host's next report adds nothing: still taken.
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-0", "Api", "/var/log/api-2", collector));
+        }
+
+        [Fact]
+        public async Task TheModuleTable_IsRefusedPastTheProductsCapOfModuleSources()
+        {
+            var service = CreateService();
+            var type = CreateType(service, Unique("type")).Name;
+            SetTree(service, type, ModuleOf("Api", 1), ModuleOf("Worker", 1), ModuleOf("Other", 1));
+            var product = await AddProductAsync();
+            Assert.True(service.SetProductType(product.Id, type, Admin).Success);
+            var collector = InitiatorInfo.AsCollector("api-key", false);
+
+            for (var i = 0; i < ProductLogsValidator.MaxKinds - 1; i++)
+                Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector));
+
+            Assert.True(service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }], Admin).Success);
+            Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, product.Id));
+
+            var refused = service.SetModuleFolders(product.Id,
+                [new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }, new LogModuleFolder { Module = "Other", Folder = "/var/log/other" }], Admin);
+            Assert.Equal(ProductLogsOutcome.Invalid, refused.Outcome);
+            Assert.Contains($"{ProductLogsValidator.MaxKinds + 1} module sources", string.Join(" ", refused.Errors["modules"]));
+
+            // An administrator's row of the reported module wins on every host: far fewer sources, taken.
+            Assert.True(service.SetModuleFolders(product.Id,
+                [new LogModuleFolder { Module = "Api", Folder = "/opt/api" }, new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }, new LogModuleFolder { Module = "Other", Folder = "/var/log/other" }], Admin).Success);
+            Assert.Equal(3, ModuleSourceCount(service, product.Id));
+        }
+
+        [Fact]
+        public async Task TheTypesTree_IsRefusedNamingTheProductsItWouldTakePastTheCap()
+        {
+            var service = CreateService();
+            var type = CreateType(service, Unique("type")).Name;
+            SetTree(service, type, ModuleOf("Api", 1), ModuleOf("Worker", 0));
+            var product = await AddProductAsync();
+            var small = await AddProductAsync();
+            Assert.True(service.SetProductType(product.Id, type, Admin).Success);
+            Assert.True(service.SetProductType(small.Id, type, Admin).Success);
+            var collector = InitiatorInfo.AsCollector("api-key", false);
+
+            for (var i = 0; i < ProductLogsValidator.MaxKinds / 2; i++)
+                Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector));
+
+            Assert.True(service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }], Admin).Success);
+            Assert.True(service.SetModuleFolders(small.Id, [new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }], Admin).Success);
+
+            SetTree(service, type, ModuleOf("Api", 2), ModuleOf("Worker", 0));
+            Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, product.Id));
+
+            var refused = service.SetTypeModules(type, [ModuleOf("Api", 2), ModuleOf("Worker", 1)], [], null, Admin);
+            Assert.Equal(ProductLogsOutcome.Invalid, refused.Outcome);
+            var reasons = refused.Errors["modules"];
+            Assert.Equal([$"Product '{product.DisplayName}': the product would get {ProductLogsValidator.MaxKinds + 1} module sources (one per module folder and kind of its module), at most {ProductLogsValidator.MaxKinds}."], reasons);
+            Assert.Equal(2, service.GetProductType(type).Value.Modules[0].Kinds.Count);
+            Assert.Empty(service.GetProductType(type).Value.Modules[1].Kinds);
+        }
+
+        [Fact]
+        public async Task TheProductsType_IsRefusedWhenItsReportedRowsWouldPassTheCap()
+        {
+            var service = CreateService();
+            var type = CreateType(service, Unique("type")).Name;
+            SetTree(service, type, ModuleOf("Api", 1));
+            var atCap = await AddProductAsync();
+            var pastCap = await AddProductAsync();
+            var collector = InitiatorInfo.AsCollector("api-key", false);
+
+            // Without a type a product's rows generate nothing, so they are taken.
+            for (var i = 0; i <= ProductLogsValidator.MaxKinds; i++)
+            {
+                if (i < ProductLogsValidator.MaxKinds)
+                    Assert.Null(service.ReportModuleFolder(atCap.Id, $"host-{i}", "Api", "/var/log/api", collector));
+
+                Assert.Null(service.ReportModuleFolder(pastCap.Id, $"host-{i}", "Api", "/var/log/api", collector));
+            }
+
+            Assert.True(service.SetProductType(atCap.Id, type, Admin).Success);
+            Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, atCap.Id));
+
+            var refused = service.SetProductType(pastCap.Id, type, Admin);
+            Assert.Equal(ProductLogsOutcome.Invalid, refused.Outcome);
+            Assert.Contains($"{ProductLogsValidator.MaxKinds + 1} module sources", string.Join(" ", refused.Errors["productType"]));
+            Assert.Null(service.GetProduct(pastCap.Id).Value.Model.ProductType);
+        }
+
 
         private ProductLogsService CreateService()
         {
