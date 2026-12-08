@@ -29,6 +29,9 @@ helper that opened it: the reason of a failure reaches the agent as well as the 
 The address getMe is asked at, HSM_ASK_SECRET_TELEGRAM_API, is for the helper's own tests: an
 address of this machine alone, which the prompt names.
 
+A request to an address of this machine goes there directly, whatever proxy the environment names:
+over plain http that proxy would carry the token off the machine.
+
 Exit codes: 0 saved; 1 wrong use; 2 nothing, or nothing that looks like the kind, was entered;
 3 the server, or Telegram, rejected it; 4 it could not be checked; 5 it could not be saved;
 6 there was no terminal to type into, and no window was opened.
@@ -467,6 +470,11 @@ function Get-HttpAnswer([string] $Url, [string] $Token, [bool] $ReadBody) {
     try {
         $handler = New-Object System.Net.Http.HttpClientHandler
         $handler.AllowAutoRedirect = $false
+        if (Test-IsOfThisMachine ([Uri] $Url)) {
+            # Asked directly: a proxy of the environment would take the token off this machine,
+            # over plain http in clear.
+            $handler.UseProxy = $false
+        }
         if ($SkipCertificateCheck -and $null -ne $script:certificateBypass) {
             $handler.ServerCertificateCustomValidationCallback = $script:certificateBypass
         }

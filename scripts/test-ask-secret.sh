@@ -316,6 +316,25 @@ run_with_secret "  $good_token  " token --server "$hsm" --out-file "$file" --std
 confirm_that 'spaces around the token are cut away: exit 0, the token alone is sent' "$([ "$code" -eq 0 ] && [ "$(requests)" = "GET /api/v1/products [Bearer $good_token]" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
 rm -f "$file"
 
+# curl's own configuration file is not read: what is in it reaches neither the server nor the
+# answer. (curl looks for .curlrc in CURL_HOME first.) Its url would be asked with the token.
+mkdir -p "$root/curl-home"
+printf 'url = "%s/from-the-curlrc"\ninsecure\nlocation\n' "$hsm" > "$root/curl-home/.curlrc"
+clear_requests
+CURL_HOME="$root/curl-home" run_with_secret "$good_token" token --server "$hsm" --out-file "$file" --stdin
+confirm_that 'a .curlrc is not read: exit 0, and nothing of it reached the server' "$([ "$code" -eq 0 ] && [ "$(requests)" = "GET /api/v1/products [Bearer $good_token]" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
+confirm_saved_file "$file" "Authorization: Bearer $good_token"
+rm -f "$file"
+
+# A proxy of the environment does not take a token off this machine: to an address of this
+# machine the request goes there directly, over plain http as here. The proxy named answers
+# nothing.
+clear_requests
+http_proxy="http://127.0.0.1:$closed_port" HTTP_PROXY="http://127.0.0.1:$closed_port" ALL_PROXY="http://127.0.0.1:$closed_port" run_with_secret "$good_token" token --server "$hsm" --out-file "$file" --stdin
+confirm_that 'a proxy in the environment: exit 0, and the token reached this machine alone' "$([ "$code" -eq 0 ] && [ "$(requests)" = "GET /api/v1/products [Bearer $good_token]" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
+confirm_saved_file "$file" "Authorization: Bearer $good_token"
+rm -f "$file"
+
 clear_requests
 run_with_secret '   ' token --server "$hsm" --out-file "$file" --stdin
 confirm_that 'spaces alone are nothing entered: exit 2, and nothing was sent' "$([ "$code" -eq 2 ] && has_all "$out" 'Nothing was entered.' && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
@@ -400,6 +419,11 @@ confirm_that 'the file still holds the first token' "$([ "$bot_file_now" = "$bot
 
 run_with_secret "$bot_ok_false" bot-token --out-file "$bot_other_file" --stdin
 confirm_that 'ok false, whatever the status: exit 3' "$([ "$code" -eq 3 ] && has_all "$out" 'Telegram did not accept the bot token (HTTP 200)' && echo "$yes" || echo "$no")" "exit $code: $out"
+
+# The same for a bot token: the address is of this machine here, and the request goes there.
+clear_requests
+http_proxy="http://127.0.0.1:$closed_port" run_with_secret "$bot_ok_false" bot-token --out-file "$bot_other_file" --stdin
+confirm_that 'a proxy in the environment, a bot token: the request reached this machine all the same' "$([ "$code" -eq 3 ] && [ "$(requests)" = "GET /bot$bot_ok_false/getMe []" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
 
 run_with_secret "$bot_no_name" bot-token --out-file "$bot_other_file" --stdin
 confirm_that "no username in the answer: exit 4, could not be checked" "$([ "$code" -eq 4 ] && has_all "$out" "Telegram answered HTTP 200 without the bot's username" && echo "$yes" || echo "$no")" "exit $code: $out"

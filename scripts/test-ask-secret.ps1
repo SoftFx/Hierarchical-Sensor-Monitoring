@@ -346,6 +346,16 @@ try {
     Confirm-That 'spaces around the token are cut away: exit 0, the token alone is sent' ($run.Code -eq 0 -and $requests.Count -eq 1 -and $requests[0] -eq "GET /api/v1/products [Bearer $goodToken]") "exit $($run.Code): $($run.Out); the requests are: $($requests -join '; ')"
     Remove-Item -LiteralPath $file -Force
 
+    # A proxy of the environment does not take a token off this machine: to an address of this
+    # machine the request goes there directly. PowerShell 7 reads these variables itself; the
+    # proxy named answers nothing.
+    Clear-Requests
+    $proxy = @{ HTTP_PROXY = "http://127.0.0.1:$closedPort"; HTTPS_PROXY = "http://127.0.0.1:$closedPort"; ALL_PROXY = "http://127.0.0.1:$closedPort" }
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') $goodToken $proxy
+    $requests = Get-Requests
+    Confirm-That 'a proxy in the environment: exit 0, and the token reached this machine alone' ($run.Code -eq 0 -and $requests.Count -eq 1 -and $requests[0] -eq "GET /api/v1/products [Bearer $goodToken]") "exit $($run.Code): $($run.Out); the requests are: $($requests -join '; ')"
+    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+
     Clear-Requests
     $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') " `t "
     Confirm-That 'spaces alone are nothing entered, as in ask-secret.sh: exit 2, and nothing was sent' ($run.Code -eq 2 -and $run.Out -like '*Nothing was entered.*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
@@ -432,6 +442,12 @@ try {
 
     $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botOkFalse $telegram
     Confirm-That 'ok false, whatever the status: exit 3' ($run.Code -eq 3 -and $run.Out -like '*Telegram did not accept the bot token (HTTP 200)*') "exit $($run.Code): $($run.Out)"
+
+    # The same for a bot token: the address is of this machine here, and the request goes there.
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botOkFalse ($telegram + $proxy)
+    $requests = Get-Requests
+    Confirm-That 'a proxy in the environment, a bot token: the request reached this machine all the same' ($run.Code -eq 3 -and $requests.Count -eq 1 -and $requests[0] -eq "GET /bot$botOkFalse/getMe []") "exit $($run.Code): $($run.Out); the requests are: $($requests -join '; ')"
 
     $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botNoName $telegram
     Confirm-That 'no username in the answer: exit 4, could not be checked' ($run.Code -eq 4 -and $run.Out -like "*Telegram answered HTTP 200 without the bot's username*") "exit $($run.Code): $($run.Out)"

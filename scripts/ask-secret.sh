@@ -38,6 +38,10 @@
 # The address Telegram is asked at instead of its own, HSM_ASK_SECRET_TELEGRAM_API, is for the
 # helper's own tests: an address of this machine alone, which the prompt names.
 #
+# A request to an address of this machine goes there directly: a proxy of the environment would
+# take the token off it over plain http, in clear. curl's own configuration file (.curlrc) is not
+# read: nothing there makes the token travel where this text does not say.
+#
 # Exit codes: 0 saved; 1 wrong use; 2 nothing, or nothing that looks like the kind, was entered;
 # 3 the server, or Telegram, rejected it; 4 it could not be checked; 5 it could not be saved;
 # 6 there was no terminal to type into.
@@ -337,6 +341,21 @@ shape_problem() {
   echo 'It has a character no token has: a space, a quote, a line break. Copy the token alone.'
 }
 
+# $1 = an address. Sets the option that makes a request to an address of this machine go there
+# directly: direct_option (--noproxy) and direct_value, or nothing. A proxy of the environment
+# would take the token off this machine, over plain http in clear. In two words: curl answers
+# "is unknown" to --noproxy=<list> (curl 7.88 and 8.14 were asked).
+set_direct_option() {
+  direct_option=''
+  direct_value=''
+  local authority="${1#*://}"
+  authority="${authority%%/*}"
+  if of_this_machine "$authority"; then
+    direct_option=--noproxy
+    direct_value='*'
+  fi
+}
+
 # One GET. What is secret is in curl's configuration, read here from its standard input: in no
 # command line, where `ps` would show it, and in no file. $@ = the address and curl's options; the
 # configuration comes on the standard input, from a process substitution. Sets status (000 when
@@ -347,9 +366,11 @@ curl_get() {
   if [ "$skip_certificate_check" -eq 1 ]; then
     set -- --insecure "$@"
   fi
+  # -q, as the first argument alone it counts: curl's own configuration file is not read, whatever
+  # is in it.
   curl_code=0
-  answer="$(curl -s --max-time "$timeout_seconds" --config - -w '
-%{http_code}' "$@")" || curl_code=$?
+  answer="$(curl -q -s --max-time "$timeout_seconds" --config - -w '
+%{http_code}' ${direct_option:+"$direct_option" "$direct_value"} "$@")" || curl_code=$?
   status="${answer##*$'\n'}"
   body="${answer%$'\n'*}"
 }
@@ -388,6 +409,7 @@ check_personal_token() {
   local skip_option
   skip_option=--skip-certificate-check
   echo "Checking the token with GET $server_root/api/v1/products ..."
+  set_direct_option "$server_root"
   curl_get -o /dev/null "$server_root/api/v1/products" < <(printf 'header = "Authorization: Bearer %s"\n' "$value")
   problem=''
   code=$exit_not_checked
@@ -429,6 +451,7 @@ check_bot_token() {
   else
     echo 'Checking the token with Telegram getMe ...'
   fi
+  set_direct_option "$telegram_root"
   curl_get < <(printf 'url = "%s/bot%s/getMe"\n' "$telegram_root" "$value")
   problem=''
   code=$exit_not_checked
