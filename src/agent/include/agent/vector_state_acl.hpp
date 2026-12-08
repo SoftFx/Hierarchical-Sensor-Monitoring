@@ -93,6 +93,25 @@ namespace hsm::agent::vector
     bool WritePolicyFile(const std::filesystem::path& path, const std::string& content, const StateHardening& how,
                          std::string& error);
 
+    /// `HSM\logs-policy.json` replaced with `content` (`hsm-agent --allow-logs-folder`, #2118 part 7): written
+    /// beside it with its security (`PolicyFileSddl`), then moved over it. An existing file is checked as by
+    /// `WritePolicyFile` (no reparse point, folder, second name or untrusted owner); a missing one is created.
+    bool ReplacePolicyFile(const std::filesystem::path& path, const std::string& content, const StateHardening& how,
+                           std::string& error);
+
+    /// Vector's read of a read root outside `HSM\logs` (`hsm-agent --allow-logs-folder`, #2118 part 7; the ACEs
+    /// are vector_acl.hpp's `ReadRootAce` and `ReadRootParentAce`), added to what each folder's DACL already
+    /// holds: on `folder` inheritable, so what is already below gets it too; on each folder above it, up to the
+    /// drive's root or `stop_at` (neither of them changed; the unit tests pass a scratch folder), pass-through of
+    /// that folder alone. One handle per folder from the check to the change: every folder is opened as itself
+    /// and must be the folder its path names (a missing folder, a file, a reparse point, or a junction, symbolic
+    /// link, mount point or substituted drive on the way changes nothing), all before anything changes, and each
+    /// ACE is set through its folder's handle. A folder that already has its ACE is left as it is, and `log` says
+    /// so. `how.before_open` is called before each folder is opened (a unit-test seam). Vector's SID:
+    /// `how.vector_sid`, else the one of `NT SERVICE\<how.vector_service>`.
+    bool GrantVectorRead(const std::filesystem::path& folder, const std::filesystem::path& stop_at, const StateHardening& how,
+                         std::vector<std::string>& log, std::string& error);
+
     /// What `--install` does under `%ProgramData%\HSM` before HsmVector is registered or updated:
     /// `HardenVectorState(state_dir)` with the grants of `NT SERVICE\<service>`, `HSM\logs` and the
     /// policy file (`WindowsPolicyExample` of the folder above `HSM`, when there is none).

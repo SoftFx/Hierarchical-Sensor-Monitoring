@@ -1083,6 +1083,19 @@ defence is its input.
   && sudo systemctl daemon-reload && sudo systemctl try-restart hsm-linux-probe-logs hsm-vector`;
   until then the helper reports the drop-ins, and a unit that started before they or the policy
   changed, as out of date.
+
+- **Allowing a folder** (#2118 part 7, 0.18.7): `sudo hsm-linux-probe-logs --allow-folder
+  /srv/billing/logs` does all of the above for one folder in one action: it adds the folder to
+  `readRoots` (unless a listed root already covers it: then it changes nothing; allowing a parent
+  folder covers the modules that appear under it later), keeps every other key of the file and
+  replaces it atomically (keeping the file's mode and owner), writes the drop-ins, and runs `systemctl daemon-reload` and
+  `systemctl try-restart hsm-linux-probe-logs hsm-vector`. No file permission is changed: Vector
+  reads through `CAP_DAC_READ_SEARCH`, and what it reads is cut down to the roots its unit binds. It
+  refuses, changing nothing, a relative folder, one that does not exist, one another user could
+  replace (the view would leave it out), one the policy cannot hold as a root (a space, `:`, ...)
+  and the agent's own folders (`/etc/hsm-linux-probe`, `/var/lib/hsm-linux-probe`,
+  `/var/lib/hsm-vector` and the folders above them). It needs root and says so without it. A product
+  page's row "Not allowed on this host" names this command with the row's folder.
 - **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
   a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in
   [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md)), and the log

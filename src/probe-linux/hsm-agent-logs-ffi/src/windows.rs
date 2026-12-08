@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Instant, SystemTime};
 
 use hsm_linux_probe_logs::host_config::HostConfiguration;
+use hsm_linux_probe_logs::platform::Platform;
+use hsm_linux_probe_logs::policy::{allow_read_root, Allowed};
 use hsm_linux_probe_logs::sensors::{
     self, source_path, Delivery, HandedOver, Readings, SensorStatus, Wanted, WINDOWS,
 };
@@ -367,6 +369,40 @@ pub unsafe extern "C" fn hsm_logs_host_configuration_version(
     guarded(error, || {
         let configuration = HostConfiguration::parse(text(configuration, "configuration")?)?;
         Ok(into_c(configuration.version))
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `policy_text`, `program_data` and `folder` are NUL-terminated strings; `error` is NULL or
+/// writable.
+#[no_mangle]
+pub unsafe extern "C" fn hsm_logs_allow_read_root(
+    policy_text: *const c_char,
+    program_data: *const c_char,
+    folder: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    guarded(error, || {
+        let platform = Platform::windows(text(program_data, "program_data")?)?;
+        let allowed = allow_read_root(
+            text(policy_text, "policy_text")?,
+            platform,
+            text(folder, "folder")?,
+        )?;
+        let answer = match allowed {
+            Allowed::Added { folder, text } => json!({
+                "folder": folder.to_string_lossy(),
+                "added": true,
+                "policy": text,
+            }),
+            Allowed::Covered { folder, root } => json!({
+                "folder": folder.to_string_lossy(),
+                "added": false,
+                "coveredBy": root.to_string_lossy(),
+            }),
+        };
+        Ok(into_c(answer.to_string()))
     })
     .unwrap_or(std::ptr::null_mut())
 }
@@ -887,6 +923,51 @@ mod tests {
 
     /// A callback that calls `hsm_logs_pass` on the handle in a pass gets an error, and the
     /// outer pass goes on.
+    /// `hsm-agent --allow-logs-folder` edits the policy through the core's edit (#2118 part 7).
+    #[test]
+    fn allowing_a_folder_answers_the_new_policy_or_the_root_that_covers_it() {
+        let call = |policy: &str, folder: &str| -> Result<Value, String> {
+            let policy = CString::new(policy).unwrap();
+            let program_data = CString::new(r"C:\ProgramData").unwrap();
+            let folder = CString::new(folder).unwrap();
+            let mut error: *mut c_char = std::ptr::null_mut();
+            // SAFETY: NUL-terminated strings and a writable error.
+            let answer = unsafe {
+                hsm_logs_allow_read_root(
+                    policy.as_ptr(),
+                    program_data.as_ptr(),
+                    folder.as_ptr(),
+                    &mut error,
+                )
+            };
+            if answer.is_null() {
+                Err(take(error))
+            } else {
+                assert!(error.is_null());
+                Ok(serde_json::from_str(&take(answer)).unwrap())
+            }
+        };
+        let added = call(r#"{"sinkHosts": ["logs.example.com"]}"#, r"D:\Logs\Billing").unwrap();
+        assert_eq!(added["added"], true);
+        assert_eq!(added["folder"], r"D:\Logs\Billing");
+        let policy = added["policy"].as_str().unwrap();
+        assert!(
+            policy.contains(r#""readRoots": ["C:\\ProgramData\\HSM\\logs","D:\\Logs\\Billing"]"#),
+            "{policy}"
+        );
+        assert!(
+            policy.contains(r#""sinkHosts": ["logs.example.com"]"#),
+            "{policy}"
+        );
+        let covered = call(policy, r"d:\logs\billing\api").unwrap();
+        assert_eq!(covered["added"], false);
+        assert_eq!(covered["coveredBy"], r"D:\Logs\Billing");
+        let error = call("{}", r"Logs\Billing").unwrap_err();
+        assert!(error.contains("not an absolute folder"), "{error}");
+        let error = call(r#"{"journaldUnits": []}"#, r"D:\Logs").unwrap_err();
+        assert!(error.contains("fix the file first"), "{error}");
+    }
+
     #[test]
     fn a_pass_re_entered_from_a_callback_is_refused() {
         let dir = scratch("reenter");

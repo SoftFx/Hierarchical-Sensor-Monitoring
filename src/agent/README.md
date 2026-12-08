@@ -72,9 +72,22 @@ hsm-agent --install --vector-from <dir>
                                   HsmVector, manual start, not started; #2040)
 hsm-agent --uninstall             stop + remove the service and the agent's Vector; Vector's data
                                   in %ProgramData%\HSM\vector\data stays (Administrator)
+hsm-agent --allow-logs-folder <folder>
+                                  allow the agent's Vector to read <folder> (product logs, #2118;
+                                  Administrator): adds it to readRoots of
+                                  %ProgramData%\HSM\logs-policy.json and grants NT SERVICE\HsmVector
+                                  read of it (and pass-through, not listing, of the
+                                  folders above it); idempotent
 hsm-agent --config <path>         override the config location
 (no arguments)                    service mode — used by the Windows SCM
 ```
+
+`--allow-logs-folder` is the one manual step by which a host's administrator allows a folder of
+product logs (the server never does it, and never sees the list). A folder a listed root already
+covers changes nothing, so allowing a parent folder covers the modules that appear under it later.
+It refuses, changing nothing, a relative or missing folder, a junction or link on the way, an 8.3
+short name and the agent's own folders. The agent reads the policy again within 30 s: nothing to
+restart. Details: `aicontext/features/agent/feature.md` → *Vector's account and the folders' security*.
 
 Install drops the service `HSMAgent` as **Automatic (Delayed)** with crash auto-restart, and
 registers the `HSMAgent` Event Log source. Logs go to the Windows **Application** Event Log

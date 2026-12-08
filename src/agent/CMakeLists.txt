@@ -26,7 +26,7 @@ if(CMAKE_HOST_WIN32 AND NOT DEFINED VCPKG_TARGET_TRIPLET)
     set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "vcpkg triplet for the self-contained agent build")
 endif()
 
-project(HsmAgent VERSION 0.9.6 LANGUAGES CXX)
+project(HsmAgent VERSION 0.9.7 LANGUAGES CXX)
 
 if(MSVC)
     # Static CRT (/MT) to match the static triplet — the exe must run on a clean machine with no VC++
@@ -130,7 +130,8 @@ if(WIN32)
     # over, runs the passes and posts the Product logs sensors.
     add_library(hsm_agent_logs STATIC
         src/logs/product_logs.cpp
-        src/logs/product_logs_collector.cpp)
+        src/logs/product_logs_collector.cpp
+        src/logs/allow_logs_folder.cpp)
     target_include_directories(hsm_agent_logs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_features(hsm_agent_logs PUBLIC cxx_std_17)
     target_link_libraries(hsm_agent_logs PUBLIC hsm_agent_vector hsm_agent_logs_ffi hsm_collector_cpp
@@ -245,6 +246,8 @@ if(HSM_AGENT_BUILD_TESTS)
                 vector_logs_root_is_secured_and_released
                 vector_policy_file_is_written_once_with_its_security
                 vector_policy_prepare_needs_elevation
+                vector_read_root_grant_is_added_to_the_folders_dacls
+                vector_policy_file_is_replaced_with_its_security
                 vector_logs_host_queries_the_service
                 vector_logs_host_starts_and_waits_until_it_runs
                 vector_logs_host_stops_restarts_and_sets_the_start_type
@@ -278,7 +281,8 @@ if(HSM_AGENT_BUILD_TESTS)
                 product_logs_worker_runs_passes_and_posts_the_sensors
                 product_logs_worker_prepares_only_while_vector_is_stopped
                 product_logs_disabled_runs_nothing
-                product_logs_library_error_is_reported_not_thrown)
+                product_logs_library_error_is_reported_not_thrown
+                product_logs_allow_folder_edits_the_policy_and_grants_vector)
             add_test(NAME ${name} COMMAND hsm_agent_logs_tests ${name})
             set_tests_properties(${name} PROPERTIES TIMEOUT 120)
         endforeach()

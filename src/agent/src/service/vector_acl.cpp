@@ -137,6 +137,10 @@ namespace hsm::agent::vector
         return "O:" + who.owner + "D:PAI" + Full(who, "") + Ace("A", "", "FR", who.users);
     }
 
+    std::string ReadRootAce(const std::string& vector) { return Ace("A", "OICI", Hex(rights::kReadExecute), vector); }
+
+    std::string ReadRootParentAce(const std::string& vector) { return Ace("A", "", Hex(rights::kPassThrough), vector); }
+
     std::string ServiceSidString(const std::wstring& service_name)
     {
         // RtlCreateServiceSid (ntifs.h) is what the SCM derives the virtual account's SID with.
