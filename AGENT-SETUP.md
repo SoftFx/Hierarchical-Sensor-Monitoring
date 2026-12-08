@@ -147,7 +147,9 @@ Windows, SYSTEM and Administrators can too. It prints whether the token was acce
 file is and how long the token is, never the token itself.
 
 The helper needs a terminal the user can type into. A shell you run commands in is not one. On
-Windows the helper opens a window of its own and waits for it. Elsewhere it exits with code 6 and
+Windows the helper opens a window of its own and waits for it. The window stays until the user
+presses Enter, a failure too, and what it said last is printed to you with the exit code: the
+reason of a failure, which the exit code alone does not tell. Elsewhere it exits with code 6 and
 prints a command: give that command to the user, to run in a terminal, and wait for the file
 (`test -f ~/.hsm/hsm-auth.header`). Allow ten minutes: the user may be creating the token still.
 

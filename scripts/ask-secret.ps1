@@ -22,7 +22,9 @@ refused, and so is a file that exists, unless -Force is given.
 
 The value is typed into a terminal, hidden. The shell an agent runs commands in takes no typing:
 there the helper opens a window of its own for the user or, with -NoWindow or where no window can
-be shown (a service, an SSH session), prints the command for the user to run in a terminal.
+be shown (a service, an SSH session), prints the command for the user to run in a terminal. The
+window waits for Enter before it closes, a failure too, and what it said last is printed by the
+helper that opened it: the reason of a failure reaches the agent as well as the user.
 
 Exit codes: 0 saved; 1 wrong use; 2 nothing, or nothing that looks like the kind, was entered;
 3 the server, or Telegram, rejected it; 4 it could not be checked; 5 it could not be saved;
@@ -58,8 +60,13 @@ saved. Nothing is asked, sent or saved.
 Never open a window. With no terminal to type into, print the command to run instead.
 
 .PARAMETER Pause
-Wait for Enter before leaving, for a window that closes when the script ends. The helper passes it
-on itself when it opens a window.
+Wait for Enter before leaving, however the run ends, a failure too: for a window that closes when
+the script ends, with what it said. The helper passes it on itself when it opens a window.
+
+.PARAMETER ResultFile
+A file that takes what the helper says, one line each. The helper that opened a window reads its
+last line when the window closed: the reason of a failure, which the window would take with it.
+Never the value. The helper passes it on itself when it opens a window.
 
 .PARAMETER Help
 Print this help.
@@ -95,6 +102,8 @@ param(
     [switch] $NoWindow,
 
     [switch] $Pause,
+
+    [string] $ResultFile,
 
     [switch] $Help
 )
@@ -142,8 +151,26 @@ if ([Console]::IsOutputRedirected) {
     $script:sayWriter = [Console]::Out
 }
 
+# -ResultFile as a full path: what is said is written there too (Add-SaidLine). Nothing without
+# the parameter.
+$resultPath = $null
+
 function Say([string] $Text) {
     $script:sayWriter.WriteLine($Text)
+    Add-SaidLine $Text
+}
+
+function Add-SaidLine([string] $Text) {
+    # -ResultFile: what is said is written there too, line by line. When that fails, nothing
+    # changes here: the helper that opened the window then knows the exit code alone.
+    if (-not $resultPath) {
+        return
+    }
+    try {
+        [IO.File]::AppendAllText($resultPath, $Text + "`n", [Text.UTF8Encoding]::new($false))
+    } catch {
+        # Not handed back then.
+    }
 }
 
 function Stop-Script([int] $Code, [string] $Text) {
@@ -261,16 +288,28 @@ function New-PrivateFolder([string] $Path) {
     }
 }
 
+function New-PrivateFile([string] $Path) {
+    # An empty file, the user's accounts alone from its first moment: what is written into it
+    # comes after. Without -Force: a file made by someone else meanwhile is not ours to change.
+    New-Item -ItemType File -Path $Path | Out-Null
+    try {
+        Set-Acl -LiteralPath $Path -AclObject (Get-PrivateAcl $false)
+        if (-not (Assert-IsPrivate $Path $false)) {
+            throw 'The file could not be made private.'
+        }
+    } catch {
+        # Not private, then not kept: what was made for it does not stay behind.
+        Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
 function Save-PrivateFile([string] $Path, [string] $Content) {
     # The file is made private while still empty, and takes its content only then. It is moved
     # into place at the end: a link of the same name is replaced, never written through.
     $temporary = Join-Path (Split-Path -Parent $Path) ('.' + (Split-Path -Leaf $Path) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
     try {
-        New-Item -ItemType File -Path $temporary | Out-Null
-        Set-Acl -LiteralPath $temporary -AclObject (Get-PrivateAcl $false)
-        if (-not (Assert-IsPrivate $temporary $false)) {
-            throw 'The file could not be made private.'
-        }
+        New-PrivateFile $temporary
         [IO.File]::WriteAllText($temporary, $Content, [Text.UTF8Encoding]::new($false))
         if (Test-IsThere $Path) {
             Remove-Item -LiteralPath $Path -Force
@@ -611,12 +650,34 @@ function Get-WhereTyped {
     return 'nowhere: there is no terminal, and no window is opened. The command for a terminal is printed (exit code 6)'
 }
 
+function Get-LastSaid([string] $Path) {
+    # The last line of what the window's helper said, from the result file, which is gone after.
+    # Nothing when there is none, or when it cannot be read.
+    if (-not $Path -or -not (Test-IsThere $Path)) {
+        return $null
+    }
+    try {
+        $lines = @([IO.File]::ReadAllLines($Path, [Text.UTF8Encoding]::new($false)) | Where-Object { $_.Trim() })
+        if ($lines.Count -gt 0) {
+            return $lines[$lines.Count - 1]
+        }
+        return $null
+    } catch {
+        return $null
+    } finally {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Start-InOwnWindow {
     # Nobody can type into the shell this runs in: a window of the helper's own is opened for the
-    # user, and this waits for it. The window's helper saves the file; its exit code is answered.
+    # user, and this waits for it. The window's helper saves the file; its exit code is answered,
+    # and what it said last with it: the window is gone by then, and with it the reason of a
+    # failure, unless it is written down.
+    $windowResult = Join-Path ([IO.Path]::GetTempPath()) ('hsm-ask-secret.' + [guid]::NewGuid().ToString('N') + '.result')
     $process = $null
     try {
-        $process = Start-Process -FilePath $powerShellExe -ArgumentList (@(Get-OwnArguments) + '-Pause') -PassThru
+        $process = Start-Process -FilePath $powerShellExe -ArgumentList (@(Get-OwnArguments) + @('-ResultFile', (Quote-Argument $windowResult)) + '-Pause') -PassThru
         $null = $process.Handle # read while it runs, for the exit code to be there once it ended
     } catch {
         # Nothing was typed yet: the reason is said as it is.
@@ -625,6 +686,7 @@ function Start-InOwnWindow {
     Say 'There is no terminal here to type into. A window is opened for the token: it waits for it.'
     $process.WaitForExit()
     $code = $process.ExitCode
+    $said = Get-LastSaid $windowResult
     if ($code -eq 0 -and -not (Test-IsThere $target)) {
         $code = $notSaved
     }
@@ -638,8 +700,11 @@ function Start-InOwnWindow {
             0       { Say "Saved $target." }
             2       { Say 'The helper in the window saved nothing: nothing that looks like the token was entered.' }
             3       { Say 'The helper in the window saved nothing: the token was rejected.' }
-            4       { Say 'The helper in the window saved nothing: the token could not be checked. The window says why.' }
-            5       { Say 'The helper in the window saved nothing: the file could not be saved. The window says why.' }
+            4       { Say 'The helper in the window saved nothing: the token could not be checked.' }
+            5       { Say 'The helper in the window saved nothing: the file could not be saved.' }
+        }
+        if ($code -ne 0 -and $said) {
+            Say "The window said: $said"
         }
     }
     exit $code
@@ -665,7 +730,7 @@ try {
 
     # The parameters as they were bound, kept before a function's own $PSBoundParameters hides them.
     $boundParameters = $PSBoundParameters
-    $runParameters = 'StdIn', 'DryRun', 'NoWindow', 'Pause', 'Help'
+    $runParameters = 'StdIn', 'DryRun', 'NoWindow', 'Pause', 'ResultFile', 'Help'
     $powerShellExe = (Get-Process -Id $PID).Path
 
     # What is private on this machine: the account itself, and the two accounts that can always
@@ -690,6 +755,17 @@ try {
         Join-Path (Join-Path $HOME '.hsm') $defaultFiles[$Kind]
     }
     $targetFolder = Split-Path -Parent $target
+
+    # What the helper says is written to the result file too, and its last line is printed by the
+    # helper that opened a window: never a file that can hold the value. Nothing is written before
+    # the file is made, below: a dry run saves nothing.
+    $resultWanted = $null
+    if ($ResultFile) {
+        $resultWanted = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ResultFile)
+        if ($resultWanted -eq $target) {
+            Stop-Script $usage '-ResultFile must be another file than the one the token is saved to.'
+        }
+    }
 
     # Whether the file can be saved is known before anything is asked for: nobody types a token
     # that cannot be kept.
@@ -740,6 +816,18 @@ try {
             Start-InOwnWindow
         }
         Print-TheCommand
+    }
+
+    if ($resultWanted) {
+        # After the dry run and the way out without a terminal, where nothing is said of the run.
+        # When the file cannot be made, nothing is handed back: the run goes on as one without
+        # -ResultFile, and a file that is there already is not ours to write into.
+        try {
+            New-PrivateFile $resultWanted
+            $resultPath = $resultWanted
+        } catch {
+            # Not handed back then.
+        }
     }
 
     if ($Pause) {
@@ -811,8 +899,15 @@ try {
         [Net.ServicePointManager]::SecurityProtocol = $protocolsBefore
         [Net.ServicePointManager]::ServerCertificateValidationCallback = $certificateCallbackBefore
     }
-}
-
-if ($Pause) {
-    [void](Read-Host 'Press Enter to close this window')
+    # -Pause here, where every way out comes through, a failure too: a window closes when the
+    # script ends, with what it said. Only where somebody can press Enter: with the input of this
+    # process redirected nobody can, and a window it opened waits by itself. A pause that cannot be
+    # made does not change the exit code.
+    if ($Pause -and -not [Console]::IsInputRedirected) {
+        try {
+            [void](Read-Host 'Press Enter to close this window')
+        } catch {
+            # Left without the pause then.
+        }
+    }
 }

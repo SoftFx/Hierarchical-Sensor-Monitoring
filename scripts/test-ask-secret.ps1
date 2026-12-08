@@ -8,7 +8,8 @@ The helper is started the way an agent starts it, the value piped to it (-StdIn)
 server on this machine that plays the HSM server and Telegram. Every run is checked for its exit
 code, its answer, the file it leaves (content and access) and what reached the server, and no
 answer may hold the value. What needs a person at a keyboard (the hidden input, the window the
-helper opens) is not covered.
+helper opens) is not covered: the helper that would run in that window is run with -StdIn instead,
+and what it writes for the helper that opened the window (-ResultFile) is checked like its answer.
 
 The file is saved with a UTF-8 BOM: a path with letters outside ASCII is among the checks, and
 Windows PowerShell reads a file without it in the code page of the system.
@@ -56,8 +57,10 @@ function Test-IsThere([string] $Path) {
 }
 
 # A process of the helper's own, with nothing on its standard input unless a value is given. The
-# answer is read as UTF-8, the encoding the helper writes when it is captured.
-function Invoke-Process([string] $File, [string] $CommandLine, [string] $Value, [hashtable] $Environment) {
+# answer is read as UTF-8, the encoding the helper writes when it is captured. With -KeepInputOpen
+# the standard input stays open and empty after the value, as the shell of an agent leaves it: the
+# helper must leave by itself from there.
+function Invoke-Process([string] $File, [string] $CommandLine, [string] $Value, [hashtable] $Environment, [switch] $KeepInputOpen) {
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $File
     $startInfo.Arguments = $CommandLine
@@ -76,8 +79,11 @@ function Invoke-Process([string] $File, [string] $CommandLine, [string] $Value, 
         $errors = $process.StandardError.ReadToEndAsync()
         if ($null -ne $Value) {
             $process.StandardInput.WriteLine($Value)
+            $process.StandardInput.Flush()
         }
-        $process.StandardInput.Close()
+        if (-not $KeepInputOpen) {
+            $process.StandardInput.Close()
+        }
         if (-not $process.WaitForExit(120000)) {
             $process.Kill()
             throw "The helper did not exit within 2 minutes: $CommandLine"
@@ -89,9 +95,9 @@ function Invoke-Process([string] $File, [string] $CommandLine, [string] $Value, 
 }
 
 # The helper as an agent starts it: a process of its own, the value on its standard input.
-function Invoke-Helper([string[]] $Arguments, [string] $Value, [hashtable] $Environment = @{}) {
+function Invoke-Helper([string[]] $Arguments, [string] $Value, [hashtable] $Environment = @{}, [switch] $KeepInputOpen) {
     $commandLine = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $helper) + $Arguments | ForEach-Object { Quote-IfNeeded $_ }) -join ' '
-    return Invoke-Process $powerShell $commandLine $Value $Environment
+    return Invoke-Process $powerShell $commandLine $Value $Environment -KeepInputOpen:$KeepInputOpen
 }
 
 # A command line as the helper prints it for a person's terminal: taken by cmd as it is.
@@ -100,7 +106,8 @@ function Invoke-CommandLine([string] $CommandLine) {
 }
 
 # A run of the helper with a value, and what it must never do: say the value, or the part of it
-# that is the secret.
+# that is the secret. The file the run writes for the helper that opened a window (-ResultFile)
+# is read as what it says.
 function Invoke-WithSecret([string[]] $Arguments, [string] $Value, [hashtable] $Environment = @{}) {
     $run = Invoke-Helper $Arguments $Value $Environment
     $secret = $Value.Trim()
@@ -110,8 +117,20 @@ function Invoke-WithSecret([string[]] $Arguments, [string] $Value, [hashtable] $
         $secret = $Matches[1]
     }
     if ($secret.Length -ge 8) {
-        Confirm-That "the answer holds no part of the value ($($Arguments -join ' '))" `
-            (-not ($run.Out.Contains($secret) -or $run.Err.Contains($secret))) "it is in the answer: $($run.Out) $($run.Err)"
+        $said = @($run.Out, $run.Err)
+        $resultIndex = [Array]::IndexOf($Arguments, '-ResultFile')
+        $what = 'the answer holds'
+        if ($resultIndex -ge 0 -and (Test-IsThere $Arguments[$resultIndex + 1])) {
+            $said += [IO.File]::ReadAllText($Arguments[$resultIndex + 1])
+            $what = 'the answer and the result file hold'
+        }
+        $leaked = $false
+        foreach ($text in $said) {
+            if ($text.Contains($secret)) {
+                $leaked = $true
+            }
+        }
+        Confirm-That "$what no part of the value ($($Arguments -join ' '))" (-not $leaked) "it is in the answer: $($run.Out) $($run.Err)"
     }
     return $run
 }
@@ -281,6 +300,7 @@ try {
     $file = Join-Path $root 'token\hsm-auth.header'
     $botFile = Join-Path $root 'bot\telegram-bot.json'
     $botOtherFile = Join-Path $root 'bot\other.json'
+    $resultFile = Join-Path $root 'result\said.result'
     $telegram = @{ HSM_ASK_SECRET_TELEGRAM_API = $hsm }
 
     # --- Wrong use -------------------------------------------------------------------------------------------------
@@ -509,17 +529,72 @@ try {
     Confirm-That 'a dry run with a file that exists: exit 5' ($run.Code -eq 5 -and $run.Out -like '*exists already*') "exit $($run.Code): $($run.Out)"
 
     # No terminal to type into: the command for a terminal of the user's own, and nothing else. Its
-    # path has a $, which cmd reads as it is.
+    # path has a $, which cmd reads as it is. The file of the window (-ResultFile) is not in it.
     Clear-Requests
     $typedFile = Join-Path $root 'typed $name\hsm-auth.header'
-    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $typedFile, '-NoWindow') $null
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $typedFile, '-ResultFile', $resultFile, '-NoWindow') $null
     Confirm-That 'no terminal, -NoWindow: exit 6, and the command for a terminal' ($run.Code -eq 6 -and $run.Out -like '*no terminal here to type into*' -and $run.Out -like "*-File `"$helper`" -Kind `"token`" -Server `"$hsm`" -OutFile `"$typedFile`"*") "exit $($run.Code): $($run.Out)"
-    Confirm-That 'the command carries neither -NoWindow, -StdIn nor -Pause' (-not ($run.Out -match '-NoWindow|-StdIn|-Pause')) $run.Out
+    Confirm-That 'the command carries neither -NoWindow, -StdIn, -ResultFile nor -Pause' (-not ($run.Out -match '-NoWindow|-StdIn|-ResultFile|-Pause')) $run.Out
     Confirm-That 'nothing was asked or sent' ((Get-Requests).Count -eq 0) "the requests are: $(Get-Requests)"
     Confirm-NothingSaved $typedFile
+    Confirm-NothingSaved $resultFile
     $printed = (@($run.Out -split "`r?`n" | Where-Object { $_ })[-1]).TrimStart()
     $again = Invoke-CommandLine ($printed + ' -DryRun')
     Confirm-That 'cmd runs the command as it is printed' ($again.Code -eq 0 -and $again.Out -like '*Dry run: nothing is asked, sent or saved.*') "exit $($again.Code): $($again.Out) $($again.Err)"
+
+    # --- What the window's helper says ------------------------------------------------------------------------------
+
+    Write-Host "`nWhat the window's helper says"
+
+    # The helper that opens a window gives the one in the window a file (-ResultFile) and prints
+    # its last line when the window closed: the window is gone by then, and with it the reason of a
+    # failure. The helper of the window runs here with -StdIn: a window needs a person at the
+    # keyboard. The file is made by the helper itself, in a folder that is there, as %TEMP% is.
+    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $resultFile) -Force
+    Remove-Item -LiteralPath $resultFile, $file -Force -ErrorAction SilentlyContinue
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', "$hsm/nothing", '-OutFile', $file, '-StdIn', '-ResultFile', $resultFile) $goodToken
+    $reason = "Could not check the token: there is no $hsm/nothing/api/v1/products (HTTP 404). Is that the address of the HSM server?"
+    $said = if (Test-IsThere $resultFile) { @(Get-Content -LiteralPath $resultFile) } else { @() }
+    Confirm-That 'a token that could not be checked: exit 4, and the reason is the last line of the file' ($run.Code -eq 4 -and $said.Count -gt 0 -and $said[$said.Count - 1] -eq $reason) "exit $($run.Code): $($run.Out); the file says: $($said -join ' | ')"
+    # What is typed is not said: the file is the answer without the prompt of the input.
+    $fileText = if (Test-IsThere $resultFile) { [IO.File]::ReadAllText($resultFile) } else { '' }
+    Confirm-That 'the file holds what the helper said, line for line, and nothing else' ($run.Out.Replace("`r`n", "`n").Replace("`nToken: ", "`n") -eq $fileText) "the answer is [$($run.Out -replace "`r", '\r' -replace "`n", '\n')], the file [$($fileText -replace "`n", '\n')]"
+    Confirm-That 'only the user account, SYSTEM and Administrators can read it' ((Test-IsThere $resultFile) -and (Get-AccessOf $resultFile) -eq $expectedAccess) "access is $(if (Test-IsThere $resultFile) { Get-AccessOf $resultFile })"
+    $others = @(Get-ChildItem -LiteralPath (Split-Path -Parent $resultFile) -Force | Where-Object { $_.FullName -ne $resultFile })
+    Confirm-That 'nothing is left next to it' ($others.Count -eq 0) "there are: $(($others | ForEach-Object { $_.Name }) -join ', ')"
+
+    Remove-Item -LiteralPath $resultFile, $file -Force -ErrorAction SilentlyContinue
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn', '-ResultFile', $resultFile) $goodToken
+    $said = if (Test-IsThere $resultFile) { @(Get-Content -LiteralPath $resultFile) } else { @() }
+    Confirm-That 'a token accepted: exit 0, and the last line of the file says what was saved' ($run.Code -eq 0 -and $said.Count -gt 0 -and $said[$said.Count - 1] -eq "Saved $file`: personal token, $($goodToken.Length) characters, access: your user account, SYSTEM and Administrators.") "exit $($run.Code): $($run.Out); the file says: $($said -join ' | ')"
+
+    # Its last line is printed by the helper that opened the window: never a file that can hold
+    # the token.
+    Remove-Item -LiteralPath $resultFile, $file -Force -ErrorAction SilentlyContinue
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn', '-ResultFile', $file) $goodToken
+    Confirm-That 'a result file that is the file of the token: exit 1, before anything is read or sent' ($run.Code -eq 1 -and $run.Out -like '*-ResultFile must be another file than the one the token is saved to*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
+    Confirm-NothingSaved $file
+
+    # A file that is there is somebody's: not written into, and the run goes on all the same.
+    [IO.File]::WriteAllText($resultFile, 'the file of somebody else')
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn', '-ResultFile', $resultFile) $goodToken
+    Confirm-That 'a result file that is there already is not written into: exit 0 all the same' ($run.Code -eq 0 -and (Test-IsThere $resultFile) -and [IO.File]::ReadAllText($resultFile) -eq 'the file of somebody else') "exit $($run.Code): $($run.Out); the file says: $(if (Test-IsThere $resultFile) { [IO.File]::ReadAllText($resultFile) })"
+    Remove-Item -LiteralPath $resultFile, $file -Force
+
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $dryFile, '-DryRun', '-ResultFile', $resultFile) $null
+    Confirm-That 'a dry run with -ResultFile saves nothing: no file' ($run.Code -eq 0 -and -not (Test-IsThere $resultFile)) "exit $($run.Code): $($run.Out)"
+
+    # -Pause is for a window, where somebody presses Enter. With the input redirected, left open
+    # and empty as the shell of an agent leaves it, the helper must not wait for it.
+    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', "$hsm/nothing", '-OutFile', $file, '-StdIn', '-Pause') $goodToken -KeepInputOpen
+    Confirm-That '-Pause with the input redirected, a failure: the helper leaves by itself with its exit code' ($run.Code -eq 4 -and $run.Out -like '*Could not check the token*') "exit $($run.Code): $($run.Out) $($run.Err)"
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn', '-Pause') $goodToken -KeepInputOpen
+    Confirm-That '-Pause with the input redirected, saved: the helper leaves by itself' ($run.Code -eq 0) "exit $($run.Code): $($run.Out) $($run.Err)"
+    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
 
     $run = Invoke-Helper @('-Help') $null
     Confirm-That '-Help: exit 0' ($run.Code -eq 0 -and $run.Out -like '*asks for a secret*') "exit $($run.Code): $($run.Out)"
