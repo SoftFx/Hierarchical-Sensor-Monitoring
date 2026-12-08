@@ -170,8 +170,9 @@ namespace HSMDataCollector.Core
             // An upload of a large file is cut, not waited for (ADR-0022): it continues after the next Start. The cut runs
             // beside the value drain and is over (bounded, a few seconds at most) before this stop returns, so the file
             // connection is closed before the session.
-            // The file queue's drain waits only until the routed values no begin was answered for are back in it (as in the
-            // native collector, whose stop gives them back before its drain), not for the close of the file connection.
+            // The drain waits only until the routed values no begin was answered for are back in the file queue (as in the
+            // native collector, whose stop gives them back before its drain), not for the close of the file connection; its
+            // budget starts after that wait (#2128).
             // They are given back only once the file queue's loop is over (#2013): that loop would take one and send it, and
             // the cancellation of the queue's stop could cut that send after the server had stored it, for the drain to
             // send the value again.
@@ -267,10 +268,18 @@ namespace HSMDataCollector.Core
                 }, failures),
                 TryStopPhase(async () => commandStopped = await _commandQueue.StopAsync(mode).ConfigureAwait(false), failures)).ConfigureAwait(false);
 
+            // The large files' stop gives the routed values no begin was answered for back to the file queue once the file
+            // queue's loop is over (#2013), and once the upload in progress, cut, is over (at most its stop bound, 1 s). The
+            // drain's budget starts only after that (#2128), as in the native collector, whose drain window opens after
+            // ReleaseRoutedLargeFiles: on a starved machine that wait took seconds, spent a Dispose's whole budget, and the
+            // values just given back were discarded unsent. It ran beside the loops' stop above; its failures are collected
+            // where StopAsync awaits it.
+            await routedReleased.ConfigureAwait(false);
+
             // One budget for the whole drain (#1659 A7), as in the native collector: a stop must
             // not hold its host's restart for a budget per queue. A queue that finds the budget
             // spent sends nothing and its items are discarded and counted.
-            using (var drainBudget = new CancellationTokenSource(GetFlushTimeout(mode)))
+            using (var drainBudget = StopDrainBudget(GetFlushTimeout(mode)))
             {
                 // The table blocks go on a connection of their own (ADR-0021 point 7): their drain runs beside the
                 // value queues' under the same budget, so it does not make the stop longer.
@@ -316,12 +325,8 @@ namespace HSMDataCollector.Core
                 // later restart would otherwise see stale stop-cycle telemetry as the first emitted values.
                 Volatile.Write(ref _diagnosticsSuppressedFlag, 1);
 
-                // The large files' stop gives the routed values no begin was answered for back to the file queue (as in the
-                // native collector, whose stop does it before its drain), once the file queue's loop is over (#2013): its
-                // drain waits for that (the end of the upload in progress, cut, at most 1 s), not for the close of the file
-                // connection. It ran beside the drains above; its failures are collected where StopAsync awaits it.
-                await routedReleased.ConfigureAwait(false);
-
+                // The routed values given back are in the file queue (awaited above, before the budget); the close of the
+                // file connection is not waited for.
                 if (fileStopped)
                     await FlushAndLogAsync(_fileQueue, drainBudget.Token, failures, valuesFailed).ConfigureAwait(false);
 
@@ -334,6 +339,14 @@ namespace HSMDataCollector.Core
         /// test can hold the stop at the moment those loops still run.
         /// </summary>
         internal Func<Task> BeforeQueueLoopsStopForTests { get; set; }
+
+        /// <summary>
+        /// The budget of the stop drain (#2128): given the budget of this stop, returns the source whose cancellation
+        /// ends the drain of every queue. A source that cancels itself after that budget; tests replace it to decide
+        /// themselves when the budget is spent (never, or before the drain begins), where the clock of a starved machine
+        /// would decide otherwise.
+        /// </summary>
+        internal Func<TimeSpan, CancellationTokenSource> StopDrainBudget { get; set; } = budget => new CancellationTokenSource(budget);
 
         private async Task StopWithoutFlushAsync(ShutdownMode mode, List<Exception> failures)
         {

@@ -264,6 +264,13 @@ Not expressible, and pinned per language instead:
   items (`StopDrainAbandonedSendTests`); the native drain runs on the stopping thread and has no
   send to give up. The scenario here uses a sender that honours cancellation and pins what both
   collectors must show: nothing in flight or queued at such a stop is sent by the next start.
+- **When the budget starts, against the give-back of routed large-file values (#2128).** Both
+  collectors open the drain's budget only once the stop has given the routed values back; the
+  native collector by its order (the uploader is joined and the values released before
+  `DrainQueueOnStop`), the managed one by awaiting the give-back before it makes the budget. A
+  case would have to hold the end of an upload across the stop and tell a budget spent from one
+  not yet started, which is a duration. Pinned in `LargeFileSessionTests` (managed), which holds
+  the upload's end and reads the routed values at the moment the budget is made.
 
 ### Collector session (the transport)
 
