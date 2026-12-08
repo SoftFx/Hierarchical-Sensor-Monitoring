@@ -224,8 +224,47 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             var restamp = (string)stage.Components[3].Definition["source"];
             Assert.Contains(".product_type = \"gateway\"", restamp);
-            Assert.Contains(".host = get_hostname() ?? \"\"", restamp);
-            Assert.Contains("if !is_string(.kind) || .kind == \"\" { .kind = \"info\" }", restamp);
+            Assert.Contains("if hsm_kind == \"\" || strlen(hsm_kind) > 64 { .kind = \"info\" } else { .kind = hsm_kind }", restamp);
+
+            // The host is stamped as on every other line.
+            var composition = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), ProductWith(("Api", "/var/log/billing/api"))));
+            var plain = composition.Sources.Single(s => s.SourceId == "srv-logs");
+            var stamp = (string)Transforms(composition, plain.FileName)[$"stamp-{plain.ComponentId["src-".Length..]}"]!["source"];
+            Assert.Contains(LogVrlGenerator.HostStamp + "\n", stamp);
+            Assert.Contains(LogVrlGenerator.HostStamp + "\n", restamp);
+        }
+
+        [Fact]
+        public void AnAdministratorsIdEqualToAGeneratedKey_DoesNotShareItsComponentsOrFile()
+        {
+            var type = TypeWithTree();
+            var generated = HostConfigurationComposer.KeyOf("module:Api/info", new HashSet<string>(StringComparer.Ordinal));
+            Assert.Matches("^module-api-info-[0-9a-f]{8}$", generated);
+            Assert.True(ProductLogsValidator.SourceIdRegex().IsMatch(generated));
+
+            // The administrator's source comes first, so it takes the key as its own id.
+            var own = new List<LogSource> { new() { Id = generated, Kind = LogSourceKind.Folder, Path = "/var/log/manual", Include = ["*.txt"], Module = "manual", LogKind = "main" } };
+            var input = HostConfigurationComposerTests.Input(type, own);
+            var taken = input.Sources.Select(s => s.Source.Id).ToHashSet(StringComparer.Ordinal);
+            input = input with { Sources = [.. input.Sources, .. ProductLogsService.ModuleSources(ProductWith(("Api", "/var/log/billing/api")), type, taken)] };
+
+            var composition = HostConfigurationComposerTests.Compose(input);
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+
+            var admin = composition.Sources.Single(s => s.SourceId == generated);
+            var module = composition.Sources.Single(s => s.SourceId == "module:Api/info");
+            Assert.True(admin.Included && module.Included, admin.Skipped ?? module.Skipped);
+            Assert.Equal($"src-{generated}", admin.ComponentId);
+            Assert.NotEqual(admin.ComponentId, module.ComponentId);
+            Assert.NotEqual(admin.FileName, module.FileName);
+            Assert.Equal(composition.Sources.Count(s => s.Included), composition.Sources.Where(s => s.Included).Select(s => s.FileName).Distinct().Count());
+
+            Assert.Null(HostConfigurationComposerTests.FileSpec(composition, admin.FileName)["sources"]![admin.ComponentId]!["logFilesOnly"]);
+            Assert.True((bool)HostConfigurationComposerTests.FileSpec(composition, module.FileName)["sources"]![module.ComponentId]!["logFilesOnly"]!);
+
+            // The same input gives the same keys.
+            Assert.Equal(module.ComponentId, HostConfigurationComposerTests.Compose(input).Sources.Single(s => s.SourceId == "module:Api/info").ComponentId);
         }
 
 

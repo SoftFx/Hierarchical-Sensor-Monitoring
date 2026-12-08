@@ -493,7 +493,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
             vrl.AppendLine($".product = {LogVrlGenerator.Str(input.ProductName)}");
             vrl.AppendLine(input.ProductType is null ? "del(.product_type)" : $".product_type = {LogVrlGenerator.Str(input.ProductType)}");
-            vrl.AppendLine(".host = get_hostname() ?? (string(.host) ?? \"\")");
+            vrl.AppendLine(LogVrlGenerator.HostStamp);
 
             // A Windows file's lines end with CR LF and Vector splits on LF: the CR goes before the masking, which runs next.
             if (platform == HostPlatform.Windows && source.Kind == LogSourceKind.Folder)
@@ -813,9 +813,16 @@ namespace HSMServer.Core.ProductLogs.Host
             if (plain.Length > 40)
                 plain = plain[..40].Trim('-', '_');
 
-            var key = plain == sourceId && plain.Length > 0 && taken.Add(plain) ? plain : $"{(plain.Length > 0 ? plain + "-" : "")}{Hash(sourceId)[..8]}";
+            if (plain == sourceId && plain.Length > 0 && taken.Add(plain))
+                return plain;
 
-            taken.Add(key);
+            // A hashed key may equal a key taken before (an administrator's id written as one): the next hash of the id is
+            // tried, so the result depends on the id and the keys before it only.
+            var prefix = plain.Length > 0 ? plain + "-" : "";
+            var key = $"{prefix}{Hash(sourceId)[..8]}";
+
+            for (var attempt = 1; !taken.Add(key); attempt++)
+                key = $"{prefix}{Hash($"{sourceId}\n{attempt}")[..8]}";
 
             return key;
         }

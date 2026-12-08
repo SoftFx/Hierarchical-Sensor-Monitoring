@@ -250,6 +250,8 @@ namespace HSMServer.Core.Tests.ProductLogs
                             new LogTypeKind { Name = "broken", Mask = "* Broken.log", Parsing = "broken" },
                             new LogTypeKind { Name = "aborting", Mask = "* Abort.log", Parsing = "aborting" },
                             new LogTypeKind { Name = "forging", Mask = "* Forge.log", Parsing = "forging" },
+                            new LogTypeKind { Name = "byfile", Mask = "Core-*.log", Parsing = "kind-from-file" },
+                            new LogTypeKind { Name = "toolong", Mask = "* Long.log", Parsing = "long-kind" },
                         ],
                     },
                 ],
@@ -264,6 +266,13 @@ namespace HSMServer.Core.Tests.ProductLogs
                         Vrl = ".seen = string!(.message)\n.product = \"other\"\n.product_type = \"other\"\n.host = \"forged\"\n.module = \"Other\"\n.kind = \"custom\"\n" +
                               "%hsm_stamp = {\"product\": \"other\", \"module\": \"Other\", \"host\": \"forged\"}\n%hsm_class = \"long\"",
                     },
+                    // The way to set a kind: from the file's name, never from the line's content.
+                    new LogParsing
+                    {
+                        Name = "kind-from-file",
+                        Vrl = "m = parse_regex(string(.file) ?? \"\", r'-(?P<kind>[A-Za-z0-9]+)\\.log$') ?? {}\n.kind = string(m.kind) ?? \"\"\n.product = \"other\"",
+                    },
+                    new LogParsing { Name = "long-kind", Vrl = $".kind = \"{new string('k', LogVrlGenerator.MaxParsedKindChars + 1)}\"" },
                 ],
             };
 
@@ -307,7 +316,13 @@ namespace HSMServer.Core.Tests.ProductLogs
                     new JsonObject { ["message"] = fix, ["file"] = "/var/log/billing/api/a Forge.log", ["host"] = "h" },
                     $"{HostConfigurationComposer.RouterId}.short",
                     ".product == \"gateway-eu\"", ".product_type == \"gateway\"", ".module == \"Api\"", ".host != \"forged\"", ".kind == \"custom\"",
-                    "!contains(string!(.seen), \"hunter2\")", "contains(string!(.seen), \"554=***\")"));
+                    "!contains(string!(.seen), \"hunter2\")", "contains(string!(.seen), \"554=***\")"),
+                Test("a parsing sets the kind from the file's name, and cannot set the product", $"stamp-{Key("byfile")}",
+                    new JsonObject { ["message"] = "x", ["file"] = "/var/log/billing/api/Core-Audit.log" },
+                    $"{HostConfigurationComposer.RouterId}.short", ".kind == \"Audit\"", ".product == \"gateway-eu\"", ".module == \"Api\""),
+                Test($"a kind longer than {LogVrlGenerator.MaxParsedKindChars} characters becomes the kind's name", $"stamp-{Key("toolong")}",
+                    new JsonObject { ["message"] = "x", ["file"] = "/var/log/billing/api/a Long.log" },
+                    $"{HostConfigurationComposer.RouterId}.short", ".kind == \"toolong\""));
 
             Run(folder =>
             {
