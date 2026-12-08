@@ -55,17 +55,39 @@ namespace HSMServer.Core.ProductLogs.Host
         /// <summary>
         /// The command the host's administrator runs on the host to allow <paramref name="folder"/> (#2118 part 7): it adds the
         /// folder to the host's readRoots and gives Vector's account read of it. Text only: the server never runs it and cannot.
+        /// The command alone, so it can be copied as it is; <see cref="AllowFolderWhere"/> says where it runs.
+        /// On Windows it is PowerShell: in a single-quoted string nothing is expanded (CMD would expand %NAME% even in quotes).
         /// </summary>
         public static string AllowFolderCommand(HostPlatform platform, string folder) => platform == HostPlatform.Windows
-            // No trailing '\': before the closing quote it would escape it.
-            ? $"\"%ProgramFiles%\\HSM Agent\\hsm-agent.exe\" --allow-logs-folder \"{(folder.Length > 3 ? folder.TrimEnd('\\', '/') : folder)}\" (in a Command Prompt run as administrator)"
+            // No trailing '\': PowerShell quotes an argument with a space, and a '\' before that quote would escape it.
+            ? $"& \"$env:ProgramFiles\\HSM Agent\\hsm-agent.exe\" --allow-logs-folder {PowerShellWord(folder.Length > 3 ? folder.TrimEnd('\\', '/') : folder)}"
             : $"sudo hsm-linux-probe-logs --allow-folder {ShellWord(folder)}";
+
+        /// <summary>Where <see cref="AllowFolderCommand"/> runs on a host of <paramref name="platform"/>.</summary>
+        public static string AllowFolderWhere(HostPlatform platform) =>
+            platform == HostPlatform.Windows ? "in PowerShell run as administrator" : "in a shell";
 
         // A folder as one word of a POSIX shell: as it is when it holds nothing the shell reads, else in single quotes.
         private static string ShellWord(string text) =>
             text.Length > 0 && text.All(c => char.IsAsciiLetterOrDigit(c) || "/._-+@".Contains(c))
                 ? text
                 : $"'{text.Replace("'", "'\\''")}'";
+
+        // A folder as a PowerShell single-quoted string: literal, a quote doubled. PowerShell also reads the curly
+        // single quotes as quotes, so they are doubled too.
+        private static string PowerShellWord(string text)
+        {
+            var quoted = new System.Text.StringBuilder("'");
+
+            foreach (var c in text)
+            {
+                if (c is '\'' or '‘' or '’' or '‚' or '‛')
+                    quoted.Append(c);
+                quoted.Append(c);
+            }
+
+            return quoted.Append('\'').ToString();
+        }
 
 
         public static IReadOnlyList<ModuleFolderState> Of(ProductLogs model, LogProductType type, HostLogStates hosts)
@@ -124,7 +146,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
                                 if (source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true)
                                     Note(ModuleLogState.NotAllowed,
-                                        $"{text}. To allow the folder, run on {(string.IsNullOrEmpty(host.Host) ? "the host" : host.Host)}: {AllowFolderCommand(platform, row.Folder)}");
+                                        $"{text}. To allow the folder, run this {AllowFolderWhere(platform)} on {(string.IsNullOrEmpty(host.Host) ? "the host" : host.Host)}: {AllowFolderCommand(platform, row.Folder)}");
                                 else
                                     Note(ModuleLogState.Problem, text);
                             }
