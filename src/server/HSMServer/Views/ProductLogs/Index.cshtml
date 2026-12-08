@@ -127,7 +127,7 @@
                         <div id="plKindParsingFields">
                             <label for="plKindParsingName" class="form-label small mb-0">Parsing name</label>
                             <input id="plKindParsingName" class="form-control form-control-sm mb-2" autocomplete="off" />
-                            <label for="plKindStart" class="form-label small mb-0">A record starts with (kept for multi-line records; not used yet)</label>
+                            <label for="plKindStart" class="form-label small mb-0">A record starts with (a regex: a line that matches starts a record, the lines up to the next match, a stack trace, join it; empty: each line is a record)</label>
                             <input id="plKindStart" class="form-control form-control-sm font-monospace mb-2" placeholder="^\d{4}-\d{2}-\d{2} " autocomplete="off" />
                             <label for="plKindVrl" class="form-label small mb-0">VRL</label>
                             <textarea id="plKindVrl" class="form-control form-control-sm font-monospace mb-2" rows="10" spellcheck="false"></textarea>
