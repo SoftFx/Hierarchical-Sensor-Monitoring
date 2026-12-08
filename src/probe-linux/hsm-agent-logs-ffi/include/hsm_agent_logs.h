@@ -113,6 +113,18 @@ char* hsm_logs_readings(const char* status_json, const char* previous_status_jso
  */
 char* hsm_logs_host_configuration_version(const char* configuration, char** error);
 
+/*
+ * The edit of the policy file that allows Vector to read folder (UTF-8; `hsm-agent
+ * --allow-logs-folder`, #2118 part 7), the same edit the Linux agent's `--allow-folder` makes.
+ * policy_text: the file as it is ("{}" when there is none); program_data: %ProgramData%. Returns
+ * JSON, {"folder": "<the folder as a root>", "added": true, "policy": "<the new text>"} or, when a
+ * root already covers it, {"folder": "...", "added": false, "coveredBy": "<the root>"}; NULL with
+ * *error set when the folder cannot be a root or the file does not parse. Writes nothing. Needs no
+ * handle.
+ */
+char* hsm_logs_allow_read_root(const char* policy_text, const char* program_data, const char* folder,
+                               char** error);
+
 /* The sensor table (the golden tests/contracts/product-logs/sensors.json), JSON. */
 char* hsm_logs_sensor_table(char** error);
 

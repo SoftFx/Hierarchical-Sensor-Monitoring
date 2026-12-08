@@ -302,6 +302,60 @@ for unit in hsm-vector:read hsm-linux-probe-logs:delete; do
     fi
 done
 
+echo "==> allowing a folder on the host in one action (#2118 part 7)"
+# On a copy of the policy and a unit folder of its own, so the checks above and below keep the
+# packaged files. No systemd as PID 1 here: a systemctl first in PATH records what it is asked.
+ALLOW="$(mktemp -d)"
+install -m 0644 /etc/hsm-linux-probe/logs-policy.json "$ALLOW/policy.json"
+mkdir -p "$ALLOW/bin" /srv/billing/logs/api /srv/open
+printf '#!/bin/sh\necho "$*" >>%s/systemctl.log\n' "$ALLOW" >"$ALLOW/bin/systemctl"
+chmod 0755 "$ALLOW/bin/systemctl"
+allow_folder() {
+    PATH="$ALLOW/bin:$PATH" hsm-linux-probe-logs --policy "$ALLOW/policy.json" --unit-folder "$ALLOW/units" \
+        --allow-folder "$@"
+}
+allow_folder /srv/billing/logs/ >"$ALLOW/out.log" 2>&1 || fail "--allow-folder failed: $(cat "$ALLOW/out.log")"
+cat "$ALLOW/out.log"
+grep -qF '"readRoots": ["/var/log/hsm","/srv/billing/logs"]' "$ALLOW/policy.json" ||
+    fail "--allow-folder did not add the folder to readRoots: $(cat "$ALLOW/policy.json")"
+for kept in '"sinkHosts": []' '"deletionRoots": ["/var/log/hsm"]' '"minRetentionSecs": 3600' \
+    '"deleteUndelivered": true' '"journaldUnits": []' '"containers": []'; do
+    grep -qF "$kept" "$ALLOW/policy.json" || fail "--allow-folder lost $kept: $(cat "$ALLOW/policy.json")"
+done
+[[ "$(stat -c '%U %a' "$ALLOW/policy.json")" == "root 644" ]] ||
+    fail "--allow-folder left the policy $(stat -c '%U %a' "$ALLOW/policy.json"), expected root 644"
+grep -qx 'BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/srv/billing/logs:/srv/billing/logs' \
+    "$ALLOW/units/hsm-vector.service.d/policy.conf" ||
+    fail "Vector's drop-in does not bind the allowed folder: $(cat "$ALLOW/units/hsm-vector.service.d/policy.conf" 2>&1)"
+[[ "$(cat "$ALLOW/systemctl.log")" == $'daemon-reload\ntry-restart hsm-linux-probe-logs hsm-vector' ]] ||
+    fail "--allow-folder asked systemd for: $(cat "$ALLOW/systemctl.log")"
+# Again, and for a folder below it: nothing to do, nothing written, systemd not asked.
+cp -p "$ALLOW/policy.json" "$ALLOW/before.json"
+for folder in /srv/billing/logs /srv/billing/logs/api; do
+    allow_folder "$folder" >"$ALLOW/out.log" 2>&1 || fail "--allow-folder $folder failed: $(cat "$ALLOW/out.log")"
+    grep -q "already allowed" "$ALLOW/out.log" || fail "--allow-folder $folder: $(cat "$ALLOW/out.log")"
+done
+cmp -s "$ALLOW/before.json" "$ALLOW/policy.json" || fail "--allow-folder changed the policy for a covered folder"
+[[ "$(wc -l <"$ALLOW/systemctl.log")" -eq 2 ]] || fail "--allow-folder asked systemd again for a covered folder"
+# Refused, the policy untouched: a relative folder, a missing one, one another user could replace
+# (the view would leave it out), and a caller that is not root.
+chmod 0777 /srv/open
+mkdir -p /srv/open/logs
+for folder in srv/logs /srv/missing /srv/open/logs; do
+    if allow_folder "$folder" >"$ALLOW/out.log" 2>&1; then
+        fail "--allow-folder took $folder: $(cat "$ALLOW/out.log")"
+    fi
+    grep -q "nothing was changed" "$ALLOW/out.log" || fail "--allow-folder $folder: $(cat "$ALLOW/out.log")"
+done
+if setpriv --reuid=hsm-vector --regid=hsm-vector --clear-groups \
+    hsm-linux-probe-logs --policy "$ALLOW/policy.json" --allow-folder /srv/other >"$ALLOW/out.log" 2>&1; then
+    fail "--allow-folder ran without root"
+fi
+grep -q "run it as root" "$ALLOW/out.log" || fail "--allow-folder without root: $(cat "$ALLOW/out.log")"
+cmp -s "$ALLOW/before.json" "$ALLOW/policy.json" || fail "a refused --allow-folder changed the policy"
+rm -rf /srv/billing /srv/open
+# (end of the --allow-folder checks)
+
 echo "==> run against an unreachable server, then SIGTERM"
 WORK="$(mktemp -d)"
 (umask 077 && printf 'smoke-not-a-real-key\n' >"$WORK/access-key")

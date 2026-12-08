@@ -44,6 +44,9 @@ namespace hsm::agent::vector
         inline constexpr std::uint32_t kModify = 0x001301BF;
         /// FILE_ADD_SUBDIRECTORY (`icacls`: AD).
         inline constexpr std::uint32_t kAddSubdirectory = 0x00000004;
+        /// FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE (`icacls`: X,RA,S): pass through a folder and
+        /// read its attributes, not list it.
+        inline constexpr std::uint32_t kPassThrough = 0x001000A0;
     } // namespace rights
 
     /// The principals of the descriptors.
@@ -114,6 +117,21 @@ namespace hsm::agent::vector
 
     /// `HSM\logs-policy.json`: "O:<owner>D:P(A;;FA;;;<full>)...(A;;FR;;;<users>)".
     std::string PolicyFileSddl(const AclPrincipals& who);
+
+    /// A read root outside `HSM\logs` (`hsm-agent --allow-logs-folder`, #2118 part 7), as SDDL ACEs added to
+    /// the DACLs the folders already have (nothing else in them changes):
+    ///   the folder              (A;OICI;0x1200a9;;;<vector>)  Vector reads and traverses everything below,
+    ///                                                         files created later included
+    ///   each folder above it,   (A;;0x1000a0;;;<vector>)      pass through and read the attributes of that
+    ///   up to the drive's root                                folder alone, not list it: Vector expands every
+    ///   (not the root itself)                                 `include` as a glob, which reads the attributes
+    ///                                                         of each named folder of the way (bypass traverse
+    ///                                                         checking does not cover that: a folder whose
+    ///                                                         DACL and whose parent's give nothing stops it),
+    ///                                                         and HsmVector sees no sibling folder's name
+    /// The drive's root keeps its DACL: Windows gives Users, which the virtual account is one of, read of it.
+    std::string ReadRootAce(const std::string& vector);
+    std::string ReadRootParentAce(const std::string& vector);
 
     /// The SID of a service's virtual account, `NT SERVICE\<name>` (S-1-5-80-...), as `sc showsid`
     /// prints it. Empty on failure (Windows only: `RtlCreateServiceSid`).

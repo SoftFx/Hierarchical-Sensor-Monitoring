@@ -507,6 +507,23 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             Assert.Equal(ModuleLogState.NotAllowed, refused.State);
             Assert.Contains("web-1", refused.Detail);
+            // The row tells the host's administrator the one command that allows the folder on that host (#2118 part 7).
+            // The command is the line's end, alone: copied as it is, nothing after it becomes an argument.
+            Assert.EndsWith("To allow the folder, run this in a shell on web-1: sudo hsm-linux-probe-logs --allow-folder /var/log/billing/api", refused.Detail);
         }
+
+        [Theory]
+        [InlineData(HostPlatform.Linux, "/var/log/billing/api", "sudo hsm-linux-probe-logs --allow-folder /var/log/billing/api")]
+        [InlineData(HostPlatform.Linux, "/srv/my logs/it's", "sudo hsm-linux-probe-logs --allow-folder '/srv/my logs/it'\\''s'")]
+        [InlineData(HostPlatform.Windows, @"D:\Logs\Billing\Api\",
+            @"& ""$env:ProgramFiles\HSM Agent\hsm-agent.exe"" --allow-logs-folder 'D:\Logs\Billing\Api'")]
+        // PowerShell single quotes: '%' (CMD would expand %NAME% even in double quotes), '$' and spaces stay literal; a quote is doubled.
+        [InlineData(HostPlatform.Windows, @"D:\100% Logs\%TEMP%\it's $HOME",
+            @"& ""$env:ProgramFiles\HSM Agent\hsm-agent.exe"" --allow-logs-folder 'D:\100% Logs\%TEMP%\it''s $HOME'")]
+        // PowerShell reads a curly single quote as a quote too.
+        [InlineData(HostPlatform.Windows, "D:\\Logs\\it\u2019s",
+            "& \"$env:ProgramFiles\\HSM Agent\\hsm-agent.exe\" --allow-logs-folder 'D:\\Logs\\it\u2019\u2019s'")]
+        public void TheAllowFolderCommand_IsTheAgentsOwnForTheFoldersPlatform(HostPlatform platform, string folder, string expected) =>
+            Assert.Equal(expected, ModuleLogStates.AllowFolderCommand(platform, folder));
     }
 }
