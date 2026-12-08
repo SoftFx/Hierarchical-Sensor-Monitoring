@@ -4,9 +4,9 @@ name: HSM Linux probe release
 # docs/initiatives/linux-docker-probe.md §4.5). The model is agent-release.yml:
 #
 #   * push a tag `probe-v<X.Y.Z>`  -> build + smoke, then a GitHub Release carrying
-#                                     hsm-linux-probe_<X.Y.Z>_amd64.deb and its .sha256
+#                                     hsm-linux-probe_<X.Y.Z>_amd64.deb, its .sha256 and its .sig
 #   * manual `workflow_dispatch`   -> the same build + smoke from the chosen ref, uploaded as a
-#                                     workflow artifact only (a dry run: no tag, no release)
+#                                     workflow artifact only (a dry run: no tag, no release, no signature)
 #
 # Guardrails, in order:
 #   1. <X.Y.Z> must equal `[workspace.package] version` in src/probe-linux/Cargo.toml — the version
@@ -17,13 +17,19 @@ name: HSM Linux probe release
 #      release (a newer build image would raise the glibc floor and the Depends);
 #   4. packaging/smoke-deb.sh installs it in a clean debian:13 and runs it (the PR lane,
 #      probe-linux.yml, runs the same two scripts);
-#   5. the release is created with --latest=false, and the badge is handed back to the newest
+#   5. the release is signed with the release signing key (#2117): an empty key stops the lane, a
+#      release is never published unsigned;
+#   6. the release is created with --latest=false, and the badge is handed back to the newest
 #      server-v* release if GitHub moved it anyway (the agent-v0.5.28 lesson).
 #
 # Consumers reference the release by version: the server stages the .deb named by
 # src/server/HSMServer/probe-release.txt (scripts/stage-linux-probe.sh, both server-build.yml legs)
 # after checking its SHA-256, and serves it byte-identical in the per-product bundle. Shipping a
 # probe = merge the version bump, push the tag, then bump probe-release.txt in a one-line PR.
+#
+# The signature (#2117, ADR-0028, keys/README.md) covers the whole package, everything it installs
+# included. The private key is the HSM_RELEASE_SIGNING_KEY secret of the release-signing environment
+# and is nowhere else: whoever takes over an HSM server can serve any package, but cannot sign one.
 
 on:
   push:
@@ -163,16 +169,44 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/probe-v')
     needs: build
     runs-on: ubuntu-latest
-    # Download two small assets, create the release, fix the Latest badge: a few API calls.
+    # The signing key is an environment secret (#2117): a tag push waits for the environment's
+    # approval before there is a key to sign with. A job that does not declare the environment gets
+    # the secret as an empty string, and the signing step below stops on that.
+    environment: release-signing
+    # Download two small assets, sign, create the release, fix the Latest badge: a few API calls.
     timeout-minutes: 10
     permissions:
       contents: write # scoped to this job only: create the GitHub Release
     steps:
+      # Only keys/: the verify script and the release public key. The package is not built here.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: keys
+          sparse-checkout-cone-mode: true
+
       - name: Download the release assets
         uses: actions/download-artifact@v4
         with:
           name: hsm-linux-probe-${{ needs.build.outputs.version }}
           path: staging
+
+      # #2117: the detached signature the bundle's install.sh checks before it installs this package.
+      # keys/sign-release.sh takes the private key on stdin (never an argument, never a file of this
+      # workspace), keeps it in a file for one openssl call, destroys it at once, and verifies the
+      # signature with the key of the repository before it is given out. An empty secret is an error,
+      # not an unsigned release.
+      - name: Sign the release
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.HSM_RELEASE_SIGNING_KEY }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEY//[[:space:]]/}" ]; then
+            echo "::error::HSM_RELEASE_SIGNING_KEY is empty: set it in the release-signing environment (keys/README.md). Nothing is published unsigned"
+            exit 1
+          fi
+          printf '%s\n' "$SIGNING_KEY" | bash keys/sign-release.sh "staging/hsm-linux-probe_${VERSION}_amd64.deb"
 
       - name: Publish GitHub Release
         shell: bash
@@ -183,19 +217,20 @@ jobs:
         run: |
           set -euo pipefail
           deb="hsm-linux-probe_${VERSION}_amd64.deb"
-          for asset in "$deb" "$deb.sha256"; do
+          for asset in "$deb" "$deb.sha256" "$deb.sig"; do
             if [ ! -s "staging/$asset" ]; then
-              echo "::error::the build artifact lacks a non-empty $asset"
+              echo "::error::the staged assets lack a non-empty $asset"
               exit 1
             fi
           done
           sha=$(cut -d' ' -f1 "staging/$deb.sha256")
+          fingerprint=$(bash keys/release-key-fingerprint.sh keys/hsm-release-1.pub.pem)
           # Lane re-runs must not fail on "release already exists": a complete release is skipped, a
           # partial one (create succeeded, an asset upload didn't) is reported for manual deletion —
           # never silently kept, never auto-deleted.
           have=$(gh release view "$GITHUB_REF_NAME" --json assets -q '[.assets[].name] | sort | join(",")' 2>/dev/null || echo "__absent__")
-          if [ "$have" = "$deb,$deb.sha256" ]; then
-            echo "release $GITHUB_REF_NAME already exists with both assets (lane re-run) — skipping create"
+          if [ "$have" = "$deb,$deb.sha256,$deb.sig" ]; then
+            echo "release $GITHUB_REF_NAME already exists with all three assets (lane re-run) — skipping create"
             exit 0
           elif [ "$have" != "__absent__" ]; then
             echo "::error::release $GITHUB_REF_NAME exists but is incomplete (assets: '$have') — delete it (gh release delete $GITHUB_REF_NAME) and re-run"
@@ -206,10 +241,13 @@ jobs:
             "" \
             "SHA-256: $sha" \
             "" \
+            "Release signature: $deb.sig, RSA-3072 with the key $fingerprint (keys/README.md, #2117)." \
+            "" \
             "Install, upgrade and rollback: src/probe-linux/RUNBOOK.md. Servers ship this package through src/server/HSMServer/probe-release.txt (#1418); the per-product bundle serves it byte-identical.")
           gh release create "$GITHUB_REF_NAME" \
             "staging/$deb" \
             "staging/$deb.sha256" \
+            "staging/$deb.sig" \
             --verify-tag \
             --latest=false \
             --title "HSM Linux probe $VERSION" \

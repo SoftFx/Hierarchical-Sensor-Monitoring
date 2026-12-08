@@ -23,3 +23,6 @@ src/tests/HSMDatabase.SealedHistory.Tests/Golden/*.bin binary
 # Golden table blocks (src/tests/HSMTableBlocks.Tests/Golden) are compared byte for byte.
 *.htb binary
 *.htbatch binary
+# Release keys (keys/, #2117): the base64 body of a PEM is built into the agent and read by the
+# verification scripts, and openssl writes a PEM with LF wherever it runs.
+*.pem text eol=lf

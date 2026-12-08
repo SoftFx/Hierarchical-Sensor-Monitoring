@@ -38,13 +38,19 @@ compiles this code.
 - **Publish:** after the version-bump PR merges, push a tag `agent-v<version>` where `<version>`
   equals `project(HsmAgent VERSION …)`. `.github/workflows/agent-release.yml` verifies that equality
   (mismatch fails the lane), builds with WERROR, runs ctest + the SCM service smoke, and publishes the
-  release with `hsm-agent.exe` + `hsm-agent.exe.sha256`. Releases are created with `--latest=false` —
-  the repo's "Latest" badge belongs to server releases.
+  release with `hsm-agent.exe`, `hsm-agent.exe.sha256` and `hsm-agent.exe.sig`. Releases are created
+  with `--latest=false` — the repo's "Latest" badge belongs to server releases.
+- **Signed (#2117, ADR-0028):** the lane signs the exe with the release signing key
+  (`keys/README.md`): the private half is the `HSM_RELEASE_SIGNING_KEY` secret of the
+  `release-signing` environment — a tag push waits for that environment's approval — an empty key
+  stops the lane (nothing is published unsigned), and `keys/sign-release.sh` makes and verifies
+  the signature. The lane also refuses an agent whose `--version` does not report the fingerprint of
+  `keys/hsm-release-1.pub.pem`: an agent built with another key must not leave as a release.
 - **Consume:** `server-build.yml` (both the Windows zip and the Docker image legs) and
   `scripts/local-docker-build.ps1` download the release pinned in
   `src/server/HSMServer/agent-release.txt` and verify its SHA-256. To ship a newer agent to servers,
   bump that pin in a one-line PR after the release exists.
 - **Why a release, not an in-lane rebuild:** `--update` serves the exe **byte-identical**
-  (`aicontext/features/server/agent-download/feature.md`); a future signed binary can only be
+  (`aicontext/features/server/agent-download/feature.md`); the signed binary can only be
   downloaded from a blessed release, never reproduced by recompiling. The version bump rule above
   feeds this channel — a bump without a tag ships nothing, a tag without a pin bump ships nothing.
