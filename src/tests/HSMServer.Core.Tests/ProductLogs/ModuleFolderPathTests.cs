@@ -388,6 +388,140 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === Folders a collector reported (part 4) ===
+
+        private static LogModuleFolder Reported(string module, string folder, string host) =>
+            new() { Module = module, Folder = folder, Origin = LogSourceOrigin.Collector, Host = host };
+
+        [Fact]
+        public void AReportedFolder_IsReadByItsHostAlone_AndOneForEveryHostNamesNone()
+        {
+            var type = TypeWithTree();
+            var product = ProductWith() with { ModuleFolders = [Reported("Api", "/var/log/api", "Host-A"), Reported("Api", "/srv/api", null)] };
+
+            var sources = ProductLogsService.ModuleSources(product, type).ToList();
+            Assert.Equal(["module:Api@host-a/info", "module:Api@host-a/errors", "module:Api/info", "module:Api/errors"], sources.Select(s => s.Source.Id));
+            Assert.Equal(["Host-A", "Host-A", null, null], sources.Select(s => s.ModuleFolder.Host));
+            Assert.All(sources, s => Assert.Equal(LogSourceOrigin.Collector, s.Source.Origin));
+
+            var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+
+            var hosted = composition.Sources.Single(s => s.SourceId == "module:Api@host-a/info");
+            var everywhere = composition.Sources.Single(s => s.SourceId == "module:Api/info");
+            Assert.True(hosted.Included && everywhere.Included, hosted.Skipped ?? everywhere.Skipped);
+            Assert.NotEqual(hosted.ComponentId, everywhere.ComponentId);
+
+            var hostedSource = HostConfigurationComposerTests.FileSpec(composition, hosted.FileName)["sources"]![hosted.ComponentId]!.AsObject();
+            Assert.Equal("Host-A", (string)hostedSource["host"]);
+            Assert.True((bool)hostedSource["logFilesOnly"]!);
+            Assert.Equal(["/var/log/api/* Info.log"], hostedSource["include"]!.AsArray().Select(n => (string)n));
+            Assert.False(HostConfigurationComposerTests.FileSpec(composition, everywhere.FileName)["sources"]![everywhere.ComponentId]!.AsObject().ContainsKey("host"));
+
+            // A Windows host's folder names its host the same way.
+            var windowsProduct = ProductWith() with { ModuleFolders = [Reported("Api", @"D:\Logs\Api", "WIN-01")] };
+            var windows = HostConfigurationComposerWindowsTests.Compose(InputWith(type, windowsProduct));
+            Assert.True(windows.Outcome == HostCompositionOutcome.Composed, windows.Reason);
+            Assert.Null(HostConfigurationSchema.Check(windows.Configuration, HostPlatform.Windows));
+            var windowsEntry = windows.Sources.Single(s => s.SourceId == "module:Api@win-01/info");
+            Assert.Equal("WIN-01", (string)HostConfigurationComposerTests.FileSpec(windows, windowsEntry.FileName)["sources"]![windowsEntry.ComponentId]!["host"]);
+        }
+
+        [Fact]
+        public void AnAdministratorsRowOfAModule_WinsOverItsReportedRows_OnEveryHost()
+        {
+            var type = TypeWithTree();
+            var product = ProductWith(("Api", "/opt/api")) with
+            {
+                ModuleFolders = [new LogModuleFolder { Module = "Api", Folder = "/opt/api" }, Reported("Api", "/var/log/api", "host-a"), Reported("Api", "/srv/api", null), Reported("Worker", "/var/log/worker", "host-a")],
+            };
+
+            var sources = ProductLogsService.ModuleSources(product, type).ToList();
+            Assert.Equal(["module:Api/info", "module:Api/errors"], sources.Select(s => s.Source.Id));
+            Assert.All(sources, s => Assert.Equal(("/opt/api", LogSourceOrigin.Administrator, null), (s.Source.Path, s.Source.Origin, s.ModuleFolder.Host)));
+
+            var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            var states = ModuleLogStates.Of(product, type, States(composition));
+            Assert.Equal(ModuleLogState.Waiting, states[0].State);
+            Assert.All(states.Skip(1).Take(2), s => Assert.Equal(ModuleLogState.NotSent, s.State));
+            Assert.All(states.Skip(1).Take(2), s => Assert.Contains("administrator", s.Detail));
+            Assert.Equal(ModuleLogState.NoKinds, states[3].State);
+        }
+
+        [Fact]
+        public void AReportedRowsState_FollowsWhatItsHostReportsForItsOwnSource()
+        {
+            var type = TypeWithTree();
+            var product = ProductWith() with { ModuleFolders = [Reported("Api", "/var/log/api", "host-a")] };
+            var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            var info = composition.Sources.Single(s => s.SourceId == "module:Api@host-a/info").ComponentId;
+            var errors = composition.Sources.Single(s => s.SourceId == "module:Api@host-a/errors").ComponentId;
+
+            var state = ModuleLogStates.Of(product, type, States(composition, ("host-a", info, "ok", null), ("host-a", errors, "ok", null))).Single();
+            Assert.Equal(ModuleLogState.Read, state.State);
+            Assert.Equal(["module:Api@host-a/info", "module:Api@host-a/errors"], state.Kinds.Select(k => k.SourceId));
+            Assert.Equal(ModuleLogState.Waiting, ModuleLogStates.Of(product, type, States(composition)).Single().State);
+        }
+
+        [Theory]
+        [InlineData("host-a", true)]
+        [InlineData("Host_A.example.com", true)]
+        [InlineData("9host", true)]
+        [InlineData("", false)]
+        [InlineData("-host", false)]
+        [InlineData(".host", false)]
+        [InlineData("host a", false)]
+        [InlineData("h\u00E9", false)]
+        [InlineData("host/a", false)]
+        public void AHostName_TakesTheAgentsShape(string host, bool valid)
+        {
+            Assert.Equal(valid, ProductLogsValidator.IsHostName(host));
+            Assert.Equal(valid, ProductLogsValidator.CheckReportedModuleFolder(host, "Api", "/var/log/api") is null);
+        }
+
+        [Fact]
+        public void AHostNameOf253Characters_IsTheLongest()
+        {
+            Assert.True(ProductLogsValidator.IsHostName(new string('a', 253)));
+            Assert.False(ProductLogsValidator.IsHostName(new string('a', 254)));
+            Assert.False(ProductLogsValidator.IsHostName(null));
+        }
+
+        // The page, REST and MCP answer a reported row with its origin and host, and leave it out of a write that sends it back.
+        [Fact]
+        public void AReportedRow_IsAnsweredWithItsHost_AndLeftOutOfAWriteThatSendsItBack()
+        {
+            var dto = HSMServer.Model.ManagementApi.ProductLogs.ProductLogsDtoMapper.ToDto(Reported("Api", "/var/log/api", "host-a"));
+            Assert.Equal(("collector", "host-a"), (dto.Origin, dto.Host));
+
+            var admin = HSMServer.Model.ManagementApi.ProductLogs.ProductLogsDtoMapper.ToDto(new LogModuleFolder { Module = "Api", Folder = "/opt/api" });
+            Assert.Equal(("administrator", null), (admin.Origin, admin.Host));
+
+            var written = HSMServer.Model.ManagementApi.ProductLogs.ProductLogsDtoMapper.ToModel([dto, admin, dto with { Origin = null, Host = "ignored" }]);
+            Assert.Equal([("/opt/api", LogSourceOrigin.Administrator, null), ("/var/log/api", LogSourceOrigin.Administrator, null)],
+                written.Select(r => (r.Folder, r.Origin, r.Host)));
+        }
+
+        [Fact]
+        public void TheHelperChecks_RefuseAHostOfAnotherShape()
+        {
+            var product = ProductWith() with { ModuleFolders = [Reported("Api", "/var/log/api", "host-a")] };
+            var composition = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), product));
+            var entry = composition.Sources.Single(s => s.SourceId == "module:Api@host-a/info");
+            var spec = HostConfigurationComposerTests.FileSpec(composition, entry.FileName).DeepClone().AsObject();
+            var source = spec["sources"]![entry.ComponentId]!.AsObject();
+
+            Assert.Null(HostConfigurationSchema.CheckSpec(spec));
+
+            foreach (var bad in new JsonNode[] { JsonValue.Create("-host"), JsonValue.Create(""), JsonValue.Create(1), null })
+            {
+                source["host"] = bad?.DeepClone();
+                Assert.Contains("host is not", HostConfigurationSchema.CheckSpec(spec));
+            }
+        }
+
+
         // === The state of a row ===
 
         private static HostLogStates States(HostComposition composition, params (string Host, string ComponentId, string State, string Detail)[] reports) =>

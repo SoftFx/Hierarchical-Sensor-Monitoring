@@ -425,11 +425,16 @@ namespace HSMServer.Core.ProductLogs.Host
         // for the agent, which then reads only its built-in log file extensions from it, and, when its kind chose a
         // parsing with VRL, given that parsing as a program of its own between its stamp and the pipeline
         // (LogVrlGenerator.ModuleParsing): a parsing Vector refuses refuses this file alone. Returns the component the
-        // pipeline takes the source's lines from, or the reason the source is skipped.
+        // pipeline takes the source's lines from, or the reason the source is skipped. A folder a collector reported from
+        // one host (part 4) names that host: every other host leaves the file out, as if it had not been sent
+        // (host_config::for_host); an agent before 0.18.6 (Linux) or 0.9.6 (Windows) refuses the field, with this file only.
         private static (string Output, string Skipped) AddModuleFolder(HostLogInput input, ModuleFolderSource module, JsonObject spec, string key,
             string componentId, string stampId)
         {
             spec["sources"]![componentId]!["logFilesOnly"] = true;
+
+            if (module.Host is { } host)
+                spec["sources"]![componentId]!["host"] = host;
 
             if (module.Parsing is not { Vrl: { } vrl } || string.IsNullOrWhiteSpace(vrl))
                 return (stampId, null);

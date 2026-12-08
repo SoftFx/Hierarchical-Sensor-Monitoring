@@ -380,8 +380,10 @@ namespace HSMServer.ServiceExtensions
                     .AddSingleton<ISensorApiTelemetry, SensorApiTelemetry>()
                     .AddSingleton<TelemetryCollector>()
                     // The table schema of a registration is checked against the configured limits (#1845).
+                    // A module's log folder report (#2118) goes to the product logs.
                     .AddSingleton(provider => new SensorIngestionService(provider.GetRequiredService<ITreeValuesCache>(),
-                        provider.GetRequiredService<ISensorApiTelemetry>(), config.TableSensors.ToOptions().Limits))
+                        provider.GetRequiredService<ISensorApiTelemetry>(), config.TableSensors.ToOptions().Limits,
+                        provider.GetService<HSMServer.Core.ProductLogs.ProductLogsService>()))
                     .AddSingleton<AgentDirectives>()
                     .AddSingleton<TableReadService>()
                     .AddSingleton<HSMServer.TablePages.TablePageService>()

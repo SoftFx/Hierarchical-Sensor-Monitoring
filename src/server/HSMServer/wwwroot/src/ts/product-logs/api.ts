@@ -114,6 +114,8 @@ export interface ModuleFolder {
     module: string;
     folder: string;
     origin?: string | null;
+    // The host a collector reported the folder from (#2118, part 4); null: an administrator's row, or every host.
+    host?: string | null;
 }
 
 export interface ModuleKindHost {
@@ -134,6 +136,7 @@ export interface ModuleLog {
     module: string;
     folder: string;
     origin: string;
+    host: string | null;
     state: string;
     detail: string | null;
     kinds: ModuleKindState[];

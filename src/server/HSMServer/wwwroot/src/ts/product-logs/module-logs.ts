@@ -1,6 +1,7 @@
 // The simple path of product logs (#2118), two tabs of the page:
 // - "Logs of a product": the product's module table (Module | Log folder | Set by | State), the folder each module writes
-//   its logs to, entered by an administrator;
+//   its logs to, entered by an administrator (one folder on every host) or reported by the module through its collector
+//   (#2118 part 4: per host, shown read-only and never sent by Save; an administrator's row of a module wins on every host);
 // - "Logs of a type": the type's tree module -> kind, and the kind editor (name, file mask, parsing with its start pattern
 //   and VRL). A parsing is shared by the kinds that choose it; "New parsing" gives the kind its own copy.
 // Each Save writes the whole table or tree with the revision it was read at; a concurrent change is refused (409).
@@ -41,8 +42,28 @@ function stateBadge(state: string | null | undefined, detail: string | null | un
     return badge;
 }
 
-function originName(origin: string | null | undefined): string {
-    return origin === 'collector' ? 'Collector' : 'Administrator';
+// Who set a row: an administrator, or the module's application through its collector (#2118, part 4), from one host or,
+// when the collector had no computer name, for every host.
+function originName(origin: string | null | undefined, host?: string | null): string {
+    if (origin !== 'collector')
+        return 'Administrator';
+
+    return host ? `Application (${host})` : 'Application (every host)';
+}
+
+function stateCell(state: ModuleLog | undefined): HTMLElement {
+    const td = el('td');
+
+    if (state) {
+        td.appendChild(stateBadge(state.state, state.detail));
+
+        if (state.detail)
+            td.appendChild(el('div', { className: 'small text-muted', text: state.detail }));
+    }
+    else
+        td.appendChild(el('span', { className: 'small text-muted', text: 'Not saved' }));
+
+    return td;
 }
 
 function fillSelect(select: HTMLSelectElement, items: { value: string; text: string }[], selected: string | null, placeholder?: string): void {
@@ -77,6 +98,8 @@ function initProductTab(data: PageData): () => Promise<void> {
     let productId: string | null = data.productId ?? null;
     let answer: ProductModuleLogs | null = null;
     let rows: (ModuleFolder & { state?: ModuleLog })[] = [];
+    // The rows the modules reported through their collectors (#2118, part 4): shown, never written by Save.
+    let reported: ModuleLog[] = [];
     let filled = false;
 
     function markDirty(dirty: boolean): void {
@@ -86,7 +109,7 @@ function initProductTab(data: PageData): () => Promise<void> {
     function render(): void {
         clear(rowsBody);
 
-        if (rows.length === 0)
+        if (rows.length === 0 && reported.length === 0)
             rowsBody.appendChild(noteRow('No module folder yet.', 5));
 
         rows.forEach((row, index) => {
@@ -97,24 +120,22 @@ function initProductTab(data: PageData): () => Promise<void> {
             module.addEventListener('input', () => { row.module = module.value; row.state = undefined; markDirty(true); });
             folder.addEventListener('input', () => { row.folder = folder.value; row.state = undefined; markDirty(true); });
 
-            const state = el('td');
-
-            if (row.state) {
-                state.appendChild(stateBadge(row.state.state, row.state.detail));
-
-                if (row.state.detail)
-                    state.appendChild(el('div', { className: 'small text-muted', text: row.state.detail }));
-            }
-            else
-                state.appendChild(el('span', { className: 'small text-muted', text: 'Not saved' }));
-
             rowsBody.appendChild(el('tr', {},
                 el('td', {}, module),
                 el('td', {}, folder),
                 cell(originName(row.origin)),
-                state,
+                stateCell(row.state),
                 el('td', {}, button('Remove', 'btn btn-sm btn-outline-danger', () => { rows.splice(index, 1); markDirty(true); render(); }))));
         });
+
+        // Read-only: a reported row changes with the module's next report.
+        for (const row of reported)
+            rowsBody.appendChild(el('tr', {},
+                cell(row.module),
+                cell(row.folder, 'font-monospace'),
+                cell(originName(row.origin, row.host)),
+                stateCell(row),
+                el('td')));
     }
 
     async function open(id: string | null): Promise<void> {
@@ -135,6 +156,7 @@ function initProductTab(data: PageData): () => Promise<void> {
             reportFailure(pane, result, summary);
             answer = null;
             rows = [];
+            reported = [];
             render();
             return;
         }
@@ -142,7 +164,8 @@ function initProductTab(data: PageData): () => Promise<void> {
         answer = result.data;
         setText(byId('plModProductName'), answer.productName);
         setText(byId('plModProductType'), answer.productType ?? '(none: no kinds, nothing is read)');
-        rows = answer.modules.map(m => ({ module: m.module, folder: m.folder, origin: m.origin, state: m }));
+        rows = answer.modules.filter(m => m.origin !== 'collector').map(m => ({ module: m.module, folder: m.folder, origin: m.origin, state: m }));
+        reported = answer.modules.filter(m => m.origin === 'collector');
         markDirty(false);
         render();
     }

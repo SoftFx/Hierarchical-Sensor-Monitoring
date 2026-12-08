@@ -1430,6 +1430,95 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // #2118 part 4: a module's log folder its collector reported, per module and host, next to the administrator's rows.
+        [Fact]
+        public async Task AReportedModuleFolder_IsAHostsRow_ReplacedByItsNextReport_KeptByTheAdministratorsWrites_AndSetAsideByTheirRow()
+        {
+            var service = CreateService();
+            var product = await AddProductAsync();
+            var type = Unique("type").ToLowerInvariant();
+            CreateType(service, type);
+            Assert.True(service.SetProductType(product.Id, type, Admin).Success);
+            Assert.True(service.SetTypeModules(type, [new LogTypeModule { Name = "Api", Kinds = [new LogTypeKind { Name = "info", Mask = "*.log" }] }], [], null, Admin).Success);
+
+            var collector = InitiatorInfo.AsCollector("api-key", false);
+
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector));
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-b", "Api", @"D:\Logs\Api", collector));
+            Assert.Null(service.ReportModuleFolder(product.Id, null, "Api", "/srv/api/logs", collector));
+
+            var rows = service.GetProduct(product.Id).Value.Model.ModuleFolders;
+            Assert.Equal([("Api", "/var/log/api", "host-a"), ("Api", @"D:\Logs\Api", "host-b"), ("Api", "/srv/api/logs", null)],
+                rows.Select(r => (r.Module, r.Folder, r.Host)));
+            Assert.All(rows, r => Assert.Equal(LogSourceOrigin.Collector, r.Origin));
+            Assert.Contains(_records, r => r.PropertyName == "Reported module folder" && r.NewValue == "Api on host-a: /var/log/api" && r.Initiator == collector.ToString());
+
+            // One source per row and kind; a host's source names its host in its id.
+            Assert.Equal(["module:Api@host-a/info", "module:Api@host-b/info", "module:Api/info"],
+                service.GetProduct(product.Id).Value.EffectiveSources.Where(s => s.ModuleFolder != null).Select(s => s.Source.Id));
+            Assert.Equal(["host-a", "host-b", null],
+                service.GetProduct(product.Id).Value.EffectiveSources.Where(s => s.ModuleFolder != null).Select(s => s.ModuleFolder.Host));
+
+            // The same report again changes nothing (a collector reports at every start); the host's name in another case is
+            // the same host, and its next report replaces its row.
+            var revision = service.GetProduct(product.Id).Value.Model.Revision;
+            var journaled = _records.Count;
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector));
+            Assert.Equal((revision, journaled), (service.GetProduct(product.Id).Value.Model.Revision, _records.Count));
+
+            Assert.Null(service.ReportModuleFolder(product.Id, "HOST-A", "Api", "/var/log/api-2", collector));
+            rows = service.GetProduct(product.Id).Value.Model.ModuleFolders;
+            Assert.Equal(3, rows.Count);
+            Assert.Equal(("/var/log/api-2", "HOST-A"), (rows[0].Folder, rows[0].Host));
+            Assert.Contains(_records, r => r.PropertyName == "Reported module folder" && r.OldValue == "Api on host-a: /var/log/api" && r.NewValue == "Api on HOST-A: /var/log/api-2");
+
+            // Refused as an administrator's folder is, and a host of another shape; nothing changes.
+            revision = service.GetProduct(product.Id).Value.Model.Revision;
+            Assert.Contains("folder", service.ReportModuleFolder(product.Id, "host-a", "Api", "relative/logs", collector));
+            Assert.Contains("computerName", service.ReportModuleFolder(product.Id, "host a", "Api", "/var/log/api", collector));
+            Assert.Contains("module", service.ReportModuleFolder(product.Id, "host-a", "bad name", "/var/log/api", collector));
+            Assert.Contains("module", service.ReportModuleFolder(product.Id, "host-a", null, "/var/log/api", collector));
+            Assert.Equal(revision, service.GetProduct(product.Id).Value.Model.Revision);
+
+            // The administrator's writes keep the reported rows, which they cannot write.
+            var admin = service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }], Admin);
+            Assert.True(admin.Success, admin.Message);
+            Assert.Equal(4, service.GetProduct(product.Id).Value.Model.ModuleFolders.Count);
+            Assert.Equal(ProductLogsOutcome.Invalid, service.SetModuleFolders(product.Id,
+                [new LogModuleFolder { Module = "Api", Folder = "/var/log/api", Origin = LogSourceOrigin.Collector, Host = "host-a" }], Admin).Outcome);
+
+            // An administrator's row of the module wins on every host: its collectors' rows are kept but not read.
+            Assert.True(service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Api", Folder = "/opt/api/logs" }], Admin).Success);
+            var model = service.GetProduct(product.Id).Value.Model;
+            Assert.Equal(4, model.ModuleFolders.Count);
+            Assert.Equal(["module:Api/info"], service.GetProduct(product.Id).Value.EffectiveSources.Where(s => s.ModuleFolder != null).Select(s => s.Source.Id));
+            Assert.Equal("/opt/api/logs", service.GetProduct(product.Id).Value.EffectiveSources.Single(s => s.ModuleFolder != null).Source.Path);
+            Assert.All(model.ModuleFolders.Where(r => r.IsReported), r => Assert.True(ProductLogsService.IsOverridden(model, r)));
+
+            // Stored with their hosts: a service started again reads the same.
+            var again = CreateService();
+            Assert.Equal(model.ModuleFolders, again.GetProduct(product.Id).Value.Model.ModuleFolders);
+
+            // Not a root product: refused.
+            Assert.NotNull(service.ReportModuleFolder(Guid.NewGuid(), "host-a", "Api", "/var/log/api", collector));
+        }
+
+        [Fact]
+        public async Task ReportedModuleFolders_AreCappedPerProduct_ButAHostsNextReportIsStillTaken()
+        {
+            var service = CreateService();
+            var product = await AddProductAsync();
+            var collector = InitiatorInfo.AsCollector("api-key", false);
+
+            for (var i = 0; i < ProductLogsValidator.MaxReportedModuleFolders; i++)
+                Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector));
+
+            Assert.Contains($"{ProductLogsValidator.MaxReportedModuleFolders} module folders", service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector));
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-0", "Api", "/var/log/api-2", collector));
+            Assert.Equal(ProductLogsValidator.MaxReportedModuleFolders, service.GetProduct(product.Id).Value.Model.ModuleFolders.Count);
+        }
+
+
         private ProductLogsService CreateService()
         {
             var service = new ProductLogsService(_database, _valuesCache, _journal.Object, new UnconfiguredLogStore());

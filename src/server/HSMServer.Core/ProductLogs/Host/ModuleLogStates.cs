@@ -66,6 +66,14 @@ namespace HSMServer.Core.ProductLogs.Host
                     continue;
                 }
 
+                // A collector's row set aside by an administrator's row of its module (part 4): that row's folder is read.
+                if (ProductLogsService.IsOverridden(model, row))
+                {
+                    result.Add(new ModuleFolderState(row, ModuleLogState.NotSent,
+                        "An administrator set this module's folder: that folder is read on every host instead of the one reported.", []));
+                    continue;
+                }
+
                 var platform = WindowsPaths.LooksLikeWindows(row.Folder) ? HostPlatform.Windows : HostPlatform.Linux;
                 var composition = hosts?.Compositions.GetValueOrDefault(platform);
                 var states = new List<ModuleKindState>();
@@ -83,7 +91,8 @@ namespace HSMServer.Core.ProductLogs.Host
 
                 foreach (var kind in kinds)
                 {
-                    var sourceId = LogSource.ModuleSourceId(row.Module, kind.Name);
+                    // A folder reported from one host is read by that host alone (part 4): only it reports the source.
+                    var sourceId = LogSource.ModuleSourceId(row.Module, kind.Name, row.Host);
                     var entry = composition?.Sources.FirstOrDefault(s => s.ModuleFolder && s.SourceId == sourceId);
                     var reports = new List<ModuleKindHostState>();
 

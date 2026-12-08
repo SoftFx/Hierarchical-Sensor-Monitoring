@@ -63,15 +63,15 @@ namespace HSMServer.Mcp
             McpToolWriteErrors.Unwrap(_service.RemoveLogName(productId, name, tenant, User));
 
         [McpServerTool(Name = "get_product_log_modules", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("The module table of a root product (#2118): each module with its log folder, who set it and its state (noKinds, notAllowed: a host refuses the folder because it is not under the host's readRoots, problem, notSent, waiting, read), and each kind of it with what each host reports." + Admin)]
+        [Description("The module table of a root product (#2118): each module with its log folder, who set it (origin administrator, or collector with the host it reported from: null means every host; an administrator's row of a module wins over its collectors' rows on every host) and its state (noKinds, notAllowed: a host refuses the folder because it is not under the host's readRoots, problem, notSent, waiting, read), and each kind of it with what each host reports." + Admin)]
         public ProductModuleLogsDto GetProductLogModules([Description("Root product id.")] Guid productId) =>
             McpToolErrors.Unwrap(_service.GetProductModules(productId, User));
 
         [McpServerTool(Name = "set_product_log_modules", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("Replaces the module table of a root product (#2118): rows of a module name and its log folder (an absolute Linux folder such as /var/log/billing/api or a Windows one such as D:\\Logs\\Billing\\Api). A module is read through the kinds its product type names for it (set_log_product_type_modules); the host reads the folder only when it is under the host's own readRoots. Pass expectedRevision (revision from get_product_logs) to refuse a change made over a newer one." + Admin)]
+        [Description("Replaces the module table of a root product (#2118): rows of a module name and its log folder (an absolute Linux folder such as /var/log/billing/api or a Windows one such as D:\\Logs\\Billing\\Api). A module is read through the kinds its product type names for it (set_log_product_type_modules); the host reads the folder only when it is under the host's own readRoots. Rows a collector reported (origin collector) are not written here: sent back, they are left out and kept as they are. Pass expectedRevision (revision from get_product_logs) to refuse a change made over a newer one." + Admin)]
         public ProductLogsDto SetProductLogModules(
             [Description("Root product id.")] Guid productId,
-            [Description("The rows, replacing the current ones: module and folder.")] LogModuleFolderDto[] modules,
+            [Description("The administrator's rows, replacing the current ones: module and folder.")] LogModuleFolderDto[] modules,
             [Description("The revision the product's log model was read at (from get_product_logs).")] long? expectedRevision = null) =>
             McpToolWriteErrors.Unwrap(_service.SetProductModules(productId, new SetProductLogModulesRequestDto { Modules = modules, ExpectedRevision = expectedRevision }, User));
 

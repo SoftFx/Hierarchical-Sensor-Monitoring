@@ -262,8 +262,13 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public string Folder { get; init; }
 
-        // "administrator" (entered on the product); "collector" is kept for the rows a module will report.
+        // "administrator" (entered on the product, the folder on every host) or "collector" (reported by the module's
+        // collector, #2118 part 4; answered only: a row sent back with it is left out of a write, and stays as it is).
         public string Origin { get; init; }
+
+        // The host a collector reported the folder from; null on an administrator's row and on a collector's row that is
+        // the folder on every host (the collector had no computer name). Answered only.
+        public string Host { get; init; }
     }
 
 
@@ -301,8 +306,12 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public string Folder { get; init; }
 
-        // "administrator": entered on the product.
+        // "administrator": entered on the product; "collector": reported by the module's collector (#2118, part 4), shown
+        // read-only. An administrator's row of a module wins over its collectors' rows on every host.
         public string Origin { get; init; }
+
+        // The host a collector reported the folder from; null on an administrator's row and on a collector's row for every host.
+        public string Host { get; init; }
 
         // noKinds (the type names no kind of the module: not read), notAllowed (a host refuses its folder: not under the
         // host's readRoots), refused (a host refuses it for another reason, or the server skipped it), read (every host that

@@ -817,10 +817,15 @@ namespace HSMServer.Core.ProductLogs
         public const int MaxModules = 100;
         public const int MaxKindsPerModule = 50;
 
-        // All kinds of a type's tree. A product gets at most one generated source per kind (its rows name each module once),
-        // so this also bounds the generated sources of every product of the type: at the agents' per-source sensor cap
-        // (sensors::MAX_SOURCES), well under the configuration's MaxKnownSources and 16 MiB.
+        // All kinds of a type's tree. An administrator's rows give a product at most one generated source per kind (they
+        // name each module once), so this also bounds those sources of every product of the type: at the agents' per-source
+        // sensor cap (sensors::MAX_SOURCES), well under the configuration's MaxKnownSources and 16 MiB. A collector's rows
+        // (part 4) add one per kind and host, each read by its host alone: MaxReportedModuleFolders bounds them.
         public const int MaxKinds = 100;
+
+        // The rows collectors may report for one product (#2118, part 4): one per module and host. A report past it is
+        // refused; the configuration every host of the product gets grows with them (a file per row and kind).
+        public const int MaxReportedModuleFolders = 200;
         public const int MaxParsings = 100;
         public const int MaxParsingNameLength = 64;
 
@@ -852,8 +857,9 @@ namespace HSMServer.Core.ProductLogs
                     continue;
                 }
 
+                // A collector's row is the collector's to report (part 4), never written here.
                 if (row.Origin != LogSourceOrigin.Administrator)
-                    errors.Add($"{key}.origin", "Module folders reported by a collector are not supported yet.");
+                    errors.Add($"{key}.origin", "A module folder a collector reported is changed by its next report, not written here.");
 
                 CheckModuleName(row.Module, $"{key}.module", errors, required: true);
 
@@ -862,11 +868,36 @@ namespace HSMServer.Core.ProductLogs
 
                 CheckPath(row.Folder, $"{key}.folder", errors);
 
-                result.Add(row with { Origin = LogSourceOrigin.Administrator });
+                result.Add(row with { Origin = LogSourceOrigin.Administrator, Host = null });
             }
 
             return result;
         }
+
+        /// <summary>
+        /// A module's log folder a collector reported (#2118, part 4): the module as a collector names it, the folder as an
+        /// administrator's row takes it (<see cref="NormalizeModuleFolders"/>), and the host, when the collector has a computer
+        /// name, in the shape the agents compare (<see cref="IsHostName"/>). Returns the first problem, or null.
+        /// </summary>
+        public static string CheckReportedModuleFolder(string host, string module, string folder)
+        {
+            var errors = new Errors();
+
+            if (host is not null && !IsHostName(host))
+                errors.Add("computerName", "1 to 253 letters, digits, '.', '_' or '-', starting with a letter or digit.");
+
+            CheckModuleName(module, "module", errors, required: true);
+            CheckPath(folder, "folder", errors);
+
+            return errors.Any ? errors.ToString() : null;
+        }
+
+        /// <summary>
+        /// A host name as a generated source names the host that reported its folder (#2118, part 4), the agents' rule
+        /// (<c>host_config::valid_host_name</c>): 1 to 253 of <c>A-Z a-z 0-9 . _ -</c>, starting with a letter or digit.
+        /// </summary>
+        public static bool IsHostName(string host) =>
+            host is { Length: >= 1 and <= 253 } && char.IsAsciiLetterOrDigit(host[0]) && host.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
 
         /// <summary>
         /// The tree of a product type (#2118): modules with their kinds (a name, a file mask relative to the module's folder,

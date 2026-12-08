@@ -291,7 +291,7 @@ namespace HSMServer.Core.ProductLogs.Host
             switch (Text(source, "type"))
             {
                 case "file":
-                    if (Unknown(source, "type", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly") is { } unknown)
+                    if (Unknown(source, "type", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly", "host") is { } unknown)
                         return $"{what}: unknown field '{unknown}'";
 
                     var include = Strings(source, "include");
@@ -306,6 +306,9 @@ namespace HSMServer.Core.ProductLogs.Host
 
                     if (LogFilesOnlyProblem(what, source, include) is { } notLogFiles)
                         return notLogFiles;
+
+                    if (HostProblem(what, source) is { } badHost)
+                        return badHost;
 
                     if (Number(source, "maxLineBytes") is not (>= 1 and <= 1L << 30))
                         return $"{what}: maxLineBytes 1 to 1 GiB";
@@ -372,6 +375,18 @@ namespace HSMServer.Core.ProductLogs.Host
             return null;
         }
 
+        // host (#2118, part 4): the host that reported a module's folder, the only one that reads the source
+        // (host_config::for_host); the agents' shape (host_config::valid_host_name).
+        private static string HostProblem(string what, JsonObject source)
+        {
+            if (!source.ContainsKey("host"))
+                return null;
+
+            return source["host"]?.GetValueKind() == System.Text.Json.JsonValueKind.String && ProductLogsValidator.IsHostName((string)source["host"])
+                ? null
+                : $"{what}: host is not 1 to 253 of letters, digits, '.', '_' or '-' starting with a letter or digit";
+        }
+
         // A Windows agent's sources: files under a root it resolves, and Event Log channels.
         private static string CheckWindowsSource(string what, JsonObject source)
         {
@@ -381,7 +396,7 @@ namespace HSMServer.Core.ProductLogs.Host
             switch (Text(source, "type"))
             {
                 case "file":
-                    if (Unknown(source, "type", "root", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly") is { } unknown)
+                    if (Unknown(source, "type", "root", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly", "host") is { } unknown)
                         return $"{what}: unknown field '{unknown}'";
 
                     var root = Text(source, "root");
@@ -412,6 +427,9 @@ namespace HSMServer.Core.ProductLogs.Host
 
                     if (LogFilesOnlyProblem(what, source, include) is { } notLogFiles)
                         return notLogFiles;
+
+                    if (HostProblem(what, source) is { } badHost)
+                        return badHost;
 
                     if (Number(source, "maxLineBytes") is not (>= 1 and <= 1L << 30))
                         return $"{what}: maxLineBytes 1 to 1 GiB";

@@ -57,8 +57,11 @@ namespace HSMServer.Core.ProductLogs
     public sealed record EffectiveLogSource(LogSource Source, bool FromProductType, bool Implicit, ModuleFolderSource ModuleFolder = null);
 
 
-    /// <summary>The module and kind a generated module-folder source reads (#2118), and the parsing the kind chose (null: none).</summary>
-    public sealed record ModuleFolderSource(string Module, string Kind, LogParsing Parsing);
+    /// <summary>
+    /// The module and kind a generated module-folder source reads (#2118), the parsing the kind chose (null: none) and, for
+    /// a folder a collector reported from one host (part 4), that host: only it reads the source.
+    /// </summary>
+    public sealed record ModuleFolderSource(string Module, string Kind, LogParsing Parsing, string Host = null);
 
 
     /// <summary>The log model of a product as it is in effect.</summary>
@@ -116,7 +119,20 @@ namespace HSMServer.Core.ProductLogs
     }
 
 
-    public sealed class ProductLogsService : IDisposable, ILogReadableNames
+    /// <summary>The log folders the modules of a product report through their collectors (#2118, part 4).</summary>
+    public interface IModuleFolderReports
+    {
+        /// <summary>
+        /// Takes the log folder <paramref name="module"/> reported from <paramref name="host"/> (null: the collector has no
+        /// computer name, and the folder is read on every host) for the root product <paramref name="productId"/>. Returns
+        /// the refusal, or null when the report was taken. A failure of the server's own (the database refused the write)
+        /// is thrown.
+        /// </summary>
+        string ReportModuleFolder(Guid productId, string host, string module, string folder, InitiatorInfo initiator);
+    }
+
+
+    public sealed class ProductLogsService : IDisposable, ILogReadableNames, IModuleFolderReports
     {
         public const string JournalEnviroment = "Product logs";
 
@@ -426,7 +442,9 @@ namespace HSMServer.Core.ProductLogs
 
                 static string Describe(LogModuleFolder row) => $"{row.Module}: {row.Folder}";
 
-                var before = current.ModuleFolders.Select(Describe).ToList();
+                // The rows the collectors reported (part 4) are theirs: kept as they are, after the administrator's.
+                var reported = current.ModuleFolders.Where(row => row.IsReported).ToList();
+                var before = current.ModuleFolders.Where(row => !row.IsReported).Select(Describe).ToList();
                 var after = normalized.Select(Describe).ToList();
                 var changes = before.Except(after, StringComparer.Ordinal).Select(r => new JournalAppender.Change("Module folder", r, ""))
                     .Concat(after.Except(before, StringComparer.Ordinal).Select(r => new JournalAppender.Change("Module folder", "", r)))
@@ -435,11 +453,62 @@ namespace HSMServer.Core.ProductLogs
                 if (changes.Count == 0)
                     return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
 
-                if (Save(product, current with { ModuleFolders = normalized }, initiator, changes) is { } failure)
+                if (Save(product, current with { ModuleFolders = [.. normalized, .. reported] }, initiator, changes) is { } failure)
                     return ProductLogsResult<ProductLogsView>.Conflict(failure);
 
                 SourcesChanged?.Invoke(productId);
                 return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+            }
+        }
+
+
+        /// <summary>
+        /// A module's log folder its collector reported (#2118, part 4): replaces the row the module reported from the same
+        /// host before (host names compared case-insensitively, as the agents compare them; a report without a host replaces
+        /// the module's row for every host), or adds one. The folder is checked as an administrator's is. A report of the
+        /// folder the row holds already changes nothing, so a collector that reports at every start writes once.
+        /// </summary>
+        public string ReportModuleFolder(Guid productId, string host, string module, string folder, InitiatorInfo initiator)
+        {
+            host = string.IsNullOrEmpty(host) ? null : host;
+
+            if (ProductLogsValidator.CheckReportedModuleFolder(host, module, folder) is { } problem)
+                return $"The log folder report is refused: {problem}";
+
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return "The log folder report is refused: the key's product is not a root product.";
+
+                if (_unreadableRows.Contains(ProductRowKey(product.Id)))
+                    return $"The log folder report is refused: {UnreadableMessage(ProductRowKey(product.Id))}";
+
+                var current = ModelOf(product);
+                var rows = current.ModuleFolders.ToList();
+                var index = rows.FindIndex(row => row.IsReported && row.Module == module && string.Equals(row.Host, host, StringComparison.OrdinalIgnoreCase));
+                var next = new LogModuleFolder { Module = module, Folder = folder, Origin = LogSourceOrigin.Collector, Host = host };
+
+                static string Describe(LogModuleFolder row) => $"{row.Module} on {row.Host ?? "every host"}: {row.Folder}";
+
+                if (index >= 0 && rows[index] == next)
+                    return null;
+
+                if (index < 0 && rows.Count(row => row.IsReported) >= ProductLogsValidator.MaxReportedModuleFolders)
+                    return $"The log folder report is refused: the product has {ProductLogsValidator.MaxReportedModuleFolders} module folders reported by collectors, the most it takes.";
+
+                var change = new JournalAppender.Change("Reported module folder", index < 0 ? "" : Describe(rows[index]), Describe(next));
+
+                if (index < 0)
+                    rows.Add(next);
+                else
+                    rows[index] = next;
+
+                // A failure of the database is the server's own: thrown, so that the collector sends the report again.
+                if (Save(product, current with { ModuleFolders = rows }, initiator, [change]) is { } failure)
+                    throw new InvalidOperationException(failure);
+
+                SourcesChanged?.Invoke(productId);
+                return null;
             }
         }
 
@@ -1841,9 +1910,14 @@ namespace HSMServer.Core.ProductLogs
                 yield break;
 
             foreach (var row in model.ModuleFolders)
+            {
+                // An administrator's row of a module wins over the rows its collectors reported, on every host (part 4).
+                if (IsOverridden(model, row))
+                    continue;
+
                 foreach (var kind in type.Modules.FirstOrDefault(m => m.Name == row.Module)?.Kinds ?? [])
                 {
-                    var id = LogSource.ModuleSourceId(row.Module, kind.Name);
+                    var id = LogSource.ModuleSourceId(row.Module, kind.Name, row.Host);
 
                     if (taken?.Contains(id) == true)
                         continue;
@@ -1854,14 +1928,19 @@ namespace HSMServer.Core.ProductLogs
                     {
                         Id = id,
                         Kind = LogSourceKind.Folder,
-                        Origin = LogSourceOrigin.Administrator,
+                        Origin = row.Origin,
                         Module = row.Module,
                         LogKind = kind.Name,
                         Path = row.Folder,
                         Include = [kind.Mask],
-                    }, false, false, new ModuleFolderSource(row.Module, kind.Name, parsing));
+                    }, false, false, new ModuleFolderSource(row.Module, kind.Name, parsing, row.Host));
                 }
+            }
         }
+
+        /// <summary>Whether a collector's row of the module table is set aside: an administrator's row names its module (#2118, part 4).</summary>
+        public static bool IsOverridden(ProductLogs model, LogModuleFolder row) =>
+            row.IsReported && model.ModuleFolders.Any(other => !other.IsReported && other.Module == row.Module);
 
         private LogTenant TenantOf(ProductModel product) => TenantOfFolder(product.FolderId);
 

@@ -467,10 +467,11 @@ namespace HSMServer.Controllers
             {
                 try
                 {
-                    // Only a registration reads the caller; any other command is refused
-                    // without it, exactly as before the logic moved to the service.
+                    // A registration and a module's log folder report (#2118) read the
+                    // caller; any other command is refused without it, exactly as before
+                    // the logic moved to the service.
                     PublicApiRequestInfo info = null;
-                    if (sensorCommands[i] is AddOrUpdateSensorRequest)
+                    if (sensorCommands[i] is AddOrUpdateSensorRequest or LogFolderRequest)
                     {
                         var infoRequest = await IsValidRegistrationRequest(sensorCommands[i]);
 
