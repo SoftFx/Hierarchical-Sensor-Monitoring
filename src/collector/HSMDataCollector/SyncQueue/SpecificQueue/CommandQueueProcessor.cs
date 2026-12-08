@@ -6,6 +6,7 @@ using HSMDataCollector.Core;
 using HSMDataCollector.Logging;
 using HSMDataCollector.SyncQueue.Data;
 using HSMSensorDataObjects;
+using HSMSensorDataObjects.SensorRequests;
 
 
 namespace HSMDataCollector.SyncQueue.SpecificQueue
@@ -28,13 +29,20 @@ namespace HSMDataCollector.SyncQueue.SpecificQueue
         // posts the sensor's state as it is at the time of the post.
         protected override bool KeepsOrderOfIssue => true;
 
+        // A log folder report (#2118) goes in a request of its own: a server before it cannot read the command and refuses
+        // the whole request with 400, which is final here, so registrations sent with it would be lost. Alone, only the
+        // report is refused, and that is reported.
+        protected override bool TravelsAlone(CommandRequestBase item) => item is LogFolderRequest;
+
         // A lone registration is named by its path, a batch by its size, as the native collector
         // names a failed registration post.
         protected override string DescribeItems(DataPackage<CommandRequestBase> package)
         {
             if (package.Count == 1)
                 foreach (var command in package)
-                    return $"the command for {command.Path}";
+                    return command is LogFolderRequest
+                        ? $"the log folder report of {command.Path} (a server that predates log folder reports refuses it)"
+                        : $"the command for {command.Path}";
 
             return $"{package.Count} command(s)";
         }

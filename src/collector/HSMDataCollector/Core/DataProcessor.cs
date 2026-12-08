@@ -12,7 +12,9 @@ using HSMDataCollector.SyncQueue.Data;
 using HSMDataCollector.SyncQueue.SpecificQueue;
 using HSMDataCollector.Tables;
 using HSMDataCollector.Threading;
+using HSMDataCollector.Prototypes;
 using HSMSensorDataObjects;
+using HSMSensorDataObjects.SensorRequests;
 using HSMSensorDataObjects.SensorValueRequests;
 
 
@@ -95,8 +97,11 @@ namespace HSMDataCollector.Core
         /// </summary>
         internal object LifecycleGate => _lifecycleGate;
 
+        private readonly CollectorOptions _options;
+
         public DataProcessor(CollectorOptions options, CollectorLifecycle lifecycle, object lifecycleGate, ICollectorScheduler scheduler, LoggerManager logger)
         {
+            _options = options;
             _logger = logger;
             _lifecycle = lifecycle;
             _lifecycleGate = lifecycleGate ?? throw new ArgumentNullException(nameof(lifecycleGate));
@@ -156,7 +161,75 @@ namespace HSMDataCollector.Core
         public async Task InitAsync()
         {
             await SensorStorage.InitAsync().ConfigureAwait(false);
+
+            // Every Start sends the module's log folder again, after the registrations (#2118).
+            SendLogFolder();
+
             await SensorStorage.StartAsync().ConfigureAwait(false);
+        }
+
+
+        // === The module's log folder (#2118 part 4) ===
+
+        private readonly object _logFolderLock = new object();
+
+        // The last folder accepted; null until one is.
+        private string _logFolder;
+
+        /// <summary>
+        /// Keeps the module's log folder and, while the collector starts or runs, sends it at once; a stopped collector sends
+        /// it at its next Start. False, with the reason in the collector's errors, for a call that is refused: no module, a
+        /// null or blank folder, a disposed collector. A refused call keeps the folder accepted before.
+        /// </summary>
+        internal bool ReportLogFolder(string folder, string module)
+        {
+            string refusal = null;
+
+            if (string.IsNullOrWhiteSpace(module))
+                refusal = "the collector has no module (CollectorOptions.Module): a log folder is reported for a module";
+            else if (string.IsNullOrWhiteSpace(folder))
+                refusal = "the folder is empty";
+            else if (_lifecycle.Status == CollectorStatus.Disposed)
+                refusal = "the collector is disposed";
+
+            if (refusal != null)
+            {
+                AddError($"The log folder was not reported: {refusal}.");
+                return false;
+            }
+
+            // Under the lock with the enqueue, so two calls are sent in the order they changed the folder.
+            lock (_logFolderLock)
+            {
+                _logFolder = folder;
+
+                if (CanStartNewSensors)
+                    AddCommand(null, BuildLogFolderRequest(folder));
+            }
+
+            return true;
+        }
+
+        private void SendLogFolder()
+        {
+            lock (_logFolderLock)
+            {
+                if (_logFolder != null)
+                    AddCommand(null, BuildLogFolderRequest(_logFolder));
+            }
+        }
+
+        private LogFolderRequest BuildLogFolderRequest(string folder)
+        {
+            var computer = string.IsNullOrEmpty(_options.ComputerName) ? null : _options.ComputerName;
+
+            return new LogFolderRequest
+            {
+                ComputerName = computer,
+                Module = _options.Module,
+                Folder = folder,
+                Path = DefaultPrototype.BuildPath(computer, _options.Module),
+            };
         }
 
         public Task StopAsync() => StopAsync(ShutdownMode.GracefulStop);

@@ -3,6 +3,9 @@
     public enum Command
     {
         AddOrUpdateSensor,
+
+        // A module's log folder (#2118 part 4): LogFolderRequest.
+        LogFolder,
     }
 
 
