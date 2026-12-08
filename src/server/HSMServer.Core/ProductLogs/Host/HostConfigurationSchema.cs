@@ -291,7 +291,7 @@ namespace HSMServer.Core.ProductLogs.Host
             switch (Text(source, "type"))
             {
                 case "file":
-                    if (Unknown(source, "type", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly") is { } unknown)
+                    if (Unknown(source, "type", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly", "startPattern") is { } unknown)
                         return $"{what}: unknown field '{unknown}'";
 
                     var include = Strings(source, "include");
@@ -315,6 +315,9 @@ namespace HSMServer.Core.ProductLogs.Host
 
                     if (NotBoolean(source, "deleteOutsideRoot"))
                         return $"{what}: deleteOutsideRoot is not a boolean";
+
+                    if (StartPatternProblem(what, source) is { } badStart)
+                        return badStart;
 
                     return null;
 
@@ -372,6 +375,35 @@ namespace HSMServer.Core.ProductLogs.Host
             return null;
         }
 
+        /// <summary>
+        /// The longest start pattern of a <c>file</c> source (#2118, part 3), in characters: a parsing's own limit
+        /// (<see cref="ProductLogsValidator.MaxPatternLength"/>), as the agents take it (<c>schema::MAX_START_PATTERN_CHARS</c>).
+        /// </summary>
+        public const int MaxStartPatternLength = ProductLogsValidator.MaxPatternLength;
+
+        // startPattern (#2118, part 3): absent, or text of 1 to MaxStartPatternLength characters without control characters
+        // or SECRET[ (schema::check_start_pattern). Whether it is a regex is the agent's check (the regex crate Vector
+        // compiles it with); a pattern it refuses refuses its file alone, and the page shows the refusal.
+        private static string StartPatternProblem(string what, JsonObject source)
+        {
+            if (source["startPattern"] is null)
+                return null;
+
+            if (Text(source, "startPattern") is not { } pattern)
+                return $"{what}: startPattern is not text";
+
+            if (pattern.Length is 0 or > MaxStartPatternLength)
+                return $"{what}: startPattern: empty or longer than {MaxStartPatternLength} characters";
+
+            if (pattern.Any(char.IsControl))
+                return $"{what}: startPattern: control characters";
+
+            if (pattern.Contains("SECRET[", StringComparison.Ordinal))
+                return $"{what}: startPattern: SECRET[ is allowed in auth only";
+
+            return null;
+        }
+
         // A Windows agent's sources: files under a root it resolves, and Event Log channels.
         private static string CheckWindowsSource(string what, JsonObject source)
         {
@@ -381,7 +413,7 @@ namespace HSMServer.Core.ProductLogs.Host
             switch (Text(source, "type"))
             {
                 case "file":
-                    if (Unknown(source, "type", "root", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly") is { } unknown)
+                    if (Unknown(source, "type", "root", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly", "startPattern") is { } unknown)
                         return $"{what}: unknown field '{unknown}'";
 
                     var root = Text(source, "root");
@@ -421,6 +453,9 @@ namespace HSMServer.Core.ProductLogs.Host
 
                     if (NotBoolean(source, "deleteOutsideRoot"))
                         return $"{what}: deleteOutsideRoot is not a boolean";
+
+                    if (StartPatternProblem(what, source) is { } badStart)
+                        return badStart;
 
                     return null;
 

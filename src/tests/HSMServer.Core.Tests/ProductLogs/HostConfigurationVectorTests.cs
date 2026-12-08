@@ -194,9 +194,15 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
             Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
 
+            // The kind's parsing has a start pattern (part 3): its source is rendered with Vector's multiline, which Vector
+            // accepts with the rest. That a stack trace then arrives as one event is the agent's real-Vector test
+            // (bundled_vector.rs a_start_pattern_makes_a_stack_trace_one_event): `vector test` starts at a transform.
+            var entry = composition.Sources.Single(s => s.SourceId == "module:Api/info");
+            var rendered = Render(HostConfigurationComposerTests.FileSpec(composition, entry.FileName));
+            Assert.Equal("halt_before", (string)rendered["sources"]![entry.ComponentId]!["multiline"]!["mode"]);
+
             Validate(composition.Configuration);
 
-            var entry = composition.Sources.Single(s => s.SourceId == "module:Api/info");
             var stamp = "stamp-" + entry.ComponentId["src-".Length..];
             const string file = "/var/log/billing/api/2026-12-08 Info.log";
 
@@ -499,14 +505,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
                     table[id] = (string)source["type"] switch
                     {
-                        "file" => new JsonObject
-                        {
-                            ["type"] = "file",
-                            ["include"] = source["include"]!.DeepClone(),
-                            ["exclude"] = source["exclude"]?.DeepClone() ?? new JsonArray(),
-                            ["max_line_bytes"] = source["maxLineBytes"]!.DeepClone(),
-                            ["read_from"] = "beginning",
-                        },
+                        "file" => FileSource(source),
                         "journald" => new JsonObject
                         {
                             ["type"] = "journald",
@@ -590,6 +589,30 @@ namespace HSMServer.Core.Tests.ProductLogs
             }
 
             return file;
+        }
+
+        // A file source; a start pattern (#2118, part 3) as the helper renders it (schema::MULTILINE_TIMEOUT_MS).
+        private static JsonObject FileSource(JsonObject source)
+        {
+            var table = new JsonObject
+            {
+                ["type"] = "file",
+                ["include"] = source["include"]!.DeepClone(),
+                ["exclude"] = source["exclude"]?.DeepClone() ?? new JsonArray(),
+                ["max_line_bytes"] = source["maxLineBytes"]!.DeepClone(),
+                ["read_from"] = "beginning",
+            };
+
+            if ((string)source["startPattern"] is { } pattern)
+                table["multiline"] = new JsonObject
+                {
+                    ["start_pattern"] = pattern,
+                    ["condition_pattern"] = pattern,
+                    ["mode"] = "halt_before",
+                    ["timeout_ms"] = 1000,
+                };
+
+            return table;
         }
 
         private static JsonObject DockerLogs(JsonObject source)

@@ -481,6 +481,22 @@ reported `not applied` for that source while the rest is applied. The mark is no
 Vector's file; `readRoots` applies as to any source. An agent before 0.18.5 refuses the field as
 unknown, the same way.
 
+*Multi-line records (`startPattern`, since 0.18.6, #2118 part 3).* A `file` source may carry
+`startPattern`, the regex a record starts with (the server sets it on a module's source whose
+kind's parsing has one). It is rendered as Vector's `multiline` on that source: `start_pattern` and
+`condition_pattern` both the pattern, `mode: halt_before` (a line that matches starts a record, the
+lines up to the next one that matches join it, a line before the first match is a record of its
+own) and `timeout_ms: 1000` (`schema::MULTILINE_TIMEOUT_MS`: the last record of a file that stopped
+growing is sent one second after its last line; the lines of one record are written at once). The
+helper checks it (`schema::check_start_pattern`): 1 to 2000 characters, no control characters, no
+`SECRET[`, and a regex the `regex` crate compiles. That last check is the only one before Vector
+runs it: `vector validate` accepts a `multiline` whose pattern does not compile, and Vector then
+stops at start with a configuration error (exit 78), which would stop every source of the host. A
+refused pattern refuses its source's file alone (`not applied` with the reason). Vector's `file`
+source has no limit on a joined record (its `max_line_bytes` holds per line); the guard of the
+shared pipeline cuts a record too long for the store. An agent before 0.18.6 refuses the field as
+unknown, per file.
+
 *The local policy (`policy`; `/etc/hsm-linux-probe/logs-policy.json`, root 0644, seeded by postinst
 from `packaging/logs-policy.example.json`).* `{sinkHosts: [], readRoots: ["/var/log/hsm"],
 deletionRoots: ["/var/log/hsm"], minRetentionSecs: 3600, deleteUndelivered: true, journaldUnits: [],
@@ -503,7 +519,7 @@ hsm-vector`; until then every pass reports a drop-in that differs from what the 
 ("… does not match …"), and a unit systemd has not reloaded (`NeedDaemonReload`) or that started
 before its drop-in or the policy last changed (`ActiveEnterTimestamp`, whole seconds; "… runs with
 what … said before it changed: run `systemctl try-restart …`"): a drop-in on disk is not what a
-running unit has. `--allow-folder <folder>` (#2118 part 7, 0.18.6; root only) is that whole edit for one
+running unit has. `--allow-folder <folder>` (#2118 part 7, 0.18.7; root only) is that whole edit for one
 read folder in one action: the Rust core's `policy::allow_read_root` (shared with the Windows agent's
 `--allow-logs-folder`) appends it to `readRoots` unless a root covers it, keeping every other key; a
 folder that does not exist or that `view::open_root` would leave out of Vector's view (a link on the

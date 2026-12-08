@@ -232,7 +232,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     }
 
 
-    /// <summary>A parsing of a product type (#2118): name, the start of a record (kept for part 3), VRL.</summary>
+    /// <summary>A parsing of a product type (#2118): name, the regex a record starts with (the lines up to the next match are one record), VRL.</summary>
     public sealed record LogParsingDto
     {
         public string Name { get; init; }

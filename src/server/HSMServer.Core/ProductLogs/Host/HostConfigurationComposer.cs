@@ -431,6 +431,11 @@ namespace HSMServer.Core.ProductLogs.Host
         {
             spec["sources"]![componentId]!["logFilesOnly"] = true;
 
+            // Part 3: the parsing's start pattern, which the agent renders as Vector's multiline on this source, so the
+            // lines of one record (a stack trace) are one event. A source without one composes as before.
+            if (module.Parsing is { StartPattern: { Length: > 0 } startPattern })
+                spec["sources"]![componentId]!["startPattern"] = startPattern;
+
             if (module.Parsing is not { Vrl: { } vrl } || string.IsNullOrWhiteSpace(vrl))
                 return (stampId, null);
 

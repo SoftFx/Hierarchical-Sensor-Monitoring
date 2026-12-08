@@ -1084,7 +1084,7 @@ defence is its input.
   until then the helper reports the drop-ins, and a unit that started before they or the policy
   changed, as out of date.
 
-- **Allowing a folder** (#2118 part 7, 0.18.6): `sudo hsm-linux-probe-logs --allow-folder
+- **Allowing a folder** (#2118 part 7, 0.18.7): `sudo hsm-linux-probe-logs --allow-folder
   /srv/billing/logs` does all of the above for one folder in one action: it adds the folder to
   `readRoots` (unless a listed root already covers it: then it changes nothing; allowing a parent
   folder covers the modules that appear under it later), keeps every other key of the file and
