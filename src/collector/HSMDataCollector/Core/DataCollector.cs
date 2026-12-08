@@ -356,6 +356,15 @@ namespace HSMDataCollector.Core
             set => _dataProcessor.StopDrainBudget = value;
         }
 
+        /// <summary>
+        /// For tests (#2128): makes the bound a stop waits for each queue's loop from the bound of the stop's mode, so that a
+        /// test waits for the loops however long a starved machine takes to end them.
+        /// </summary>
+        internal Func<TimeSpan, TimeSpan> QueueLoopStopWaitForTests
+        {
+            set => _dataProcessor.QueueLoopStopWait = value;
+        }
+
         public Task<ConnectionResult> TestConnection() => _dataSender.TestConnectionAsync().AsTask();
 
         public IDataCollector AddNLog(LoggerOptions options = null)

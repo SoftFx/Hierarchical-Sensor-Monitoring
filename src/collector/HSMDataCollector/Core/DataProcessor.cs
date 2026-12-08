@@ -348,6 +348,18 @@ namespace HSMDataCollector.Core
         /// </summary>
         internal Func<TimeSpan, CancellationTokenSource> StopDrainBudget { get; set; } = budget => new CancellationTokenSource(budget);
 
+        /// <summary>For tests (#2128): the bound a stop waits for each queue's loop (<c>QueueProcessorBase.LoopStopWait</c>).</summary>
+        internal Func<TimeSpan, TimeSpan> QueueLoopStopWait
+        {
+            set
+            {
+                _dataQueue.LoopStopWait = value;
+                _priorityQueue.LoopStopWait = value;
+                _fileQueue.LoopStopWait = value;
+                _commandQueue.LoopStopWait = value;
+            }
+        }
+
         private async Task StopWithoutFlushAsync(ShutdownMode mode, List<Exception> failures)
         {
             // Start-rollback only: the StopAsync dispatch above routes both GracefulStop and

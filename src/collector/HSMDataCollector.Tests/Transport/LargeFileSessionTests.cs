@@ -284,9 +284,9 @@ namespace HSMDataCollector.Tests.Transport
             }
         }
 
-        // The drain of a Dispose has one budget for every queue, 1 s by the clock. A starved machine could spend it before the
-        // drain reached the file queue (#2128): the test holds it, so the drain sends what it holds. The other order, a budget
-        // spent before the file queue's drain, is the next test.
+        // The drain of a Dispose has one budget for every queue, 1 s by the clock, and waits for each queue's loop 1 s at most.
+        // A starved machine could spend either before the drain reached the file queue (#2128): the test holds both, so the
+        // drain sends what it holds. The other order, a budget spent before the file queue's drain, is the next test.
         [Fact]
         public void A_disposed_collector_with_a_watch_sends_a_routed_value_that_has_not_begun_and_a_small_one_in_the_drain()
         {
@@ -302,6 +302,7 @@ namespace HSMDataCollector.Tests.Transport
                 var disposedInTime = false;
 
                 collector.StopDrainBudgetForTests = _ => new CancellationTokenSource();
+                collector.QueueLoopStopWaitForTests = _ => System.Threading.Timeout.InfiniteTimeSpan;
 
                 try
                 {
@@ -333,6 +334,9 @@ namespace HSMDataCollector.Tests.Transport
                     disposedInTime = Task.Run(() => collector.Dispose()).Wait(Patience);
                 }
 
+                // The small value is sent by the file queue's loop, which it reaches before the Dispose, or by the drain. A send
+                // of that loop the stop cancels after the server stored the frame is sent again by the drain (at-least-once,
+                // #1659 A6): it may be in two frames.
                 Assert.True(disposedInTime);
                 Assert.Equal(1, ListFramesWithTheValue(server));
                 Assert.Contains(server.Accepted, r => r.Op == "list" && r.Body.Contains("\"Value\":[115,109,97,108,108]"));
@@ -351,7 +355,10 @@ namespace HSMDataCollector.Tests.Transport
                 var collector = new DataCollector(Unhurried(OptionsFor(server)));
                 var log = new RecordedLog();
 
+                var disposedInTime = false;
+
                 collector.AddCustomLogger(log);
+                collector.QueueLoopStopWaitForTests = _ => System.Threading.Timeout.InfiniteTimeSpan;
                 collector.StopDrainBudgetForTests = _ =>
                 {
                     var spent = new CancellationTokenSource();
@@ -377,9 +384,10 @@ namespace HSMDataCollector.Tests.Transport
                 }
                 finally
                 {
-                    collector.Dispose();
+                    disposedInTime = Task.Run(() => collector.Dispose()).Wait(Patience);
                 }
 
+                Assert.True(disposedInTime);
                 Assert.Equal(0, ListFramesWithTheValue(server));
                 Assert.Equal(0, server.Files.BeginCount("report.txt"));
                 Assert.Equal(0, collector.LargeFileService.RoutedCount);
@@ -390,9 +398,10 @@ namespace HSMDataCollector.Tests.Transport
         // The drain's budget starts only once the routed values are back in the file queue (#2128), as in the native
         // collector, whose drain window opens after it gave them back: the wait for the upload in progress, cut, is not
         // the drain's. On a starved machine that wait took seconds and spent a Dispose's whole budget. The test holds the
-        // end of an upload the stop finds in progress and lets it go when the budget is asked for, or a moment after the
+        // end of an upload the stop finds in progress and lets it go when the budget is asked for, or a second after the
         // stop came to its queue loops, whichever is first; a budget asked for while the routed value was still held is
-        // the old order. The budget itself is held, so the drain sends what it holds.
+        // the old order. The second only lets the new order go on; it decides nothing the assertions read. The budget and
+        // the waits for the queue loops are held, so the drain sends what it holds.
         [Fact]
         public void A_stop_starts_its_drain_budget_only_once_the_routed_values_are_back()
         {
@@ -408,6 +417,8 @@ namespace HSMDataCollector.Tests.Transport
                 var routedWhenTheBudgetStarts = -1;
                 var disposedInTime = false;
 
+                collector.QueueLoopStopWaitForTests = _ => System.Threading.Timeout.InfiniteTimeSpan;
+
                 collector.StopDrainBudgetForTests = _ =>
                 {
                     routedWhenTheBudgetStarts = collector.LargeFileService.RoutedCount;
@@ -417,7 +428,7 @@ namespace HSMDataCollector.Tests.Transport
 
                 collector.BeforeQueueLoopsStopForTests = () =>
                 {
-                    _ = Task.Delay(TimeSpan.FromMilliseconds(300)).ContinueWith(_ => timings.Release(), TaskScheduler.Default);
+                    _ = Task.Delay(TimeSpan.FromSeconds(1)).ContinueWith(_ => timings.Release(), TaskScheduler.Default);
                     return Task.CompletedTask;
                 };
 

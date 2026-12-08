@@ -195,7 +195,7 @@ namespace HSMDataCollector.SyncQueue.SpecificQueue
                     {
                         using (var delayCancellation = new CancellationTokenSource())
                         {
-                            var stopWaitTimeout = mode.StopWaitTimeout(_options.RequestTimeout);
+                            var stopWaitTimeout = LoopStopWait(mode.StopWaitTimeout(_options.RequestTimeout));
                             var delayTask = Task.Delay(stopWaitTimeout, delayCancellation.Token);
                             var completedTask = await Task.WhenAny(taskToWait, delayTask).ConfigureAwait(false);
 
@@ -658,6 +658,13 @@ namespace HSMDataCollector.SyncQueue.SpecificQueue
         /// the return of the send or the end of the wait.
         /// </summary>
         internal Func<Task, Task> WaitBeforeAbandon { get; set; } = _ => Task.Delay(AbandonGrace);
+
+        /// <summary>
+        /// The longest a stop waits for this queue's loop to exit (#2128): given the bound of the stop's mode, returns the
+        /// bound the stop uses. The mode's bound; tests replace it to wait for the loop however long a starved machine takes
+        /// to end it, so that a loop given up by the clock does not decide whether the queue is drained.
+        /// </summary>
+        internal Func<TimeSpan, TimeSpan> LoopStopWait { get; set; } = wait => wait;
 
         // The send of the drain that is in flight; null outside a drain. Written by FlushAsync,
         // read by the dispatch it starts.
