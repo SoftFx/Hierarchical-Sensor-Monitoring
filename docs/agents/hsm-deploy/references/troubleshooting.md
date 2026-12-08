@@ -156,7 +156,10 @@ log-store containers with their named volumes — see the note under
 Docker's own log of container output (`docker logs`, under `/var/lib/docker/containers/`)
 is capped by the `logging` block of both compose files: 50 MB x 3 files per container.
 A container created before that block has no cap until it is recreated — `up -d` recreates
-a service whose definition changed.
+a service whose definition changed, which here means both: `hsm-server` restarts with its
+normal startup and database load (the health budget of the first section above), and
+`hsm-caddy` reloads. Pick the moment like for any server restart: the Sensor API and the
+Web UI are unavailable while the database loads, and collectors queue or retry.
 
 ## `docker compose pull` fails (rate limit / network)
 
