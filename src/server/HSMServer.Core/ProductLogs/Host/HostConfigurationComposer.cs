@@ -179,15 +179,20 @@ namespace HSMServer.Core.ProductLogs.Host
                     ? WindowsSourceFile(input, type, source, componentId, stampId, classes, retention, defaultClass)
                     : SourceFile(input, type, source, componentId, stampId, classes, retention, defaultClass);
 
+                var output = stampId;
+
+                if (skipped is null && effective.ModuleFolder is { } module)
+                    (output, skipped) = AddModuleFolder(input, module, spec, key, componentId, stampId);
+
                 skipped ??= HostConfigurationSchema.CheckSpec(spec, platform);
 
-                entries.Add(new HostSourceEntry(source.Id, source.Kind, effective.FromProductType, componentId, fileName, skipped));
+                entries.Add(new HostSourceEntry(source.Id, source.Kind, effective.FromProductType, componentId, fileName, skipped, effective.ModuleFolder is not null));
 
                 if (skipped is not null)
                     continue;
 
                 files.Add(new HostConfigurationFile(fileName, Hash(spec.ToJsonString()), spec));
-                stamps.Add((stampId, source.Kind == LogSourceKind.Containers));
+                stamps.Add((output, source.Kind == LogSourceKind.Containers));
             }
 
             if (stamps.Count == 0)
@@ -316,7 +321,6 @@ namespace HSMServer.Core.ProductLogs.Host
                         ["retentionSecs"] = (long)Math.Ceiling(keep.TotalSeconds),
                         ["deleteOutsideRoot"] = source.DeleteUploaded,
                     };
-                    MarkModuleFolder(definition, source);
                     break;
 
                 case LogSourceKind.Journal:
@@ -389,7 +393,6 @@ namespace HSMServer.Core.ProductLogs.Host
                         ["retentionSecs"] = (long)Math.Ceiling(keep.TotalSeconds),
                         ["deleteOutsideRoot"] = source.DeleteUploaded,
                     };
-                    MarkModuleFolder(definition, source);
                     break;
 
                 case LogSourceKind.WindowsEventLog:
@@ -418,12 +421,36 @@ namespace HSMServer.Core.ProductLogs.Host
             return WithStamp(input, source, componentId, stampId, definition, HostPlatform.Windows);
         }
 
-        // A source of a module's folder (#2118) is marked for the agent, which then reads only its built-in log file
-        // extensions from it; every other folder source is rendered as before, without the field.
-        private static void MarkModuleFolder(JsonObject definition, LogSource source)
+        // A source the server generated from a module's folder (#2118; known by how it was made, never by its id): marked
+        // for the agent, which then reads only its built-in log file extensions from it, and, when its kind chose a
+        // parsing with VRL, given that parsing as a program of its own between its stamp and the pipeline
+        // (LogVrlGenerator.ModuleParsing): a parsing Vector refuses refuses this file alone. Returns the component the
+        // pipeline takes the source's lines from, or the reason the source is skipped.
+        private static (string Output, string Skipped) AddModuleFolder(HostLogInput input, ModuleFolderSource module, JsonObject spec, string key,
+            string componentId, string stampId)
         {
-            if (LogSource.IsModuleSourceId(source.Id))
-                definition["logFilesOnly"] = true;
+            spec["sources"]![componentId]!["logFilesOnly"] = true;
+
+            if (module.Parsing is not { Vrl: { } vrl } || string.IsNullOrWhiteSpace(vrl))
+                return (stampId, null);
+
+            VrlStage chain;
+
+            try
+            {
+                chain = LogVrlGenerator.ModuleParsing(input.Rules, stampId, $"p-{key}-", input.ProductName, input.ProductType, module.Module, module.Kind, vrl);
+            }
+            catch (ArgumentException ex)
+            {
+                return (null, $"The parsing '{module.Parsing.Name}' cannot be generated: {ex.Message}");
+            }
+
+            var transforms = spec["transforms"]!.AsObject();
+
+            foreach (var component in chain.Components)
+                transforms[component.Id] = RemapSpec(component.Definition);
+
+            return (chain.OutputId, null);
         }
 
         // The source and the remap that stamps its lines, as one file's spec.

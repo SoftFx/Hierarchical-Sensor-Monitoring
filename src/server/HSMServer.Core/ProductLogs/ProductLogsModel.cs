@@ -148,13 +148,11 @@ namespace HSMServer.Core.ProductLogs
         public static bool IsConventionId(string id) => id == ConventionRootId || id == ConventionContainersId;
 
 
-        // The sources of the module-folder path (#2118): one per module and kind, composed from a product's module folder and
-        // its type's kind. The '/' keeps the id out of the ids an administrator can write (SourceIdRegex has none).
-        public const string ModuleSourcePrefix = "module:";
-
-        public static string ModuleSourceId(string module, string kind) => $"{ModuleSourcePrefix}{module}/{kind}";
-
-        public static bool IsModuleSourceId(string id) => id is not null && id.StartsWith(ModuleSourcePrefix, StringComparison.Ordinal);
+        // The id of a source of the module-folder path (#2118): one per module and kind, generated from a product's module
+        // folder and its type's kind. The '/' keeps it out of the ids an administrator can write (SourceIdRegex has none).
+        // The id names the source only: the composer knows these sources by how they were made
+        // (EffectiveLogSource.ModuleFolder), never by the shape of an id.
+        public static string ModuleSourceId(string module, string kind) => $"module:{module}/{kind}";
     }
 
 

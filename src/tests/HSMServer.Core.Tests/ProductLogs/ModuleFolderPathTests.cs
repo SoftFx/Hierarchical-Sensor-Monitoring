@@ -13,7 +13,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 {
     /// <summary>
     /// The module-folder path of product logs (#2118, part 2): the product's module table, the type's tree module -> kind ->
-    /// parsing, the folder sources composed from them (marked logFilesOnly), the parsing's VRL in the parse stage, the
+    /// parsing, the folder sources composed from them (marked logFilesOnly), each parsing as a program of its own in its kind's file, the
     /// checks the agents mirror and the state of a row.
     /// </summary>
     public sealed class ModuleFolderPathTests
@@ -43,8 +43,14 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var input = HostConfigurationComposerTests.Input(type);
 
-            return input with { Sources = [.. input.Sources, .. ProductLogsService.ModuleSources(product, type).Select(s => new EffectiveLogSource(s, false, false))] };
+            return input with { Sources = [.. input.Sources, .. ProductLogsService.ModuleSources(product, type)] };
         }
+
+        internal static JsonObject Transforms(HostComposition composition, string fileName) =>
+            HostConfigurationComposerTests.FileSpec(composition, fileName)["transforms"]!.AsObject();
+
+        internal static IReadOnlyList<string> MaskInputs(HostComposition composition) =>
+            [.. Transforms(composition, HostConfigurationComposer.PipelineFile)[$"{HostConfigurationComposer.IdPrefix}mask"]!["inputs"]!.AsArray().Select(n => (string)n)];
 
 
         // === The sources composed from the table and the tree ===
@@ -54,11 +60,13 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var sources = ProductLogsService.ModuleSources(ProductWith(("Api", "/var/log/billing/api"), ("Worker", "/var/log/billing/worker"), ("Other", "/var/log/other")), TypeWithTree()).ToList();
 
-            Assert.Equal(["module:Api/info", "module:Api/errors"], sources.Select(s => s.Id));
-            Assert.All(sources, s => Assert.Equal(("/var/log/billing/api", "Api", LogSourceKind.Folder), (s.Path, s.Module, s.Kind)));
-            Assert.Equal(["info", "errors"], sources.Select(s => s.LogKind));
-            Assert.Equal(["* Info.log"], sources[0].Include);
-            Assert.False(ProductLogsValidator.SourceIdRegex().IsMatch(sources[0].Id));
+            Assert.Equal(["module:Api/info", "module:Api/errors"], sources.Select(s => s.Source.Id));
+            Assert.All(sources, s => Assert.Equal(("/var/log/billing/api", "Api", LogSourceKind.Folder), (s.Source.Path, s.Source.Module, s.Source.Kind)));
+            Assert.Equal(["info", "errors"], sources.Select(s => s.Source.LogKind));
+            Assert.Equal(["* Info.log"], sources[0].Source.Include);
+            Assert.Equal(("Api", "info", "api-json"), (sources[0].ModuleFolder.Module, sources[0].ModuleFolder.Kind, sources[0].ModuleFolder.Parsing.Name));
+            Assert.Null(sources[1].ModuleFolder.Parsing);
+            Assert.False(ProductLogsValidator.SourceIdRegex().IsMatch(sources[0].Source.Id));
         }
 
         [Fact]
@@ -66,28 +74,55 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Empty(ProductLogsService.ModuleSources(ProductWith(), TypeWithTree()).Concat(ProductLogsService.ModuleSources(ProductWith(("Api", "/var/log/billing/api")), null)));
 
         [Fact]
-        public void ALinuxModuleFolder_IsComposedMarkedLogFilesOnly_WithTheModuleAndKindStamped()
+        public void ALinuxModuleFolder_IsMarkedLogFilesOnly_AndItsParsingIsAProgramOfItsOwnInItsFile()
         {
             var composition = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), ProductWith(("Api", "/var/log/billing/api"))));
 
             Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
             Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
 
-            var entry = composition.Sources.Single(s => s.SourceId == "module:Api/info");
-            Assert.True(entry.Included, entry.Skipped);
+            var info = composition.Sources.Single(s => s.SourceId == "module:Api/info");
+            var errors = composition.Sources.Single(s => s.SourceId == "module:Api/errors");
+            Assert.True(info.Included && info.ModuleFolder, info.Skipped);
 
-            var spec = HostConfigurationComposerTests.FileSpec(composition, entry.FileName);
-            var source = spec["sources"]![entry.ComponentId]!.AsObject();
+            var spec = HostConfigurationComposerTests.FileSpec(composition, info.FileName);
+            var source = spec["sources"]![info.ComponentId]!.AsObject();
 
             Assert.True((bool)source["logFilesOnly"]!);
             Assert.Equal(["/var/log/billing/api/* Info.log"], source["include"]!.AsArray().Select(n => (string)n));
 
-            var stamp = spec["transforms"]!.AsObject().Single().Value!["source"]!.ToString();
-            Assert.Contains("\"Api\"", stamp);
-            Assert.Contains("\"info\"", stamp);
+            // The stamp, the product's masking, the parsing and the restamp, in this file; the pipeline reads the restamp.
+            var key = info.ComponentId["src-".Length..];
+            var transforms = Transforms(composition, info.FileName);
+            Assert.Equal([$"p-{key}-mask", $"p-{key}-mask_failed", $"p-{key}-out", $"p-{key}-parse", $"stamp-{key}"], transforms.Select(t => t.Key).Order(StringComparer.Ordinal));
+            Assert.Equal([$"p-{key}-mask"], transforms[$"p-{key}-parse"]!["inputs"]!.AsArray().Select(n => (string)n));
+            Assert.Equal(ParsingVrl, (string)transforms[$"p-{key}-parse"]!["source"]);
+            // Vector's defaults: abort drops the line, a runtime error passes it on as it came in.
+            Assert.Null(transforms[$"p-{key}-parse"]!["dropOnAbort"]);
+            Assert.Null(transforms[$"p-{key}-parse"]!["dropOnError"]);
+            Assert.Equal([$"p-{key}-parse", $"p-{key}-mask_failed"], transforms[$"p-{key}-out"]!["inputs"]!.AsArray().Select(n => (string)n));
+            Assert.Equal((string)Transforms(composition, HostConfigurationComposer.PipelineFile)[$"{HostConfigurationComposer.IdPrefix}mask"]!["source"],
+                (string)transforms[$"p-{key}-mask"]!["source"]);
+
+            var restamp = (string)transforms[$"p-{key}-out"]!["source"];
+            Assert.Contains(".product = \"gateway-eu\"", restamp);
+            Assert.Contains(".module = \"Api\"", restamp);
+            Assert.Contains("%hsm_stamp = null", restamp);
+            Assert.Contains("%hsm_class = null", restamp);
+
+            Assert.Contains($"p-{key}-out", MaskInputs(composition));
+            Assert.DoesNotContain($"stamp-{key}", MaskInputs(composition));
+
+            // A kind without a parsing is a plain source: its stamp feeds the pipeline.
+            Assert.Single(Transforms(composition, errors.FileName));
+            Assert.Contains("stamp-" + errors.ComponentId["src-".Length..], MaskInputs(composition));
+
+            // The pipeline runs no parsing of the tree.
+            Assert.DoesNotContain("parsed_by", HostConfigurationComposerTests.FileSpec(composition, HostConfigurationComposer.PipelineFile).ToJsonString());
 
             // The product's other folder sources are rendered as before, without the mark.
             var other = composition.Sources.Single(s => s.SourceId == "srv-logs");
+            Assert.False(other.ModuleFolder);
             Assert.Null(HostConfigurationComposerTests.FileSpec(composition, other.FileName)["sources"]![other.ComponentId]!["logFilesOnly"]);
         }
 
@@ -105,44 +140,92 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             Assert.True((bool)source["logFilesOnly"]!);
             Assert.Equal(@"D:\Logs\Billing\Api", (string)source["root"]);
+            Assert.Contains($"p-{entry.ComponentId["src-".Length..]}-out", MaskInputs(windows));
 
             var linux = HostConfigurationComposerTests.Compose(input);
             Assert.NotNull(linux.Sources.Single(s => s.SourceId == "module:Api/info").Skipped);
         }
 
-        // A product without module rows composes exactly as before: the same files with the same versions.
+        // Codex review: a product of the type without module rows must not change with the type's tree.
         [Fact]
-        public void AProductWithoutModuleRows_ComposesAsBefore_EvenWhenItsTypeHasATree()
+        public void AProductWithoutModuleRows_ComposesByteForByteAsBefore_WhateverItsTypesTree()
         {
             var before = HostConfigurationComposerTests.Compose();
-            var after = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree() with { Parsings = [], Modules = [new LogTypeModule { Name = "Api", Kinds = [new LogTypeKind { Name = "info", Mask = "*.log" }] }] }, ProductWith()));
+            var after = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), ProductWith()));
+            var broken = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree("if true { .x = 1"), ProductWith()));
 
             Assert.Equal(before.Configuration.Files.Select(f => (f.Name, f.Version)), after.Configuration.Files.Select(f => (f.Name, f.Version)));
+            Assert.Equal(before.Configuration.Files.Select(f => f.Spec.ToJsonString()), after.Configuration.Files.Select(f => f.Spec.ToJsonString()));
+            Assert.Equal(before.Configuration.Files.Select(f => (f.Name, f.Version)), broken.Configuration.Files.Select(f => (f.Name, f.Version)));
+        }
+
+        // A parsing's change touches the files of the kinds that chose it, nothing else.
+        [Fact]
+        public void AParsingsChange_ChangesOnlyTheFilesOfItsKinds()
+        {
+            var product = ProductWith(("Api", "/var/log/billing/api"));
+            var before = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), product));
+            var after = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(".parsed_by = \"other\""), product));
+
+            var info = before.Sources.Single(s => s.SourceId == "module:Api/info").FileName;
+            var changed = before.Configuration.Files.Zip(after.Configuration.Files).Where(p => p.First.Version != p.Second.Version).Select(p => p.First.Name);
+
+            Assert.Equal([info], changed);
         }
 
 
-        // === The parsing's VRL in the parse stage ===
+        // === Provenance, not the shape of an id (Codex review) ===
 
         [Fact]
-        public void TheParseStage_RunsTheChosenParsing_OnItsModuleAndKindOnly_AndKeepsAKindItSets()
+        public void AnAdministratorsSourceWithAModuleLikeId_IsNotAModuleFolderSource()
         {
-            var stage = LogVrlGenerator.Parsing(new LogRuleSet([], [TypeWithTree()]), "in");
-            var source = string.Join("\n", stage.Components.Select(c => (string)c.Definition["source"]));
+            // module:manual is a valid id an administrator can write; module:Api/info is not, but a stored row may hold one.
+            var own = new List<LogSource>
+            {
+                new() { Id = "module:manual", Kind = LogSourceKind.Folder, Path = "/var/log/manual", Include = ["*.txt"], Module = "manual", LogKind = "main" },
+                new() { Id = "module:Api/info", Kind = LogSourceKind.Folder, Path = "/var/log/stored", Include = ["*.txt"], Module = "Api", LogKind = "info" },
+            };
+            var type = TypeWithTree();
+            var input = HostConfigurationComposerTests.Input(type, own);
+            var taken = input.Sources.Select(s => s.Source.Id).ToHashSet(StringComparer.Ordinal);
+            input = input with { Sources = [.. input.Sources, .. ProductLogsService.ModuleSources(ProductWith(("Api", "/var/log/billing/api")), type, taken)] };
 
-            Assert.Contains("== \"Api\" && (string(.kind) ?? \"\") == \"info\" {", source);
-            Assert.Contains(ParsingVrl.Split('\n')[0], source);
-            Assert.Contains("if is_string(.kind) { %hsm_stamp.kind = .kind }", source);
-            Assert.DoesNotContain("\"errors\"", source);
+            Assert.True(ProductLogsValidator.SourceIdRegex().IsMatch("module:manual"));
+            Assert.Single(input.Sources, s => s.Source.Id == "module:Api/info");
+
+            var composition = HostConfigurationComposerTests.Compose(input);
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+
+            foreach (var id in new[] { "module:manual", "module:Api/info" })
+            {
+                var entry = composition.Sources.Single(s => s.SourceId == id);
+                var spec = HostConfigurationComposerTests.FileSpec(composition, entry.FileName);
+
+                Assert.False(entry.ModuleFolder);
+                Assert.Null(spec["sources"]![entry.ComponentId]!["logFilesOnly"]);
+                Assert.Single(spec["transforms"]!.AsObject());
+            }
+
+            // The generated kind that kept its id reads; the stored one is not shown as the module's.
+            Assert.True(composition.Sources.Single(s => s.SourceId == "module:Api/errors").ModuleFolder);
         }
 
-        [Fact]
-        public void AParsingWithoutVrl_OrAKindWithoutAParsing_AddsNothing()
-        {
-            var type = TypeWithTree() with { ParsingRules = [], Parsings = [new LogParsing { Name = "api-json", Vrl = null }] };
 
-            Assert.Empty(LogVrlGenerator.ModuleParsings(type));
-            Assert.All(LogVrlGenerator.Parsing(new LogRuleSet([], [type]), "in").Components.Where(c => c.Id.EndsWith("_parse")),
-                c => Assert.Equal("", (string)c.Definition["source"]));
+        // === The program of a parsing ===
+
+        [Fact]
+        public void AParsingsProgram_MasksFirst_AndSetsWhoseLineItIsFromValuesItCannotReach()
+        {
+            var stage = LogVrlGenerator.ModuleParsing(new LogRuleSet([], [TypeWithTree()]), "stamp-x", "p-x-", "gateway-eu", "gateway", "Api", "info", ParsingVrl);
+
+            Assert.Equal(["p-x-mask", "p-x-mask_failed", "p-x-parse", "p-x-out"], stage.Components.Select(c => c.Id));
+            Assert.Equal(["stamp-x"], stage.Components[0].Definition["inputs"]!.AsArray().Select(n => (string)n));
+            Assert.Equal("p-x-out", stage.OutputId);
+
+            var restamp = (string)stage.Components[3].Definition["source"];
+            Assert.Contains(".product_type = \"gateway\"", restamp);
+            Assert.Contains(".host = get_hostname() ?? \"\"", restamp);
+            Assert.Contains("if !is_string(.kind) || .kind == \"\" { .kind = \"info\" }", restamp);
         }
 
 

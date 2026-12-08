@@ -1387,14 +1387,14 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.True(rows.Success, rows.Message);
 
             // No kind of the module yet: the row is kept and nothing is read.
-            Assert.DoesNotContain(service.GetProduct(product.Id).Value.EffectiveSources, s => LogSource.IsModuleSourceId(s.Source.Id));
+            Assert.DoesNotContain(service.GetProduct(product.Id).Value.EffectiveSources, s => s.ModuleFolder != null);
 
             var tree = service.SetTypeModules(type,
                 [new LogTypeModule { Name = "Api", Kinds = [new LogTypeKind { Name = "info", Mask = "*.log", Parsing = "api-json" }] }],
                 [new LogParsing { Name = "api-json", StartPattern = @"^\d", Vrl = ModuleFolderPathTests.ParsingVrl }], expectedRevision: 1, Admin);
             Assert.True(tree.Success, tree.Message);
 
-            var source = Assert.Single(service.GetProduct(product.Id).Value.EffectiveSources, s => LogSource.IsModuleSourceId(s.Source.Id));
+            var source = Assert.Single(service.GetProduct(product.Id).Value.EffectiveSources, s => s.ModuleFolder != null);
             Assert.Equal(("module:Api/info", "/var/log/billing/api", "Api", "info"), (source.Source.Id, source.Source.Path, source.Source.Module, source.Source.LogKind));
             Assert.False(source.FromProductType);
 
@@ -1421,6 +1421,12 @@ namespace HSMServer.Core.Tests.ProductLogs
             var txt = service.SetTypeModules(type, [new LogTypeModule { Name = "Api", Kinds = [new LogTypeKind { Name = "info", Mask = "*.txt" }] }], [], null, Admin);
             Assert.Equal(ProductLogsOutcome.Invalid, txt.Outcome);
             Assert.True(txt.Errors.ContainsKey("modules[0].kinds[0].mask"));
+
+            // A source an administrator writes can never take the shape of a generated id (the page, REST and MCP all
+            // write through these two).
+            var forged = new LogSource { Id = "module:Api/info", Kind = LogSourceKind.Folder, Path = "/var/log/billing/api", Include = ["*.txt"], Module = "Api", LogKind = "info" };
+            Assert.Equal(ProductLogsOutcome.Invalid, service.SetProductSources(product.Id, [forged], [], Admin).Outcome);
+            Assert.Equal(ProductLogsOutcome.Invalid, service.SetTypeSources(type, [forged], Admin).Outcome);
         }
 
 

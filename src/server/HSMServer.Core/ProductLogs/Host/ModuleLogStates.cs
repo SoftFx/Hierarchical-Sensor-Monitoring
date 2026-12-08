@@ -84,7 +84,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 foreach (var kind in kinds)
                 {
                     var sourceId = LogSource.ModuleSourceId(row.Module, kind.Name);
-                    var entry = composition?.Sources.FirstOrDefault(s => s.SourceId == sourceId);
+                    var entry = composition?.Sources.FirstOrDefault(s => s.ModuleFolder && s.SourceId == sourceId);
                     var reports = new List<ModuleKindHostState>();
 
                     if (composition is null || composition.Outcome != HostCompositionOutcome.Composed)

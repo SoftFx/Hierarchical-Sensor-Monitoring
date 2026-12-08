@@ -153,7 +153,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
             var vrl = new StringBuilder();
 
 
-            var typed = rules.Types.Where(t => t.ParsingRules.Count > 0 || ModuleParsings(t).Any()).ToList();
+            var typed = rules.Types.Where(t => t.ParsingRules.Count > 0).ToList();
 
             // A line whose masking failed carries a marker, not its text: there is nothing to parse.
             if (typed.Count > 0)
@@ -184,19 +184,6 @@ namespace HSMServer.Core.ProductLogs.Vrl
 
                     vrl.AppendLine($"{indent}}}");
                 }
-
-                // The module-folder path (#2118): the VRL of the parsing a module's kind chose, written by an administrator,
-                // runs on the lines of exactly that module and kind, as it was written (not indented, so a multi-line
-                // string in it stays as it is). A VRL that sets `kind` keeps its value: the snapshot the restamp below
-                // reads takes it; every other stamped field is set again from the snapshot.
-                foreach (var (module, kind, parsing) in ModuleParsings(type))
-                {
-                    vrl.AppendLine($"{indent}if {AppExpression} == {Str(module)} && {LogExpression} == {Str(kind)} {{");
-                    vrl.AppendLine(parsing.Vrl.Replace("\r\n", "\n").TrimEnd('\n'));
-                    // No `?? fallback` here: after a VRL that sets `.kind` to a text, Vector refuses an unneeded one (E651).
-                    vrl.AppendLine($"{indent}  if is_string(.kind) {{ {StampMetadata}.kind = .kind }}");
-                    vrl.AppendLine($"{indent}}}");
-                }
             });
 
             if (typed.Count > 0)
@@ -221,16 +208,42 @@ namespace HSMServer.Core.ProductLogs.Vrl
         }
 
         /// <summary>
-        /// The kinds of a type's tree (#2118) whose chosen parsing has VRL, with that parsing, in the tree's order: what the
-        /// parse stage runs for the module-folder path.
+        /// The program of one kind's parsing on the module-folder path (#2118), placed in the file of the kind's source
+        /// between its stamp and the shared pipeline, so that it compiles alone: a parsing Vector refuses refuses that one
+        /// file (that kind), and nothing it does reaches another kind's lines. In order:
+        /// 1. the masking of the product (<see cref="Masking"/>, the pipeline's own program with this file's ids): the
+        ///    parsing never sees a line unmasked;
+        /// 2. the parsing's VRL as the administrator wrote it, in a remap of its own; <c>abort</c> drops the line, a runtime
+        ///    error passes it on as it came in (unparsed); a line whose masking failed skips it;
+        /// 3. whose line it is, set again from values written here, which the VRL cannot reach: product, product type, the
+        ///    host's name, the module; <c>kind</c> keeps a non-empty text the VRL set (else the kind's name); the metadata
+        ///    the pipeline keeps its snapshot and storage class in is cleared, so nothing the VRL wrote there survives.
+        /// The pipeline then masks the line again (anything the VRL wrote into the message included) and runs the rest of
+        /// its stages as for every line.
         /// </summary>
-        public static IEnumerable<(string Module, string Kind, LogParsing Parsing)> ModuleParsings(LogProductType type)
+        public static VrlStage ModuleParsing(LogRuleSet rules, string inputId, string idPrefix, string productName, string productType, string module,
+            string kind, string parsingVrl)
         {
-            foreach (var module in type.Modules ?? [])
-                foreach (var kind in module.Kinds ?? [])
-                    if (kind.Parsing is not null && (type.Parsings ?? []).FirstOrDefault(p => p.Name == kind.Parsing) is { } parsing &&
-                        !string.IsNullOrWhiteSpace(parsing.Vrl))
-                        yield return (module.Name, kind.Name, parsing);
+            var masking = Masking(rules, [inputId], new LogVrlOptions { IdPrefix = idPrefix });
+
+            var parseId = idPrefix + "parse";
+            var outId = idPrefix + "out";
+
+            var stamp = new StringBuilder();
+            stamp.AppendLine($".product = {Str(productName)}");
+            stamp.AppendLine(productType is null ? "del(.product_type)" : $".product_type = {Str(productType)}");
+            stamp.AppendLine(".host = get_hostname() ?? \"\"");
+            stamp.AppendLine($".module = {Str(module)}");
+            stamp.AppendLine($"if !is_string(.kind) || .kind == \"\" {{ .kind = {Str(kind)} }}");
+            stamp.AppendLine($"{StampMetadata} = null");
+            stamp.AppendLine($"{ClassMetadata} = null");
+
+            return new VrlStage(
+            [
+                .. masking.Components,
+                Remap(parseId, [masking.Outputs[0]], parsingVrl.Replace("\r\n", "\n"), dropOnAbort: true),
+                Remap(outId, [parseId, masking.Outputs[1]], stamp.ToString(), dropOnAbort: false),
+            ], outId);
         }
 
         public static VrlStage ClassRoutes(LogRuleSet rules, string inputId, LogVrlOptions options = null) =>
