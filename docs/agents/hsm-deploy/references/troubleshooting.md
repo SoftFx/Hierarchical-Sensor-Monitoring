@@ -29,13 +29,16 @@ before Kestrel starts listening, and it keeps running even after compose gave up
 Recovery: wait, do not restart.
 
 ```bash
-ssh -p <port> <ssh> 'docker logs hsm-server --tail 20'   # watch for "Now listening"
+ssh -p <port> <ssh> 'grep -h "Now listening" <dir>/Logs/HSM-all-log.txt | tail -1'
 ssh -p <port> <ssh> 'docker inspect hsm-server --format "{{.State.Health.Status}}"'
 ```
 
-When logs show `Now listening` and health turns `healthy` (next probe can be up to
-5 min away), run `up -d` again with the machine's full `-f` file set (see the top
-of this file) — it then only creates Caddy.
+`docker logs hsm-server` is not where to watch: HSM clears the console providers and
+logs only to `Logs/` (nlog.config), so it stays empty in normal operation. `Now listening`
+appears in the mounted `<dir>/Logs/HSM-all-log.txt` as soon as Kestrel listens; health
+turns `healthy` on the next probe, which can be up to 5 min away. When the file shows
+`Now listening` and health is `healthy`, run `up -d` again with the machine's full `-f`
+file set (see the top of this file) — it then only creates Caddy.
 **Restarting `hsm-server` during the migration starts the migration over.** Re-running
 `up -d` while it is still migrating fails the same way; that is expected, not a new
 error.
