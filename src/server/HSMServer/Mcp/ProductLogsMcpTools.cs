@@ -62,6 +62,19 @@ namespace HSMServer.Mcp
             [Description("Only the entry of this tenant, 'AccountID:ProjectID'.")] string tenant = null) =>
             McpToolWriteErrors.Unwrap(_service.RemoveLogName(productId, name, tenant, User));
 
+        [McpServerTool(Name = "get_product_log_modules", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("The module table of a root product (#2118): each module with its log folder, who set it and its state (noKinds, notAllowed: a host refuses the folder because it is not under the host's readRoots, problem, notSent, waiting, read), and each kind of it with what each host reports." + Admin)]
+        public ProductModuleLogsDto GetProductLogModules([Description("Root product id.")] Guid productId) =>
+            McpToolErrors.Unwrap(_service.GetProductModules(productId, User));
+
+        [McpServerTool(Name = "set_product_log_modules", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Replaces the module table of a root product (#2118): rows of a module name and its log folder (an absolute Linux folder such as /var/log/billing/api or a Windows one such as D:\\Logs\\Billing\\Api). A module is read through the kinds its product type names for it (set_log_product_type_modules); the host reads the folder only when it is under the host's own readRoots. Pass expectedRevision (revision from get_product_logs) to refuse a change made over a newer one." + Admin)]
+        public ProductLogsDto SetProductLogModules(
+            [Description("Root product id.")] Guid productId,
+            [Description("The rows, replacing the current ones: module and folder.")] LogModuleFolderDto[] modules,
+            [Description("The revision the product's log model was read at (from get_product_logs).")] long? expectedRevision = null) =>
+            McpToolWriteErrors.Unwrap(_service.SetProductModules(productId, new SetProductLogModulesRequestDto { Modules = modules, ExpectedRevision = expectedRevision }, User));
+
         [McpServerTool(Name = "set_product_log_sources", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
         [Description("Replaces the log sources of a root product: folders (path, include and exclude masks, deleteUploaded), Windows Event Log channels, journal units, containers. Kinds: 'folder', 'windowsEventLog', 'journal', 'containers'. A source with id 'convention:root' or 'convention:containers' changes or switches off a conventional source. A Windows Event Log channel may be in one source only. Pass expectedRevision and expectedTypeRevision (revision and productTypeRevision from get_product_logs) to refuse a change made over a newer product or type." + Admin)]
         public ProductLogsDto SetProductLogSources(
@@ -219,6 +232,16 @@ namespace HSMServer.Mcp
             [Description("The revision the type was read at (from get_log_product_type).")] long? expectedRevision = null) =>
             McpToolWriteErrors.Unwrap(_service.SetProductTypeSources(name,
                 new SetLogProductTypeSourcesRequestDto { Sources = sources, ExpectedRevision = expectedRevision }, User));
+
+        [McpServerTool(Name = "set_log_product_type_modules", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Replaces the tree of a product type (#2118): modules, each with kinds (name: the value of the field kind; mask: a file mask under the module's folder that names .log or .csv files, such as '* Info.log' or 'Core\\*.log'; parsing: the name of one of the parsings, or null), and the parsings (name, startPattern, vrl). The VRL runs on the lines of the kinds that choose it, after the masking; product, product_type, host and module are set again after it, kind as it leaves it. It is checked against the agents' deny-list; whether it compiles is checked by each host, which keeps its last good configuration when it does not. Pass expectedRevision (from get_log_product_type) to refuse a change made over a newer type." + Admin)]
+        public LogProductTypeDto SetLogProductTypeModules(
+            [Description("Product type name.")] string name,
+            [Description("The modules with their kinds, replacing the current ones.")] LogTypeModuleDto[] modules = null,
+            [Description("The parsings the kinds choose by name.")] LogParsingDto[] parsings = null,
+            [Description("The revision the type was read at (from get_log_product_type).")] long? expectedRevision = null) =>
+            McpToolWriteErrors.Unwrap(_service.SetProductTypeModules(name,
+                new SetLogProductTypeModulesRequestDto { Modules = modules, Parsings = parsings, ExpectedRevision = expectedRevision }, User));
 
         [McpServerTool(Name = "set_log_product_type_rules", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
         [Description("Replaces the rules of a product type as a whole. Masking rules as in set_log_masking_rules. A parsing rule has module and kind globs (* and ?) and steps: 'parse' (parser 'regex' with named groups, 'json', 'logfmt', 'keyValue'), 'set' (field to value, or from source, or through a table), 'rename' (source to field), 'convert' (field to 'upper', 'lower', 'integer', 'float', 'boolean'), 'timestamp' (source parsed with format into the time), 'drop' (field one of values: the line is not kept). Class routes pick the storage class per module and kind; defaultClass for the rest. No rule may write product, product_type, host, module, kind, message or another reserved field. A refused set leaves the previous one in force; pass expectedRevision to refuse a change made over a newer set." + Admin)]

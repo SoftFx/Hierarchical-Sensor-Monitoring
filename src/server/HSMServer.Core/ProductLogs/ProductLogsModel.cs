@@ -146,6 +146,67 @@ namespace HSMServer.Core.ProductLogs
 
 
         public static bool IsConventionId(string id) => id == ConventionRootId || id == ConventionContainersId;
+
+
+        // The sources of the module-folder path (#2118): one per module and kind, composed from a product's module folder and
+        // its type's kind. The '/' keeps the id out of the ids an administrator can write (SourceIdRegex has none).
+        public const string ModuleSourcePrefix = "module:";
+
+        public static string ModuleSourceId(string module, string kind) => $"{ModuleSourcePrefix}{module}/{kind}";
+
+        public static bool IsModuleSourceId(string id) => id is not null && id.StartsWith(ModuleSourcePrefix, StringComparison.Ordinal);
+    }
+
+
+    /// <summary>
+    /// A row of a product's module table (#2118): where a module of the product keeps its logs. The same folder on every
+    /// host of the product (part 2; rows a collector reports per host are part 4). Entered by an administrator now;
+    /// <see cref="LogSourceOrigin.Collector"/> is kept for the rows a module will report.
+    /// </summary>
+    public sealed record LogModuleFolder
+    {
+        public string Module { get; init; }
+
+        public string Folder { get; init; }
+
+        public LogSourceOrigin Origin { get; init; }
+    }
+
+
+    /// <summary>
+    /// A parsing of a product type (#2118): a name, the pattern a record starts with (kept for multi-line records, part 3;
+    /// not rendered yet) and VRL, which runs where the generated parse stage is on the lines of the kinds that choose it.
+    /// </summary>
+    public sealed record LogParsing
+    {
+        public string Name { get; init; }
+
+        public string StartPattern { get; init; }
+
+        public string Vrl { get; init; }
+    }
+
+
+    /// <summary>
+    /// A kind of a module's logs (#2118): the files under the module's folder its mask picks (relative to the folder), the
+    /// value of the field <c>kind</c> of their lines, and the parsing it chose by name (null: none).
+    /// </summary>
+    public sealed record LogTypeKind
+    {
+        public string Name { get; init; }
+
+        public string Mask { get; init; }
+
+        public string Parsing { get; init; }
+    }
+
+
+    /// <summary>A module of a product type's tree (#2118): its kinds. A module with no kind is shown and not read.</summary>
+    public sealed record LogTypeModule
+    {
+        public string Name { get; init; }
+
+        public IReadOnlyList<LogTypeKind> Kinds { get; init; } = [];
     }
 
 
@@ -166,11 +227,14 @@ namespace HSMServer.Core.ProductLogs
 
         public IReadOnlyList<string> DisabledTypeSourceIds { get; init; } = [];
 
+        // The module table (#2118): module to log folder.
+        public IReadOnlyList<LogModuleFolder> ModuleFolders { get; init; } = [];
+
         public long Revision { get; init; }
 
 
-        /// <summary>Whether the product's logs are in use: it has a type, a name beyond its own, or a source.</summary>
-        public bool HasLogs => ProductType is not null || Names.Count > 0 || Sources.Count > 0;
+        /// <summary>Whether the product's logs are in use: it has a type, a name beyond its own, a source or a module folder.</summary>
+        public bool HasLogs => ProductType is not null || Names.Count > 0 || Sources.Count > 0 || ModuleFolders.Count > 0;
     }
 
 
@@ -298,6 +362,11 @@ namespace HSMServer.Core.ProductLogs
         public IReadOnlyList<LogClassRoute> ClassRoutes { get; init; } = [];
 
         public string DefaultClass { get; init; }
+
+        // The tree module -> kind -> parsing (#2118), and the parsings its kinds choose.
+        public IReadOnlyList<LogTypeModule> Modules { get; init; } = [];
+
+        public IReadOnlyList<LogParsing> Parsings { get; init; } = [];
 
         public long Revision { get; init; }
     }

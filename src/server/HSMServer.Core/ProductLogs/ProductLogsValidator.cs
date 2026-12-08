@@ -812,6 +812,188 @@ namespace HSMServer.Core.ProductLogs
             }
         }
 
+        // === The module-folder path (#2118) ===
+
+        public const int MaxModules = 100;
+        public const int MaxKindsPerModule = 50;
+        public const int MaxParsings = 100;
+        public const int MaxParsingNameLength = 64;
+
+        /// <summary>
+        /// A product's module table (#2118): each row a module name (as a collector names its module) and its log folder, an
+        /// absolute Linux or Windows folder as a folder source takes it. Rows an administrator enters only; a module once.
+        /// </summary>
+        public static IReadOnlyList<LogModuleFolder> NormalizeModuleFolders(IReadOnlyList<LogModuleFolder> rows, Errors errors, string prefix = "modules")
+        {
+            rows ??= [];
+
+            if (rows.Count > MaxModules)
+            {
+                errors.Add(prefix, $"At most {MaxModules} modules.");
+                return rows;
+            }
+
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            var result = new List<LogModuleFolder>(rows.Count);
+
+            for (var i = 0; i < rows.Count; i++)
+            {
+                var key = $"{prefix}[{i}]";
+                var row = rows[i];
+
+                if (row is null)
+                {
+                    errors.Add(key, "A module folder must not be null.");
+                    continue;
+                }
+
+                if (row.Origin != LogSourceOrigin.Administrator)
+                    errors.Add($"{key}.origin", "Module folders reported by a collector are not supported yet.");
+
+                CheckModuleName(row.Module, $"{key}.module", errors, required: true);
+
+                if (row.Module is not null && !names.Add(row.Module))
+                    errors.Add($"{key}.module", $"The module '{row.Module}' is listed twice.");
+
+                CheckPath(row.Folder, $"{key}.folder", errors);
+
+                result.Add(row with { Origin = LogSourceOrigin.Administrator });
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// The tree of a product type (#2118): modules with their kinds (a name, a file mask relative to the module's folder,
+        /// the parsing chosen by name) and the parsings (a name, the start of a record, VRL). A mask names files of the
+        /// extensions the agents read on this path (<see cref="Host.HostConfigurationSchema.CheckLogFileMask"/>) and is valid
+        /// on Linux and Windows hosts alike, since the module's folder decides the platform. The VRL is checked as the agents
+        /// check it (the deny-list, its size, no <c>SECRET[</c>); whether it compiles is checked by <c>vector validate</c> on
+        /// each host.
+        /// </summary>
+        public static void CheckTypeModules(IReadOnlyList<LogTypeModule> modules, IReadOnlyList<LogParsing> parsings, Errors errors)
+        {
+            modules ??= [];
+            parsings ??= [];
+
+            if (parsings.Count > MaxParsings)
+                errors.Add("parsings", $"At most {MaxParsings} parsings.");
+
+            var parsingNames = new HashSet<string>(StringComparer.Ordinal);
+
+            for (var i = 0; i < parsings.Count && i < MaxParsings; i++)
+            {
+                var key = $"parsings[{i}]";
+                var parsing = parsings[i];
+
+                if (parsing is null)
+                {
+                    errors.Add(key, "A parsing must not be null.");
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(parsing.Name) || parsing.Name.Length > MaxParsingNameLength || parsing.Name.Trim() != parsing.Name || HasControl(parsing.Name))
+                    errors.Add($"{key}.name", $"A name of 1 to {MaxParsingNameLength} characters, no surrounding spaces, no control characters.");
+                else if (!parsingNames.Add(parsing.Name))
+                    errors.Add($"{key}.name", $"The parsing '{parsing.Name}' is listed twice.");
+
+                CheckNoSecretReference([parsing.Name], $"{key}.name", errors);
+
+                if (parsing.StartPattern is not null && (parsing.StartPattern.Length is 0 or > MaxPatternLength || HasControl(parsing.StartPattern)))
+                    errors.Add($"{key}.startPattern", $"A pattern of 1 to {MaxPatternLength} characters, no control characters.");
+
+                CheckNoSecretReference([parsing.StartPattern], $"{key}.startPattern", errors);
+
+                if (!string.IsNullOrEmpty(parsing.Vrl) && Host.HostConfigurationSchema.CheckVrl("VRL", parsing.Vrl) is { } badVrl)
+                    errors.Add($"{key}.vrl", badVrl + ".");
+            }
+
+            if (modules.Count > MaxModules)
+            {
+                errors.Add("modules", $"At most {MaxModules} modules.");
+                return;
+            }
+
+            var moduleNames = new HashSet<string>(StringComparer.Ordinal);
+
+            for (var i = 0; i < modules.Count; i++)
+            {
+                var key = $"modules[{i}]";
+                var module = modules[i];
+
+                if (module is null)
+                {
+                    errors.Add(key, "A module must not be null.");
+                    continue;
+                }
+
+                CheckModuleName(module.Name, $"{key}.name", errors, required: true);
+
+                if (module.Name is not null && !moduleNames.Add(module.Name))
+                    errors.Add($"{key}.name", $"The module '{module.Name}' is listed twice.");
+
+                var kinds = module.Kinds ?? [];
+
+                if (kinds.Count > MaxKindsPerModule)
+                {
+                    errors.Add($"{key}.kinds", $"At most {MaxKindsPerModule} kinds of a module.");
+                    continue;
+                }
+
+                var kindNames = new HashSet<string>(StringComparer.Ordinal);
+
+                for (var j = 0; j < kinds.Count; j++)
+                {
+                    var kindKey = $"{key}.kinds[{j}]";
+                    var kind = kinds[j];
+
+                    if (kind is null)
+                    {
+                        errors.Add(kindKey, "A kind must not be null.");
+                        continue;
+                    }
+
+                    CheckModuleName(kind.Name, $"{kindKey}.name", errors, required: true);
+
+                    if (kind.Name is not null && !kindNames.Add(kind.Name))
+                        errors.Add($"{kindKey}.name", $"The kind '{kind.Name}' is listed twice in the module.");
+
+                    CheckKindMask(kind.Mask, $"{kindKey}.mask", errors);
+
+                    if (kind.Parsing is not null && !parsingNames.Contains(kind.Parsing))
+                        errors.Add($"{kindKey}.parsing", $"There is no parsing '{kind.Parsing}' in the type.");
+                }
+            }
+        }
+
+        // A kind's mask: relative to the module's folder, valid on Linux and Windows, naming log files only.
+        private static void CheckKindMask(string mask, string key, Errors errors)
+        {
+            if (string.IsNullOrEmpty(mask))
+            {
+                errors.Add(key, "A file mask is required (* Info.log, Core\\*.log).");
+                return;
+            }
+
+            var linux = new Errors();
+
+            CheckMasks([mask], key, linux, windows: false);
+
+            if (linux.Any)
+            {
+                foreach (var (errorKey, messages) in linux.ToDictionary())
+                    foreach (var message in messages)
+                        errors.Add(errorKey, message);
+
+                return;
+            }
+
+            if (Host.WindowsPaths.CheckMask(mask) is { } windows)
+                errors.Add(key, $"The mask on Windows: {windows}.");
+            else if (Host.HostConfigurationSchema.CheckLogFileMask(mask) is { } notLog)
+                errors.Add(key, char.ToUpperInvariant(notLog[0]) + notLog[1..] + ".");
+        }
+
         private static void CheckRuleId(string id, string key, HashSet<string> ids, Errors errors)
         {
             if (id is null)

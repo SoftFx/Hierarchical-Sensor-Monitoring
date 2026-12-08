@@ -1,3 +1,4 @@
+using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Core.ProductLogs.Vrl;
 using System;
@@ -176,6 +177,56 @@ namespace HSMServer.Core.Tests.ProductLogs
                 File.WriteAllText(Path.Combine(folder, "vector.json"), whole.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
                 return "test /w/vector.json";
             }, configuration);
+        }
+
+
+        // The module-folder path (#2118): a product's module folder read through its type's kind, whose parsing is raw VRL.
+        // Vector accepts the whole set; a line of the kind arrives with the module and kind stamped and the field the VRL
+        // parsed, and a kind the VRL sets wins. What the agents refuse is refused before it is sent: a denied VRL function
+        // (on save) and a file of another extension (the helper's check). A folder outside readRoots is the agent's own
+        // refusal (schema.rs a_module_folder_source_reads_log_files_only): the server cannot know the host's list.
+        [VectorFact]
+        public void AModuleFolderWithRawVrl_ValidatesInVector_AndItsLinesCarryModuleKindAndTheParsedField()
+        {
+            var product = ModuleFolderPathTests.ProductWith(("Api", "/var/log/billing/api"));
+            var composition = HostConfigurationComposerTests.Compose(ModuleFolderPathTests.InputWith(ModuleFolderPathTests.TypeWithTree(), product));
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+
+            Validate(composition.Configuration);
+
+            var entry = composition.Sources.Single(s => s.SourceId == "module:Api/info");
+            var stamp = "stamp-" + entry.ComponentId["src-".Length..];
+            const string file = "/var/log/billing/api/2026-12-08 Info.log";
+
+            var whole = Whole(composition.Configuration);
+            whole["tests"] = new JsonArray(
+                Test("a line of the kind is parsed by its VRL", stamp,
+                    new JsonObject { ["message"] = "{\"user\": \"u1\", \"product\": \"forged\"}", ["file"] = file },
+                    $"{HostConfigurationComposer.RouterId}.short",
+                    ".module == \"Api\"", ".kind == \"info\"", ".user == \"u1\"", ".parsed_by == \"api-json\"", ".product == \"gateway-eu\""),
+                Test("a kind the VRL sets wins", stamp,
+                    new JsonObject { ["message"] = "{\"kind\": \"audit\"}", ["file"] = file },
+                    $"{HostConfigurationComposer.RouterId}.short", ".module == \"Api\"", ".kind == \"audit\"", ".parsed_by == \"api-json\""),
+                Test("a line the VRL cannot parse arrives unparsed", stamp,
+                    new JsonObject { ["message"] = "plain text", ["file"] = file },
+                    $"{HostConfigurationComposer.RouterId}.short", ".module == \"Api\"", ".kind == \"info\"", ".message == \"plain text\"", "!exists(.parsed_by)"));
+
+            Run(folder =>
+            {
+                File.WriteAllText(Path.Combine(folder, "vector.json"), whole.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                return "test /w/vector.json";
+            }, composition.Configuration);
+
+            // Refused before Vector sees it.
+            var denied = new ProductLogsValidator.Errors();
+            ProductLogsValidator.CheckTypeModules([], [new LogParsing { Name = "p", Vrl = ".a = get_env_var!(\"HOME\")" }], denied);
+            Assert.Contains("get_env_var", string.Join(" ", denied.ToDictionary()["parsings[0].vrl"]));
+
+            var spec = HostConfigurationComposerTests.FileSpec(composition, entry.FileName).DeepClone().AsObject();
+            spec["sources"]![entry.ComponentId]!["include"] = new JsonArray("/var/log/billing/api/*.txt");
+            Assert.Contains("only files ending with .log or .csv", HostConfigurationSchema.CheckSpec(spec));
         }
 
 

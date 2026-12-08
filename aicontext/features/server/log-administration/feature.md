@@ -17,6 +17,10 @@ Step 8.2 added the saved queries of a product type (`GET`/`PUT /api/v1/logProduc
 
 Step 8.3 added the page itself: one page with six tabs (Products, Names, Product types, Store, Hosts, Deletion). Step 8.4 made the Product types tab work, step 8.6 the Store and Hosts tabs and step 8.7 the Deletion tab.
 
+### The simple tabs: Logs of a product, Logs of a type (#2118)
+
+Two tabs placed first, before Products (the default tab stays Products): `?tab=modules` and `?tab=kinds`, driven by `module-logs.ts` over the page actions `ProductModules` (GET), `SetProductModules` and `SetProductTypeModules` (POST, antiforgery), which call the same administration service as the REST routes. **Logs of a product**: a product picker and its module table, Module | Log folder | Set by | State, with "+ Add module folder", Remove and Save (the whole table with the revision it was read at; 422 field keys `modules[i].module` / `.folder` mark the row's field). **Logs of a type**: a type picker, the tree module -> kind (+ Module, + Kind, Remove), and the kind editor: name, mask, the parsing picker with "used by N kinds", "New parsing" (a copy for this kind alone), the parsing's name, start pattern and VRL (editing them changes the parsing for every kind that chooses it), and Save (the whole tree; parsings no kind chooses are dropped). A "State of" picker reads one product of the type and shows each module's state and the hosts reading each kind. Reopening a tab keeps an unsaved draft. The model and states: `aicontext/features/server/product-logs/feature.md` → *The module-folder path*.
+
 ### The Products tab
 
 - **The picker** lists every root product with its folder, its product type, whether its logs are in use (a type, a name beyond its own, or a source) and whether its stored row cannot be read. It reads `ProductLogsAdministrationService.GetProducts`, a page-only read (no REST route or MCP tool yet). A filter narrows it by any of these words.

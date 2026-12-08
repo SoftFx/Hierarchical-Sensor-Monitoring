@@ -316,6 +316,7 @@ namespace HSMServer.Core.ProductLogs.Host
                         ["retentionSecs"] = (long)Math.Ceiling(keep.TotalSeconds),
                         ["deleteOutsideRoot"] = source.DeleteUploaded,
                     };
+                    MarkModuleFolder(definition, source);
                     break;
 
                 case LogSourceKind.Journal:
@@ -388,6 +389,7 @@ namespace HSMServer.Core.ProductLogs.Host
                         ["retentionSecs"] = (long)Math.Ceiling(keep.TotalSeconds),
                         ["deleteOutsideRoot"] = source.DeleteUploaded,
                     };
+                    MarkModuleFolder(definition, source);
                     break;
 
                 case LogSourceKind.WindowsEventLog:
@@ -414,6 +416,14 @@ namespace HSMServer.Core.ProductLogs.Host
             }
 
             return WithStamp(input, source, componentId, stampId, definition, HostPlatform.Windows);
+        }
+
+        // A source of a module's folder (#2118) is marked for the agent, which then reads only its built-in log file
+        // extensions from it; every other folder source is rendered as before, without the field.
+        private static void MarkModuleFolder(JsonObject definition, LogSource source)
+        {
+            if (LogSource.IsModuleSourceId(source.Id))
+                definition["logFilesOnly"] = true;
         }
 
         // The source and the remap that stamps its lines, as one file's spec.

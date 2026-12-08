@@ -153,7 +153,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
             var vrl = new StringBuilder();
 
 
-            var typed = rules.Types.Where(t => t.ParsingRules.Count > 0).ToList();
+            var typed = rules.Types.Where(t => t.ParsingRules.Count > 0 || ModuleParsings(t).Any()).ToList();
 
             // A line whose masking failed carries a marker, not its text: there is nothing to parse.
             if (typed.Count > 0)
@@ -184,6 +184,19 @@ namespace HSMServer.Core.ProductLogs.Vrl
 
                     vrl.AppendLine($"{indent}}}");
                 }
+
+                // The module-folder path (#2118): the VRL of the parsing a module's kind chose, written by an administrator,
+                // runs on the lines of exactly that module and kind, as it was written (not indented, so a multi-line
+                // string in it stays as it is). A VRL that sets `kind` keeps its value: the snapshot the restamp below
+                // reads takes it; every other stamped field is set again from the snapshot.
+                foreach (var (module, kind, parsing) in ModuleParsings(type))
+                {
+                    vrl.AppendLine($"{indent}if {AppExpression} == {Str(module)} && {LogExpression} == {Str(kind)} {{");
+                    vrl.AppendLine(parsing.Vrl.Replace("\r\n", "\n").TrimEnd('\n'));
+                    // No `?? fallback` here: after a VRL that sets `.kind` to a text, Vector refuses an unneeded one (E651).
+                    vrl.AppendLine($"{indent}  if is_string(.kind) {{ {StampMetadata}.kind = .kind }}");
+                    vrl.AppendLine($"{indent}}}");
+                }
             });
 
             if (typed.Count > 0)
@@ -205,6 +218,19 @@ namespace HSMServer.Core.ProductLogs.Vrl
                 Remap(parseId, inputIds, vrl.ToString(), dropOnAbort: true),
                 Remap(restampId, [parseId], restamp.ToString(), dropOnAbort: false),
             ], restampId);
+        }
+
+        /// <summary>
+        /// The kinds of a type's tree (#2118) whose chosen parsing has VRL, with that parsing, in the tree's order: what the
+        /// parse stage runs for the module-folder path.
+        /// </summary>
+        public static IEnumerable<(string Module, string Kind, LogParsing Parsing)> ModuleParsings(LogProductType type)
+        {
+            foreach (var module in type.Modules ?? [])
+                foreach (var kind in module.Kinds ?? [])
+                    if (kind.Parsing is not null && (type.Parsings ?? []).FirstOrDefault(p => p.Name == kind.Parsing) is { } parsing &&
+                        !string.IsNullOrWhiteSpace(parsing.Vrl))
+                        yield return (module.Name, kind.Name, parsing);
         }
 
         public static VrlStage ClassRoutes(LogRuleSet rules, string inputId, LogVrlOptions options = null) =>

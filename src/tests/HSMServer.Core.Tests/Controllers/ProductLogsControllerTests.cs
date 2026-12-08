@@ -687,6 +687,9 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.ProductTypeSensors), false, c => c.ProductTypeSensors(type)),
             new(nameof(ProductLogsController.ProductTypeQueries), false, c => c.ProductTypeQueries(type)),
             new(nameof(ProductLogsController.ProductQueryLinks), false, c => c.ProductQueryLinks(product)),
+            new(nameof(ProductLogsController.ProductModules), false, c => c.ProductModules(product)),
+            new(nameof(ProductLogsController.SetProductModules), true, c => c.SetProductModules(product, new SetProductLogModulesRequestDto { Modules = [] })),
+            new(nameof(ProductLogsController.SetProductTypeModules), true, c => c.SetProductTypeModules(type, new SetLogProductTypeModulesRequestDto { Modules = [], Parsings = [] })),
             new(nameof(ProductLogsController.HostRules), false, c => c.HostRules(product)),
             new(nameof(ProductLogsController.Deletions), false, c => c.Deletions(CancellationToken.None).GetAwaiter().GetResult()),
 

@@ -132,6 +132,11 @@ namespace HSMServer.Core.Tests.Mcp
             "set_product_log_type",
             "update_log_product_type",
 
+            // The module-folder path (#2118).
+            "get_product_log_modules",
+            "set_log_product_type_modules",
+            "set_product_log_modules",
+
             // The log catalog (#2042).
             "get_log_catalog",
 
@@ -823,7 +828,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(82, tools.Count);
+                Assert.Equal(85, tools.Count);
 
                 foreach (var tool in tools)
                 {

@@ -28,8 +28,12 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public IReadOnlyList<string> DisabledTypeSourceIds { get; init; }
 
-        // What the product's hosts read: its own sources, its type's (unless switched off) and the conventional ones.
+        // What the product's hosts read: its own sources, its type's (unless switched off), the conventional ones and one
+        // per module folder and kind (#2118).
         public IReadOnlyList<EffectiveLogSourceDto> EffectiveSources { get; init; }
+
+        // The module table (#2118): module to log folder.
+        public IReadOnlyList<LogModuleFolderDto> ModuleFolders { get; init; }
 
         public long Revision { get; init; }
 
@@ -196,9 +200,147 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public string DefaultClass { get; init; }
 
+        // The tree module -> kind -> parsing (#2118) and its parsings.
+        public IReadOnlyList<LogTypeModuleDto> Modules { get; init; }
+
+        public IReadOnlyList<LogParsingDto> Parsings { get; init; }
+
         public long Revision { get; init; }
 
         public IReadOnlyList<Guid> ProductIds { get; init; }
+    }
+
+
+    /// <summary>A module of a product type's tree (#2118) with its kinds.</summary>
+    public sealed record LogTypeModuleDto
+    {
+        public string Name { get; init; }
+
+        public IReadOnlyList<LogTypeKindDto> Kinds { get; init; }
+    }
+
+
+    /// <summary>A kind of a module's logs: its name (the field kind), a file mask under the module's folder, its parsing.</summary>
+    public sealed record LogTypeKindDto
+    {
+        public string Name { get; init; }
+
+        public string Mask { get; init; }
+
+        // The name of a parsing of the type; null: the lines are kept as text.
+        public string Parsing { get; init; }
+    }
+
+
+    /// <summary>A parsing of a product type (#2118): name, the start of a record (kept for part 3), VRL.</summary>
+    public sealed record LogParsingDto
+    {
+        public string Name { get; init; }
+
+        public string StartPattern { get; init; }
+
+        public string Vrl { get; init; }
+    }
+
+
+    /// <summary>The tree of a product type, replaced as a whole (#2118).</summary>
+    public sealed record SetLogProductTypeModulesRequestDto
+    {
+        public IReadOnlyList<LogTypeModuleDto> Modules { get; init; }
+
+        public IReadOnlyList<LogParsingDto> Parsings { get; init; }
+
+        // The revision of the type the change was made against; a newer stored one answers 409. Null: no check.
+        public long? ExpectedRevision { get; init; }
+    }
+
+
+    /// <summary>A row of a product's module table (#2118).</summary>
+    public sealed record LogModuleFolderDto
+    {
+        public string Module { get; init; }
+
+        public string Folder { get; init; }
+
+        // "administrator" (entered on the product); "collector" is kept for the rows a module will report.
+        public string Origin { get; init; }
+    }
+
+
+    /// <summary>The module table of a product, replaced as a whole (#2118).</summary>
+    public sealed record SetProductLogModulesRequestDto
+    {
+        public IReadOnlyList<LogModuleFolderDto> Modules { get; init; }
+
+        // The revision of the product's log model (ProductLogsDto.Revision); a newer stored one answers 409. Null: no check.
+        public long? ExpectedRevision { get; init; }
+    }
+
+
+    /// <summary>
+    /// The product's logs page (#2118): each module of its table with its folder, who set it, its state, and each kind of
+    /// it the product's type has, with what its hosts report.
+    /// </summary>
+    public sealed record ProductModuleLogsDto
+    {
+        public Guid ProductId { get; init; }
+
+        public string ProductName { get; init; }
+
+        public string ProductType { get; init; }
+
+        public long Revision { get; init; }
+
+        public IReadOnlyList<ProductModuleLogDto> Modules { get; init; }
+    }
+
+
+    public sealed record ProductModuleLogDto
+    {
+        public string Module { get; init; }
+
+        public string Folder { get; init; }
+
+        // "administrator": entered on the product.
+        public string Origin { get; init; }
+
+        // noKinds (the type names no kind of the module: not read), notAllowed (a host refuses its folder: not under the
+        // host's readRoots), refused (a host refuses it for another reason, or the server skipped it), read (every host that
+        // reports it reads it), waiting (no host reports it yet).
+        public string State { get; init; }
+
+        // The host's or the server's text for a state other than read.
+        public string Detail { get; init; }
+
+        public IReadOnlyList<ProductModuleKindDto> Kinds { get; init; }
+    }
+
+
+    public sealed record ProductModuleKindDto
+    {
+        public string Kind { get; init; }
+
+        public string SourceId { get; init; }
+
+        // The component id the hosts report it by (src-<key>); null while no configuration is composed.
+        public string ComponentId { get; init; }
+
+        // Why the server left it out of a platform's configuration; null when it is in.
+        public string Skipped { get; init; }
+
+        // What each host reports for it.
+        public IReadOnlyList<ProductModuleKindHostDto> Hosts { get; init; }
+    }
+
+
+    public sealed record ProductModuleKindHostDto
+    {
+        public string Host { get; init; }
+
+        // The host's state of the source (ok, not applied, error, ...).
+        public string State { get; init; }
+
+        public string Detail { get; init; }
     }
 
 

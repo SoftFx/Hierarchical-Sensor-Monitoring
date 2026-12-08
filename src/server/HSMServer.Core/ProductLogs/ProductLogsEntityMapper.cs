@@ -17,6 +17,7 @@ namespace HSMServer.Core.ProductLogs
             Names = [.. model.Names.Select(ToEntity)],
             Sources = [.. model.Sources.Select(ToEntity)],
             DisabledTypeSourceIds = [.. model.DisabledTypeSourceIds],
+            ModuleFolders = model.ModuleFolders.Count == 0 ? null : [.. model.ModuleFolders.Select(f => new LogModuleFolderEntity { Module = f.Module, Folder = f.Folder, Origin = (byte)f.Origin })],
             Revision = model.Revision,
         };
 
@@ -29,6 +30,8 @@ namespace HSMServer.Core.ProductLogs
             Names = [.. (entity.Names ?? []).Where(n => !string.IsNullOrEmpty(n?.Name)).Select(FromEntity)],
             Sources = [.. (entity.Sources ?? []).Where(s => s is not null).Select(FromEntity)],
             DisabledTypeSourceIds = [.. entity.DisabledTypeSourceIds ?? []],
+            ModuleFolders = [.. (entity.ModuleFolders ?? []).Where(f => f is not null)
+                .Select(f => new LogModuleFolder { Module = f.Module, Folder = f.Folder, Origin = (LogSourceOrigin)f.Origin })],
             Revision = entity.Revision,
         };
 
@@ -41,6 +44,12 @@ namespace HSMServer.Core.ProductLogs
             MaskingRules = [.. type.MaskingRules.Select(ToEntity)],
             ClassRoutes = [.. type.ClassRoutes.Select(r => new LogClassRouteEntity { Module = r.Module, Kind = r.Kind, Class = r.Class })],
             DefaultClass = type.DefaultClass,
+            Modules = type.Modules.Count == 0 ? null : [.. type.Modules.Select(m => new LogTypeModuleEntity
+            {
+                Name = m.Name,
+                Kinds = [.. m.Kinds.Select(k => new LogTypeKindEntity { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
+            })],
+            Parsings = type.Parsings.Count == 0 ? null : [.. type.Parsings.Select(p => new LogParsingEntity { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
             Revision = type.Revision,
         };
 
@@ -53,6 +62,12 @@ namespace HSMServer.Core.ProductLogs
             MaskingRules = [.. (entity.MaskingRules ?? []).Where(r => r is not null).Select(FromEntity)],
             ClassRoutes = [.. (entity.ClassRoutes ?? []).Where(r => r is not null).Select(r => new LogClassRoute(r.Module, r.Kind, r.Class))],
             DefaultClass = entity.DefaultClass,
+            Modules = [.. (entity.Modules ?? []).Where(m => m is not null).Select(m => new LogTypeModule
+            {
+                Name = m.Name,
+                Kinds = [.. (m.Kinds ?? []).Where(k => k is not null).Select(k => new LogTypeKind { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
+            })],
+            Parsings = [.. (entity.Parsings ?? []).Where(p => p is not null).Select(p => new LogParsing { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
             Revision = entity.Revision,
         };
 

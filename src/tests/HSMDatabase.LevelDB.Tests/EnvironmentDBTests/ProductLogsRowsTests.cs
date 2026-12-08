@@ -88,6 +88,37 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
         }
 
         [Fact]
+        public void TheModuleTableAndTheTypeTree_ReadBackAsWritten_AndARowWithoutThemReadsNull()
+        {
+            // #2118: fields added to the existing rows.
+            var productId = Guid.NewGuid();
+
+            _worker.PutProductLogs(new ProductLogsEntity
+            {
+                ProductId = productId,
+                ModuleFolders = [new LogModuleFolderEntity { Module = "Api", Folder = @"D:\Logs\Billing\Api" }],
+            });
+            _worker.PutLogProductType(new LogProductTypeEntity
+            {
+                Name = "billing",
+                Modules = [new LogTypeModuleEntity { Name = "Api", Kinds = [new LogTypeKindEntity { Name = "info", Mask = "* Info.log", Parsing = "p" }] }],
+                Parsings = [new LogParsingEntity { Name = "p", StartPattern = @"^\d", Vrl = ".a = 1" }],
+            });
+
+            Assert.Equal(@"D:\Logs\Billing\Api", Assert.Single(Assert.Single(_worker.ReadAllProductLogs().Rows).ModuleFolders).Folder);
+
+            var type = Assert.Single(_worker.ReadAllLogProductTypes().Rows);
+            Assert.Equal(("info", "* Info.log", "p"), (type.Modules[0].Kinds[0].Name, type.Modules[0].Kinds[0].Mask, type.Modules[0].Kinds[0].Parsing));
+            Assert.Equal((@"^\d", ".a = 1"), (type.Parsings[0].StartPattern, type.Parsings[0].Vrl));
+
+            // A row an older server wrote has none.
+            _adapter.Put(Encoding.UTF8.GetBytes("LogProductType_older"), Encoding.UTF8.GetBytes("""{"Name":"older"}"""));
+            var older = _worker.ReadAllLogProductTypes().Rows.Single(t => t.Name == "older");
+            Assert.Null(older.Modules);
+            Assert.Null(older.Parsings);
+        }
+
+        [Fact]
         public void ARowWrittenBeforeTheRename_ReadsItsApplicationAndLog_AsModuleAndKind()
         {
             // #2118 renamed the fields to module and kind; the rows keep the first names, so a row of an older server reads.

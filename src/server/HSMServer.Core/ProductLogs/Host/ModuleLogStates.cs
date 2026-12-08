@@ -1,0 +1,124 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace HSMServer.Core.ProductLogs.Host
+{
+    /// <summary>The state of a row of a product's module table (#2118), worst first.</summary>
+    public enum ModuleLogState : byte
+    {
+        // The product's type names no kind of the module: nothing of it is read.
+        NoKinds = 0,
+
+        // A host refuses its folder: the folder is not under the host's readRoots (allowed on the host by hand).
+        NotAllowed = 1,
+
+        // A host refuses a kind of it for another reason (a mask, a denied VRL function, an older agent), or reports that
+        // Vector does not read it.
+        Problem = 2,
+
+        // The server sends it to no host: the store is off, the configuration is refused, or the kind was left out.
+        NotSent = 3,
+
+        // Sent, and no host reports it yet.
+        Waiting = 4,
+
+        // Every host that reports it reads it.
+        Read = 5,
+    }
+
+
+    public sealed record ModuleKindHostState(string Host, string State, string Detail);
+
+
+    public sealed record ModuleKindState(string Kind, string SourceId, string ComponentId, string Skipped, IReadOnlyList<ModuleKindHostState> Hosts);
+
+
+    public sealed record ModuleFolderState(LogModuleFolder Row, ModuleLogState State, string Detail, IReadOnlyList<ModuleKindState> Kinds);
+
+
+    /// <summary>
+    /// What the product's logs page shows per module (#2118), from what exists already: the type's kinds of the module, the
+    /// sources the server composed for the platform of the module's folder (a drive-letter or <c>\\</c> folder is read by
+    /// Windows agents, any other by Linux agents) and the state each host reports per source (<c>Product logs/Sources/&lt;id&gt;</c>).
+    /// A pure function.
+    /// </summary>
+    public static class ModuleLogStates
+    {
+        // The text the agents' refusal of a folder outside the host's list holds (policy.rs: "'<folder>' is not under readRoots of <file>").
+        private const string ReadRootsRefusal = "readRoots";
+
+        // The state a host reports for a source it reads.
+        private const string HostOk = "ok";
+
+
+        public static IReadOnlyList<ModuleFolderState> Of(ProductLogs model, LogProductType type, HostLogStates hosts)
+        {
+            var result = new List<ModuleFolderState>();
+
+            foreach (var row in model?.ModuleFolders ?? [])
+            {
+                var kinds = type?.Modules.FirstOrDefault(m => m.Name == row.Module)?.Kinds ?? [];
+
+                if (kinds.Count == 0)
+                {
+                    result.Add(new ModuleFolderState(row, ModuleLogState.NoKinds, "The product type names no kind of this module: it is not read.", []));
+                    continue;
+                }
+
+                var platform = WindowsPaths.LooksLikeWindows(row.Folder) ? HostPlatform.Windows : HostPlatform.Linux;
+                var composition = hosts?.Compositions.GetValueOrDefault(platform);
+                var states = new List<ModuleKindState>();
+                var worst = ModuleLogState.Read;
+                string detail = null;
+
+                void Note(ModuleLogState state, string text)
+                {
+                    if (state < worst)
+                    {
+                        worst = state;
+                        detail = text;
+                    }
+                }
+
+                foreach (var kind in kinds)
+                {
+                    var sourceId = LogSource.ModuleSourceId(row.Module, kind.Name);
+                    var entry = composition?.Sources.FirstOrDefault(s => s.SourceId == sourceId);
+                    var reports = new List<ModuleKindHostState>();
+
+                    if (composition is null || composition.Outcome != HostCompositionOutcome.Composed)
+                        Note(ModuleLogState.NotSent, composition?.Reason ?? "No host configuration is composed.");
+                    else if (entry is null)
+                        Note(ModuleLogState.NotSent, $"{kind.Name}: not in the host configuration.");
+                    else if (entry.Skipped is not null)
+                        Note(ModuleLogState.NotSent, $"{kind.Name}: {entry.Skipped}");
+
+                    if (entry?.ComponentId is { } component)
+                        foreach (var host in hosts.Hosts)
+                            foreach (var source in host.Sources.Where(s => s.ComponentId == component))
+                            {
+                                reports.Add(new ModuleKindHostState(host.Host, source.State, source.Detail));
+
+                                if (string.Equals(source.State, HostOk, StringComparison.Ordinal))
+                                    continue;
+
+                                var where = string.IsNullOrEmpty(host.Host) ? "" : $"{host.Host}: ";
+
+                                Note(source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true ? ModuleLogState.NotAllowed : ModuleLogState.Problem,
+                                    $"{where}{kind.Name}: {source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}");
+                            }
+
+                    if (entry is { Included: true } && reports.Count == 0)
+                        Note(ModuleLogState.Waiting, $"{kind.Name}: no host reports it yet.");
+
+                    states.Add(new ModuleKindState(kind.Name, sourceId, entry?.ComponentId, entry?.Skipped, reports));
+                }
+
+                result.Add(new ModuleFolderState(row, worst, detail, states));
+            }
+
+            return result;
+        }
+    }
+}

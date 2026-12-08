@@ -387,6 +387,54 @@ namespace HSMServer.Core.ProductLogs
         }
 
 
+        /// <summary>
+        /// Replaces the product's module table (#2118): module to log folder, rows an administrator enters. Pass
+        /// expectedRevision (of the product's log model) to refuse a change made over a newer one. Each row is read through
+        /// the kinds its module has in the product's type (one folder source per kind); a module without kinds is not read.
+        /// </summary>
+        public ProductLogsResult<ProductLogsView> SetModuleFolders(Guid productId, IReadOnlyList<LogModuleFolder> rows, InitiatorInfo initiator,
+            long? expectedRevision = null)
+        {
+            var errors = new ProductLogsValidator.Errors();
+            var normalized = ProductLogsValidator.NormalizeModuleFolders(rows, errors);
+
+            if (errors.Any)
+                return ProductLogsResult<ProductLogsView>.Invalid(errors.ToDictionary());
+
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<ProductLogsView>.NotFound();
+
+                if (_unreadableRows.Contains(ProductRowKey(product.Id)))
+                    return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(ProductRowKey(product.Id)));
+
+                var current = ModelOf(product);
+
+                if (expectedRevision is { } expected && expected != current.Revision)
+                    return ProductLogsResult<ProductLogsView>.Conflict(
+                        $"The log model of product '{product.DisplayName}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+
+                static string Describe(LogModuleFolder row) => $"{row.Module}: {row.Folder}";
+
+                var before = current.ModuleFolders.Select(Describe).ToList();
+                var after = normalized.Select(Describe).ToList();
+                var changes = before.Except(after, StringComparer.Ordinal).Select(r => new JournalAppender.Change("Module folder", r, ""))
+                    .Concat(after.Except(before, StringComparer.Ordinal).Select(r => new JournalAppender.Change("Module folder", "", r)))
+                    .ToList();
+
+                if (changes.Count == 0)
+                    return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+
+                if (Save(product, current with { ModuleFolders = normalized }, initiator, changes) is { } failure)
+                    return ProductLogsResult<ProductLogsView>.Conflict(failure);
+
+                SourcesChanged?.Invoke(productId);
+                return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+            }
+        }
+
+
         // === Names of all products ===
 
         /// <summary>Every log name: each product's own name, its extra names, and the names left by deleted products.</summary>
@@ -778,6 +826,69 @@ namespace HSMServer.Core.ProductLogs
                 return SaveType(current, next, initiator, changes);
             }
         }
+
+
+        /// <summary>
+        /// Replaces the tree of a type (#2118): its modules with their kinds, and the parsings the kinds choose. Checked as
+        /// the agents check VRL (the deny-list, the size, no <c>SECRET[</c>); a parse stage the agents would refuse (over
+        /// their 64 KiB of VRL) is refused here too. Pass expectedRevision (of the type) to refuse a change made over a
+        /// newer one. Every product of the type gets a new host configuration.
+        /// </summary>
+        public ProductLogsResult<LogProductType> SetTypeModules(string name, IReadOnlyList<LogTypeModule> modules, IReadOnlyList<LogParsing> parsings,
+            long? expectedRevision, InitiatorInfo initiator)
+        {
+            var errors = new ProductLogsValidator.Errors();
+            modules = [.. (modules ?? []).Select(m => m is null ? null : m with { Kinds = m.Kinds ?? [] })];
+            parsings ??= [];
+            ProductLogsValidator.CheckTypeModules(modules, parsings, errors);
+
+            if (errors.Any)
+                return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
+
+            lock (_lock)
+            {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
+                if (name is null || !_types.TryGetValue(name, out var current))
+                    return ProductLogsResult<LogProductType>.NotFound();
+
+                if (expectedRevision is { } expected && expected != current.Revision)
+                    return ProductLogsResult<LogProductType>.Conflict(
+                        $"The product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+
+                var next = current with { Modules = modules, Parsings = parsings, Revision = current.Revision + 1 };
+
+                // The parse stage with the type's VRL in it, as each host checks it: one remap of at most 64 KiB.
+                foreach (var component in LogVrlGenerator.Parsing(new LogRuleSet(_globalMasking, [next]), "in").Components)
+                    if (HostConfigurationSchemaCheck((string)component.Definition["source"]) is { } tooLarge)
+                        errors.Add("parsings", tooLarge);
+
+                ProductLogsValidator.CheckHostRules(new LogRuleSet(_globalMasking, [next]), "parsings", errors);
+
+                if (errors.Any)
+                    return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
+
+                var changes = new List<JournalAppender.Change>();
+                AddRuleChange(changes, "Modules and kinds", current.Modules, next.Modules);
+                AddRuleChange(changes, "Parsings", current.Parsings, next.Parsings);
+
+                if (changes.Count == 0)
+                    return ProductLogsResult<LogProductType>.Ok(current);
+
+                var result = SaveType(current, next, initiator, changes);
+
+                // The sources of the products of the type change with its kinds.
+                if (result.Success)
+                    foreach (var productId in ProductsOfTypeUnlocked(name))
+                        SourcesChanged?.Invoke(productId);
+
+                return result;
+            }
+        }
+
+        private static string HostConfigurationSchemaCheck(string vrl) =>
+            string.IsNullOrWhiteSpace(vrl) ? null : Host.HostConfigurationSchema.CheckVrl("The parse stage of a host of the type", vrl);
 
 
         // === Masking rules of all types ===
@@ -1711,9 +1822,37 @@ namespace HSMServer.Core.ProductLogs
             var type = typeOverride ?? (model.ProductType is not null && _types.TryGetValue(model.ProductType, out var t) ? t : null);
 
             if (type is not null && type.Name == model.ProductType)
+            {
                 result.AddRange(type.Sources.Where(s => !model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => new EffectiveLogSource(s, true, false)));
+                result.AddRange(ModuleSources(model, type).Select(s => new EffectiveLogSource(s, false, false)));
+            }
 
             return result;
+        }
+
+        /// <summary>
+        /// The sources of the module-folder path (#2118): one folder source per row of the product's module table and kind of
+        /// that module in its type's tree, reading the kind's mask under the row's folder and stamping the module and the
+        /// kind. A module the type has no kind for is not read. Their ids (<see cref="LogSource.ModuleSourceId"/>) follow the
+        /// module and kind names, so the hosts keep their read positions while the names stay.
+        /// </summary>
+        public static IEnumerable<LogSource> ModuleSources(ProductLogs model, LogProductType type)
+        {
+            if (model is null || type is null)
+                yield break;
+
+            foreach (var row in model.ModuleFolders)
+                foreach (var kind in type.Modules.FirstOrDefault(m => m.Name == row.Module)?.Kinds ?? [])
+                    yield return new LogSource
+                    {
+                        Id = LogSource.ModuleSourceId(row.Module, kind.Name),
+                        Kind = LogSourceKind.Folder,
+                        Origin = LogSourceOrigin.Administrator,
+                        Module = row.Module,
+                        LogKind = kind.Name,
+                        Path = row.Folder,
+                        Include = [kind.Mask],
+                    };
         }
 
         private LogTenant TenantOf(ProductModel product) => TenantOfFolder(product.FolderId);

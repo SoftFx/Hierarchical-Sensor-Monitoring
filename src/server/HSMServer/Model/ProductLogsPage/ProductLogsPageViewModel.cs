@@ -15,8 +15,9 @@ namespace HSMServer.Model.ProductLogsPage
     {
         public const string ProductsTab = "products";
 
-        // The order of the page's tabs; ids of the tab panes and the values of ?tab=.
-        public static readonly IReadOnlyList<string> Tabs = [ProductsTab, "names", "types", "store", "hosts", "deletion"];
+        // The order of the page's tabs; ids of the tab panes and the values of ?tab=. The first two are the simple path of
+        // #2118 (a product's module folders, a type's modules and kinds); the products tab stays the one opened by default.
+        public static readonly IReadOnlyList<string> Tabs = ["modules", "kinds", ProductsTab, "names", "types", "store", "hosts", "deletion"];
 
         // The sections of a product type on the types tab; the values of ?section=. The first opens by default.
         public static readonly IReadOnlyList<string> TypeSections = ["rules", "sources", "masking", "sensors", "queries"];

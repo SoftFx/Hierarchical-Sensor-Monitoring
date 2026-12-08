@@ -131,6 +131,52 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     ProductLogsDtoMapper.ToDto);
             });
 
+        /// <summary>Replaces the product's module table (#2118): module to log folder, rows an administrator enters.</summary>
+        public PolicyWriteResult<ProductLogsDto> SetProductModules(Guid productId, SetProductLogModulesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+                ToWrite(_model.SetModuleFolders(productId, ProductLogsDtoMapper.ToModel(request?.Modules), initiator, request?.ExpectedRevision), ProductLogsDtoMapper.ToDto));
+
+        /// <summary>
+        /// The product's logs page (#2118): each row of its module table with the state of its module, from the kinds the
+        /// product's type names for it, the host configuration composed for the folder's platform and what the hosts report.
+        /// </summary>
+        public ManagementReadResult<ProductModuleLogsDto> GetProductModules(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () =>
+            {
+                var product = _model.GetProduct(productId);
+
+                if (!product.Success)
+                    return ToRead(product, _ => (ProductModuleLogsDto)null);
+
+                var view = product.Value;
+                var type = view.Model.ProductType is { } typeName && _model.GetProductType(typeName) is { Success: true } found ? found.Value : null;
+                var states = ModuleLogStates.Of(view.Model, type, _hosts?.GetStates(productId));
+
+                return ManagementReadResult<ProductModuleLogsDto>.Ok(new ProductModuleLogsDto
+                {
+                    ProductId = view.ProductId,
+                    ProductName = view.ProductName,
+                    ProductType = view.Model.ProductType,
+                    Revision = view.Model.Revision,
+                    Modules = [.. states.Select(s => new ProductModuleLogDto
+                    {
+                        Module = s.Row.Module,
+                        Folder = s.Row.Folder,
+                        Origin = ProductLogsDtoMapper.ToDto(s.Row).Origin,
+                        State = ProductLogsDtoMapper.ModuleStateName(s.State),
+                        Detail = s.Detail,
+                        Kinds = [.. s.Kinds.Select(k => new ProductModuleKindDto
+                        {
+                            Kind = k.Kind,
+                            SourceId = k.SourceId,
+                            ComponentId = k.ComponentId,
+                            Skipped = k.Skipped,
+                            Hosts = [.. k.Hosts.Select(h => new ProductModuleKindHostDto { Host = h.Host, State = h.State, Detail = h.Detail })],
+                        })],
+                    })],
+                });
+            });
+
         /// <summary>The transforms the product's rules make for its hosts, as step 3 puts them into a host configuration.</summary>
         public ManagementReadResult<ProductLogHostRulesDto> GetHostRules(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
             Read(caller, access, () => ToRead(_model.GetRuleSet(productId), rules =>
@@ -651,6 +697,13 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
                 return ToWrite(_model.SetTypeRules(name, rules, request.ExpectedRevision, initiator), TypeDto);
             });
+
+        /// <summary>Replaces the tree of a type (#2118): modules, their kinds and the parsings the kinds choose.</summary>
+        public PolicyWriteResult<LogProductTypeDto> SetProductTypeModules(string name, SetLogProductTypeModulesRequestDto request, ClaimsPrincipal caller,
+            IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+                ToWrite(_model.SetTypeModules(name, ProductLogsDtoMapper.ToModel(request?.Modules), ProductLogsDtoMapper.ToModel(request?.Parsings),
+                    request?.ExpectedRevision, initiator), TypeDto));
 
 
         // === The rules preview (#2043, D1 and D2) ===

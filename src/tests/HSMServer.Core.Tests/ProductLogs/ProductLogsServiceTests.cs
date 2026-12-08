@@ -1371,6 +1371,59 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === The module-folder path (#2118) ===
+
+        [Fact]
+        public async Task ModuleFoldersAndATypeTree_AreStored_Journaled_AndBecomeFolderSourcesOfTheProduct()
+        {
+            var service = CreateService();
+            var product = await AddProductAsync();
+            var type = Unique("type").ToLowerInvariant();
+            CreateType(service, type);
+            Assert.True(service.SetProductType(product.Id, type, Admin).Success);
+
+            var revision = service.GetProduct(product.Id).Value.Model.Revision;
+            var rows = service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Api", Folder = "/var/log/billing/api" }], Admin, revision);
+            Assert.True(rows.Success, rows.Message);
+
+            // No kind of the module yet: the row is kept and nothing is read.
+            Assert.DoesNotContain(service.GetProduct(product.Id).Value.EffectiveSources, s => LogSource.IsModuleSourceId(s.Source.Id));
+
+            var tree = service.SetTypeModules(type,
+                [new LogTypeModule { Name = "Api", Kinds = [new LogTypeKind { Name = "info", Mask = "*.log", Parsing = "api-json" }] }],
+                [new LogParsing { Name = "api-json", StartPattern = @"^\d", Vrl = ModuleFolderPathTests.ParsingVrl }], expectedRevision: 1, Admin);
+            Assert.True(tree.Success, tree.Message);
+
+            var source = Assert.Single(service.GetProduct(product.Id).Value.EffectiveSources, s => LogSource.IsModuleSourceId(s.Source.Id));
+            Assert.Equal(("module:Api/info", "/var/log/billing/api", "Api", "info"), (source.Source.Id, source.Source.Path, source.Source.Module, source.Source.LogKind));
+            Assert.False(source.FromProductType);
+
+            Assert.Contains(_records, r => r.PropertyName == "Module folder" && r.NewValue == "Api: /var/log/billing/api" && r.ProductId == product.Id.ToString());
+            Assert.Contains(_records, r => r.PropertyName == "Modules and kinds");
+            Assert.Contains(_records, r => r.PropertyName == "Parsings");
+
+            // Stored: a service started again reads the same.
+            var again = CreateService();
+            Assert.Equal("/var/log/billing/api", Assert.Single(again.GetProduct(product.Id).Value.Model.ModuleFolders).Folder);
+            var stored = again.GetProductType(type).Value;
+            Assert.Equal("*.log", stored.Modules.Single().Kinds.Single().Mask);
+            Assert.Equal(ModuleFolderPathTests.ParsingVrl, stored.Parsings.Single().Vrl);
+            Assert.Equal(@"^\d", stored.Parsings.Single().StartPattern);
+
+            // A stale revision is a conflict; a denied VRL function and another extension are refused by field.
+            Assert.Equal(ProductLogsOutcome.Conflict, service.SetModuleFolders(product.Id, [], Admin, revision).Outcome);
+            Assert.Equal(ProductLogsOutcome.Conflict, service.SetTypeModules(type, [], [], expectedRevision: 1, Admin).Outcome);
+
+            var denied = service.SetTypeModules(type, [], [new LogParsing { Name = "p", Vrl = "get_env_var!(\"HOME\")" }], null, Admin);
+            Assert.Equal(ProductLogsOutcome.Invalid, denied.Outcome);
+            Assert.True(denied.Errors.ContainsKey("parsings[0].vrl"));
+
+            var txt = service.SetTypeModules(type, [new LogTypeModule { Name = "Api", Kinds = [new LogTypeKind { Name = "info", Mask = "*.txt" }] }], [], null, Admin);
+            Assert.Equal(ProductLogsOutcome.Invalid, txt.Outcome);
+            Assert.True(txt.Errors.ContainsKey("modules[0].kinds[0].mask"));
+        }
+
+
         private ProductLogsService CreateService()
         {
             var service = new ProductLogsService(_database, _valuesCache, _journal.Object, new UnconfiguredLogStore());

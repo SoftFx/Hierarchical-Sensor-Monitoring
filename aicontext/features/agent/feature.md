@@ -1,6 +1,6 @@
 # Feature: HSM Agent (Windows service)
 
-> Owner: agent | Last reviewed: 2026-12-06 | Canonical: yes
+> Owner: agent | Last reviewed: 2026-12-08 | Canonical: yes
 > Scope: The standalone **HSM Agent** product (`src/agent/`) — an always-on Windows service that hosts the native collector and streams this computer's metrics to an HSM server with zero client-side configuration. This feature owns the service host, config, and logging; it owns NO wire behavior (that all lives in `collector/` + `integrations/native-collector`).
 
 ---
@@ -805,6 +805,11 @@ reported, not thrown. Fail-first: with the 304 accepted unconditionally, the sta
 debounce, or the plain `MoveFileExW` replace, the matching case fails. `agent_tests` adds
 `agent_product_logs_config_is_off_by_default`. The agent with Vector and a server on a machine: the
 elevated end-to-end smoke below.
+
+0.9.5 (#2118): the shared crate takes `logFilesOnly` on a Windows `file` source (a product's module
+folder) and then reads only `.log` and `.csv` files from it: a pattern that can name another file is
+refused per file and reported `not applied` for that source (the Linux rule:
+`linux-probe/feature.md` → *Module folders*); `readRoots` applies as before. No C++ change.
 
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 
