@@ -163,19 +163,22 @@ forbidden_token="hsm_pat_v1_$(printf 'C%.0s' $(seq 22)).$(printf 'd%.0s' $(seq 4
 other_token="hsm_pat_v1_$(printf 'E%.0s' $(seq 22)).$(printf 'f%.0s' $(seq 43))"
 bot_good='1234567890:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawQ'
 bot_no_name='1234567890:AAAAa-bot-whose-user-name-is-missing'
-bot_ok_false='1234567890:AAAAan-answer-that-is-no-token-at'
+bot_no_verdict='1234567890:AAAAan-answer-that-judges-no-token'
+bot_busy='1234567890:AAAAa-bot-asked-about-too-often'
+bot_down='1234567890:AAAAa-bot-while-telegram-is-down'
+bot_gone='1234567890:AAAAa-bot-that-is-not-found'
 bot_other='1234567890:AAAAanother-token-of-another-bot'
 
 # The server of the test, in the background. $1 = the address it listens on: 127.0.0.1, or ::1.
 # The python process takes the place of the job's shell, so that $! is its own process, the one
 # that is stopped at the end.
 server_of_the_test() {
-  exec "$python" - "$1" "$port" "$log" "$good_token" "$forbidden_token" "$bot_good" "$bot_no_name" "$bot_ok_false" <<'PY'
+  exec "$python" - "$1" "$port" "$log" "$good_token" "$forbidden_token" "$bot_good" "$bot_no_name" "$bot_no_verdict" "$bot_busy" "$bot_down" "$bot_gone" <<'PY'
 import http.server
 import socket
 import sys
 
-host, port, log, good, forbidden, bot_good, bot_no_name, bot_ok_false = sys.argv[1:9]
+host, port, log, good, forbidden, bot_good, bot_no_name, bot_no_verdict, bot_busy, bot_down, bot_gone = sys.argv[1:12]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -205,8 +208,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 status, body = 200, '{"ok":true,"result":{"id":4242,"is_bot":true,"first_name":"HSM test","username":"hsm_test_bot"}}'
             elif token == bot_no_name:
                 status, body = 200, '{"ok":true,"result":{"id":1,"is_bot":true}}'
-            elif token == bot_ok_false:
+            elif token == bot_no_verdict:
                 status, body = 200, '{"ok":false,"error_code":401}'
+            elif token == bot_busy:
+                # Telegram asks to wait: the token was not judged.
+                status, body = 429, '{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 7","parameters":{"retry_after":7}}'
+            elif token == bot_down:
+                status, body = 503, '{"ok":false,"error_code":503,"description":"Internal Server Error"}'
+            elif token == bot_gone:
+                status, body = 404, '{"ok":false,"error_code":404,"description":"Not Found"}'
             else:
                 status, body = 401, '{"ok":false,"error_code":401,"description":"Unauthorized"}'
         data = body.encode('utf-8')
@@ -417,13 +427,29 @@ bot_file_content="{\"botName\":\"hsm_test_bot\",\"botToken\":\"$bot_good\"}"
 bot_file_now="$(cat "$bot_file")"
 confirm_that 'the file still holds the first token' "$([ "$bot_file_now" = "$bot_file_content" ] && echo "$yes" || echo "$no")" 'it is not'
 
-run_with_secret "$bot_ok_false" bot-token --out-file "$bot_other_file" --stdin
-confirm_that 'ok false, whatever the status: exit 3' "$([ "$code" -eq 3 ] && has_all "$out" 'Telegram did not accept the bot token (HTTP 200)' && echo "$yes" || echo "$no")" "exit $code: $out"
+# ok false is a refusal of the token with 401 and 404 alone. It comes with 429 and a 5xx as well:
+# Telegram did not judge the token then, and to copy it again, as exit code 3 says, would be for
+# nothing.
+run_with_secret "$bot_no_verdict" bot-token --out-file "$bot_other_file" --stdin
+confirm_that 'ok false on HTTP 200: exit 4, could not be checked, and with no advice to try again' "$([ "$code" -eq 4 ] && has_all "$out" 'Could not check the token: Telegram answered HTTP 200 without judging the token.' && lacks_all "$out" 'Try again' && echo "$yes" || echo "$no")" "exit $code: $out"
+confirm_nothing_saved "$bot_other_file"
+
+run_with_secret "$bot_busy" bot-token --out-file "$bot_other_file" --stdin
+confirm_that 'ok false on HTTP 429: exit 4, could not be checked, and to try again' "$([ "$code" -eq 4 ] && has_all "$out" 'Could not check the token: Telegram answered HTTP 429 without judging the token. Try again in a minute.' && lacks_all "$out" 'did not accept' && echo "$yes" || echo "$no")" "exit $code: $out"
+confirm_nothing_saved "$bot_other_file"
+
+run_with_secret "$bot_down" bot-token --out-file "$bot_other_file" --stdin
+confirm_that 'ok false on HTTP 503: exit 4, could not be checked, and to try again' "$([ "$code" -eq 4 ] && has_all "$out" 'Could not check the token: Telegram answered HTTP 503 without judging the token. Try again in a minute.' && echo "$yes" || echo "$no")" "exit $code: $out"
+confirm_nothing_saved "$bot_other_file"
+
+run_with_secret "$bot_gone" bot-token --out-file "$bot_other_file" --stdin
+confirm_that 'ok false on HTTP 404: exit 3, for Telegram refused the token' "$([ "$code" -eq 3 ] && has_all "$out" 'Telegram did not accept the bot token (HTTP 404)' && echo "$yes" || echo "$no")" "exit $code: $out"
+confirm_nothing_saved "$bot_other_file"
 
 # The same for a bot token: the address is of this machine here, and the request goes there.
 clear_requests
-http_proxy="http://127.0.0.1:$closed_port" run_with_secret "$bot_ok_false" bot-token --out-file "$bot_other_file" --stdin
-confirm_that 'a proxy in the environment, a bot token: the request reached this machine all the same' "$([ "$code" -eq 3 ] && [ "$(requests)" = "GET /bot$bot_ok_false/getMe []" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
+http_proxy="http://127.0.0.1:$closed_port" run_with_secret "$bot_busy" bot-token --out-file "$bot_other_file" --stdin
+confirm_that 'a proxy in the environment, a bot token: the request reached this machine all the same' "$([ "$code" -eq 4 ] && [ "$(requests)" = "GET /bot$bot_busy/getMe []" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
 
 run_with_secret "$bot_no_name" bot-token --out-file "$bot_other_file" --stdin
 confirm_that "no username in the answer: exit 4, could not be checked" "$([ "$code" -eq 4 ] && has_all "$out" "Telegram answered HTTP 200 without the bot's username" && echo "$yes" || echo "$no")" "exit $code: $out"

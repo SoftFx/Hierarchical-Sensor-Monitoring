@@ -470,8 +470,22 @@ check_bot_token() {
     return 0
   fi
   if [ "$ok" = false ]; then
-    code=$exit_rejected
-    problem="Telegram did not accept the bot token (HTTP $status): it is no token of a bot, or it was revoked."
+    # A refusal of the token comes with 401 (no token of a bot, or revoked) and 404 alone. ok false
+    # comes with 429 and a 5xx as well: Telegram did not judge the token then, and a person sent
+    # to copy it again is sent for nothing.
+    case "$status" in
+      401|404)
+        code=$exit_rejected
+        problem="Telegram did not accept the bot token (HTTP $status): it is no token of a bot, or it was revoked."
+        ;;
+      # Telegram asks to wait, or is out of reach for the moment: the same ask again later.
+      429|5[0-9][0-9])
+        problem="Could not check the token: Telegram answered HTTP $status without judging the token. Try again in a minute."
+        ;;
+      *)
+        problem="Could not check the token: Telegram answered HTTP $status without judging the token."
+        ;;
+    esac
     return 0
   fi
   problem="Could not check the token: Telegram answered HTTP $status without the bot's username."

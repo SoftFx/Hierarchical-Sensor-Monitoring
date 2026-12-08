@@ -218,12 +218,15 @@ try {
     $otherToken = 'hsm_pat_v1_' + ('E' * 22) + '.' + ('f' * 43)
     $botGood = '1234567890:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawQ'
     $botNoName = '1234567890:AAAAa-bot-whose-user-name-is-missing'
-    $botOkFalse = '1234567890:AAAAan-answer-that-is-no-token-at'
+    $botNoVerdict = '1234567890:AAAAan-answer-that-judges-no-token'
+    $botBusy = '1234567890:AAAAa-bot-asked-about-too-often'
+    $botDown = '1234567890:AAAAa-bot-while-telegram-is-down'
+    $botGone = '1234567890:AAAAa-bot-that-is-not-found'
     $botOther = '1234567890:AAAAanother-token-of-another-bot'
 
     $logPath = Join-Path $root 'requests.log'
-    $server = Start-Job -ArgumentList "$hsm/", $logPath, $goodToken, $forbiddenToken, $botGood, $botNoName, $botOkFalse, $prefix6 -ScriptBlock {
-        param($Prefix, $LogPath, $GoodToken, $ForbiddenToken, $BotGood, $BotNoName, $BotOkFalse, $Prefix6)
+    $server = Start-Job -ArgumentList "$hsm/", $logPath, $goodToken, $forbiddenToken, $botGood, $botNoName, $botNoVerdict, $botBusy, $botDown, $botGone, $prefix6 -ScriptBlock {
+        param($Prefix, $LogPath, $GoodToken, $ForbiddenToken, $BotGood, $BotNoName, $BotNoVerdict, $BotBusy, $BotDown, $BotGone, $Prefix6)
 
         $listener = New-Object System.Net.HttpListener
         $listener.Prefixes.Add($Prefix)
@@ -267,9 +270,19 @@ try {
                     } elseif ($botToken -eq $BotNoName) {
                         $status = 200
                         $body = '{"ok":true,"result":{"id":1,"is_bot":true}}'
-                    } elseif ($botToken -eq $BotOkFalse) {
+                    } elseif ($botToken -eq $BotNoVerdict) {
                         $status = 200
                         $body = '{"ok":false,"error_code":401}'
+                    } elseif ($botToken -eq $BotBusy) {
+                        # Telegram asks to wait: the token was not judged.
+                        $status = 429
+                        $body = '{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 7","parameters":{"retry_after":7}}'
+                    } elseif ($botToken -eq $BotDown) {
+                        $status = 503
+                        $body = '{"ok":false,"error_code":503,"description":"Internal Server Error"}'
+                    } elseif ($botToken -eq $BotGone) {
+                        $status = 404
+                        $body = '{"ok":false,"error_code":404,"description":"Not Found"}'
                     } else {
                         $status = 401
                         $body = '{"ok":false,"error_code":401,"description":"Unauthorized"}'
@@ -491,14 +504,30 @@ try {
     Confirm-That 'a token Telegram does not know: exit 3, and the file is not replaced' ($run.Code -eq 3 -and $run.Out -like '*Telegram did not accept the bot token (HTTP 401)*') "exit $($run.Code): $($run.Out)"
     Confirm-That 'the file still holds the first token' ([IO.File]::ReadAllText($botFile) -eq ('{"botName":"hsm_test_bot","botToken":"' + $botGood + '"}' + "`n")) 'it is not'
 
-    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botOkFalse $telegram
-    Confirm-That 'ok false, whatever the status: exit 3' ($run.Code -eq 3 -and $run.Out -like '*Telegram did not accept the bot token (HTTP 200)*') "exit $($run.Code): $($run.Out)"
+    # ok false is a refusal of the token with 401 and 404 alone. It comes with 429 and a 5xx as
+    # well: Telegram did not judge the token then, and to copy it again, as exit code 3 says, would
+    # be for nothing.
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botNoVerdict $telegram
+    Confirm-That 'ok false on HTTP 200: exit 4, could not be checked, and with no advice to try again' ($run.Code -eq 4 -and $run.Out -like '*Could not check the token: Telegram answered HTTP 200 without judging the token.*' -and $run.Out -notlike '*Try again*') "exit $($run.Code): $($run.Out)"
+    Confirm-NothingSaved $botOtherFile
+
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botBusy $telegram
+    Confirm-That 'ok false on HTTP 429: exit 4, could not be checked, and to try again' ($run.Code -eq 4 -and $run.Out -like '*Could not check the token: Telegram answered HTTP 429 without judging the token. Try again in a minute.*' -and $run.Out -notlike '*did not accept*') "exit $($run.Code): $($run.Out)"
+    Confirm-NothingSaved $botOtherFile
+
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botDown $telegram
+    Confirm-That 'ok false on HTTP 503: exit 4, could not be checked, and to try again' ($run.Code -eq 4 -and $run.Out -like '*Could not check the token: Telegram answered HTTP 503 without judging the token. Try again in a minute.*') "exit $($run.Code): $($run.Out)"
+    Confirm-NothingSaved $botOtherFile
+
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botGone $telegram
+    Confirm-That 'ok false on HTTP 404: exit 3, for Telegram refused the token' ($run.Code -eq 3 -and $run.Out -like '*Telegram did not accept the bot token (HTTP 404)*') "exit $($run.Code): $($run.Out)"
+    Confirm-NothingSaved $botOtherFile
 
     # The same for a bot token: the address is of this machine here, and the request goes there.
     Clear-Requests
-    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botOkFalse ($telegram + $proxy)
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botBusy ($telegram + $proxy)
     $requests = Get-Requests
-    Confirm-That 'a proxy in the environment, a bot token: the request reached this machine all the same' ($run.Code -eq 3 -and $requests.Count -eq 1 -and $requests[0] -eq "GET /bot$botOkFalse/getMe []") "exit $($run.Code): $($run.Out); the requests are: $($requests -join '; ')"
+    Confirm-That 'a proxy in the environment, a bot token: the request reached this machine all the same' ($run.Code -eq 4 -and $requests.Count -eq 1 -and $requests[0] -eq "GET /bot$botBusy/getMe []") "exit $($run.Code): $($run.Out); the requests are: $($requests -join '; ')"
 
     $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botNoName $telegram
     Confirm-That 'no username in the answer: exit 4, could not be checked' ($run.Code -eq 4 -and $run.Out -like "*Telegram answered HTTP 200 without the bot's username*") "exit $($run.Code): $($run.Out)"

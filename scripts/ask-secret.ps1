@@ -641,8 +641,19 @@ function Test-BotToken([string] $Value) {
         return (New-Verdict $true 0 $null $username)
     }
     if ($ok -eq $false) {
-        $problem = "Telegram did not accept the bot token (HTTP $($answer.Status)): it is no token of a bot, or it was revoked."
-        return (New-Verdict $false $rejected $problem $null)
+        # A refusal of the token comes with 401 (no token of a bot, or revoked) and 404 alone. ok
+        # false comes with 429 and a 5xx as well: Telegram did not judge the token then, and a
+        # person sent to copy it again is sent for nothing.
+        if ($answer.Status -in 401, 404) {
+            $problem = "Telegram did not accept the bot token (HTTP $($answer.Status)): it is no token of a bot, or it was revoked."
+            return (New-Verdict $false $rejected $problem $null)
+        }
+        $problem = "Could not check the token: Telegram answered HTTP $($answer.Status) without judging the token."
+        if ($answer.Status -eq 429 -or $answer.Status -ge 500) {
+            # Telegram asks to wait, or is out of reach for the moment: the same ask again later.
+            $problem += ' Try again in a minute.'
+        }
+        return (New-Verdict $false $notChecked $problem $null)
     }
     $problem = "Could not check the token: Telegram answered HTTP $($answer.Status) without the bot's username."
     return (New-Verdict $false $notChecked $problem $null)

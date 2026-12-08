@@ -277,10 +277,12 @@ Check for every source: its sensors appear, and the history grows.
    `%USERPROFILE%\.hsm\telegram-bot.json` on Windows or `~/.hsm/telegram-bot.json` elsewhere,
    read as the file of step 6 is. That file is `<BOT_FILE>` below. The exit codes are those of
    step 6, but the helper refuses `-SkipCertificateCheck` / `--skip-certificate-check` for a bot
-   token: the certificate of Telegram is checked always. Code 4 also when Telegram cannot be
-   reached from the user's machine: then the **USER** sets the bot in the web UI instead. On
-   Windows the window of step 6 is opened here too, and is waited for the same way, for
-   `telegram-bot.json` (`Test-Path "$env:USERPROFILE\.hsm\telegram-bot.json"`).
+   token: the certificate of Telegram is checked always. Code 3 means Telegram refused the token:
+   the **USER** copies it again from @BotFather. Code 4 also when Telegram cannot be reached from
+   the user's machine: then the **USER** sets the bot in the web UI instead; and when Telegram
+   did not judge the token, because it asks to wait or fails for the moment: run the helper again
+   in a minute. On Windows the window of step 6 is opened here too, and is waited for the same
+   way, for `telegram-bot.json` (`Test-Path "$env:USERPROFILE\.hsm\telegram-bot.json"`).
 
    Switch the bot on, then send the file without printing it. Each call prints its status code,
    the second under the bot's status:
