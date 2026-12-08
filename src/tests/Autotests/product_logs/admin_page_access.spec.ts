@@ -11,8 +11,16 @@ test.describe('Product logs page: access', () => {
 
     await expect(page).toHaveURL(/\/ProductLogs/);
     await expect(page.getByRole('heading', { name: 'Product logs' })).toBeVisible();
-    await expect(page.locator('#pl-tab-products')).toHaveClass(/active/);
+    // #2118: the page opens on "Logs of a product", and the tab strip starts with the two simple tabs.
+    await expect(page.locator('#pl-tab-modules')).toHaveClass(/active/);
+    await expect(page.locator('#plModProductSelect')).toBeVisible();
+    await expect(page.locator('#plTabs [data-pl-tab]').nth(0)).toHaveAttribute('data-pl-tab', 'modules');
+    await expect(page.locator('#plTabs [data-pl-tab]').nth(1)).toHaveAttribute('data-pl-tab', 'kinds');
+
+    // The older tabs stay one click away.
+    await page.locator('#pl-tab-products').click();
     await expect(page.locator('#plProductSelect')).toBeVisible();
+    await expect(page).toHaveURL(/tab=products/);
 
     // The Deletion tab (step 8.7) deep-links like the others.
     await page.locator('#pl-tab-deletion').click();

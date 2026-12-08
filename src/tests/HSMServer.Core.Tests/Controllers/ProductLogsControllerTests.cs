@@ -606,9 +606,11 @@ namespace HSMServer.Core.Tests.Controllers
 
             Assert.Equal("names", Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index("NAMES")).Model).Tab);
 
-            // An unknown tab or product opens the products tab with nothing selected.
+            // No tab, or an unknown tab or product, opens the "Logs of a product" tab (#2118) with nothing selected.
+            Assert.Equal("modules", Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index()).Model).Tab);
+
             var unknown = Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index("</script>", Guid.NewGuid())).Model);
-            Assert.Equal("products", unknown.Tab);
+            Assert.Equal("modules", unknown.Tab);
             Assert.Null(unknown.ProductId);
         }
 

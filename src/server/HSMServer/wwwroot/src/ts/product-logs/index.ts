@@ -20,7 +20,7 @@ function start(): void {
     // A JSON block, never markup: its text is parsed as data.
     const data = JSON.parse(byId('productLogsData').textContent || '{}') as PageData;
     const banner = byId('plBanner');
-    let currentTab = data.tab || 'products';
+    let currentTab = data.tab || 'modules';
     let currentProduct: string | null = data.productId ?? null;
     let types: TypesTab | null = null;
     let hosts: HostsTab | null = null;
