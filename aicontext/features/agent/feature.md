@@ -830,6 +830,15 @@ folder) and then reads only `.log` and `.csv` files from it: a pattern that can 
 refused per file and reported `not applied` for that source (the Linux rule:
 `linux-probe/feature.md` → *Module folders*); `readRoots` applies as before. No C++ change.
 
+0.9.6 (#2118 part 3): the shared crate takes `startPattern` on a Windows `file` source and renders it
+as Vector's `multiline` (`halt_before`, 1 s timeout), so a stack trace is one record; a pattern the
+`regex` crate does not compile is refused per file before `vector validate`, which does not compile
+it (`linux-probe/feature.md` → *Multi-line records*). `tests/bundled_vector.rs`
+`a_start_pattern_makes_a_stack_trace_one_event` runs it against the fetched `vector.exe` in the
+agent lanes. No C++ change.
+
+0.9.8 (#2118 part 8): Vector also reads `%ProgramData%\HSM\vector\local\`, the host administrator's own configuration (a second `--config-dir`); `--install` gives it the read-zone ACL every time, and the shared crate holds HSM's changes while that folder is not trusted or does not validate (see *The local folder* above).
+
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 
 The agent's lanes (`agent-windows-build.yml` per PR, `agent-release.yml` before a release) run on

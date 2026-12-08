@@ -1009,7 +1009,7 @@ nothing runs on its own yet:
   `Depends`.
 - **Its own unit**, `hsm-vector.service`, installed **disabled** and inert until the probe has written
   `/var/lib/hsm-vector/config/00-base.json`: `vector --config-dir /var/lib/hsm-vector/config
-  --config-dir /var/lib/hsm-vector/local --watch-config --threads 2` (`local`, from 0.18.6, is the
+  --config-dir /var/lib/hsm-vector/local --watch-config --threads 2` (`local`, from 0.18.8, is the
   host administrator's own Vector configuration: postinst creates it empty and sets the folder itself
   to root:hsm-vector 0750 on every configure, the probe never writes or deletes in it, refuses it while
   anyone but root could write it, validates it with its own files and reports it as the comment of
