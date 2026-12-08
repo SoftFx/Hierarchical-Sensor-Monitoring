@@ -673,7 +673,9 @@ function Quote-Argument([string] $Argument) {
 function Get-OwnArguments {
     # The arguments of another run of this helper: the same ones, without those that say how it was
     # run (they are decided anew). The program itself is not among them: Start-Process takes it
-    # apart, and given twice it is taken for a command to run.
+    # apart, and given twice it is taken for a command to run. -OutFile goes as it was resolved:
+    # the command is run from a folder of the user's own, and the agent waits for the file where
+    # this run resolved it.
     $parts = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote-Argument $PSCommandPath))
     foreach ($parameter in $boundParameters.Keys) {
         if ($runParameters -contains $parameter) {
@@ -682,6 +684,9 @@ function Get-OwnArguments {
         $parts += '-' + $parameter
         $value = $boundParameters[$parameter]
         if ($value -isnot [Management.Automation.SwitchParameter]) {
+            if ($parameter -eq 'OutFile') {
+                $value = $target
+            }
             $parts += Quote-Argument ([string] $value)
         }
     }
@@ -895,10 +900,6 @@ try {
         Add-CertificateBypass
     }
 
-    if (-not (Test-IsThere $targetFolder)) {
-        New-PrivateFolder $targetFolder
-    }
-
     if (-not $StdIn -and [Console]::IsInputRedirected) {
         # Read-Host -AsSecureString waits forever for a console: with none, the value is typed
         # somewhere else.
@@ -906,6 +907,11 @@ try {
             Start-InOwnWindow
         }
         Print-TheCommand
+    }
+
+    # After the way out without a terminal: a run that only prints the command makes nothing.
+    if (-not (Test-IsThere $targetFolder)) {
+        New-PrivateFolder $targetFolder
     }
 
     if ($resultWanted) {

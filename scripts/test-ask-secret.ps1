@@ -59,11 +59,15 @@ function Test-IsThere([string] $Path) {
 # A process of the helper's own, with nothing on its standard input unless a value is given. The
 # answer is read as UTF-8, the encoding the helper writes when it is captured. With -KeepInputOpen
 # the standard input stays open and empty after the value, as the shell of an agent leaves it: the
-# helper must leave by itself from there.
-function Invoke-Process([string] $File, [string] $CommandLine, [string] $Value, [hashtable] $Environment, [switch] $KeepInputOpen) {
+# helper must leave by itself from there. -WorkingDirectory: the folder it runs in, the one of this
+# test unless given.
+function Invoke-Process([string] $File, [string] $CommandLine, [string] $Value, [hashtable] $Environment, [switch] $KeepInputOpen, [string] $WorkingDirectory) {
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $File
     $startInfo.Arguments = $CommandLine
+    if ($WorkingDirectory) {
+        $startInfo.WorkingDirectory = $WorkingDirectory
+    }
     $startInfo.UseShellExecute = $false
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
@@ -95,14 +99,14 @@ function Invoke-Process([string] $File, [string] $CommandLine, [string] $Value, 
 }
 
 # The helper as an agent starts it: a process of its own, the value on its standard input.
-function Invoke-Helper([string[]] $Arguments, [string] $Value, [hashtable] $Environment = @{}, [switch] $KeepInputOpen) {
+function Invoke-Helper([string[]] $Arguments, [string] $Value, [hashtable] $Environment = @{}, [switch] $KeepInputOpen, [string] $WorkingDirectory) {
     $commandLine = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $helper) + $Arguments | ForEach-Object { Quote-IfNeeded $_ }) -join ' '
-    return Invoke-Process $powerShell $commandLine $Value $Environment -KeepInputOpen:$KeepInputOpen
+    return Invoke-Process $powerShell $commandLine $Value $Environment -KeepInputOpen:$KeepInputOpen -WorkingDirectory $WorkingDirectory
 }
 
 # A command line as the helper prints it for a person's terminal: taken by cmd as it is.
-function Invoke-CommandLine([string] $CommandLine) {
-    return Invoke-Process $env:ComSpec ('/d /c "' + $CommandLine + '"') $null @{}
+function Invoke-CommandLine([string] $CommandLine, [string] $WorkingDirectory) {
+    return Invoke-Process $env:ComSpec ('/d /c "' + $CommandLine + '"') $null @{} -WorkingDirectory $WorkingDirectory
 }
 
 # A run of the helper with a value, and what it must never do: say the value, or the part of it
@@ -624,6 +628,21 @@ try {
     $printed = (@($run.Out -split "`r?`n" | Where-Object { $_ })[-1]).TrimStart()
     $again = Invoke-CommandLine ($printed + ' -DryRun')
     Confirm-That 'cmd runs the command as it is printed' ($again.Code -eq 0 -and $again.Out -like '*Dry run: nothing is asked, sent or saved.*') "exit $($again.Code): $($again.Out) $($again.Err)"
+
+    # A relative -OutFile goes into the command as it was resolved, from the folder the helper ran
+    # in: the user runs the command from a folder of their own, and the agent waits for the file
+    # where it was resolved. A run that only prints the command makes nothing.
+    $relativeFolder = Join-Path $root 'relative'
+    $null = New-Item -ItemType Directory -Path $relativeFolder
+    $relativeFile = Join-Path $relativeFolder 'typed\hsm-auth.header'
+    Clear-Requests
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', 'typed\hsm-auth.header', '-NoWindow') $null -WorkingDirectory $relativeFolder
+    Confirm-That 'a relative -OutFile, no terminal: exit 6, and the command names the file as it was resolved' ($run.Code -eq 6 -and $run.Out.Contains("-File `"$helper`" -Kind `"token`" -Server `"$hsm`" -OutFile `"$relativeFile`"")) "exit $($run.Code): $($run.Out)"
+    Confirm-That 'nothing was asked or sent' ((Get-Requests).Count -eq 0) "the requests are: $(Get-Requests)"
+    Confirm-That 'nothing was made by the run that only prints the command' (-not (Test-IsThere (Join-Path $relativeFolder 'typed'))) 'a folder was made'
+    $printed = (@($run.Out -split "`r?`n" | Where-Object { $_ })[-1]).TrimStart()
+    $again = Invoke-CommandLine ($printed + ' -DryRun') $root
+    Confirm-That 'cmd runs the command as it is printed, from another folder: the same file' ($again.Code -eq 0 -and $again.Out.Contains("Save to:     $relativeFile")) "exit $($again.Code): $($again.Out) $($again.Err)"
 
     # --- What the window's helper says ------------------------------------------------------------------------------
 

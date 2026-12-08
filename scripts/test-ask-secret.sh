@@ -526,6 +526,25 @@ again="$(eval "$command --dry-run" < /dev/null 2>&1)"
 again_code=$?
 confirm_that 'a shell runs the command as it is printed' "$([ "$again_code" -eq 0 ] && has_all "$again" 'Dry run: nothing is asked, sent or saved.' && echo "$yes" || echo "$no")" "exit $again_code: $again"
 
+# A relative --out-file goes into the command as it was resolved, from the folder the helper ran
+# in: the user runs the command from a folder of their own, and the agent waits for the file where
+# it was resolved. A run that only prints the command makes nothing.
+relative_folder="$root/relative"
+mkdir -p "$relative_folder"
+relative_file="$relative_folder/typed/hsm-auth.header"
+test_folder="$PWD"
+cd "$relative_folder"
+run_without_input token --server "$hsm" --out-file typed/hsm-auth.header
+cd "$test_folder"
+confirm_that 'a relative --out-file, no terminal: exit 6, and the command names the file as it was resolved' "$([ "$code" -eq 6 ] && has_all "$out" "bash '$helper' token --server '$hsm' --out-file '$relative_file'" && echo "$yes" || echo "$no")" "exit $code: $out"
+confirm_that 'nothing was made by the run that only prints the command' "$([ ! -e "$relative_folder/typed" ] && echo "$yes" || echo "$no")" 'a folder was made'
+command="${out##*$'\n'    }"
+cd "$root"
+again="$(eval "$command --dry-run" < /dev/null 2>&1)"
+again_code=$?
+cd "$test_folder"
+confirm_that 'a shell runs the command as it is printed, from another folder: the same file' "$([ "$again_code" -eq 0 ] && has_all "$again" "Save to:     $relative_file" && echo "$yes" || echo "$no")" "exit $again_code: $again"
+
 run_without_input --help
 confirm_that '--help: exit 0' "$([ "$code" -eq 0 ] && has_all "$out" 'Asks for a secret HSM needs' && echo "$yes" || echo "$no")" "exit $code: $out"
 

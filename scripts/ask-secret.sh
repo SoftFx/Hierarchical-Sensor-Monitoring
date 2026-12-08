@@ -258,8 +258,6 @@ if [ "$dry_run" -eq 1 ]; then
   exit 0
 fi
 
-[ -d "$target_folder" ] || mkdir -p "$target_folder" || fail $exit_not_saved "The folder $target_folder cannot be made."
-
 # A word for a shell the helper does not know: in single quotes, where nothing is read. A single
 # quote inside is written outside them, as '\''. The word is cut at every single quote and put
 # together again: bash 3.2 reads the backslashes of a replacement its own way.
@@ -287,7 +285,9 @@ if [ "$use_stdin" -eq 0 ] && [ ! -t 0 ]; then
   case "$own_path" in /*) ;; *) own_path="$PWD/$own_path" ;; esac
   own_command="bash $(shell_quote "$own_path") $kind"
   [ -z "$server" ] || own_command="$own_command --server $(shell_quote "$server")"
-  [ -z "$out_file" ] || own_command="$own_command --out-file $(shell_quote "$out_file")"
+  # The file as it was resolved here, not as it was given: the command is run from a folder of the
+  # user's own, and the agent waits for the file where this run resolved it.
+  [ -z "$out_file" ] || own_command="$own_command --out-file $(shell_quote "$target")"
   [ "$force" -eq 0 ] || own_command="$own_command --force"
   [ "$skip_certificate_check" -eq 0 ] || own_command="$own_command --skip-certificate-check"
   echo 'There is no terminal here to type into, and no window was opened.'
@@ -295,6 +295,9 @@ if [ "$use_stdin" -eq 0 ] && [ ! -t 0 ]; then
   echo "    $own_command"
   exit $exit_no_terminal
 fi
+
+# After the way out without a terminal: a run that only prints the command makes nothing.
+[ -d "$target_folder" ] || mkdir -p "$target_folder" || fail $exit_not_saved "The folder $target_folder cannot be made."
 
 echo
 if [ "$kind" = token ]; then
