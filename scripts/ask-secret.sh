@@ -22,7 +22,8 @@
 #   --force                    Replace the file when it exists.
 #   --skip-certificate-check   Kind token: do not check the certificate of the server, for a
 #                              self-signed one. Whoever stands between this machine and the server
-#                              can then read the token.
+#                              can then read the token. Kind bot-token takes none: the certificate
+#                              of Telegram is checked always.
 #   --stdin                    Read the value from standard input instead of a terminal: for a
 #                              password manager that pipes it, and for the helper's own tests.
 #                              Nothing is echoed.
@@ -114,6 +115,9 @@ if [ "$kind" = token ]; then
   [ -n "$server" ] || fail $exit_usage 'Kind token needs --server, the address of the HSM server: https://<HSM_DOMAIN>.'
 else
   [ -z "$server" ] || fail $exit_usage 'Kind bot-token takes no --server: the token is checked with Telegram.'
+  # --insecure is not tied to one address: taken along from step 6 of AGENT-SETUP.md to the bot
+  # token of step 10, it would hand the token to whoever stands between this machine and Telegram.
+  [ "$skip_certificate_check" -eq 0 ] || fail $exit_usage 'Kind bot-token takes no --skip-certificate-check: the certificate of Telegram is checked always.'
 fi
 
 # An absolute http or https address without user information, query or fragment, cut after its
@@ -338,11 +342,15 @@ road_kind() {
   esac
 }
 
-# $1 = the road's kind, $2 = who did not answer, $3 = the option that skips the certificate.
+# $1 = the road's kind, $2 = who did not answer, $3 = the option that skips the certificate check,
+# for a server whose certificate the user may decide to take. Nothing for Telegram: its
+# certificate is checked always, and a bot token takes no such option.
 road_problem() {
+  local advice=''
+  [ -z "${3-}" ] || advice=" (with a self-signed one, add $3)"
   case "$1" in
-    certificate) echo "the certificate of $2 is not trusted (with a self-signed one, add $3)" ;;
-    closed) echo "the connection to $2 was closed while it was made. Most often the certificate of $2 is not trusted (with a self-signed one, add $3); a server that closes the connection does the same" ;;
+    certificate) echo "the certificate of $2 is not trusted$advice" ;;
+    closed) echo "the connection to $2 was closed while it was made. Most often the certificate of $2 is not trusted$advice; a server that closes the connection does the same" ;;
     resolve) echo "the name $2 cannot be resolved. Check the address" ;;
     connect) echo "nothing answers at $2. Check the address and the network" ;;
     timeout) echo "$2 did not answer within $timeout_seconds seconds" ;;
@@ -397,7 +405,8 @@ check_bot_token() {
   problem=''
   code=$exit_not_checked
   if [ "$curl_code" -ne 0 ]; then
-    problem="Could not check the token: $(road_problem "$(road_kind "$curl_code")" "$telegram_authority" --skip-certificate-check). Where Telegram cannot be reached, set the bot in the web UI (Configuration -> Settings, tab Telegram)."
+    # The option that skips the certificate check is not named here: a bot token takes none.
+    problem="Could not check the token: $(road_problem "$(road_kind "$curl_code")" "$telegram_authority" ''). Where Telegram cannot be reached, set the bot in the web UI (Configuration -> Settings, tab Telegram)."
     return 0
   fi
   ok="$(printf '%s' "$body" | sed -nE 's/.*"ok"[[:space:]]*:[[:space:]]*(true|false).*/\1/p' | tail -n 1)"

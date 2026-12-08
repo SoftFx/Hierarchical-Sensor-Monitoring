@@ -383,6 +383,13 @@ try {
     Confirm-That 'not a bot token: exit 2, and nothing was sent' ($run.Code -eq 2 -and $run.Out -like '*A bot token is two parts with a colon between*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
     Confirm-NothingSaved $botOtherFile
 
+    # The certificate of Telegram is checked always: the option that skips the check is for the
+    # server of a self-signed HSM alone, and is refused before the token is read.
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn', '-SkipCertificateCheck') $botGood $telegram
+    Confirm-That '-SkipCertificateCheck for a bot token: exit 1, before the token is read or sent' ($run.Code -eq 1 -and $run.Out -like '*Kind bot-token takes no -SkipCertificateCheck*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
+    Confirm-NothingSaved $botOtherFile
+
     $unreachable = @{ HSM_ASK_SECRET_TELEGRAM_API = "http://127.0.0.1:$closedPort" }
     $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botGood $unreachable
     Confirm-That 'Telegram not reached: exit 4, and where to set the bot instead' ($run.Code -eq 4 -and $run.Out -like "*Could not check the token: nothing answers at 127.0.0.1:$closedPort*" -and $run.Out -like '*set the bot in the web UI*') "exit $($run.Code): $($run.Out)"

@@ -354,6 +354,13 @@ run_with_secret '1234567890 has a space' bot-token --out-file "$bot_other_file" 
 confirm_that 'not a bot token: exit 2, and nothing was sent' "$([ "$code" -eq 2 ] && has_all "$out" 'A bot token is two parts with a colon between' && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
 confirm_nothing_saved "$bot_other_file"
 
+# The certificate of Telegram is checked always: the option that skips the check is for the server
+# of a self-signed HSM alone, and is refused before the token is read.
+clear_requests
+run_with_secret "$bot_good" bot-token --out-file "$bot_other_file" --stdin --skip-certificate-check
+confirm_that '--skip-certificate-check for a bot token: exit 1, before the token is read or sent' "$([ "$code" -eq 1 ] && has_all "$out" 'Kind bot-token takes no --skip-certificate-check' && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
+confirm_nothing_saved "$bot_other_file"
+
 HSM_ASK_SECRET_TELEGRAM_API="http://127.0.0.1:$closed_port" run_with_secret "$bot_good" bot-token --out-file "$bot_other_file" --stdin
 confirm_that 'Telegram not reached: exit 4, and where to set the bot instead' "$([ "$code" -eq 4 ] && has_all "$out" "Could not check the token: nothing answers at 127.0.0.1:$closed_port" 'set the bot in the web UI' && echo "$yes" || echo "$no")" "exit $code: $out"
 confirm_nothing_saved "$bot_other_file"

@@ -269,8 +269,9 @@ Check for every source: its sensors appear, and the history grows.
    the bot's username (`botName`) is not asked of the user. It saves both to
    `%USERPROFILE%\.hsm\telegram-bot.json` on Windows or `~/.hsm/telegram-bot.json` elsewhere,
    read as the file of step 6 is. That file is `<BOT_FILE>` below. The exit codes are those of
-   step 6. Code 4 also when Telegram cannot be reached from the user's machine: then the **USER**
-   sets the bot in the web UI instead.
+   step 6, but the helper refuses `-SkipCertificateCheck` / `--skip-certificate-check` for a bot
+   token: the certificate of Telegram is checked always. Code 4 also when Telegram cannot be
+   reached from the user's machine: then the **USER** sets the bot in the web UI instead.
 
    Switch the bot on, send the file without printing it, then delete it:
 

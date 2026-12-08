@@ -43,7 +43,8 @@ Replace the file when it exists.
 
 .PARAMETER SkipCertificateCheck
 Kind token: do not check the certificate of the server, for a self-signed one. Whoever stands
-between this machine and the server can then read the token.
+between this machine and the server can then read the token. Kind bot-token takes no
+-SkipCertificateCheck: the certificate of Telegram is checked always.
 
 .PARAMETER StdIn
 Read the value from standard input instead of a terminal: for a password manager that pipes it,
@@ -384,10 +385,14 @@ function Get-FailureKind([Exception] $Failure) {
     return 'unknown'
 }
 
-function Get-RoadProblem([string] $Failure, [string] $Authority) {
+function Get-RoadProblem([string] $Failure, [string] $Authority, [string] $SkipOption) {
+    # $SkipOption: what leaves the certificate unchecked, for a server whose certificate the user
+    # may decide to take. Nothing for Telegram: its certificate is checked always, and the option
+    # is refused for a bot token.
+    $advice = if ($SkipOption) { " (with a self-signed one, add $SkipOption)" } else { '' }
     switch ($Failure) {
-        'certificate' { return "the certificate of $Authority is not trusted (with a self-signed one, add -SkipCertificateCheck)" }
-        'closed'      { return "the connection to $Authority was closed while it was made. Most often the certificate of $Authority is not trusted (with a self-signed one, add -SkipCertificateCheck); a server that closes the connection does the same" }
+        'certificate' { return "the certificate of $Authority is not trusted$advice" }
+        'closed'      { return "the connection to $Authority was closed while it was made. Most often the certificate of $Authority is not trusted$advice; a server that closes the connection does the same" }
         'resolve'     { return "the name $Authority cannot be resolved. Check the address" }
         'connect'     { return "nothing answers at $Authority. Check the address and the network" }
         'timeout'     { return "$Authority did not answer within $timeoutSeconds seconds" }
@@ -462,7 +467,7 @@ function Test-PersonalToken([string] $Value) {
     Say "Checking the token with GET $checkUrl ..."
     $answer = Get-HttpAnswer $checkUrl $Value $false
     if ($null -ne $answer.Failure) {
-        return (New-Verdict $false $notChecked "Could not check the token: $(Get-RoadProblem $answer.Failure $authority)." $null)
+        return (New-Verdict $false $notChecked "Could not check the token: $(Get-RoadProblem $answer.Failure $authority '-SkipCertificateCheck')." $null)
     }
     if ($answer.Status -eq 200) {
         Say '  accepted (HTTP 200).'
@@ -489,6 +494,7 @@ function Test-BotToken([string] $Value) {
     # the token is the bot's.
     Say 'Checking the token with Telegram getMe ...'
     $answer = Get-HttpAnswer "$telegramRoot/bot$Value/getMe" $null $true
+    # The option that skips the certificate check is not named here: a bot token takes none.
     if ($null -ne $answer.Failure) {
         $problem = "Could not check the token: $(Get-RoadProblem $answer.Failure $telegramAuthority). Where Telegram cannot be reached, set the bot in the web UI (Configuration -> Settings, tab Telegram)."
         return (New-Verdict $false $notChecked $problem $null)
@@ -638,6 +644,12 @@ try {
     }
     if ($Kind -eq 'bot-token' -and $Server) {
         Stop-Script $usage 'Kind bot-token takes no -Server: the token is checked with Telegram.'
+    }
+    if ($Kind -eq 'bot-token' -and $SkipCertificateCheck) {
+        # The bypass is not tied to one address: taken along from step 6 of AGENT-SETUP.md to the
+        # bot token of step 10, it would hand the token to whoever stands between this machine and
+        # Telegram.
+        Stop-Script $usage 'Kind bot-token takes no -SkipCertificateCheck: the certificate of Telegram is checked always.'
     }
 
     # The parameters as they were bound, kept before a function's own $PSBoundParameters hides them.
