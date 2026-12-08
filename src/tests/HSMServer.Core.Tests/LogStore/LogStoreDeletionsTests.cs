@@ -11,7 +11,7 @@ using Xunit;
 namespace HSMServer.Core.Tests.LogStore
 {
     /// <summary>
-    /// Deletion of stored lines by filter (#2043, step 8.7, D4): the server builds the filter (names AND application AND log
+    /// Deletion of stored lines by filter (#2043, step 8.7, D4): the server builds the filter (names AND module AND kind
     /// AND window AND (extra)), an extra filter cannot widen it, a run needs the preview's token for exactly that deletion,
     /// that caller, within 10 minutes and once, and a stop reaches only a running task of the class's own tenants. Store
     /// failures are named by tenant and status, never by the store's message.
@@ -33,15 +33,15 @@ namespace HSMServer.Core.Tests.LogStore
         [Fact]
         public void TheFilter_IsTheNamesAndTheApplicationAndTheLogAndTheWindowAndTheExtraInParentheses_PerClassAndTenant()
         {
-            var plan = Deletions().Plan(Request(names: [(Zero, ["gateway", "gate\"way"]), (Seven, ["legacy"])], application: "app 1", log: "main",
+            var plan = Deletions().Plan(Request(names: [(Zero, ["gateway", "gate\"way"]), (Seven, ["legacy"])], module: "app 1", kind: "main",
                 from: new DateTime(2026, 12, 1, 0, 0, 0, 900, DateTimeKind.Utc), to: new DateTime(2026, 12, 2, 0, 0, 0, 100, DateTimeKind.Utc),
                 extra: " level:debug OR level:trace "));
 
             Assert.True(plan.Success);
             Assert.Equal([("short", Zero), ("short", Seven), ("long", Zero), ("long", Seven)], plan.Value.Tasks.Select(t => (t.ClassName, t.Tenant)));
-            Assert.Equal("{product in (\"gate\\\"way\",\"gateway\")} AND application:=\"app 1\" AND log:=\"main\" " +
+            Assert.Equal("{product in (\"gate\\\"way\",\"gateway\")} AND module:=\"app 1\" AND kind:=\"main\" " +
                          "AND _time:[2026-12-01T00:00:00Z,2026-12-02T00:00:00Z) AND (level:debug OR level:trace)", plan.Value.Tasks[0].Filter);
-            Assert.Equal("{product in (\"legacy\")} AND application:=\"app 1\" AND log:=\"main\" " +
+            Assert.Equal("{product in (\"legacy\")} AND module:=\"app 1\" AND kind:=\"main\" " +
                          "AND _time:[2026-12-01T00:00:00Z,2026-12-02T00:00:00Z) AND (level:debug OR level:trace)", plan.Value.Tasks[1].Filter);
         }
 
@@ -159,8 +159,8 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Equal(LogStoreDeletions.CountQuery(preview.Value.Counts[0].Task.Filter), count.Query);
             Assert.Equal((preview.Value.From, preview.Value.To), (count.Scope.Start.Value, count.Scope.End.Value));
             Assert.Contains(reader.Calls, c => c.Query == LogStoreDeletions.GroupsQuery("product", preview.Value.Counts[0].Task.Filter));
-            Assert.Equal(("gateway", "app", "main", 40L), (preview.Value.Counts[0].Groups[0].Name, preview.Value.Counts[0].Groups[0].Application,
-                preview.Value.Counts[0].Groups[0].Log, preview.Value.Counts[0].Groups[0].Lines));
+            Assert.Equal(("gateway", "app", "main", 40L), (preview.Value.Counts[0].Groups[0].Name, preview.Value.Counts[0].Groups[0].Module,
+                preview.Value.Counts[0].Groups[0].Kind, preview.Value.Counts[0].Groups[0].Lines));
 
             Assert.Empty(deleter.Started);
         }
@@ -229,8 +229,8 @@ namespace HSMServer.Core.Tests.LogStore
         {
             { "another extra", r => r with { Extra = "level:info" } },
             { "no extra", r => r with { Extra = null } },
-            { "another application", r => r with { Application = "other" } },
-            { "another log", r => r with { Log = "audit" } },
+            { "another module", r => r with { Module = "other" } },
+            { "another log", r => r with { Kind = "audit" } },
             { "another name", r => r with { Names = new Dictionary<LogTenant, IReadOnlyList<string>> { [Zero] = ["gateway", "other"], [Seven] = ["gateway"] } } },
             { "a tenant more", r => r with { Names = new Dictionary<LogTenant, IReadOnlyList<string>> { [Zero] = ["gateway"], [Seven] = ["gateway"], [new LogTenant(3, 0)] = ["gateway"] } } },
             { "another class", r => r with { StorageClass = "long" } },
@@ -246,7 +246,7 @@ namespace HSMServer.Core.Tests.LogStore
         {
             var deleter = new Deleter();
             var deletions = Deletions(Bundled(extraTenant: true), deleter: deleter);
-            var request = Request(storageClass: "short", application: "app", log: "main", extra: "level:debug", from: Now.AddDays(-2), to: Now.AddDays(-1));
+            var request = Request(storageClass: "short", module: "app", kind: "main", extra: "level:debug", from: Now.AddDays(-2), to: Now.AddDays(-1));
             var preview = await deletions.PreviewAsync(request, "user:a", default);
 
             _now = Now.AddSeconds(5);
@@ -427,13 +427,13 @@ namespace HSMServer.Core.Tests.LogStore
         private LogStoreDeletions Deletions(LogStoreOptions options = null, Reader reader = null, Deleter deleter = null, byte[] key = null) =>
             new(options ?? Bundled(), reader ?? new Reader(), deleter ?? new Deleter(), () => _now, key);
 
-        private static LogDeletionRequest Request((LogTenant Tenant, string[] Names)[] names = null, string storageClass = null, string application = null,
-            string log = null, DateTime? from = null, DateTime? to = null, string extra = null) => new()
+        private static LogDeletionRequest Request((LogTenant Tenant, string[] Names)[] names = null, string storageClass = null, string module = null,
+            string kind = null, DateTime? from = null, DateTime? to = null, string extra = null) => new()
         {
             Names = (names ?? [(Zero, ["gateway"]), (Seven, ["gateway"])]).ToDictionary(n => n.Tenant, n => (IReadOnlyList<string>)n.Names),
             StorageClass = storageClass,
-            Application = application,
-            Log = log,
+            Module = module,
+            Kind = kind,
             From = from,
             To = to,
             Extra = extra,
@@ -470,7 +470,7 @@ namespace HSMServer.Core.Tests.LogStore
                 WriteUri = new Uri("https://logs.example.com"),
                 AccountId = account,
                 ProjectId = 0,
-                StreamFields = ["product", "host", "application", "log"],
+                StreamFields = ["product", "host", "module", "kind"],
                 NameField = "product",
                 ReadUri = new Uri("https://logs.example.com"),
                 Read = new LogStoreLogin("reader", "read"),
@@ -504,8 +504,8 @@ namespace HSMServer.Core.Tests.LogStore
                 var rows = query.Contains("stats by (")
                     ? new List<IReadOnlyDictionary<string, string>>
                     {
-                        new Dictionary<string, string> { ["product"] = "gateway", ["application"] = "app", ["log"] = "main", ["lines"] = "40" },
-                        new Dictionary<string, string> { ["product"] = "gateway", ["application"] = "app", ["log"] = "audit", ["lines"] = "2" },
+                        new Dictionary<string, string> { ["product"] = "gateway", ["module"] = "app", ["kind"] = "main", ["lines"] = "40" },
+                        new Dictionary<string, string> { ["product"] = "gateway", ["module"] = "app", ["kind"] = "audit", ["lines"] = "2" },
                     }
                     : [new Dictionary<string, string> { ["lines"] = "42" }];
 

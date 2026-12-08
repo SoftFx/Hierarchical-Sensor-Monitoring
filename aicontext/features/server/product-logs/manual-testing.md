@@ -72,9 +72,9 @@ status()  { sudo cat /run/hsm-linux-probe-logs/status.json; }
    ```
 3. After about a minute, in vmui:
    ```
-   _time:15m {product="LogsTest", application="testapp", log="main"} "test-a"
+   _time:15m {product="LogsTest", module="testapp", kind="main"} "test-a"
    ```
-   Expected: 1 line. And `_time:15m {product="LogsTest", application="testapp", log="main"} | stats count()` counts all 3 lines of the file (plus any earlier test lines in that window).
+   Expected: 1 line. And `_time:15m {product="LogsTest", module="testapp", kind="main"} | stats count()` counts all 3 lines of the file (plus any earlier test lines in that window).
 4. `explain a.log`. Expected, at the end of the line:
    ```
    read position src-root at <size>: KEEP ChangedRecently: delivered, but changed <N> s ago, within the quiet period of 3600 s: goes in about <M> s
@@ -224,7 +224,7 @@ There is no safe way to cause a survey doubt by hand: the helper runs as root an
 1. Read the product's sources and keep their ids: `api "$HSM/api/v1/products/$PRODUCT/logs" > logs.json`. Note `revision` and `productTypeRevision`.
 2. Add a folder source that reads the hidden names but not the file itself. It is artificial; it exists only to trigger the rule. Send every existing own source with its id, plus:
    ```json
-   {"id": "hidden-test", "kind": "folder", "application": "hiddentest", "log": "main",
+   {"id": "hidden-test", "kind": "folder", "module": "hiddentest", "logKind": "main",
     "path": "/var/log/hsm/testapp/main", "include": ["*hsm-deleting*"]}
    ```
    ```bash
@@ -275,7 +275,7 @@ There is no safe way to cause a survey doubt by hand: the helper runs as root an
    ```
 5. After a minute, in vmui:
    ```
-   _time:15m {product="LogsTest", application="testapp", log="main"} (tester OR "35=A" OR "login ok")
+   _time:15m {product="LogsTest", module="testapp", kind="main"} (tester OR "35=A" OR "login ok")
    ```
 
 **Expected.**
@@ -342,7 +342,7 @@ Not covered by hand: the `; log driver not reported for: <names>` part of the co
 
 Needs Linux agent 0.18.3 or later (#2102).
 
-**Setup.** Common setup. The store is up. A folder the conventional root does not read (it reads `/var/log/hsm/<application>/<log>/<file>`), with 100 lines:
+**Setup.** Common setup. The store is up. A folder the conventional root does not read (it reads `/var/log/hsm/<module>/<kind>/<file>`), with 100 lines:
 
 ```bash
 sudo mkdir -p /var/log/hsm/idtest
@@ -353,12 +353,12 @@ seq -f "test-i $(date -Is) line %g" 1 100 | sudo tee /var/log/hsm/idtest/i.log >
 
 1. Add a folder source without an id. Read the product first (`api "$HSM/api/v1/products/$PRODUCT/logs" > logs.json`; note `revision`) and send every existing own source with its id, plus:
    ```json
-   {"kind": "folder", "application": "idtest", "log": "main", "path": "/var/log/hsm/idtest", "include": ["*.log"]}
+   {"kind": "folder", "module": "idtest", "logKind": "main", "path": "/var/log/hsm/idtest", "include": ["*.log"]}
    ```
    Expected: 200. `GET .../logs` shows the source with a new 32-character id; note it as `<id>`, and note the new `revision`.
 2. Wait until `Configuration` shows the new version `applied`, then a minute more. In vmui:
    ```
-   {product="LogsTest", application="idtest"} | stats count() rows
+   {product="LogsTest", module="idtest"} | stats count() rows
    ```
    Expected: `rows` is 100. On the machine, `sudo ls /var/lib/hsm-vector/data` lists `src-<id>`.
 3. PUT the same sources again, every id removed except the `convention:` ones:
@@ -392,6 +392,6 @@ seq -f "test-i $(date -Is) line %g" 1 100 | sudo tee /var/log/hsm/idtest/i.log >
 - `sudo journalctl -u hsm-linux-probe-logs --since -10min | grep 'removed the read positions'` shows `removed the read positions src-<id>: its source is no longer configured`.
 - `status` has no `read positions … not removed` problem.
 
-6. Optional: add the same source back (same `application` and `log`, without an id). It gets a new id and reads `i.log` from the start: `rows` becomes 300. That is expected: a removed source re-added later reads again.
+6. Optional: add the same source back (same `module` and `logKind`, without an id). It gets a new id and reads `i.log` from the start: `rows` becomes 300. That is expected: a removed source re-added later reads again.
 
 **Clean up.** Remove `idtest` from the product's sources if it is there (PUT with the remaining ids). `sudo rm -r /var/log/hsm/idtest` (the source never deletes it: it is outside the conventional root and `deleteUploaded` is off).

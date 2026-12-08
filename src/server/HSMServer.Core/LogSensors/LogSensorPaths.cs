@@ -4,8 +4,8 @@ using System.Text;
 namespace HSMServer.Core.LogSensors
 {
     /// <summary>
-    /// Where the sensors from logs live in a product (#2041): <c>.logs/&lt;application&gt;/&lt;log&gt;/&lt;sensor&gt;</c> for a
-    /// stream, <c>.logs/&lt;sensor&gt;</c> for the product. A stream is identified by its application and log, <c>-</c> for
+    /// Where the sensors from logs live in a product (#2041): <c>.logs/&lt;module&gt;/&lt;kind&gt;/&lt;sensor&gt;</c> for a
+    /// stream, <c>.logs/&lt;sensor&gt;</c> for the product. A stream is identified by its module and kind, <c>-</c> for
     /// one that is missing (owner decision 4).
     /// </summary>
     public static class LogSensorPaths
@@ -23,8 +23,8 @@ namespace HSMServer.Core.LogSensors
 
         public const int MaxSegmentLength = 64;
 
-        // Appended to an application whose segment is the name of a product-level sensor.
-        public const string ApplicationSuffix = " (application)";
+        // Appended to a module whose segment is the name of a product-level sensor.
+        public const string ModuleSuffix = " (module)";
 
 
         /// <summary>
@@ -58,7 +58,7 @@ namespace HSMServer.Core.LogSensors
             return text.Length == 0 ? Missing : text;
         }
 
-        public static string Stream(string application, string log, string name) => $"{Node}/{application}/{log}/{name}";
+        public static string Stream(string module, string kind, string name) => $"{Node}/{module}/{kind}/{name}";
 
         public static string Product(string name) => $"{Node}/{name}";
     }

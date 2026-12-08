@@ -31,13 +31,13 @@ export function newStep(kind: string): RuleStep {
 }
 
 export function newRule(): ParsingRule {
-    return { application: '*', log: '*', steps: [newStep('parse')] };
+    return { module: '*', kind: '*', steps: [newStep('parse')] };
 }
 
 // Whether the structured editor shows every member of every step: a step of a kind it does not know, or a member it does
 // not show, is edited in the JSON.
 export function structuredCovers(rules: ParsingRule[]): boolean {
-    const ruleMembers = new Set(['id', 'application', 'log', 'steps']);
+    const ruleMembers = new Set(['id', 'module', 'kind', 'steps']);
 
     return rules.every(rule => rule && typeof rule === 'object' && Array.isArray(rule.steps)
         && Object.keys(rule).every(member => ruleMembers.has(member))
@@ -72,8 +72,8 @@ function ruleCard(rules: ParsingRule[], rule: ParsingRule, index: number, option
 
     const grid = el('div', { className: 'row g-2 mb-2' },
         textField({ id: id('id'), label: 'Id', errorKey: `${key}.id`, column: 'col-md-4', placeholder: 'given by the server' }, rule.id, set('id')),
-        textField({ id: id('application'), label: 'Application (glob)', errorKey: `${key}.application`, column: 'col-md-4', placeholder: '*' }, rule.application, set('application', '*')),
-        textField({ id: id('log'), label: 'Log (glob)', errorKey: `${key}.log`, column: 'col-md-4', placeholder: '*' }, rule.log, set('log', '*')));
+        textField({ id: id('module'), label: 'Module (glob)', errorKey: `${key}.module`, column: 'col-md-4', placeholder: '*' }, rule.module, set('module', '*')),
+        textField({ id: id('kind'), label: 'Kind (glob)', errorKey: `${key}.kind`, column: 'col-md-4', placeholder: '*' }, rule.kind, set('kind', '*')));
 
     const steps = el('div', { className: 'ps-2 border-start', attrs: { 'data-error-key': `${key}.steps` } });
 
@@ -198,8 +198,8 @@ export function renderRoutes(list: HTMLElement, routes: ClassRoute[], choices: C
         };
 
         list.appendChild(el('div', { className: 'row g-2 align-items-end mb-2', attrs: { 'data-error-key': key } },
-            textField({ id: id('application'), label: 'Application (glob)', errorKey: `${key}.application`, column: 'col-md-3', placeholder: '*' }, route.application, set('application', '*')),
-            textField({ id: id('log'), label: 'Log (glob)', errorKey: `${key}.log`, column: 'col-md-3', placeholder: '*' }, route.log, set('log', '*')),
+            textField({ id: id('module'), label: 'Module (glob)', errorKey: `${key}.module`, column: 'col-md-3', placeholder: '*' }, route.module, set('module', '*')),
+            textField({ id: id('kind'), label: 'Kind (glob)', errorKey: `${key}.kind`, column: 'col-md-3', placeholder: '*' }, route.kind, set('kind', '*')),
             classField({ id: id('class'), label: 'Class', errorKey: `${key}.class`, column: 'col-md-3' }, choices, route.class, false, set('class')),
             el('div', { className: 'col-md-3 d-flex' }, itemButtons(routes, index, options, 'route'))));
     });
@@ -224,7 +224,7 @@ export function classField(fieldOptions: { id: string; label: string; errorKey: 
 
 // === What is not kept ===
 
-// Every drop step of the rules: lines of these applications and logs whose field holds one of the values are not stored.
+// Every drop step of the rules: lines of these modules and kinds whose field holds one of the values are not stored.
 export function renderDrops(body: HTMLElement, rules: ParsingRule[], options: ListOptions): void {
     body.replaceChildren();
 
@@ -239,7 +239,7 @@ export function renderDrops(body: HTMLElement, rules: ParsingRule[], options: Li
         });
 
         body.appendChild(el('tr', {},
-            cell(`${rule.application ?? '*'} / ${rule.log ?? '*'}`, 'text-break'),
+            cell(`${rule.module ?? '*'} / ${rule.kind ?? '*'}`, 'text-break'),
             cell(rule.id ? `${rule.id}, step ${j + 1}` : `rule ${i + 1}, step ${j + 1}`, 'text-break small'),
             cell(step.field ?? '', 'text-break'),
             el('td', {}, values),

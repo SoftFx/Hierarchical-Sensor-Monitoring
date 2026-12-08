@@ -45,8 +45,8 @@ test.describe('Product logs page: rules preview', () => {
     await page.locator('#plAddRule').click();
     await page.locator('#plRule0_s0_pattern').fill('user=(?P<user>[a-z]+)');
 
-    await page.locator('#plPreviewApplication').fill('gateway');
-    await page.locator('#plPreviewLog').fill('main');
+    await page.locator('#plPreviewModule').fill('gateway');
+    await page.locator('#plPreviewKind').fill('main');
     await page.locator('#plPreviewLines').fill(`user=bob {"token":"hunter2-secret-value"}\n${markup}`);
 
     const answered = page.waitForResponse(r => r.url().includes('/ProductLogs/PreviewProductTypeRules'));

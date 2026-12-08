@@ -20,7 +20,7 @@ namespace HSMServer.Core.LogSensors
     }
 
 
-    /// <summary>What a log-based sensor is posted for: each stream (application and log) of a product, or the product.</summary>
+    /// <summary>What a log-based sensor is posted for: each stream (module and kind) of a product, or the product.</summary>
     public enum LogSensorGroup : byte
     {
         Stream = 0,
@@ -70,7 +70,7 @@ namespace HSMServer.Core.LogSensors
     /// <summary>
     /// A log-based sensor of a product type (#2041, owner decision 3): a structured statistics query, never a free LogsQL
     /// pipe, so that no value from the logs reaches HSM. Run on its period over the window that ends at each period
-    /// boundary, against the lines of every product of the type; posted under <c>.logs/&lt;application&gt;/&lt;log&gt;/&lt;Name&gt;</c>
+    /// boundary, against the lines of every product of the type; posted under <c>.logs/&lt;module&gt;/&lt;kind&gt;/&lt;Name&gt;</c>
     /// (group stream) or <c>.logs/&lt;Name&gt;</c> (group product).
     /// </summary>
     public sealed record LogSensorDefinition

@@ -274,7 +274,7 @@ namespace HSMServer.Core.Tests.Controllers
                 [
                     new LogParsingRuleDto
                     {
-                        Application = "gateway*",
+                        Module = "gateway*",
                         Steps =
                         [
                             new LogRuleStepDto { Kind = "parse", Parser = "json" },
@@ -282,7 +282,7 @@ namespace HSMServer.Core.Tests.Controllers
                         ],
                     },
                 ],
-                ClassRoutes = [new LogClassRouteDto { Application = "gateway*", Log = "audit", Class = "long" }],
+                ClassRoutes = [new LogClassRouteDto { Module = "gateway*", Kind = "audit", Class = "long" }],
                 DefaultClass = "standard",
             });
 
@@ -291,7 +291,7 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal("jsonKeys", Assert.Single(type.MaskingRules).Kind);
             Assert.Equal(["parse", "convert"], Assert.Single(type.ParsingRules).Steps.Select(s => s.Kind));
             Assert.Equal("json", type.ParsingRules[0].Steps[0].Parser);
-            Assert.Equal("*", type.ParsingRules[0].Log);
+            Assert.Equal("*", type.ParsingRules[0].Kind);
             Assert.Equal("long", Assert.Single(type.ClassRoutes).Class);
 
             var typed = Controller().SetProductLogType(product.Id, new SetProductLogTypeRequestDto { ProductType = name });
@@ -411,7 +411,7 @@ namespace HSMServer.Core.Tests.Controllers
 
             var result = Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto
             {
-                Sources = [new LogSourceDto { Kind = "folder", Path = "C:/logs", Application = "app" }, new LogSourceDto { Kind = "syslog" }],
+                Sources = [new LogSourceDto { Kind = "folder", Path = "C:/logs", Module = "app" }, new LogSourceDto { LogKind = "syslog" }],
             });
 
             Assert.Equal(422, StatusOf(result));
@@ -430,7 +430,7 @@ namespace HSMServer.Core.Tests.Controllers
                 [
                     new LogSourceDto { Id = LogSource.ConventionRootId, Kind = "folder", Enabled = false },
                     new LogSourceDto { Id = LogSource.ConventionContainersId, Kind = "containers", IncludeNames = ["gateway"] },
-                    new LogSourceDto { Kind = "folder", Origin = "convention", Application = "app", Log = "main", Path = "/var/log/app", Include = ["*.log"] },
+                    new LogSourceDto { Kind = "folder", Origin = "convention", Module = "app", LogKind = "main", Path = "/var/log/app", Include = ["*.log"] },
                 ],
             });
 
@@ -467,7 +467,7 @@ namespace HSMServer.Core.Tests.Controllers
         {
             var (product, type) = await WorldAsync();
             var revision = Assert.IsType<ProductLogsDto>(BodyOf(Controller().GetProductLogs(product.Id))).Revision;
-            var folder = new LogSourceDto { Kind = "folder", Path = "C:/logs/a", Include = ["*.log"], Application = "a", Log = "main" };
+            var folder = new LogSourceDto { Kind = "folder", Path = "C:/logs/a", Include = ["*.log"], Module = "a", LogKind = "main" };
 
             var set = Controller().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto { Sources = [folder], ExpectedRevision = revision });
             Assert.Equal(200, StatusOf(set));
@@ -490,7 +490,7 @@ namespace HSMServer.Core.Tests.Controllers
         public async Task TheProductsDisabledTypeSources_AreRefusedAfterTheTypeChanged()
         {
             var (product, type) = await WorldAsync();
-            LogSourceDto TypeSource(string id) => new() { Id = id, Kind = "folder", Path = $"C:/logs/{id}", Include = ["*.log"], Application = id, Log = "main" };
+            LogSourceDto TypeSource(string id) => new() { Id = id, Kind = "folder", Path = $"C:/logs/{id}", Include = ["*.log"], Module = id, LogKind = "main" };
 
             Assert.Equal(200, StatusOf(Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [TypeSource("srv-a")] })));
             Assert.Equal(200, StatusOf(Controller().SetProductLogType(product.Id, new SetProductLogTypeRequestDto { ProductType = type })));
@@ -566,7 +566,7 @@ namespace HSMServer.Core.Tests.Controllers
         {
             var (_, type) = await WorldAsync();
             var revision = _model.GetProductType(type).Value.Revision;
-            var folder = new LogSourceDto { Kind = "folder", Path = "C:/logs/a", Include = ["*.log"], Application = "a", Log = "main" };
+            var folder = new LogSourceDto { Kind = "folder", Path = "C:/logs/a", Include = ["*.log"], Module = "a", LogKind = "main" };
 
             var set = Controller().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [folder], ExpectedRevision = revision });
             Assert.Equal(200, StatusOf(set));
@@ -606,7 +606,7 @@ namespace HSMServer.Core.Tests.Controllers
         {
             var (product, type) = await WorldAsync();
             var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
-            var folder = new LogSourceDto { Kind = "folder", Path = "C:/logs/a", Include = ["*.log"], Application = "a", Log = "main" };
+            var folder = new LogSourceDto { Kind = "folder", Path = "C:/logs/a", Include = ["*.log"], Module = "a", LogKind = "main" };
 
             var productRevision = tools.GetProductLogs(product.Id).Revision;
             Assert.Equal(productRevision + 1, tools.SetProductLogSources([folder], product.Id, expectedRevision: productRevision).Revision);

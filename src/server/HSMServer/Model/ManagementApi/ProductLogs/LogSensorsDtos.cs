@@ -26,14 +26,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
     /// <summary>
     /// A log-based sensor: a statistic of the lines its LogsQL filter selects, over a window that ends at every period
-    /// boundary, per stream (application and log) or per product.
+    /// boundary, per stream (module and kind) or per product.
     /// </summary>
     public sealed record LogSensorDefinitionDto
     {
         // Given by the server when missing ("sensor-N"); keeps the sensor's state across a rename.
         public string Id { get; init; }
 
-        // The last segment of the sensor's path: .logs/<application>/<log>/<name>, or .logs/<name> for group "product".
+        // The last segment of the sensor's path: .logs/<module>/<kind>/<name>, or .logs/<name> for group "product".
         public string Name { get; init; }
 
         public string Description { get; init; }
@@ -92,12 +92,12 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     }
 
 
-    /// <summary>A stream of a product's logs: posted under .logs/&lt;application&gt;/&lt;log&gt;.</summary>
+    /// <summary>A stream of a product's logs: posted under .logs/&lt;module&gt;/&lt;kind&gt;.</summary>
     public sealed record ProductLogStreamDto
     {
-        public string Application { get; init; }
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         public string Class { get; init; }
 

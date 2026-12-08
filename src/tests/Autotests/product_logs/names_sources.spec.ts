@@ -101,8 +101,8 @@ test.describe('Product logs page: names and sources', () => {
 
     await page.locator('#plNewSourceKind').selectOption('folder');
     await page.locator('#plAddSource').click();
-    await page.locator('#plSource0_application').fill('plapp');
-    await page.locator('#plSource0_log').fill('main');
+    await page.locator('#plSource0_module').fill('plapp');
+    await page.locator('#plSource0_logKind').fill('main');
     await page.locator('#plSource0_path').fill('/var/log/plapp');
     await expect(page.locator('#plSourcesDirty')).toBeVisible();
 
@@ -121,7 +121,7 @@ test.describe('Product logs page: names and sources', () => {
   test('A draft saved after someone else changed the sources is refused with 409, and the draft is kept', async ({ adminPage: page }) => {
     await openProduct(page);
 
-    await page.locator('#plSource0_log').fill('changed-here');
+    await page.locator('#plSource0_logKind').fill('changed-here');
 
     // Someone else saves the product's sources meanwhile (an empty list), with the page's own antiforgery token.
     const token = await page.locator('#productLogsPage input[name="__RequestVerificationToken"]').inputValue();
@@ -135,11 +135,11 @@ test.describe('Product logs page: names and sources', () => {
 
     await expect(page.locator('#plSourcesConflict')).toBeVisible();
     await expect(page.locator('#plSourcesConflict')).toContainText('Changed by someone else');
-    await expect(page.locator('#plSource0_log')).toHaveValue('changed-here');
+    await expect(page.locator('#plSource0_logKind')).toHaveValue('changed-here');
 
     await page.locator('#plSourcesReload').click();
     await expect(page.locator('#plSourcesConflict')).toBeHidden();
-    await expect(page.locator('#plSource0_log')).toHaveCount(0);
+    await expect(page.locator('#plSource0_logKind')).toHaveCount(0);
   });
 
   test('The conventional root is switched off from the kind select', async ({ adminPage: page }) => {
@@ -172,7 +172,7 @@ test.describe('Product logs page: names and sources', () => {
       const response = await route.fetch();
       const json = await response.json();
       json.productType = 'held-type';
-      json.sources = [{ id: 'from-first', kind: 'folder', application: 'first', log: 'main', path: '/var/log/first', include: ['*.log'], enabled: true }];
+      json.sources = [{ id: 'from-first', kind: 'folder', module: 'first', logKind: 'main', path: '/var/log/first', include: ['*.log'], enabled: true }];
       await route.fulfill({ response, json });
     });
 

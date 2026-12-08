@@ -294,6 +294,14 @@ namespace HSMServer.ServerConfiguration
                     if (tenants.Take(t).Any(other => other?.AccountId == tenant.AccountId && other?.ProjectId == tenant.ProjectId))
                         errors.Add($"{tenantAt}: the tenant {tenant.AccountId}:{tenant.ProjectId} is listed twice.");
 
+                    if (RenamedStampedFields(tenant.StreamFields) is { } renamed)
+                    {
+                        warnings.Add($"{tenantAt}.{nameof(LogStoreTenantConfig.StreamFields)} named application and log, the fields HSM's hosts " +
+                                     $"stamped before #2118: now '{renamed}' (was '{tenant.StreamFields}'), written back to the settings.");
+                        // The resave after Resolve keeps the new list.
+                        tenant.StreamFields = renamed;
+                    }
+
                     var streamFields = SplitFields(tenant.StreamFields, $"{tenantAt}.{nameof(LogStoreTenantConfig.StreamFields)}", errors);
                     var tenantWrite = tenant.Write is null ? write : ToLogin(tenant.Write, $"{tenantAt}.{nameof(LogStoreTenantConfig.Write)}", errors);
                     var tenantRead = tenant.Read is null ? read : ToLogin(tenant.Read, $"{tenantAt}.{nameof(LogStoreTenantConfig.Read)}", errors);
@@ -447,6 +455,20 @@ namespace HSMServer.ServerConfiguration
         {
             if (name is null || !FieldNameRegex().IsMatch(name))
                 errors.Add($"{key}: '{name}' is not a field name (letters, digits, '_', '.', '-', not starting with a digit).");
+        }
+
+        // #2118 renamed the fields HSM's hosts stamp on every line from application and log to module and kind. A tenant's
+        // stream fields that name both old fields (and neither new one) were set for HSM's lines: the new list, the order
+        // kept; null when there is nothing to rename. Any other list is the operator's own and stays as set.
+        internal static string RenamedStampedFields(string text)
+        {
+            var fields = (text ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+            if (!fields.Contains("application", StringComparer.Ordinal) || !fields.Contains("log", StringComparer.Ordinal) ||
+                fields.Contains("module", StringComparer.Ordinal) || fields.Contains("kind", StringComparer.Ordinal))
+                return null;
+
+            return string.Join(",", fields.Select(f => f switch { "application" => "module", "log" => "kind", _ => f }));
         }
 
         private static IReadOnlyList<string> SplitFields(string text, string key, List<string> errors)

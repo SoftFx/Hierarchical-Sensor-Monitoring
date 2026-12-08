@@ -46,7 +46,7 @@ namespace HSMServer.Core.ProductLogs
         /// </summary>
         public static readonly IReadOnlySet<string> StampedFields = new HashSet<string>(StringComparer.Ordinal)
         {
-            "product", "product_type", "host", "application", "log",
+            "product", "product_type", "host", "module", "kind",
         };
 
         public static readonly IReadOnlySet<string> ReservedFields = new HashSet<string>(
@@ -79,7 +79,7 @@ namespace HSMServer.Core.ProductLogs
         public static partial Regex FieldNameRegex();
 
         [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
-        public static partial Regex ApplicationNameRegex();
+        public static partial Regex ModuleNameRegex();
 
         [GeneratedRegex(@"^[A-Za-z0-9._\-*?]{1,64}$")]
         public static partial Regex GlobRegex();
@@ -210,7 +210,7 @@ namespace HSMServer.Core.ProductLogs
         /// gives. A source without an id keeps the id of the candidate
         /// <list type="number">
         /// <item>equal to it in everything but the id, when no other candidate and no other source without an id are; else</item>
-        /// <item>of its kind, application and log (ordinal), when it is the only candidate and the only source without an id
+        /// <item>of its kind, module and log kind (ordinal), when it is the only candidate and the only source without an id
         /// of that key.</item>
         /// </list>
         /// Anything else is not one to one, and is not guessed: such a source gets a new id.
@@ -247,7 +247,7 @@ namespace HSMServer.Core.ProductLogs
             return known;
         }
 
-        private static (LogSourceKind Kind, string Application, string Log) MatchingKey(LogSource source) => (source.Kind, source.Application, source.Log);
+        private static (LogSourceKind Kind, string Module, string LogKind) MatchingKey(LogSource source) => (source.Kind, source.Module, source.LogKind);
 
         /// <summary>Whether two sources are equal in everything but the id; a missing list equals an empty one.</summary>
         private static bool SameContent(LogSource a, LogSource b)
@@ -255,7 +255,7 @@ namespace HSMServer.Core.ProductLogs
             static bool Same(IReadOnlyList<string> x, IReadOnlyList<string> y) => (x ?? []).SequenceEqual(y ?? [], StringComparer.Ordinal);
 
             return a.Kind == b.Kind && a.Origin == b.Origin && a.Enabled == b.Enabled &&
-                   a.Application == b.Application && a.Log == b.Log && a.Path == b.Path &&
+                   a.Module == b.Module && a.LogKind == b.LogKind && a.Path == b.Path &&
                    Same(a.Include, b.Include) && Same(a.Exclude, b.Exclude) && a.DeleteUploaded == b.DeleteUploaded &&
                    a.FingerprintLines == b.FingerprintLines && a.SkipHeaderLines == b.SkipHeaderLines &&
                    Same(a.Channels, b.Channels) && a.EventFilter == b.EventFilter && Same(a.Units, b.Units) &&
@@ -270,13 +270,13 @@ namespace HSMServer.Core.ProductLogs
 
             if (named && !isConvention)
             {
-                CheckApplicationName(source.Application, $"{key}.application", errors, required: true);
-                CheckApplicationName(source.Log, $"{key}.log", errors, required: true);
+                CheckModuleName(source.Module, $"{key}.module", errors, required: true);
+                CheckModuleName(source.LogKind, $"{key}.logKind", errors, required: true);
             }
             else
             {
-                CheckApplicationName(source.Application, $"{key}.application", errors, required: false);
-                CheckApplicationName(source.Log, $"{key}.log", errors, required: false);
+                CheckModuleName(source.Module, $"{key}.module", errors, required: false);
+                CheckModuleName(source.LogKind, $"{key}.logKind", errors, required: false);
             }
 
             if (source.Kind != LogSourceKind.Folder)
@@ -314,7 +314,7 @@ namespace HSMServer.Core.ProductLogs
 
                     // A folder under a Windows path is read only by Windows agents: its masks get the Windows rules. The
                     // conventional root is read by Linux and Windows agents alike: its masks keep the Linux rules, and its
-                    // include names <application>/<log>/<file>, the shape a Windows agent's stamp takes them from.
+                    // include names <module>/<kind>/<file>, the shape a Windows agent's stamp takes them from.
                     var windows = !isConvention && Host.WindowsPaths.LooksLikeWindows(source.Path);
 
                     CheckMasks(source.Include, $"{key}.include", errors, windows, conventionalRootInclude: isConvention);
@@ -432,8 +432,8 @@ namespace HSMServer.Core.ProductLogs
                         continue;
                     }
 
-                    CheckGlob(route.Application, $"{key}.application", errors);
-                    CheckGlob(route.Log, $"{key}.log", errors);
+                    CheckGlob(route.Module, $"{key}.module", errors);
+                    CheckGlob(route.Kind, $"{key}.kind", errors);
                     CheckClass(route.Class, $"{key}.class", classes, errors, required: true);
                 }
 
@@ -511,8 +511,8 @@ namespace HSMServer.Core.ProductLogs
             }
 
             CheckRuleId(rule.Id, $"{key}.id", ids, errors);
-            CheckGlob(rule.Application, $"{key}.application", errors);
-            CheckGlob(rule.Log, $"{key}.log", errors);
+            CheckGlob(rule.Module, $"{key}.module", errors);
+            CheckGlob(rule.Kind, $"{key}.kind", errors);
 
             var steps = rule.Steps ?? [];
 
@@ -844,7 +844,7 @@ namespace HSMServer.Core.ProductLogs
                 errors.Add(key, $"The storage class '{name}' is not one of the store's: {string.Join(", ", classes)}.");
         }
 
-        private static void CheckApplicationName(string name, string key, Errors errors, bool required)
+        private static void CheckModuleName(string name, string key, Errors errors, bool required)
         {
             if (name is null)
             {
@@ -853,7 +853,7 @@ namespace HSMServer.Core.ProductLogs
                 return;
             }
 
-            if (!ApplicationNameRegex().IsMatch(name))
+            if (!ModuleNameRegex().IsMatch(name))
                 errors.Add(key, "1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit.");
         }
 
@@ -905,8 +905,8 @@ namespace HSMServer.Core.ProductLogs
             else if (masks.FirstOrDefault(m => Host.HostConfigurationSchema.CheckPlainName(m) is not null) is { } notPlain)
                 errors.Add(key, $"The mask '{notPlain}': {Host.HostConfigurationSchema.CheckPlainName(notPlain)}.");
             else if (conventionalRootInclude && masks.FirstOrDefault(m => !Host.HostConfigurationComposer.IsConventionalRootInclude(m)) is { } badShape)
-                errors.Add(key, $"The mask '{badShape}' of the conventional root names <application>/<log>/<file>: three parts, no '**' " +
-                                "(a Windows agent takes the application and the log from the two parts before the file name).");
+                errors.Add(key, $"The mask '{badShape}' of the conventional root names <module>/<kind>/<file>: three parts, no '**' " +
+                                "(a Windows agent takes the module and the kind from the two parts before the file name).");
 
             CheckNoSecretReference(masks, key, errors);
         }

@@ -34,7 +34,7 @@ namespace HSMServer.Controllers
         /// The log catalog. Without productId: a page of the visible root products whose logs are in use, ordered by name.
         /// With productId: that root product, also when its logs are not in use (logsInUse false). Per product: its log
         /// names, one store per storage class and tenant holding them (query address, API, language, tenant headers,
-        /// retention, the LogsQL filter of its names), class routes, the applications and logs declared and observed in
+        /// retention, the LogsQL filter of its names), class routes, the modules and kinds declared and observed in
         /// the last 7 days, the fields to filter on. Never a write address, login, secret, source path or rule text. An
         /// unknown or invisible product answers the same 404.
         /// </summary>

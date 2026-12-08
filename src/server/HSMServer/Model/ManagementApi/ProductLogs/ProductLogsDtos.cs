@@ -86,7 +86,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     /// <summary>One thing a host reads logs from. The kind decides which of the kind-specific fields apply.</summary>
     public sealed record LogSourceDto
     {
-        // Generated from the kind and the application and log when omitted; "convention:root" and
+        // Generated from the kind, the module and the log kind when omitted; "convention:root" and
         // "convention:containers" change or switch off the conventional sources.
         public string Id { get; init; }
 
@@ -98,9 +98,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public bool? Enabled { get; init; }
 
-        public string Application { get; init; }
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string LogKind { get; init; }
 
         public string Path { get; init; }
 
@@ -246,10 +246,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     {
         public string Id { get; init; }
 
-        // Globs over the application and log of a line (* and ?); default "*".
-        public string Application { get; init; }
+        // Globs over the module and kind of a line (* and ?); default "*".
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         public IReadOnlyList<LogRuleStepDto> Steps { get; init; }
     }
@@ -301,9 +301,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
     public sealed record LogClassRouteDto
     {
-        public string Application { get; init; }
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         public string Class { get; init; }
     }

@@ -88,7 +88,7 @@ namespace HSMServer.Core.ProductLogs.Preview
         /// <summary>The query of one class: the window, newest first, at most <see cref="MaxLines"/> rows, only the fields the preview reads.</summary>
         public static string Query(string nameField, DateTime fromUtc, DateTime toUtc) =>
             $"{LogSensorQueries.TimeFilter(fromUtc, toUtc)} | sort by (_time desc) | limit {MaxLines} " +
-            $"| fields _time, _msg, {LogSensorQueries.Application}, {LogSensorQueries.Log}, {Host}, {LogsQlFilter.Quote(nameField)}";
+            $"| fields _time, _msg, {LogSensorQueries.Module}, {LogSensorQueries.Kind}, {Host}, {LogsQlFilter.Quote(nameField)}";
 
 
         /// <param name="names">The log names to read, per tenant (<see cref="ProductLogsService.GetReadableNames"/>).</param>
@@ -199,8 +199,8 @@ namespace HSMServer.Core.ProductLogs.Preview
                     rows.Add((TimeOf(row.GetValueOrDefault("_time")), new LogPreviewInput
                     {
                         Message = message,
-                        Application = row.GetValueOrDefault(LogSensorQueries.Application),
-                        Log = row.GetValueOrDefault(LogSensorQueries.Log),
+                        Module = row.GetValueOrDefault(LogSensorQueries.Module),
+                        Kind = row.GetValueOrDefault(LogSensorQueries.Kind),
                         Host = row.GetValueOrDefault(Host),
                         Product = row.GetValueOrDefault(target.NameField),
                     }));

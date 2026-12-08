@@ -3,7 +3,7 @@ using Xunit;
 
 namespace HSMServer.Core.Tests.ProductLogs
 {
-    // The class of an application and log on the server (#2042): the host configuration (step 3) and the log catalog
+    // The class of an module and kind on the server (#2042): the host configuration (step 3) and the log catalog
     // (step 7) read it from one helper, so the class the catalog names is the class the hosts write to.
     public class LogClassRoutesTests
     {

@@ -115,8 +115,8 @@ namespace HSMServer.Core.Tests.ProductLogs
                     ".service == \"gateway-eu\""),
                 Test("more long stream fields than fit", "stamp-root",
                     crowded, $"{HostConfigurationComposer.RouterId}.short",
-                    fits, ".truncated == true", "starts_with(string!(.message), \"\U0001F600\")", ".service == \"gateway-eu\"", ".application == \"api\"",
-                    ".log == \"main\"", $".file == \"{file}\"", "!exists(.s0)", $"to_int!(.original_bytes) > {HostConfigurationComposer.MaxEventBytes}"));
+                    fits, ".truncated == true", "starts_with(string!(.message), \"\U0001F600\")", ".service == \"gateway-eu\"", ".module == \"api\"",
+                    ".kind == \"main\"", $".file == \"{file}\"", "!exists(.s0)", $"to_int!(.original_bytes) > {HostConfigurationComposer.MaxEventBytes}"));
 
             Run(folder =>
             {
@@ -138,7 +138,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                 Test("a line under the conventional root", "stamp-root",
                     new JsonObject { ["message"] = "8=FIX.4.4|554=hunter2|58=x", ["file"] = "/var/log/hsm/api/main/a.log", ["host"] = "h" },
                     $"{HostConfigurationComposer.RouterId}.short",
-                    ".product == \"gateway-eu\"", ".product_type == \"gateway\"", ".application == \"api\"", ".log == \"main\"",
+                    ".product == \"gateway-eu\"", ".product_type == \"gateway\"", ".module == \"api\"", ".kind == \"main\"",
                     "contains(string!(.message), \"554=***\")", "!contains(string!(.message), \"hunter2\")", "!exists(.time_adjusted)"),
                 VrlTest("a time older than half the class's retention becomes the time it was processed", "stamp-root",
                     ".message = \"old\"\n.file = \"/var/log/hsm/api/main/a.log\"\n.timestamp = t'2001-01-01T00:00:00Z'",
@@ -155,10 +155,10 @@ namespace HSMServer.Core.Tests.ProductLogs
                     $"{HostConfigurationComposer.RouterId}.short", ".time_adjusted == true"),
                 Test("a class route goes to its class", "stamp-root",
                     new JsonObject { ["message"] = "x", ["file"] = "/var/log/hsm/audit/trail/a.log" },
-                    $"{HostConfigurationComposer.RouterId}.long", ".application == \"audit\""),
+                    $"{HostConfigurationComposer.RouterId}.long", ".module == \"audit\""),
                 Test("container output is masked and goes to the containers sink of its class", "stamp-containers",
                     new JsonObject { ["message"] = "8=FIX.4.4|554=hunter2|58=x", ["container_name"] = "/gateway-web-1", ["stream"] = "stderr" },
-                    $"{HostConfigurationComposer.ContainersRouterId}.short", ".application == \"gateway-web-1\"", ".log == \"stderr\"",
+                    $"{HostConfigurationComposer.ContainersRouterId}.short", ".module == \"gateway-web-1\"", ".kind == \"stderr\"",
                     "!contains(string!(.message), \"hunter2\")"),
                 Test("a rule cannot change whose line it is", "stamp-srv-logs",
                     new JsonObject { ["message"] = "{\"product\": \"other\", \"host\": \"forged\", \"level\": \"info\"}" },
@@ -179,7 +179,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
-        // The Windows configuration's VRL (#2040, part W2) in Vector 0.63: the stamp takes the application and the log from the
+        // The Windows configuration's VRL (#2040, part W2) in Vector 0.63: the stamp takes the module and the kind from the
         // last parts of the path with either separator, and drops a file line's trailing CR before the masking. The Windows
         // sources themselves do not run in Linux Vector: each is replaced by a stand-in, the lines are inserted at the stamps.
         [VectorFact]
@@ -213,19 +213,19 @@ namespace HSMServer.Core.Tests.ProductLogs
                 Test("a line under the conventional root, CR LF", "stamp-root",
                     new JsonObject { ["message"] = "8=FIX.4.4|554=hunter2|58=x\r", ["file"] = "C:\\ProgramData\\HSM\\logs\\api\\main\\a.log" },
                     $"{HostConfigurationComposer.RouterId}.short",
-                    ".application == \"api\"", ".log == \"main\"", ".message == \"8=FIX.4.4|554=***|58=x\"", "!contains(string!(.message), \"hunter2\")"),
+                    ".module == \"api\"", ".kind == \"main\"", ".message == \"8=FIX.4.4|554=***|58=x\"", "!contains(string!(.message), \"hunter2\")"),
                 Test("mixed separators", "stamp-root",
                     new JsonObject { ["message"] = "x", ["file"] = "C:\\ProgramData\\HSM\\logs/audit/trail/a.log" },
-                    $"{HostConfigurationComposer.RouterId}.long", ".application == \"audit\"", ".log == \"trail\""),
+                    $"{HostConfigurationComposer.RouterId}.long", ".module == \"audit\"", ".kind == \"trail\""),
                 Test("a path too short names nothing", "stamp-root",
                     new JsonObject { ["message"] = "x", ["file"] = "a.log" },
-                    $"{HostConfigurationComposer.RouterId}.short", ".application == \"\"", ".log == \"\""),
+                    $"{HostConfigurationComposer.RouterId}.short", ".module == \"\"", ".kind == \"\""),
                 Test("a folder source's line loses its CR only at the end", "stamp-win-folder",
                     new JsonObject { ["message"] = "a\rb\r", ["file"] = "C:\\Logs\\Gateway\\x.log" },
-                    $"{HostConfigurationComposer.RouterId}.short", ".message == \"a\\rb\"", ".application == \"api\"", ".log == \"win\""),
+                    $"{HostConfigurationComposer.RouterId}.short", ".message == \"a\\rb\"", ".module == \"api\"", ".kind == \"win\""),
                 Test("an event keeps its text", "stamp-events",
                     new JsonObject { ["message"] = "first\r\nsecond\r\n", ["channel"] = "Application", ["event_id"] = 1000 },
-                    $"{HostConfigurationComposer.RouterId}.short", ".message == \"first\\r\\nsecond\\r\\n\"", ".application == \"windows\"", ".log == \"events\""));
+                    $"{HostConfigurationComposer.RouterId}.short", ".message == \"first\\r\\nsecond\\r\\n\"", ".module == \"windows\"", ".kind == \"events\""));
 
             Run(folder =>
             {

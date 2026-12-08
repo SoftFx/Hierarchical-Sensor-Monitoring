@@ -121,7 +121,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
     /// <summary>
     /// The volumes of the store over a window (#2043, D5: on demand): per class, the lines and bytes of the message per log
-    /// name, application and log, largest first, with the product the name belongs to. Kept for 10 minutes per class and
+    /// name, module and kind, largest first, with the product the name belongs to. Kept for 10 minutes per class and
     /// window.
     /// </summary>
     public sealed record LogVolumesDto
@@ -167,9 +167,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // The value of the class's name field: any text a write login holder sent.
         public string Name { get; init; }
 
-        public string Application { get; init; }
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         public long Lines { get; init; }
 

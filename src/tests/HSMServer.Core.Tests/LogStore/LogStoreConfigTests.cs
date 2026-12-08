@@ -241,6 +241,36 @@ namespace HSMServer.Core.Tests.LogStore
         }
 
         [Fact]
+        public void Existing_StreamFieldsNamingApplicationAndLog_BecomeModuleAndKind_InTheResave_AndAreWarned()
+        {
+            var config = Bind("""
+                { "LogStore": { "Mode": "Existing", "Existing": { "Classes": [
+                  { "Name": "short", "WriteUrl": "https://a", "Tenants": [
+                    { "AccountId": 0, "ProjectId": 0, "StreamFields": "product, host, application, log" },
+                    { "AccountId": 7, "ProjectId": 0, "StreamFields": "service,log" } ] } ] } } }
+                """);
+
+            Assert.Empty(config.Resolve(Domain));
+            Assert.Equal(["product", "host", "module", "kind"], config.Options.Find("short", 0, 0).StreamFields);
+            // A list that does not name both old fields is the operator's own and stays.
+            Assert.Equal(["service", "log"], config.Options.Find("short", 7, 0).StreamFields);
+
+            var warning = Assert.Single(config.Warnings);
+            Assert.Contains("'product,host,module,kind'", warning, StringComparison.Ordinal);
+
+            var resaved = Resave(config);
+            Assert.Contains("\"StreamFields\":\"product,host,module,kind\"", resaved, StringComparison.Ordinal);
+            Assert.Contains("\"StreamFields\":\"service,log\"", resaved, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData("product,host,module,kind,application,log")]
+        [InlineData("application")]
+        [InlineData("")]
+        public void RenamedStampedFields_LeavesAListThatIsNotTheOldOne(string fields) =>
+            Assert.Null(LogStoreConfig.RenamedStampedFields(fields));
+
+        [Fact]
         public void Bundled_OneWriteLoginPerClassAndTenant_ThroughHsmCaddy()
         {
             var config = Bind("""{ "LogStore": { "Mode": "Bundled", "Bundled": { "Tenants": "0:0, 7:3" } } }""");

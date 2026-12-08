@@ -272,11 +272,11 @@ expect_status() {
 }
 # A line as a host's Vector sends it: the text in message, the stamped fields beside it.
 line() {
-    printf '{"message":"%s","product":"p1","host":"h1","application":"a1","log":"l1"}' "$1"
+    printf '{"message":"%s","product":"p1","host":"h1","module":"a1","kind":"l1"}' "$1"
 }
 # The same with a time of its own and a field of high cardinality: line MESSAGE PRODUCT.
 sline() {
-    printf '{"message":"%s","timestamp":"%s","product":"%s","host":"h1","application":"a1","log":"l1","request_id":"%s"}' \
+    printf '{"message":"%s","timestamp":"%s","product":"%s","host":"h1","module":"a1","kind":"l1","request_id":"%s"}' \
         "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$1"
 }
 # The values of a field over the tenant's streams (what HSM's name listing reads).
@@ -327,8 +327,8 @@ expect_status extra-fields '2??' "$(post "$(line "mextra$run_id")" -u "tenant-0-
 # names none gets them, and what a host names (query arguments or headers) is replaced.
 expect_status no-stream-fields '2??' "$(post "$(sline "msfnone$run_id" "psfnone$run_id")" -u "tenant-0-0:$pass00" "$insert")"
 expect_status other-stream-fields '2??' "$(post "$(sline "msfother$run_id" "psfother$run_id")" -u "tenant-0-0:$pass00" \
-    -H 'VL-Stream-Fields: request_id' -H 'VL-Msg-Field: host' -H 'VL-Time-Field: log' \
-    "$insert?_stream_fields=request_id&_msg_field=product&_time_field=application")"
+    -H 'VL-Stream-Fields: request_id' -H 'VL-Msg-Field: host' -H 'VL-Time-Field: kind' \
+    "$insert?_stream_fields=request_id&_msg_field=product&_time_field=module")"
 # A batch above 1 MB passes whole.
 expect_status big-batch '2??' "$(client curl -sk --max-time 60 -o /dev/null -w '%{http_code}' \
     -u "tenant-0-0:$pass00" -H 'Content-Type: application/stream+json' \
@@ -367,7 +367,7 @@ for product in "psfnone$run_id" "psfother$run_id"; do
     printf '%s' "$products" | grep -F "\"$product\"" >/dev/null \
         || fail "$product is not a stream value of product: $products"
 done
-for field in host application log; do
+for field in host module kind; do
     stream_values 0 0 "$field" | grep -F '"value"' >/dev/null || fail "$field is not a stream field"
 done
 if stream_values 0 0 request_id | grep -F "msfother$run_id" >/dev/null; then
@@ -404,12 +404,12 @@ mweird="rpweird$run_id"
 mbrace="rpbrace$run_id"
 # pline MESSAGE PRODUCT-JSON: a line with the product as a JSON string body (already escaped).
 pline() {
-    printf '{"message":"%s","product":"%s","host":"h1","application":"a1","log":"l1"}' "$1" "$2"
+    printf '{"message":"%s","product":"%s","host":"h1","module":"a1","kind":"l1"}' "$1" "$2"
 }
 expect_status read-p1 '2??' "$(post "$(pline "$m1" rp1)" -u "tenant-0-0:$pass00" "$insert")"
 expect_status read-p2 '2??' "$(post "$(pline "$m2" rp2)" -u "tenant-0-0:$pass00" "$insert")"
 expect_status read-p7 '2??' "$(post "$(pline "$m7" rp7)" -u "tenant-7-0:$pass70" "$insert")"
-expect_status read-unnamed '2??' "$(post "{\"message\":\"$mnone\",\"host\":\"h1\",\"application\":\"a1\",\"log\":\"l1\"}" \
+expect_status read-unnamed '2??' "$(post "{\"message\":\"$mnone\",\"host\":\"h1\",\"module\":\"a1\",\"kind\":\"l1\"}" \
     -u "tenant-0-0:$pass00" "$insert")"
 expect_status read-cafe '2??' "$(post "$(pline "$mcafe" "café")" -u "tenant-0-0:$pass00" "$insert")"
 expect_status read-weird '2??' "$(post "$(pline "$mweird" "we$bs\"ird")" -u "tenant-0-0:$pass00" "$insert")"

@@ -59,11 +59,11 @@ namespace HSMServer.Core.LogStore
     }
 
 
-    public sealed record LogStoreVolume(LogTenant Tenant, string Name, string Application, string Log, long Lines, long Bytes);
+    public sealed record LogStoreVolume(LogTenant Tenant, string Name, string Module, string Kind, long Lines, long Bytes);
 
 
     /// <summary>
-    /// The lines and bytes of <c>_msg</c> per log name, application and log of a class over a window, largest first, at most
+    /// The lines and bytes of <c>_msg</c> per log name, module and kind of a class over a window, largest first, at most
     /// <see cref="LogStoreUsage.MaxVolumeRows"/> per tenant (Truncated: a tenant had more).
     /// </summary>
     public sealed record LogStoreClassVolumes(string ClassName, LogVolumeWindow Window, LogUsageStatus Status, DateTime FromUtc, DateTime ToUtc,
@@ -72,7 +72,7 @@ namespace HSMServer.Core.LogStore
 
     /// <summary>
     /// What the store holds, for the admin page's Store tab (#2043, step 8.6): the last disk sample of each class, its lines
-    /// per day and the oldest day it keeps, and the volumes per log name, application and log over a window (D5: on demand
+    /// per day and the oldest day it keeps, and the volumes per log name, module and kind over a window (D5: on demand
     /// only). The queries are the server's own (no text of a request reaches them), sent with each class's read login.
     /// <list type="bullet">
     /// <item>An answer is kept for <see cref="CacheFor"/>; a failed or partial one is not kept.</item>
@@ -243,11 +243,11 @@ namespace HSMServer.Core.LogStore
         }
 
         /// <summary>
-        /// The query of one tenant's volumes: lines and bytes of <c>_msg</c> by the name field, application and log, largest
+        /// The query of one tenant's volumes: lines and bytes of <c>_msg</c> by the name field, module and kind, largest
         /// first, at most <see cref="MaxVolumeRows"/> + 1 rows (the one more marks the answer truncated).
         /// </summary>
         public static string VolumesQuery(string nameField, DateTime fromUtc, DateTime toUtc) =>
-            $"{LogSensorQueries.TimeFilter(fromUtc, toUtc)} | stats by ({LogsQlFilter.Quote(nameField)}, {LogSensorQueries.Application}, {LogSensorQueries.Log}) " +
+            $"{LogSensorQueries.TimeFilter(fromUtc, toUtc)} | stats by ({LogsQlFilter.Quote(nameField)}, {LogSensorQueries.Module}, {LogSensorQueries.Kind}) " +
             $"count() {Lines}, sum_len(_msg) {Bytes} | sort by ({Bytes} desc) | limit {MaxVolumeRows + 1}";
 
         public Task<LogStoreClassVolumes> GetVolumesAsync(string className, LogVolumeWindow window, CancellationToken token)
@@ -285,7 +285,7 @@ namespace HSMServer.Core.LogStore
 
                 foreach (var row in answer.Rows)
                     volumes.Add(new LogStoreVolume(tenant, row.GetValueOrDefault(target.NameField) ?? string.Empty,
-                        row.GetValueOrDefault(LogSensorQueries.Application) ?? string.Empty, row.GetValueOrDefault(LogSensorQueries.Log) ?? string.Empty,
+                        row.GetValueOrDefault(LogSensorQueries.Module) ?? string.Empty, row.GetValueOrDefault(LogSensorQueries.Kind) ?? string.Empty,
                         Number(row.GetValueOrDefault(Lines)), Number(row.GetValueOrDefault(Bytes))));
             }
 

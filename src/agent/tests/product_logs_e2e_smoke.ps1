@@ -24,7 +24,7 @@
 #      agent's vector_acl.hpp builds them (from -SddlTool), %ProgramData%\HSM protected SY + BA.
 #   3. The agent fetched the configuration (platform windows, its key, X-Agent-Platform), handed it
 #      over and applied it (applied.json, the config files), HsmVector automatic and running.
-#   4. Files under HSM\logs\smoke-app\main\: every line delivered to the store (application and log
+#   4. Files under HSM\logs\smoke-app\main\: every line delivered to the store (module and kind
 #      from the path, the golden's product, the tenant and login); Vector's read position reached
 #      each file's size (checkpoints.json); a delivered file older than the quiet period (the
 #      policy's minRetentionSecs) deleted by the agent with POSIX semantics (its name gone while this
@@ -438,12 +438,12 @@ try {
     }
     foreach ($entry in $lines) {
         $line = $entry.line
-        if ($line.application -ne 'smoke-app' -or $line.log -ne 'main') { throw "a line has application '$($line.application)' and log '$($line.log)', not smoke-app and main (from the path): $($entry | ConvertTo-Json -Compress -Depth 4)" }
+        if ($line.module -ne 'smoke-app' -or $line.kind -ne 'main') { throw "a line has module '$($line.module)' and kind '$($line.kind)', not smoke-app and main (from the path): $($entry | ConvertTo-Json -Compress -Depth 4)" }
         if ($line.product -ne 'gateway-eu') { throw "a line has product '$($line.product)', not the golden's gateway-eu" }
         if ($entry.tenant -ne '7:0' -or $entry.user -ne 'tenant-7') { throw "a line came as tenant $($entry.tenant) / user $($entry.user), not 7:0 / tenant-7" }
         if ($line.message -match "`r") { throw "a line kept its carriage return" }
     }
-    Ok "$($lines.Count) lines in the store, application smoke-app, log main, product gateway-eu, tenant 7:0"
+    Ok "$($lines.Count) lines in the store, module smoke-app, kind main, product gateway-eu, tenant 7:0"
 
     Step 'deletion'
     # The deletion rule runs at most once per deletion period (300 s, deletion_period_secs), the
@@ -504,7 +504,7 @@ try {
         $script:sent++
         Read-Jsonl 'sink.jsonl' | Where-Object { ($_.line | ConvertTo-Json -Compress -Depth 6) -match [regex]::Escape($event) } | Select-Object -First 1
     } | ForEach-Object {
-        if ($_.line.application -ne 'windows' -or $_.line.log -ne 'events') { throw "the event came with application '$($_.line.application)' and log '$($_.line.log)', not windows and events" }
+        if ($_.line.module -ne 'windows' -or $_.line.kind -ne 'events') { throw "the event came with module '$($_.line.module)' and kind '$($_.line.kind)', not windows and events" }
         Ok "Application event delivered (read by Vector as NT SERVICE\HsmVector): $($_.line | ConvertTo-Json -Compress -Depth 3)"
     }
     Wait-Until "Configuration '$($versions[2]) applied'" 150 {

@@ -384,7 +384,7 @@ namespace HSMServer.Core.Tests.LogSensors
             var restarted = Scheduler();
             var stream = Assert.Single(restarted.StreamsOf(_gateway));
 
-            Assert.Equal(("gateway", "main", "standard", "0:0"), (stream.Application, stream.Log, stream.Class, stream.Tenant));
+            Assert.Equal(("gateway", "main", "standard", "0:0"), (stream.Module, stream.Kind, stream.Class, stream.Tenant));
             Assert.Equal(new DateTime(2026, 12, 5, 10, 4, 0, DateTimeKind.Utc), stream.LastLine);
         }
 
@@ -431,8 +431,8 @@ namespace HSMServer.Core.Tests.LogSensors
                     return Rows(StreamRow("gw", "gateway", "main", 1, "2026-12-05T10:04:00Z"), StreamRow($"p{round}", "app", "main", 1, "2026-12-05T10:04:00Z"));
 
                 return query.Contains("level:error")
-                    ? Rows(Row(("product", "gw"), ("application", "gateway"), ("log", "main"), ("v", "3")),
-                           Row(("product", $"p{round}"), ("application", "app"), ("log", "main"), ("v", "3")))
+                    ? Rows(Row(("product", "gw"), ("module", "gateway"), ("kind", "main"), ("v", "3")),
+                           Row(("product", $"p{round}"), ("module", "app"), ("kind", "main"), ("v", "3")))
                     : Rows();
             };
 

@@ -44,7 +44,7 @@ test.describe('Product logs page: product types', () => {
 
     await page.locator('#plAddRule').click();
     await expect(page.locator('[data-pl-rules-dirty]').first()).toBeVisible();
-    await page.locator('#plRule0_application').fill('gateway');
+    await page.locator('#plRule0_module').fill('gateway');
     await page.locator('#plRule0_s0_pattern').fill('no named group');
 
     // The 422 key parsingRules[0].steps[0].pattern lands on the field; nothing is saved.
@@ -62,7 +62,7 @@ test.describe('Product logs page: product types', () => {
 
     // Read back from the server: the rule is there with the id the server gave it.
     await openType(page, 'rules');
-    await expect(page.locator('#plRule0_application')).toHaveValue('gateway');
+    await expect(page.locator('#plRule0_module')).toHaveValue('gateway');
     await expect(page.locator('#plRule0_id')).not.toHaveValue('');
   });
 
@@ -83,8 +83,8 @@ test.describe('Product logs page: product types', () => {
 
     await page.locator('#plTSrc0_fingerprintLines').fill('3');
     await expect(page.locator('#plTSrc0_fingerprintLines')).not.toHaveClass(/is-invalid/);
-    await page.locator('#plTSrc0_application').fill('gateway');
-    await page.locator('#plTSrc0_log').fill('main');
+    await page.locator('#plTSrc0_module').fill('gateway');
+    await page.locator('#plTSrc0_logKind').fill('main');
     await page.locator('#plTSrc0_path').fill('/var/log/gateway');
     await page.locator('#plTSrc0_include').fill('*.log');
     await page.locator('#plTypeSourcesSave').click();
@@ -96,7 +96,7 @@ test.describe('Product logs page: product types', () => {
 
   test('Rules saved after someone else changed them show the conflict and keep the draft', async ({ adminPage: page }) => {
     await openType(page, 'rules');
-    await page.locator('#plRule0_application').fill('changed-here');
+    await page.locator('#plRule0_module').fill('changed-here');
 
     // Someone else saves the type's rules meanwhile, at the revision they read.
     const read = await (await page.request.get(`/ProductLogs/ProductType?name=${encodeURIComponent(typeName)}`)).json();
@@ -110,11 +110,11 @@ test.describe('Product logs page: product types', () => {
 
     await expect(page.locator('#plRulesConflict')).toBeVisible();
     await expect(page.locator('#plRulesConflict')).toContainText('Changed by someone else');
-    await expect(page.locator('#plRule0_application')).toHaveValue('changed-here');
+    await expect(page.locator('#plRule0_module')).toHaveValue('changed-here');
 
     await page.locator('#plRulesReload').click();
     await expect(page.locator('#plRulesConflict')).toBeHidden();
-    await expect(page.locator('#plRule0_application')).toHaveValue('gateway');
+    await expect(page.locator('#plRule0_module')).toHaveValue('gateway');
     await expect(page.locator('#plDefaultClass')).toHaveValue('long');
   });
 

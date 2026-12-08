@@ -39,7 +39,7 @@ namespace HSMServer.Core.ProductLogs
             Sources = [.. type.Sources.Select(ToEntity)],
             ParsingRules = [.. type.ParsingRules.Select(ToEntity)],
             MaskingRules = [.. type.MaskingRules.Select(ToEntity)],
-            ClassRoutes = [.. type.ClassRoutes.Select(r => new LogClassRouteEntity { Application = r.Application, Log = r.Log, Class = r.Class })],
+            ClassRoutes = [.. type.ClassRoutes.Select(r => new LogClassRouteEntity { Module = r.Module, Kind = r.Kind, Class = r.Class })],
             DefaultClass = type.DefaultClass,
             Revision = type.Revision,
         };
@@ -51,7 +51,7 @@ namespace HSMServer.Core.ProductLogs
             Sources = [.. (entity.Sources ?? []).Where(s => s is not null).Select(FromEntity)],
             ParsingRules = [.. (entity.ParsingRules ?? []).Where(r => r is not null).Select(FromEntity)],
             MaskingRules = [.. (entity.MaskingRules ?? []).Where(r => r is not null).Select(FromEntity)],
-            ClassRoutes = [.. (entity.ClassRoutes ?? []).Where(r => r is not null).Select(r => new LogClassRoute(r.Application, r.Log, r.Class))],
+            ClassRoutes = [.. (entity.ClassRoutes ?? []).Where(r => r is not null).Select(r => new LogClassRoute(r.Module, r.Kind, r.Class))],
             DefaultClass = entity.DefaultClass,
             Revision = entity.Revision,
         };
@@ -96,8 +96,8 @@ namespace HSMServer.Core.ProductLogs
             Kind = (byte)source.Kind,
             Origin = (byte)source.Origin,
             Enabled = source.Enabled,
-            Application = source.Application,
-            Log = source.Log,
+            Module = source.Module,
+            LogKind = source.LogKind,
             Path = source.Path,
             Include = source.Include?.ToList(),
             Exclude = source.Exclude?.ToList(),
@@ -121,8 +121,8 @@ namespace HSMServer.Core.ProductLogs
             Kind = (LogSourceKind)entity.Kind,
             Origin = (LogSourceOrigin)entity.Origin,
             Enabled = entity.Enabled,
-            Application = entity.Application,
-            Log = entity.Log,
+            Module = entity.Module,
+            LogKind = entity.LogKind,
             Path = entity.Path,
             Include = entity.Include,
             Exclude = entity.Exclude,
@@ -143,8 +143,8 @@ namespace HSMServer.Core.ProductLogs
         private static LogParsingRuleEntity ToEntity(LogParsingRule rule) => new()
         {
             Id = rule.Id,
-            Application = rule.Application,
-            Log = rule.Log,
+            Module = rule.Module,
+            Kind = rule.Kind,
             Steps = [.. rule.Steps.Select(s => new LogRuleStepEntity
             {
                 Kind = (byte)s.Kind,
@@ -163,8 +163,8 @@ namespace HSMServer.Core.ProductLogs
         private static LogParsingRule FromEntity(LogParsingRuleEntity entity) => new()
         {
             Id = entity.Id,
-            Application = entity.Application ?? "*",
-            Log = entity.Log ?? "*",
+            Module = entity.Module ?? "*",
+            Kind = entity.Kind ?? "*",
             Steps = [.. (entity.Steps ?? []).Where(s => s is not null).Select(s => new LogRuleStep
             {
                 Kind = (LogRuleStepKind)s.Kind,

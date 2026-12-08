@@ -6,7 +6,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     /// <summary>
     /// What to delete from the log store (#2043, step 8.7, D4). Exactly one of productId (the product's log names, each in
     /// its tenant) and name (one value of the name field, in tenant or in every tenant) is required. The server builds the
-    /// filter itself: names AND application AND log AND _time AND (extra).
+    /// filter itself: names AND module AND kind AND _time AND (extra).
     /// </summary>
     public record LogDeletionRequestDto
     {
@@ -22,10 +22,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // One storage class; omitted: every class.
         public string StorageClass { get; init; }
 
-        // Exact values of the stream's application and log; omitted: any.
-        public string Application { get; init; }
+        // Exact values of the stream's module and kind; omitted: any.
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         // The window [from, to), rounded down to whole seconds. Omitted from: the oldest line; omitted to: now (never later).
         // The preview answers both: send them back as they came to run the deletion.
@@ -82,7 +82,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public long Lines { get; init; }
 
-        // The largest groups by name, application and log (at most 100); truncated: there are more.
+        // The largest groups by name, module and kind (at most 100); truncated: there are more.
         public IReadOnlyList<LogDeletionGroupDto> Groups { get; init; } = [];
 
         public bool Truncated { get; init; }
@@ -93,9 +93,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     {
         public string Name { get; init; }
 
-        public string Application { get; init; }
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         public long Lines { get; init; }
     }

@@ -72,11 +72,11 @@ namespace HSMServer.Core.Tests.ProductLogs
 
         public static TheoryData<string, LogSource> SourcesWithASecretReference => new()
         {
-            { "sources[0].path", new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var/log/SECRET[a.b]", Include = ["*.log"] } },
-            { "sources[0].include", new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var/log/app", Include = ["SECRET[a.b].log"] } },
-            { "sources[0].exclude", new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var/log/app", Include = ["*.log"], Exclude = ["SECRET[a.b]"] } },
-            { "sources[0].channels", new LogSource { Kind = LogSourceKind.WindowsEventLog, Application = "app", Log = "main", Channels = ["SECRET[a.b]"] } },
-            { "sources[0].eventFilter", new LogSource { Kind = LogSourceKind.WindowsEventLog, Application = "app", Log = "main", Channels = ["Application"], EventFilter = "SECRET[a.b]" } },
+            { "sources[0].path", new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = "/var/log/SECRET[a.b]", Include = ["*.log"] } },
+            { "sources[0].include", new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = "/var/log/app", Include = ["SECRET[a.b].log"] } },
+            { "sources[0].exclude", new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = "/var/log/app", Include = ["*.log"], Exclude = ["SECRET[a.b]"] } },
+            { "sources[0].channels", new LogSource { Kind = LogSourceKind.WindowsEventLog, Module = "app", LogKind = "main", Channels = ["SECRET[a.b]"] } },
+            { "sources[0].eventFilter", new LogSource { Kind = LogSourceKind.WindowsEventLog, Module = "app", LogKind = "main", Channels = ["Application"], EventFilter = "SECRET[a.b]" } },
             { "sources[0].includeNames", new LogSource { Kind = LogSourceKind.Containers, IncludeNames = ["SECRET[a.b]"] } },
             { "sources[0].excludeLabels", new LogSource { Kind = LogSourceKind.Containers, ExcludeLabels = ["SECRET[a.b]"] } },
         };
@@ -106,7 +106,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [InlineData("path", "/var/log/./app")]
         public void AFolderPatternTheHelperRefuses_IsRefused(string field, string text)
         {
-            var source = new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var/log/app", Include = ["*.log"] };
+            var source = new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = "/var/log/app", Include = ["*.log"] };
             source = field switch
             {
                 "include" => source with { Include = [text] },
@@ -129,7 +129,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var errors = new ProductLogsValidator.Errors();
 
-            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var/log/app", Include = [mask] }],
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = "/var/log/app", Include = [mask] }],
                 ofType: false, errors);
 
             Assert.False(errors.Any, errors.ToString());
@@ -149,7 +149,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             ProductLogsValidator.NormalizeSources([new LogSource
             {
-                Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var/log/app", Include = ["*"], Exclude = [mask],
+                Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = "/var/log/app", Include = ["*"], Exclude = [mask],
             }], ofType: false, errors);
 
             Assert.Equal(accepted, !errors.ToDictionary().ContainsKey("sources[0].exclude"));
@@ -198,7 +198,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var errors = new ProductLogsValidator.Errors();
 
-            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = path, Include = ["*.log"] }],
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = path, Include = ["*.log"] }],
                 ofType: false, errors);
 
             Assert.True(errors.ToDictionary().ContainsKey("sources[0].path"), $"{path}: {errors}");
@@ -215,7 +215,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var errors = new ProductLogsValidator.Errors();
 
-            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = path, Include = ["*.log"] }],
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = path, Include = ["*.log"] }],
                 ofType: false, errors);
 
             Assert.False(errors.Any, $"{path}: {errors}");
@@ -235,8 +235,8 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             foreach (var source in new[]
                      {
-                         new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = @"C:\Logs", Include = [mask] },
-                         new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = @"C:\Logs", Include = ["*.log"], Exclude = [mask] },
+                         new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = @"C:\Logs", Include = [mask] },
+                         new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = @"C:\Logs", Include = ["*.log"], Exclude = [mask] },
                      })
             {
                 var errors = new ProductLogsValidator.Errors();
@@ -256,7 +256,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var errors = new ProductLogsValidator.Errors();
 
-            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var/log/app", Include = [mask] }],
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = "/var/log/app", Include = [mask] }],
                 ofType: false, errors);
 
             Assert.False(errors.Any, errors.ToString());
@@ -274,7 +274,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var errors = new ProductLogsValidator.Errors();
 
-            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = path, Include = ["*.log"] }],
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = path, Include = ["*.log"] }],
                 ofType: false, errors);
 
             Assert.True(errors.ToDictionary().TryGetValue("sources[0].path", out var messages), $"{path}: {errors}");
@@ -294,7 +294,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var source = path is null
                 ? new LogSource { Id = LogSource.ConventionRootId, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention }
-                : new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = path, Include = ["*.log"] };
+                : new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = path, Include = ["*.log"] };
 
             source = field == "include" ? source with { Include = [mask] } : source with { Exclude = [mask] };
 
@@ -311,14 +311,14 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var errors = new ProductLogsValidator.Errors();
 
-            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = "/var//log", Include = ["*.log"] }],
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = "/var//log", Include = ["*.log"] }],
                 ofType: false, errors);
 
             Assert.True(errors.ToDictionary().ContainsKey("sources[0].path"), errors.ToString());
         }
 
-        // A Windows agent takes the application and the log of a conventional-root file from the two parts before its name,
-        // so the conventional root's include names <application>/<log>/<file>: three parts, no '**'.
+        // A Windows agent takes the module and the kind of a conventional-root file from the two parts before its name,
+        // so the conventional root's include names <module>/<kind>/<file>: three parts, no '**'.
         [Theory]
         [InlineData("*.log", false)]
         [InlineData("*/*.log", false)]
@@ -393,7 +393,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                         var convention = path is null;
                         var source = convention
                             ? new LogSource { Id = LogSource.ConventionRootId, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention }
-                            : new LogSource { Id = "folder", Kind = LogSourceKind.Folder, Application = "app", Log = "main", Path = path, Include = ["*.log"] };
+                            : new LogSource { Id = "folder", Kind = LogSourceKind.Folder, Module = "app", LogKind = "main", Path = path, Include = ["*.log"] };
 
                         source = asExclude ? source with { Exclude = [mask] } : source with { Include = [mask] };
 
@@ -452,7 +452,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var errors = new ProductLogsValidator.Errors();
 
-            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Application = "w", Log = "e", Channels = ["Application"], EventFilter = filter }],
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Module = "w", LogKind = "e", Channels = ["Application"], EventFilter = filter }],
                 ofType: false, errors);
 
             Assert.True(errors.ToDictionary().ContainsKey("sources[0].eventFilter"), $"{filter}: {errors}");
@@ -464,7 +464,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var errors = new ProductLogsValidator.Errors();
             var filter = "*[System[" + string.Join(" or ", Enumerable.Repeat("EventID=1000", 400)) + "]]";
 
-            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Application = "w", Log = "e", Channels = ["Application"], EventFilter = filter }],
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Module = "w", LogKind = "e", Channels = ["Application"], EventFilter = filter }],
                 ofType: false, errors);
 
             Assert.True(filter.Length > 4096);
@@ -477,7 +477,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var errors = new ProductLogsValidator.Errors();
 
-            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Application = "w", Log = "e", Channels = ["Application"], EventFilter = "*[EventData[Data='SECRET[a.b]']]" }],
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Module = "w", LogKind = "e", Channels = ["Application"], EventFilter = "*[EventData[Data='SECRET[a.b]']]" }],
                 ofType: false, errors);
 
             Assert.Equal([ProductLogsValidator.SecretReferenceProblem], errors.ToDictionary()["sources[0].eventFilter"]);
@@ -491,7 +491,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var errors = new ProductLogsValidator.Errors();
 
-            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Application = "w", Log = "e", Channels = ["Application"], EventFilter = filter }],
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Module = "w", LogKind = "e", Channels = ["Application"], EventFilter = filter }],
                 ofType: false, errors);
 
             Assert.False(errors.Any, errors.ToString());
@@ -502,7 +502,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [InlineData("App?", false)]
         [InlineData("Sys[tem]", false)]
         [InlineData("App\"lication", false)]
-        [InlineData("<Application>", false)]
+        [InlineData("<Module>", false)]
         [InlineData(" Application", false)]
         [InlineData("Application ", false)]
         [InlineData("Application", true)]
@@ -512,7 +512,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var errors = new ProductLogsValidator.Errors();
 
-            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Application = "w", Log = "e", Channels = [channel] }],
+            ProductLogsValidator.NormalizeSources([new LogSource { Kind = LogSourceKind.WindowsEventLog, Module = "w", LogKind = "e", Channels = [channel] }],
                 ofType: false, errors);
 
             Assert.Equal(accepted, !errors.ToDictionary().ContainsKey("sources[0].channels"));
@@ -623,9 +623,9 @@ namespace HSMServer.Core.Tests.ProductLogs
             Rules(new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Json },
                 new LogRuleStep { Kind = LogRuleStepKind.Drop, Field = "level", Values = ["trace"] },
                 new LogRuleStep { Kind = LogRuleStepKind.Parse, Parser = LogParser.Logfmt, Source = "details" }),
-            Rules(new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "kind", Value = "a" },
-                new LogRuleStep { Kind = LogRuleStepKind.Convert, Field = "kind", To = "upper" },
-                new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "kind", Field = "category" },
+            Rules(new LogRuleStep { Kind = LogRuleStepKind.Set, Field = "sort", Value = "a" },
+                new LogRuleStep { Kind = LogRuleStepKind.Convert, Field = "sort", To = "upper" },
+                new LogRuleStep { Kind = LogRuleStepKind.Rename, Source = "sort", Field = "category" },
                 new LogRuleStep { Kind = LogRuleStepKind.Drop, Field = "category", Values = ["B"] }),
         };
 

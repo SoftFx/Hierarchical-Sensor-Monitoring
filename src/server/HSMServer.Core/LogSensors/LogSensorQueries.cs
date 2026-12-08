@@ -12,10 +12,10 @@ namespace HSMServer.Core.LogSensors
 {
     /// <summary>
     /// The LogsQL the sensors from logs send (#2041): statistics only, each over one absolute half-open window
-    /// <c>_time:[S,E)</c>, grouped by the name field (and the stream's application and log), capped at
+    /// <c>_time:[S,E)</c>, grouped by the name field (and the stream's module and kind), capped at
     /// <see cref="RowLimit"/> rows plus one to tell a cut answer. The lines of the products in scope are selected by the
     /// shared name filter (<see cref="LogsQlFilter"/>), sent beside the query as extra filters (<see cref="Scopes"/>).
-    /// Every string from outside (a name, a pattern, an application) is a LogsQL quoted string: <c>\</c> doubled, <c>"</c>
+    /// Every string from outside (a name, a pattern, a module) is a LogsQL quoted string: <c>\</c> doubled, <c>"</c>
     /// escaped.
     /// </summary>
     public static class LogSensorQueries
@@ -30,8 +30,8 @@ namespace HSMServer.Core.LogSensors
         public const string MaskingFailed = "masking_failed";
         public const string Value = "v";
 
-        public const string Application = "application";
-        public const string Log = "log";
+        public const string Module = "module";
+        public const string Kind = "kind";
 
         /// <summary>The longest link the comment of a value carries.</summary>
         public const int MaxLinkLength = 2048;
@@ -41,7 +41,7 @@ namespace HSMServer.Core.LogSensors
 
         /// <summary>
         /// Lines, the bytes of their messages (<c>_msg</c>, as stored before compression), the time of the last, and the
-        /// lines a rule or the masking failed on, per name, application and log.
+        /// lines a rule or the masking failed on, per name, module and kind.
         /// </summary>
         public static string Streams(string nameField, DateTime fromUtc, DateTime toUtc) =>
             $"{TimeFilter(fromUtc, toUtc)} | stats by ({By(nameField, true)}) count() {Lines}, sum_len(_msg) {Bytes}, max(_time) {Last}, " +
@@ -49,8 +49,8 @@ namespace HSMServer.Core.LogSensors
             $" | limit {RowLimit + 1}";
 
         /// <summary>
-        /// The lines that still look like they hold a credential (<see cref="CredentialPatterns"/>), per name, application
-        /// and log. The candidates are selected by the patterns first (cheap), the captured value is then checked against
+        /// The lines that still look like they hold a credential (<see cref="CredentialPatterns"/>), per name, module
+        /// and kind. The candidates are selected by the patterns first (cheap), the captured value is then checked against
         /// the placeholders, and a FIX tag counts only in a logon message.
         /// </summary>
         public static string Credentials(string nameField, CredentialPatterns patterns, DateTime fromUtc, DateTime toUtc)
@@ -66,7 +66,7 @@ namespace HSMServer.Core.LogSensors
                    $" | stats by ({By(nameField, true)}) count() {Lines} | limit {RowLimit + 1}";
         }
 
-        /// <summary>The statistic of a log-based sensor over the lines its filter selects, per name (and application and log).</summary>
+        /// <summary>The statistic of a log-based sensor over the lines its filter selects, per name (and module and kind).</summary>
         public static string Definition(string nameField, LogSensorDefinition definition, DateTime fromUtc, DateTime toUtc)
         {
             ArgumentNullException.ThrowIfNull(definition);
@@ -149,11 +149,11 @@ namespace HSMServer.Core.LogSensors
 
         /// <summary>
         /// A link to the lines of a window in the store's web UI (vmui): the query (the product's names, the stream's
-        /// application and log when given, the filter when given), the window and the tenant. Without the filter when the
+        /// module and kind when given, the filter when given), the window and the tenant. Without the filter when the
         /// link would be longer than <see cref="MaxLinkLength"/>; null when even that is too long or there is no UI. Never a
-        /// value from the logs but the stream's application and log, which are in the sensor's path anyway.
+        /// value from the logs but the stream's module and kind, which are in the sensor's path anyway.
         /// </summary>
-        public static string Link(string ui, LogTenant tenant, string nameFilter, string application, string log, string filter,
+        public static string Link(string ui, LogTenant tenant, string nameFilter, string module, string kind, string filter,
             DateTime fromUtc, DateTime toUtc)
         {
             if (string.IsNullOrEmpty(ui) || string.IsNullOrEmpty(nameFilter))
@@ -161,8 +161,8 @@ namespace HSMServer.Core.LogSensors
 
             var scope = nameFilter;
 
-            if (application is not null)
-                scope += $" {Application}:={LogsQlFilter.Quote(application)} {Log}:={LogsQlFilter.Quote(log ?? string.Empty)}";
+            if (module is not null)
+                scope += $" {Module}:={LogsQlFilter.Quote(module)} {Kind}:={LogsQlFilter.Quote(kind ?? string.Empty)}";
 
             var link = filter is null ? null : Build(ui, tenant, $"{scope} ({filter})", fromUtc, toUtc);
 
@@ -184,6 +184,6 @@ namespace HSMServer.Core.LogSensors
             DateTime.SpecifyKind(utc, DateTimeKind.Utc).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
 
         private static string By(string nameField, bool stream) =>
-            stream ? $"{LogsQlFilter.Quote(nameField)}, {Application}, {Log}" : LogsQlFilter.Quote(nameField);
+            stream ? $"{LogsQlFilter.Quote(nameField)}, {Module}, {Kind}" : LogsQlFilter.Quote(nameField);
     }
 }

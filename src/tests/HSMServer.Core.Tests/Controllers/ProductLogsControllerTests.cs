@@ -219,9 +219,9 @@ namespace HSMServer.Core.Tests.Controllers
             {
                 Sources =
                 [
-                    new LogSourceDto { Kind = "folder", Application = "app", Log = "main" },
+                    new LogSourceDto { Kind = "folder", Module = "app", LogKind = "main" },
                     new LogSourceDto { Kind = "no-such-kind" },
-                    new LogSourceDto { Kind = "journal", Application = "app", Log = "journal" },
+                    new LogSourceDto { Kind = "journal", Module = "app", LogKind = "journal" },
                 ],
             };
 
@@ -258,7 +258,7 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(200, StatusOf(Controller(_admin).SetProductType(product.Id, new SetProductLogTypeRequestDto { ProductType = type })));
 
             var read = Assert.IsType<ProductLogsDto>(BodyOf(Controller(_admin).Product(product.Id)));
-            var folder = new LogSourceDto { Kind = "folder", Application = "app", Log = "main", Path = "/var/log/app", Include = ["*.log"] };
+            var folder = new LogSourceDto { Kind = "folder", Module = "app", LogKind = "main", Path = "/var/log/app", Include = ["*.log"] };
 
             // Someone else saves first: the page's draft was read at the older revision.
             Assert.Equal(200, StatusOf(Rest().SetProductLogSources(product.Id, new SetProductLogSourcesRequestDto { Sources = [folder] })));
@@ -284,7 +284,7 @@ namespace HSMServer.Core.Tests.Controllers
 
             // The type changed since the page read it: its disabled ids are stale too.
             var current = Assert.IsType<ProductLogsDto>(BodyOf(Controller(_admin).Product(product.Id)));
-            var typeSource = new LogSource { Kind = LogSourceKind.Folder, Application = "type", Log = "main", Path = "/var/log/type", Include = ["*.log"] };
+            var typeSource = new LogSource { Kind = LogSourceKind.Folder, Module = "type", LogKind = "main", Path = "/var/log/type", Include = ["*.log"] };
             Assert.True(_model.SetTypeSources(type, [typeSource], InitiatorInfo.AsUser("someone"), current.ProductTypeRevision).Success);
 
             var staleType = Controller(_admin).SetProductSources(product.Id, new SetProductLogSourcesRequestDto
@@ -326,7 +326,7 @@ namespace HSMServer.Core.Tests.Controllers
                     new LogParsingRuleDto { Steps = [new LogRuleStepDto { Kind = "drop", Field = "message", Values = [] }] },
                 ],
                 MaskingRules = [new LogMaskingRuleDto { Kind = "regex", Pattern = "(", Replacement = "***" }],
-                ClassRoutes = [new LogClassRouteDto { Application = "app", Log = "*", Class = "Not A Class" }],
+                ClassRoutes = [new LogClassRouteDto { Module = "app", Kind = "*", Class = "Not A Class" }],
                 DefaultClass = "Not A Class Either",
             };
             // An unknown step kind is refused before the checks of the model, alone.
@@ -334,7 +334,7 @@ namespace HSMServer.Core.Tests.Controllers
             {
                 ParsingRules = [new LogParsingRuleDto { Steps = [new LogRuleStepDto { Kind = "parse", Parser = "regex", Pattern = "(?P<a>x)" }, new LogRuleStepDto { Kind = "no-such-step" }] }],
             };
-            var badSources = new SetLogProductTypeSourcesRequestDto { Sources = [new LogSourceDto { Kind = "folder", Application = "app", Log = "main", Path = "/var/log/app" }] };
+            var badSources = new SetLogProductTypeSourcesRequestDto { Sources = [new LogSourceDto { Kind = "folder", Module = "app", LogKind = "main", Path = "/var/log/app" }] };
             var badMasking = new SetLogMaskingRulesRequestDto { Rules = [new LogMaskingRuleDto { Kind = "fixTags", Tags = [0] }, new LogMaskingRuleDto { Kind = "nope" }] };
             var badSensors = new SetLogProductTypeSensorsRequestDto
             {
@@ -447,7 +447,7 @@ namespace HSMServer.Core.Tests.Controllers
             var queries = Assert.IsType<LogTypeQueriesDto>(BodyOf(Controller(_admin).ProductTypeQueries(type)));
 
             // Someone else saves each list after the page read it.
-            var folder = new LogSourceDto { Kind = "folder", Application = "app", Log = "main", Path = "/var/log/app", Include = ["*.log"] };
+            var folder = new LogSourceDto { Kind = "folder", Module = "app", LogKind = "main", Path = "/var/log/app", Include = ["*.log"] };
             Assert.Equal(200, StatusOf(Rest().SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [folder] })));
             Assert.Equal(200, StatusOf(Rest().SetLogMaskingRules(new SetLogMaskingRulesRequestDto
             {

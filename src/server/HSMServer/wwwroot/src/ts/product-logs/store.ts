@@ -1,7 +1,7 @@
 // The Store tab of the product logs page (#2043, step 8.6): each store class with its retention, max disk, the last disk
-// sample of its instance and its lines per day with the oldest day kept, and the volumes per name, application and log
+// sample of its instance and its lines per day with the oldest day kept, and the volumes per name, module and kind
 // over a window. The volumes are a heavy read of the store, so the page asks for them only when the administrator does.
-// Store names, applications and logs are written by whoever holds a write login: they are shown as text only.
+// Store names, modules and kinds are written by whoever holds a write login: they are shown as text only.
 
 import * as api from './api';
 import { LogStore, LogVolume, LogVolumes, StoreClass, StoreDisk, StoreHits } from './api';
@@ -121,7 +121,7 @@ export function initStore(openProduct: (productId: string) => void): StoreTab {
 
         for (const storeClass of volumes.classes) {
             for (const volume of storeClass.volumes) {
-                if (term && !`${volume.name} ${volume.application} ${volume.log} ${volume.productName ?? ''}`.toLowerCase().includes(term))
+                if (term && !`${volume.name} ${volume.module} ${volume.kind} ${volume.productName ?? ''}`.toLowerCase().includes(term))
                     continue;
 
                 volumesBody.appendChild(el('tr', {},
@@ -129,8 +129,8 @@ export function initStore(openProduct: (productId: string) => void): StoreTab {
                     cell(volume.tenant),
                     cell(volume.name, 'text-break'),
                     productCell(volume),
-                    cell(volume.application, 'text-break'),
-                    cell(volume.log, 'text-break'),
+                    cell(volume.module, 'text-break'),
+                    cell(volume.kind, 'text-break'),
                     cell(volume.lines.toLocaleString(), 'text-end'),
                     cell(bytesText(volume.bytes), 'text-end')));
             }

@@ -92,9 +92,9 @@ namespace HSMServer.Core.ProductLogs.Vrl
         public const string StampMetadata = "%hsm_stamp";
         public const string ClassMetadata = "%hsm_class";
 
-        // The application and log of a line, as a glob of a rule reads them (an absent one is empty).
-        private const string AppExpression = "(string(.application) ?? \"\")";
-        private const string LogExpression = "(string(.log) ?? \"\")";
+        // The module and kind of a line, as a glob of a rule reads them (an absent one is empty).
+        private const string AppExpression = "(string(.module) ?? \"\")";
+        private const string LogExpression = "(string(.kind) ?? \"\")";
 
 
         public static VrlStage Masking(LogRuleSet rules, string inputId, LogVrlOptions options = null) =>
@@ -169,7 +169,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
 
                 foreach (var rule in type.ParsingRules)
                 {
-                    vrl.AppendLine($"{indent}if {GlobMatch(AppExpression, rule.Application)} && {GlobMatch(LogExpression, rule.Log)} {{");
+                    vrl.AppendLine($"{indent}if {GlobMatch(AppExpression, rule.Module)} && {GlobMatch(LogExpression, rule.Kind)} {{");
 
                     // A rule reads the message, the stamped fields and what its own steps produced (kept in hsm_r),
                     // never another field of the source: a dynamic parser may produce any name, so a name it did not
@@ -224,7 +224,7 @@ namespace HSMServer.Core.ProductLogs.Vrl
                 foreach (var route in type.ClassRoutes)
                 {
                     vrl.Append(first ? indent : " else ");
-                    vrl.Append($"if {GlobMatch(AppExpression, route.Application)} && {GlobMatch(LogExpression, route.Log)} {{ {ClassMetadata} = {Str(route.Class)} }}");
+                    vrl.Append($"if {GlobMatch(AppExpression, route.Module)} && {GlobMatch(LogExpression, route.Kind)} {{ {ClassMetadata} = {Str(route.Class)} }}");
                     first = false;
                 }
 

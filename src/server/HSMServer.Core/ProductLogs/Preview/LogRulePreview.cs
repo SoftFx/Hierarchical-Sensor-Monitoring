@@ -17,14 +17,14 @@ namespace HSMServer.Core.ProductLogs.Preview
     }
 
 
-    /// <summary>One line to preview: its message and the application and log it would come from (the rules match on them).</summary>
+    /// <summary>One line to preview: its message and the module and kind it would come from (the rules match on them).</summary>
     public sealed class LogPreviewInput
     {
         public string Message { get; init; }
 
-        public string Application { get; init; }
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         // The product's log name and the host, when the line came from the store; null for a pasted line.
         public string Product { get; init; }
@@ -156,10 +156,10 @@ namespace HSMServer.Core.ProductLogs.Preview
 
                 foreach (var route in _type.ClassRoutes)
                 {
-                    var app = Glob(route.Application, ClassRouteKind, _rulesScope, route.Class);
-                    var log = Glob(route.Log, ClassRouteKind, _rulesScope, route.Class);
+                    var app = Glob(route.Module, ClassRouteKind, _rulesScope, route.Class);
+                    var kind = Glob(route.Kind, ClassRouteKind, _rulesScope, route.Class);
 
-                    _routes.Add((app, log, route.Class));
+                    _routes.Add((app, kind, route.Class));
                 }
             }
 
@@ -226,11 +226,11 @@ namespace HSMServer.Core.ProductLogs.Preview
             if (input.Host is not null)
                 line["host"] = input.Host;
 
-            if (input.Application is not null)
-                line["application"] = input.Application;
+            if (input.Module is not null)
+                line["module"] = input.Module;
 
-            if (input.Log is not null)
-                line["log"] = input.Log;
+            if (input.Kind is not null)
+                line["kind"] = input.Kind;
 
             return line;
         }
@@ -277,7 +277,7 @@ namespace HSMServer.Core.ProductLogs.Preview
                 {
                     Spend();
 
-                    if (!Matches(rule.App, line, "application", notes) || !Matches(rule.LogGlob, line, "log", notes))
+                    if (!Matches(rule.App, line, "module", notes) || !Matches(rule.LogGlob, line, "kind", notes))
                         continue;
 
                     hits.Add(new LogPreviewRuleHit(ParsingKind, _rulesScope, rule.Rule.Id, 1));
@@ -304,11 +304,11 @@ namespace HSMServer.Core.ProductLogs.Preview
 
             if (_type is not null && (_routes.Count > 0 || _type.DefaultClass is not null) && Vrl.ValueEquals(stamp.GetValueOrDefault("product_type"), _type.Name))
             {
-                foreach (var (app, log, name) in _routes)
+                foreach (var (app, kind, name) in _routes)
                 {
                     Spend();
 
-                    if (Matches(app, line, "application", notes) && Matches(log, line, "log", notes))
+                    if (Matches(app, line, "module", notes) && Matches(kind, line, "kind", notes))
                     {
                         storageClass = name;
                         break;
@@ -585,8 +585,8 @@ namespace HSMServer.Core.ProductLogs.Preview
             var parsing = new Parsing
             {
                 Rule = rule,
-                App = Glob(rule.Application, ParsingKind, _rulesScope, rule.Id),
-                LogGlob = Glob(rule.Log, ParsingKind, _rulesScope, rule.Id),
+                App = Glob(rule.Module, ParsingKind, _rulesScope, rule.Id),
+                LogGlob = Glob(rule.Kind, ParsingKind, _rulesScope, rule.Id),
                 Tracks = (rule.Steps ?? []).SelectMany(ProductLogsValidator.ReadsOf).Any(r => !IsLineField(r.Field)),
                 Reserved = [.. ProductLogsValidator.ReservedFields
                     .Concat([_options.MessageField, _options.TimeField, _options.FailureField, _options.MaskingFailedField])

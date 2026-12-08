@@ -231,7 +231,7 @@ namespace HSMServer.Core.Tests.Controllers
                 [
                     new LogStoreStream(new Dictionary<string, string>
                     {
-                        ["product"] = product.DisplayName, ["host"] = "h1", ["application"] = "gateway", ["log"] = "main",
+                        ["product"] = product.DisplayName, ["host"] = "h1", ["module"] = "gateway", ["kind"] = "main",
                     }, 17),
                 ], false)));
             await _inventory.RefreshAsync(_store, client.Object, default);
@@ -239,8 +239,8 @@ namespace HSMServer.Core.Tests.Controllers
             var catalog = Read(product.Id);
 
             Assert.NotNull(catalog.ObservedAt);
-            Assert.Contains(catalog.Items[0].Logs, l => l.Application == "gateway" && l.Log == "main" && l.Observed && !l.Declared && l.Lines == 17);
-            Assert.Contains(catalog.Items[0].Logs, l => l.Application == "gateway" && l.Log == "fix" && l.Declared);
+            Assert.Contains(catalog.Items[0].Logs, l => l.Module == "gateway" && l.Kind == "main" && l.Observed && !l.Declared && l.Lines == 17);
+            Assert.Contains(catalog.Items[0].Logs, l => l.Module == "gateway" && l.Kind == "fix" && l.Declared);
         }
 
         [Fact]
@@ -330,8 +330,8 @@ namespace HSMServer.Core.Tests.Controllers
                 {
                     Id = "srv",
                     Kind = LogSourceKind.Folder,
-                    Application = "gateway",
-                    Log = "fix",
+                    Module = "gateway",
+                    LogKind = "fix",
                     Path = $"/srv/{name}/logs",
                     Include = ["*.secret"],
                 },

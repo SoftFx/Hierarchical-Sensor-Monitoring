@@ -22,10 +22,10 @@ namespace HSMServer.Core.LogStore
         // One storage class; null: every class.
         public string StorageClass { get; init; }
 
-        // Exact values of the stream's application and log; null or empty: any.
-        public string Application { get; init; }
+        // Exact values of the stream's module and kind; null or empty: any.
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         // The window [From, To), rounded down to whole seconds. From null: the oldest line; To null: now, and never later.
         public DateTime? From { get; init; }
@@ -77,11 +77,11 @@ namespace HSMServer.Core.LogStore
     public sealed record LogDeletionPlan(DateTime From, DateTime To, IReadOnlyList<LogDeletionTask> Tasks);
 
 
-    public sealed record LogDeletionGroup(string Name, string Application, string Log, long Lines);
+    public sealed record LogDeletionGroup(string Name, string Module, string Kind, long Lines);
 
 
     /// <summary>
-    /// The lines a task's filter selects: the total and the largest groups by name, application and log (at most
+    /// The lines a task's filter selects: the total and the largest groups by name, module and kind (at most
     /// <see cref="LogStoreDeletions.MaxGroups"/>; Truncated: there are more). Status: how the read went, never the store's message.
     /// </summary>
     public sealed record LogDeletionCount(LogDeletionTask Task, LogStoreCallStatus Status, long Lines, IReadOnlyList<LogDeletionGroup> Groups, bool Truncated);
@@ -117,7 +117,7 @@ namespace HSMServer.Core.LogStore
 
     /// <summary>
     /// Deletion of stored lines by filter (#2043, step 8.7, decision D4). The server builds the filter itself: the names
-    /// (always: a product's or one store name) AND the application AND the log AND the window AND (the extra filter), per
+    /// (always: a product's or one store name) AND the module AND the kind AND the window AND (the extra filter), per
     /// class and tenant. A deletion is two steps:
     /// <list type="number">
     /// <item><see cref="PreviewAsync"/> counts the lines each task's filter selects with the class's read login and answers
@@ -199,17 +199,17 @@ namespace HSMServer.Core.LogStore
             return LogSensorValidator.CheckFilter(extra);
         }
 
-        /// <summary>The filter of one class and tenant: names AND application AND log AND window AND (extra).</summary>
-        public static string Filter(LogStoreTarget target, IReadOnlyCollection<string> names, string application, string log, DateTime fromUtc, DateTime toUtc,
+        /// <summary>The filter of one class and tenant: names AND module AND kind AND window AND (extra).</summary>
+        public static string Filter(LogStoreTarget target, IReadOnlyCollection<string> names, string module, string kind, DateTime fromUtc, DateTime toUtc,
             string extra)
         {
             var parts = new List<string> { LogsQlFilter.NameFilter(target.NameField, target.StreamFields, names) };
 
-            if (!string.IsNullOrEmpty(application))
-                parts.Add($"{LogSensorQueries.Application}:={LogsQlFilter.Quote(application)}");
+            if (!string.IsNullOrEmpty(module))
+                parts.Add($"{LogSensorQueries.Module}:={LogsQlFilter.Quote(module)}");
 
-            if (!string.IsNullOrEmpty(log))
-                parts.Add($"{LogSensorQueries.Log}:={LogsQlFilter.Quote(log)}");
+            if (!string.IsNullOrEmpty(kind))
+                parts.Add($"{LogSensorQueries.Kind}:={LogsQlFilter.Quote(kind)}");
 
             parts.Add(LogSensorQueries.TimeFilter(fromUtc, toUtc));
 
@@ -240,11 +240,11 @@ namespace HSMServer.Core.LogStore
             if (request.StorageClass is not null && !_options.Classes.Contains(request.StorageClass, StringComparer.Ordinal))
                 return LogDeletionResult<LogDeletionPlan>.Invalid("storageClass", $"One of {string.Join(", ", _options.Classes)}, or none for every class.");
 
-            if (request.Application is { Length: > MaxNameLength })
-                return LogDeletionResult<LogDeletionPlan>.Invalid("application", $"At most {MaxNameLength} characters.");
+            if (request.Module is { Length: > MaxNameLength })
+                return LogDeletionResult<LogDeletionPlan>.Invalid("module", $"At most {MaxNameLength} characters.");
 
-            if (request.Log is { Length: > MaxNameLength })
-                return LogDeletionResult<LogDeletionPlan>.Invalid("log", $"At most {MaxNameLength} characters.");
+            if (request.Kind is { Length: > MaxNameLength })
+                return LogDeletionResult<LogDeletionPlan>.Invalid("kind", $"At most {MaxNameLength} characters.");
 
             if (CheckExtra(request.Extra) is { } problem)
                 return LogDeletionResult<LogDeletionPlan>.Invalid("extra", problem);
@@ -273,7 +273,7 @@ namespace HSMServer.Core.LogStore
                     return LogDeletionResult<LogDeletionPlan>.Conflict(
                         $"Lines of class {target.ClassName} in tenant {target.Tenant} cannot be deleted: the store has no delete login for them.");
 
-                tasks.Add(new LogDeletionTask(target, Filter(target, tenantNames, request.Application, request.Log, from, to, request.Extra)));
+                tasks.Add(new LogDeletionTask(target, Filter(target, tenantNames, request.Module, request.Kind, from, to, request.Extra)));
             }
 
             if (tasks.Count == 0)
@@ -288,7 +288,7 @@ namespace HSMServer.Core.LogStore
         public static string CountQuery(string filter) => $"{filter} | stats count() {Lines}";
 
         public static string GroupsQuery(string nameField, string filter) =>
-            $"{filter} | stats by ({LogsQlFilter.Quote(nameField)}, {LogSensorQueries.Application}, {LogSensorQueries.Log}) count() {Lines} " +
+            $"{filter} | stats by ({LogsQlFilter.Quote(nameField)}, {LogSensorQueries.Module}, {LogSensorQueries.Kind}) count() {Lines} " +
             $"| sort by ({Lines} desc) | limit {MaxGroups + 1}";
 
         /// <summary>
@@ -335,8 +335,8 @@ namespace HSMServer.Core.LogStore
             var lines = total.Value.Rows.Sum(r => Number(r.GetValueOrDefault(Lines)));
 
             return new LogDeletionCount(task, LogStoreCallStatus.Ok, lines, [.. groups.Value.Rows.Select(r => new LogDeletionGroup(
-                r.GetValueOrDefault(task.Target.NameField) ?? string.Empty, r.GetValueOrDefault(LogSensorQueries.Application) ?? string.Empty,
-                r.GetValueOrDefault(LogSensorQueries.Log) ?? string.Empty, Number(r.GetValueOrDefault(Lines))))], groups.Value.Truncated);
+                r.GetValueOrDefault(task.Target.NameField) ?? string.Empty, r.GetValueOrDefault(LogSensorQueries.Module) ?? string.Empty,
+                r.GetValueOrDefault(LogSensorQueries.Kind) ?? string.Empty, Number(r.GetValueOrDefault(Lines))))], groups.Value.Truncated);
         }
 
         private static LogDeletionCount Failed(LogDeletionTask task, LogStoreCallStatus status, string what)

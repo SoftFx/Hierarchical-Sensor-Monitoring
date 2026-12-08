@@ -28,14 +28,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     }
 
 
-    /// <summary>One pasted line: its message, and the application and log it would come from (the rules match on them).</summary>
+    /// <summary>One pasted line: its message, and the module and kind it would come from (the rules match on them).</summary>
     public sealed class LogPreviewLineRequestDto
     {
         public string Message { get; init; }
 
-        public string Application { get; init; }
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         public override string ToString() => nameof(LogPreviewLineRequestDto);
     }
@@ -78,9 +78,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
     public sealed class LogPreviewLineDto
     {
-        public string Application { get; init; }
+        public string Module { get; init; }
 
-        public string Log { get; init; }
+        public string Kind { get; init; }
 
         // The product's log name and the host, for a line from the store.
         public string Product { get; init; }

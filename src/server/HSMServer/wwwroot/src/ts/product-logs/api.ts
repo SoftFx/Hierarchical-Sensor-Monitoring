@@ -51,8 +51,8 @@ export interface LogSource {
     kind: string;
     origin?: string | null;
     enabled?: boolean | null;
-    application?: string | null;
-    log?: string | null;
+    module?: string | null;
+    logKind?: string | null;
     path?: string | null;
 
     [field: string]: unknown;
@@ -109,8 +109,8 @@ export interface RuleStep {
 
 export interface ParsingRule {
     id?: string | null;
-    application?: string | null;
-    log?: string | null;
+    module?: string | null;
+    kind?: string | null;
     steps: RuleStep[];
 
     [member: string]: unknown;
@@ -128,8 +128,8 @@ export interface MaskingRule {
 }
 
 export interface ClassRoute {
-    application?: string | null;
-    log?: string | null;
+    module?: string | null;
+    kind?: string | null;
     class?: string | null;
 }
 
@@ -232,7 +232,7 @@ export interface StoreHits {
     failures: string[];
 }
 
-// The volumes of the store over a window (LogVolumesDto, step 8.6). Names, applications and logs are any text a writer
+// The volumes of the store over a window (LogVolumesDto, step 8.6). Names, modules and kinds are any text a writer
 // to the store chose.
 export interface LogVolumes {
     window: string;
@@ -252,8 +252,8 @@ export interface LogVolumes {
 export interface LogVolume {
     tenant: string;
     name: string;
-    application: string;
-    log: string;
+    module: string;
+    kind: string;
     lines: number;
     bytes: number;
     productId: string | null;
@@ -292,14 +292,14 @@ export interface LogStore {
     classes: StoreClass[];
 }
 
-// Deletion by filter (#2043, step 8.7): LogDeletionDtos.cs. Filters, names, applications and logs are text.
+// Deletion by filter (#2043, step 8.7): LogDeletionDtos.cs. Filters, names, modules and kinds are text.
 export interface LogDeletionRequest {
     productId?: string | null;
     name?: string | null;
     tenant?: string | null;
     storageClass?: string | null;
-    application?: string | null;
-    log?: string | null;
+    module?: string | null;
+    kind?: string | null;
     from?: string | null;
     to?: string | null;
     extra?: string | null;
@@ -321,7 +321,7 @@ export interface LogDeletionTaskPreview {
     filter: string;
     status: string;
     lines: number;
-    groups: { name: string | null; application: string | null; log: string | null; lines: number }[];
+    groups: { name: string | null; module: string | null; kind: string | null; lines: number }[];
     truncated: boolean;
 }
 
@@ -360,8 +360,8 @@ export interface RulesPreview {
 }
 
 export interface PreviewLine {
-    application: string | null;
-    log: string | null;
+    module: string | null;
+    kind: string | null;
     product: string | null;
     host: string | null;
     message: string | null;

@@ -33,7 +33,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var preview = new LogRulePreview(Steps(20, @"[a-z]+\d"), "t", redactCredentials: false, matchTimeout: TimeSpan.FromMilliseconds(1));
 
-            var line = preview.Run(new LogPreviewInput { Message = Long, Application = "app", Log = "main" });
+            var line = preview.Run(new LogPreviewInput { Message = Long, Module = "app", Kind = "main" });
 
             var timeouts = line.Notes.Count(n => n.Contains("ran past its time limit", StringComparison.Ordinal));
             Assert.Equal(LogRulePreview.MaxTimeoutsPerLine, timeouts);
@@ -51,7 +51,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             var started = DateTime.UtcNow;
 
-            Assert.ThrowsAny<OperationCanceledException>(() => preview.Run(new LogPreviewInput { Message = Long, Application = "app", Log = "main" }, budget.Token));
+            Assert.ThrowsAny<OperationCanceledException>(() => preview.Run(new LogPreviewInput { Message = Long, Module = "app", Kind = "main" }, budget.Token));
             Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(5));
         }
 

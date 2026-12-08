@@ -46,8 +46,8 @@ namespace HSMServer.Core.Tests.LogSensors
 
         private static int Int(ServerSensorValue value) => ((IntSensorValue)value.Value).Value;
 
-        private static IReadOnlyDictionary<string, string> CredentialRow(string name, string application, string log, long lines) =>
-            Row(("product", name), ("application", application), ("log", log), ("lines", lines.ToString()));
+        private static IReadOnlyDictionary<string, string> CredentialRow(string name, string module, string kind, long lines) =>
+            Row(("product", name), ("module", module), ("kind", kind), ("lines", lines.ToString()));
 
 
         // === Streams ===
@@ -146,12 +146,12 @@ namespace HSMServer.Core.Tests.LogSensors
         [InlineData("a\\b", "x\ty", ".logs/a_b/x_y/Lines")]
         [InlineData("", "", ".logs/-/-/Lines")]
         [InlineData("   ", "main", ".logs/-/main/Lines")]
-        [InlineData("Log sensors", "main", ".logs/Log sensors (application)/main/Lines")]
-        [InlineData("Order latency", "main", ".logs/Order latency (application)/main/Lines")]
-        public void StreamSegments_AreSanitized_AndKeptApartFromTheProductsOwnSensors(string application, string log, string path)
+        [InlineData("Log sensors", "main", ".logs/Log sensors (module)/main/Lines")]
+        [InlineData("Order latency", "main", ".logs/Order latency (module)/main/Lines")]
+        public void StreamSegments_AreSanitized_AndKeptApartFromTheProductsOwnSensors(string module, string kind, string path)
         {
             var values = Results(null, Definition("Order latency", LogSensorStat.Avg, "latency", LogSensorGroup.Product))
-                .Streams(Job(), Window, [StreamRow("gw", application, log, 1)], Ui);
+                .Streams(Job(), Window, [StreamRow("gw", module, kind, 1)], Ui);
 
             Assert.Contains(path, ByPath(values, _gateway).Keys);
         }
@@ -173,8 +173,8 @@ namespace HSMServer.Core.Tests.LogSensors
                 .Credentials(Job(LogSensorJobKind.Credentials), next, [], Ui);
 
             Assert.Single(restored.Streams);
-            Assert.Equal([".logs/api (application)/main/Credentials in logs"], ByPath(values, _gateway).Keys);
-            Assert.Equal(0, Int(ByPath(values, _gateway)[".logs/api (application)/main/Credentials in logs"]));
+            Assert.Equal([".logs/api (module)/main/Credentials in logs"], ByPath(values, _gateway).Keys);
+            Assert.Equal(0, Int(ByPath(values, _gateway)[".logs/api (module)/main/Credentials in logs"]));
         }
 
         [Fact]
@@ -187,8 +187,8 @@ namespace HSMServer.Core.Tests.LogSensors
                 .Credentials(Job(LogSensorJobKind.Credentials), next, [CredentialRow("gw", "api", "main", 1)], Ui);
 
             Assert.Single(_state.Streams);
-            Assert.Equal([".logs/api (application)/main/Credentials in logs"], ByPath(values, _gateway).Keys);
-            Assert.Equal(1, Int(ByPath(values, _gateway)[".logs/api (application)/main/Credentials in logs"]));
+            Assert.Equal([".logs/api (module)/main/Credentials in logs"], ByPath(values, _gateway).Keys);
+            Assert.Equal(1, Int(ByPath(values, _gateway)[".logs/api (module)/main/Credentials in logs"]));
         }
 
         [Fact]
@@ -227,7 +227,7 @@ namespace HSMServer.Core.Tests.LogSensors
 
             Assert.StartsWith(Ui + "/#/?query=", link);
             Assert.Contains("g0.range_input=5m", link);
-            Assert.Contains(Uri.EscapeDataString("application:=\"gateway\""), link);
+            Assert.Contains(Uri.EscapeDataString("module:=\"gateway\""), link);
             Assert.True(link.Length <= LogSensorQueries.MaxLinkLength);
 
             var none = ByPath(new LogSensorResults(new LogSensorState(), LogSensorOptions.Default, null)
@@ -261,8 +261,8 @@ namespace HSMServer.Core.Tests.LogSensors
             Assert.Empty(results.Credentials(job, hour, [], Ui));
 
             var first = ByPath(results.Credentials(job, hour,
-                [Row(("product", "gw"), ("application", "gateway"), ("log", "main"), ("lines", "2")),
-                 Row(("product", "gw-legacy"), ("application", "gateway"), ("log", "main"), ("lines", "1"))], Ui), _gateway);
+                [Row(("product", "gw"), ("module", "gateway"), ("kind", "main"), ("lines", "2")),
+                 Row(("product", "gw-legacy"), ("module", "gateway"), ("kind", "main"), ("lines", "1"))], Ui), _gateway);
 
             var value = first[".logs/gateway/main/Credentials in logs"];
             Assert.Equal(3, Int(value));
@@ -283,7 +283,7 @@ namespace HSMServer.Core.Tests.LogSensors
         public void TheCommentOfTheCredentialsCheck_NeverHoldsALineOrAValue()
         {
             var values = Results().Credentials(Job(LogSensorJobKind.Credentials), Window,
-                [Row(("product", "gw"), ("application", "gateway"), ("log", "main"), ("lines", "1"), ("hsm_cred", "Sup3rS3cret!"))], Ui);
+                [Row(("product", "gw"), ("module", "gateway"), ("kind", "main"), ("lines", "1"), ("hsm_cred", "Sup3rS3cret!"))], Ui);
 
             var comment = ByPath(values, _gateway)[".logs/gateway/main/Credentials in logs"].Value.Comment;
 
@@ -301,9 +301,9 @@ namespace HSMServer.Core.Tests.LogSensors
             var results = Results(null, definition);
             var job = Job(LogSensorJobKind.Definition, definition);
 
-            Assert.Empty(results.Definition(job, Window, [Row(("product", "gw"), ("application", "gateway"), ("log", "main"), ("v", "0"))], Ui));
+            Assert.Empty(results.Definition(job, Window, [Row(("product", "gw"), ("module", "gateway"), ("kind", "main"), ("v", "0"))], Ui));
 
-            var first = ByPath(results.Definition(job, Window, [Row(("product", "gw"), ("application", "gateway"), ("log", "main"), ("v", "4"))], Ui), _gateway);
+            var first = ByPath(results.Definition(job, Window, [Row(("product", "gw"), ("module", "gateway"), ("kind", "main"), ("v", "4"))], Ui), _gateway);
             Assert.Equal(4, Int(first[".logs/gateway/main/Errors"]));
             Assert.Null(first[".logs/gateway/main/Errors"].Defaults.AlertTemplate);
             Assert.Equal(Unit.Count, first[".logs/gateway/main/Errors"].Unit);
@@ -323,8 +323,8 @@ namespace HSMServer.Core.Tests.LogSensors
             var definition = Definition("Latency", stat, "latency");
             var values = Results(null, definition).Definition(Job(LogSensorJobKind.Definition, definition), Window,
             [
-                Row(("product", "gw"), ("application", "gateway"), ("log", "main"), ("v", "10")),
-                Row(("product", "gw-legacy"), ("application", "gateway"), ("log", "main"), ("v", "30")),
+                Row(("product", "gw"), ("module", "gateway"), ("kind", "main"), ("v", "10")),
+                Row(("product", "gw-legacy"), ("module", "gateway"), ("kind", "main"), ("v", "30")),
             ], Ui);
 
             Assert.Equal(expected, ((DoubleSensorValue)ByPath(values, _gateway)[".logs/gateway/main/Latency"].Value).Value);
@@ -335,7 +335,7 @@ namespace HSMServer.Core.Tests.LogSensors
         {
             var definition = Definition("Latency", LogSensorStat.Min, "latency");
             var values = Results(null, definition).Definition(Job(LogSensorJobKind.Definition, definition), Window,
-                [Row(("product", "gw"), ("application", "gateway"), ("log", "main"), ("v", "")), Row(("product", "gw"), ("application", "x"), ("log", "y"), ("v", "NaN"))], Ui);
+                [Row(("product", "gw"), ("module", "gateway"), ("kind", "main"), ("v", "")), Row(("product", "gw"), ("module", "x"), ("kind", "y"), ("v", "NaN"))], Ui);
 
             Assert.Empty(values);
         }

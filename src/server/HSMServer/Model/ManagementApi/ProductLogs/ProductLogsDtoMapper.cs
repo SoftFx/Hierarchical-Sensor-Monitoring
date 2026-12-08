@@ -102,8 +102,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             Kind = SourceKinds[source.Kind],
             Origin = SourceOrigins[source.Origin],
             Enabled = source.Enabled,
-            Application = source.Application,
-            Log = source.Log,
+            Module = source.Module,
+            LogKind = source.LogKind,
             Path = source.Path,
             Include = source.Include,
             Exclude = source.Exclude,
@@ -128,7 +128,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             Sources = [.. type.Sources.Select(ToDto)],
             ParsingRules = [.. type.ParsingRules.Select(ToDto)],
             MaskingRules = [.. type.MaskingRules.Select(ToDto)],
-            ClassRoutes = [.. type.ClassRoutes.Select(r => new LogClassRouteDto { Application = r.Application, Log = r.Log, Class = r.Class })],
+            ClassRoutes = [.. type.ClassRoutes.Select(r => new LogClassRouteDto { Module = r.Module, Kind = r.Kind, Class = r.Class })],
             DefaultClass = type.DefaultClass,
             Revision = type.Revision,
             ProductIds = products,
@@ -137,8 +137,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public static LogParsingRuleDto ToDto(LogParsingRule rule) => new()
         {
             Id = rule.Id,
-            Application = rule.Application,
-            Log = rule.Log,
+            Module = rule.Module,
+            Kind = rule.Kind,
             Steps = [.. rule.Steps.Select(s => new LogRuleStepDto
             {
                 Kind = StepKinds[s.Kind],
@@ -207,8 +207,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     // are not written through this surface.
                     Origin = LogSource.IsConventionId(dto.Id) ? LogSourceOrigin.Convention : LogSourceOrigin.Administrator,
                     Enabled = dto.Enabled ?? true,
-                    Application = dto.Application,
-                    Log = dto.Log,
+                    Module = dto.Module,
+                    LogKind = dto.LogKind,
                     Path = dto.Path,
                     Include = dto.Include,
                     Exclude = dto.Exclude,
@@ -239,7 +239,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 if (r is null)
                     errors.Add($"classRoutes[{i}]", "A class route is required.");
 
-                return r is null ? null : new LogClassRoute(r.Application ?? "*", r.Log ?? "*", r.Class);
+                return r is null ? null : new LogClassRoute(r.Module ?? "*", r.Kind ?? "*", r.Class);
             }).Where(r => r is not null)],
             DefaultClass = string.IsNullOrEmpty(request.DefaultClass) ? null : request.DefaultClass,
         };
@@ -339,8 +339,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 result.Add(new LogParsingRule
                 {
                     Id = dto.Id,
-                    Application = dto.Application ?? "*",
-                    Log = dto.Log ?? "*",
+                    Module = dto.Module ?? "*",
+                    Kind = dto.Kind ?? "*",
                     Steps = steps,
                 });
             }

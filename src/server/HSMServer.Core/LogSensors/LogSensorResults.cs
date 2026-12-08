@@ -31,7 +31,7 @@ namespace HSMServer.Core.LogSensors
         private readonly LogSensorOptions _options;
         private readonly IReadOnlyDictionary<string, LogTypeSensors> _types;
 
-        // Streams over the cap of a product in this tick, and the product type of each job's owners (for the application suffix).
+        // Streams over the cap of a product in this tick, and the product type of each job's owners (for the module suffix).
         private readonly Dictionary<Guid, int> _excess = [];
         private int _bytesMissing;
         private readonly Dictionary<LogSensorJob, Dictionary<Guid, string>> _ownerTypes = new(ReferenceEqualityComparer.Instance);
@@ -64,16 +64,16 @@ namespace HSMServer.Core.LogSensors
         public Dictionary<Guid, List<ServerSensorValue>> Streams(LogSensorJob job, LogSensorWindow window, IEnumerable<IReadOnlyDictionary<string, string>> rows, string ui)
         {
             var values = new Dictionary<Guid, List<ServerSensorValue>>();
-            var merged = new Dictionary<(Guid, string, string), (LogSensorProduct Product, string Application, string Log, long Lines, long? Bytes, DateTime Last, long Failures)>();
+            var merged = new Dictionary<(Guid, string, string), (LogSensorProduct Product, string Module, string Kind, long Lines, long? Bytes, DateTime Last, long Failures)>();
 
             foreach (var row in rows)
             {
                 if (!TryOwner(job, row, out var product))
                     continue;
 
-                var application = row.GetValueOrDefault(LogSensorQueries.Application) ?? string.Empty;
-                var log = row.GetValueOrDefault(LogSensorQueries.Log) ?? string.Empty;
-                var key = StreamKey(product, application, log);
+                var module = row.GetValueOrDefault(LogSensorQueries.Module) ?? string.Empty;
+                var kind = row.GetValueOrDefault(LogSensorQueries.Kind) ?? string.Empty;
+                var key = StreamKey(product, module, kind);
                 var lines = Long(row, LogSensorQueries.Lines);
                 // Null when the row has no readable bytes: the stream's sum is unknown then, not short.
                 long? bytes = TryNumber(row, LogSensorQueries.Bytes, out var number) ? (long)Math.Round(number) : null;
@@ -81,13 +81,13 @@ namespace HSMServer.Core.LogSensors
                 var last = TryTime(row.GetValueOrDefault(LogSensorQueries.Last), out var time) ? time : DateTime.MinValue;
 
                 merged[key] = merged.TryGetValue(key, out var seen)
-                    ? (product, seen.Application, seen.Log, seen.Lines + lines, seen.Bytes + bytes, last > seen.Last ? last : seen.Last, seen.Failures + failures)
-                    : (product, application, log, lines, bytes, last, failures);
+                    ? (product, seen.Module, seen.Kind, seen.Lines + lines, seen.Bytes + bytes, last > seen.Last ? last : seen.Last, seen.Failures + failures)
+                    : (product, module, kind, lines, bytes, last, failures);
             }
 
             foreach (var (key, stream) in merged)
             {
-                if (Stream(job, stream.Product, key, stream.Application, stream.Log) is not { } state)
+                if (Stream(job, stream.Product, key, stream.Module, stream.Kind) is not { } state)
                     continue;
 
                 if (stream.Lines > 0)
@@ -98,8 +98,8 @@ namespace HSMServer.Core.LogSensors
                         state.LastLine = stream.Last;
 
                     Add(values, key.Item1, Int(StreamPath(job, key, LogSensorPaths.LinesName), stream.Lines, window.To,
-                        Comment($"Lines {Window(window)}", job, ui, stream.Product.ProductId, stream.Application, stream.Log, null, window)),
-                        $"Lines of this stream (application and log) stored in each {Minutes(job.Period)} window; posted only for a window with lines.",
+                        Comment($"Lines {Window(window)}", job, ui, stream.Product.ProductId, stream.Module, stream.Kind, null, window)),
+                        $"Lines of this stream (module and kind) stored in each {Minutes(job.Period)} window; posted only for a window with lines.",
                         Unit.Count);
 
                     // A double: the bytes of a busy stream in a window may pass the largest int; exact up to 2^53.
@@ -109,7 +109,7 @@ namespace HSMServer.Core.LogSensors
                             Path = StreamPath(job, key, LogSensorPaths.BytesName),
                             Value = bytes,
                             Time = window.To,
-                            Comment = Comment($"Bytes of the messages {Window(window)}", job, ui, stream.Product.ProductId, stream.Application, stream.Log, null, window),
+                            Comment = Comment($"Bytes of the messages {Window(window)}", job, ui, stream.Product.ProductId, stream.Module, stream.Kind, null, window),
                         }, $"Bytes of the messages (_msg) of this stream's lines stored in each {Minutes(job.Period)} window, as written (before the store " +
                            "compresses them; the other fields of a line are not counted); posted only for a window with lines.", Unit.bytes);
                     else
@@ -118,7 +118,7 @@ namespace HSMServer.Core.LogSensors
 
                 if (stream.Failures > 0)
                     Add(values, key.Item1, Int(StreamPath(job, key, LogSensorPaths.RuleFailuresName), stream.Failures, window.To,
-                        Comment($"Lines a parsing rule or the masking failed on {Window(window)}", job, ui, stream.Product.ProductId, stream.Application, stream.Log,
+                        Comment($"Lines a parsing rule or the masking failed on {Window(window)}", job, ui, stream.Product.ProductId, stream.Module, stream.Kind,
                             "hsm_rule_failed:* OR hsm_masking_failed:true", window)),
                         "Lines of this stream a parsing rule or the masking failed on (they carry hsm_rule_failed or hsm_masking_failed), per window; " +
                         "posted only when above 0.", Unit.Count);
@@ -157,23 +157,23 @@ namespace HSMServer.Core.LogSensors
         public Dictionary<Guid, List<ServerSensorValue>> Credentials(LogSensorJob job, LogSensorWindow window, IEnumerable<IReadOnlyDictionary<string, string>> rows, string ui)
         {
             var values = new Dictionary<Guid, List<ServerSensorValue>>();
-            var counts = new Dictionary<(Guid, string, string), (LogSensorProduct Product, string Application, string Log, long Lines)>();
+            var counts = new Dictionary<(Guid, string, string), (LogSensorProduct Product, string Module, string Kind, long Lines)>();
 
             foreach (var row in rows)
             {
                 if (!TryOwner(job, row, out var product))
                     continue;
 
-                var application = row.GetValueOrDefault(LogSensorQueries.Application) ?? string.Empty;
-                var log = row.GetValueOrDefault(LogSensorQueries.Log) ?? string.Empty;
-                var key = StreamKey(product, application, log);
+                var module = row.GetValueOrDefault(LogSensorQueries.Module) ?? string.Empty;
+                var kind = row.GetValueOrDefault(LogSensorQueries.Kind) ?? string.Empty;
+                var key = StreamKey(product, module, kind);
                 var lines = Long(row, LogSensorQueries.Lines);
 
-                counts[key] = counts.TryGetValue(key, out var seen) ? (product, seen.Application, seen.Log, seen.Lines + lines) : (product, application, log, lines);
+                counts[key] = counts.TryGetValue(key, out var seen) ? (product, seen.Module, seen.Kind, seen.Lines + lines) : (product, module, kind, lines);
             }
 
             foreach (var (key, count) in counts.Where(c => c.Value.Lines > 0))
-                if (Stream(job, count.Product, key, count.Application, count.Log) is { } state)
+                if (Stream(job, count.Product, key, count.Module, count.Kind) is { } state)
                     state.Posting.Add(LogSensorState.CredentialsKey);
 
             foreach (var (key, state) in InScope(job))
@@ -184,7 +184,7 @@ namespace HSMServer.Core.LogSensors
                 var lines = counts.TryGetValue(key, out var count) ? count.Lines : 0;
                 var value = Int(StreamPath(job, key, LogSensorPaths.CredentialsName), lines, window.To,
                     Comment($"Lines {Window(window)} that still look like credentials after masking (no value is read)", job, ui, key.Product,
-                        state.Application, state.Log, null, window));
+                        state.Module, state.Kind, null, window));
 
                 if (lines > 0)
                     value.Status = SensorStatus.Error;
@@ -247,50 +247,50 @@ namespace HSMServer.Core.LogSensors
                 return values;
             }
 
-            var perStream = new Dictionary<(Guid Product, string Application, string Log), (LogSensorProduct Product, string Application, string Log, double Value)>();
+            var perStream = new Dictionary<(Guid Product, string Module, string Kind), (LogSensorProduct Product, string Module, string Kind, double Value)>();
 
             foreach (var row in rows)
             {
                 if (!TryOwner(job, row, out var product) || !TryNumber(row, LogSensorQueries.Value, out var number))
                     continue;
 
-                var application = row.GetValueOrDefault(LogSensorQueries.Application) ?? string.Empty;
-                var log = row.GetValueOrDefault(LogSensorQueries.Log) ?? string.Empty;
-                var key = StreamKey(product, application, log);
+                var module = row.GetValueOrDefault(LogSensorQueries.Module) ?? string.Empty;
+                var kind = row.GetValueOrDefault(LogSensorQueries.Kind) ?? string.Empty;
+                var key = StreamKey(product, module, kind);
 
                 perStream[key] = perStream.TryGetValue(key, out var seen)
-                    ? (product, seen.Application, seen.Log, Merge(definition.Stat, seen.Value, number))
-                    : (product, application, log, number);
+                    ? (product, seen.Module, seen.Kind, Merge(definition.Stat, seen.Value, number))
+                    : (product, module, kind, number);
             }
 
             if (definition.IsInteger)
             {
                 foreach (var (key, stream) in perStream.Where(s => s.Value.Value > 0))
-                    if (Stream(job, stream.Product, key, stream.Application, stream.Log) is { } state)
+                    if (Stream(job, stream.Product, key, stream.Module, stream.Kind) is { } state)
                         state.Posting.Add(postingKey);
 
                 foreach (var (key, state) in InScope(job))
                     if (state.Posting.Contains(postingKey))
                         Add(values, key.Product, DefinitionValue(job, window, StreamPath(job, key, definition.Name),
-                            perStream.TryGetValue(key, out var stream) ? stream.Value : 0, ui, key.Product, state.Application, state.Log));
+                            perStream.TryGetValue(key, out var stream) ? stream.Value : 0, ui, key.Product, state.Module, state.Kind));
 
                 return values;
             }
 
             foreach (var (key, stream) in perStream)
-                if (Stream(job, stream.Product, key, stream.Application, stream.Log) is { } state)
-                    Add(values, key.Product, DefinitionValue(job, window, StreamPath(job, key, definition.Name), stream.Value, ui, key.Product, state.Application, state.Log));
+                if (Stream(job, stream.Product, key, stream.Module, stream.Kind) is { } state)
+                    Add(values, key.Product, DefinitionValue(job, window, StreamPath(job, key, definition.Name), stream.Value, ui, key.Product, state.Module, state.Kind));
 
             return values;
         }
 
         private ServerSensorValue DefinitionValue(LogSensorJob job, LogSensorWindow window, string path, double number, string ui, Guid productId,
-            string application, string log)
+            string module, string kind)
         {
             var definition = job.Definition;
             var met = definition.Alert?.IsMet(number) == true;
             var text = $"{Describe(definition)} {Window(window)}" + (met ? $", {definition.Alert.Symbol} {Number(definition.Alert.Target)}" : string.Empty);
-            var comment = Comment(text, job, ui, productId, application, log, definition.Filter, window);
+            var comment = Comment(text, job, ui, productId, module, kind, definition.Filter, window);
 
             SensorValueBase value = definition.IsInteger
                 ? Int(path, (long)Math.Round(number), window.To, comment)
@@ -345,7 +345,7 @@ namespace HSMServer.Core.LogSensors
         // === Streams, paths, values ===
 
         // The products' streams in this job's class and tenant.
-        private IEnumerable<KeyValuePair<(Guid Product, string Application, string Log), LogStreamState>> InScope(LogSensorJob job)
+        private IEnumerable<KeyValuePair<(Guid Product, string Module, string Kind), LogStreamState>> InScope(LogSensorJob job)
         {
             var products = job.Owners.Values.Select(p => p.ProductId).ToHashSet();
             var tenant = job.Tenant.ToString();
@@ -360,7 +360,7 @@ namespace HSMServer.Core.LogSensors
         }
 
         // The stream's state, created when the product may have another; null (counted) when it has the most it may.
-        private LogStreamState Stream(LogSensorJob job, LogSensorProduct product, (Guid, string, string) key, string application, string log)
+        private LogStreamState Stream(LogSensorJob job, LogSensorProduct product, (Guid, string, string) key, string module, string kind)
         {
             if (!_state.Streams.TryGetValue(key, out var state))
             {
@@ -370,7 +370,7 @@ namespace HSMServer.Core.LogSensors
                     return null;
                 }
 
-                _state.Streams[key] = state = new LogStreamState { Application = application, Log = log, LastLine = DateTime.MinValue };
+                _state.Streams[key] = state = new LogStreamState { Module = module, Kind = kind, LastLine = DateTime.MinValue };
             }
 
             state.Class = job.Target.ClassName;
@@ -380,26 +380,26 @@ namespace HSMServer.Core.LogSensors
         }
 
         /// <summary>
-        /// The key of a stream: the product and the path segments of its application and log, as the state keeps it (and
-        /// rebuilds it after a restart). The " (application)" of a path is not in it: see <see cref="StreamPath"/>.
+        /// The key of a stream: the product and the path segments of its module and kind, as the state keeps it (and
+        /// rebuilds it after a restart). The " (module)" of a path is not in it: see <see cref="StreamPath"/>.
         /// </summary>
-        public static (Guid Product, string Application, string Log) StreamKey(LogSensorProduct product, string application, string log) =>
-            (product.ProductId, LogSensorPaths.Segment(application), LogSensorPaths.Segment(log));
+        public static (Guid Product, string Module, string Kind) StreamKey(LogSensorProduct product, string module, string kind) =>
+            (product.ProductId, LogSensorPaths.Segment(module), LogSensorPaths.Segment(kind));
 
         /// <summary>
-        /// The path of a stream's sensor: an application whose segment is the name of a product-level sensor of the
-        /// product's type now (or <c>Log sensors</c>) gets " (application)", so the stream's node never takes the place of
+        /// The path of a stream's sensor: a module whose segment is the name of a product-level sensor of the
+        /// product's type now (or <c>Log sensors</c>) gets " (module)", so the stream's node never takes the place of
         /// the product's own sensor. Decided when the path is built, so the stream stays one in the state when the type's
         /// sensors change.
         /// </summary>
-        private string StreamPath(LogSensorJob job, (Guid Product, string Application, string Log) key, string name)
+        private string StreamPath(LogSensorJob job, (Guid Product, string Module, string Kind) key, string name)
         {
-            var application = key.Application;
+            var module = key.Module;
 
-            if (IsProductLevelName(ProductTypeOf(job, key.Product), application))
-                application = LogSensorPaths.Segment(application + LogSensorPaths.ApplicationSuffix);
+            if (IsProductLevelName(ProductTypeOf(job, key.Product), module))
+                module = LogSensorPaths.Segment(module + LogSensorPaths.ModuleSuffix);
 
-            return LogSensorPaths.Stream(application, key.Log, name);
+            return LogSensorPaths.Stream(module, key.Kind, name);
         }
 
         // The product type of a product the job reads; the owners are indexed once per job.
@@ -450,12 +450,12 @@ namespace HSMServer.Core.LogSensors
         /// The comment of a value: the text, then the link to the lines of the window in the store's UI as its last word (no
         /// longer than <see cref="LogSensorQueries.MaxLinkLength"/>), or <see cref="NoUi"/>.
         /// </summary>
-        public static string Comment(string text, LogSensorJob job, string ui, Guid productId, string application, string log, string filter, LogSensorWindow window)
+        public static string Comment(string text, LogSensorJob job, string ui, Guid productId, string module, string kind, string filter, LogSensorWindow window)
         {
             var link = ui is null
                 ? null
                 : LogSensorQueries.Link(ui, job.Tenant, LogsQlFilter.NameFilter(job.Target.NameField, job.Target.StreamFields, job.NamesOf(productId)),
-                    application, log, filter, window.From, window.To);
+                    module, kind, filter, window.From, window.To);
 
             return link is null ? $"{text}. {NoUi}" : $"{text}: {link}";
         }
