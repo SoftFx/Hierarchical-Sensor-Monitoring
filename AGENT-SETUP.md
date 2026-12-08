@@ -282,19 +282,31 @@ Check for every source: its sensors appear, and the history grows.
    Windows the window of step 6 is opened here too, and is waited for the same way, for
    `telegram-bot.json` (`Test-Path "$env:USERPROFILE\.hsm\telegram-bot.json"`).
 
-   Switch the bot on, send the file without printing it, then delete it:
+   Switch the bot on, then send the file without printing it. Each call prints its status code,
+   the second under the bot's status:
 
    ```bash
-   curl -s -X PATCH https://<HSM_DOMAIN>/api/v1/telegram-bot -H @<AUTH_HEADER> -H "Content-Type: application/json" -d '{"isEnabled": true}'
-   curl -s -X PATCH https://<HSM_DOMAIN>/api/v1/telegram-bot -H @<AUTH_HEADER> -H "Content-Type: application/json" -d @<BOT_FILE>
-   rm <BOT_FILE>
+   curl -s -o /dev/null -w "%{http_code}\n" -X PATCH https://<HSM_DOMAIN>/api/v1/telegram-bot -H @<AUTH_HEADER> -H "Content-Type: application/json" -d '{"isEnabled": true}'
+   curl -s -w "\n%{http_code}\n" -X PATCH https://<HSM_DOMAIN>/api/v1/telegram-bot -H @<AUTH_HEADER> -H "Content-Type: application/json" -d @<BOT_FILE>
    ```
 
    The first call is what **Enable messages** does on the web page: a new server keeps the bot
-   switched off, and a token alone does not switch it on. Expected of the second: the bot's status
-   as JSON, `"isRunning": true` and `"isEnabled": true`. `"isRunning": false` means the token was
-   saved but the bot did not start: the server log says why. `409` means the server could not
-   reach Telegram: the token was not saved, send it again later.
+   switched off, and a token alone does not switch it on. Expected: `200` from the first. Of the
+   second: the bot's status as JSON, `"isRunning": true` and `"isEnabled": true`, and `200` as
+   its last line. `"isRunning": false` means the token was saved but the bot did not start: the
+   server log says why.
+
+   Delete the file only when the second call answered `200`: the server has the token then, and
+   the file has done its work.
+
+   ```bash
+   rm <BOT_FILE>
+   ```
+
+   On any other code the token was not saved, and the file stays: it is the only copy, and the
+   token is sent again from it. `409` means the server could not reach Telegram, or Telegram
+   asked it to wait: make the second call again later. `422` means Telegram refused the token:
+   the **USER** checks it with @BotFather, then runs the helper again with `-Force` / `--force`.
 3. **Telegram chat.** Create a chat, then a Telegram invitation for it (`direct` or `group`). The
    **USER** opens the link or sends the command, within 10 minutes.
 4. **Slack or Mattermost chat.** The webhook URL is a secret: the **USER** adds the chat under
@@ -314,7 +326,7 @@ Tell them:
 - how to undo it: delete the rules, keys, chats and sensors, or roll back through the journal;
   products are removed in the web UI; `docker compose down` stops the server and keeps the data;
 - that they can revoke the token under **Personal tokens**, and delete `<AUTH_HEADER>`: it holds
-  the token until then. `<BOT_FILE>` is deleted in step 10.
+  the token until then. `<BOT_FILE>` is deleted in step 10 once the server has the bot token.
 
 ## Reference
 
