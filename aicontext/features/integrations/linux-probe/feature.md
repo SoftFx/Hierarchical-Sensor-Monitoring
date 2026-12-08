@@ -495,7 +495,10 @@ Vector's own validate does that across the two folders (a duplicate component id
 Each apply pass first checks that the folder is trusted: the folder, its component folders and its
 files not links, owned by root (or the probe's own uid, for the tests) and not writable by group or
 others; otherwise it fails as `not trusted: <path> is writable by group or others (mode 777)` (or
-`is a link`, `is not root's (uid N)`) without a validate. A trusted folder is validated with the set
+`is a link`, `is not root's (uid N)`, `is not a regular file`) without a validate. Each folder is judged
+before it is listed and each file before it is opened, and only a regular file is opened
+(`O_NOFOLLOW|O_NONBLOCK`), so the probe, as root, never reads past `local` through a linked component
+folder or blocks on a FIFO or a device; the first thing not trusted ends the check. A trusted folder is validated with the set
 in effect (`--config-dir local`; with no file in it, no validate). When the folder is what fails (not
 trusted, or the set without it validates), nothing is changed: no
 file written, no reload, no restart, so Vector keeps running its last good configuration (it refuses

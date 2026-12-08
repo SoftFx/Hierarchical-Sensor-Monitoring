@@ -565,7 +565,9 @@ the SCM callbacks.
   `local`. It must be trusted: the folder, its component folders and its files not reparse points,
   owned by SYSTEM or the Administrators (or the agent's own account) and with no allow ACE that gives
   anyone else a write, delete or security right (the policy file's rule, `win/policy_file.rs`
-  `check_entry`); `--install` (`PrepareVectorState`) sets the read-zone DACL on the folder on every
+  `check_entry`). Each folder is judged before it is listed and each file before it is opened, and a
+  file is opened without following a reparse point, so nothing behind a linked component folder is
+  read; `--install` (`PrepareVectorState`) sets the read-zone DACL on the folder on every
   install and upgrade, not only when it creates it. A trusted folder is validated with the set in
   effect. When `local` is what fails (not trusted, or Vector refuses it), the apply changes nothing (no
   file written, no reload, no restart: Vector keeps running its last good configuration, its own

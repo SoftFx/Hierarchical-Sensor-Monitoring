@@ -59,39 +59,51 @@ pub struct Snapshot {
     pub untrusted: Option<String>,
 }
 
-/// The folder's files ([`listing`]) and whether it is trusted (see the module). A folder that
-/// cannot be listed is an error.
+/// The configuration files Vector loads from `dir`, sorted by path, and whether the folder is
+/// trusted (see the module). Each folder is judged before it is listed and each file before it is
+/// opened, and only a regular file is opened, never through a link: as root the agent must not
+/// read past `local` (a component folder that links elsewhere) or block on a FIFO or a device.
+/// The first thing that is not trusted ends the walk, and a folder that is not trusted lists no
+/// file. A folder that is missing or cannot be judged is not trusted (Vector does not start
+/// without it); one that cannot be listed or read is an error.
 pub fn snapshot(dir: &Path) -> Result<Snapshot, String> {
-    if let Some(why) = untrusted(dir) {
-        // Nothing below a folder that is not trusted is read: it may lead anywhere.
-        return Ok(Snapshot {
-            entries: Vec::new(),
-            untrusted: Some(why),
-        });
+    let mut entries = Vec::new();
+    let untrusted = walk(dir, &mut entries)?;
+    if untrusted.is_some() {
+        entries.clear();
     }
-    let entries = listing(dir)?;
-    let untrusted = COMPONENT_FOLDERS
-        .iter()
-        .map(|folder| dir.join(folder))
-        .filter(|sub| fs::symlink_metadata(sub).is_ok())
-        .chain(entries.iter().map(|entry| entry.path.clone()))
-        .find_map(|path| untrusted(&path));
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Snapshot { entries, untrusted })
 }
 
-/// The configuration files Vector loads from `dir`, sorted by path. A missing folder is an error:
-/// Vector does not start without it.
-pub fn listing(dir: &Path) -> Result<Vec<Entry>, String> {
-    let mut entries = Vec::new();
-    add_files(dir, &mut entries)?;
+/// Lists `dir` and its component folders into `entries`, judging each before it is read; why it
+/// is not trusted, at the first thing that is not.
+fn walk(dir: &Path, entries: &mut Vec<Entry>) -> Result<Option<String>, String> {
+    if let Some(why) = untrusted(dir) {
+        return Ok(Some(why));
+    }
+    if let Some(why) = add_files(dir, entries)? {
+        return Ok(Some(why));
+    }
     for folder in COMPONENT_FOLDERS {
         let sub = dir.join(folder);
-        if fs::metadata(&sub).is_ok_and(|meta| meta.is_dir()) {
-            add_files(&sub, &mut entries)?;
+        if fs::symlink_metadata(&sub)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        if let Some(why) = untrusted(&sub) {
+            return Ok(Some(why));
+        }
+        // Judged above, so not a link: a file of that name is no component folder.
+        if !fs::symlink_metadata(&sub).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        if let Some(why) = add_files(&sub, entries)? {
+            return Ok(Some(why));
         }
     }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
+    Ok(None)
 }
 
 /// Why `path` could have been written by someone other than the administrators, if it could.
@@ -131,7 +143,9 @@ fn untrusted(path: &Path) -> Option<String> {
         .map(|why| format!("{}: {why}", path.display()))
 }
 
-fn add_files(dir: &Path, entries: &mut Vec<Entry>) -> Result<(), String> {
+/// Adds the configuration files of `dir` (one folder, already judged) to `entries`; why one is not
+/// trusted, at the first that is not.
+fn add_files(dir: &Path, entries: &mut Vec<Entry>) -> Result<Option<String>, String> {
     let list = fs::read_dir(dir).map_err(|error| super::io_error("list", dir, error))?;
     for entry in list {
         let entry = entry.map_err(|error| super::io_error("list", dir, error))?;
@@ -143,14 +157,21 @@ fn add_files(dir: &Path, entries: &mut Vec<Entry>) -> Result<(), String> {
         if !config {
             continue;
         }
-        // What Vector would open: a link is followed, as Vector follows it (and is not trusted).
-        let Ok(meta) = fs::metadata(&path) else {
+        // The entry itself, not what a link leads to.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.is_file() {
+        if meta.is_dir() {
             continue;
         }
-        let crc = checksum(&path).map_err(|error| super::io_error("read", &path, error))?;
+        if let Some(why) = untrusted(&path) {
+            return Ok(Some(why));
+        }
+        if !meta.is_file() {
+            // A FIFO, a device or a socket: Vector would block on it or read garbage.
+            return Ok(Some(format!("{} is not a regular file", path.display())));
+        }
+        let (meta, crc) = read(&path).map_err(|error| super::io_error("read", &path, error))?;
         entries.push(Entry {
             path,
             len: meta.len(),
@@ -158,12 +179,46 @@ fn add_files(dir: &Path, entries: &mut Vec<Entry>) -> Result<(), String> {
             crc,
         });
     }
-    Ok(())
+    Ok(None)
 }
 
-/// The CRC-64 of a regular file's content (Vector's configuration files are small).
-fn checksum(path: &Path) -> std::io::Result<u64> {
-    let mut file = fs::File::open(path)?;
+/// Opens `path` without following a link and without blocking, so a file swapped for a link or a
+/// FIFO after it was judged is refused rather than read.
+#[cfg(unix)]
+fn open_entry(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Opens `path` itself rather than what a reparse point leads to.
+#[cfg(windows)]
+fn open_entry(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// The metadata and the CRC-64 of a regular file's content (Vector's configuration files are
+/// small), both from the one handle.
+fn read(path: &Path) -> std::io::Result<(fs::Metadata, u64)> {
+    let mut file = open_entry(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((meta, checksum(&mut file)?))
+}
+
+/// The CRC-64 of what `file` holds.
+fn checksum(file: &mut fs::File) -> std::io::Result<u64> {
     let mut digest = CONTENT_CRC.digest();
     let mut buffer = [0u8; 8192];
     loop {
@@ -191,8 +246,7 @@ mod tests {
 
     #[test]
     fn the_listing_has_what_vector_loads_and_nothing_else() {
-        let dir = std::env::temp_dir().join(format!("hsm-local-listing-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = scratch("listing");
         fs::create_dir_all(dir.join("sinks")).unwrap();
         fs::create_dir_all(dir.join("other")).unwrap();
         for name in [
@@ -205,8 +259,10 @@ mod tests {
         ] {
             fs::write(dir.join(name), "x").unwrap();
         }
-        let names: Vec<String> = listing(&dir)
-            .unwrap()
+        let snap = snapshot(&dir).unwrap();
+        assert_eq!(snap.untrusted, None);
+        let names: Vec<String> = snap
+            .entries
             .iter()
             .map(|entry| {
                 entry
@@ -219,7 +275,11 @@ mod tests {
             .collect();
         assert_eq!(names, ["a.toml", "b.YAML", "c.json", "sinks/s.yml"]);
         fs::remove_dir_all(&dir).unwrap();
-        assert!(listing(&dir).is_err(), "a missing folder is an error");
+        let why = snapshot(&dir).unwrap().untrusted.unwrap();
+        assert!(
+            why.contains("cannot be read"),
+            "a missing folder is not trusted: {why}"
+        );
     }
 
     #[test]
@@ -271,7 +331,7 @@ mod tests {
         let file = dir.join("a.toml");
         fs::write(&file, "x = 1\n").unwrap();
         let modified = fs::metadata(&file).unwrap().modified().unwrap();
-        let before = listing(&dir).unwrap();
+        let before = snapshot(&dir).unwrap().entries;
         fs::write(&file, "x = 2\n").unwrap();
         fs::File::options()
             .write(true)
@@ -279,7 +339,7 @@ mod tests {
             .unwrap()
             .set_modified(modified)
             .unwrap();
-        let after = listing(&dir).unwrap();
+        let after = snapshot(&dir).unwrap().entries;
         assert_eq!(
             (after[0].len, after[0].modified),
             (before[0].len, before[0].modified),
@@ -345,7 +405,7 @@ mod tests {
 
     /// Unelevated: a folder in this account's temp folder (SYSTEM, the Administrators and this
     /// account) is trusted; a write ACE for the Users group makes it not, and so does one on a
-    /// file in it. A link is refused when this account may make one.
+    /// file in it. A link (a junction without the privilege of a symbolic link) is refused.
     #[cfg(windows)]
     #[test]
     fn a_local_folder_others_could_write_is_not_trusted() {
@@ -374,12 +434,152 @@ mod tests {
         assert!(why.contains("a.toml: its DACL"), "{why}");
         icacls(&local.join("a.toml"), &["/remove:g", "*S-1-5-32-545"]);
         let linked = dir.join("linked");
-        if std::os::windows::fs::symlink_dir(&local, &linked).is_ok() {
-            let why = snapshot(&linked).unwrap().untrusted.unwrap();
-            assert!(why.contains("is a link"), "{why}");
-        } else {
-            eprintln!("no symbolic link here (no privilege)");
+        link_dir(&local, &linked);
+        let why = snapshot(&linked).unwrap().untrusted.unwrap();
+        assert!(why.contains("is a link"), "{why}");
+        fs::remove_dir(&linked).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A link from `link` to the folder `target`: a symbolic link where this account may make
+    /// one, a junction (a reparse point too, which needs no privilege) otherwise.
+    #[cfg(windows)]
+    fn link_dir(target: &Path, link: &Path) {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return;
         }
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J {}", link.display());
+    }
+
+    /// [`walk`] on another thread, failed after 10 s: an open of a FIFO for reading would block
+    /// it. What it listed is returned as it stands, before [`snapshot`] would clear it.
+    fn walk_within_a_timeout(dir: &Path) -> (Vec<Entry>, String) {
+        let dir = dir.to_path_buf();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut entries = Vec::new();
+            let why = walk(&dir, &mut entries);
+            let _ = send.send((entries, why));
+        });
+        let (entries, why) = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk returns within 10 s");
+        (entries, why.unwrap().expect("not trusted"))
+    }
+
+    #[cfg(unix)]
+    fn mkfifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path that outlives the call.
+        let result = unsafe { libc::mkfifo(name.as_ptr(), 0o644) };
+        assert_eq!(result, 0, "mkfifo {}", path.display());
+    }
+
+    /// A component folder that is a link, or that others may write, is judged before it is
+    /// listed: nothing in it or behind it is opened. A FIFO and a link to a device are refused
+    /// without being opened. The walk is bounded, so a read that blocks fails the test.
+    #[cfg(unix)]
+    #[test]
+    fn a_component_folder_that_leads_elsewhere_or_a_fifo_is_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("reach");
+        let local = dir.join("local");
+        fs::create_dir(&local).unwrap();
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o750)).unwrap();
+        // Where a link would lead: a file and a FIFO, both named as Vector loads them.
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("secret.toml"), "x = 1\n").unwrap();
+        mkfifo(&elsewhere.join("pipe.toml"));
+
+        std::os::unix::fs::symlink(&elsewhere, local.join("sources")).unwrap();
+        let (entries, why) = walk_within_a_timeout(&local);
+        assert!(
+            entries.is_empty(),
+            "nothing behind the link is read: {entries:?}"
+        );
+        assert!(why.contains("sources is a link"), "{why}");
+        fs::remove_file(local.join("sources")).unwrap();
+
+        let sinks = local.join("sinks");
+        fs::create_dir(&sinks).unwrap();
+        fs::write(sinks.join("s.toml"), "x = 1\n").unwrap();
+        fs::set_permissions(sinks.join("s.toml"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&sinks, fs::Permissions::from_mode(0o777)).unwrap();
+        let (entries, why) = walk_within_a_timeout(&local);
+        assert!(entries.is_empty(), "nothing in it is read: {entries:?}");
+        assert!(
+            why.contains("sinks is writable by group or others"),
+            "{why}"
+        );
+        fs::set_permissions(&sinks, fs::Permissions::from_mode(0o750)).unwrap();
+
+        mkfifo(&local.join("pipe.toml"));
+        let (_, why) = walk_within_a_timeout(&local);
+        assert!(why.contains("pipe.toml is not a regular file"), "{why}");
+        fs::remove_file(local.join("pipe.toml")).unwrap();
+
+        std::os::unix::fs::symlink("/dev/zero", local.join("zero.toml")).unwrap();
+        let (_, why) = walk_within_a_timeout(&local);
+        assert!(why.contains("zero.toml is a link"), "{why}");
+        fs::remove_file(local.join("zero.toml")).unwrap();
+
+        let snap = snapshot(&local).unwrap();
+        assert_eq!(snap.untrusted, None, "trusted once each is gone");
+        assert_eq!(snap.entries.len(), 1, "{:?}", snap.entries);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Unelevated: a component folder that is a link (a junction without the privilege of a
+    /// symbolic link), or that a write ACE for the Users group opens to others, is judged before
+    /// it is listed, so nothing in it or behind it is opened.
+    #[cfg(windows)]
+    #[test]
+    fn a_component_folder_that_leads_elsewhere_or_a_fifo_is_not_read() {
+        let dir = scratch("reach");
+        let local = dir.join("local");
+        fs::create_dir(&local).unwrap();
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("secret.toml"), "x = 1\n").unwrap();
+        link_dir(&elsewhere, &local.join("sources"));
+        let (entries, why) = walk_within_a_timeout(&local);
+        assert!(
+            entries.is_empty(),
+            "nothing behind the link is read: {entries:?}"
+        );
+        assert!(why.contains("sources: it is a link"), "{why}");
+        fs::remove_dir(local.join("sources")).unwrap();
+
+        let sinks = local.join("sinks");
+        fs::create_dir(&sinks).unwrap();
+        fs::write(sinks.join("s.toml"), "x = 1\n").unwrap();
+        let icacls = |args: &[&str]| {
+            let status = std::process::Command::new("icacls")
+                .arg(&sinks)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "icacls {args:?}");
+        };
+        icacls(&["/grant", "*S-1-5-32-545:(W)"]);
+        let (entries, why) = walk_within_a_timeout(&local);
+        assert!(entries.is_empty(), "nothing in it is read: {entries:?}");
+        assert!(why.contains("sinks: its DACL"), "{why}");
+        icacls(&["/remove:g", "*S-1-5-32-545"]);
+
+        let snap = snapshot(&local).unwrap();
+        assert_eq!(snap.untrusted, None, "trusted once each is gone");
+        assert_eq!(snap.entries.len(), 1, "{:?}", snap.entries);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
