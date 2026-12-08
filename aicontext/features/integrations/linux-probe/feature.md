@@ -531,8 +531,11 @@ state is the comment of the `Configuration` sensor: `Local Vector config on this
 Not managed by HSM.`, or `..., invalid: <first error line>. Not managed by HSM. Vector keeps its last
 good configuration; HSM's changes wait until it is fixed.` with the sensor Error. If a narrowed
 policy has just stopped Vector for a file it no longer allows, the hold starts Vector again with what
-is left when Vector validates that with the folder; when it does not (a broken local file would make
-Vector exit), Vector stays stopped and the comment says `Vector is stopped` instead. Vector runs only
+is left only when the folder is trusted (the hold is for a file of it that does not validate with the
+set the apply reaches) and Vector validates what is left with it. A folder that is not trusted or
+cannot be read never gets Vector started on it, even when it would load (Vector would run its content
+with the store's logins); then, or when the rest does not validate with the folder, Vector stays
+stopped and the comment says `Vector is stopped` instead. Vector runs only
 while HSM sends a configuration, so the folder is read only then: a configuration with no file is not
 held by it (Vector stops, and the folder is neither validated nor reported).
 

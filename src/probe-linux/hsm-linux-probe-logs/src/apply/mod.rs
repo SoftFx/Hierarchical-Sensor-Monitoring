@@ -883,7 +883,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             };
             let files = match self.local_files(report) {
                 Ok(files) => files,
-                Err(error) => return self.hold(desired, &held, &error, report),
+                Err(error) => return self.hold(desired, &held, false, &error, report),
             };
             if files == 0 || self.validate_staging(&desired.secrets, &with_local).is_ok() {
                 // Valid with the set in effect: every change is tried with it, so a change that
@@ -905,7 +905,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                     if let Err(with) = self.validate_staging(&desired.secrets, &with_local) {
                         let error = local::first_error(&with);
                         report.local = Some(LocalStatus::invalid(files, error.clone()));
-                        return self.hold(desired, &held, &error, report);
+                        return self.hold(desired, &held, true, &error, report);
                     }
                     report.local = Some(LocalStatus::valid(files));
                 } else {
@@ -1103,13 +1103,17 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
     /// Change nothing while the `local` folder fails (see the module): Vector keeps what it runs,
     /// every file sent that is not in effect as sent is refused with why, the removals wait, new
     /// logins wait. Files a narrowed policy no longer allows are gone already, and what is in
-    /// effect is recorded without them; Vector, stopped for them, starts again with what is left
-    /// when it can load that with the folder (one that is not trusted may still load), and the
-    /// folder's line says when it is not running.
+    /// effect is recorded without them. Vector, stopped for them, starts again with what is left
+    /// only when the folder is `trusted` (it fails because a file of it does not validate with the
+    /// set the apply reaches) and Vector can load what is left with it: a folder that is not trusted
+    /// or cannot be read never gets a Vector started on it, even when it would load, since Vector
+    /// would run its content with the store's logins. The folder's line says when Vector is not
+    /// running.
     fn hold(
         &mut self,
         desired: &HostConfiguration,
         held: &Held<'_>,
+        trusted: bool,
         error: &str,
         report: &mut ApplyReport,
     ) -> Result<(), String> {
@@ -1173,7 +1177,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 )
                 .map_err(|error| io_error("write", &self.layout.applied_file(), error))?;
         }
-        report.vector = if held.stopped_for_policy && !held.current.is_empty() {
+        report.vector = if trusted && held.stopped_for_policy && !held.current.is_empty() {
             // What Vector would load at a start: the live base, the files left, the folder.
             let config = self.layout.config_dir();
             let mut files = vec![config.join(BASE_FILE)];

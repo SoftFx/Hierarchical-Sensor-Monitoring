@@ -1547,13 +1547,59 @@ fn narrow(host: &mut Host) {
     .unwrap();
 }
 
-/// A narrowed policy stops Vector for the file it refuses. With a `local` folder that is not
-/// trusted the apply is held, but Vector starts again with what is left, as it did before the
-/// folder existed: it can load that with the folder.
+/// A narrowed policy stops Vector for the file it refuses. A trusted `local` file that reads a login
+/// the configuration sent drops is held (it fails with the set the apply reaches), but what is left
+/// still loads with it and the logins in effect, so Vector starts again on what it ran before.
 #[test]
-fn a_hold_starts_vector_again_after_a_narrowed_policy_when_it_can_load_the_rest() {
+fn a_hold_starts_vector_again_after_a_narrowed_policy_when_a_trusted_folder_loads_with_the_rest() {
     let mut host = Host::new();
     assert!(host.apply(&app_and_web("v1")).complete());
+    let text = json!({"sinks": {"local_login": {
+        "type": "blackhole", "inputs": [], "user": "SECRET[store.short_user]"
+    }}});
+    fs::write(
+        host.applier.layout.local_dir().join("login.json"),
+        text.to_string(),
+    )
+    .unwrap();
+    narrow(&mut host);
+    let mut configuration = app_and_web("v1");
+    configuration.secrets.0.remove("short_user");
+    let report = host.apply(&configuration);
+    let local = report.local.clone().unwrap();
+    assert!(
+        local.error.as_deref().unwrap().contains("short_user"),
+        "{report:#?}"
+    );
+    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
+    assert!(!local.vector_stopped, "{report:#?}");
+    assert_eq!(host.calls(), vec!["stop", "start"]);
+    assert!(
+        matches!(
+            &report.files["app.json"],
+            FileOutcome::Refused { kept: None, .. }
+        ),
+        "{report:#?}"
+    );
+    assert_eq!(host.config("app.json"), None);
+    assert!(host.config("other.json").is_some());
+    let written = fs::read_to_string(host.applier.layout.secrets_file()).unwrap();
+    assert!(written.contains("short_user"), "the logins in effect stay");
+}
+
+/// The same with a `local` folder that is not trusted (others may write it) but whose file would
+/// load: Vector is never started on it, since it would run that content with the store's logins.
+/// It stays stopped, and the folder's line says so.
+#[test]
+fn a_hold_for_an_untrusted_folder_leaves_vector_stopped_after_a_narrowed_policy_even_if_it_loads() {
+    let mut host = Host::new();
+    assert!(host.apply(&app_and_web("v1")).complete());
+    let text = json!({"sinks": {"local_fine": {"type": "blackhole", "inputs": []}}});
+    fs::write(
+        host.applier.layout.local_dir().join("fine.json"),
+        text.to_string(),
+    )
+    .unwrap();
     fs::set_permissions(
         host.applier.layout.local_dir(),
         fs::Permissions::from_mode(0o777),
@@ -1562,16 +1608,14 @@ fn a_hold_starts_vector_again_after_a_narrowed_policy_when_it_can_load_the_rest(
     narrow(&mut host);
     let report = host.apply(&app_and_web("v1"));
     let local = report.local.clone().unwrap();
-    assert!(local.error.unwrap().starts_with("not trusted: "));
-    assert!(!local.vector_stopped, "{report:#?}");
-    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
-    assert_eq!(host.calls(), vec!["stop", "start"]);
+    assert!(local.error.as_deref().unwrap().starts_with("not trusted: "));
+    assert_eq!(report.vector, VectorOutcome::Stopped, "{report:#?}");
+    assert_eq!(host.calls(), vec!["stop"]);
+    assert!(local.vector_stopped, "{report:#?}");
     assert!(
-        matches!(
-            &report.files["app.json"],
-            FileOutcome::Refused { kept: None, .. }
-        ),
-        "{report:#?}"
+        local.line().contains("Vector is stopped;"),
+        "{}",
+        local.line()
     );
     assert_eq!(host.config("app.json"), None);
     assert!(host.config("other.json").is_some());

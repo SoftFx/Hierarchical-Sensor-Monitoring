@@ -587,8 +587,11 @@ the SCM callbacks.
   DACL lets someone other ...`, or Vector's first error line), and a change in the folder (a file
   added, removed or edited, its content checksum included, or its trust) makes the next pass apply
   again. If a narrowed policy has just stopped Vector for a file it no longer allows, a hold starts
-  Vector again with what is left when Vector can load that with `local`; when it cannot (a broken
-  local file would make it exit), Vector stays stopped and the state says so. A configuration with no
+  Vector again with what is left only when `local` is trusted (the hold is for a file of it that does
+  not validate with the set the apply reaches) and Vector can load what is left with it. A folder that
+  is not trusted or cannot be read never gets Vector started on it, even when it would load: Vector
+  would run its content with the store's logins. Otherwise Vector stays stopped and the state says
+  so. A configuration with no
   file is not held: Vector stops. The state goes to the server as the comment of `Product
   logs/Configuration` (`Local Vector config on this host: N files, valid. Not managed by HSM.` or `...,
   invalid: <error>. Not managed by HSM. Vector keeps its last good configuration; HSM's changes wait
