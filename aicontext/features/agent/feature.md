@@ -856,8 +856,8 @@ unelevated: it installs services, trusts a certificate machine-wide and deletes 
   3. **Fetch and apply.** The fetch came with `platform=windows`, `X-Agent-Platform`, `X-Agent-Version`
      and the key, and none was refused. `handover\host-configuration.json` and `applied.json` carry the
      version, the config files are written, and HsmVector is automatic and running.
-  4. **Files under `HSM\logs\smoke-app\main\`.** Every line is in the store with application `smoke-app`
-     and log `main` (taken from the path), the golden's product, tenant `7:0` and the write login, and
+  4. **Files under `HSM\logs\smoke-app\main\`.** Every line is in the store with module `smoke-app`
+     and kind `main` (taken from the path), the golden's product, tenant `7:0` and the write login, and
      no carriage return. A read position at each file's size is seen in `checkpoints.json`.
      `delivered.log` (dated three days back) is deleted while the smoke holds a reader that shares
      delete: the name goes at once only with a POSIX delete. `held.log` (also old, with an open writer
@@ -867,16 +867,16 @@ unelevated: it installs services, trusts a certificate machine-wide and deletes 
      `ok`, and every path of the shared table is posted.
   6. **A second version with `source-events.json`.** It is fetched and applied, and HsmVector runs
      (reported: reloaded in place or restarted). An Application event written with `eventcreate` (one
-     every 10 s until it arrives, since only new events are read) reaches the store with application
-     `windows` and log `events`: Vector reads the Event Log as `NT SERVICE\HsmVector`.
+     every 10 s until it arrives, since only new events are read) reaches the store with module
+     `windows` and kind `events`: Vector reads the Event Log as `NT SERVICE\HsmVector`.
   7. **Uninstall.** `uninstall-hsmagent-service.cmd` leaves no HSMAgent, no HsmVector and no Vector beside
      the exe. `HSM\logs`, the policy file and `data` stay, the logs root and `data` have no HsmVector ACE,
-     and the application's folders (descriptors) and `fresh.log` (content) are unchanged.
+     and the module's folders (descriptors) and `fresh.log` (content) are unchanged.
 - **Verified locally (unelevated)**: the stub against curl and a real Vector run as a user (TLS, basic
   auth, gzip, tenants). The smoke's certificate chain is verified by Vector with the CA given as
   `ca_file`; the CA itself is trusted through the machine's root store only on the runner. The stub's two host configurations are applied by the crate's `Applier` with the
   real `vector validate`. The rendered pipeline is run by Vector over a scratch conventional root and
-  delivers the lines with the expected application, log and product, the carriage return stripped, a
+  delivers the lines with the expected module, kind and product, the carriage return stripped, a
   password masked, the read position at the file's size, and an Application event. The script's helper
   functions were checked too. The services, the account, the ACLs, the deletion and the uninstall run
   only on the elevated runner.

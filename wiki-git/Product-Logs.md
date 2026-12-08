@@ -71,7 +71,9 @@ sequenceDiagram
 
 A saved change becomes a new configuration version, and HSM tells each agent the version it should run. The agent fetches it, has Vector check it, and only then applies it (on Linux its helper, `hsm-linux-probe-logs`, does the applying). Whatever happens, the agent reports back, so the **Hosts** tab and the host's sensors show whether the change arrived.
 
-Every line in the store says whose it is: the product's name (`product`), the host (`host`), the application (`application`) and the log (`log`). When the product has a product type, the line also carries it (`product_type`). No rule can change these fields. All lines of one product, host, application and log form a **stream**.
+Every line in the store says whose it is: the product's name (`product`), the host (`host`), the module that wrote it (`module`) and the kind of log (`kind`). When the product has a product type, the line also carries it (`product_type`). No rule can change these fields. All lines of one product, host, module and kind form a **stream**.
+
+Before #2118, `module` and `kind` were called `application` and `log`. Lines stored then keep the old names until their retention ends, so a query by `module` or `kind` does not find them. Only the server needs the upgrade, not the agents.
 
 ---
 
@@ -135,7 +137,7 @@ This turns product logs on for one product and one Linux server. It takes about 
 
 *It worked when:* the answer lists `canSendLogs` in `permissions`. The agent needs no restart.
 
-**3. Turn logs on for the product.** A product reads logs once it has a product type or a source of its own. A product type is the quickest; its name has nothing to do with application names. Every product that reads logs also reads one folder by convention, `/var/log/hsm` on Linux; its source is called `convention:root`.
+**3. Turn logs on for the product.** A product reads logs once it has a product type or a source of its own. A product type is the quickest; its name has nothing to do with module names. Every product that reads logs also reads one folder by convention, `/var/log/hsm` on Linux; its source is called `convention:root`.
 
 - **Configuration → Product logs**, tab **Product types**. Under **New product type**, type the name `myapp` and click **Create**.
 - Tab **Products**, choose `MyProduct`. In **Product type** choose `myapp` and click **Set**.
@@ -174,11 +176,11 @@ echo "hello from $(hostname) at $(date -Is)" | sudo tee /var/log/hsm/myapp/main/
 
 *It worked when:*
 
-- Click `MyProduct` in the tree. Its info panel shows **Logs: short**. The link opens the store's web UI. Run `{product="MyProduct"}` there: the line is shown, with `application` `myapp` and `log` `main`.
+- Click `MyProduct` in the tree. Its info panel shows **Logs: short**. The link opens the store's web UI. Run `{product="MyProduct"}` there: the line is shown, with `module` `myapp` and `kind` `main`.
 - Within about 10 minutes, the product has the sensors `.logs/myapp/main/Lines` and `.logs/myapp/main/Bytes`.
 - About an hour later, `test.log` is gone from the Linux server: the policy's `deletionRoots` already lists `/var/log/hsm`. Its line stays in the store for 60 days.
 
-From now on, any application on that server that writes its logs to `/var/log/hsm/<application>/<log>/` is shipped the same way, with no other setup.
+From now on, any application on that server that writes its logs to `/var/log/hsm/<module>/<kind>/` is shipped the same way, with no other setup.
 
 ---
 
@@ -279,7 +281,7 @@ flowchart LR
   cont["Docker containers, Linux<br>a containers source"]
   evt["Event Log channels, Windows<br>a windowsEventLog source"]
   vector["Vector<br>masks the lines"]
-  streams[("Streams in the store<br>product, host,<br>application, log")]
+  streams[("Streams in the store<br>product, host,<br>module, kind")]
   conv --> vector
   folder --> vector
   journal --> vector
@@ -288,7 +290,7 @@ flowchart LR
   vector --> streams
 ```
 
-Each thing a host can read is a source. Whatever the source, Vector masks its lines and they land in the store as streams, named by product, host, application and log. In the conventional folder the application and the log are the two folders above the file; for a container the application is the container's name; for the other sources you set them on the source's card.
+Each thing a host can read is a source. Whatever the source, Vector masks its lines and they land in the store as streams, named by product, host, module and kind. In the conventional folder the module and the kind are the two folders above the file; for a container the module is the container's name and the kind its stream (`stdout` or `stderr`); for the other sources you set them on the source's card.
 
 
 ### The conventional folder
@@ -297,10 +299,10 @@ Every product that reads logs reads one folder by convention, the **conventional
 
 | Host | Folder |
 |---|---|
-| Linux | `/var/log/hsm/<application>/<log>/<file>` |
-| Windows | `%ProgramData%\HSM\logs\<application>\<log>\<file>` |
+| Linux | `/var/log/hsm/<module>/<kind>/<file>` |
+| Windows | `%ProgramData%\HSM\logs\<module>\<kind>\<file>` |
 
-The two folders above a file name its application and its log. An application that writes its logs there needs no other setup. This is what the quick start used.
+The two folders above a file name its module and its kind. An application that writes its logs there needs no other setup. This is what the quick start used.
 
 ### Product types
 
@@ -308,13 +310,13 @@ A product type is created on the **Product types** tab and given to a product on
 
 A type's sources are in its **Sources** section. Every product of the type reads them. To leave one out for one product, untick it under **Sources of the product type** on the **Products** tab.
 
-**Which storage class a log goes to.** In the **Rules** section of a type, **Storage classes** has routes: an application and a log (wildcards allowed) and the class they go to. The first route that matches wins. A log that no route matches goes to the type's **Default class (lines no route picks)**, set in the same card, or else to the store's first class. Click **Save rules** to keep the change. The class is chosen per application and log, never per line, so one file has one retention.
+**Which storage class a log goes to.** In the **Rules** section of a type, **Storage classes** has routes: a module and a kind (wildcards allowed) and the class they go to. The first route that matches wins. A log that no route matches goes to the type's **Default class (lines no route picks)**, set in the same card, or else to the store's first class. Click **Save rules** to keep the change. The class is chosen per module and kind, never per line, so one file has one retention.
 
 ### A folder outside the conventional root
 
 Add a source of kind `folder`. On the **Products** tab, under **Own sources**, choose `folder` and click **Add source**. The card asks for:
 
-- **Application** and **Log**: the names its lines are stored under.
+- **Module** and **Kind**: the names its lines are stored under (`module` and `logKind` in the API, where a source's `kind` is the kind of source).
 - **Path**: the folder, as an absolute path.
 - **File masks** and **Exclusions**: which files to read and which to skip, one per line, relative to the folder. A `*` matches within one folder level: `*.log` reads the folder's own files, and `archive/*.log` the files of its `archive` folder.
 - **Delete uploaded files**: whether the agent may delete its files once delivered.
@@ -326,8 +328,8 @@ For example, an application that writes `/opt/billing/logs/*.log` and a noisy `d
 | Field | Value |
 |---|---|
 | Kind | `folder` |
-| Application | `billing` |
-| Log | `main` |
+| Module | `billing` |
+| Kind | `main` |
 | Path | `/opt/billing/logs` |
 | File masks | `*.log` |
 | Exclusions | `debug.log` |
@@ -337,7 +339,7 @@ The host's policy must allow the folder: add `/opt/billing/logs` to `readRoots`.
 
 The agent only ever deletes files a source reads. Here, `debug.log` and any other file the masks do not name are never touched.
 
-*It worked when:* once the host has applied the change, the card shows the source's id (`id …`), and the host has a sensor for it, `.probe/Product logs/Sources/src-…` on Linux, named after that id. It reads `ok`, and `{product="MyProduct", application="billing"}` finds its lines. If the policy does not allow the folder, that sensor reads `not applied` with the reason.
+*It worked when:* once the host has applied the change, the card shows the source's id (`id …`), and the host has a sensor for it, `.probe/Product logs/Sources/src-…` on Linux, named after that id. It reads `ok`, and `{product="MyProduct", module="billing"}` finds its lines. If the policy does not allow the folder, that sensor reads `not applied` with the reason.
 
 The same through the API. The call replaces the product's whole list, so send the sources you keep too, each with its `id` field as `GET /api/v1/products/<id>/logs` returns it in `sources`. A new source has no id: HSM gives it one. `disabledTypeSourceIds` lists the ids of the type's sources this product leaves out.
 
@@ -345,7 +347,7 @@ The same through the API. The call replaces the product's whole list, so send th
 curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   "$HSM/api/v1/products/$PRODUCT/logs/sources" -d '{
   "sources": [
-    {"kind": "folder", "application": "billing", "log": "main",
+    {"kind": "folder", "module": "billing", "logKind": "main",
      "path": "/opt/billing/logs", "include": ["*.log"], "exclude": ["debug.log"],
      "deleteUploaded": true}
   ],
@@ -359,7 +361,7 @@ A part of a mask (the piece between two slashes) that starts with a dot cannot h
 
 ### systemd units (Linux)
 
-Add a source of kind `journal` and list the units, one per line in **Units**. Through the API: `{"kind": "journal", "application": "myapp", "log": "journal", "units": ["myapp.service"]}`. HSM never ships the whole journal. The host's policy must allow the units in `journaldUnits`.
+Add a source of kind `journal` and list the units, one per line in **Units**. Through the API: `{"kind": "journal", "module": "myapp", "logKind": "journal", "units": ["myapp.service"]}`. HSM never ships the whole journal. The host's policy must allow the units in `journaldUnits`.
 
 ### Containers (Linux)
 
@@ -369,7 +371,7 @@ Every product has a second conventional source, `convention:containers`, for the
 - In **Container names**, list name prefixes, one per line. In **Excluded names**, list the ones to leave out.
 - Tick **Enabled** and click **Save sources**.
 
-The application of each line is the container's name. The host's policy must allow the prefixes in `containers`. A name made only of the letters `a` to `f` and digits is refused, because it would also match container ids.
+The module of each line is the container's name, and its kind the stream (`stdout` or `stderr`). The host's policy must allow the prefixes in `containers`. A name made only of the letters `a` to `f` and digits is refused, because it would also match container ids.
 
 A product type can have a `containers` source of its own instead.
 
@@ -384,7 +386,7 @@ Vector remembers how far it has read each file, per source: the source's **read 
 - **Switching a source off** keeps them: untick **Enabled**, or untick a type's source for the product. When you switch it on again, it reads on where it stopped.
 - **Removing a source** removes them. If you add it back later, it reads its whole folder again from the start, and those lines are stored a second time.
 
-Each source has an **id**, shown on its card. The id names the read positions on the host. The page keeps the ids for you. Through the API, read the sources first (`GET /api/v1/products/<id>/logs`), edit them, and send them back with their ids. A source sent without an id keeps its old id when HSM finds the one stored source it stands for: first a source with exactly the same settings, then the only source of the same type with the same application and log. If it finds none, or more than one, the source gets a new id and is read again from the start. So you may change a source's settings without its id, but not its application or log in the same save.
+Each source has an **id**, shown on its card. The id names the read positions on the host. The page keeps the ids for you. Through the API, read the sources first (`GET /api/v1/products/<id>/logs`), edit them, and send them back with their ids. A source sent without an id keeps its old id when HSM finds the one stored source it stands for: first a source with exactly the same settings, then the only source of the same type with the same module and kind. If it finds none, or more than one, the source gets a new id and is read again from the start. So you may change a source's settings without its id, but not its module or kind in the same save.
 
 If someone else saved the same list while you edited it, saving shows "Changed by someone else" and keeps your draft.
 
@@ -429,7 +431,7 @@ Masking applies to new lines only. A secret already stored stays until its class
 
 If masking cannot handle a line (a JSON value nested more than three levels deep under a masked key), the line is stored as `[masking failed]` and marked `hsm_masking_failed: true`. Its text is never stored.
 
-HSM also checks the stored lines for anything that still looks like a credential. It counts them in the sensor `.logs/<application>/<log>/Credentials in logs`, which turns Error when it finds one.
+HSM also checks the stored lines for anything that still looks like a credential. It counts them in the sensor `.logs/<module>/<kind>/Credentials in logs`, which turns Error when it finds one.
 
 ---
 
@@ -445,10 +447,10 @@ All lines of the product in the last hour:
 _time:1h {product="MyProduct"}
 ```
 
-Lines with the word `error` from one application in the last day:
+Lines with the word `error` from one module in the last day:
 
 ```
-_time:1d {product="MyProduct", application="billing"} error
+_time:1d {product="MyProduct", module="billing"} error
 ```
 
 The lines of one host, newest first:
@@ -463,21 +465,21 @@ With an existing store, use that store's own web UI.
 
 ## Watch the sizes
 
-**In HSM.** For every stream, HSM adds sensors under the product, in `.logs/<application>/<log>/`:
+**In HSM.** For every stream, HSM adds sensors under the product, in `.logs/<module>/<kind>/`:
 
 - `Lines` and `Bytes`: how many lines and how many bytes of message text arrived in each 5-minute window;
 - `Last line`: how long ago the last line came;
 - `Rule failures`: lines a parsing or masking rule failed on;
 - `Credentials in logs`: see [Hide passwords](#hide-passwords).
 
-The **Store** tab of the Product logs page shows each class's retention, disk limit, disk use and lines per day. Click **Load volumes** for lines and bytes per stored product name, application and log.
+The **Store** tab of the Product logs page shows each class's retention, disk limit, disk use and lines per day. Click **Load volumes** for lines and bytes per stored product name, module and kind.
 
 The product **HSM Server Monitoring** has `Log store/<class>/` sensors for each class: whether it is available, its free disk, what it stores, and lines it dropped.
 
-**In the store.** Lines and bytes per application and log, last day:
+**In the store.** Lines and bytes per module and kind, last day:
 
 ```
-_time:1d {product="MyProduct"} | stats by (application, log) count() lines, sum_len(_msg) bytes | sort by (bytes desc)
+_time:1d {product="MyProduct"} | stats by (module, kind) count() lines, sum_len(_msg) bytes | sort by (bytes desc)
 ```
 
 The largest products, last day:

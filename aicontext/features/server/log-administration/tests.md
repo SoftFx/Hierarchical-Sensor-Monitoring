@@ -38,13 +38,13 @@ Over the real log model, cache and configuration database, with a cookie `User` 
 - **Limits.**
   - 50 lines pass; 51 are refused under `lines`.
   - A message of exactly 32 KB passes. One that is one byte over in UTF-8, with as many characters, is refused under `lines[0].message`.
-  - These are refused too: an application over 1024 characters, a line without a message, a null line, no lines, and lines sent with `fromStore`.
+  - These are refused too: a module over 1024 characters, a line without a message, a null line, no lines, and lines sent with `fromStore`.
   - No error holds the line, and a refused preview journals nothing.
 - **Never the line as sent.**
   - The rules run in this order: the type's saved masking (although the draft drops it), then the draft's own masking, then the draft's parsing on the masked text. The result is `user=bob password=*** token=[draft]`, with fields `user` and `pw = ***`. The fired rules are `masking/type`, `masking/draft` and `parsing/draft`, and the serialized answer holds no secret.
   - A credential no rule masks is redacted (`redactions: 1`).
   - A pattern .NET cannot read (`(?x)`) is one `ruleProblems` entry with kind, scope and id. The line names the failed rule; the request is not a 500.
-- **The body bound.** Both preview actions carry `BoundedBody(MaxPreviewBodyBytes)`, and the bound is 14,717,440. The largest request the limits admit (50 lines whose message, application and log are all control characters, each written as six bytes) fits the bound without the draft's share and is previewed. The filter answers 413 `payload_too_large` for 1001 bytes against 1000, with a Content-Length and chunked, and never calls the action; at 1000 bytes it calls it with the same body. **Fail-first:** a filter that only calls the action, and the page action without the attribute, fail all three.
+- **The body bound.** Both preview actions carry `BoundedBody(MaxPreviewBodyBytes)`, and the bound is 14,717,440. The largest request the limits admit (50 lines whose message, module and kind are all control characters, each written as six bytes) fits the bound without the draft's share and is previewed. The filter answers 413 `payload_too_large` for 1001 bytes against 1000, with a Content-Length and chunked, and never calls the action; at 1000 bytes it calls it with the same body. **Fail-first:** a filter that only calls the action, and the page action without the attribute, fail all three.
 - **The deadline.** A deadline already spent answers no line, `notPreviewed: 2` and `deadlinePassed: true`; one in time answers both lines and `deadlinePassed: false`.
 - **Nothing is logged.** An NLog capture of every logger at Trace (message and exception) sees no line in any of these cases:
   - a masking rule fails every line closed;
@@ -101,7 +101,7 @@ The credentials redaction, the one intended difference, has its own test: the pr
 
 `LogStore/LogStoreUsageTests.cs` runs `LogStoreUsage` over a fake store client and clock:
 
-- **The queries.** Volumes are one query per tenant of the class, `stats by ("<name field>", application, log) count() lines, sum_len(_msg) bytes | sort by (bytes desc) | limit 1001`, with the window's `Start`/`End` and `maxRows` 1000; the window is `1h`, `24h` or `7d` only. The lines per day are `stats by (_time:1d) count()` over the retention plus a day, added up over the tenants, with the oldest day that has a line; a class without a known retention goes back 400 days.
+- **The queries.** Volumes are one query per tenant of the class, `stats by ("<name field>", module, kind) count() lines, sum_len(_msg) bytes | sort by (bytes desc) | limit 1001`, with the window's `Start`/`End` and `maxRows` 1000; the window is `1h`, `24h` or `7d` only. The lines per day are `stats by (_time:1d) count()` over the retention plus a day, added up over the tenants, with the oldest day that has a line; a class without a known retention goes back 400 days.
 - **Cache and single flight.** An answer is kept 10 minutes per class and window, then read again; a failed one is not kept. Three callers of the same read share one query per tenant. A class runs one read at a time (`MaxInFlight` 1) while another class is not held up. A caller that gives up does not cancel the read the others share.
 - **Deadline and bounds.** A read past its deadline is `timeout` ("not read within 0.2 s") and its class answers the next read. 1001 rows of a tenant are cut to 1000 with `truncated`. A tenant the store refuses is `7:0: Refused`, without the store's message. With the store off nothing is asked.
 
@@ -144,11 +144,11 @@ The spec is serial; it creates one type and deletes it at the end.
 
 `LogStore/LogStoreDeletionsTests.cs` (the core, over fake read and delete clients and a fixed clock):
 
-- The filter per class and tenant is `{product in (…)} AND application:=… AND log:=… AND _time:[from, to) AND (extra)`; without a window everything up to now, rounded down to the second; an end after now is now; `from` after `to` is 422 under `from`.
+- The filter per class and tenant is `{product in (…)} AND module:=… AND kind:=… AND _time:[from, to) AND (extra)`; without a window everything up to now, rounded down to the second; an end after now is now; `from` after `to` is 422 under `from`.
 - No product or name: 422 under `name`, nothing planned. An extra filter with `|` (bare, in double, single or back quotes), `SECRET[` (any case), unbalanced or closing parentheses (`x) OR (*`), an unclosed quote, `_time` or `#` is 422 under `extra`; one of 4 KB is taken, one byte more refused.
 - An existing store's class without a delete login is 409 and listed as unavailable without asking the store; with one it is planned. The store off is 409; an unknown class 422.
 - The preview counts each task with the read login, gives the groups and a token, and deletes nothing. A task the store did not count gets no token and is named by its status only, also in the server log (`WarnCapture`: the store's message is absent). Nothing to delete gets no token.
-- The token runs exactly its deletion once (a second run is 422). Another extra, no extra, another application, log, name, class, an earlier start, a later end or the window left out: 422 and nothing starts, and the refused attempt does not spend the token. Another user, an expired token, a tampered MAC or count, garbage, an empty token and one of another key (another process): refused.
+- The token runs exactly its deletion once (a second run is 422). Another extra, no extra, another module, kind, name, class, an earlier start, a later end or the window left out: 422 and nothing starts, and the refused attempt does not spend the token. Another user, an expired token, a tampered MAC or count, garbage, an empty token and one of another key (another process): refused.
 - A task the store refused to start is answered by its status; the others run.
 - The list keeps the tasks whose tenants are all the class's own, asks each store instance once, and names a failed listing by tenant and status. A stop of an id that is not a running task of the class's tenants (another tenant's, an unknown id, a non-numeric id, an unknown class) is 404 and the store is not asked to stop; a running one is stopped with the target of its tenant; a stop while the tasks cannot be listed is 409.
 

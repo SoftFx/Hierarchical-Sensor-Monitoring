@@ -12,7 +12,7 @@
 | Store modes (`Off`, `Bundled`, `Existing`), the `Existing` settings in full, write and read logins, name field, stream fields per tenant, retention | `aicontext/features/server/log-store/feature.md` |
 | The bundled store's `.env` knobs, Caddy routes, login files | `aicontext/architecture/docker.md` ("Product logs") |
 | API paths and payloads, MCP tools, revisions and 409s | `feature.md` ("API / Public Contracts"); the page's own reads, the Store, Hosts and Deletion tabs in `aicontext/features/server/log-administration/feature.md` |
-| Fields every line carries (`product`, `product_type`, `host`, `application`, `log`), reserved fields, rule kinds, regex limits, source checks (Windows paths, masks, containers, journal units) | `feature.md` ("Invariants") |
+| Fields every line carries (`product`, `product_type`, `host`, `module`, `kind`; `application` and `log` before #2118), reserved fields, rule kinds, regex limits, source checks (Windows paths, masks, containers, journal units) | `feature.md` ("Invariants") |
 | Source ids kept by a write without ids; read positions of a removed or switched-off source (`knownSources`) | `feature.md` (Invariants, "The host configuration"); the agent side in `aicontext/features/integrations/linux-probe/feature.md` ("Read positions of a source that is gone") |
 | A folder source's `deleteUploaded` | Sent to the host as `deleteOutsideRoot` (`HostConfigurationComposer`); its meaning in the Linux agent's `deletion` module |
 | The local policy file: every key, defaults, file ownership, what the drop-ins bind | Linux: `linux-probe/feature.md` ("The local policy"); Windows: `aicontext/features/agent/feature.md` ("`%ProgramData%\HSM\logs-policy.json`") |
@@ -21,7 +21,7 @@
 | Delivery-bound retention and the hidden-name rule, with its remedy | ADR-0026 point 12; `linux-probe/feature.md` (`deletion`); glossary |
 | `status.json` keys | `linux-probe/feature.md` (`status`) |
 | Host sensors `Product logs/*` (types, alerts, TTL) | `linux-probe/feature.md` ("Probe side"); `agent/feature.md` ("Sensors"); golden `tests/contracts/product-logs/sensors.json` |
-| Stream sensors `.logs/<application>/<log>/*` | `aicontext/features/server/log-sensors/feature.md` |
+| Stream sensors `.logs/<module>/<kind>/*` | `aicontext/features/server/log-sensors/feature.md` |
 | Store sensors `Log store/<class>/*` | `log-store/feature.md` |
 | `.probe/Docker/Containers without log size limit` | `linux-probe/feature.md`; `aicontext/architecture/docker.md` |
 | HSM's own log retention `Logs:RetentionDays` | `aicontext/architecture/logging.md`; `feature.md` ("HSM's own server log") |
@@ -91,12 +91,12 @@ A container whose `json-file` log is damaged can make Vector's `docker_logs` loo
 
 ## Measuring log sizes in the store
 
-The user guide gives the per-application and per-product queries for the last day. More LogsQL, run in vmui (bundled: `https://<HSM address>/logs/<class>/select/vmui/`, behind HSM's sign-in):
+The user guide gives the per-module and per-product queries for the last day. More LogsQL, run in vmui (bundled: `https://<HSM address>/logs/<class>/select/vmui/`, behind HSM's sign-in). Lines stored before #2118 carry `application` and `log` instead of `module` and `kind` until their retention ends; group by those to count them:
 
-Per hour, per application and log, last week:
+Per hour, per module and kind, last week:
 
 ```
-_time:7d {product="MyProduct"} | stats by (_time:1h, application, log) count() lines, sum_len(_msg) bytes
+_time:7d {product="MyProduct"} | stats by (_time:1h, module, kind) count() lines, sum_len(_msg) bytes
 ```
 
 Per host:
@@ -108,7 +108,7 @@ _time:1d {product="MyProduct"} | stats by (host) count() lines, sum_len(_msg) by
 One message repeated many times (a loop such as #2101):
 
 ```
-_time:1h {product="MyProduct"} | stats by (application, log, _msg) count() hits | sort by (hits desc) | limit 5
+_time:1h {product="MyProduct"} | stats by (module, kind, _msg) count() hits | sort by (hits desc) | limit 5
 ```
 
 `sum_len(_msg)` counts message bytes before compression. The disk the store uses is in its own `/metrics`. In the bundled store, read it from inside the compose network:
