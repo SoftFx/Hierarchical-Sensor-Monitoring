@@ -180,8 +180,13 @@ namespace HSMServer.Core.Tests.Controllers
 
             var keyA = AddLogKey(a);
             var keyB = AddLogKey(b);
-            await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Configuration", $"{linux} applied");
-            await AddReportAsync(keyA, a, "win-1/.module/Product logs/Configuration", $"{windows.Version} not fully applied: source-root.json refused");
+            // #2118 part 8: the host's line about its local Vector folder is the comment of Configuration.
+            const string LocalValid = "Local Vector config on this host: 1 file, valid. Not managed by HSM.";
+            const string LocalBroken = "Local Vector config on this host: 2 files, invalid: duplicate sink id found: out. Not managed by HSM. " +
+                                       "Vector keeps its last good configuration; HSM's changes wait until it is fixed.";
+            await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Configuration", $"{linux} applied", LocalValid);
+            await AddReportAsync(keyA, a, "win-1/.module/Product logs/Configuration", $"{windows.Version} not fully applied: source-root.json refused",
+                LocalBroken);
             await AddReportAsync(keyB, b, "old-1/.module/Product logs/Configuration", "0123456789abcdef applied");
             // #2101: a source Vector does not read is reported error with the container named; an ok one is not listed.
             const string NotRead = "container lingua-seq (a864bf6c3b0f) is not read: Docker cannot read its log and answers with an error line";
@@ -202,15 +207,19 @@ namespace HSMServer.Core.Tests.Controllers
                 (lin.ProductId, lin.ProductName, lin.Platform, lin.Version, lin.CurrentVersion, lin.Applied, lin.State, lin.Configuration, lin.Problem));
             var notRead = Assert.Single(lin.SourceProblems);
             Assert.Equal(("src-containers", "error", NotRead), (notRead.ComponentId, notRead.State, notRead.Detail));
+            Assert.Equal((LocalValid, true), (lin.LocalConfig, lin.LocalConfigValid));
 
             var win = mine.Single(h => h.Host == "win-1/.module");
             Assert.Equal(("windows", false, "notApplied", "source-root.json refused"), (win.Platform, win.Applied, win.State, win.Problem));
             Assert.Equal(windows.Sources.Where(s => s.Skipped is not null).Select(s => (s.SourceId, s.Skipped)), win.SkippedSources.Select(s => (s.SourceId, s.Reason)));
+            Assert.Equal((LocalBroken, false), (win.LocalConfig, win.LocalConfigValid));
 
             var old = mine.Single(h => h.Host == "old-1/.module");
             Assert.Equal((b.Id, (string)null, "0123456789abcdef", (string)null, true, "behind", (string)null),
                 (old.ProductId, old.Platform, old.Version, old.CurrentVersion, old.Applied, old.State, old.Configuration));
             Assert.True(old.LastSeen > DateTime.UtcNow.AddMinutes(-5));
+            // An agent older than the local folder sends no line.
+            Assert.Equal(((string)null, (bool?)null), (old.LocalConfig, old.LocalConfigValid));
 
             // The filters.
             Assert.Equal(["lin-1/.module", "win-1/.module"], List(product: a.Id).Hosts.Select(h => h.Host));
