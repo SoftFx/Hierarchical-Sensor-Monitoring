@@ -481,6 +481,34 @@ reported `not applied` for that source while the rest is applied. The mark is no
 Vector's file; `readRoots` applies as to any source. An agent before 0.18.5 refuses the field as
 unknown, the same way.
 
+*A module folder reported by a host (`host`, since 0.18.6, #2118 part 4).* Modules report their
+log folder per host, and the server composes one configuration per platform for every host of a
+product, so a generated `file` source carries `host`: the computer that reported the folder
+(optional; 1 to 253 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit, the server's rule;
+another shape refuses the file, as does `host` on a source that is not `file`). It is never rendered
+into Vector's file. The helper takes the configuration in through
+`host_config::HostConfiguration::for_host(this_host_names())` before anything else sees it (the
+apply, the read-position sweep, the deletion rule's sources, the status and sensors, and
+`--explain`), so all of them see the same set:
+
+- The host's names (`host_config::this_host_names`), compared case-insensitively (ASCII):
+  `gethostname` (what Vector's `host` field carries) and its first label, before the first `.` (a
+  .NET application on Linux reports `Environment.MachineName`, that label). A name that cannot be
+  read is left out; with none, no name matches and every source marked with a host is left out.
+- A file whose spec has a `file` source with a valid `host` that matches none of them is left out
+  as if the server had not sent it: not refused, no `not applied`, no `Sources/<id>` state, no prune
+  note. Every input of the files that stay naming one of its components (`<id>` or any
+  `<id>.<output>`: the source, a stamp, a route's outputs, a remap's `.dropped`, the parsing's
+  `p-<key>-out`) is removed, so the shared `pipeline.json` reads the other sources without a
+  `no longer reads` note on every other host; a transform or sink left with no input by that goes
+  too, and a file left with no component goes. With `knownSources` present the left-out sources join
+  it (up to its 1 024), so their read positions stay for when the host's name comes back. The
+  configuration's version is the server's, unchanged.
+- A source marked with this host's name, or not marked, goes on unchanged.
+
+An agent before 0.18.6 refuses the field as unknown (`deny_unknown_fields`): it reports that
+folder's file `not applied` and applies the rest; there is no version gate.
+
 *The local policy (`policy`; `/etc/hsm-linux-probe/logs-policy.json`, root 0644, seeded by postinst
 from `packaging/logs-policy.example.json`).* `{sinkHosts: [], readRoots: ["/var/log/hsm"],
 deletionRoots: ["/var/log/hsm"], minRetentionSecs: 3600, deleteUndelivered: true, journaldUnits: [],

@@ -1113,6 +1113,86 @@ fn a_delivered_file_renamed_to_its_hidden_name_is_not_read_again() {
     drop(receiver);
 }
 
+/// #2118, part 4: the server sends every host of a product the folders all of them reported, each
+/// marked with its host. This host takes the configuration as the helper does
+/// (`HostConfiguration::for_host` with `this_host_names`): the real Vector reads and delivers the
+/// folder marked with this host's name (its first label in upper case, as a .NET application
+/// may report it), never the one marked with another host's, and the shared pipeline is applied
+/// without a prune note.
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+fn this_host_reads_only_the_folder_it_reported() {
+    let mut host = Host::new("own-folder", Duration::from_secs(30));
+    let received = host.dir.join("received.ndjson");
+    let receiver = Receiver::start_to_file(&host.dir, &received);
+    let names = hsm_linux_probe_logs::host_config::this_host_names();
+    eprintln!("this host: {names:?}");
+    let own = names.last().expect("a host name").to_ascii_uppercase();
+    let folder = |name: &str, marked: &str| {
+        let root = host.logs.join(name);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("app.log"), format!("{name} folder line\n")).unwrap();
+        json!({
+            "sources": {format!("src-{name}"): {
+                "type": "file", "include": [root.join("*.log")], "maxLineBytes": LIMIT,
+                "retentionSecs": 30 * DAY.as_secs(), "globMinimumCooldownMs": 200,
+                "logFilesOnly": true, "host": marked
+            }},
+            "transforms": {format!("stamp-{name}"): {
+                "type": "remap", "inputs": [format!("src-{name}")],
+                "source": format!(".module = \"{name}\"")
+            }}
+        })
+    };
+    let mut pipeline = host.app_spec(&receiver.uri());
+    pipeline.as_object_mut().unwrap().remove("sources");
+    pipeline["transforms"]["route_app"]["inputs"] = json!(["stamp-own", "stamp-other"]);
+    let sent = host.configuration(
+        "v1",
+        vec![
+            ("source-own.json", folder("own", &own)),
+            ("source-other.json", folder("other", "hsm-test-other-host")),
+            ("pipeline.json", pipeline),
+        ],
+    );
+    let mine = sent.for_host(&names);
+    let report = host.apply(&mine);
+    assert_eq!(report.vector, VectorOutcome::Started, "{}", host.log());
+    assert!(report.complete(), "{report:#?}");
+    assert!(report.pruned.is_empty(), "{report:#?}");
+    assert!(
+        !report.files.contains_key("source-other.json"),
+        "{report:#?}"
+    );
+    let config = host.applier.layout.config_dir();
+    assert!(!config.join("source-other.json").exists());
+    let pipeline: Value =
+        serde_json::from_str(&fs::read_to_string(config.join("pipeline.json")).unwrap()).unwrap();
+    assert_eq!(
+        pipeline["transforms"]["route_app"]["inputs"],
+        json!(["stamp-own"])
+    );
+
+    let read = || fs::read_to_string(&received).unwrap_or_default();
+    wait_for(
+        "this host's line delivered",
+        Duration::from_secs(60),
+        &host,
+        || read().contains("own folder line"),
+    );
+    // A few more scans (globMinimumCooldownMs is 200) for the other folder's line to show, were it
+    // read.
+    thread::sleep(Duration::from_secs(3));
+    let delivered = read();
+    assert!(!delivered.contains("other folder line"), "{delivered}");
+    assert_eq!(
+        delivered.matches("own folder line").count(),
+        1,
+        "{delivered}"
+    );
+    drop(receiver);
+}
+
 /// A Docker Engine API on a unix socket, enough for Vector's `docker_logs` source: the event
 /// stream (held open, nothing happens), the running containers, their inspect, and their logs.
 /// The logs of `broken` are what Docker answered on the field host for a json-file log with NUL
