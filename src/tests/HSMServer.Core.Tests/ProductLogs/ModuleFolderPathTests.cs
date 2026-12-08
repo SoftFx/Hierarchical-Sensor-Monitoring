@@ -417,6 +417,16 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             Assert.Equal(ModuleLogState.NotAllowed, refused.State);
             Assert.Contains("web-1", refused.Detail);
+            // The row tells the host's administrator the one command that allows the folder on that host (#2118 part 7).
+            Assert.EndsWith("To allow the folder, run on web-1: sudo hsm-linux-probe-logs --allow-folder /var/log/billing/api", refused.Detail);
         }
+
+        [Theory]
+        [InlineData(HostPlatform.Linux, "/var/log/billing/api", "sudo hsm-linux-probe-logs --allow-folder /var/log/billing/api")]
+        [InlineData(HostPlatform.Linux, "/srv/my logs/it's", "sudo hsm-linux-probe-logs --allow-folder '/srv/my logs/it'\\''s'")]
+        [InlineData(HostPlatform.Windows, @"D:\Logs\Billing\Api\",
+            "\"%ProgramFiles%\\HSM Agent\\hsm-agent.exe\" --allow-logs-folder \"D:\\Logs\\Billing\\Api\" (in a Command Prompt run as administrator)")]
+        public void TheAllowFolderCommand_IsTheAgentsOwnForTheFoldersPlatform(HostPlatform platform, string folder, string expected) =>
+            Assert.Equal(expected, ModuleLogStates.AllowFolderCommand(platform, folder));
     }
 }

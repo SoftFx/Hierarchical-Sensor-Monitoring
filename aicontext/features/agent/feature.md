@@ -638,10 +638,33 @@ O:BA D:PAI (D;;0x4;;;VS) (A;OICI;FA;;;SY) (A;OICI;FA;;;BA) (A;;0x1200ad;;;AU) (A
 - SYSTEM and Administrators full; deletion of delivered files is the agent's (LocalSystem) job.
 - `--install` sets the root's own DACL only (a handle that follows no link); folders created before
   keep what they inherited then.
-- Read roots outside this folder are never given an ACL by the agent (an administrator grants
-  `NT SERVICE\HsmVector` read where a product logs). Vector expands each `include` as a glob, so the
-  account must be able to open every folder on the path, not only the last one (a folder under a user
-  profile is not reachable).
+- Read roots outside this folder are given an ACL only by `hsm-agent --allow-logs-folder <folder>`,
+  run by the host's administrator from an elevated prompt (#2118 part 7; never by the service, never
+  on the server's word). Vector expands each `include` as a glob, so the account must be able to open
+  every folder on the path, not only the last one (a folder under a user profile is not reachable).
+
+**`hsm-agent --allow-logs-folder <folder>`** (#2118 part 7; `include/agent/allow_logs_folder.hpp`,
+`GrantVectorRead` and `ReplacePolicyFile` in `vector_state_acl.hpp`): the one action that allows a
+folder of product logs on the host. Unelevated it says so and changes nothing (exit 1). Then:
+
+1. The policy edit is the Rust core's (`hsm_logs_allow_read_root`, the one the Linux agent's
+   `--allow-folder` makes; `aicontext/features/server/product-logs/feature.md` → *Allowing a folder*): a
+   folder a listed root covers changes nothing ("already allowed"); a relative folder, an 8.3 name, a
+   UNC path or the agent's own folders (`%ProgramData%\HSM\vector`, `%ProgramData%\HSM Agent`, and
+   any folder above them) are refused.
+2. Every folder of the way is opened itself (`FILE_FLAG_OPEN_REPARSE_POINT`) and checked before
+   anything changes: a missing folder, a file or a junction / symbolic link / mount point refuses.
+3. `NT SERVICE\HsmVector` is added to the DACLs the folders have (nothing of theirs removed):
+   `(A;OICI;0x1200a9;;;VS)` on the folder, set with `SetNamedSecurityInfo` so that Windows passes it on
+   to what is already below (its protection kept as it was); `(A;;0x1200a9;;;VS)` on each folder above
+   it up to the drive's root, the drive's root excluded (Windows gives Users read of it), set through
+   the folder's handle (`SetKernelObjectSecurity` with `SE_DACL_AUTO_INHERIT_REQ`: its inherited ACEs
+   kept, nothing below walked). A folder that already has the ACE is left alone and the output says so.
+4. The policy file is replaced: written beside it as `logs-policy.json.allow.tmp` with its security
+   (`PolicyFileSddl`), then moved over it (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`); the
+   existing file is checked as `WritePolicyFile` checks it. Vector's read is granted first, so
+   `readRoots` never names a folder Vector cannot read. Nothing restarts: the worker reads the policy on
+   every pass (30 s), and a changed policy applies the configuration again.
 
 **`%ProgramData%\HSM\logs-policy.json`**, written by `--install` only when missing, from the Windows
 defaults (`WindowsPolicyExample`: `sinkHosts` empty, `readRoots` and `deletionRoots` the conventional
@@ -671,7 +694,7 @@ that stops again is a failure), `stop` (`StopAndWait`, 75 s), `set_start_type` (
 disabled is refused: that is an administrator's choice), `restart` (stop, then start and wait). They
 never throw: every failure is a non-zero return with the reason in the caller's buffer, cut to fit.
 
-**Tests.** `tests/vector_acl_tests.cpp` (`hsm_agent_vector_acl_tests`, 13 cases): every descriptor
+**Tests.** `tests/vector_acl_tests.cpp` (`hsm_agent_vector_acl_tests`, 15 cases): every descriptor
 compared as SDDL with the tables above; `ZoneOf`; the service SID; the policy example; Windows' own
 `AccessCheck` over the logs root (an account creates a folder but no file in the root, owns what it
 creates, cannot write another account's folder, Vector cannot create one; fail-first: an inheritable
@@ -791,7 +814,7 @@ like the others (the C++ registers it from the table; no C++ change but the test
 (`linux-probe/feature.md` → *What Vector does not read*) does not apply; `file` and
 `windows_event_log` errors do.
 
-**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 16 cases, the real library linked):
+**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 17 cases, the real library linked):
 the directive and its debounce, a failed fetch keeping what is in effect with the back-off, the 304 rule,
 `none`; the fetch through a real collector against a loopback HTTP server (path, key, `X-Agent-Platform`,
 `X-Agent-Version`, a 304, a body past 4 MiB refused); the handover write (a stale temp file not reused,

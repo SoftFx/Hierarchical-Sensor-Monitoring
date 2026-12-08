@@ -52,6 +52,22 @@ namespace HSMServer.Core.ProductLogs.Host
         private const string HostOk = "ok";
 
 
+        /// <summary>
+        /// The command the host's administrator runs on the host to allow <paramref name="folder"/> (#2118 part 7): it adds the
+        /// folder to the host's readRoots and gives Vector's account read of it. Text only: the server never runs it and cannot.
+        /// </summary>
+        public static string AllowFolderCommand(HostPlatform platform, string folder) => platform == HostPlatform.Windows
+            // No trailing '\': before the closing quote it would escape it.
+            ? $"\"%ProgramFiles%\\HSM Agent\\hsm-agent.exe\" --allow-logs-folder \"{(folder.Length > 3 ? folder.TrimEnd('\\', '/') : folder)}\" (in a Command Prompt run as administrator)"
+            : $"sudo hsm-linux-probe-logs --allow-folder {ShellWord(folder)}";
+
+        // A folder as one word of a POSIX shell: as it is when it holds nothing the shell reads, else in single quotes.
+        private static string ShellWord(string text) =>
+            text.Length > 0 && text.All(c => char.IsAsciiLetterOrDigit(c) || "/._-+@".Contains(c))
+                ? text
+                : $"'{text.Replace("'", "'\\''")}'";
+
+
         public static IReadOnlyList<ModuleFolderState> Of(ProductLogs model, LogProductType type, HostLogStates hosts)
         {
             var result = new List<ModuleFolderState>();
@@ -104,9 +120,13 @@ namespace HSMServer.Core.ProductLogs.Host
                                     continue;
 
                                 var where = string.IsNullOrEmpty(host.Host) ? "" : $"{host.Host}: ";
+                                var text = $"{where}{kind.Name}: {source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}";
 
-                                Note(source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true ? ModuleLogState.NotAllowed : ModuleLogState.Problem,
-                                    $"{where}{kind.Name}: {source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}");
+                                if (source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true)
+                                    Note(ModuleLogState.NotAllowed,
+                                        $"{text}. To allow the folder, run on {(string.IsNullOrEmpty(host.Host) ? "the host" : host.Host)}: {AllowFolderCommand(platform, row.Folder)}");
+                                else
+                                    Note(ModuleLogState.Problem, text);
                             }
 
                     if (entry is { Included: true } && reports.Count == 0)
