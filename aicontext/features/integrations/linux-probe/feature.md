@@ -484,20 +484,26 @@ unknown, the same way.
 *The local folder (`/var/lib/hsm-vector/local`, since 0.18.6, #2118 part 8; ADR-0026 point 15 as
 amended).* The host administrator's own Vector configuration, beside HSM's: `hsm-vector.service`
 passes it as a second `--config-dir`, so Vector loads both and its `--watch-config` reloads on a change
-in either. postinst creates it empty (root:hsm-vector 0750) when it is missing and never changes it
-after; the probe never writes or deletes in it; remove keeps it, purge deletes it. Vector loads the
+in either. postinst creates it empty when it is missing and sets the folder itself (not what is in
+it) to root:hsm-vector 0750 on every configure; a link there is left alone (the probe refuses it); the
+probe never writes or deletes in it; remove keeps it, purge deletes it. Vector loads the
 folder's top-level `*.toml`, `*.yaml`, `*.yml` and `*.json` and its `sources/`, `transforms/`,
 `sinks/`, `enrichment_tables/` and `tests/` folders (`apply/local.rs` lists the same). The policy does
 not apply to it (it is the administrator's; root writes it), and it is not checked for conflicts by HSM:
 Vector's own validate does that across the two folders (a duplicate component id, a second
 `data_dir`).
-Each apply pass validates the set in effect with the folder (`--config-dir local`; with no file in it,
-no validate). When the folder is what fails (the set without it validates), nothing is changed: no
+Each apply pass first checks that the folder is trusted: the folder, its component folders and its
+files not links, owned by root (or the probe's own uid, for the tests) and not writable by group or
+others; otherwise it fails as `not trusted: <path> is writable by group or others (mode 777)` (or
+`is a link`, `is not root's (uid N)`) without a validate. A trusted folder is validated with the set
+in effect (`--config-dir local`; with no file in it, no validate). When the folder is what fails (not
+trusted, or the set without it validates), nothing is changed: no
 file written, no reload, no restart, so Vector keeps running its last good configuration (it refuses
 its own reload of the broken file, `reload aborted`, and a restart would not start); every file the
-server sent is reported as it was applied, or refused `held: the local Vector configuration does not
-validate: <first error line>` with its last good version kept. Each pass compares the folder's listing
-(names, sizes, times) with the last one, so fixing the folder applies again at the next tick. The
+server sent is reported as it was applied, or refused `held: the local Vector configuration is
+invalid: <why>` with its last good version kept. Each pass compares the folder's snapshot (names,
+sizes, times, a CRC-64 of each file's content, and whether it is trusted) with the last one, so fixing
+the folder applies again at the next tick. The
 state is the comment of the `Configuration` sensor: `Local Vector config on this host: N files, valid.
 Not managed by HSM.`, or `..., invalid: <first error line>. Not managed by HSM. Vector keeps its last
 good configuration; HSM's changes wait until it is fixed.` with the sensor Error. Vector runs only

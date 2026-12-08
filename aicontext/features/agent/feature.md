@@ -561,12 +561,18 @@ the SCM callbacks.
   restricted token (`DISABLE_MAX_PRIVILEGE`, low integrity), in a job object (kill on close, 512 MiB,
   no breakaway), with an empty environment and a 60 s timeout. Every validate takes the `local` folder
   too (`--config-dir`), as Vector loads it.
-- **The local folder** (#2118 part 8, ADR-0026 point 15 as amended): each apply first validates the
-  set in effect with `local`; when `local` is what fails, the apply changes nothing (no file written,
-  no reload, no restart: Vector keeps running its last good configuration, its own reload of the
-  broken file refused), every change the server sent is refused as `held: the local Vector
-  configuration does not validate: <first error line>`, and a change in the folder makes the next pass
-  apply again. A configuration with no file is not held: Vector stops. The state goes to the server as the comment of `Product logs/Configuration`
+- **The local folder** (#2118 part 8, ADR-0026 point 15 as amended): each apply first judges
+  `local`. It must be trusted: the folder, its component folders and its files not reparse points,
+  owned by SYSTEM or the Administrators (or the agent's own account) and with no allow ACE that gives
+  anyone else a write, delete or security right (the policy file's rule, `win/policy_file.rs`
+  `check_entry`); `--install` (`PrepareVectorState`) sets the read-zone DACL on the folder on every
+  install and upgrade, not only when it creates it. A trusted folder is validated with the set in
+  effect. When `local` is what fails (not trusted, or Vector refuses it), the apply changes nothing (no
+  file written, no reload, no restart: Vector keeps running its last good configuration, its own
+  reload of a broken file refused), every change the server sent is refused as `held: the local
+  Vector configuration is invalid: <why>` (`not trusted: <path>: its DACL lets someone other ...`, or
+  Vector's first error line), and a change in the folder (a file added, removed or edited, its
+  content checksum included, or its trust) makes the next pass apply again. A configuration with no file is not held: Vector stops. The state goes to the server as the comment of `Product logs/Configuration`
   (`Local Vector config on this host: N files, valid. Not managed by HSM.` or `..., invalid: <error>.
   ...`), and the sensor is Error while it is invalid. The portable code is the Linux probe's
   `apply/local.rs`; the two agents share it.

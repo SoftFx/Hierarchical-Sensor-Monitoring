@@ -77,8 +77,16 @@ case "$1" in
         chmod 0750 /var/lib/hsm-vector
         # The local folder (#2118 part 8): a Vector configuration the administrator writes by
         # hand, Vector's second --config-dir. Made empty when missing (Vector does not start
-        # without it); one that is there is the administrator's and is left as it is.
-        if [ ! -e /var/lib/hsm-vector/local ]; then
+        # without it). The folder itself is root:hsm-vector 0750 on every configure, whoever made
+        # it (Vector runs what is in it with the store's logins in reach); what is in it is the
+        # administrator's and left as it is. A link there is not followed: the helper reports it
+        # as not trusted and holds HSM's changes until it is a folder.
+        if [ -L /var/lib/hsm-vector/local ]; then
+            :
+        elif [ -d /var/lib/hsm-vector/local ]; then
+            chown root:hsm-vector /var/lib/hsm-vector/local
+            chmod 0750 /var/lib/hsm-vector/local
+        elif [ ! -e /var/lib/hsm-vector/local ]; then
             install -d -m 0750 -o root -g hsm-vector /var/lib/hsm-vector/local
         fi
         # Where trial builds of 0.16.0 kept the logins and the metrics socket: both now live in

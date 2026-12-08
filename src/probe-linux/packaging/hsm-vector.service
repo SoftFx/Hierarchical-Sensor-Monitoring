@@ -14,11 +14,13 @@
 #                   not start while an invalid file is there, ADR-0026 point 15); no environment
 #                   interpolation (point 16). Vector reads it and cannot change it.
 #   local           /var/lib/hsm-vector/local/   a Vector configuration the host's administrator writes
-#                   by hand (#2118 part 8; root:hsm-vector 0750, made by postinst and the helper when
-#                   missing, never written or deleted in by them). Vector's second --config-dir: it
-#                   reads it with config/ and reloads on a change in either. The helper validates it
-#                   with its own files; while a file there does not validate (Vector would not start
-#                   with it), the helper changes nothing and reports it in Configuration.
+#                   by hand (#2118 part 8; root:hsm-vector 0750, set by postinst on every configure,
+#                   made by the helper when missing, never written or deleted in by them). Vector's
+#                   second --config-dir: it reads it with config/ and reloads on a change in either.
+#                   The helper refuses it while anyone but root could write it and validates it with
+#                   its own files; while it is refused or a file there does not validate (Vector
+#                   would not start with it), the helper changes nothing and reports it in
+#                   Configuration.
 #   data            /var/lib/hsm-vector/data/    Vector's own (StateDirectory= below, hsm-vector 0700):
 #                   read positions and the container buffer, kept across Vector and agent upgrades,
 #                   removed only by purge (point 18)

@@ -1408,6 +1408,56 @@ fn a_broken_local_file_holds_every_change_until_it_is_fixed() {
     assert_eq!(host.config("app.json"), Some(rendered(&changed)));
 }
 
+/// A `local` folder others may write is not trusted: reported with why, HSM's changes held without
+/// a validate, and applied once the folder is the administrators' again (a permission fixed is a
+/// change of the folder).
+#[test]
+fn a_local_folder_others_may_write_holds_every_change_until_it_is_fixed() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    let local = host.applier.layout.local_dir();
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o777)).unwrap();
+    let validations = *host.validations.borrow();
+    let changed = app_with("/var/log/hsm/app/*.txt");
+    let report = host.apply(&configuration(
+        "v2",
+        vec![file("app.json", "r2", changed.clone())],
+    ));
+    let error = report.local.clone().unwrap().error.unwrap();
+    assert!(
+        error.starts_with("not trusted: ") && error.contains("writable by group or others"),
+        "{error}"
+    );
+    match &report.files["app.json"] {
+        FileOutcome::Refused { kept, reason, .. } => {
+            assert_eq!(kept.as_deref(), Some("r1"));
+            assert!(reason.contains("not trusted"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        *host.validations.borrow(),
+        validations,
+        "nothing is validated against a folder that is not trusted"
+    );
+    assert_eq!(report.vector, VectorOutcome::Unchanged);
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
+    assert!(!report.local_changed(&local));
+
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(
+        report.local_changed(&local),
+        "a permission fixed is a change"
+    );
+    let fixed = host.apply(&configuration(
+        "v2",
+        vec![file("app.json", "r2", changed.clone())],
+    ));
+    assert_eq!(fixed.vector, VectorOutcome::Reloaded, "{fixed:#?}");
+    assert_eq!(fixed.local.unwrap().error, None);
+    assert_eq!(host.config("app.json"), Some(rendered(&changed)));
+}
+
 #[test]
 fn no_files_stop_vector_even_with_a_broken_local_file() {
     let mut host = Host::new();

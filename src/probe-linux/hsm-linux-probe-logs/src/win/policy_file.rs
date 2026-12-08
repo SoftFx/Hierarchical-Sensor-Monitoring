@@ -7,6 +7,9 @@
 //! `WRITE_OWNER` (or the generic rights that hold them) to nobody else. A missing file is the
 //! defaults (nothing shipped). The security descriptor and the text are read through the same
 //! handle.
+//!
+//! The same owner and DACL rules judge the `local` Vector folder and its files ([`check_entry`],
+//! #2118 part 8), with the agent's own account trusted besides (LocalSystem in production).
 
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -14,21 +17,26 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::{LocalFree, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, LocalFree, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE,
+};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    GetAce, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, IsWellKnownSid,
-    WinBuiltinAdministratorsSid, WinLocalSystemSid, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
-    INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    EqualSid, GetAce, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
+    IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACE_HEADER, ACL,
+    DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    PSID, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_WRITE_DATA,
-    READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    DELETE, FILE_APPEND_DATA, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, READ_CONTROL, WRITE_DAC,
+    WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
     ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::platform::Platform;
 use crate::policy::Policy;
@@ -46,13 +54,14 @@ const WRITE_RIGHTS: u32 = FILE_WRITE_DATA
 /// The longest policy file read.
 const MAX_BYTES: u64 = 1 << 20;
 
-/// SYSTEM or the Administrators group.
-fn trusted(sid: PSID) -> bool {
-    // SAFETY: a SID from a security descriptor that outlives the call.
+/// SYSTEM or the Administrators group, or `also` (a SID, or null for nobody else).
+fn trusted(sid: PSID, also: PSID) -> bool {
+    // SAFETY: SIDs from a security descriptor and a token buffer that outlive the call.
     !sid.is_null()
         && unsafe {
             IsWellKnownSid(sid, WinLocalSystemSid) != 0
                 || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                || (!also.is_null() && EqualSid(sid, also) != 0)
         }
 }
 
@@ -61,12 +70,24 @@ fn trusted(sid: PSID) -> bool {
 /// # Safety
 /// `descriptor` is a valid security descriptor (owner and DACL present).
 pub unsafe fn check_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> Result<(), String> {
+    check_descriptor_trusting(descriptor, std::ptr::null_mut())
+}
+
+/// [`check_descriptor`] with `also` (a SID) trusted besides SYSTEM and the Administrators.
+///
+/// # Safety
+/// `descriptor` is a valid security descriptor (owner and DACL present); `also` is null or a
+/// valid SID.
+unsafe fn check_descriptor_trusting(
+    descriptor: PSECURITY_DESCRIPTOR,
+    also: PSID,
+) -> Result<(), String> {
     let mut owner: PSID = std::ptr::null_mut();
     let mut defaulted = 0;
     if GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted) == 0 || owner.is_null() {
         return Err("it has no owner".into());
     }
-    if !trusted(owner) {
+    if !trusted(owner, also) {
         return Err("it is not owned by SYSTEM or the Administrators group".into());
     }
     let mut present = 0;
@@ -104,7 +125,7 @@ pub unsafe fn check_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> Result<(), S
         // A plain allow ACE has its SID after the mask; any other allow type with a write
         // right is refused as it is.
         let grants_other =
-            kind != ACCESS_ALLOWED_ACE_TYPE || !trusted((ace as *mut u8).add(8).cast());
+            kind != ACCESS_ALLOWED_ACE_TYPE || !trusted((ace as *mut u8).add(8).cast(), also);
         if grants_other {
             return Err(format!(
                 "its DACL lets someone other than SYSTEM and the Administrators change it (access mask {mask:#x})"
@@ -112,6 +133,74 @@ pub unsafe fn check_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// The user of this process's token, as a buffer holding a `TOKEN_USER` (its SID points into it).
+fn process_user() -> Option<Vec<u64>> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the pseudo-handle of this process; the token is closed below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u64; 64];
+    let mut needed = 0u32;
+    // SAFETY: a buffer of the size given, 8-byte aligned for TOKEN_USER.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            u32::try_from(buffer.len() * 8).unwrap_or(0),
+            &mut needed,
+        )
+    };
+    // SAFETY: our own token handle.
+    unsafe { CloseHandle(token) };
+    (ok != 0).then_some(buffer)
+}
+
+/// Whether nobody but SYSTEM, the Administrators and this process's account could have written
+/// `path`, a folder or a file of the `local` Vector folder (#2118 part 8): not a reparse point, and
+/// the owner and DACL rules of the module. `Err` says why not, to follow the path.
+pub fn check_entry(path: &Path) -> Result<(), String> {
+    let entry = OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|error| format!("it cannot be read: {error}"))?;
+    let facts = Facts::of(&entry).map_err(|error| format!("it cannot be read: {error}"))?;
+    if facts.is_link() {
+        return Err("it is a link (a reparse point)".into());
+    }
+    let user = process_user().ok_or("it cannot be judged: this process's account is unknown")?;
+    // SAFETY: GetTokenInformation wrote a TOKEN_USER at the start of the buffer.
+    let also = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: our own handle; the descriptor is freed below.
+    let code = unsafe {
+        GetSecurityInfo(
+            entry.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if code != 0 {
+        return Err(format!(
+            "it cannot be judged: {}",
+            std::io::Error::from_raw_os_error(code as i32)
+        ));
+    }
+    // SAFETY: the descriptor GetSecurityInfo returned; `also` points into `user`, alive here.
+    let checked = unsafe { check_descriptor_trusting(descriptor, also) };
+    // SAFETY: allocated by GetSecurityInfo with LocalAlloc.
+    unsafe { LocalFree(descriptor) };
+    checked
 }
 
 /// Read the policy from `path` for `platform` (see the module).

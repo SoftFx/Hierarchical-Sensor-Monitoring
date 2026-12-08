@@ -1010,9 +1010,10 @@ nothing runs on its own yet:
 - **Its own unit**, `hsm-vector.service`, installed **disabled** and inert until the probe has written
   `/var/lib/hsm-vector/config/00-base.json`: `vector --config-dir /var/lib/hsm-vector/config
   --config-dir /var/lib/hsm-vector/local --watch-config --threads 2` (`local`, from 0.18.6, is the
-  host administrator's own Vector configuration: postinst creates it empty, root:hsm-vector 0750, the
-  probe never writes or deletes in it, validates it with its own files and reports it as the comment
-  of the `Configuration` sensor; remove keeps it, purge deletes it), from 0.16.0 as its own system user `hsm-vector` (not root) with one
+  host administrator's own Vector configuration: postinst creates it empty and sets the folder itself
+  to root:hsm-vector 0750 on every configure, the probe never writes or deletes in it, refuses it while
+  anyone but root could write it, validates it with its own files and reports it as the comment of
+  the `Configuration` sensor; remove keeps it, purge deletes it), from 0.16.0 as its own system user `hsm-vector` (not root) with one
   ambient capability, `CAP_DAC_READ_SEARCH` (read every log file and the journal; nothing else in
   the bounding set), so a Vector made to misbehave cannot drive systemd over D-Bus or write outside
   `/var/lib/hsm-vector/data`; the Docker socket only through a `docker.conf` drop-in, written where

@@ -13,7 +13,7 @@
 #![cfg(all(windows, feature = "helper"))]
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hsm_linux_probe_logs::apply::{
@@ -79,7 +79,32 @@ fn scratch(name: &str) -> PathBuf {
     let dir = base.join(format!("hsm-windows-vector-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    protect(&dir);
     dir
+}
+
+/// Only SYSTEM, the Administrators and this account on `dir` and below, as on the agent's state
+/// directory: a %TEMP% may grant others more (here a sandbox's users), which the trust check of
+/// the `local` folder (#2118 part 8) refuses.
+fn protect(dir: &Path) {
+    let user = format!(
+        "{}\\{}:(OI)(CI)F",
+        std::env::var("USERDOMAIN").unwrap(),
+        std::env::var("USERNAME").unwrap()
+    );
+    let status = std::process::Command::new("icacls")
+        .arg(dir)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            &user,
+        ])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "icacls {}", dir.display());
 }
 
 /// The server's Windows golden and a policy that allows what it reads (as in tests/contract.rs).
@@ -278,7 +303,7 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
     match &report.files[&changed.files[0].name] {
         FileOutcome::Refused { reason, kept, .. } => {
             assert!(
-                reason.starts_with("held: the local Vector configuration does not validate"),
+                reason.starts_with("held: the local Vector configuration is invalid"),
                 "{reason}"
             );
             assert_eq!(

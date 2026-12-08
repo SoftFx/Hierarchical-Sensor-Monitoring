@@ -333,7 +333,16 @@ fi
 echo "==> reinstall keeps an edited config (no conffile prompt)"
 sed -i 's/"level": "info"/"level": "warn"/' /etc/hsm-linux-probe/config.json
 EDITED="$(sha256sum /etc/hsm-linux-probe/config.json)"
+# The local folder (#2118 part 8) loosened by hand, with a file in it: the configure puts the
+# folder back to root:hsm-vector 0750 and leaves the file as it is.
+chown nobody /var/lib/hsm-vector/local
+chmod 0777 /var/lib/hsm-vector/local
+printf '# kept\n' > /var/lib/hsm-vector/local/kept.toml
 apt-get install -y -qq --reinstall "$DEB" </dev/null >/dev/null
+[[ "$(stat -c '%U:%G %a' /var/lib/hsm-vector/local)" == "root:hsm-vector 750" ]] ||
+    fail "the reinstall left /var/lib/hsm-vector/local $(stat -c '%U:%G %a' /var/lib/hsm-vector/local)"
+[[ "$(cat /var/lib/hsm-vector/local/kept.toml)" == "# kept" ]] || fail "the reinstall changed a local file"
+rm /var/lib/hsm-vector/local/kept.toml
 [[ "$(sha256sum /etc/hsm-linux-probe/config.json)" == "$EDITED" ]] || fail "the reinstall changed the operator's config"
 if ls /etc/hsm-linux-probe/*.dpkg-* >/dev/null 2>&1; then
     fail "dpkg left conffile debris: $(ls /etc/hsm-linux-probe/)"

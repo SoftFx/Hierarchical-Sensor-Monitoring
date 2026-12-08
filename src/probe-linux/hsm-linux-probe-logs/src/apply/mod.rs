@@ -28,7 +28,8 @@
 //! `--config-dir`: a configuration the host's administrator writes by hand, which the agent never
 //! writes or deletes. Every `vector validate` above takes it too (`--config-dir`), as Vector loads
 //! both. A broken file there would refuse every change and, after any restart, keep Vector from
-//! starting, so the apply first judges the folder on top of the set in effect; when it is what
+//! starting, so the apply first judges the folder on top of the set in effect (a folder someone
+//! but the administrators could have written fails without a validate); when it is what
 //! fails, nothing is changed this time (no file written, no reload, no restart: Vector keeps
 //! running its last good configuration, which a reload it refused leaves in place) and the report
 //! says why. Any change in the folder makes the next pass apply again. A configuration with no
@@ -322,20 +323,20 @@ pub struct ApplyReport {
     /// The `local` folder as this apply judged it; `None` when the apply did not get that far.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalStatus>,
-    /// What the folder held when it was judged (or why it could not be listed): a pass that
-    /// lists it otherwise applies again.
+    /// What the folder held when it was judged, and whether it was trusted (or why it could not
+    /// be listed): a pass that finds it otherwise applies again.
     #[serde(skip)]
-    pub local_listing: Option<Result<Vec<local::Entry>, String>>,
+    pub local_listing: Option<Result<local::Snapshot, String>>,
 }
 
 impl ApplyReport {
-    /// Whether the `local` folder `dir` lists otherwise than when this apply judged it: the next
-    /// pass applies again, so the folder's state and HSM's changes it held follow it. False when
-    /// the apply did not judge it.
+    /// Whether the `local` folder `dir` is otherwise than when this apply judged it (a file added,
+    /// removed or edited, or its trust changed): the next pass applies again, so the folder's state
+    /// and HSM's changes it held follow it. False when the apply did not judge it.
     pub fn local_changed(&self, dir: &Path) -> bool {
         self.local_listing
             .as_ref()
-            .is_some_and(|then| *then != local::listing(dir))
+            .is_some_and(|then| *then != local::snapshot(dir))
     }
 
     /// One log line per checkpoint folder removed (the ones that could not be are problems).
@@ -511,22 +512,23 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
 
     /// Judge the `local` folder on top of the staged set in effect: `Ok(dirs)` (the folders every
     /// later validate takes) when it validates with it, `Err(error)` when it is what fails. A
-    /// folder that cannot be listed fails (Vector could not load it either). When the set in
-    /// effect fails on its own (new logins it cannot resolve), the folder is judged on the base
-    /// alone and the rest is the logins' check below.
+    /// folder that cannot be listed fails (Vector could not load it either), and so does one that
+    /// is not trusted ([`local`]: someone but the administrators could have written it), before
+    /// any validate. When the set in effect fails on its own (new logins it cannot resolve), the
+    /// folder is judged on the base alone and the rest is the logins' check below.
     fn judge_local(
         &mut self,
         secrets: &Secrets,
         report: &mut ApplyReport,
     ) -> Result<Vec<PathBuf>, String> {
         let dir = self.layout.local_dir();
-        let listing = self
+        let snapshot = self
             .layout
             .prepare_local_dir(&dir)
-            .and_then(|()| local::listing(&dir));
-        report.local_listing = Some(listing.clone());
-        let listing = match listing {
-            Ok(listing) => listing,
+            .and_then(|()| local::snapshot(&dir));
+        report.local_listing = Some(snapshot.clone());
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
             Err(error) => {
                 report.local = Some(LocalStatus {
                     files: 0,
@@ -535,7 +537,15 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 return Err(error);
             }
         };
-        let files = u32::try_from(listing.len()).unwrap_or(u32::MAX);
+        let files = u32::try_from(snapshot.entries.len()).unwrap_or(u32::MAX);
+        if let Some(why) = snapshot.untrusted {
+            let error = format!("not trusted: {why}");
+            report.local = Some(LocalStatus {
+                files,
+                error: Some(error.clone()),
+            });
+            return Err(error);
+        }
         let dirs = vec![dir];
         let judged = if files == 0 {
             Ok(())
@@ -1071,7 +1081,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         report: &mut ApplyReport,
     ) -> Result<(), String> {
         let reason = redact(
-            &format!("held: the local Vector configuration does not validate: {error}"),
+            &format!("held: the local Vector configuration is invalid: {error}"),
             &desired.secrets,
         );
         let version_of = |name: &str| held.applied.files.get(name).cloned();

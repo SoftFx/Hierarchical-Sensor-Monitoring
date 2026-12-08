@@ -502,8 +502,14 @@ namespace
         // In place: the grants stay, an explicit ACE on a file in config goes.
         Check(_wsystem((L"icacls \"" + (state / "shared" / "secrets.json").wstring() + L"\" /grant *S-1-1-0:R >nul").c_str()) == 0,
               "setup: an explicit Everyone read ACE");
+        // The local folder (#2118 part 8) is set again on every pass, not only when it is created.
+        Check(_wsystem((L"icacls \"" + (state / "local").wstring() + L"\" /grant *S-1-1-0:R >nul").c_str()) == 0,
+              "setup: an explicit Everyone read ACE on local");
+        Check(Sddl(state / "local") != Normalize(vec::ZoneFolderSddl(vec::StateZone::Read, as.who)), "setup: local changed");
         Check(vec::HardenVectorState(state, as.how, error), "in place: " + error);
         Check(Sddl(state / "shared" / "secrets.json") == file(vec::StateZone::Read), "the explicit ACE is gone: " + Sddl(state / "shared" / "secrets.json"));
+        Check(Sddl(state / "local") == Normalize(vec::ZoneFolderSddl(vec::StateZone::Read, as.who)),
+              "local has its DACL again: " + Sddl(state / "local"));
         Check(Sddl(state / "data") == Normalize(vec::ZoneFolderSddl(vec::StateZone::Write, as.who)), "data keeps Vector's grant");
 
         // Vector's write grant is accepted in data only: the same ACE on staging is refused.

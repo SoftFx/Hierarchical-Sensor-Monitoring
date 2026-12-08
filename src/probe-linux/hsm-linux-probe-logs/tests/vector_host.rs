@@ -741,6 +741,12 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
     let before = config(&host);
 
     // A broken one: Vector refuses its own reload and keeps running; the pass reports it.
+    let refused_before = host
+        .applier
+        .metrics
+        .scrape()
+        .expect("metrics on the socket")
+        .reload_errors_total;
     fs::write(
         local.join("zz-broken.toml"),
         "[sinks.local_broken]\ntype = \"blackhole\"\ninputs = [\"does_not_exist\"]\n",
@@ -751,6 +757,19 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
         Duration::from_secs(30),
         &host,
         || host.log().contains("reload aborted"),
+    );
+    // Its count reaches the helper with the next metrics sample: an apply that starts before it
+    // would take that refusal for its own reload's (the last step below).
+    wait_for(
+        "Vector's refusal counted in its metrics",
+        Duration::from_secs(30),
+        &host,
+        || {
+            host.applier
+                .metrics
+                .scrape()
+                .is_ok_and(|metrics| metrics.reload_errors_total > refused_before)
+        },
     );
     assert!(host.applier.service.is_active().unwrap());
     let report = host.apply(&first);
@@ -774,7 +793,7 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
     match &report.files["app.json"] {
         FileOutcome::Refused { reason, kept, .. } => {
             assert!(
-                reason.starts_with("held: the local Vector configuration does not validate"),
+                reason.starts_with("held: the local Vector configuration is invalid"),
                 "{reason}"
             );
             assert_eq!(kept.as_deref(), Some("v1"));
