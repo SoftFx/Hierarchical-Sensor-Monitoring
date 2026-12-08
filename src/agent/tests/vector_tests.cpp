@@ -352,8 +352,9 @@ namespace
         const vec::ServiceSpec spec = vec::MakeVectorServiceSpec(layout);
         Check(spec.name == L"HsmVector", "service name HsmVector, not Vector's own 'vector'");
         Check(spec.command_line ==
-                  L"\"C:\\Program Files\\HSM Agent\\vector\\bin\\vector.exe\" --config-dir \"C:\\ProgramData\\HSM\\vector\\config\" --watch-config --threads 2",
-              "command line");
+                  L"\"C:\\Program Files\\HSM Agent\\vector\\bin\\vector.exe\" --config-dir \"C:\\ProgramData\\HSM\\vector\\config\""
+                  L" --config-dir \"C:\\ProgramData\\HSM\\vector\\local\" --watch-config --threads 2",
+              "command line: HSM's folder, then the local one (#2118 part 8)");
         Check(spec.command_line.find(L"interpolation") == std::wstring::npos, "no env interpolation flag");
         Check(spec.start_type == vec::StartType::Manual, "registered with manual start: not started until configured");
         Check(spec.restart_delays.size() == 3 && spec.restart_delays[0].count() == 5000 && spec.restart_delays[2].count() == 60000,

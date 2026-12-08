@@ -262,10 +262,12 @@ namespace
         // Where the configuration is written before it is moved into config (#2113): a moved file keeps
         // its ACL, so it gets config's.
         Check(vec::ZoneOf(L"incoming") == vec::StateZone::Read, "incoming: as config");
+        // The administrator's own Vector configuration (#2118 part 8): Vector reads it as config.
+        Check(vec::ZoneOf(L"local") == vec::StateZone::Read, "local: as config");
         Check(vec::ZoneOf(L"data") == vec::StateZone::Write && vec::ZoneOf(L"Metrics") == vec::StateZone::Write, "write");
         for (const wchar_t* name : { L"staging", L"handover", L"applied.json", L"data.old", L"configs", L"" })
             Check(vec::ZoneOf(name) == vec::StateZone::Private, Narrow(name) + ": nothing for Vector");
-        Check(vec::StateFolders().size() == 7, "seven folders");
+        Check(vec::StateFolders().size() == 8, "eight folders");
     }
 
     // RtlCreateServiceSid gives what `sc showsid` prints.

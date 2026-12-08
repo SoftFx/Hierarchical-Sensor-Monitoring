@@ -75,6 +75,12 @@ case "$1" in
         install -d -m 0750 -o root -g hsm-vector /var/lib/hsm-vector
         chown root:hsm-vector /var/lib/hsm-vector
         chmod 0750 /var/lib/hsm-vector
+        # The local folder (#2118 part 8): a Vector configuration the administrator writes by
+        # hand, Vector's second --config-dir. Made empty when missing (Vector does not start
+        # without it); one that is there is the administrator's and is left as it is.
+        if [ ! -e /var/lib/hsm-vector/local ]; then
+            install -d -m 0750 -o root -g hsm-vector /var/lib/hsm-vector/local
+        fi
         # Where trial builds of 0.16.0 kept the logins and the metrics socket: both now live in
         # shared/ (the only part of this folder besides config/ and data/ in Vector's view), which
         # the helper makes and fills.

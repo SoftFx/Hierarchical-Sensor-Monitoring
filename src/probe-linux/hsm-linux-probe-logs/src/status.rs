@@ -126,6 +126,40 @@ impl NotRead {
     }
 }
 
+/// The `local` folder beside the one HSM writes (#2118 part 8): a Vector configuration an
+/// administrator of the host makes by hand, which Vector reads with HSM's and the agent never
+/// writes. Validated with HSM's set; a broken file there stops Vector from starting at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalStatus {
+    /// The configuration files Vector loads from it.
+    pub files: u32,
+    /// The first error line of `vector validate` over HSM's configuration with it; `None` when
+    /// it validates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl LocalStatus {
+    /// The one line the server shows per host: the comment of the `Configuration` sensor.
+    pub fn line(&self) -> String {
+        let files = if self.files == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{} files", self.files)
+        };
+        match &self.error {
+            None => {
+                format!("Local Vector config on this host: {files}, valid. Not managed by HSM.")
+            }
+            Some(error) => format!(
+                "Local Vector config on this host: {files}, invalid: {error}. Not managed by HSM. \
+                 Vector keeps its last good configuration; HSM's changes wait until it is fixed."
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
@@ -137,6 +171,9 @@ pub struct Status {
     pub vector: VectorStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configuration: Option<ConfigurationStatus>,
+    /// The `local` folder, as the last apply judged it; `None` before one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalStatus>,
     pub lag: LagStatus,
     pub sources: BTreeMap<String, SourceStatus>,
     /// Files deleted since the helper started, delivered or not.

@@ -85,6 +85,16 @@ impl StateFs for Layout {
         data_dir(path, self.vector_user)
     }
 
+    /// Created like the helper's other folders (root's, 0750 with Vector's group reading it, so
+    /// `hsm-vector-validate` reads it too) when missing; postinst makes it so. Never changed once
+    /// there: its owner and mode are the host administrator's.
+    fn prepare_local_dir(&self, path: &Path) -> Result<(), String> {
+        if fs::symlink_metadata(path).is_ok() {
+            return Ok(());
+        }
+        own_dir(path, self.group())
+    }
+
     fn write_shared(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         secrets::write_for(path, bytes, self.group())
     }
@@ -186,7 +196,7 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>, limit: u64) -> thread::JoinH
 }
 
 impl Validator for VectorValidate {
-    fn validate(&mut self, files: &[PathBuf]) -> Result<(), String> {
+    fn validate(&mut self, files: &[PathBuf], dirs: &[PathBuf]) -> Result<(), String> {
         let mut command = Command::new(&self.binary);
         command
             .args(["validate", "--no-environment", "--resolve-secrets"])
@@ -203,6 +213,9 @@ impl Validator for VectorValidate {
         }
         for file in files {
             command.arg("--config-json").arg(file);
+        }
+        for dir in dirs {
+            command.arg("--config-dir").arg(dir);
         }
         let mut child = command
             .spawn()

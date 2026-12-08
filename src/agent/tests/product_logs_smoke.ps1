@@ -134,6 +134,7 @@ try {
     }
     Assert-Descriptor $state 'state-dir'
     Assert-Descriptor (Join-Path $state 'config') 'zone-read'
+    Assert-Descriptor (Join-Path $state 'local') 'zone-read'
     Assert-Descriptor (Join-Path $state 'incoming') 'zone-read'
     Assert-Descriptor (Join-Path $state 'shared') 'zone-read'
     Assert-Descriptor (Join-Path $state 'data') 'zone-write'
@@ -202,10 +203,11 @@ try {
     foreach ($gone in 'config', 'incoming', 'shared', 'staging', 'handover', 'metrics', 'applied.json') {
         if (Test-Path (Join-Path $state $gone)) { throw "the uninstall left $gone" }
     }
-    foreach ($kept in (Join-Path $state 'data'), $logs, $policy) {
+    # The local folder (#2118 part 8) is the administrator's: kept, like Vector's read positions.
+    foreach ($kept in (Join-Path $state 'data'), (Join-Path $state 'local'), $logs, $policy) {
         if (-not (Test-Path $kept)) { throw "the uninstall removed $kept" }
     }
-    foreach ($path in @((Join-Path $state 'data'), $logs)) {
+    foreach ($path in @((Join-Path $state 'data'), (Join-Path $state 'local'), $logs)) {
         $sddl = (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm('Access')
         if ($sddl.Contains($sid)) { throw "$path still has an ACE of $Service after the uninstall: $sddl" }
     }

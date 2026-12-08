@@ -11,9 +11,10 @@
 ///   HSM, HSM\vector         owner Administrators, protected: SYSTEM + Administrators full, inherited
 ///                           by everything below. Vector gets nothing here: it passes through with
 ///                           SeChangeNotifyPrivilege (bypass traverse checking), its only privilege.
-///   vector\config, incoming, shared
+///   vector\config, local, incoming, shared
 ///                           protected: SYSTEM + Administrators full; HsmVector read and execute
-///                           (its configuration; where it is written before it is moved into config,
+///                           (its configuration; the configuration an administrator writes by hand,
+///                           #2118 part 8; where it is written before it is moved into config,
 ///                           #2113: a moved file keeps its ACL; the logins for the `file` secret
 ///                           backend)
 ///   vector\data, metrics    protected: SYSTEM + Administrators full; HsmVector modify (read
@@ -65,7 +66,8 @@ namespace hsm::agent::vector
     {
         /// Nothing for Vector: staging, handover, applied.json and anything unknown.
         Private,
-        /// Vector reads: config, incoming (a file moved from it into config keeps its ACL), shared.
+        /// Vector reads: config, local (#2118 part 8), incoming (a file moved from it into config keeps
+        /// its ACL), shared.
         Read,
         /// Vector writes: data, metrics.
         Write,
@@ -76,7 +78,7 @@ namespace hsm::agent::vector
     StateZone ZoneOf(const std::wstring& name);
 
     /// The folders the install creates under `HSM\vector`, each with its final security:
-    /// config, incoming, shared, data, metrics, staging, handover.
+    /// config, local, incoming, shared, data, metrics, staging, handover.
     const std::vector<std::wstring>& StateFolders();
 
     /// `HSM`: "O:<owner>D:PAI(A;OICI;FA;;;<full>)...".

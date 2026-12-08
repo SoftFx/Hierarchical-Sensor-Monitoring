@@ -31,7 +31,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::service::HELPER_UNIT;
-use crate::status::Status;
+use crate::status::{LocalStatus, Status};
 
 /// What the sensors' texts call the host's own parts: the only thing that differs between the
 /// agents' sensors (the paths, types, units, alert and readings are the same).
@@ -310,8 +310,12 @@ pub struct Readings {
     /// `Not read` (#2101): how many sources and containers Vector does not read now, named in
     /// the comment. Status Ok: the alert, not the status, tells.
     pub not_read: Counted,
-    /// `None` until the server sent a configuration.
+    /// `None` until the server sent a configuration. Error too while the `local` folder does
+    /// not validate (#2118 part 8).
     pub configuration: Option<(String, SensorStatus)>,
+    /// The comment of `Configuration`: the `local` folder's line ([`LocalStatus::line`]), once an
+    /// apply judged it.
+    pub configuration_comment: Option<String>,
     /// (source, state, detail)
     pub sources: Vec<(String, String, Option<String>)>,
 }
@@ -476,7 +480,12 @@ impl Readings {
         previous: Option<&Status>,
         delivery: Option<&Delivery>,
     ) -> Readings {
-        let configuration = configuration_reading_on(names, status, delivery);
+        let mut configuration = configuration_reading_on(names, status, delivery);
+        if let (Some((_, sensor)), Some(LocalStatus { error: Some(_), .. })) =
+            (&mut configuration, &status.local)
+        {
+            *sensor = SensorStatus::Error;
+        }
         Readings {
             running: status.vector.running,
             undelivered_bytes: saturated(status.lag.undelivered_bytes),
@@ -494,6 +503,10 @@ impl Readings {
             ),
             undelivered_deleted: undelivered_deleted(status, previous),
             not_read: not_read(status),
+            configuration_comment: configuration
+                .as_ref()
+                .and(status.local.as_ref())
+                .map(LocalStatus::line),
             configuration,
             sources: status
                 .sources
@@ -543,6 +556,47 @@ mod tests {
             },
         );
         status
+    }
+
+    /// The `local` folder (#2118 part 8) is the comment of `Configuration`; a broken file there
+    /// turns it Error with the text unchanged (the server reads the version from the text).
+    #[test]
+    fn the_local_folder_is_the_comment_of_configuration() {
+        let mut status = status(1, true);
+        assert_eq!(
+            Readings::of(&status, None, None).configuration_comment,
+            None
+        );
+        status.local = Some(crate::status::LocalStatus {
+            files: 2,
+            error: None,
+        });
+        let readings = Readings::of(&status, None, None);
+        assert_eq!(
+            readings.configuration,
+            Some(("rules-7 applied".into(), SensorStatus::Ok))
+        );
+        assert_eq!(
+            readings.configuration_comment.as_deref(),
+            Some("Local Vector config on this host: 2 files, valid. Not managed by HSM.")
+        );
+        status.local = Some(crate::status::LocalStatus {
+            files: 1,
+            error: Some("duplicate sink id found: out".into()),
+        });
+        let readings = Readings::of(&status, None, None);
+        assert_eq!(
+            readings.configuration,
+            Some(("rules-7 applied".into(), SensorStatus::Error))
+        );
+        assert_eq!(
+            readings.configuration_comment.as_deref(),
+            Some(
+                "Local Vector config on this host: 1 file, invalid: duplicate sink id found: out. \
+                 Not managed by HSM. Vector keeps its last good configuration; HSM's changes wait \
+                 until it is fixed."
+            )
+        );
     }
 
     /// A survey that could not see every file never posts its partial lag as a confident value.

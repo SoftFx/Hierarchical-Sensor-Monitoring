@@ -133,8 +133,21 @@ struct FakeValidator {
 }
 
 impl Validator for FakeValidator {
-    fn validate(&mut self, files: &[PathBuf]) -> Result<(), String> {
+    fn validate(&mut self, files: &[PathBuf], dirs: &[PathBuf]) -> Result<(), String> {
         *self.calls.borrow_mut() += 1;
+        // Like Vector, every file of a configuration folder (the `local` folder) joins the set;
+        // the fake reads only JSON.
+        let mut files = files.to_vec();
+        for dir in dirs {
+            let mut local: Vec<PathBuf> = fs::read_dir(dir)
+                .map_err(|error| format!("Config file not found in path: {error}"))?
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|e| e == "json"))
+                .collect();
+            local.sort();
+            files.extend(local);
+        }
+        let files = files.as_slice();
         let base = fs::read_to_string(&files[0]).unwrap();
         let base: Value = serde_json::from_str(&base).unwrap();
         let secrets_path = base["secret"]["store"]["path"].as_str().unwrap();
@@ -1332,6 +1345,79 @@ fn no_files_stop_vector_and_keep_its_data() {
         checkpoint.exists(),
         "only the read positions of a source that is gone leave the data directory"
     );
+}
+
+/// A file of the `local` folder whose sink reads a component nobody has.
+fn broken_local(host: &Host) -> PathBuf {
+    let path = host.applier.layout.local_dir().join("broken.json");
+    let text =
+        json!({"sinks": {"local_broken": {"type": "blackhole", "inputs": ["does_not_exist"]}}});
+    fs::write(&path, text.to_string()).unwrap();
+    path
+}
+
+#[test]
+fn a_broken_local_file_holds_every_change_until_it_is_fixed() {
+    let mut host = Host::new();
+    let first = host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    assert_eq!(
+        first
+            .local
+            .as_ref()
+            .map(|local| (local.files, local.error.clone())),
+        Some((0, None)),
+        "{first:#?}"
+    );
+    let broken = broken_local(&host);
+    assert!(first.local_changed(&host.applier.layout.local_dir()));
+    let changed = app_with("/var/log/hsm/app/*.txt");
+    let report = host.apply(&configuration(
+        "v2",
+        vec![file("app.json", "r2", changed.clone())],
+    ));
+    let local = report.local.clone().unwrap();
+    assert_eq!(local.files, 1);
+    let error = local.error.unwrap();
+    assert!(error.contains("does not exist"), "{error}");
+    match &report.files["app.json"] {
+        FileOutcome::Refused { kept, reason, .. } => {
+            assert_eq!(kept.as_deref(), Some("r1"));
+            assert!(
+                reason.starts_with("held: the local Vector configuration"),
+                "{reason}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(report.vector, VectorOutcome::Unchanged);
+    assert!(
+        host.calls().is_empty(),
+        "no reload, no restart: {:?}",
+        host.calls()
+    );
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
+    assert!(!report.local_changed(&host.applier.layout.local_dir()));
+
+    fs::remove_file(broken).unwrap();
+    assert!(report.local_changed(&host.applier.layout.local_dir()));
+    let fixed = host.apply(&configuration(
+        "v2",
+        vec![file("app.json", "r2", changed.clone())],
+    ));
+    assert_eq!(fixed.vector, VectorOutcome::Reloaded, "{fixed:#?}");
+    assert_eq!(host.config("app.json"), Some(rendered(&changed)));
+}
+
+#[test]
+fn no_files_stop_vector_even_with_a_broken_local_file() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    broken_local(&host);
+    let report = host.apply(&configuration("v2", Vec::new()));
+    assert_eq!(report.vector, VectorOutcome::Stopped, "{report:#?}");
+    assert_eq!(report.files["app.json"], FileOutcome::Removed);
+    assert_eq!(report.local, None, "a stopped Vector reads no local folder");
+    assert_eq!(host.config_names(), vec!["00-base.json"]);
 }
 
 /// The checkpoint folders `data/src-<id>` of the sources of `names`, each with a read position,

@@ -24,6 +24,16 @@
 //!    whose request is in retry never finishes reloading — is followed by a restart. A Vector
 //!    that does not come up with the new files is rolled back to the last good ones.
 //!
+//! The `local` folder beside `config/` ([`local`], #2118 part 8) is Vector's second
+//! `--config-dir`: a configuration the host's administrator writes by hand, which the agent never
+//! writes or deletes. Every `vector validate` above takes it too (`--config-dir`), as Vector loads
+//! both. A broken file there would refuse every change and, after any restart, keep Vector from
+//! starting, so the apply first judges the folder on top of the set in effect; when it is what
+//! fails, nothing is changed this time (no file written, no reload, no restart: Vector keeps
+//! running its last good configuration, which a reload it refused leaves in place) and the report
+//! says why. Any change in the folder makes the next pass apply again. A configuration with no
+//! file is not held: Vector stops, and the folder is read only while it runs.
+//!
 //! Vector runs while the applied set has at least one file; a configuration with none stops and
 //! disables it. Of the data directory only the read positions of a source that is gone are
 //! removed (#2102), once Vector runs without it ([`remove_stale_checkpoints`]): gone means neither
@@ -52,8 +62,10 @@ use crate::policy::Policy;
 use crate::prune;
 use crate::schema;
 use crate::service::VectorService;
+use crate::status::LocalStatus;
 use crate::topology::Topology;
 
+pub mod local;
 #[cfg(target_os = "linux")]
 mod unix;
 #[cfg(target_os = "linux")]
@@ -93,6 +105,10 @@ pub trait StateFs {
     fn data_dir(&self) -> PathBuf {
         self.state_dir().join("data")
     }
+    /// The `local` folder ([`local`]): Vector's second configuration folder, never written here.
+    fn local_dir(&self) -> PathBuf {
+        self.state_dir().join(local::DIR)
+    }
     fn shared_dir(&self) -> PathBuf {
         self.state_dir().join("shared")
     }
@@ -109,6 +125,14 @@ pub trait StateFs {
     fn own_dir(&self, path: &Path) -> Result<(), String>;
     /// Vector's data directory: created when missing, never changed once there.
     fn prepare_data_dir(&self, path: &Path) -> Result<(), String>;
+    /// The `local` folder: created empty when missing (Vector does not start without it), and
+    /// nothing done to it or in it once there.
+    fn prepare_local_dir(&self, path: &Path) -> Result<(), String> {
+        if fs::symlink_metadata(path).is_ok() {
+            return Ok(());
+        }
+        fs::create_dir(path).map_err(|error| io_error("create", path, error))
+    }
     /// A file Vector reads (its configuration) and may not change.
     fn write_shared(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()>;
     /// The logins, for Vector's `file` secret backend.
@@ -161,10 +185,11 @@ pub fn base_file_with(data_dir: &Path, secrets_file: &Path, metrics_sink: Value)
     text
 }
 
-/// `vector validate` over a set of files.
+/// `vector validate` over a set of files and configuration folders.
 pub trait Validator {
-    /// `Err(reason)` when Vector refuses the set.
-    fn validate(&mut self, files: &[PathBuf]) -> Result<(), String>;
+    /// `Err(reason)` when Vector refuses the set: `files` (`--config-json` each) and every file
+    /// Vector loads from `dirs` (`--config-dir` each: the `local` folder).
+    fn validate(&mut self, files: &[PathBuf], dirs: &[PathBuf]) -> Result<(), String>;
 }
 
 /// What `vector validate` said, without anything it quoted: only its error lines (`x ...` and
@@ -294,9 +319,25 @@ pub struct ApplyReport {
     /// again on the next apply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoint_problems: Vec<String>,
+    /// The `local` folder as this apply judged it; `None` when the apply did not get that far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalStatus>,
+    /// What the folder held when it was judged (or why it could not be listed): a pass that
+    /// lists it otherwise applies again.
+    #[serde(skip)]
+    pub local_listing: Option<Result<Vec<local::Entry>, String>>,
 }
 
 impl ApplyReport {
+    /// Whether the `local` folder `dir` lists otherwise than when this apply judged it: the next
+    /// pass applies again, so the folder's state and HSM's changes it held follow it. False when
+    /// the apply did not judge it.
+    pub fn local_changed(&self, dir: &Path) -> bool {
+        self.local_listing
+            .as_ref()
+            .is_some_and(|then| *then != local::listing(dir))
+    }
+
     /// One log line per checkpoint folder removed (the ones that could not be are problems).
     pub fn checkpoint_notes(&self) -> Vec<String> {
         removal_notes(&self.checkpoints_removed)
@@ -443,16 +484,79 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         topology_in(&self.layout.config_dir())
     }
 
-    /// Validate the staging set (staging base + every file in it).
-    fn validate_staging(&mut self, secrets: &Secrets) -> Result<(), String> {
-        let set = self.layout.staging_set();
+    /// Validate the staging set (staging base + every file in it) with the folders `dirs` (the
+    /// `local` folder, or none).
+    fn validate_staging(&mut self, secrets: &Secrets, dirs: &[PathBuf]) -> Result<(), String> {
+        self.validate_files(secrets, true, dirs)
+    }
+
+    /// Validate the staging base, with the staging set when `set`, and the folders `dirs`.
+    fn validate_files(
+        &mut self,
+        secrets: &Secrets,
+        set: bool,
+        dirs: &[PathBuf],
+    ) -> Result<(), String> {
         let mut files = vec![self.layout.staging_dir().join(BASE_FILE)];
-        let mut names: Vec<_> = read_set(&set)?.into_keys().collect();
-        names.sort();
-        files.extend(names.into_iter().map(|name| set.join(name)));
+        if set {
+            let set = self.layout.staging_set();
+            let mut names: Vec<_> = read_set(&set)?.into_keys().collect();
+            names.sort();
+            files.extend(names.into_iter().map(|name| set.join(name)));
+        }
         self.validator
-            .validate(&files)
+            .validate(&files, dirs)
             .map_err(|reason| redact(&reason, secrets))
+    }
+
+    /// Judge the `local` folder on top of the staged set in effect: `Ok(dirs)` (the folders every
+    /// later validate takes) when it validates with it, `Err(error)` when it is what fails. A
+    /// folder that cannot be listed fails (Vector could not load it either). When the set in
+    /// effect fails on its own (new logins it cannot resolve), the folder is judged on the base
+    /// alone and the rest is the logins' check below.
+    fn judge_local(
+        &mut self,
+        secrets: &Secrets,
+        report: &mut ApplyReport,
+    ) -> Result<Vec<PathBuf>, String> {
+        let dir = self.layout.local_dir();
+        let listing = self
+            .layout
+            .prepare_local_dir(&dir)
+            .and_then(|()| local::listing(&dir));
+        report.local_listing = Some(listing.clone());
+        let listing = match listing {
+            Ok(listing) => listing,
+            Err(error) => {
+                report.local = Some(LocalStatus {
+                    files: 0,
+                    error: Some(error.clone()),
+                });
+                return Err(error);
+            }
+        };
+        let files = u32::try_from(listing.len()).unwrap_or(u32::MAX);
+        let dirs = vec![dir];
+        let judged = if files == 0 {
+            Ok(())
+        } else {
+            match self.validate_staging(secrets, &dirs) {
+                Ok(()) => Ok(()),
+                Err(with) => match self.validate_staging(secrets, &[]) {
+                    Ok(()) => Err(with),
+                    Err(_) => self.validate_files(secrets, false, &dirs),
+                },
+            }
+        };
+        let error = judged.err().map(|reason| local::first_error(&reason));
+        report.local = Some(LocalStatus {
+            files,
+            error: error.clone(),
+        });
+        match error {
+            None => Ok(dirs),
+            Some(error) => Err(error),
+        }
     }
 
     fn stage(&self, name: &str, text: Option<&str>) -> Result<(), String> {
@@ -481,6 +585,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             pruned: BTreeMap::new(),
             checkpoints_removed: Vec::new(),
             checkpoint_problems: Vec::new(),
+            local: None,
+            local_listing: None,
         };
         if let Err(reason) = desired.check() {
             report.vector = VectorOutcome::Failed { reason };
@@ -574,6 +680,29 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         for (name, text) in &current {
             self.stage(name, Some(text))?;
         }
+
+        // The `local` folder, on top of the set in effect: every check below takes it with it,
+        // as Vector loads it with the set; when it is what fails, nothing changes this time. A
+        // configuration with no file stops Vector, which then reads the folder no more: it is
+        // neither judged nor reported, and never holds the stop.
+        let judged = if desired.files.is_empty() {
+            Ok(Vec::new())
+        } else {
+            self.judge_local(&desired.secrets, report)
+        };
+        let dirs = match judged {
+            Ok(dirs) => dirs,
+            Err(error) => {
+                let held = Held {
+                    applied: &applied,
+                    current: &current,
+                    disallowed: &disallowed,
+                    stopped_for_policy,
+                    secrets_changed,
+                };
+                return self.hold(desired, &held, &error, report);
+            }
+        };
 
         // Each file's spec, checked and rendered: a refusal here never reaches `vector validate`.
         let files_sent: BTreeMap<&str, &crate::host_config::ConfigFile> = desired
@@ -669,7 +798,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                         .and_then(|text| text.as_ref().ok())
                         .map(String::as_str);
                     self.stage(&name, new)?;
-                    match self.validate_staging(&desired.secrets) {
+                    match self.validate_staging(&desired.secrets, &dirs) {
                         Ok(()) => {
                             match new {
                                 Some(text) => candidate.insert(name.clone(), text.to_string()),
@@ -722,7 +851,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         }
         // The logins alone may break the set in effect (a key it uses is gone).
         let mut secrets_ok = true;
-        if let Err(reason) = self.validate_staging(&desired.secrets) {
+        if let Err(reason) = self.validate_staging(&desired.secrets, &dirs) {
             if candidate == current && !secrets_changed {
                 return Err(format!(
                     "the configuration in effect does not validate: {reason}"
@@ -930,6 +1059,85 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         Ok(())
     }
 
+    /// Change nothing while the `local` folder fails (see the module): Vector keeps what it runs,
+    /// every file sent that is not in effect as sent is refused with why, the removals wait, new
+    /// logins wait. Files a narrowed policy no longer allows are gone already, and what is in
+    /// effect is recorded without them.
+    fn hold(
+        &self,
+        desired: &HostConfiguration,
+        held: &Held<'_>,
+        error: &str,
+        report: &mut ApplyReport,
+    ) -> Result<(), String> {
+        let reason = redact(
+            &format!("held: the local Vector configuration does not validate: {error}"),
+            &desired.secrets,
+        );
+        let version_of = |name: &str| held.applied.files.get(name).cloned();
+        for file in &desired.files {
+            let in_effect = held.current.contains_key(&file.name)
+                && version_of(&file.name).as_deref() == Some(file.version.as_str());
+            let outcome = if in_effect {
+                FileOutcome::Applied {
+                    version: file.version.clone(),
+                }
+            } else {
+                FileOutcome::Refused {
+                    version: file.version.clone(),
+                    reason: reason.clone(),
+                    kept: held
+                        .current
+                        .get(&file.name)
+                        .map(|_| version_of(&file.name).unwrap_or_default()),
+                }
+            };
+            report.files.insert(file.name.clone(), outcome);
+        }
+        for name in held.current.keys() {
+            report
+                .files
+                .entry(name.clone())
+                .or_insert_with(|| FileOutcome::RemovalRefused {
+                    version: version_of(name).unwrap_or_default(),
+                    reason: reason.clone(),
+                });
+        }
+        for name in held.disallowed.keys() {
+            report
+                .files
+                .entry(name.clone())
+                .or_insert(FileOutcome::Removed);
+        }
+        if held.secrets_changed {
+            report.secrets = Some(Err(reason));
+        }
+        if !held.disallowed.is_empty() {
+            let state = AppliedState {
+                version: held.applied.version.clone(),
+                files: held
+                    .current
+                    .keys()
+                    .map(|name| (name.clone(), version_of(name).unwrap_or_default()))
+                    .collect(),
+            };
+            self.layout
+                .write_private(
+                    &self.layout.applied_file(),
+                    serde_json::to_string_pretty(&state)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                )
+                .map_err(|error| io_error("write", &self.layout.applied_file(), error))?;
+        }
+        report.vector = if held.stopped_for_policy {
+            VectorOutcome::Stopped
+        } else {
+            VectorOutcome::Unchanged
+        };
+        Ok(())
+    }
+
     /// The sweep of every pass after the one that applied `desired` (#2102): a `file` source
     /// Vector drops writes its checkpoints once more on shutdown, on a blocking task that can
     /// finish after the reload is confirmed, so after the apply's own sweep. Removes again what is
@@ -1079,6 +1287,15 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             self.timeouts.reload.as_secs()
         ))
     }
+}
+
+/// What [`Applier::hold`] keeps: the state before this apply.
+struct Held<'a> {
+    applied: &'a AppliedState,
+    current: &'a BTreeMap<String, String>,
+    disallowed: &'a BTreeMap<String, String>,
+    stopped_for_policy: bool,
+    secrets_changed: bool,
 }
 
 enum Reload {
@@ -1347,6 +1564,8 @@ mod tests {
             pruned: BTreeMap::new(),
             checkpoints_removed: removed,
             checkpoint_problems: problems,
+            local: None,
+            local_listing: None,
         };
         assert!(report.complete(), "a cleanup problem is no failed apply");
         assert!(

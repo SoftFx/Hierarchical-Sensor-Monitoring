@@ -196,7 +196,8 @@ namespace hsm::agent::vector
             if (host.protect_directory && !host.protect_directory(layout.state_dir, error))
                 return false;
             std::error_code ec;
-            for (const fs::path& dir : { layout.state_dir, layout.ConfigDir(), layout.DataDir() })
+            // The local folder too (#2118 part 8): Vector does not start without it.
+            for (const fs::path& dir : { layout.state_dir, layout.ConfigDir(), layout.LocalDir(), layout.DataDir() })
             {
                 fs::create_directories(dir, ec);
                 if (ec)
@@ -238,7 +239,7 @@ namespace hsm::agent::vector
     std::wstring VectorCommandLine(const VectorLayout& layout)
     {
         return L"\"" + layout.Executable().wstring() + L"\" --config-dir \"" + layout.ConfigDir().wstring() +
-               L"\" --watch-config --threads 2";
+               L"\" --config-dir \"" + layout.LocalDir().wstring() + L"\" --watch-config --threads 2";
     }
 
     std::optional<fs::path> VectorFolderFromCommandLine(const std::wstring& command_line)
@@ -497,8 +498,9 @@ namespace hsm::agent::vector
 
         std::error_code ec;
         bool removed = false;
-        // Everything but Vector's read positions: the logins (shared, and staging and handover, which
-        // hold copies of them) go with the service.
+        // Everything but Vector's read positions and the local folder (#2118 part 8, the administrator's
+        // own configuration): the logins (shared, and staging and handover, which hold copies of them) go
+        // with the service.
         std::vector<fs::path> dirs{ layout.ConfigDir(), layout.IncomingDir(), layout.SharedDir(), layout.MetricsDir(),
                                     layout.StagingDir(), layout.HandoverDir(), layout.AppliedFile() };
         if (installed)

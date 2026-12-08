@@ -1009,14 +1009,17 @@ nothing runs on its own yet:
   `Depends`.
 - **Its own unit**, `hsm-vector.service`, installed **disabled** and inert until the probe has written
   `/var/lib/hsm-vector/config/00-base.json`: `vector --config-dir /var/lib/hsm-vector/config
-  --watch-config --threads 2`, from 0.16.0 as its own system user `hsm-vector` (not root) with one
+  --config-dir /var/lib/hsm-vector/local --watch-config --threads 2` (`local`, from 0.18.6, is the
+  host administrator's own Vector configuration: postinst creates it empty, root:hsm-vector 0750, the
+  probe never writes or deletes in it, validates it with its own files and reports it as the comment
+  of the `Configuration` sensor; remove keeps it, purge deletes it), from 0.16.0 as its own system user `hsm-vector` (not root) with one
   ambient capability, `CAP_DAC_READ_SEARCH` (read every log file and the journal; nothing else in
   the bounding set), so a Vector made to misbehave cannot drive systemd over D-Bus or write outside
   `/var/lib/hsm-vector/data`; the Docker socket only through a `docker.conf` drop-in, written where
   the operator left the probe its Docker access (`docker-access.sh install hsm-vector`; the docker
   group is root-equivalent). Because the capability reads any file it can reach, the unit starts
   from an empty read-only root (`TemporaryFileSystem=/:ro`) and binds in only programs, CA
-  certificates, name resolution, its configuration and logins (`config/` and `shared/` of
+  certificates, name resolution, its configuration and logins (`config/`, `local/` and `shared/` of
   `/var/lib/hsm-vector`, read-only; not the helper's `staging/`, `applied.json` or `deleting.json`),
   its `data/`, and — from the `hsm-vector.service.d/policy.conf` drop-in the policy makes — the
   policy's read folders, the journal (only when `journaldUnits` names a unit) and the Docker socket
