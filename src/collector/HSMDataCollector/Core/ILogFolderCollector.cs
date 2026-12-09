@@ -17,8 +17,16 @@ namespace HSMDataCollector.Core
         /// <para>
         /// The folder is sent at every Start and, while the collector starts or runs, at once; the last folder reported
         /// wins. It goes in a request of its own: a server that does not know the report refuses it, which is logged, and
-        /// nothing else is lost. Without a computer name the report names no host, and the server reads the folder on
-        /// every host of the product.
+        /// nothing else is lost.
+        /// </para>
+        /// <para>
+        /// Which host reads the folder follows <see cref="CollectorOptions.ComputerName"/>: the host whose name equals it
+        /// (compared case-insensitively; the agent on Linux compares the first label of its host name too). Without a
+        /// computer name the report names no host, and every host of the product reads the folder. A computer name that is
+        /// not this machine's host name (a display label such as <c>Billing server</c> or <c>Prod-EU-1</c>) means no host
+        /// reads the folder; one that is not a host name at all (a space, or another character outside
+        /// <c>A-Z a-z 0-9 . _ -</c>) makes the server refuse the report, which is logged. Set the computer name to the
+        /// machine's host name, or leave it unset, for the folder to be read.
         /// </para>
         /// <para>
         /// Returns false, and says why in the collector's errors (the log and the <c>Collector errors</c> sensor), when the

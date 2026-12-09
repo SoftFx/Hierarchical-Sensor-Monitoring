@@ -586,6 +586,27 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(ModuleLogState.Waiting, ModuleLogStates.Of(product, type, States(composition)).Single().State);
         }
 
+        // The sources generated and the ones cut come from one enumeration (bot round 2, finding 2): an id a stored source
+        // holds already is skipped by both, so the page names exactly what the host configuration left out.
+        [Fact]
+        public void TheSourcesCutAtTheCap_AreExactlyThoseNotGenerated_WhenAStoredSourceHoldsAGeneratedId()
+        {
+            var type = TypeWithTree();
+            var rows = Enumerable.Range(0, 150).Select(i => Reported("Api", "/var/log/api", $"host-{i:D3}")).ToList();
+            var held = new LogSource { Id = LogSource.ModuleSourceId("Api", "info", "host-000"), Kind = LogSourceKind.Folder, Path = "/var/log/api", Include = ["*.log"] };
+            var product = ProductWith() with { ModuleFolders = rows, Sources = [held] };
+
+            var all = rows.SelectMany(r => type.Modules.Single(m => m.Name == "Api").Kinds.Select(k => LogSource.ModuleSourceId("Api", k.Name, r.Host))).ToList();
+            var generated = ProductLogsService.ModuleSources(product, type).Select(s => s.Source.Id).ToList();
+            var cut = ProductLogsService.ModuleSourcesOverCap(product, type);
+
+            Assert.Equal(ProductLogsValidator.MaxKinds, generated.Count);
+            Assert.DoesNotContain(held.Id, generated);
+            Assert.DoesNotContain(held.Id, cut);
+            Assert.Empty(generated.Intersect(cut));
+            Assert.Equal(all.Where(id => id != held.Id).OrderBy(id => id, StringComparer.Ordinal), generated.Concat(cut).OrderBy(id => id, StringComparer.Ordinal));
+        }
+
         // The writes keep a product at MaxKinds module sources; stored data past it (written before the cap) composes the
         // first MaxKinds in the table's order, and the rest are shown as not sent: the configuration stays one the agents take.
         [Fact]

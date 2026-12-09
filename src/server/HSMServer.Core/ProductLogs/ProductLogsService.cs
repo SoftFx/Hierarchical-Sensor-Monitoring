@@ -279,7 +279,7 @@ namespace HSMServer.Core.ProductLogs
                 if (ProductLogsValidator.ChannelConflicts(EffectiveSources(next).Select(s => s.Source)) is { Count: > 0 } conflicts)
                     return ProductLogsResult<ProductLogsView>.Invalid(new Dictionary<string, string[]> { ["productType"] = [.. conflicts] });
 
-                if (ModuleSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
+                if (AdministratorSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
                     return ProductLogsResult<ProductLogsView>.Invalid("productType", $"The product type is refused: {tooMany}.");
 
                 if (Save(product, next, initiator, [new("Product type", current.ProductType ?? "", typeName ?? "")]) is { } failure)
@@ -458,7 +458,7 @@ namespace HSMServer.Core.ProductLogs
 
                 var next = current with { ModuleFolders = [.. normalized, .. reported] };
 
-                if (ModuleSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
+                if (AdministratorSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
                     return ProductLogsResult<ProductLogsView>.Invalid("modules", $"The module table is refused: {tooMany}.");
 
                 if (Save(product, next, initiator, changes) is { } failure)
@@ -960,12 +960,13 @@ namespace HSMServer.Core.ProductLogs
                 if (changes.Count == 0)
                     return ProductLogsResult<LogProductType>.Ok(current);
 
-                // The products of the type get one module source per row and kind (part 4: a row per reporting host), each
-                // at most MaxKinds of them.
+                // The products of the type get one module source per row and kind, each at most MaxKinds of them from the
+                // administrator's rows (part 4: the rows collectors reported never refuse an administrator's write; the
+                // composition cuts the total at the cap).
                 var tooMany = new List<string>();
 
                 foreach (var product in _products.Values.Where(p => p.OrphanedAt is null && p.ProductType == name))
-                    if (ModuleSourcesProblem(product, current, product, next) is { } problem)
+                    if (AdministratorSourcesProblem(product, current, product, next) is { } problem)
                         tooMany.Add($"Product '{NameOf(product)}': {problem}.");
 
                 if (tooMany.Count > 0)
@@ -1915,7 +1916,7 @@ namespace HSMServer.Core.ProductLogs
             if (type is not null && type.Name == model.ProductType)
             {
                 result.AddRange(type.Sources.Where(s => !model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => new EffectiveLogSource(s, true, false)));
-                result.AddRange(ModuleSources(model, type, result.Select(e => e.Source.Id).ToHashSet(StringComparer.Ordinal)));
+                result.AddRange(ModuleSources(model, type));
             }
 
             return result;
@@ -1928,22 +1929,54 @@ namespace HSMServer.Core.ProductLogs
         /// module and kind names, so the hosts keep their read positions while the names stay; they hold a '/', which no
         /// written source id has (<see cref="ProductLogsValidator.SourceIdRegex"/>). An id <paramref name="taken"/> holds
         /// already (a stored row that was never checked) is not generated: the stored source keeps it, as it was. At most
-        /// <see cref="ProductLogsValidator.MaxKinds"/> are generated, the first in the table's order: the writes keep a
-        /// product under it (<see cref="ModuleSourcesProblem"/>), so only stored data written past them is cut, and the rows
-        /// cut are shown as not sent (<see cref="ModuleSourcesOverCap"/>).
+        /// <see cref="ProductLogsValidator.MaxKinds"/> are generated, the first in the table's order (the administrator's rows
+        /// come first): a collector's report is kept under it (<see cref="ModuleSourcesProblem"/>), an administrator's write
+        /// is not refused for the reported rows (<see cref="AdministratorSourcesProblem"/>), so the total can pass it; the
+        /// rows cut are shown as not sent (<see cref="ModuleSourcesOverCap"/>).
         /// </summary>
         public static IEnumerable<EffectiveLogSource> ModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null) =>
-            AllModuleSources(model, type, taken).Take(ProductLogsValidator.MaxKinds);
-
-        /// <summary>The ids of the module sources past <see cref="ProductLogsValidator.MaxKinds"/>, not generated (#2118, part 4).</summary>
-        public static IReadOnlySet<string> ModuleSourcesOverCap(ProductLogs model, LogProductType type) =>
-            AllModuleSources(model, type).Skip(ProductLogsValidator.MaxKinds).Select(s => s.Source.Id).ToHashSet(StringComparer.Ordinal);
+            SplitModuleSources(model, type, taken).Generated;
 
         /// <summary>
-        /// Why a write that turns <paramref name="current"/> into <paramref name="next"/> is refused, or null (#2118, part 4):
-        /// a product's module sources (one per effective row and kind of its module, after an administrator's row wins) are
-        /// at most <see cref="ProductLogsValidator.MaxKinds"/>, which keeps its host configuration under the agents' limits
-        /// however many hosts report. A write that does not add to them is taken, so stored data past the cap can be cut down.
+        /// The ids of the module sources past <see cref="ProductLogsValidator.MaxKinds"/>, not generated (#2118, part 4): the
+        /// same enumeration as <see cref="ModuleSources"/>, with the same ids taken, so the page names exactly what the host
+        /// configuration left out.
+        /// </summary>
+        public static IReadOnlySet<string> ModuleSourcesOverCap(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null) =>
+            SplitModuleSources(model, type, taken).OverCap.Select(s => s.Source.Id).ToHashSet(StringComparer.Ordinal);
+
+        // The module sources as the composer gets them: the first MaxKinds, in the table's order, and the rest. An id taken
+        // (by default, one a source of the product or its type holds: IdsBeforeModuleSources) is skipped by both.
+        private static (IReadOnlyList<EffectiveLogSource> Generated, IReadOnlyList<EffectiveLogSource> OverCap) SplitModuleSources(
+            ProductLogs model, LogProductType type, IReadOnlySet<string> taken)
+        {
+            var all = AllModuleSources(model, type, taken ?? IdsBeforeModuleSources(model, type)).ToList();
+
+            return (all.Take(ProductLogsValidator.MaxKinds).ToList(), all.Skip(ProductLogsValidator.MaxKinds).ToList());
+        }
+
+        // The ids EffectiveSources lists before the module sources: the conventional sources (or the product's own of their
+        // ids), the product's own sources and its type's sources the product did not turn off.
+        private static HashSet<string> IdsBeforeModuleSources(ProductLogs model, LogProductType type)
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal) { LogSource.ConventionRootId, LogSource.ConventionContainersId };
+
+            if (model is null)
+                return ids;
+
+            ids.UnionWith(model.Sources.Select(s => s.Id));
+
+            if (type is not null)
+                ids.UnionWith(type.Sources.Where(s => !model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => s.Id));
+
+            return ids;
+        }
+
+        /// <summary>
+        /// Why a collector's report that turns <paramref name="current"/> into <paramref name="next"/> is refused, or null
+        /// (#2118, part 4): a product's module sources (one per effective row and kind of its module, after an administrator's
+        /// row wins) are at most <see cref="ProductLogsValidator.MaxKinds"/>, which keeps its host configuration under the
+        /// agents' limits however many hosts report. A report that does not add to them is taken.
         /// </summary>
         public static string ModuleSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType)
         {
@@ -1953,6 +1986,18 @@ namespace HSMServer.Core.ProductLogs
                 ? $"the product would get {after} module sources (one per module folder and kind of its module), at most {ProductLogsValidator.MaxKinds}"
                 : null;
         }
+
+        /// <summary>
+        /// Why an administrator's write is refused for its module sources, or null (#2118, part 4): it counts the sources of
+        /// the administrator's rows alone. The rows collectors reported cannot be removed, so counting them would lock an
+        /// administrator out of a write for good (removing their own row of a module, setting the type, adding a kind); past
+        /// the cap the composition cuts the total (<see cref="ModuleSources"/>) and the rows cut are shown not sent.
+        /// </summary>
+        public static string AdministratorSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType) =>
+            ModuleSourcesProblem(AdministratorRowsOf(current), currentType, AdministratorRowsOf(next), nextType);
+
+        private static ProductLogs AdministratorRowsOf(ProductLogs model) =>
+            model with { ModuleFolders = model.ModuleFolders.Where(row => !row.IsReported).ToList() };
 
         private LogProductType TypeOfModel(ProductLogs model) =>
             model.ProductType is not null && _types.TryGetValue(model.ProductType, out var type) ? type : null;

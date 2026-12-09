@@ -4,6 +4,7 @@ using HSMServer.Core.Journal;
 using HSMServer.Core.LogSensors;
 using HSMServer.Core.Model;
 using HSMServer.Core.ProductLogs;
+using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Core.ProductLogs.Vrl;
 using HSMServer.Core.TableOfChanges;
 using HSMServer.Core.Tests.Infrastructure;
@@ -1577,8 +1578,10 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Contains("module sources", service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector));
         }
 
+        // An administrator's write is never refused because of what collectors reported (#2118, part 4): it counts the
+        // administrator's rows alone, and the composition cuts the total at the cap, the reported rows past it shown not sent.
         [Fact]
-        public async Task TheModuleTable_IsRefusedPastTheProductsCapOfModuleSources()
+        public async Task TheModuleTable_IsTakenWhateverTheReportedRows_AndItsOwnRowsAreComposedFirst()
         {
             var service = CreateService();
             var type = CreateType(service, Unique("type")).Name;
@@ -1593,72 +1596,113 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.True(service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }], Admin).Success);
             Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, product.Id));
 
-            var refused = service.SetModuleFolders(product.Id,
+            var taken = service.SetModuleFolders(product.Id,
                 [new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }, new LogModuleFolder { Module = "Other", Folder = "/var/log/other" }], Admin);
-            Assert.Equal(ProductLogsOutcome.Invalid, refused.Outcome);
-            Assert.Contains($"{ProductLogsValidator.MaxKinds + 1} module sources", string.Join(" ", refused.Errors["modules"]));
+            Assert.True(taken.Success, taken.Message);
 
-            // An administrator's row of the reported module wins on every host: far fewer sources, taken.
-            Assert.True(service.SetModuleFolders(product.Id,
-                [new LogModuleFolder { Module = "Api", Folder = "/opt/api" }, new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }, new LogModuleFolder { Module = "Other", Folder = "/var/log/other" }], Admin).Success);
-            Assert.Equal(3, ModuleSourceCount(service, product.Id));
+            Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, product.Id));
+            var ids = ModuleSourceIds(service, product.Id);
+            Assert.Contains("module:Worker/k0", ids);
+            Assert.Contains("module:Other/k0", ids);
+            Assert.DoesNotContain($"module:Api@host-{ProductLogsValidator.MaxKinds - 2}/k0", ids);
+            AssertCutRowsAreNotSent(service, product.Id, type, [$"host-{ProductLogsValidator.MaxKinds - 2}"]);
+        }
+
+        // The lock-out of the bot's round 2: an administrator removes their own row of a module that 120 hosts reported.
+        [Fact]
+        public async Task AnAdministrator_RemovesTheirOverride_Of120ReportedHosts_AndTheCompositionCutsThemAtTheCap()
+        {
+            var service = CreateService();
+            var type = CreateType(service, Unique("type")).Name;
+            SetTree(service, type, ModuleOf("Api", 2));
+            var product = await AddProductAsync();
+            Assert.True(service.SetProductType(product.Id, type, Admin).Success);
+            Assert.True(service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Api", Folder = "/opt/api" }], Admin).Success);
+            var collector = InitiatorInfo.AsCollector("api-key", false);
+
+            for (var i = 0; i < 120; i++)
+                Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector));
+
+            Assert.Equal(2, ModuleSourceCount(service, product.Id));
+
+            var removed = service.SetModuleFolders(product.Id, [], Admin);
+            Assert.True(removed.Success, removed.Message);
+            Assert.DoesNotContain(service.GetProduct(product.Id).Value.Model.ModuleFolders, r => !r.IsReported);
+
+            Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, product.Id));
+            Assert.Equal(Enumerable.Range(0, 50).Select(i => $"host-{i}"),
+                service.GetProduct(product.Id).Value.EffectiveSources.Where(s => s.ModuleFolder is not null).Select(s => s.ModuleFolder.Host).Distinct());
+            AssertCutRowsAreNotSent(service, product.Id, type, [.. Enumerable.Range(50, 70).Select(i => $"host-{i}")]);
         }
 
         [Fact]
-        public async Task TheTypesTree_IsRefusedNamingTheProductsItWouldTakePastTheCap()
+        public async Task TheTypesTree_IsTakenWhateverTheReportedRows_AndTheCompositionCutsThemAtTheCap()
         {
             var service = CreateService();
             var type = CreateType(service, Unique("type")).Name;
             SetTree(service, type, ModuleOf("Api", 1), ModuleOf("Worker", 0));
             var product = await AddProductAsync();
-            var small = await AddProductAsync();
             Assert.True(service.SetProductType(product.Id, type, Admin).Success);
-            Assert.True(service.SetProductType(small.Id, type, Admin).Success);
             var collector = InitiatorInfo.AsCollector("api-key", false);
 
             for (var i = 0; i < ProductLogsValidator.MaxKinds / 2; i++)
                 Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector));
 
             Assert.True(service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }], Admin).Success);
-            Assert.True(service.SetModuleFolders(small.Id, [new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }], Admin).Success);
 
             SetTree(service, type, ModuleOf("Api", 2), ModuleOf("Worker", 0));
             Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, product.Id));
 
-            var refused = service.SetTypeModules(type, [ModuleOf("Api", 2), ModuleOf("Worker", 1)], [], null, Admin);
-            Assert.Equal(ProductLogsOutcome.Invalid, refused.Outcome);
-            var reasons = refused.Errors["modules"];
-            Assert.Equal([$"Product '{product.DisplayName}': the product would get {ProductLogsValidator.MaxKinds + 1} module sources (one per module folder and kind of its module), at most {ProductLogsValidator.MaxKinds}."], reasons);
-            Assert.Equal(2, service.GetProductType(type).Value.Modules[0].Kinds.Count);
-            Assert.Empty(service.GetProductType(type).Value.Modules[1].Kinds);
+            var taken = service.SetTypeModules(type, [ModuleOf("Api", 2), ModuleOf("Worker", 1)], [], null, Admin);
+            Assert.True(taken.Success, taken.Message);
+            Assert.Single(service.GetProductType(type).Value.Modules[1].Kinds);
+
+            Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, product.Id));
+            Assert.Contains("module:Worker/k0", ModuleSourceIds(service, product.Id));
+
+            // The administrator's row comes first, so the last kind of the last reported row is the one cut.
+            var cut = $"module:Api@host-{ProductLogsValidator.MaxKinds / 2 - 1}/k1";
+            Assert.Equal([cut], ProductLogsService.ModuleSourcesOverCap(service.GetProduct(product.Id).Value.Model, service.GetProductType(type).Value));
+            Assert.DoesNotContain(cut, ModuleSourceIds(service, product.Id));
         }
 
+        // The lock-out of the bot's round 2: 150 hosts reported while the product had no type.
         [Fact]
-        public async Task TheProductsType_IsRefusedWhenItsReportedRowsWouldPassTheCap()
+        public async Task TheProductsType_IsTakenAfter150ReportsWithoutAType_AndTheCompositionCutsThemAtTheCap()
         {
             var service = CreateService();
             var type = CreateType(service, Unique("type")).Name;
             SetTree(service, type, ModuleOf("Api", 1));
-            var atCap = await AddProductAsync();
-            var pastCap = await AddProductAsync();
+            var product = await AddProductAsync();
             var collector = InitiatorInfo.AsCollector("api-key", false);
 
             // Without a type a product's rows generate nothing, so they are taken.
-            for (var i = 0; i <= ProductLogsValidator.MaxKinds; i++)
-            {
-                if (i < ProductLogsValidator.MaxKinds)
-                    Assert.Null(service.ReportModuleFolder(atCap.Id, $"host-{i}", "Api", "/var/log/api", collector));
+            for (var i = 0; i < 150; i++)
+                Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector));
 
-                Assert.Null(service.ReportModuleFolder(pastCap.Id, $"host-{i}", "Api", "/var/log/api", collector));
-            }
+            var typed = service.SetProductType(product.Id, type, Admin);
+            Assert.True(typed.Success, typed.Message);
+            Assert.Equal(type, service.GetProduct(product.Id).Value.Model.ProductType);
 
-            Assert.True(service.SetProductType(atCap.Id, type, Admin).Success);
-            Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, atCap.Id));
+            Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, product.Id));
+            AssertCutRowsAreNotSent(service, product.Id, type, [.. Enumerable.Range(ProductLogsValidator.MaxKinds, 50).Select(i => $"host-{i}")]);
 
-            var refused = service.SetProductType(pastCap.Id, type, Admin);
-            Assert.Equal(ProductLogsOutcome.Invalid, refused.Outcome);
-            Assert.Contains($"{ProductLogsValidator.MaxKinds + 1} module sources", string.Join(" ", refused.Errors["productType"]));
-            Assert.Null(service.GetProduct(pastCap.Id).Value.Model.ProductType);
+            // A report past the cap is still refused: the collector's own check is unchanged.
+            Assert.Contains("module sources", service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector));
+        }
+
+        private static IReadOnlyList<string> ModuleSourceIds(ProductLogsService service, Guid productId) =>
+            [.. service.GetProduct(productId).Value.EffectiveSources.Where(s => s.ModuleFolder is not null).Select(s => s.Source.Id)];
+
+        // The rows of exactly these hosts are cut by the composition, and shown not sent for it; no other row is.
+        private static void AssertCutRowsAreNotSent(ProductLogsService service, Guid productId, string type, IReadOnlyList<string> cutHosts)
+        {
+            var model = service.GetProduct(productId).Value.Model;
+            var states = ModuleLogStates.Of(model, service.GetProductType(type).Value, null);
+            var overCap = states.Where(s => s.Detail?.Contains($"more than {ProductLogsValidator.MaxKinds} module sources") == true).ToList();
+
+            Assert.Equal(cutHosts, overCap.Select(s => s.Row.Host));
+            Assert.All(overCap, s => Assert.Equal(ModuleLogState.NotSent, s.State));
         }
 
 
