@@ -486,12 +486,15 @@ namespace HSMServer.Core.Tests.ProductLogs
         [Fact]
         public void AReportedFolder_IsReadByItsHostAlone_AndOneForEveryHostNamesNone()
         {
-            var type = TypeWithTree();
-            var product = ProductWith() with { ModuleFolders = [Reported("Api", "/var/log/api", "Host-A"), Reported("Api", "/srv/api", null)] };
+            var type = TypeWithTree() with
+            {
+                Modules = [TypeWithTree().Modules[0], new LogTypeModule { Name = "Worker", Kinds = [new LogTypeKind { Name = "info", Mask = "*.log" }] }],
+            };
+            var product = ProductWith() with { ModuleFolders = [Reported("Api", "/var/log/api", "Host-A"), Reported("Worker", "/srv/worker", null)] };
 
             var sources = ProductLogsService.ModuleSources(product, type).ToList();
-            Assert.Equal(["module:Api@host-a/info", "module:Api@host-a/errors", "module:Api/info", "module:Api/errors"], sources.Select(s => s.Source.Id));
-            Assert.Equal(["Host-A", "Host-A", null, null], sources.Select(s => s.ModuleFolder.Host));
+            Assert.Equal(["module:Api@host-a/info", "module:Api@host-a/errors", "module:Worker/info"], sources.Select(s => s.Source.Id));
+            Assert.Equal(["Host-A", "Host-A", null], sources.Select(s => s.ModuleFolder.Host));
             Assert.All(sources, s => Assert.Equal(LogSourceOrigin.Collector, s.Source.Origin));
 
             var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
@@ -499,7 +502,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
 
             var hosted = composition.Sources.Single(s => s.SourceId == "module:Api@host-a/info");
-            var everywhere = composition.Sources.Single(s => s.SourceId == "module:Api/info");
+            var everywhere = composition.Sources.Single(s => s.SourceId == "module:Worker/info");
             Assert.True(hosted.Included && everywhere.Included, hosted.Skipped ?? everywhere.Skipped);
             Assert.NotEqual(hosted.ComponentId, everywhere.ComponentId);
 
@@ -516,6 +519,35 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Null(HostConfigurationSchema.Check(windows.Configuration, HostPlatform.Windows));
             var windowsEntry = windows.Sources.Single(s => s.SourceId == "module:Api@win-01/info");
             Assert.Equal("WIN-01", (string)HostConfigurationComposerTests.FileSpec(windows, windowsEntry.FileName)["sources"]![windowsEntry.ComponentId]!["host"]);
+        }
+
+        // A module that reports from named hosts and also without a computer name (the wrapper, or before ComputerName was
+        // set) would be read twice on those hosts: the row for every host is set aside, shown as not sent, and not counted.
+        [Fact]
+        public void AModuleThatReportsPerHost_SetsAsideItsRowForEveryHost()
+        {
+            var type = TypeWithTree();
+            var product = ProductWith() with { ModuleFolders = [Reported("Api", "/srv/api", null), Reported("Api", "/var/log/api", "host-a")] };
+
+            var sources = ProductLogsService.ModuleSources(product, type).ToList();
+            Assert.Equal(["module:Api@host-a/info", "module:Api@host-a/errors"], sources.Select(s => s.Source.Id));
+            Assert.True(ProductLogsService.IsSetAsideForHosts(product, product.ModuleFolders[0]));
+            Assert.False(ProductLogsService.IsSetAsideForHosts(product, product.ModuleFolders[1]));
+
+            var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            Assert.DoesNotContain(composition.Sources, s => s.SourceId.StartsWith("module:Api/", StringComparison.Ordinal));
+
+            var states = ModuleLogStates.Of(product, type, States(composition));
+            Assert.Equal(ModuleLogState.NotSent, states[0].State);
+            Assert.StartsWith("Set aside: this module reports per host", states[0].Detail);
+            Assert.Equal(ModuleLogState.Waiting, states[1].State);
+
+            // Alone, the row for every host is read on every host; an administrator's row still wins over both.
+            Assert.Equal(["module:Api/info", "module:Api/errors"],
+                ProductLogsService.ModuleSources(product with { ModuleFolders = [product.ModuleFolders[0]] }, type).Select(s => s.Source.Id));
+            var administered = product with { ModuleFolders = [new LogModuleFolder { Module = "Api", Folder = "/opt/api" }, .. product.ModuleFolders] };
+            Assert.Equal([("/opt/api", (string)null), ("/opt/api", null)], ProductLogsService.ModuleSources(administered, type).Select(s => (s.Source.Path, s.ModuleFolder.Host)));
+            Assert.All(ModuleLogStates.Of(administered, type, States(composition)).Skip(1), s => Assert.Contains("administrator", s.Detail));
         }
 
         [Fact]

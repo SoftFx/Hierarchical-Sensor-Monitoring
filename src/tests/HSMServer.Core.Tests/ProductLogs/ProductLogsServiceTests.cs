@@ -1453,10 +1453,11 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.All(rows, r => Assert.Equal(LogSourceOrigin.Collector, r.Origin));
             Assert.Contains(_records, r => r.PropertyName == "Reported module folder" && r.NewValue == "Api on host-a: /var/log/api" && r.Initiator == collector.ToString());
 
-            // One source per row and kind; a host's source names its host in its id.
-            Assert.Equal(["module:Api@host-a/info", "module:Api@host-b/info", "module:Api/info"],
+            // One source per host's row and kind; a host's source names its host in its id. The row for every host is set
+            // aside: the module reports per host.
+            Assert.Equal(["module:Api@host-a/info", "module:Api@host-b/info"],
                 service.GetProduct(product.Id).Value.EffectiveSources.Where(s => s.ModuleFolder != null).Select(s => s.Source.Id));
-            Assert.Equal(["host-a", "host-b", null],
+            Assert.Equal(["host-a", "host-b"],
                 service.GetProduct(product.Id).Value.EffectiveSources.Where(s => s.ModuleFolder != null).Select(s => s.ModuleFolder.Host));
 
             // The same report again changes nothing (a collector reports at every start); the host's name in another case is
@@ -1551,6 +1552,29 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             // A host's next report adds nothing: still taken.
             Assert.Null(service.ReportModuleFolder(product.Id, "host-0", "Api", "/var/log/api-2", collector));
+        }
+
+        // The row for every host of a module that reports per host is set aside, so the cap does not count it.
+        [Fact]
+        public async Task ARowForEveryHostSetAside_IsNotCountedInTheCap()
+        {
+            var service = CreateService();
+            var type = CreateType(service, Unique("type")).Name;
+            SetTree(service, type, ModuleOf("Api", 1));
+            var product = await AddProductAsync();
+            Assert.True(service.SetProductType(product.Id, type, Admin).Success);
+            var collector = InitiatorInfo.AsCollector("api-key", false);
+
+            Assert.Null(service.ReportModuleFolder(product.Id, null, "Api", "/srv/api", collector));
+            Assert.Equal(1, ModuleSourceCount(service, product.Id));
+
+            for (var i = 0; i < ProductLogsValidator.MaxKinds; i++)
+                Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector));
+
+            Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, product.Id));
+            Assert.Equal(ProductLogsValidator.MaxKinds + 1, service.GetProduct(product.Id).Value.Model.ModuleFolders.Count);
+            Assert.DoesNotContain(service.GetProduct(product.Id).Value.EffectiveSources, s => s.Source.Id == "module:Api/k0");
+            Assert.Contains("module sources", service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector));
         }
 
         [Fact]

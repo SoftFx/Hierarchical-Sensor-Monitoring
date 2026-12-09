@@ -113,6 +113,14 @@ namespace HSMServer.Core.ProductLogs.Host
                     continue;
                 }
 
+                // A collector's row for every host of a module that also reports per host (part 4): those rows are read.
+                if (ProductLogsService.IsSetAsideForHosts(model, row))
+                {
+                    result.Add(new ModuleFolderState(row, ModuleLogState.NotSent,
+                        "Set aside: this module reports per host, so each host reads the folder it reported.", []));
+                    continue;
+                }
+
                 var platform = WindowsPaths.LooksLikeWindows(row.Folder) ? HostPlatform.Windows : HostPlatform.Linux;
                 var composition = hosts?.Compositions.GetValueOrDefault(platform);
                 var states = new List<ModuleKindState>();

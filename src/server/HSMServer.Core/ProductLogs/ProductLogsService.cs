@@ -1964,8 +1964,9 @@ namespace HSMServer.Core.ProductLogs
 
             foreach (var row in model.ModuleFolders)
             {
-                // An administrator's row of a module wins over the rows its collectors reported, on every host (part 4).
-                if (IsOverridden(model, row))
+                // An administrator's row of a module wins over the rows its collectors reported, on every host; a module
+                // that reports per host is read through those rows only (part 4).
+                if (IsOverridden(model, row) || IsSetAsideForHosts(model, row))
                     continue;
 
                 foreach (var kind in type.Modules.FirstOrDefault(m => m.Name == row.Module)?.Kinds ?? [])
@@ -1994,6 +1995,14 @@ namespace HSMServer.Core.ProductLogs
         /// <summary>Whether a collector's row of the module table is set aside: an administrator's row names its module (#2118, part 4).</summary>
         public static bool IsOverridden(ProductLogs model, LogModuleFolder row) =>
             row.IsReported && model.ModuleFolders.Any(other => !other.IsReported && other.Module == row.Module);
+
+        /// <summary>
+        /// Whether a collector's row for every host is set aside (#2118, part 4): the module also reports from named hosts,
+        /// so a host would read the same folder twice and store every line twice. The rows of the named hosts are read; a
+        /// host without one reads nothing of the module until it reports with its computer name.
+        /// </summary>
+        public static bool IsSetAsideForHosts(ProductLogs model, LogModuleFolder row) =>
+            row.IsReported && row.Host is null && model.ModuleFolders.Any(other => other.IsReported && other.Host is not null && other.Module == row.Module);
 
         private LogTenant TenantOf(ProductModel product) => TenantOfFolder(product.FolderId);
 
