@@ -75,8 +75,14 @@ if [ -z "$python" ]; then
   echo 'python 3 is needed for the server of the test, and was not found.'
   exit 1
 fi
+# Before a folder of the test stands in front of the PATH, with an ln and an mv of its own.
+real_ln="$(command -v ln)"
+real_mv="$(command -v mv)"
 
 root="$(mktemp -d "${TMPDIR:-/tmp}/hsm-ask-secret-test.XXXXXX")"
+# The repository is named as the file system knows it: the root of the test itself can lie behind
+# a link (TMPDIR on macOS).
+root_physical="$(cd -P "$root" && pwd -P)"
 stderr_log="$root/stderr.log"
 log="$root/requests.log"
 server_pid=''
@@ -168,17 +174,33 @@ bot_busy='1234567890:AAAAa-bot-asked-about-too-often'
 bot_down='1234567890:AAAAa-bot-while-telegram-is-down'
 bot_gone='1234567890:AAAAa-bot-that-is-not-found'
 bot_other='1234567890:AAAAanother-token-of-another-bot'
+# Their check makes a file, or a link to a folder, stand at the path the helper will save to: a
+# second run that saved first, while this one waited for the value.
+appearing_token="hsm_pat_v1_$(printf 'G%.0s' $(seq 22)).$(printf 'h%.0s' $(seq 43))"
+link_token="hsm_pat_v1_$(printf 'I%.0s' $(seq 22)).$(printf 'j%.0s' $(seq 43))"
+# Their check turns a link of the way elsewhere: into a repository, while the value is typed.
+switching_token="hsm_pat_v1_$(printf 'K%.0s' $(seq 22)).$(printf 'l%.0s' $(seq 43))"
+switch_link="$root/switch"
+switch_file="$root/switch/hsm-auth.header"
+switch_to="$root/dotfiles/notes"
+
+# The servers are started after these folders are there.
+meanwhile_folder="$root/meanwhile"
+decoy="$root/decoy"
+mkdir -p "$meanwhile_folder" "$decoy"
+meanwhile_file="$meanwhile_folder/hsm-auth.header"
 
 # The server of the test, in the background. $1 = the address it listens on: 127.0.0.1, or ::1.
 # The python process takes the place of the job's shell, so that $! is its own process, the one
 # that is stopped at the end.
 server_of_the_test() {
-  exec "$python" - "$1" "$port" "$log" "$good_token" "$forbidden_token" "$bot_good" "$bot_no_name" "$bot_no_verdict" "$bot_busy" "$bot_down" "$bot_gone" <<'PY'
+  exec "$python" - "$1" "$port" "$log" "$good_token" "$forbidden_token" "$bot_good" "$bot_no_name" "$bot_no_verdict" "$bot_busy" "$bot_down" "$bot_gone" "$appearing_token" "$link_token" "$meanwhile_file" "$decoy" "$switching_token" "$switch_link" "$switch_to" <<'PY'
 import http.server
+import os
 import socket
 import sys
 
-host, port, log, good, forbidden, bot_good, bot_no_name, bot_no_verdict, bot_busy, bot_down, bot_gone = sys.argv[1:12]
+host, port, log, good, forbidden, bot_good, bot_no_name, bot_no_verdict, bot_busy, bot_down, bot_gone, appearing, linking, meanwhile, decoy, switching, switch_link, switch_to = sys.argv[1:19]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -195,6 +217,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 status, body = 200, '[]'
             elif authorization == 'Bearer ' + forbidden:
                 status, body = 403, '{"error":"forbidden"}'
+            elif authorization == 'Bearer ' + appearing:
+                # A second run that saved first: the file is there by the time this one saves.
+                with open(meanwhile, 'w', encoding='utf-8') as made:
+                    made.write('the file of another run\n')
+                status, body = 200, '[]'
+            elif authorization == 'Bearer ' + linking:
+                # A link to a folder stands at the path by the time this one saves.
+                if os.path.lexists(meanwhile):
+                    os.unlink(meanwhile)
+                os.symlink(decoy, meanwhile)
+                status, body = 200, '[]'
+            elif authorization == 'Bearer ' + switching:
+                # A link of the way is turned elsewhere while the value is typed: into a repository.
+                if os.path.lexists(switch_link):
+                    os.unlink(switch_link)
+                os.symlink(switch_to, switch_link)
+                status, body = 200, '[]'
             else:
                 status, body = 401, '{"error":"A valid bearer token is required."}'
         elif self.path == '/elsewhere/api/v1/products':
@@ -406,6 +445,77 @@ run_with_secret "$good_token" token --server "$hsm" --out-file "$file" --stdin -
 confirm_that 'with --force the file is replaced: exit 0' "$([ "$code" -eq 0 ] && echo "$yes" || echo "$no")" "exit $code: $out"
 confirm_saved_file "$file" "Authorization: Bearer $good_token"
 
+# --- A file that appears while the token is typed ------------------------------------------------------------------
+
+echo
+echo 'A file that appears while the token is typed'
+
+# The check before the value is typed finds nothing at the path. A second run, open at the same
+# time, saves while this one waits for the person: the server of the test plays that run, and the
+# file is there by the time the helper saves. What is there is somebody's, and stays.
+run_with_secret "$appearing_token" token --server "$hsm" --out-file "$meanwhile_file" --stdin
+confirm_that 'a file that appeared while the token was typed: exit 5, and it is not replaced' "$([ "$code" -eq 5 ] && has_all "$out" "$meanwhile_file exists already. To replace it, add --force." && [ "$(cat "$meanwhile_file" 2> /dev/null)" = 'the file of another run' ] && echo "$yes" || echo "$no")" "exit $code: $out; it is [$(cat "$meanwhile_file" 2> /dev/null)]"
+confirm_that 'nothing is left next to it' "$([ "$(ls -A "$meanwhile_folder")" = 'hsm-auth.header' ] && echo "$yes" || echo "$no")" "there are: $(ls -A "$meanwhile_folder" | tr '\n' ' ')"
+
+rm -f "$meanwhile_file"
+run_with_secret "$appearing_token" token --server "$hsm" --out-file "$meanwhile_file" --stdin --force
+confirm_that 'with --force the file that appeared is replaced: exit 0' "$([ "$code" -eq 0 ] && echo "$yes" || echo "$no")" "exit $code: $out"
+confirm_saved_file "$meanwhile_file" "Authorization: Bearer $appearing_token"
+rm -f "$meanwhile_file"
+
+# A link to a folder stands at the path by then: the file is not moved into that folder. Without
+# --force it is a file that is there; with it, a folder.
+run_with_secret "$link_token" token --server "$hsm" --out-file "$meanwhile_file" --stdin
+confirm_that 'a link to a folder that appeared, without --force: exit 5, and nothing entered the folder' "$([ "$code" -eq 5 ] && has_all "$out" "$meanwhile_file exists already" && lacks_all "$out" 'Saved' && [ -z "$(ls -A "$decoy")" ] && echo "$yes" || echo "$no")" "exit $code: $out; the folder holds: $(ls -A "$decoy" | tr '\n' ' ')"
+rm -f "$meanwhile_file"
+run_with_secret "$link_token" token --server "$hsm" --out-file "$meanwhile_file" --stdin --force
+confirm_that 'a link to a folder that appeared, with --force: exit 5, a folder is not replaced, and nothing entered it' "$([ "$code" -eq 5 ] && has_all "$out" "$meanwhile_file is a folder." && [ -z "$(ls -A "$decoy")" ] && echo "$yes" || echo "$no")" "exit $code: $out; the folder holds: $(ls -A "$decoy" | tr '\n' ' ')"
+rm -f "$meanwhile_file"
+
+# Where no hard link can be made (a file system that keeps none), the file is saved by the move
+# all the same. An ln that fails for sure stands in for such a file system.
+mkdir -p "$root/no-ln"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$root/no-ln/ln"
+chmod +x "$root/no-ln/ln"
+PATH="$root/no-ln:$PATH" run_with_secret "$good_token" token --server "$hsm" --out-file "$meanwhile_file" --stdin
+confirm_that 'where no hard link can be made: exit 0' "$([ "$code" -eq 0 ] && echo "$yes" || echo "$no")" "exit $code: $out"
+confirm_saved_file "$meanwhile_file" "Authorization: Bearer $good_token"
+rm -f "$meanwhile_file"
+
+# The instant between the look and the move. A link to a folder that comes to stand at the path
+# then is followed by the move and by the link alike (mv and ln take a file into a folder the
+# path names): the helper sees it, takes what was taken in out again, and ends as the look would
+# have ended the run. An ln and an mv of the test make the link first, then do what was asked.
+mkdir -p "$root/in-the-instant"
+printf '#!/usr/bin/env bash\n# A link to a folder comes to stand at the path in the instant since the look.\nfor last; do :; done\nif [ "${HSM_TEST_TAKE_IN:-}" = "$last" ]; then %s -s "$HSM_TEST_DECOY" "$last" || exit 1; fi\nexec %s "$@"\n' "$real_ln" "$real_ln" > "$root/in-the-instant/ln"
+printf '#!/usr/bin/env bash\n# A link to a folder comes to stand at the path in the instant since the look.\nfor last; do :; done\nif [ "${HSM_TEST_TAKE_IN:-}" = "$last" ]; then %s -s "$HSM_TEST_DECOY" "$last" || exit 1; fi\nexec %s "$@"\n' "$real_ln" "$real_mv" > "$root/in-the-instant/mv"
+chmod +x "$root/in-the-instant/ln" "$root/in-the-instant/mv"
+for option in '' --force; do
+  PATH="$root/in-the-instant:$PATH" HSM_TEST_TAKE_IN="$meanwhile_file" HSM_TEST_DECOY="$decoy" run_with_secret "$good_token" token --server "$hsm" --out-file "$meanwhile_file" --stdin $option
+  said='exists already'
+  [ -z "$option" ] || said='is a folder'
+  confirm_that "a link to a folder that came in the instant since the look, ${option:-without --force}: exit 5, and nothing stays in the folder" "$([ "$code" -eq 5 ] && has_all "$out" "$meanwhile_file $said" && [ -L "$meanwhile_file" ] && [ -z "$(ls -A "$decoy")" ] && echo "$yes" || echo "$no")" "exit $code: $out; the folder holds: $(ls -A "$decoy" | tr '\n' ' ')"
+  rm -f "$meanwhile_file"
+done
+
+# The same where no hard link can be made: the move that stands in for the link is looked after
+# as well.
+mkdir -p "$root/in-the-instant-without-ln"
+cp "$root/no-ln/ln" "$root/in-the-instant-without-ln/ln"
+cp "$root/in-the-instant/mv" "$root/in-the-instant-without-ln/mv"
+PATH="$root/in-the-instant-without-ln:$PATH" HSM_TEST_TAKE_IN="$meanwhile_file" HSM_TEST_DECOY="$decoy" run_with_secret "$good_token" token --server "$hsm" --out-file "$meanwhile_file" --stdin
+confirm_that 'a link to a folder that came in the instant since the look, where no hard link can be made: exit 5, and nothing stays in the folder' "$([ "$code" -eq 5 ] && has_all "$out" "$meanwhile_file exists already" && [ -L "$meanwhile_file" ] && [ -z "$(ls -A "$decoy")" ] && echo "$yes" || echo "$no")" "exit $code: $out; the folder holds: $(ls -A "$decoy" | tr '\n' ' ')"
+rm -f "$meanwhile_file"
+
+# A link of the way that is turned elsewhere while the value is typed, into a repository: the
+# folder is looked at where it leads again before the save. The server of the test turns it.
+mkdir -p "$root/outside" "$root/dotfiles/.git" "$root/dotfiles/notes"
+rm -f "$root/switch"
+ln -s "$root/outside" "$root/switch"
+run_with_secret "$switching_token" token --server "$hsm" --out-file "$switch_file" --stdin
+confirm_that 'a link of the way turned into a repository while the token was typed: exit 5, and nothing was saved' "$([ "$code" -eq 5 ] && has_all "$out" "$switch_file is inside a repository ($root_physical/dotfiles)" && lacks_all "$out" 'Saved' && [ -z "$(ls -A "$root/dotfiles/notes")" ] && echo "$yes" || echo "$no")" "exit $code: $out; the folder holds: $(ls -A "$root/dotfiles/notes" | tr '\n' ' ')"
+rm -f "$root/switch"
+
 # --- A bot token ------------------------------------------------------------------------------------------------
 
 echo
@@ -505,9 +615,57 @@ printf 'gitdir: %s\n' "$root/repo/.git" > "$root/work tree/.git"
 for repository in 'repo' 'work tree'; do
   inside="$root/$repository/deep/hsm-auth.header"
   run_without_input token --server "$hsm" --out-file "$inside" --dry-run
-  confirm_that "a file in a $repository: exit 5, before anything is asked" "$([ "$code" -eq 5 ] && has_all "$out" "$inside is inside a repository ($root/$repository)" && echo "$yes" || echo "$no")" "exit $code: $out"
+  confirm_that "a file in a $repository: exit 5, before anything is asked" "$([ "$code" -eq 5 ] && has_all "$out" "$inside is inside a repository ($root_physical/$repository)" && echo "$yes" || echo "$no")" "exit $code: $out"
   confirm_that "nothing was made under the $repository" "$([ -e "$root/$repository/deep" ] && echo "$no" || echo "$yes")" 'a folder was made'
 done
+
+# A path that ends in a slash names a folder: not a file to save to. (The move would take the
+# file into it.)
+run_without_input token --server "$hsm" --out-file "$root/with-slash/" --dry-run
+confirm_that 'an --out-file that ends in a slash: exit 5, before anything is asked' "$([ "$code" -eq 5 ] && has_all "$out" "$root/with-slash/ names a folder, not a file" && echo "$yes" || echo "$no")" "exit $code: $out"
+confirm_that 'nothing was made of it' "$([ -e "$root/with-slash" ] && echo "$no" || echo "$yes")" 'a folder was made'
+
+# A link of the way takes the file into another folder, where a repository can be: a folder of
+# dot files kept by stow, for one. The repository is looked for there, through more than one link,
+# and where the folder is not there yet. A link out of a repository leads out of it.
+mkdir -p "$root/dotfiles/.git" "$root/dotfiles/notes" "$root/outside"
+ln -s "$root/dotfiles/notes" "$root/notes"
+ln -s "$root/notes" "$root/again"
+ln -s "$root/outside" "$root/repo/link"
+for way in notes again; do
+  for inside in "$root/$way/hsm-auth.header" "$root/$way/new/hsm-auth.header"; do
+    run_without_input token --server "$hsm" --out-file "$inside" --dry-run
+    confirm_that "a file in a folder the link $way leads to, in a repository: exit 5, before anything is asked" "$([ "$code" -eq 5 ] && has_all "$out" "$inside is inside a repository ($root_physical/dotfiles)" && echo "$yes" || echo "$no")" "exit $code: $out"
+  done
+done
+confirm_that 'nothing was made under the link' "$([ -e "$root/notes/new" ] && echo "$no" || echo "$yes")" 'a folder was made'
+
+# A link whose target is not there yet leads there all the same: the repository is looked for
+# where the target is written, as an absolute way or as the way from the link's own folder.
+ln -s "$root/dotfiles/not-there-yet" "$root/gone"
+ln -s dotfiles/not-there-yet "$root/gone-relatively"
+for way in gone gone-relatively; do
+  inside="$root/$way/hsm-auth.header"
+  run_without_input token --server "$hsm" --out-file "$inside" --dry-run
+  confirm_that "a file where the link $way leads, its target not there yet, in a repository: exit 5" "$([ "$code" -eq 5 ] && has_all "$out" "$inside is inside a repository ($root_physical/dotfiles)" && echo "$yes" || echo "$no")" "exit $code: $out"
+done
+
+# A file where a folder is needed: it cannot be made one, and that is said before anything is
+# asked.
+printf 'x' > "$root/plain"
+run_without_input token --server "$hsm" --out-file "$root/plain/hsm-auth.header" --dry-run
+confirm_that 'a file where a folder is needed: exit 5, before anything is asked' "$([ "$code" -eq 5 ] && has_all "$out" 'cannot be reached' && echo "$yes" || echo "$no")" "exit $code: $out"
+
+run_without_input token --server "$hsm" --out-file "$root/repo/link/hsm-auth.header" --dry-run
+confirm_that 'a link out of a repository: exit 0, and the file would be where the link leads' "$([ "$code" -eq 0 ] && has_all "$out" "Save to:     $root/repo/link/hsm-auth.header" && echo "$yes" || echo "$no")" "exit $code: $out"
+
+# A link that leads to itself leads nowhere: the run ends, and makes nothing.
+mkdir -p "$root/cycle"
+ln -s b "$root/cycle/a"
+ln -s a "$root/cycle/b"
+clear_requests
+run_with_secret "$good_token" token --server "$hsm" --out-file "$root/cycle/a/hsm-auth.header" --stdin
+confirm_that 'a link that leads to itself: exit 5, and nothing was asked or sent' "$([ "$code" -eq 5 ] && has_all "$out" 'more than 64 links' && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
 
 cyrillic="$root/секреты с пробелом/токен.header"
 run_with_secret "$good_token" token --server "$hsm" --out-file "$cyrillic" --stdin
@@ -551,6 +709,11 @@ command="${out##*$'\n'    }"
 again="$(eval "$command --dry-run" < /dev/null 2>&1)"
 again_code=$?
 confirm_that 'a shell runs the command as it is printed' "$([ "$again_code" -eq 0 ] && has_all "$again" 'Dry run: nothing is asked, sent or saved.' && echo "$yes" || echo "$no")" "exit $again_code: $again"
+
+# An address with a slash at its end goes into the command as it was taken, as ask-secret.ps1
+# names it.
+run_without_input token --server "$hsm/" --out-file "$typed_file"
+confirm_that 'no terminal, an address with a slash at its end: exit 6, and the command names the address as it was taken' "$([ "$code" -eq 6 ] && has_all "$out" "bash '$helper' token --server '$hsm' --out-file $typed_quoted" && echo "$yes" || echo "$no")" "exit $code: $out"
 
 # A relative --out-file goes into the command as it was resolved, from the folder the helper ran
 # in: the user runs the command from a folder of their own, and the agent waits for the file where

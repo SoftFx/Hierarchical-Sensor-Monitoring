@@ -58,6 +58,20 @@ function Test-IsThere([string] $Path) {
     return $null -ne (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
 }
 
+# A junction of the test, remembered: before the folder of the test goes, every link is removed
+# alone, and nothing it leads to.
+function New-TestJunction([string] $Path, [string] $Target) {
+    $null = New-Item -ItemType Junction -Path $Path -Target $Target
+    $script:links.Add($Path)
+}
+
+function Remove-Link([string] $Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($item -and $item.LinkType) {
+        [IO.Directory]::Delete($Path)
+    }
+}
+
 # A process of the helper's own, with nothing on its standard input unless a value is given. The
 # answer is read as UTF-8, the encoding the helper writes when it is captured. With -KeepInputOpen
 # the standard input stays open and empty after the value, as the shell of an agent leaves it: the
@@ -186,6 +200,7 @@ Write-Host "ask-secret.ps1 under $powerShell"
 $root = Join-Path ([IO.Path]::GetTempPath()) "hsm-ask-secret-test-$PID-$([guid]::NewGuid().ToString('N'))"
 $null = New-Item -ItemType Directory -Path $root
 $server = $null
+$links = [System.Collections.Generic.List[string]]::new()
 
 try {
     # --- The server ---------------------------------------------------------------------------------------------
@@ -225,10 +240,23 @@ try {
     $botDown = '1234567890:AAAAa-bot-while-telegram-is-down'
     $botGone = '1234567890:AAAAa-bot-that-is-not-found'
     $botOther = '1234567890:AAAAanother-token-of-another-bot'
+    # Their check makes a file, or a link to a folder, stand at the path the helper will save to: a
+    # second run that saved first, while this one waited for the value.
+    $appearingToken = 'hsm_pat_v1_' + ('G' * 22) + '.' + ('h' * 43)
+    $linkToken = 'hsm_pat_v1_' + ('I' * 22) + '.' + ('j' * 43)
+    # Its check turns a link of the way elsewhere: into a repository, while the value is typed.
+    $switchingToken = 'hsm_pat_v1_' + ('K' * 22) + '.' + ('l' * 43)
 
     $logPath = Join-Path $root 'requests.log'
-    $server = Start-Job -ArgumentList "$hsm/", $logPath, $goodToken, $forbiddenToken, $botGood, $botNoName, $botNoVerdict, $botBusy, $botDown, $botGone, $prefix6 -ScriptBlock {
-        param($Prefix, $LogPath, $GoodToken, $ForbiddenToken, $BotGood, $BotNoName, $BotNoVerdict, $BotBusy, $BotDown, $BotGone, $Prefix6)
+    $meanwhileFolder = Join-Path $root 'meanwhile'
+    $decoy = Join-Path $root 'decoy'
+    $dotfiles = Join-Path $root 'dotfiles'
+    $switchLink = Join-Path $root 'switch'
+    $switchTo = Join-Path $dotfiles 'notes'
+    $null = New-Item -ItemType Directory -Path $meanwhileFolder, $decoy, (Join-Path $dotfiles '.git'), $switchTo, (Join-Path $root 'outside')
+    $meanwhileFile = Join-Path $meanwhileFolder 'hsm-auth.header'
+    $server = Start-Job -ArgumentList "$hsm/", $logPath, $goodToken, $forbiddenToken, $botGood, $botNoName, $botNoVerdict, $botBusy, $botDown, $botGone, $prefix6, $appearingToken, $linkToken, $meanwhileFile, $decoy, $switchingToken, $switchLink, $switchTo -ScriptBlock {
+        param($Prefix, $LogPath, $GoodToken, $ForbiddenToken, $BotGood, $BotNoName, $BotNoVerdict, $BotBusy, $BotDown, $BotGone, $Prefix6, $AppearingToken, $LinkToken, $MeanwhileFile, $Decoy, $SwitchingToken, $SwitchLink, $SwitchTo)
 
         $listener = New-Object System.Net.HttpListener
         $listener.Prefixes.Add($Prefix)
@@ -253,6 +281,22 @@ try {
                     } elseif ($request.Headers['Authorization'] -eq "Bearer $ForbiddenToken") {
                         $status = 403
                         $body = '{"error":"forbidden"}'
+                    } elseif ($request.Headers['Authorization'] -eq "Bearer $AppearingToken") {
+                        # A second run that saved first: the file is there by the time this one saves.
+                        [IO.File]::WriteAllText($MeanwhileFile, 'the file of another run')
+                        $status = 200
+                        $body = '[]'
+                    } elseif ($request.Headers['Authorization'] -eq "Bearer $LinkToken") {
+                        # A link to a folder stands at the path by the time this one saves.
+                        $null = New-Item -ItemType Junction -Path $MeanwhileFile -Target $Decoy
+                        $status = 200
+                        $body = '[]'
+                    } elseif ($request.Headers['Authorization'] -eq "Bearer $SwitchingToken") {
+                        # A link of the way is turned elsewhere while the value is typed: into a repository.
+                        [IO.Directory]::Delete($SwitchLink)
+                        $null = New-Item -ItemType Junction -Path $SwitchLink -Target $SwitchTo
+                        $status = 200
+                        $body = '[]'
                     } else {
                         $status = 401
                         $body = '{"error":"A valid bearer token is required."}'
@@ -503,6 +547,46 @@ try {
     $others = @(Get-ChildItem -LiteralPath (Split-Path -Parent $file) -Force | Where-Object { $_.FullName -ne $file })
     Confirm-That 'nothing is left next to it' ($others.Count -eq 0) "there are: $(($others | ForEach-Object { $_.Name }) -join ', ')"
 
+    # --- A file that appears while the token is typed ---------------------------------------------------------------
+
+    Write-Host "`nA file that appears while the token is typed"
+
+    # The check before the value is typed finds nothing at the path. A second window, open at the
+    # same time, saves while this one waits for the person: the server of the test plays that run,
+    # and the file is there by the time the helper saves. What is there is somebody's, and stays.
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $meanwhileFile, '-StdIn') $appearingToken
+    $appeared = (Test-IsThere $meanwhileFile) -and [IO.File]::ReadAllText($meanwhileFile) -eq 'the file of another run'
+    Confirm-That 'a file that appeared while the token was typed: exit 5, and it is not replaced' ($run.Code -eq 5 -and $run.Out.Contains("$meanwhileFile exists already. To replace it, add -Force.") -and $appeared) "exit $($run.Code): $($run.Out); it is [$(if (Test-IsThere $meanwhileFile) { [IO.File]::ReadAllText($meanwhileFile) })]"
+    $others = @(Get-ChildItem -LiteralPath $meanwhileFolder -Force | Where-Object { $_.FullName -ne $meanwhileFile })
+    Confirm-That 'nothing is left next to it' ($others.Count -eq 0) "there are: $(($others | ForEach-Object { $_.Name }) -join ', ')"
+
+    Remove-Item -LiteralPath $meanwhileFile -Force
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $meanwhileFile, '-StdIn', '-Force') $appearingToken
+    Confirm-That 'with -Force the file that appeared is replaced: exit 0' ($run.Code -eq 0) "exit $($run.Code): $($run.Out)"
+    Confirm-SavedFile $meanwhileFile "Authorization: Bearer $appearingToken`n"
+    Remove-Item -LiteralPath $meanwhileFile -Force
+
+    # A link to a folder stands at the path by then: the file is not moved into that folder.
+    # Without -Force it is a file that is there; with it, a folder. (A link is removed alone:
+    # Remove-Item would ask about what it leads to.)
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $meanwhileFile, '-StdIn') $linkToken
+    $inTheFolder = @(Get-ChildItem -LiteralPath $decoy -Force | ForEach-Object { $_.Name }) -join ', '
+    Confirm-That 'a link to a folder that appeared, without -Force: exit 5, and nothing entered the folder' ($run.Code -eq 5 -and $run.Out.Contains("$meanwhileFile exists already") -and -not $run.Out.Contains('Saved') -and (Test-IsThere $meanwhileFile) -and $inTheFolder -eq '') "exit $($run.Code): $($run.Out); the folder holds: $inTheFolder"
+    Remove-Link $meanwhileFile
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $meanwhileFile, '-StdIn', '-Force') $linkToken
+    $inTheFolder = @(Get-ChildItem -LiteralPath $decoy -Force | ForEach-Object { $_.Name }) -join ', '
+    Confirm-That 'a link to a folder that appeared, with -Force: exit 5, a folder is not replaced, and nothing entered it' ($run.Code -eq 5 -and $run.Out.Contains("$meanwhileFile is a folder.") -and (Test-IsThere $meanwhileFile) -and $inTheFolder -eq '') "exit $($run.Code): $($run.Out); the folder holds: $inTheFolder"
+    Remove-Link $meanwhileFile
+
+    # A link of the way that is turned elsewhere while the value is typed, into a repository: the
+    # folder is looked at where it leads again before the save. The server of the test turns it.
+    New-TestJunction $switchLink (Join-Path $root 'outside')
+    $switchFile = Join-Path $switchLink 'hsm-auth.header'
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $switchFile, '-StdIn') $switchingToken
+    $inTheFolder = @(Get-ChildItem -LiteralPath $switchTo -Force | ForEach-Object { $_.Name }) -join ', '
+    Confirm-That 'a link of the way turned into a repository while the token was typed: exit 5, and nothing was saved' ($run.Code -eq 5 -and $run.Out.Contains("$switchFile is inside a repository ($dotfiles)") -and -not $run.Out.Contains('Saved') -and $inTheFolder -eq '') "exit $($run.Code): $($run.Out); the folder holds: $inTheFolder"
+    Remove-Link $switchLink
+
     # --- A bot token ----------------------------------------------------------------------------------------------
 
     Write-Host "`nA bot token"
@@ -606,6 +690,66 @@ try {
         Confirm-That "nothing was made under the ${repository}" (-not (Test-IsThere (Join-Path $root "$repository\deep"))) 'a folder was made'
     }
 
+    # A path that ends in a backslash names a folder: not a file to save to, and in the command of
+    # the window the backslash would end the quotes of the argument.
+    $withSlash = Join-Path $root 'with-slash\'
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $withSlash, '-DryRun') $null
+    Confirm-That 'an -OutFile that ends in a backslash: exit 5, before anything is asked' ($run.Code -eq 5 -and $run.Out.Contains("$withSlash names a folder, not a file")) "exit $($run.Code): $($run.Out)"
+    Confirm-That 'nothing was made of it' (-not (Test-IsThere (Join-Path $root 'with-slash'))) 'a folder was made'
+
+    # A file where a folder is needed: it cannot be made one, and that is said before anything is
+    # asked, as ask-secret.sh says it.
+    $plain = Join-Path $root 'plain'
+    [IO.File]::WriteAllText($plain, 'x')
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', (Join-Path $plain 'hsm-auth.header'), '-DryRun') $null
+    Confirm-That 'a file where a folder is needed: exit 5, before anything is asked' ($run.Code -eq 5 -and $run.Out.Contains("$plain cannot be reached (something that is no folder is in its way, or it leads through more than 64 links).")) "exit $($run.Code): $($run.Out)"
+
+    # A link of the way takes the file into another folder, where a repository can be (a folder of
+    # dot files kept by stow, for one). The repository is looked for there, through more than one
+    # link, and where the folder is not there yet. A link out of a repository leads out of it.
+    # (The folders were made before the server started: it turns a link of theirs.)
+    $notesLink = Join-Path $root 'notes'
+    $againLink = Join-Path $root 'again'
+    $outLink = Join-Path $root 'repo\link'
+    New-TestJunction $notesLink (Join-Path $dotfiles 'notes')
+    New-TestJunction $againLink $notesLink
+    New-TestJunction $outLink (Join-Path $root 'outside')
+    foreach ($link in $notesLink, $againLink) {
+        foreach ($leaf in 'hsm-auth.header', 'new\hsm-auth.header') {
+            $inside = Join-Path $link $leaf
+            $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $inside, '-DryRun') $null
+            Confirm-That "a file in a folder a link of the way leads to, in a repository: exit 5, before anything is asked" ($run.Code -eq 5 -and $run.Out.Contains("$inside is inside a repository ($dotfiles)")) "exit $($run.Code): $($run.Out)"
+        }
+    }
+    Confirm-That 'nothing was made under the link' (-not (Test-IsThere (Join-Path $notesLink 'new'))) 'a folder was made'
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', (Join-Path $outLink 'hsm-auth.header'), '-DryRun') $null
+    Confirm-That 'a link out of a repository: exit 0, and the file would be where the link leads' ($run.Code -eq 0 -and $run.Out.Contains("Save to:     $(Join-Path $outLink 'hsm-auth.header')")) "exit $($run.Code): $($run.Out)"
+
+    # A symbolic link that names its target as the way from its own folder, where one can be made
+    # (the administrator can). What cmd says of it is left in cmd: a refusal is no error here.
+    $relative = Join-Path $root 'sym'
+    $null = & $env:ComSpec /d /c "mklink /D `"$relative`" dotfiles\notes > nul 2>&1"
+    if ($LASTEXITCODE -eq 0) {
+        $script:links.Add($relative)
+        $inside = Join-Path $relative 'hsm-auth.header'
+        $run = Invoke-Helper @('-Kind', 'token', '-Server', $hsm, '-OutFile', $inside, '-DryRun') $null
+        Confirm-That 'a file in a folder a relative symbolic link leads to, in a repository: exit 5' ($run.Code -eq 5 -and $run.Out.Contains("$inside is inside a repository ($dotfiles)")) "exit $($run.Code): $($run.Out)"
+    } else {
+        Write-Host '  ..    a symbolic link cannot be made from here: a relative one is not tried' -ForegroundColor Yellow
+    }
+
+    # A link that leads to itself leads nowhere: the run ends, and makes nothing. (A junction is
+    # made to a folder that is there: b is a folder until a leads to it.)
+    $cycleA = Join-Path $root 'cycle\a'
+    $cycleB = Join-Path $root 'cycle\b'
+    $null = New-Item -ItemType Directory -Path $cycleB
+    New-TestJunction $cycleA $cycleB
+    [IO.Directory]::Delete($cycleB)
+    New-TestJunction $cycleB $cycleA
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', (Join-Path $cycleA 'hsm-auth.header'), '-StdIn') $goodToken
+    Confirm-That 'a link that leads to itself: exit 5, and nothing was asked or sent' ($run.Code -eq 5 -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
+
     $cyrillic = Join-Path $root 'секреты с пробелом\токен.header'
     $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $cyrillic, '-StdIn') $goodToken
     Confirm-That 'a path with spaces and letters outside ASCII: exit 0, and the path is read back as it is' ($run.Code -eq 0 -and $run.Out.Contains($cyrillic)) "exit $($run.Code): $($run.Out)"
@@ -701,6 +845,11 @@ try {
     $again = Invoke-CommandLine ($printed + ' -DryRun') $root
     Confirm-That 'cmd runs the command as it is printed: nothing after -Server is swallowed' ($again.Code -eq 0 -and $again.Out.Contains("Check with:  GET $hsm/x/api/v1/products") -and $again.Out.Contains("Save to:     $dryFile")) "exit $($again.Code): $($again.Out) $($again.Err)"
 
+    # An address with a slash at its end goes into the command as it was taken, as ask-secret.sh
+    # names it.
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', "$hsm/", '-OutFile', $dryFile, '-NoWindow') $null
+    Confirm-That 'an address with a slash at its end, no terminal: exit 6, and the command names the address as it was taken' ($run.Code -eq 6 -and $run.Out.Contains("-Server `"$hsm`" -OutFile `"$dryFile`"") -and -not $run.Out.Contains("$hsm/`"")) "exit $($run.Code): $($run.Out)"
+
     # --- What the window's helper says ------------------------------------------------------------------------------
 
     Write-Host "`nWhat the window's helper says"
@@ -793,6 +942,9 @@ try {
     if ($null -ne $server) {
         Stop-Job $server -ErrorAction SilentlyContinue
         Remove-Job $server -Force -ErrorAction SilentlyContinue
+    }
+    foreach ($link in $links) {
+        Remove-Link $link
     }
     if (Test-IsThere $root) {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

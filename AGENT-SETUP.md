@@ -158,7 +158,8 @@ command with a long timeout, or in the background. The window stays until the us
 a failure too, and what it said last is printed to you with the exit code: the reason of a
 failure, which the exit code alone does not tell. If your run of the command is cut off before it
 answers, the window may go on. Do not start another: while the first window is open, a second one
-asks the user for the token again; once it has saved, a second run ends with exit code 5. Wait for
+asks the user for the token again; once it has saved, a second run ends with exit code 5, and so
+does, of two that were open at the same time, the one that saves second. Wait for
 the file instead (`Test-Path "$env:USERPROFILE\.hsm\hsm-auth.header"`). Elsewhere it exits with
 code 6 and prints a command: give that command to the user, to run in a terminal, and wait for the
 file (`test -f ~/.hsm/hsm-auth.header`). Allow ten minutes: the user may be creating the token
@@ -171,7 +172,7 @@ still. If the file has not come then and the user typed the token, run the helpe
 | 2 | Nothing, or no token, was entered | Ask the user to run it again. |
 | 3 | The server rejected the token | The user copies it again from **Personal tokens**. |
 | 4 | The token could not be checked | Read the message: the address, the network, or a certificate that is not trusted. For a self-signed certificate, the user decides on `-SkipCertificateCheck` / `--skip-certificate-check`. |
-| 5 | The file could not be saved | The file exists or the path is inside a repository. The user decides whether to replace it (`-Force` / `--force`); otherwise choose another path. |
+| 5 | The file could not be saved | The file exists or the path is inside a repository, where a link of the way leads included; or the path is not one of a file (a folder, a slash at its end, a way that cannot be followed). The user decides whether to replace it (`-Force` / `--force`); otherwise choose another path. |
 | 6 | No terminal to type into | Give the printed command to the user. |
 
 Before you involve the user, `-DryRun` / `--dry-run` says whether the file can be saved and where

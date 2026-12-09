@@ -32,6 +32,11 @@
 #                              saved.
 #   --help                     This text.
 #
+# A file that is there is not replaced without --force, whatever came there while the value was
+# typed, and a folder is not replaced at all. A path that ends in a slash names a folder, and is
+# refused. The repository is looked for where the folder of the file really leads, through every
+# link of its way: before anything is asked for, and again right before the file is saved.
+#
 # The value is typed into a terminal, hidden. The shell an agent runs commands in takes no typing:
 # there the helper prints the command for the user to run in a terminal.
 #
@@ -204,6 +209,10 @@ else
   [ -n "${HOME-}" ] || fail $exit_not_saved 'HOME is not set: pass --out-file.'
   target="$HOME/.hsm/$default_file"
 fi
+# A path that ends in a slash names a folder, and the move would take the file into it.
+case "$target" in
+  */) fail $exit_not_saved "$target names a folder, not a file: --out-file takes the path of a file, without a slash at the end." ;;
+esac
 target_folder="${target%/*}"
 
 # The root of the repository the folder lies in, or nothing. A work tree and a submodule keep a
@@ -224,14 +233,82 @@ find_repository() {
   done
 }
 
+# The folder as the file system knows it: every link of its way followed (pwd -P), as the file is
+# saved through them. A link can take the file into another folder, where a repository can be (a
+# folder of dot files kept by stow, for one), and a link whose target is not there yet leads there
+# all the same: it is followed as it is written (readlink). The folder need not be there: what is
+# not there yet can be no link, and is appended as it is written. Nothing when the way cannot be
+# followed: something that is no folder is in it, or more than 64 links are. A subshell: the
+# folder this runs in is not changed.
+physical_folder() (
+  folder="$1"
+  rest=''
+  followed=0
+  # A file in the root (/x) has the empty string for its folder.
+  [ -n "$folder" ] || folder='/'
+  while ! now="$(cd -P "$folder" 2> /dev/null && pwd -P)"; do
+    # Up to the nearest folder of the way that is there, keeping what is not.
+    while ! now="$(cd -P "$folder" 2> /dev/null && pwd -P)"; do
+      [ "$folder" != / ] || exit 1
+      rest="/${folder##*/}$rest"
+      parent="${folder%/*}"
+      [ -n "$parent" ] && [ "$parent" != "$folder" ] || parent='/'
+      folder="$parent"
+    done
+    first="${rest#/}"
+    first="${first%%/*}"
+    way="$now/$first"
+    if [ -L "$way" ]; then
+      # A link the file system could not follow: its target is not there, or it leads to itself.
+      followed=$((followed + 1))
+      [ "$followed" -le 64 ] || exit 1
+      link="$(readlink "$way")" || exit 1
+      case "$link" in /*) ;; *) link="$now/$link" ;; esac
+      folder="$link${rest#"/$first"}"
+      rest=''
+    elif [ -e "$way" ]; then
+      # Something that is no folder is in the way, and cannot be made one.
+      exit 1
+    else
+      break
+    fi
+  done
+  [ -z "$rest" ] || now="${now%/}"
+  printf '%s%s\n' "$now" "$rest"
+)
+
+# Why the file that is at the path ($1) stops the run, or nothing: without --force any file, a
+# link to a folder included; with it a folder alone, a link to one included.
+file_there_problem() {
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    [ "$force" -eq 1 ] || { echo "$1 exists already. To replace it, add --force."; return 0; }
+    [ ! -d "$1" ] || { echo "$1 is a folder."; return 0; }
+  fi
+  return 1
+}
+
+# What is said when the folder of the file cannot be gone into.
+unreachable_message() {
+  echo "$target cannot be saved: the folder $target_folder cannot be reached (something that is no folder is in its way, or it leads through more than 64 links)."
+}
+
+# What is to say when the folder of the file cannot be gone into, or lies in a repository, or
+# nothing. Looked at before anything is asked for, and again right before the file is saved: a
+# link of the way can have been turned elsewhere while the value was typed.
+repository_problem() {
+  local physical repository
+  physical="$(physical_folder "$target_folder")" || { unreachable_message; return 0; }
+  repository="$(find_repository "$physical")"
+  [ -z "$repository" ] || echo "$target is inside a repository ($repository), where a file can be committed. Pass --out-file with a path outside it."
+  return 0
+}
+
 # Whether the file can be saved is known before anything is asked for: nobody types a token that
-# cannot be kept.
-repository="$(find_repository "$target_folder")"
-[ -z "$repository" ] || fail $exit_not_saved "$target is inside a repository ($repository), where a file can be committed. Pass --out-file with a path outside it."
-if [ -e "$target" ] || [ -L "$target" ]; then
-  [ "$force" -eq 1 ] || fail $exit_not_saved "$target exists already. To replace it, add --force."
-  [ ! -d "$target" ] || fail $exit_not_saved "$target is a folder."
-fi
+# cannot be kept. The folder is looked at where it really leads.
+problem="$(repository_problem)"
+[ -z "$problem" ] || fail $exit_not_saved "$problem"
+problem="$(file_there_problem "$target")"
+[ -z "$problem" ] || fail $exit_not_saved "$problem"
 
 access_note='access: your user only'
 
@@ -284,7 +361,9 @@ if [ "$use_stdin" -eq 0 ] && [ ! -t 0 ]; then
   own_path="$0"
   case "$own_path" in /*) ;; *) own_path="$PWD/$own_path" ;; esac
   own_command="bash $(shell_quote "$own_path") $kind"
-  [ -z "$server" ] || own_command="$own_command --server $(shell_quote "$server")"
+  # The address as it was taken too, as ask-secret.ps1 names it: one command for one address,
+  # whatever slash ended the one that was given.
+  [ -z "$server" ] || own_command="$own_command --server $(shell_quote "$server_root")"
   # The file as it was resolved here, not as it was given: the command is run from a folder of the
   # user's own, and the agent waits for the file where this run resolved it.
   [ -z "$out_file" ] || own_command="$own_command --out-file $(shell_quote "$target")"
@@ -491,13 +570,34 @@ check_bot_token() {
   problem="Could not check the token: Telegram answered HTTP $status without the bot's username."
 }
 
+# A folder, or a link to one, that came to stand at the path in the instant since the look took
+# the file in, as a move or a link takes a file into any folder it names: what was taken in is
+# taken out again, and the run ends as the look would have ended it. (The file made for the save
+# and its name inside the folder are $temporary_file and $taken_in.)
+take_out_again() {
+  if [ "$taken_in" -ef "$temporary_file" ]; then
+    rm -f "$taken_in" || fail $exit_not_saved "$target cannot be saved: the file was taken into $taken_in. Remove it by hand."
+  fi
+  rm -f "$temporary_file"
+  problem="$(file_there_problem "$target")"
+  [ -n "$problem" ] || problem="$target cannot be saved: a folder came to stand at the path, and took the file in."
+  fail $exit_not_saved "$problem"
+}
+
 # The file takes its content in a new file of its folder, the user's alone from its first byte,
-# and is moved into place at the end: a link of the same name is replaced, never written through.
-# The access is read off the new file before the move, for it is the same file after it: what is
-# there is not replaced by a file that cannot be kept the user's alone. $1 = the content, without
-# the line feed at its end.
+# and takes its place at the end: a link of the same name is replaced, never written through.
+# The access is read off the new file before that, for it is the same file after it: what is
+# there is not replaced by a file that cannot be kept the user's alone. What is at the path is
+# looked at again right before: the look before the value was typed is minutes ago, and a second
+# run, open at the same time, may have saved first. The folder is looked at where it leads again
+# as well: a link of its way can have been turned elsewhere. $1 = the content, without the line
+# feed at its end.
 save_file() {
-  local mode
+  local mode problem taken_in moved
+  problem="$(repository_problem)"
+  if [ -n "$problem" ]; then
+    fail $exit_not_saved "$problem"
+  fi
   temporary_file="$(mktemp "$target_folder/.ask-secret.XXXXXX")" || fail $exit_not_saved "$target cannot be saved: no file could be made next to it."
   chmod 600 "$temporary_file" 2> /dev/null || { rm -f "$temporary_file"; fail $exit_not_saved "$target cannot be saved: its access could not be made the user's alone."; }
   printf '%s\n' "$1" > "$temporary_file" || { rm -f "$temporary_file"; fail $exit_not_saved "$target cannot be saved: $temporary_file could not be written."; }
@@ -507,7 +607,44 @@ save_file() {
     rm -f "$temporary_file"
     fail $exit_not_saved "$target cannot be saved: its access is not the user's alone (mode $mode). Choose a folder of a file system that keeps access rights."
   fi
-  mv -f "$temporary_file" "$target" || { rm -f "$temporary_file"; fail $exit_not_saved "$target cannot be saved: it could not be moved into place."; }
+  problem="$(file_there_problem "$target")"
+  if [ -n "$problem" ]; then
+    rm -f "$temporary_file"
+    fail $exit_not_saved "$problem"
+  fi
+  taken_in="$target/${temporary_file##*/}"
+  moved=0
+  if [ "$force" -eq 1 ]; then
+    mv -f "$temporary_file" "$target" || { rm -f "$temporary_file"; fail $exit_not_saved "$target cannot be saved: it could not be moved into place."; }
+    moved=1
+  elif ln "$temporary_file" "$target" 2> /dev/null; then
+    # Without --force nothing that is there is replaced: link makes the name in one step, or
+    # answers that it is taken, whatever came there since the look above. A folder, or a link to
+    # one, that came to stand at the path in that instant takes the link in: what was taken in
+    # is taken out again. Else the file has its name, and the one made for the save goes.
+    if [ "$target" -ef "$temporary_file" ]; then
+      rm -f "$temporary_file" || echo "A second name of the file is left next to it, and could not be removed: $temporary_file. Remove it by hand."
+    else
+      take_out_again
+    fi
+  else
+    problem="$(file_there_problem "$target")"
+    if [ -n "$problem" ]; then
+      rm -f "$temporary_file"
+      fail $exit_not_saved "$problem"
+    fi
+    # No link was made, and nothing is at the path: so it is where the file system keeps no hard
+    # links. The move takes the file to its place there, whatever made the link fail.
+    mv -f "$temporary_file" "$target" || { rm -f "$temporary_file"; fail $exit_not_saved "$target cannot be saved: it could not be moved into place."; }
+    moved=1
+  fi
+  # A folder, or a link to one, that came to stand at the path in the instant since the look takes
+  # a move in, as it takes any move: what was taken in comes out again, and the run ends as the
+  # look would have ended it.
+  if [ "$moved" -eq 1 ] && [ -d "$target" ]; then
+    mv -f "$taken_in" "$temporary_file" || fail $exit_not_saved "$target cannot be saved: the file was taken into $taken_in. Remove it by hand."
+    take_out_again
+  fi
   temporary_file=''
 }
 

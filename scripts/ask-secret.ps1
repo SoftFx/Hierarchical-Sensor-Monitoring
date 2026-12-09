@@ -18,7 +18,10 @@ Kinds:
 
 Files, unless -OutFile says otherwise: %USERPROFILE%\.hsm\hsm-auth.header and telegram-bot.json,
 with access for the user's account, SYSTEM and Administrators alone. A path inside a repository is
-refused, and so is a file that exists, unless -Force is given.
+refused, where a link of its way leads included, and so is a file that exists, unless -Force is
+given, and a path that ends in a backslash: it names a folder. What is at the path, and where
+its folder leads, is looked at again right before the file is saved: a second run that was open
+at the same time may have saved one first, and a link of the way may have been turned elsewhere.
 
 The value is typed into a terminal, hidden. The shell an agent runs commands in takes no typing:
 there the helper opens a window of its own for the user or, with -NoWindow or where no window can
@@ -270,10 +273,89 @@ function Test-IsThere([string] $Path) {
     return $null -ne (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
 }
 
+function Get-Parts([string] $Path) {
+    # The folders of a full path, its root left out.
+    return @($Path.Substring([IO.Path]::GetPathRoot($Path).Length) -split '[\\/]' | Where-Object { $_ })
+}
+
+function Get-FinalPath([string] $Path) {
+    # The path as the file system knows it: every link of its way followed, a junction or a
+    # symbolic link to a folder, as the file system follows them when a file is saved there. A
+    # link can take the file into another folder, where a repository can be (a folder of dot
+    # files kept by stow, for one), and a link whose target is not there yet leads there all the
+    # same. The folder need not be there: what is not there yet can be no link, and is appended
+    # as it is written. Nothing can be done where the way cannot be followed: something that is
+    # no folder is in it, or more than 64 links are. The message is that of ask-secret.sh.
+    $unreachable = "$target cannot be saved: the folder $Path cannot be reached (something that is no folder is in its way, or it leads through more than 64 links)."
+    $full = [IO.Path]::GetFullPath($Path)
+    $final = [IO.Path]::GetPathRoot($full)
+    $pending = New-Object Collections.Queue
+    foreach ($part in @(Get-Parts $full)) {
+        $pending.Enqueue($part)
+    }
+    $followed = 0
+    while ($pending.Count -gt 0) {
+        $next = Join-Path $final $pending.Dequeue()
+        $item = Get-Item -LiteralPath $next -Force -ErrorAction SilentlyContinue
+        if ($item -and -not $item.PSIsContainer) {
+            # Something that is no folder is in the way, and cannot be made one.
+            Stop-Script $notSaved $unreachable
+        }
+        $linkType = if ($item) { $item.LinkType } else { $null }
+        $linkTarget = if ($item) { [string](@($item.Target)[0]) } else { '' }
+        # Older systems write \??\ before the target of a junction. A mount point of a volume
+        # names the volume, and no path: it is gone through as the folder it stands for.
+        if ($linkTarget.StartsWith('\??\')) {
+            $linkTarget = $linkTarget.Substring(4)
+        }
+        if ($linkType -and $linkTarget -and $linkTarget -notmatch 'Volume\{') {
+            # The way of the link's own folder is walked the same: it can lead through links too.
+            # A way that never ends (a link that leads to itself) is cut off, for it leads nowhere.
+            $followed++
+            if ($followed -gt 64) {
+                Stop-Script $notSaved $unreachable
+            }
+            if (-not [IO.Path]::IsPathRooted($linkTarget)) {
+                # A symbolic link can name its target as the way from its own folder.
+                $linkTarget = Join-Path $final $linkTarget
+            }
+            $linkTarget = [IO.Path]::GetFullPath($linkTarget)
+            $rest = $pending
+            $pending = New-Object Collections.Queue
+            foreach ($part in @(Get-Parts $linkTarget)) {
+                $pending.Enqueue($part)
+            }
+            foreach ($part in $rest) {
+                $pending.Enqueue($part)
+            }
+            $final = [IO.Path]::GetPathRoot($linkTarget)
+        } else {
+            $final = $next
+        }
+    }
+    return $final
+}
+
+function Get-FileProblem([string] $Path) {
+    # Why the file that is at the path stops the run, or nothing: without -Force any file, a
+    # link to a folder included; with it a folder alone, a link to one included. Asked before
+    # anything is typed, and again right before the file is saved.
+    if (-not (Test-IsThere $Path)) {
+        return $null
+    }
+    if (-not $Force) {
+        return "$Path exists already. To replace it, add -Force."
+    }
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        return "$Path is a folder."
+    }
+    return $null
+}
+
 function Find-Repository([string] $Directory) {
     # The root of the repository the directory lies in, or nothing. A work tree and a submodule
     # keep a .git file, a clone a .git folder.
-    $directory = [IO.Path]::GetFullPath($Directory)
+    $directory = Get-FinalPath $Directory
     while ($directory) {
         foreach ($name in '.git', '.hg', '.svn') {
             if (Test-IsThere (Join-Path $directory $name)) {
@@ -285,6 +367,18 @@ function Find-Repository([string] $Directory) {
             break
         }
         $directory = $parent
+    }
+    return $null
+}
+
+function Get-RepositoryProblem([string] $Folder) {
+    # What is to say when the folder lies in a repository, or nothing. Looked at before anything
+    # is typed, and again right before the file is saved: a link of the way can have been turned
+    # elsewhere while the value was typed. A way that cannot be followed ends the run in
+    # Get-FinalPath.
+    $repository = Find-Repository $Folder
+    if ($null -ne $repository) {
+        return "$target is inside a repository ($repository), where a file can be committed. Pass -OutFile with a path outside it."
     }
     return $null
 }
@@ -348,14 +442,29 @@ function Save-PrivateFile([string] $Path, [string] $Content) {
     # deleted before the new one is there. Not [IO.File]::Replace: it gives the new file the
     # access rules of the old one, and without a file to keep that one in, one of its failures
     # leaves neither in place.
+    #
+    # What is at the path is looked at again right before anything is made: the look before the
+    # value was typed is minutes ago, and a second window, open at the same time, may have saved
+    # first. Without -Force the move of the file system alone makes the name, and answers when
+    # it is taken by then: what came in between is somebody's, as what was there before. The
+    # folder is looked at where it leads again as well: a link of its way can have been turned
+    # elsewhere.
     $folder = Split-Path -Parent $Path
     $aside = Join-Path $folder ('.' + (Split-Path -Leaf $Path) + '.' + [guid]::NewGuid().ToString('N') + '.old')
     $temporary = Join-Path $folder ('.' + (Split-Path -Leaf $Path) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
     $inPlace = $false
     try {
+        $problem = Get-FileProblem $Path
+        if ($null -ne $problem) {
+            Stop-Script $notSaved $problem
+        }
+        $problem = Get-RepositoryProblem $folder
+        if ($null -ne $problem) {
+            Stop-Script $notSaved $problem
+        }
         New-PrivateFile $temporary
         [IO.File]::WriteAllText($temporary, $Content, [Text.UTF8Encoding]::new($false))
-        if (Test-IsThere $Path) {
+        if ($Force -and (Test-IsThere $Path)) {
             [IO.File]::Move($Path, $aside)
             try {
                 [IO.File]::Move($temporary, $Path)
@@ -372,6 +481,10 @@ function Save-PrivateFile([string] $Path, [string] $Content) {
             throw 'The file did not stay private.'
         }
     } catch {
+        $problem = Get-FileProblem $Path
+        if ($null -ne $problem) {
+            Stop-Script $notSaved $problem
+        }
         Stop-Script $notSaved "$Path cannot be saved: $($_.Exception.GetBaseException().Message)"
     } finally {
         if (Test-IsThere $temporary) {
@@ -867,6 +980,11 @@ try {
     } else {
         Join-Path (Join-Path $HOME '.hsm') $defaultFiles[$Kind]
     }
+    if ($target.EndsWith('\')) {
+        # A path that ends in a backslash names a folder. In the command of the window, that
+        # backslash would end the quotes of the argument and take the ones after it.
+        Stop-Script $notSaved "$target names a folder, not a file: -OutFile takes the path of a file, without a backslash at the end."
+    }
     $targetFolder = Split-Path -Parent $target
 
     # What the helper says is written to the result file too, and its last line is printed by the
@@ -888,17 +1006,13 @@ try {
 
     # Whether the file can be saved is known before anything is asked for: nobody types a token
     # that cannot be kept.
-    $repository = Find-Repository $targetFolder
-    if ($null -ne $repository) {
-        Stop-Script $notSaved "$target is inside a repository ($repository), where a file can be committed. Pass -OutFile with a path outside it."
+    $problem = Get-RepositoryProblem $targetFolder
+    if ($null -ne $problem) {
+        Stop-Script $notSaved $problem
     }
-    if (Test-IsThere $target) {
-        if (-not $Force) {
-            Stop-Script $notSaved "$target exists already. To replace it, add -Force."
-        }
-        if (Test-Path -LiteralPath $target -PathType Container) {
-            Stop-Script $notSaved "$target is a folder."
-        }
+    $problem = Get-FileProblem $target
+    if ($null -ne $problem) {
+        Stop-Script $notSaved $problem
     }
 
     if ($DryRun) {
