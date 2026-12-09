@@ -1869,6 +1869,16 @@ namespace
         Check(!std::filesystem::exists(lock), "nothing is left at the name once the update has let go");
         const hsm::agent::UpdateLock again(lock);
         Check(again.state() == hsm::agent::UpdateLock::State::Taken, "let go of, it is taken again");
+
+        // A directory that is not there: NotTaken, with the error of the open — not HeldByAnother,
+        // which would be read as another --update running.
+        const std::wstring nowhere = (std::filesystem::temp_directory_path() /
+                                      ("hsm_agent_update_lock_absent_" + std::to_string(GetCurrentProcessId())) / "update.lock")
+                                         .wstring();
+        const hsm::agent::UpdateLock missing(nowhere);
+        Check(missing.state() == hsm::agent::UpdateLock::State::NotTaken, "a lock whose directory is not there is not taken");
+        CheckEq(missing.error(), DWORD(ERROR_PATH_NOT_FOUND), "and the error is the open's: the path is not found");
+        Check(!std::filesystem::exists(nowhere), "and nothing was created on the way");
     }
 
     // --- What stands between the server and the binary --update installs (#2026) -------------------

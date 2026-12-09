@@ -148,18 +148,21 @@ namespace hsm::agent
     /// The name of the file --update locks, in the agent's data directory (`ProgramDataAgentDir`).
     constexpr const wchar_t* kUpdateLockFile = L"update.lock";
 
-    /// One --update at a time on a machine, taken for the whole command. Two would stage under each
-    /// other's swap, stop the service under each other's health gate and move the same three files:
-    /// one of them would report a good version as failed and put the previous binary back.
+    /// One --update at a time on a machine, held from before the first change until the command
+    /// ends. Two would stage under each other's swap, stop the service under each other's health
+    /// gate and move the same three files: one of them would report a good version as failed and
+    /// put the previous binary back.
     ///
     /// The lock is a file of the data directory, whose access admits only SYSTEM and Administrators
     /// (#1279): whoever can hold it could have run an --update anyway. A name any user could make —
     /// a mutex in `Global\` needs no privilege to create — would let one unprivileged account hold
     /// it forever and refuse every update with a claim that another update runs. It is opened
     /// without sharing, so a second open while one is held is refused, and deleted as its handle
-    /// closes, so an update that died leaves nothing to be cleared. --check-update takes none: it
-    /// changes nothing, and is not serialized either — run during an --update, it is served by
-    /// whichever binary is in place as its process starts.
+    /// closes, so an update that died leaves nothing to be cleared. The read-only checks of the
+    /// command — the installed exe, elevation, the service, the config and the manifest — run
+    /// without it, and say what to do; what changes anything happens under it. --check-update takes
+    /// none: it changes nothing, and is not serialized either — run during an --update, it is
+    /// served by whichever binary is in place as its process starts.
     class UpdateLock
     {
     public:

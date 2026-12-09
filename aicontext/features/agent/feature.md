@@ -292,9 +292,11 @@ names another server, or another key, updates from that server what the service 
      installs nothing: the staged file is removed (`StageDownloaded`).
      The staged file is held open, without sharing, until the service is stopped (`StagedFile`): a
      service started again meanwhile cannot delete it as a leftover.
-     The whole command is one at a time on a machine: a lock file (`UpdateLock`,
-     `update.lock` of the data directory) is held open, without sharing, from before anything is
-     read to the end, and a second `--update` is refused with exit 1. It would stage its binary
+     Everything that changes anything is one at a time on a machine: the checks above and the
+     version fetch say what to do and change nothing, so they run with no lock held, and before
+     the download a lock file (`UpdateLock`, `update.lock` of the data directory) is taken and
+     held open, without sharing, to the end — a second `--update` is refused with exit 1 before
+     anything is changed. It would stage its binary
      under the first one's swap — the staged file is let go of there — and stop the service under
      its health gate, which reports a good version as failed and puts the previous one back. The
      lock is deleted as its handle closes, so an update that died leaves nothing to be cleared,
@@ -669,7 +671,9 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
 - Windows-only test of one `--update` at a time (#2033, the PR's eleventh review: nothing kept two
   apart between the stop and the swap): `agent_update_one_update_at_a_time`. A second `UpdateLock`
   taken while one lives is `HeldByAnother`; let go of, it is `Taken` again, and nothing is left at
-  the name — the file is deleted as its handle closes.
+  the name — the file is deleted as its handle closes. A lock whose directory is not there is
+  `NotTaken` with the open's error — not `HeldByAnother`, which would be read as another
+  `--update` running.
 - **CI build lane (W8):** `.github/workflows/agent-windows-build.yml` — windows-latest, vcpkg curl,
   configures + builds `src/agent` Release with warnings-as-errors, runs the agent's `ctest` (the whole
   suite, the Windows-only tests of this section included), and uploads

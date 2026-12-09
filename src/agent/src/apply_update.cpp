@@ -577,29 +577,33 @@ namespace hsm::agent
         // The file is opened without sharing, so a second open while one is held is refused, and
         // deleted as its handle closes, so an update that ended — or died — leaves nothing to be
         // cleared. DELETE is asked for explicitly: without it the handle would not delete the
-        // file on close.
+        // file on close. The handle is kept only when taken: `file_` is null or a handle to
+        // close, never INVALID_HANDLE_VALUE.
         SetLastError(ERROR_SUCCESS);
-        file_ = CreateFileW(lock_path.c_str(), DELETE | GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
-                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-        if (file_ != INVALID_HANDLE_VALUE)
+        const HANDLE file = CreateFileW(lock_path.c_str(), DELETE | GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
         {
-            state_ = State::Taken;
+            error_ = GetLastError();
+
+            // Refused for access. A file being deleted (the holder's handle carries
+            // FILE_FLAG_DELETE_ON_CLOSE) refuses to be opened, and only its holder puts it in that
+            // state; one held without sharing is refused as well. What a file the token cannot even
+            // see — a directory that keeps the token out — answers is not told apart from the rest:
+            // the lock is NotTaken, and the error says so. (--update has passed the checks of
+            // Prepare by here — the exe, elevation, the service — so an ordinary mistake has said
+            // what to do already, and what is left is the machine's own to explain.) Only an
+            // account the data directory admits can hold the file, and the only one that takes it
+            // is --update.
+            if ((error_ == ERROR_ACCESS_DENIED || error_ == ERROR_SHARING_VIOLATION) && IsFile(lock_path))
+            {
+                error_ = ERROR_SUCCESS;
+                state_ = State::HeldByAnother;
+            }
             return;
         }
-        error_ = GetLastError();
-
-        // Refused for access. A file being deleted (the holder's handle carries
-        // FILE_FLAG_DELETE_ON_CLOSE) refuses to be opened, and only its holder puts it in that
-        // state; one held without sharing is refused as well. What a file the token cannot even
-        // see — a directory that keeps the token out — answers is not told apart from the rest:
-        // the lock is NotTaken, and the error says so. (--update asks for elevation next, and
-        // says what to do.) Only an account the data directory admits can hold the file, and the
-        // only one that takes it is --update.
-        if ((error_ == ERROR_ACCESS_DENIED || error_ == ERROR_SHARING_VIOLATION) && IsFile(lock_path))
-        {
-            error_ = ERROR_SUCCESS;
-            state_ = State::HeldByAnother;
-        }
+        file_ = file;
+        state_ = State::Taken;
     }
 
     UpdateLock::~UpdateLock()
