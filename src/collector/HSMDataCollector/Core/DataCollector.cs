@@ -86,11 +86,14 @@ namespace HSMDataCollector.Core
 
 
         /// <inheritdoc/>
-        public bool ReportLogFolder(string folder)
+        public bool ReportLogFolder(string folder) => ReportLogFolder(folder, null);
+
+        /// <inheritdoc/>
+        public bool ReportLogFolder(string folder, IEnumerable<HSMSensorDataObjects.SensorRequests.LogKindDeclaration> kinds)
         {
             try
             {
-                return _dataProcessor.ReportLogFolder(folder, _options.Module);
+                return _dataProcessor.ReportLogFolder(folder, kinds, _options.Module);
             }
             catch (Exception ex)
             {

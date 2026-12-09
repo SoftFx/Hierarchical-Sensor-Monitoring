@@ -3,10 +3,10 @@
     <PackageId>HSMDataCollector.HSMDataCollector</PackageId>
     <TargetFrameworks>net8.0;net472</TargetFrameworks>
     <OutputType>Library</OutputType>
-    <AssemblyVersion>5.2.0</AssemblyVersion>
-    <AssemblyFileVersion>5.2.0</AssemblyFileVersion>
-    <ProductVersion>5.2.0</ProductVersion>
-    <Version>5.2.0-preview</Version>
+    <AssemblyVersion>5.3.0</AssemblyVersion>
+    <AssemblyFileVersion>5.3.0</AssemblyFileVersion>
+    <ProductVersion>5.3.0</ProductVersion>
+    <Version>5.3.0-preview</Version>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <Authors>HSM team</Authors>
     <Company>Soft-FX</Company>

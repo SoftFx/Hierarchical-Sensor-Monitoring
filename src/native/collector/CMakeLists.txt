@@ -12,7 +12,7 @@ endif()
 
 # VERSION tracks the C ABI semver (HSM_COLLECTOR_VERSION_* in include/hsm_collector/hsm_collector.h);
 # keep the two in sync. It feeds the find_package(hsm_collector x.y) version check (#1100).
-project(HsmCollectorNative VERSION 0.18.0 LANGUAGES CXX)
+project(HsmCollectorNative VERSION 0.19.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # Target topology (epic #1093 / issue #1095 §1 — "core lib / C ABI lib / C++
@@ -792,6 +792,10 @@ if(HSM_COLLECTOR_HTTP)
     )
     add_test(NAME native_http_log_folder_is_retried_after_5xx
         COMMAND hsm_collector_tests native_http_log_folder_is_retried_after_5xx
+    )
+    # The kinds a module declares (#2118 part 5b) ride in the folder's request, through a retry.
+    add_test(NAME native_http_log_folder_kinds_travel_with_the_folder_and_survive_a_retry
+        COMMAND hsm_collector_tests native_http_log_folder_kinds_travel_with_the_folder_and_survive_a_retry
     )
     add_test(NAME native_session_log_folder_report_is_a_commands_frame_of_its_own
         COMMAND hsm_collector_tests native_session_log_folder_report_is_a_commands_frame_of_its_own

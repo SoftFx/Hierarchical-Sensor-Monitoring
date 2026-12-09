@@ -115,6 +115,38 @@ namespace HSMServer.Core.Tests.SensorApi
             Assert.Equal([new LogDeclaredKind { Name = "event", Mask = "*.log" }], rows.Single(r => r.Host == "session-host").DeclaredKinds);
         }
 
+        // #2118 part 5b: the bytes both collectors send for ReportLogFolder(folder, kinds), as their golden tests pin them
+        // (managed WireFormatGoldenLockTests.Log_folder_report_with_kinds_matches_the_native_golden_bytes, native
+        // NativeWireLogFolderJsonMatchesNetByteLayout): the default encoder's \uXXXX escapes, a null start pattern and
+        // VRL, empty ones. The server reads them back to the texts the module declared and stores them with its row.
+        [Fact]
+        public async Task TheCollectorsWireOfDeclaredKinds_IsStoredAsDeclared_OverBothTransports()
+        {
+            await using var host = await SensorApiTestHost.StartAsync(_valuesCache, new CollectorSessionsConfig(), moduleFolders: _logs);
+            using var socket = await OpenSessionAsync(host);
+
+            const string kinds =
+                "[{\"Name\":\"event\",\"Mask\":\"Core\\\\*.log\",\"StartPattern\":\"^\\\\d{4}-\\\\d{2} \\u003Ca\\u0026b\\u003E\","
+                + "\"Vrl\":\".kind = \\u0022e\\u0022\\n.n = \\u0027x\\u0027 \\u002B \\u0022\\u00E9\\u0022\"},"
+                + "{\"Name\":\"counters\",\"Mask\":\"*.csv\",\"StartPattern\":null,\"Vrl\":\"\"}]";
+
+            var http = await PostAsync(host, "commands", $"[{Report("http-host", "Api", "/var/log/api", kinds: kinds)}]");
+            var ack = await SendAsync(socket, 1, "commands", $"[{Report(null, "Worker", "/var/log/worker", kinds: kinds)}]");
+
+            Assert.Equal(HttpStatusCode.OK, http.Status);
+            Assert.Equal("{}", http.Body);
+            Assert.Equal(200, (int)ack["status"]);
+
+            LogDeclaredKind[] expected =
+            [
+                new LogDeclaredKind { Name = "event", Mask = @"Core\*.log", StartPattern = @"^\d{4}-\d{2} <a&b>", Vrl = ".kind = \"e\"\n.n = 'x' + \"é\"" },
+                new LogDeclaredKind { Name = "counters", Mask = "*.csv" },
+            ];
+            var rows = _logs.GetProduct(TestProductsManager.ProductId).Value.Model.ModuleFolders;
+            Assert.Equal(expected, rows.Single(r => r.Host == "http-host").DeclaredKinds);
+            Assert.Equal(expected, rows.Single(r => r.Module == "Worker").DeclaredKinds);
+        }
+
         [Fact]
         public async Task WithoutTheProductLogs_TheReportIsACommandTheServerDoesNotTake()
         {

@@ -53,6 +53,32 @@ namespace hsm_wrapper
 
 		// The module's log folder (#2118): the native ReportLogFolder, which never throws.
 		bool ReportLogFolder(const std::string& folder) noexcept { return collector_.ReportLogFolder(folder); }
+
+		// With the kinds the module declares (2.3.0): the wrapper's empty start pattern or VRL is none.
+		bool ReportLogFolder(const std::string& folder, const std::vector<LogKind>& kinds) noexcept
+		{
+			try
+			{
+				std::vector<hsm::collector::LogKind> native;
+				native.reserve(kinds.size());
+				for (const auto& kind : kinds)
+				{
+					hsm::collector::LogKind declared;
+					declared.name = kind.name;
+					declared.mask = kind.mask;
+					if (!kind.start_pattern.empty())
+						declared.start_pattern = kind.start_pattern;
+					if (!kind.vrl.empty())
+						declared.vrl = kind.vrl;
+					native.push_back(std::move(declared));
+				}
+				return collector_.ReportLogFolder(folder, native);
+			}
+			catch (...)
+			{
+				return false;
+			}
+		}
 		void InitializeSystemMonitoring(bool is_cpu, bool is_free_ram, bool is_time_in_gc);
 		void InitializeDiskMonitoring(const std::string& target, bool is_free_space, bool is_free_space_prediction, bool is_active_time, bool is_queue_lenght, bool is_average_speed);
 		void InitializeAllDisksMonitoring(bool is_free_space, bool is_free_space_prediction, bool is_active_time, bool is_queue_lenght, bool is_average_speed);

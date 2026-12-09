@@ -122,6 +122,8 @@ extern "C" const char* hsm_collector_test_wire_registration_json(
     const char* path);
 extern "C" const char* hsm_sensor_test_wire_registration_json(hsm_sensor_t* sensor);
 extern "C" const char* hsm_collector_test_wire_log_folder_json(const char* computer_name, const char* module, const char* folder);
+extern "C" const char* hsm_collector_test_wire_log_folder_kinds_json(
+    const char* computer_name, const char* module, const char* folder, const hsm_log_kind_t* kinds, size_t kind_count);
 extern "C" const char* hsm_alert_test_wire_json(hsm_alert_t* alert);
 extern "C" const char* hsm_collector_test_default_sensor_wire_json(
     int32_t id,
@@ -3198,6 +3200,31 @@ namespace
                 Require(result == HSM_RESULT_OK, ("report_log_folder was refused: " + std::string(hsm_collector_last_error(state.collector.value))).c_str());
             else
                 Require(result != HSM_RESULT_OK, "report_log_folder was expected to be refused");
+            return;
+        }
+
+        // The folder with the kinds the module declares (#2118 part 5b): four text tokens per kind
+        // (name|mask|start_pattern|vrl), token:null a NULL pointer; none for a call that declares no kind.
+        if (action == "report_log_folder_with_kinds" || action == "expect_report_log_folder_with_kinds_refused")
+        {
+            Require(step.size() >= 2 && (step.size() - 2) % 4 == 0,
+                    (action + " requires folder and four args per kind (name|mask|start_pattern|vrl)").c_str());
+            std::vector<std::string> texts;
+            texts.reserve(step.size() - 1);
+            for (size_t i = 1; i < step.size(); ++i)
+                texts.push_back(ExpandTextToken(step[i]));
+            const auto pointer = [&](size_t i) { return step[i] == "token:null" ? nullptr : texts[i - 1].c_str(); };
+
+            std::vector<hsm_log_kind_t> kinds;
+            for (size_t i = 2; i < step.size(); i += 4)
+                kinds.push_back(hsm_log_kind_t{ pointer(i), pointer(i + 1), pointer(i + 2), pointer(i + 3) });
+
+            const auto result = hsm_collector_report_log_folder_with_kinds(state.collector.value, pointer(1), kinds.data(), kinds.size());
+            if (action == "report_log_folder_with_kinds")
+                Require(result == HSM_RESULT_OK,
+                        ("report_log_folder_with_kinds was refused: " + std::string(hsm_collector_last_error(state.collector.value))).c_str());
+            else
+                Require(result != HSM_RESULT_OK, "report_log_folder_with_kinds was expected to be refused");
             return;
         }
 
@@ -11148,6 +11175,50 @@ namespace
                 "the 503 is logged with the retry");
     }
 
+    // The kinds a module declares (#2118 part 5b) ride in the folder's request: posted with it, kept
+    // through a 5xx retry, and a later call without kinds posts the folder alone (the last call wins).
+    void NativeHttpLogFolderKindsTravelWithTheFolderAndSurviveARetry()
+    {
+        hsm::test::HttpRecordingServer server;
+        server.AnswerBodyContaining("\"Type\":1", 503, 1);
+        CollectorHandle collector = CreateCollector(LogFolderOptions(server.Port()));
+        hsm_collector_test_install_http_sender(collector.value);
+        const hsm_log_kind_t kinds[] = {
+            { "event", "*.log", nullptr, nullptr },
+            { "counters", "Core\\*.csv", "^\\d", "" },
+        };
+        Require(hsm_collector_report_log_folder_with_kinds(collector.value, "/var/log/api", kinds, 2) == HSM_RESULT_OK, "report with kinds");
+
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
+        Require(WaitUntilFor([&] { return LogFolderPosts(server) >= 2; }, 10000), "a 503, then the folder and kinds land");
+        const std::string expected =
+            "[{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\","
+            "\"Kinds\":[{\"Name\":\"event\",\"Mask\":\"*.log\",\"StartPattern\":null,\"Vrl\":null},"
+            "{\"Name\":\"counters\",\"Mask\":\"Core\\\\*.csv\",\"StartPattern\":\"^\\\\d\",\"Vrl\":\"\"}],"
+            "\"Key\":null,\"Path\":\"host-a/Api\"}]";
+        std::vector<std::string> bodies;
+        for (const auto& request : server.Requests())
+            if (request.path == "/api/sensors/commands" && request.body.find("\"Type\":1") != std::string::npos)
+                bodies.push_back(request.body);
+        Require(bodies.size() == 2 && bodies[0] == expected && bodies[1] == expected,
+                ("the retry posts the same folder and kinds: " + (bodies.empty() ? std::string() : bodies.back())).c_str());
+
+        Require(hsm_collector_report_log_folder_with_kinds(collector.value, "/var/log/api", nullptr, 0) == HSM_RESULT_OK, "no kinds");
+        Require(WaitUntilFor([&] { return LogFolderPosts(server) >= 3; }, 10000), "the call without kinds is posted");
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
+        const auto requests = server.Requests();
+        std::string last;
+        for (const auto& request : requests)
+            if (request.path == "/api/sensors/commands" && request.body.find("\"Type\":1") != std::string::npos)
+                last = request.body;
+        Require(last == "[{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\",\"Key\":null,\"Path\":\"host-a/Api\"}]",
+                ("a call without kinds takes them back: " + last).c_str());
+
+        // A NULL array with a count is refused and keeps what was reported.
+        Require(hsm_collector_report_log_folder_with_kinds(collector.value, "/var/log/x", nullptr, 1) == HSM_RESULT_INVALID_ARGUMENT, "NULL kinds");
+        Require(hsm_collector_report_log_folder_with_kinds(nullptr, "/var/log/x", kinds, 2) == HSM_RESULT_INVALID_ARGUMENT, "NULL collector");
+    }
+
     // On a collector session the report is a `commands` frame of its own; a 503 ack is retried and a
     // 400 ack is final.
     void NativeSessionLogFolderReportIsACommandsFrameOfItsOwn()
@@ -11612,6 +11683,30 @@ namespace
                "\"Folder\":\"C:\\\\Logs\\\\it\\u0027s \\u003Ca\\u0026b\\u003E \\u0022q\\u0022 \\u00E9\","
                "\"Key\":null,\"Path\":\"h\\u00E9/A\\u002BB\"}",
                "the default encoder's escapes");
+
+        // Declared kinds (#2118 part 5b): "Kinds" after the folder, LogKindDeclaration's members in order,
+        // a NULL start pattern or VRL as null, "" as "", the default encoder's escapes inside. The managed
+        // Log_folder_report_with_kinds_matches_the_native_golden_bytes pins the same bytes.
+        const auto wire_kinds = [](const char* computer, const std::vector<hsm_log_kind_t>& kinds) {
+            return std::string(hsm_collector_test_wire_log_folder_kinds_json(computer, "Api", "/var/log/api", kinds.data(), kinds.size()));
+        };
+        expect(wire_kinds("host-a", { hsm_log_kind_t{ "event", "*.log", nullptr, nullptr } }),
+               "{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\","
+               "\"Kinds\":[{\"Name\":\"event\",\"Mask\":\"*.log\",\"StartPattern\":null,\"Vrl\":null}],"
+               "\"Key\":null,\"Path\":\"host-a/Api\"}",
+               "one kind without parsing");
+        expect(wire_kinds(nullptr,
+                          { hsm_log_kind_t{ "event", "Core\\*.log", "^\\d{4}-\\d{2} <a&b>", ".kind = \"e\"\n.n = 'x' + \"\xC3\xA9\"" },
+                            hsm_log_kind_t{ "counters", "*.csv", "", "" } }),
+               "{\"Type\":1,\"ComputerName\":null,\"Module\":\"Api\",\"Folder\":\"/var/log/api\","
+               "\"Kinds\":[{\"Name\":\"event\",\"Mask\":\"Core\\\\*.log\",\"StartPattern\":\"^\\\\d{4}-\\\\d{2} \\u003Ca\\u0026b\\u003E\","
+               "\"Vrl\":\".kind = \\u0022e\\u0022\\n.n = \\u0027x\\u0027 \\u002B \\u0022\\u00E9\\u0022\"},"
+               "{\"Name\":\"counters\",\"Mask\":\"*.csv\",\"StartPattern\":\"\",\"Vrl\":\"\"}],"
+               "\"Key\":null,\"Path\":\"Api\"}",
+               "two kinds in order, with parsing, empty texts and escapes");
+        expect(wire_kinds("host-a", {}),
+               "{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\",\"Key\":null,\"Path\":\"host-a/Api\"}",
+               "no kinds: no member");
     }
 
     // The recorded log folder reports stay bounded (#2118 part 4): every report and every Start is
@@ -13100,6 +13195,8 @@ namespace
             { "native_http_log_folder_report_goes_alone_after_registrations", [](const std::string&) { NativeHttpLogFolderReportGoesAloneAfterRegistrations(); } },
             { "native_http_log_folder_refusal_is_final_and_logged", [](const std::string&) { NativeHttpLogFolderRefusalIsFinalAndLogged(); } },
             { "native_http_log_folder_is_retried_after_5xx", [](const std::string&) { NativeHttpLogFolderIsRetriedAfter5xx(); } },
+            { "native_http_log_folder_kinds_travel_with_the_folder_and_survive_a_retry",
+              [](const std::string&) { NativeHttpLogFolderKindsTravelWithTheFolderAndSurviveARetry(); } },
             { "native_session_log_folder_report_is_a_commands_frame_of_its_own",
               [](const std::string&) { NativeSessionLogFolderReportIsACommandsFrameOfItsOwn(); } },
 #endif
