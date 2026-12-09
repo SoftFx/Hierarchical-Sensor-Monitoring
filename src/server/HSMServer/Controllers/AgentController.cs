@@ -256,19 +256,26 @@ namespace HSMServer.Controllers
         /// product's logs are not in use); 503: refused now (a needed row or login cannot be read; the agent keeps the
         /// configuration it has). Never cached. <c>?platform=windows|linux</c> picks the platform's configuration
         /// (#2040, part W2); missing means linux, anything else is a 400. <c>knownSources</c> (#2102) is in the answer only
-        /// for an agent whose <c>X-Agent-Version</c> parses it (Linux 0.18.3+, Windows 0.9.3+).
+        /// for an agent whose <c>X-Agent-Version</c> parses it (Linux 0.18.3+, Windows 0.9.3+). <c>?as=additional</c>
+        /// (#2118 part 6b) asks for the configuration of the key's product as an agent of another product runs it beside
+        /// its own in one Vector: every component id, file name and secret key tagged with the product
+        /// (<see cref="HostNaming"/>); missing or <c>own</c> means the agent's own answer, anything else is a 400.
         /// </summary>
         [HttpGet("log-configuration")]
         [AllowAnonymous]
         [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)] // carries the store's write logins
-        public IActionResult GetLogConfiguration([FromServices] HostLogConfigurationService logs, [FromQuery(Name = HostPlatforms.QueryParameter)] string platform = null)
+        public IActionResult GetLogConfiguration([FromServices] HostLogConfigurationService logs, [FromQuery(Name = HostPlatforms.QueryParameter)] string platform = null,
+            [FromQuery(Name = HostConfigurationVariants.QueryParameter)] string variant = null)
         {
             if (!HostPlatforms.TryParse(platform, out var hostPlatform))
                 return BadRequest("The platform is linux or windows.");
 
+            if (!HostConfigurationVariants.TryParse(variant, out var hostVariant))
+                return BadRequest("The answer asked for ('as') is own or additional.");
+
             // knownSources (#2102) only to an agent that parses it: an older one refuses a field it does not know.
             var answer = logs.Serve(Request.Headers["Key"].ToString(), HttpContext.Connection.RemoteIpAddress?.ToString(), hostPlatform,
-                Request.Headers[HSMServer.SensorApi.AgentDirectives.AgentVersionHeader].ToString());
+                Request.Headers[HSMServer.SensorApi.AgentDirectives.AgentVersionHeader].ToString(), hostVariant);
 
             return answer.Status switch
             {

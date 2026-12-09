@@ -111,12 +111,15 @@ namespace HSMServer.Core.ProductLogs.Host
         /// <summary>
         /// The product's host configuration. <paramref name="versionKey"/>: the server's key for the version, which covers
         /// the write logins as a keyed hash (HMAC-SHA256), so the version an agent posts to its sensors (seen by the
-        /// product's viewers) says nothing about a password.
+        /// product's viewers) says nothing about a password. <paramref name="naming"/> (#2118 part 6b): the names of the
+        /// answer, <see cref="HostNaming.Own"/> when null; an additional product's answer has every name tagged with the
+        /// product, so it loads into one Vector beside the agent's own.
         /// </summary>
         public static HostComposition Compose(HostLogInput input, LogStoreOptions store, ILogStoreSecrets secrets, byte[] versionKey,
-            HostPlatform platform = HostPlatform.Linux)
+            HostPlatform platform = HostPlatform.Linux, HostNaming naming = null)
         {
             ArgumentNullException.ThrowIfNull(input);
+            naming ??= HostNaming.Own;
             ArgumentNullException.ThrowIfNull(store);
             ArgumentNullException.ThrowIfNull(secrets);
 
@@ -149,7 +152,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (target is null)
                     return HostComposition.Refuse($"The storage class '{storageClass}' is not written in the tenant {input.Tenant} of the product's folder.");
 
-                if (TargetProblem(target, secrets, secretValues) is { } problem)
+                if (TargetProblem(target, secrets, secretValues, naming) is { } problem)
                     return HostComposition.Refuse(problem);
 
                 if ((target.Retention ?? store.RetentionOf(storageClass)) is not { } classRetention)
@@ -171,10 +174,10 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (!source.Enabled)
                     continue;
 
-                var key = KeyOf(source.Id, keys);
-                var componentId = $"src-{key}";
-                var stampId = $"stamp-{key}";
-                var fileName = $"source-{key}.json";
+                var key = KeyOf(source.Id, keys, naming.MaxPlainKey);
+                var componentId = naming.Id($"src-{key}");
+                var stampId = naming.Id($"stamp-{key}");
+                var fileName = naming.File($"source-{key}.json");
 
                 var (spec, skipped) = platform == HostPlatform.Windows
                     ? WindowsSourceFile(input, type, source, componentId, stampId, classes, retention, defaultClass)
@@ -183,7 +186,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 var output = stampId;
 
                 if (skipped is null && effective.ModuleFolder is { } module)
-                    (output, skipped) = AddModuleFolder(input, module, spec, key, componentId, stampId);
+                    (output, skipped) = AddModuleFolder(input, module, spec, naming.Id($"p-{key}-"), componentId, stampId);
 
                 skipped ??= HostConfigurationSchema.CheckSpec(spec, platform);
 
@@ -204,16 +207,16 @@ namespace HSMServer.Core.ProductLogs.Host
             var known = new SortedSet<string>(entries.Where(e => !e.Included).Select(e => e.ComponentId), StringComparer.Ordinal);
 
             foreach (var effective in input.Sources.Where(e => !e.Source.Enabled))
-                known.Add($"src-{KeyOf(effective.Source.Id, keys)}");
+                known.Add(naming.Id($"src-{KeyOf(effective.Source.Id, keys, naming.MaxPlainKey)}"));
 
             foreach (var id in input.SwitchedOffSourceIds ?? [])
-                known.Add($"src-{KeyOf(id, keys)}");
+                known.Add(naming.Id($"src-{KeyOf(id, keys, naming.MaxPlainKey)}"));
 
             JsonObject pipeline;
 
             try
             {
-                pipeline = Pipeline(input, stamps, classes, targets, retention, defaultClass);
+                pipeline = Pipeline(input, stamps, classes, targets, retention, defaultClass, naming);
             }
             catch (ArgumentException ex)
             {
@@ -221,11 +224,13 @@ namespace HSMServer.Core.ProductLogs.Host
                 return HostComposition.Refuse($"The rules cannot be generated: {ex.Message}", entries);
             }
 
-            if (HostConfigurationSchema.CheckSpec(pipeline, platform) is { } pipelineProblem)
-                return HostComposition.Refuse($"The generated {PipelineFile} would be refused by the agent: {pipelineProblem}", entries);
+            var pipelineFile = naming.File(PipelineFile);
 
-            files.Insert(0, new HostConfigurationFile(PipelineFile, Hash(pipeline.ToJsonString()), pipeline));
-            files.Sort((a, b) => a.Name == PipelineFile ? -1 : b.Name == PipelineFile ? 1 : string.CompareOrdinal(a.Name, b.Name));
+            if (HostConfigurationSchema.CheckSpec(pipeline, platform) is { } pipelineProblem)
+                return HostComposition.Refuse($"The generated {pipelineFile} would be refused by the agent: {pipelineProblem}", entries);
+
+            files.Insert(0, new HostConfigurationFile(pipelineFile, Hash(pipeline.ToJsonString()), pipeline));
+            files.Sort((a, b) => a.Name == pipelineFile ? -1 : b.Name == pipelineFile ? 1 : string.CompareOrdinal(a.Name, b.Name));
 
             // Two versions, one per body (#2102): an older agent's, of the files and secrets as before, and the one with
             // knownSources, which also covers the known sources (a change of them alone is applied, and removes the read
@@ -251,7 +256,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
 
         // The write address, login and stream fields of one class in the product's tenant; null when usable.
-        private static string TargetProblem(LogStoreTarget target, ILogStoreSecrets secrets, IDictionary<string, string> secretValues)
+        private static string TargetProblem(LogStoreTarget target, ILogStoreSecrets secrets, IDictionary<string, string> secretValues, HostNaming naming)
         {
             var what = $"The storage class '{target.ClassName}' in the tenant {target.Tenant}";
 
@@ -280,8 +285,8 @@ namespace HSMServer.Core.ProductLogs.Host
             if (target.StreamFields.Count == 0 || target.StreamFields.Any(f => !StreamFieldRegex().IsMatch(f)))
                 return $"{what}: the stream fields must be 1 to 64 letters, digits, '_', '.' or '-'.";
 
-            secretValues[SecretUserKey(target.ClassName)] = target.Write.User;
-            secretValues[SecretPasswordKey(target.ClassName)] = password;
+            secretValues[naming.SecretKey(SecretUserKey(target.ClassName))] = target.Write.User;
+            secretValues[naming.SecretKey(SecretPasswordKey(target.ClassName))] = password;
 
             return null;
         }
@@ -431,7 +436,7 @@ namespace HSMServer.Core.ProductLogs.Host
         // (host_config::for_host); an agent before 0.18.9 (Linux) or 0.9.9 (Windows) refuses the field, with this file only.
         // A kind the module declared (part 5c) is composed the same way, its parsing being the declaration's start pattern
         // and VRL.
-        private static (string Output, string Skipped) AddModuleFolder(HostLogInput input, ModuleFolderSource module, JsonObject spec, string key,
+        private static (string Output, string Skipped) AddModuleFolder(HostLogInput input, ModuleFolderSource module, JsonObject spec, string parsingPrefix,
             string componentId, string stampId)
         {
             spec["sources"]![componentId]!["logFilesOnly"] = true;
@@ -451,7 +456,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
             try
             {
-                chain = LogVrlGenerator.ModuleParsing(input.Rules, stampId, $"p-{key}-", input.ProductName, input.ProductType, module.Module, module.Kind, vrl);
+                chain = LogVrlGenerator.ModuleParsing(input.Rules, stampId, parsingPrefix, input.ProductName, input.ProductType, module.Module, module.Kind, vrl);
             }
             catch (ArgumentException ex)
             {
@@ -574,7 +579,7 @@ namespace HSMServer.Core.ProductLogs.Host
         // agent's helper follows every input statically, so a shared stage would make every file source reach a disk
         // buffer, and the helper would never delete its files.
         private static JsonObject Pipeline(HostLogInput input, IReadOnlyList<(string Id, bool Containers)> stamps, IReadOnlyList<string> classes,
-            IReadOnlyDictionary<string, LogStoreTarget> targets, IReadOnlyDictionary<string, TimeSpan> retention, string defaultClass)
+            IReadOnlyDictionary<string, LogStoreTarget> targets, IReadOnlyDictionary<string, TimeSpan> retention, string defaultClass, HostNaming naming)
         {
             var transforms = new JsonObject();
             var sinks = new JsonObject();
@@ -587,7 +592,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (inputs.Count == 0)
                     continue;
 
-                var options = new LogVrlOptions { IdPrefix = containers ? ContainersIdPrefix : IdPrefix, DefaultClass = defaultClass };
+                var options = new LogVrlOptions { IdPrefix = naming.Id(containers ? ContainersIdPrefix : IdPrefix), DefaultClass = defaultClass };
 
                 var masking = LogVrlGenerator.Masking(input.Rules, inputs, options);
                 var parsing = LogVrlGenerator.Parsing(input.Rules, masking.Outputs, options);
@@ -612,8 +617,8 @@ namespace HSMServer.Core.ProductLogs.Host
                     transforms[component.Id] = spec;
                 }
 
-                var guardId = GuardIdOf(containers);
-                var routerId = RouterIdOf(containers);
+                var guardId = naming.Id(GuardIdOf(containers));
+                var routerId = naming.Id(RouterIdOf(containers));
 
                 transforms[guardId] = new JsonObject
                 {
@@ -627,7 +632,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 foreach (var storageClass in classes)
                 {
                     outputs[storageClass] = LogVrlGenerator.ClassCondition(storageClass);
-                    sinks[SinkId(storageClass, containers)] = Sink(targets[storageClass], $"{routerId}.{storageClass}", containers);
+                    sinks[naming.Id(SinkId(storageClass, containers))] = Sink(targets[storageClass], $"{routerId}.{storageClass}", containers, naming);
                 }
 
                 transforms[routerId] = new JsonObject
@@ -678,7 +683,7 @@ namespace HSMServer.Core.ProductLogs.Host
             return spec;
         }
 
-        private static JsonObject Sink(LogStoreTarget target, string input, bool containers)
+        private static JsonObject Sink(LogStoreTarget target, string input, bool containers, HostNaming naming)
         {
             var address = target.WriteUri.GetLeftPart(UriPartial.Path).TrimEnd('/');
 
@@ -690,8 +695,8 @@ namespace HSMServer.Core.ProductLogs.Host
                 ["auth"] = new JsonObject
                 {
                     ["strategy"] = "basic",
-                    ["user"] = HostConfigurationSchema.SecretReference(SecretUserKey(target.ClassName)),
-                    ["password"] = HostConfigurationSchema.SecretReference(SecretPasswordKey(target.ClassName)),
+                    ["user"] = HostConfigurationSchema.SecretReference(naming.SecretKey(SecretUserKey(target.ClassName))),
+                    ["password"] = HostConfigurationSchema.SecretReference(naming.SecretKey(SecretPasswordKey(target.ClassName))),
                 },
                 ["headers"] = new JsonObject
                 {
@@ -814,8 +819,9 @@ namespace HSMServer.Core.ProductLogs.Host
         // === Helpers ===
 
         // A key for the component and file names of a source: its id in the alphabet of component ids, with a short hash
-        // of the id when the id had to change, so two sources never share a key.
-        internal static string KeyOf(string sourceId, ISet<string> taken)
+        // of the id when the id had to change, so two sources never share a key. Its plain part is at most maxPlain
+        // characters (HostNaming.MaxPlainKey: shorter in an additional product's answer, whose names carry its tag).
+        internal static string KeyOf(string sourceId, ISet<string> taken, int maxPlain = HostNaming.OwnMaxPlainKey)
         {
             if (sourceId == LogSource.ConventionRootId && taken.Add("root"))
                 return "root";
@@ -825,8 +831,8 @@ namespace HSMServer.Core.ProductLogs.Host
 
             var plain = new string([.. sourceId.ToLowerInvariant().Select(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' ? c : '-')]).Trim('-', '_');
 
-            if (plain.Length > 40)
-                plain = plain[..40].Trim('-', '_');
+            if (plain.Length > maxPlain)
+                plain = plain[..maxPlain].Trim('-', '_');
 
             if (plain == sourceId && plain.Length > 0 && taken.Add(plain))
                 return plain;

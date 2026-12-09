@@ -14,6 +14,7 @@ using HSMServer.Authentication;
 using HSMServer.Controllers;
 using HSMServer.Core.Cache;
 using HSMServer.Middleware;
+using HSMServer.Model.ManagementApi.ProductLogs;
 using HSMServer.Middleware.Telemetry;
 using HSMServer.SensorApi;
 using HSMServer.ServerConfiguration;
@@ -871,6 +872,85 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === ?as=additional: another product's agent runs the configuration beside its own (#2118 part 6b) ===
+
+        [Fact]
+        public async Task TheAdditionalAnswer_IsCachedApartFromTheOwnOne_AndItsDeliveryIsRecordedAsAdditional()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+            var tag = HostNaming.TagOf(a.Id);
+
+            var own = Composed(hosts, a);
+            var additional = Composed(hosts, a, variant: HostConfigurationVariant.Additional);
+
+            Assert.All(own.Files, f => Assert.False(f.Name.StartsWith(tag, StringComparison.Ordinal), f.Name));
+            Assert.All(additional.Files, f => Assert.StartsWith($"{tag}-", f.Name));
+            Assert.NotEqual(own.Version, additional.Version);
+
+            // Each answer from its own slot of the cache, in either order.
+            Assert.Same(own, Composed(hosts, a));
+            Assert.Same(additional, Composed(hosts, a, variant: HostConfigurationVariant.Additional));
+
+            // The directive names the own answer's version only.
+            Assert.Equal(own.Version, hosts.DirectiveFor(key, HostPlatform.Linux));
+
+            var served = hosts.Serve(key.Id.ToString(), "10.0.0.7", HostPlatform.Linux, null, HostConfigurationVariant.Additional);
+            Assert.Equal(HostConfigurationAnswerStatus.Ok, served.Status);
+            Assert.Same(additional, served.Configuration);
+            Assert.Same(own, hosts.Serve(key.Id.ToString(), "10.0.0.1", HostPlatform.Linux).Configuration);
+
+            // One delivery per answer: the key fetched its own product's configuration on one host and ran it as an
+            // additional product on another.
+            var deliveries = hosts.GetStates(a.Id).Deliveries;
+            Assert.Equal(new[] { (HostConfigurationVariant.Own, own.Version, "10.0.0.1"), (HostConfigurationVariant.Additional, additional.Version, "10.0.0.7") },
+                deliveries.Select(d => (d.Variant, d.Version, d.From)));
+            Assert.Equal(new[] { "own", "additional" }, ProductLogsDtoMapper.ToDto(hosts.GetStates(a.Id)).Deliveries.Select(d => d.As));
+
+            // A source change composes both again.
+            var source = new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Path = "/var/log/gateway", Include = ["*.log"], Module = "api", LogKind = "main" };
+            Assert.True(logs.SetProductSources(a.Id, [source], null, Admin).Success);
+
+            Assert.Contains(Composed(hosts, a).Files, f => f.Name == "source-srv.json");
+            Assert.Contains(Composed(hosts, a, variant: HostConfigurationVariant.Additional).Files, f => f.Name == $"{tag}-source-srv.json");
+
+            // A deleted key's deliveries go for both answers.
+            Assert.NotNull(_valuesCache.RemoveAccessKey(key.Id));
+            Assert.Empty(hosts.GetStates(a.Id).Deliveries);
+        }
+
+        [Theory]
+        [InlineData(null, HostConfigurationVariant.Own)]
+        [InlineData("own", HostConfigurationVariant.Own)]
+        [InlineData("additional", HostConfigurationVariant.Additional)]
+        public async Task TheEndpoint_AnswersTheAnswerAskedFor(string variant, HostConfigurationVariant expected)
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            var result = AgentController(key, "0.18.13").GetLogConfiguration(hosts, "linux", variant);
+
+            var content = Assert.IsType<Microsoft.AspNetCore.Mvc.ContentResult>(result);
+            Assert.Equal(Composed(hosts, a, variant: expected).ToJson(knownSources: true), content.Content);
+            Assert.Equal(expected, Assert.Single(hosts.GetStates(a.Id).Deliveries).Variant);
+        }
+
+        [Fact]
+        public async Task TheEndpoint_RefusesAnAnswerItDoesNotKnow()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+
+            var result = AgentController(key).GetLogConfiguration(hosts, "linux", "extra");
+
+            Assert.Equal(400, Assert.IsAssignableFrom<Microsoft.AspNetCore.Mvc.ObjectResult>(result).StatusCode);
+            Assert.Empty(hosts.GetStates(a.Id).Deliveries);
+        }
+
+
         // === What the agents report ===
 
         [Fact]
@@ -945,9 +1025,10 @@ namespace HSMServer.Core.Tests.ProductLogs
             };
         }
 
-        private static HostConfiguration Composed(HostLogConfigurationService hosts, ProductModel product, HostPlatform platform = HostPlatform.Linux)
+        private static HostConfiguration Composed(HostLogConfigurationService hosts, ProductModel product, HostPlatform platform = HostPlatform.Linux,
+            HostConfigurationVariant variant = HostConfigurationVariant.Own)
         {
-            var composition = hosts.Get(product.Id, platform);
+            var composition = hosts.Get(product.Id, platform, variant);
 
             Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
 

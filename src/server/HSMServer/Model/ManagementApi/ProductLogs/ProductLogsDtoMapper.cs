@@ -446,6 +446,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 {
                     KeyName = d.KeyName,
                     Platform = d.Platform.Name(),
+                    As = d.Variant.Name(),
                     Version = d.Version,
                     At = d.At,
                     From = d.From,

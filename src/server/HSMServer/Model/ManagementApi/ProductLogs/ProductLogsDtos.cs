@@ -708,6 +708,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // The platform whose configuration the key fetched.
         public string Platform { get; init; }
 
+        // own, or additional: fetched by an agent of another product to run beside its own (#2118 part 6b).
+        public string As { get; init; }
+
         public string Version { get; init; }
 
         public DateTime At { get; init; }

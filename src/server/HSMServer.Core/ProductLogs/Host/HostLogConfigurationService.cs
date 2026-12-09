@@ -57,9 +57,11 @@ namespace HSMServer.Core.ProductLogs.Host
 
     /// <summary>
     /// The last time a key fetched the host configuration of a platform (the version sent). One key may serve a Linux and
-    /// a Windows agent, so a delivery is kept per key and platform. In memory: gone after a restart.
+    /// a Windows agent, and be the own key of one host and another product's key on a second (#2118 part 6b), so a
+    /// delivery is kept per key, platform and <see cref="Variant"/>. In memory: gone after a restart.
     /// </summary>
-    public sealed record HostConfigurationDelivery(Guid KeyId, string KeyName, Guid ProductId, HostPlatform Platform, string Version, DateTime At, string From);
+    public sealed record HostConfigurationDelivery(Guid KeyId, string KeyName, Guid ProductId, HostPlatform Platform, string Version, DateTime At, string From,
+        HostConfigurationVariant Variant = HostConfigurationVariant.Own);
 
 
     /// <summary>
@@ -117,6 +119,11 @@ namespace HSMServer.Core.ProductLogs.Host
     ///
     /// Each platform has its own composition (<see cref="HostPlatform"/>, #2040 part W2): the cache, the directive's version
     /// and the deliveries are kept per product and platform.
+    ///
+    /// An agent that runs other products of its host beside its own (#2118 part 6b) fetches each one's configuration with
+    /// that product's key and <c>?as=additional</c>: the same composition with every name tagged with the product
+    /// (<see cref="HostNaming"/>), so the products' files load into one Vector. The cache and the deliveries are kept per
+    /// <see cref="HostConfigurationVariant"/> too; the directive names the own answer's version only.
     /// </summary>
     public sealed class HostLogConfigurationService : IDisposable
     {
@@ -144,13 +151,13 @@ namespace HSMServer.Core.ProductLogs.Host
         private readonly TimeProvider _time;
         private readonly byte[] _versionKey;
 
-        private readonly ConcurrentDictionary<(Guid Product, HostPlatform Platform), (HostComposition Composition, long At)> _compositions = new();
-        private readonly ConcurrentDictionary<(Guid Product, HostPlatform Platform), object> _composing = new();
-        private readonly ConcurrentDictionary<(Guid Key, HostPlatform Platform), HostConfigurationDelivery> _deliveries = new();
+        private readonly ConcurrentDictionary<Slot, (HostComposition Composition, long At)> _compositions = new();
+        private readonly ConcurrentDictionary<Slot, object> _composing = new();
+        private readonly ConcurrentDictionary<(Guid Key, HostPlatform Platform, HostConfigurationVariant Variant), HostConfigurationDelivery> _deliveries = new();
 
-        // The reason of each product's refusal per platform as last logged: a refusal is logged when it starts and when its
-        // reason changes, not on every recomposition. Written under the product and platform's _composing lock.
-        private readonly ConcurrentDictionary<(Guid Product, HostPlatform Platform), string> _refusals = new();
+        // The reason of each product's refusal per platform and variant as last logged: a refusal is logged when it starts
+        // and when its reason changes, not on every recomposition. Written under the slot's _composing lock.
+        private readonly ConcurrentDictionary<Slot, string> _refusals = new();
 
         // Bumped by every invalidation, under _invalidation: a composition that started before one is not cached.
         private readonly object _invalidation = new();
@@ -205,13 +212,14 @@ namespace HSMServer.Core.ProductLogs.Host
 
 
         /// <summary>
-        /// The product's host configuration for the platform now (from the short-lived cache). Composed once at a time per
-        /// product and platform; a failure is a refusal (<see cref="CompositionFailed"/>), cached like any answer, so a data
-        /// answer never fails because of it.
+        /// The product's host configuration for the platform now (from the short-lived cache), as its own agents take it or,
+        /// with <see cref="HostConfigurationVariant.Additional"/>, as an agent of another product runs it beside its own.
+        /// Composed once at a time per product, platform and variant; a failure is a refusal (<see cref="CompositionFailed"/>),
+        /// cached like any answer, so a data answer never fails because of it.
         /// </summary>
-        public HostComposition Get(Guid productId, HostPlatform platform)
+        public HostComposition Get(Guid productId, HostPlatform platform, HostConfigurationVariant variant = HostConfigurationVariant.Own)
         {
-            var slot = (productId, platform);
+            var slot = new Slot(productId, platform, variant);
 
             if (Fresh(slot) is { } cached)
                 return cached;
@@ -229,11 +237,11 @@ namespace HSMServer.Core.ProductLogs.Host
 
                 try
                 {
-                    composition = Compose(productId, platform);
+                    composition = Compose(productId, platform, variant);
                 }
                 catch (Exception ex)
                 {
-                    _logger.Error(ex, $"Product logs: the {platform.Name()} host configuration of the product {productId} could not be composed.");
+                    _logger.Error(ex, $"Product logs: the {slot.Describe()} of the product {productId} could not be composed.");
                     composition = HostComposition.Refuse(CompositionFailed);
                     failed = true;
                 }
@@ -252,7 +260,7 @@ namespace HSMServer.Core.ProductLogs.Host
         // A refusal leaves the product's agents with what they have (no directive), so it is logged at Warn: when it starts
         // and when its reason changes. The reasons name rows, classes and password files, never a value. A composition
         // that threw is logged at Error where it is caught.
-        private void NoteRefusal((Guid Product, HostPlatform Platform) slot, HostComposition composition, bool loggedAlready)
+        private void NoteRefusal(Slot slot, HostComposition composition, bool loggedAlready)
         {
             if (composition.Outcome != HostCompositionOutcome.Refused)
             {
@@ -266,11 +274,11 @@ namespace HSMServer.Core.ProductLogs.Host
             _refusals[slot] = composition.Reason;
 
             if (!loggedAlready)
-                _logger.Warn($"Product logs: the {slot.Platform.Name()} host configuration of the product '{_cache.GetProduct(slot.Product)?.DisplayName}' ({slot.Product}) " +
+                _logger.Warn($"Product logs: the {slot.Describe()} of the product '{_cache.GetProduct(slot.Product)?.DisplayName}' ({slot.Product}) " +
                              $"is refused, its agents keep the one they have: {composition.Reason}");
         }
 
-        private HostComposition Fresh((Guid Product, HostPlatform Platform) slot) =>
+        private HostComposition Fresh(Slot slot) =>
             _compositions.TryGetValue(slot, out var cached) && _time.GetElapsedTime(cached.At, _time.GetTimestamp()) < MaxAge ? cached.Composition : null;
 
         /// <summary>
@@ -297,8 +305,13 @@ namespace HSMServer.Core.ProductLogs.Host
             };
         }
 
-        /// <summary>The request of an agent of the platform for its configuration, authenticated by its access key (the Key header).</summary>
-        public HostConfigurationAnswer Serve(string keyHeader, string from, HostPlatform platform, string agentVersion = null)
+        /// <summary>
+        /// The request of an agent of the platform for its configuration, authenticated by its access key (the Key header);
+        /// with <see cref="HostConfigurationVariant.Additional"/>, the request for the configuration of another product of its
+        /// host, authenticated by that product's key (#2118 part 6b).
+        /// </summary>
+        public HostConfigurationAnswer Serve(string keyHeader, string from, HostPlatform platform, string agentVersion = null,
+            HostConfigurationVariant variant = HostConfigurationVariant.Own)
         {
             const string keyRequired = "A valid product access key is required in the 'Key' header.";
 
@@ -317,7 +330,7 @@ namespace HSMServer.Core.ProductLogs.Host
             if (!_store.IsOn)
                 return new(HostConfigurationAnswerStatus.NotFound, null, HostComposition.StoreOff.Reason);
 
-            var composition = Get(key.ProductId, platform);
+            var composition = Get(key.ProductId, platform, variant);
 
             switch (composition.Outcome)
             {
@@ -325,8 +338,8 @@ namespace HSMServer.Core.ProductLogs.Host
                     // knownSources (#2102) only for an agent that parses it; the delivery records the version of that body.
                     var knownSources = HostConfiguration.TakesKnownSources(platform, agentVersion);
 
-                    _deliveries[(key.Id, platform)] = new HostConfigurationDelivery(key.Id, key.DisplayName, key.ProductId, platform,
-                        composition.Configuration.VersionFor(knownSources), _time.GetUtcNow().UtcDateTime, from);
+                    _deliveries[(key.Id, platform, variant)] = new HostConfigurationDelivery(key.Id, key.DisplayName, key.ProductId, platform,
+                        composition.Configuration.VersionFor(knownSources), _time.GetUtcNow().UtcDateTime, from, variant);
                     return new(HostConfigurationAnswerStatus.Ok, composition.Configuration, null, knownSources);
 
                 case HostCompositionOutcome.Refused:
@@ -368,7 +381,7 @@ namespace HSMServer.Core.ProductLogs.Host
         public HostLogStates GetStates(Guid productId)
         {
             var compositions = HostPlatforms.All.ToDictionary(p => p, p => Get(productId, p));
-            var deliveries = _deliveries.Values.Where(d => d.ProductId == productId).OrderBy(d => d.KeyId).ThenBy(d => d.Platform).ToList();
+            var deliveries = _deliveries.Values.Where(d => d.ProductId == productId).OrderBy(d => d.KeyId).ThenBy(d => d.Platform).ThenBy(d => d.Variant).ToList();
 
             var hosts = new List<HostReportedState>();
             var product = _cache.GetProduct(productId);
@@ -442,20 +455,36 @@ namespace HSMServer.Core.ProductLogs.Host
         }
 
 
-        private HostComposition Compose(Guid productId, HostPlatform platform)
+        private HostComposition Compose(Guid productId, HostPlatform platform, HostConfigurationVariant variant)
         {
             if (!_store.IsOn)
                 return HostComposition.StoreOff;
 
             var input = _logs.GetHostInput(productId);
 
+            if (input.Outcome == ProductLogsOutcome.Ok && input.Value is not null && variant == HostConfigurationVariant.Additional &&
+                OlderProductWithTheTag(productId) is { } tag)
+                return HostComposition.Refuse($"An older product on this server has the same tag {tag} (the first 8 hex digits of the product id), " +
+                                              "which names everything of an additional product's configuration: two products' configurations would share " +
+                                              "names on a host, so this product's configuration is not served as an additional one.");
+
             return input.Outcome switch
             {
                 ProductLogsOutcome.Ok when input.Value is null => HostComposition.Nothing("The product's logs are not in use: it has no product type, log name or source of its own."),
-                ProductLogsOutcome.Ok => HostConfigurationComposer.Compose(input.Value, _store, _secrets, _versionKey, platform),
+                ProductLogsOutcome.Ok => HostConfigurationComposer.Compose(input.Value, _store, _secrets, _versionKey, platform, HostNaming.For(variant, productId)),
                 ProductLogsOutcome.NotFound => HostComposition.Nothing("The product is unknown."),
                 _ => HostComposition.Refuse(input.Message),
             };
+        }
+
+        // The product's tag when an older product has it (HostNaming.IsTakenByAnOlderProduct), null otherwise.
+        private string OlderProductWithTheTag(Guid productId)
+        {
+            var product = _cache.GetProduct(productId);
+
+            return product is not null && HostNaming.IsTakenByAnOlderProduct(productId, product.CreationDate, _cache.GetProducts().Select(p => (p.Id, p.CreationDate)))
+                ? HostNaming.TagOf(productId)
+                : null;
         }
 
         private static bool IsReport(string path, string suffix) =>
@@ -479,8 +508,20 @@ namespace HSMServer.Core.ProductLogs.Host
             {
                 _generation++;
 
-                foreach (var platform in HostPlatforms.All)
-                    _compositions.TryRemove((productId, platform), out _);
+                foreach (var slot in Slot.AllOf(productId))
+                    _compositions.TryRemove(slot, out _);
+            }
+        }
+
+        // A product added or deleted may take or free a tag (OlderProductWithTheTag): every additional answer is composed again.
+        private void InvalidateAdditional()
+        {
+            lock (_invalidation)
+            {
+                _generation++;
+
+                foreach (var slot in _compositions.Keys.Where(s => s.Variant == HostConfigurationVariant.Additional))
+                    _compositions.TryRemove(slot, out _);
             }
         }
 
@@ -488,16 +529,19 @@ namespace HSMServer.Core.ProductLogs.Host
         {
             Invalidate(product.Id);
 
+            if (action is ActionType.Add or ActionType.Delete)
+                InvalidateAdditional();
+
             if (action == ActionType.Delete)
             {
-                foreach (var platform in HostPlatforms.All)
+                foreach (var slot in Slot.AllOf(product.Id))
                 {
-                    _composing.TryRemove((product.Id, platform), out _);
-                    _refusals.TryRemove((product.Id, platform), out _);
+                    _composing.TryRemove(slot, out _);
+                    _refusals.TryRemove(slot, out _);
                 }
 
                 foreach (var delivery in _deliveries.Values.Where(d => d.ProductId == product.Id))
-                    _deliveries.TryRemove((delivery.KeyId, delivery.Platform), out _);
+                    _deliveries.TryRemove((delivery.KeyId, delivery.Platform, delivery.Variant), out _);
             }
         }
 
@@ -506,7 +550,21 @@ namespace HSMServer.Core.ProductLogs.Host
         {
             if (action == ActionType.Delete)
                 foreach (var platform in HostPlatforms.All)
-                    _deliveries.TryRemove((key.Id, platform), out _);
+                    foreach (var variant in HostConfigurationVariants.All)
+                        _deliveries.TryRemove((key.Id, platform, variant), out _);
+        }
+
+
+        // One composition of the cache: a product's configuration for a platform, as its own agents or another product's
+        // agents (#2118 part 6b) take it.
+        private readonly record struct Slot(Guid Product, HostPlatform Platform, HostConfigurationVariant Variant)
+        {
+            public static IEnumerable<Slot> AllOf(Guid product) =>
+                HostPlatforms.All.SelectMany(p => HostConfigurationVariants.All.Select(v => new Slot(product, p, v)));
+
+            public string Describe() => Variant == HostConfigurationVariant.Own
+                ? $"{Platform.Name()} host configuration"
+                : $"{Platform.Name()} host configuration as an additional product";
         }
     }
 }
