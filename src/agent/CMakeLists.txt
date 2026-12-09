@@ -2,16 +2,23 @@
 # computer's metrics to an HSM server (epic #1167). It links the in-tree collector library.
 #
 # Target topology:
-#   hsm_agent_config  STATIC  the platform-agnostic config.json parser + the interactive-launch
-#                             message text (#1559). Built on EVERY platform so their unit tests run
+#   hsm_agent_config  STATIC  the platform-agnostic config.json parser, the interactive-launch
+#                             message text (#1559), the retired-port rules and the update commands'
+#                             version comparison. Built on EVERY platform so their unit tests run
 #                             in any CI lane (no collector / Win32 dep).
 #   hsm_agent_paths   STATIC  agent paths + the protected data-dir DACL (#1279; WIN32 only), shared
 #                             by the exe and the Windows-only ACL tests.
+#   hsm_agent_update  STATIC  the stop / swap / start / health gate / rollback of --update (#2026;
+#                             WIN32 only), shared by the exe and its tests.
+#   hsm_agent_server_http
+#                     STATIC  the WinHTTP client of the agent's own server, TLS only (WIN32 only),
+#                             shared by the exe and the Windows-only tests.
 #   hsm_agent_vector  STATIC  product logs (#2040; WIN32 only): the lifecycle of the agent's Vector
 #                             service, its account and the ACLs under %ProgramData%\HSM.
 #   hsm_agent_logs_ffi IMPORTED the shared Rust product logs crate as a static library (cargo).
 #   hsm_agent_logs    STATIC  the product logs runtime (#2040 W2 step 5; WIN32 only).
-#   hsm_agent_tests   EXE     name-dispatched config unit tests (+ the ACL tests on Windows).
+#   hsm_agent_tests   EXE     name-dispatched config unit tests (+ the ACL, service-check, update
+#                             and TLS tests on Windows).
 #   hsm_agent_vector_tests EXE  the hsm_agent_vector service and state-directory tests.
 #   hsm-agent         EXE     the Windows service executable (WIN32 only). Pulls the collector with
 #                             the libcurl HTTP transport (HSM_COLLECTOR_HTTP).
@@ -26,7 +33,7 @@ if(CMAKE_HOST_WIN32 AND NOT DEFINED VCPKG_TARGET_TRIPLET)
     set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "vcpkg triplet for the self-contained agent build")
 endif()
 
-project(HsmAgent VERSION 0.9.9 LANGUAGES CXX)
+project(HsmAgent VERSION 0.9.10 LANGUAGES CXX)
 
 if(MSVC)
     # Static CRT (/MT) to match the static triplet — the exe must run on a clean machine with no VC++
@@ -54,7 +61,7 @@ endfunction()
 # --- Portable config layer + tests (every platform) ----------------------------------------------
 # cpu_top.cpp moved to the native collector (#1179): SelectTopN + WindowsCpuSampler now live in
 # src/native/collector/src/cpu_top.cpp and are exposed via hsm_collector_enable_top_cpu_sensors.
-add_library(hsm_agent_config STATIC src/config.cpp src/launch_hint.cpp src/retired_port.cpp)
+add_library(hsm_agent_config STATIC src/config.cpp src/launch_hint.cpp src/retired_port.cpp src/version.cpp)
 target_include_directories(hsm_agent_config PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(hsm_agent_config PUBLIC cxx_std_17)
 hsm_agent_set_warnings(hsm_agent_config)
@@ -88,7 +95,7 @@ if(WIN32)
 
     # Product logs (#2040, part W2 step 5): the shared Rust crate (src/probe-linux/hsm-linux-probe-logs
     # and its C ABI hsm-agent-logs-ffi), built by cargo as a static library and linked into
-    # hsm-agent.exe: self-update ships one exe, so there is no helper beside it.
+    # hsm-agent.exe: --update ships one exe, so there is no helper beside it.
     #   - Always cargo's release profile (the workspace's: opt-level 2, panic = unwind, which every
     #     entry point's catch_unwind relies on), whatever the C++ configuration.
     #   - The static CRT (+crt-static), as the agent's /MT: the library then asks for libcmt, the CRT
@@ -137,6 +144,31 @@ if(WIN32)
     target_link_libraries(hsm_agent_logs PUBLIC hsm_agent_vector hsm_agent_logs_ffi hsm_collector_cpp
         PRIVATE nlohmann_json::nlohmann_json)
     hsm_agent_set_warnings(hsm_agent_logs)
+    # The stop / swap / start / health gate / rollback of --update (#2026), a library of its own so
+    # the tests drive the real ApplyStagedUpdate on a temp directory through the ServiceControl seam
+    # (no real SCM). The commands themselves (--check-update, --update: the download, the config) are
+    # update_command.cpp in the exe: they need the HTTP client and the Event Log.
+    add_library(hsm_agent_update STATIC src/apply_update.cpp)
+    target_link_libraries(hsm_agent_update PUBLIC hsm_agent_paths advapi32)
+    hsm_agent_set_warnings(hsm_agent_update)
+
+    # What stands between the server and the binary --update installs (#2026): the version manifest,
+    # the certificate policy and the staged file's SHA-256. A library of its own so the tests drive
+    # the real checks; the commands that use them (update_command.cpp, in the exe) need the HTTP
+    # client and the Event Log.
+    add_library(hsm_agent_update_checks STATIC src/update_checks.cpp)
+    target_link_libraries(hsm_agent_update_checks PUBLIC hsm_agent_config bcrypt)
+    hsm_agent_set_warnings(hsm_agent_update_checks)
+endif()
+
+# The WinHTTP client of the agent's own server (the retired-port probe, --check-update / --update).
+# Win32-only; a library of its own so the tests drive the real HttpGet: it speaks TLS only (#2033).
+if(WIN32)
+    add_library(hsm_agent_server_http STATIC src/server_http.cpp)
+    target_include_directories(hsm_agent_server_http PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(hsm_agent_server_http PUBLIC cxx_std_17)
+    target_link_libraries(hsm_agent_server_http PUBLIC winhttp)
+    hsm_agent_set_warnings(hsm_agent_server_http)
 endif()
 
 if(HSM_AGENT_BUILD_TESTS)
@@ -159,9 +191,9 @@ if(HSM_AGENT_BUILD_TESTS)
             agent_config_write_read_roundtrip
             agent_topcpu_config_parses_and_defaults
             agent_topcpu_rejects_bad_config
-            agent_update_config_parses_and_defaults
-            agent_update_config_rejects_bad_period
             agent_product_logs_config_is_off_by_default
+            agent_config_retired_update_section_loads
+            agent_update_version_judged_with_and_without_downgrade
             agent_sensor_group_flag_maps_names
             agent_launch_hint_message_guides_the_operator
             agent_retired_port_names_only_the_old_two
@@ -177,12 +209,48 @@ if(HSM_AGENT_BUILD_TESTS)
     # an elevated (admin) process because the DACL admits only SYSTEM + Administrators; unelevated it
     # exits 77 and CTest reports it as skipped. GitHub's windows runners are elevated, so CI runs it.
     if(WIN32)
-        target_link_libraries(hsm_agent_tests PRIVATE hsm_agent_paths)
+        target_link_libraries(hsm_agent_tests PRIVATE hsm_agent_paths hsm_agent_server_http ws2_32)
         foreach(name IN ITEMS
                 agent_dir_acl_is_protected_system_and_admins_only
                 agent_dir_acl_admin_reads_and_rewrites_config
                 agent_config_rewrite_replaces_planted_temp_file
-                agent_dir_acl_refuses_reparse_points)
+                agent_dir_acl_refuses_reparse_points
+                agent_service_binary_path_names_the_exe
+                agent_server_http_speaks_tls_only
+                agent_update_paths_follow_running_exe
+                agent_update_start_removes_what_is_not_held)
+            add_test(NAME ${name} COMMAND hsm_agent_tests ${name})
+            set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+
+        # The stop / swap / start / health gate / rollback of --update (#2026), on a temp directory
+        # with a fake ServiceControl, and the reading of a real service's registration from the SCM
+        # (looked at only). The checks on the binary it installs (update_checks) are driven as they are.
+        # Either of the two on how the service's process is opened skips (77) on a token that cannot
+        # show its case.
+        target_link_libraries(hsm_agent_tests PRIVATE hsm_agent_update hsm_agent_update_checks)
+        foreach(name IN ITEMS
+                agent_update_reads_a_real_service_registration
+                agent_update_privilege_is_switched_on_for_a_moment
+                agent_update_process_the_dacl_refuses_is_opened_by_privilege
+                agent_update_manifest_needs_a_version_and_a_hash
+                agent_update_certificate_is_checked_unless_accepted
+                agent_update_staged_binary_is_hashed_and_removed_on_a_mismatch
+                agent_apply_update_swaps_and_starts_the_new_binary
+                agent_apply_update_nothing_staged_changes_nothing
+                agent_apply_update_service_not_stopped_keeps_binary
+                agent_apply_update_rename_failure_starts_old_binary
+                agent_apply_update_failed_start_rolls_back
+                agent_apply_update_health_gate_rolls_back
+                agent_apply_update_retries_start_after_rollback
+                agent_apply_update_refuses_another_binary
+                agent_apply_update_unstoppable_new_binary_is_not_reported_as_rolled_back
+                agent_apply_update_stopped_before_is_stopped_again
+                agent_apply_update_started_again_by_something_else_is_restarted
+                agent_apply_update_rollback_on_a_stopped_service_starts_nothing
+                agent_apply_update_previous_version_not_running_is_not_rolled_back
+                agent_apply_update_previous_version_still_starting_is_said_so
+                agent_apply_update_unreadable_state_changes_nothing)
             add_test(NAME ${name} COMMAND hsm_agent_tests ${name})
             set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
@@ -320,8 +388,7 @@ if(WIN32)
     add_executable(hsm-agent
         src/main.cpp
         src/agent_runtime.cpp
-        src/apply_update.cpp
-        src/update_checker.cpp
+        src/update_command.cpp
         src/logging/file_logger.cpp
         src/logging/agent_logger.cpp
         src/service/event_log.cpp
@@ -331,9 +398,11 @@ if(WIN32)
     )
     target_link_libraries(hsm-agent PRIVATE hsm_agent_vector hsm_agent_logs)
     add_dependencies(hsm-agent hsm_agent_timestamp)
-    # winhttp: WinHTTP for self-update HTTP (epic #1174); bcrypt: SHA-256 via Windows CNG;
+    # hsm_agent_server_http: requests to the agent's own server, the retired-port probe (#1655) and
+    # --check-update / --update (#2026), over TLS only;
+    # hsm_agent_update_checks: what --update checks the binary against, and how it is staged (#2026);
     # user32: the interactive-launch message box + window-station check (#1559)
-    target_link_libraries(hsm-agent PRIVATE hsm_agent_config hsm_agent_paths hsm_collector_cpp advapi32 winhttp bcrypt user32)
+    target_link_libraries(hsm-agent PRIVATE hsm_agent_config hsm_agent_paths hsm_agent_update hsm_agent_update_checks hsm_agent_server_http hsm_collector_cpp advapi32 user32)
     target_compile_features(hsm-agent PRIVATE cxx_std_17)
     target_compile_definitions(hsm-agent PRIVATE HSM_AGENT_VERSION="${PROJECT_VERSION}")
     hsm_agent_set_warnings(hsm-agent)

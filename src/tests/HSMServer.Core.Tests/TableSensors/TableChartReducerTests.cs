@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using ColPack.Batches;
 using HSMDatabase.SealedHistory;
 using HSMServer.Core.TableSensors;
 using HSMServer.ServerConfiguration;

@@ -1,5 +1,6 @@
 using System.IO.Hashing;
 using System.Text;
+using ColPack.Batches;
 using HSMTableBlocks;
 using Xunit;
 

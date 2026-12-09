@@ -1,10 +1,10 @@
-using HSMDatabase.SealedHistory;
-using HSMTableBlocks;
+using ColPack.Batches;
+using ColPack.Format;
 using Xunit;
 
 namespace HSMDatabase.SealedHistory.Tests
 {
-    /// <summary>A fixed-seed generator (SplitMix64) for table batch tests: no System.Random, the same rows on every run and platform.</summary>
+    /// <summary>A fixed-seed generator (SplitMix64) for the golden table batches: no System.Random, the same rows on every run and platform.</summary>
     internal sealed class SeededRows(ulong seed)
     {
         private ulong _state = seed;
@@ -130,14 +130,6 @@ namespace HSMDatabase.SealedHistory.Tests
                 // A column without a null row comes back without a map.
                 Assert.Equal(anyNull, a.NullMap is not null);
             }
-        }
-
-        public static TableBatch RoundTrip(TableBatch batch, TableBatchEncodeStats stats = null)
-        {
-            var bytes = TableBatchCodec.Encode(batch, stats);
-            var decoded = TableBatchCodec.Decode(bytes);
-            AssertSame(batch, decoded);
-            return decoded;
         }
     }
 }

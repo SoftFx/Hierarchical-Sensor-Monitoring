@@ -36,7 +36,7 @@ HSM (Hierarchical Sensor Monitoring) — система мониторинга �
     /database/HSMDatabase*           -> LevelDB data access layer
     /native/collector                -> Native C++ collector (stable C ABI + RAII C++ wrapper); vcpkg port + registry
     /wrapper                         -> HSMCppWrapper: legacy C++ ABI kept for the aggregator, now native under the hood
-    /agent                           -> HsmAgent (C++): standalone monitoring agent with self-update
+    /agent                           -> HsmAgent (C++): standalone monitoring agent with a manual update (hsm-agent --update)
     /module/HSMPingModule            -> Standalone ping monitoring module
     /sandbox/*                       -> Test/benchmark apps
     /tests/Autotests                 -> Playwright E2E tests (TypeScript)

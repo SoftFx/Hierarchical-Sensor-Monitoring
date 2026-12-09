@@ -292,7 +292,7 @@ namespace HSMServer.Controllers
 
                     // The agent sends data as batches to /list, so directives must ride this response
                     // too — not only the typed single-value endpoints. Without this the agent never
-                    // sees update-available/sensor-* directives (its data path is /list).
+                    // sees its sensor-* directives (its data path is /list).
                     EmitAgentDirectives();
 
                     return Ok(response);

@@ -65,6 +65,9 @@ pub struct VectorMetrics {
     pub reloaded_total: f64,
     /// Reloads refused or rolled back, and failed recoveries.
     pub reload_errors_total: f64,
+    /// Of those, the reloads refused because the configuration on disk did not load
+    /// (`error_code="config_load"`: what `vector validate` judges too).
+    pub config_load_errors_total: f64,
     pub errors_total: f64,
     pub discarded_events_total: f64,
     pub uptime_seconds: Option<f64>,
@@ -139,6 +142,9 @@ impl VectorMetrics {
                     Some("config_load" | "reload" | "recovery")
                 ) {
                     self.reload_errors_total += value;
+                }
+                if label("error_code").as_deref() == Some("config_load") {
+                    self.config_load_errors_total += value;
                 }
             }
             // A request that failed (no connection, a timeout) or that the store refused: the
@@ -566,6 +572,7 @@ mod tests {
             VectorMetrics {
                 reloaded_total: 2.0,
                 reload_errors_total: 1.0,
+                config_load_errors_total: 1.0,
                 errors_total: 15.0,
                 discarded_events_total: 9.0,
                 uptime_seconds: Some(42.5),

@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -795,6 +796,26 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
     assert_eq!(config(&host), before);
     assert!(host.applier.service.is_active().unwrap());
 
+    // HSM_TEST_WIDEN_RELOAD_RACE (the flaky-test policy: widen the window to prove the cause of
+    // CI run 48289393927): touch `config` as the helper's passes did before 0.18.10 (chmod), so
+    // Vector's watch reloads with the broken file still there and refuses, and apply the moment
+    // that refusal is logged, before its count reaches the helper. Without the fix the apply took
+    // that refusal for its own reload's and rolled the change back.
+    if std::env::var_os("HSM_TEST_WIDEN_RELOAD_RACE").is_some() {
+        let aborted = host.log().matches("reload aborted").count();
+        fs::set_permissions(
+            host.applier.layout.config_dir(),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        wait_for(
+            "Vector's refusal of a reload the touch started",
+            Duration::from_secs(30),
+            &host,
+            || host.log().matches("reload aborted").count() > aborted,
+        );
+    }
+
     // Fixed: the change goes in and Vector confirms its reload.
     fs::remove_file(local.join("zz-broken.toml")).unwrap();
     assert!(report.local_changed(&local));
@@ -803,6 +824,62 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
     assert!(report.complete(), "{report:#?}");
     assert_eq!(report.local, Some(LocalStatus::valid(1)));
     assert_ne!(config(&host), before);
+    drop(receiver);
+}
+
+/// A pass that changes nothing touches nothing Vector watches, so Vector's own folder watch does
+/// not reload. Before 0.18.10 every pass set the owner and mode of `config` again; the change
+/// event made Vector reload (and, with a broken `local` file, refuse), and a later apply could take
+/// that refusal for its own reload's (CI run 48289393927).
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+fn a_pass_that_changes_nothing_makes_vector_reload_nothing() {
+    let mut host = Host::new("idle", Duration::from_secs(30));
+    let receiver = Receiver::start(&host.dir);
+    let first = host.configuration("v1", vec![("app.json", host.app_spec(&receiver.uri()))]);
+    assert_eq!(
+        host.apply(&first).vector,
+        VectorOutcome::Started,
+        "{}",
+        host.log()
+    );
+    // A reading from Vector's clock `after` seconds past `since`: Vector's watch acts within a
+    // second of a change, and a sample leaves every SCRAPE_INTERVAL_SECS.
+    let reading_after =
+        |host: &Host, since: f64, after: f64| {
+            let mut reading = None;
+            wait_for(
+                "a later metrics sample",
+                Duration::from_secs(60),
+                host,
+                || {
+                    reading =
+                        host.applier.metrics.scrape().ok().filter(|metrics| {
+                            metrics.uptime_seconds.unwrap_or(0.0) >= since + after
+                        });
+                    reading.is_some()
+                },
+            );
+            reading.unwrap()
+        };
+    let settled = reading_after(&host, 0.0, 3.0);
+    for _ in 0..3 {
+        let report = host.apply(&first);
+        assert_eq!(report.vector, VectorOutcome::Unchanged, "{report:#?}");
+    }
+    let now = host.applier.metrics.scrape().unwrap();
+    let later = reading_after(&host, now.uptime_seconds.unwrap(), 5.0);
+    assert_eq!(
+        later.reloaded_total,
+        settled.reloaded_total,
+        "the passes made Vector reload:\n{}",
+        host.log()
+    );
+    assert!(
+        !host.log().contains("Configuration file changed"),
+        "{}",
+        host.log()
+    );
     drop(receiver);
 }
 

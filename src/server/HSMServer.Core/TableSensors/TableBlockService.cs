@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using ColPack.Batches;
 using HSMCommon.TaskResult;
 using HSMDatabase.AccessManager;
 using HSMDatabase.AccessManager.TableBatches;
@@ -623,7 +624,7 @@ namespace HSMServer.Core.TableSensors
                 TableBatch batch;
                 try
                 {
-                    batch = TableBatchCodec.Decode(read.Batch);
+                    batch = HsmTableBatchCodec.Decode(read.Batch);
                 }
                 catch (TableBatchFormatException ex)
                 {

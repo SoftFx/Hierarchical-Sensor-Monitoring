@@ -8,7 +8,7 @@
     <PackageReference Include="HSMDataCollector.HSMDataCollector" Version="3.5.0" />
     <ProjectReference Include="..\..\api\HSMSensorDataObjects\HSMSensorDataObjects.csproj" />
     <ProjectReference Include="..\..\api\HSMTableBlocks\HSMTableBlocks.csproj" />
-    <PackageReference Include="HtmlSanitizer" Version="9.0.886" />
+    <PackageReference Include="HtmlSanitizer" Version="11.0.75" />
     <PackageReference Include="NLog.Web.AspNetCore" Version="6.0.5" />
     <!-- MIT; the zip writer of large file archives (ADR-0022 point 13): AES-256 (WinZip AES) with Zip64. Pinned exactly:
          only LargeFiles/Archives/SharpZipArchiveWriter.cs uses it. -->

@@ -1,9 +1,9 @@
 using System.Diagnostics;
+using ColPack.Format;
 using HSMCommon.Model;
 using HSMDatabase.AccessManager;
 using HSMDatabase.LevelDB;
 using HSMDatabase.SealedHistory;
-using HSMDatabase.SealedHistory.Format;
 using MemoryPack;
 
 namespace SealedHistoryBench.Strings
@@ -12,9 +12,9 @@ namespace SealedHistoryBench.Strings
     /// Seals a whole shard with the production codec, streaming sensor by sensor with memory bounded by one sensor
     /// (a sensor above <c>--max-sensor-rows</c> is counted in the main pass, then re-read chunk by chunk). Every chunk
     /// is decoded with <see cref="ChunkCodec.Decode(ReadOnlySpan{byte})"/> and every row compared by
-    /// <see cref="RowFidelity"/> (Comment and String values included). Also measures how far the encoder's string
-    /// column choice (smaller before zstd) is from the best choice after zstd. Prints numbers only, never an id, a
-    /// path or any string content.
+    /// <see cref="RowFidelity"/> (Comment and String values included). Also counts the string column modes the encoder
+    /// chose. (Comparing that choice with the other modes after zstd needs the coders' internals: it is ColPack's
+    /// bench now, ADR-0027.) Prints numbers only, never an id, a path or any string content.
     ///
     ///   SealedHistoryBench --seal-shard &lt;shard-copy&gt; [--max-sensor-rows N]
     /// </summary>
@@ -144,7 +144,7 @@ namespace SealedHistoryBench.Strings
                     if (RowFidelity.FindDifference(rows[i], decoded[i]) is not null)
                         Add(local, "mismatches", 1);
 
-                Choices(rows, type, chunk.Length, local);
+                Modes(rows, type, local);
 
                 stored += chunk.Length;
                 chunkCount++;
@@ -161,55 +161,19 @@ namespace SealedHistoryBench.Strings
             _decodeMs += decode;
         }
 
-        /// <summary>
-        /// The string column modes the encoder chose, and the stored size of every combination of dictionary and
-        /// template for the chunk's non-constant string columns: how far "smaller before zstd" is from best after zstd.
-        /// </summary>
-        private void Choices(List<HistoryRow> rows, SensorType type, int storedLength, Dictionary<string, long> local)
+        /// <summary>The string column modes the encoder chose for the chunk: the first byte of each string column it writes.</summary>
+        private static void Modes(List<HistoryRow> rows, SensorType type, Dictionary<string, long> local)
         {
-            var comments = rows.Select(r => r.Value.Comment).ToArray();
-            var values = type == SensorType.String ? rows.Select(r => ((StringValue)r.Value).Value).ToArray() : null;
-
-            byte commentMode = StringColumn.ChooseMode(comments);
-            Add(local, $"Comment mode {commentMode}", 1);
-            byte valueMode = values is null ? (byte)255 : StringColumn.ChooseMode(values);
-            if (values is not null)
-                Add(local, $"String value mode {valueMode}", 1);
-
-            var commentOptions = Options(comments, commentMode);
-            var valueOptions = values is null ? [null] : Options(values, valueMode);
-            int best = int.MaxValue;
-
-            foreach (var commentWriter in commentOptions)
-                foreach (var valueWriter in valueOptions)
-                {
-                    var sink = new ByteSink(rows.Count * 16, ChunkCodec.MaxPayloadBytes);
-                    VariantPayloadWriter.Write(sink, rows, 0, rows.Count, type,
-                        commentWriter ?? ((s, v) => StringColumn.Write(s, v)), valueWriter ?? ((s, v) => StringColumn.Write(s, v)));
-                    best = Math.Min(best, ChunkCodec.Assemble(sink.Written, type, rows.Count, rows[0].Key, rows[^1].Key).Length);
-                }
-
-            Add(local, "stored as encoded", storedLength);
-            Add(local, "stored best of choices", best);
+            Add(local, $"Comment mode {Mode(rows.Select(r => r.Value.Comment).ToArray())}", 1);
             if (type == SensorType.String)
-            {
-                Add(local, "String stored as encoded", storedLength);
-                Add(local, "String stored best of choices", best);
-            }
-            if (best < storedLength)
-                Add(local, "chunks where another choice is smaller", 1);
+                Add(local, $"String value mode {Mode(rows.Select(r => ((StringValue)r.Value).Value).ToArray())}", 1);
         }
 
-        /// <summary>The writers to try for one column: the encoder's own when constant, else dictionary and (when it qualifies) template.</summary>
-        private static Action<ByteSink, string[]>[] Options(string[] column, byte chosen)
+        private static byte Mode(string[] column)
         {
-            if (chosen == StringColumn.ModeConstant)
-                return [null];
-
-            var options = new List<Action<ByteSink, string[]>> { (s, v) => StringColumn.WriteDictionary(s, v) };
-            if (StringTemplate.TryWrite(new ByteSink(column.Length * 4), column))
-                options.Add((s, v) => StringTemplate.TryWrite(s, v));
-            return options.ToArray();
+            var sink = new ByteSink(column.Length * 4);
+            StringColumn.Write(sink, column);
+            return sink.Written[0];
         }
 
         private void Print()
@@ -227,9 +191,6 @@ namespace SealedHistoryBench.Strings
             Report.Line($"Comment column mode per chunk: constant {Get("Comment mode 0"):N0}, dictionary {Get("Comment mode 1"):N0}, template {Get("Comment mode 2"):N0}");
             Report.Line($"String value column mode per chunk: constant {Get("String value mode 0"):N0}, dictionary {Get("String value mode 1"):N0}, template {Get("String value mode 2"):N0}");
             Report.Line($"encode {_encodeMs / 1000:F1} s ({_encodeMs * 1000 / rows:F2} us/row), decode {_decodeMs / 1000:F1} s ({_decodeMs * 1000 / rows:F3} us/row)");
-            Report.Line($"string column choice: stored as encoded {Get("stored as encoded"):N0} B, best of {{dictionary, template}} per column after zstd {Get("stored best of choices"):N0} B " +
-                        $"(difference {Get("stored as encoded") - Get("stored best of choices"):N0} B, {100.0 * (Get("stored as encoded") - Get("stored best of choices")) / Get("stored as encoded"):F3}%); " +
-                        $"String sensors {Get("String stored as encoded"):N0} vs {Get("String stored best of choices"):N0} B; chunks where another choice is smaller {Get("chunks where another choice is smaller"):N0}");
         }
 
         private long Get(string key) => _counts.GetValueOrDefault(key);

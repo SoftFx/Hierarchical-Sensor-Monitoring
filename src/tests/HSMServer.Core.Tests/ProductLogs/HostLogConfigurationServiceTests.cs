@@ -481,7 +481,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             // Without a key (a caller the server does not know) and without an agent version, none.
             Assert.DoesNotContain(Directives(hosts, a, null), d => d.StartsWith(HostLogConfigurationService.Directive, StringComparison.Ordinal));
-            Assert.Empty(new AgentDirectives(null, null, _time, hosts).For(null, a, logKey));
+            Assert.Empty(new AgentDirectives(hosts).For(null, a, logKey));
         }
 
 
@@ -775,7 +775,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
         private List<string> Directives(HostLogConfigurationService hosts, ProductModel product, AccessKeyModel key, string platformHeader = null) =>
-            new AgentDirectives(null, null, _time, hosts).For(AgentVersion, product, key, platformHeader);
+            new AgentDirectives(hosts).For(AgentVersion, product, key, platformHeader);
 
         // The agent's endpoint, asked with the key in its Key header.
         private HSMServer.Controllers.AgentController AgentController(AccessKeyModel key, string agentVersion = null)

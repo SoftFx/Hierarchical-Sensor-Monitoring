@@ -10,7 +10,7 @@
 # ports of the old two-port scheme are no longer published: point every client at 443.
 # Health comes from the image itself (#1465), so `docker ps` shows starting/healthy/unhealthy here
 # too: see docker_scripts/HSMserver/Dockerfile.healthcheck.
-# Docker's json-file driver keeps a container's output unbounded by default; at most 3 files of 10 MB here,
+# Docker's json-file driver keeps a container's output unbounded by default; at most 3 files of 50 MB here,
 # as in docker-compose.yml. HSM's own logs are files under ./Logs, not this output.
 services:
   app:
@@ -18,10 +18,12 @@ services:
     container_name: hsm-server
     restart: unless-stopped
     user: '0'
+    # Cap what Docker keeps of the container's stdout/stderr (`docker logs`); same values as
+    # docker-compose.yml. HSM's own logs under Logs/ are separate and are capped there.
     logging:
       driver: json-file
       options:
-        max-size: '10m'
+        max-size: '50m'
         max-file: '3'
     ports:
       - '443:443'       # single port — Web UI + Sensor API (https)

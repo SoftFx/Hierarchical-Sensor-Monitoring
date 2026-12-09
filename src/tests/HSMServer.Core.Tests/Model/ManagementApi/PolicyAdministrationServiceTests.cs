@@ -76,7 +76,7 @@ namespace HSMServer.Core.Tests.Model.ManagementApi
                 Update = new SensorUpdate { Id = Guid.Empty },
                 Type = SensorType.Table,
                 TypeIsExplicit = true,
-                Schema = new HSMTableBlocks.TableSchema([new HSMTableBlocks.TableSchemaColumn("time", HSMTableBlocks.TableColumnType.Time)]),
+                Schema = new HSMTableBlocks.TableSchema([new HSMTableBlocks.TableSchemaColumn("time", ColPack.Batches.TableColumnType.Time)]),
             });
             Assert.True(registered.IsOk, registered.Error);
             Assert.True(_valuesCache.TryGetSensorByPath(_fixture.ProductAId, path, out var table));

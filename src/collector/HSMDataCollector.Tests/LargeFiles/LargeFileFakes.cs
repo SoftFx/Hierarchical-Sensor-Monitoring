@@ -92,6 +92,11 @@ namespace HSMDataCollector.Tests.LargeFiles
 
         internal override FileFacts Observe(string path, FileFacts facts) => FactsHook == null ? facts : FactsHook(path, facts);
 
+        /// <summary>Called on the uploader's thread at the end of every upload, while it is still the current one.</summary>
+        internal Action UploadEndingHook { get; set; }
+
+        internal override void UploadEnding() => UploadEndingHook?.Invoke();
+
         /// <summary>When set, a retry wait blocks (really) until the test sets this event: a test can look at the state in a wait.</summary>
         internal ManualResetEventSlim HoldRetries { get; set; }
 

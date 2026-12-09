@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using ColPack.Batches;
 using HSMCommon.TaskResult;
-using HSMTableBlocks;
 
 namespace HSMServer.Core.TableSensors
 {
