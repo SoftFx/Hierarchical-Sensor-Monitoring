@@ -3331,8 +3331,8 @@ namespace
             {
                 *out_json = nullptr;
                 return SetError(HSM_RESULT_NOT_FOUND, index >= log_folder_report_total_
-                    ? "Log folder report was not found."
-                    : "Log folder report is no longer kept (only the last two are).");
+                                                          ? "Log folder report was not found."
+                                                          : "Log folder report is no longer kept (only the last two are).");
             }
 
             *out_json = log_folder_reports_[index - first_kept].c_str();
