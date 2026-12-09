@@ -158,7 +158,7 @@ Version history:
 
 - **0.18.0** (#2118 part 4) — additive: a module names its log folder to the server.
   `hsm_collector_report_log_folder`, and the recorded reports `hsm_collector_log_folder_report_count` /
-  `hsm_collector_get_log_folder_report_json` (same lifetime rule as the registrations). C++:
+  `hsm_collector_get_log_folder_report_json` (the count is of every report recorded; only the last two texts are kept). C++:
   `Collector::ReportLogFolder` (noexcept, true when accepted), `LogFolderReportCount`, `LogFolderReportJson`.
   See "The module's log folder (0.18.0)" below.
 - **0.15.2** (#1848, table sensors step 6) — no ABI change: every WebSocket send of the collector (the session,
@@ -629,8 +629,10 @@ option) and module, and reads the folder through the kinds the product's type na
 - **Recording.** Each report is recorded in the canonical text of the conformance corpus
   (`{"Command":"LogFolder","Path":..,"ComputerName":..|null,"Module":..,"Folder":..}`) when it is due to be
   sent (at Start with a folder; at a call while starting or running), on every build and transport, like the
-  registrations. `hsm_collector_get_log_folder_report_json` hands out a pointer that stays valid until the
-  collector is destroyed. Scenario: `tests/conformance/collector/log_folder_contract.hsmtest`.
+  registrations, except that only the last two texts are kept, so a collector that reports often or starts many
+  times holds a bounded amount: `hsm_collector_log_folder_report_count` counts every report, an older index is
+  `HSM_RESULT_NOT_FOUND`, and a pointer from `hsm_collector_get_log_folder_report_json` stays valid until two more
+  reports are recorded (at most until the collector is destroyed). Scenario: `tests/conformance/collector/log_folder_contract.hsmtest`.
 - **Threads.** Callable from any thread, concurrently with Start and Stop; never throws across the boundary.
 
 ## Alerts (registration payload)

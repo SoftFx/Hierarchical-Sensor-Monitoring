@@ -3281,7 +3281,7 @@ namespace
                     log_folder_ = folder;
                     if (CanStartNewSensorsLocked())
                     {
-                        log_folder_reports_.push_back(BuildLogFolderReportText(computer_name_, module_, log_folder_));
+                        RecordLogFolderReportLocked();
 #if defined(HSM_COLLECTOR_HTTP)
                         if (send_wire_)
                             log_folder_post_pending_ = true;
@@ -3303,10 +3303,21 @@ namespace
             return result;
         }
 
+        // Records the report of the current folder as due (caller holds mutex_): counted, and its text kept among
+        // the last kKeptLogFolderReports, so a collector that reports often or starts many times holds a bounded
+        // amount however long it runs.
+        void RecordLogFolderReportLocked()
+        {
+            log_folder_reports_.push_back(BuildLogFolderReportText(computer_name_, module_, log_folder_));
+            ++log_folder_report_total_;
+            while (log_folder_reports_.size() > kKeptLogFolderReports)
+                log_folder_reports_.pop_front();
+        }
+
         size_t LogFolderReportCount() const
         {
             std::lock_guard<std::mutex> guard(mutex_);
-            return log_folder_reports_.size();
+            return log_folder_report_total_;
         }
 
         hsm_result_t LogFolderReportJson(size_t index, const char** out_json) const
@@ -3315,13 +3326,16 @@ namespace
                 return HSM_RESULT_INVALID_ARGUMENT;
 
             std::lock_guard<std::mutex> guard(mutex_);
-            if (index >= log_folder_reports_.size())
+            const size_t first_kept = log_folder_report_total_ - log_folder_reports_.size();
+            if (index >= log_folder_report_total_ || index < first_kept)
             {
                 *out_json = nullptr;
-                return SetError(HSM_RESULT_NOT_FOUND, "Log folder report was not found.");
+                return SetError(HSM_RESULT_NOT_FOUND, index >= log_folder_report_total_
+                    ? "Log folder report was not found."
+                    : "Log folder report is no longer kept (only the last two are).");
             }
 
-            *out_json = log_folder_reports_[index].c_str();
+            *out_json = log_folder_reports_[index - first_kept].c_str();
             ClearError();
             return HSM_RESULT_OK;
         }
@@ -3640,7 +3654,7 @@ namespace
                 // now, posted below after the registration batch, in a request of its own.
                 if (!log_folder_.empty())
                 {
-                    log_folder_reports_.push_back(BuildLogFolderReportText(computer_name_, module_, log_folder_));
+                    RecordLogFolderReportLocked();
 #if defined(HSM_COLLECTOR_HTTP)
                     log_folder_post_pending_ = send_wire_;
 #endif
@@ -7631,9 +7645,12 @@ namespace
         bool data_folder_note_said_ = false;
 #endif
         // The module's log folder (#2118 part 4), guarded by mutex_: the last folder accepted (empty: none);
-        // the recorded report texts (a deque, so the pointers hsm_collector_get_log_folder_report_json
-        // hands out survive later reports); and whether the current folder is due for a post.
+        // how many reports were recorded, and the texts of the last kKeptLogFolderReports (a deque: dropping
+        // the oldest leaves the pointers hsm_collector_get_log_folder_report_json handed out for the others
+        // valid); and whether the current folder is due for a post.
+        static constexpr size_t kKeptLogFolderReports = 2;
         std::string log_folder_;
+        size_t log_folder_report_total_ = 0;
         std::deque<std::string> log_folder_reports_;
 #if defined(HSM_COLLECTOR_HTTP)
         bool log_folder_post_pending_ = false;

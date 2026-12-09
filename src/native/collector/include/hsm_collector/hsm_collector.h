@@ -784,8 +784,10 @@ hsm_result_t hsm_collector_report_log_folder(hsm_collector_t* collector, const c
 /* The recorded log folder reports, in the canonical text of the conformance corpus
    ({"Command":"LogFolder","Path":..,"ComputerName":..|null,"Module":..,"Folder":..}): one per Start
    with a folder and one per call accepted while starting or running, recorded when the report is due
-   to be sent (on any transport). The text behind a returned pointer stays valid until the collector
-   is destroyed. */
+   to be sent (on any transport). The count is of every report recorded; the collector keeps the text
+   of the last two only, so the memory stays bounded however often it reports or starts: an older
+   index is HSM_RESULT_NOT_FOUND. The text behind a returned pointer stays valid until two more
+   reports are recorded, and at most until the collector is destroyed; copy it to keep it longer. */
 size_t hsm_collector_log_folder_report_count(const hsm_collector_t* collector);
 hsm_result_t hsm_collector_get_log_folder_report_json(
     const hsm_collector_t* collector,

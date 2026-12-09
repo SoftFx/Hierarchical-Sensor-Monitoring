@@ -11557,6 +11557,53 @@ namespace
                "the default encoder's escapes");
     }
 
+    // The recorded log folder reports stay bounded (#2118 part 4): every report and every Start is
+    // counted, only the last two texts are kept (an older index is not found), and a pointer handed out
+    // for the last one survives the next report.
+    void NativeLogFolderReportsStayBounded()
+    {
+        CollectorHandle collector = CreateCollector();
+        Require(hsm_collector_report_log_folder(collector.value, "/var/log/api-0") == HSM_RESULT_OK, "a report before Start");
+
+        size_t expected = 0;
+        std::string last_folder = "/var/log/api-0";
+        for (int cycle = 0; cycle < 10; ++cycle)
+        {
+            Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start");
+            ++expected;
+            for (int i = 1; i <= 20; ++i)
+            {
+                last_folder = "/var/log/api-" + std::to_string(cycle * 100 + i);
+                Require(hsm_collector_report_log_folder(collector.value, last_folder.c_str()) == HSM_RESULT_OK, "a report while running");
+                ++expected;
+            }
+            Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop");
+        }
+
+        Require(hsm_collector_log_folder_report_count(collector.value) == expected, "every report recorded is counted");
+
+        const char* json = nullptr;
+        Require(hsm_collector_get_log_folder_report_json(collector.value, 0, &json) == HSM_RESULT_NOT_FOUND && json == nullptr,
+                "the first report is no longer kept");
+        Require(hsm_collector_get_log_folder_report_json(collector.value, expected - 3, &json) == HSM_RESULT_NOT_FOUND,
+                "only the last two are kept");
+        Require(hsm_collector_get_log_folder_report_json(collector.value, expected, &json) == HSM_RESULT_NOT_FOUND,
+                "past the count is not found");
+        Contains(LogFolderReportJson(collector.value, expected - 2), "\"Folder\":\"/var/log/api-919\"");
+
+        const char* last = nullptr;
+        Require(hsm_collector_get_log_folder_report_json(collector.value, expected - 1, &last) == HSM_RESULT_OK && last != nullptr,
+                "the last report is kept");
+        Contains(last, "\"Folder\":\"" + last_folder + "\"");
+
+        // The next Start records one more report; the pointer to the one before it is still the same text.
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start again");
+        Require(hsm_collector_log_folder_report_count(collector.value) == expected + 1, "the Start's report is counted");
+        Contains(last, "\"Folder\":\"" + last_folder + "\"");
+        Contains(LogFolderReportJson(collector.value, expected), "\"Folder\":\"" + last_folder + "\"");
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop again");
+    }
+
     // Sensor move (#1724): hsm_sensor_set_previous_paths puts the member right after EnumOptions —
     // byte-identical to WireFormatGoldenLockTests.Registration_with_previous_paths_matches_the_native_golden_bytes —
     // drops blank entries, and clearing the list removes the member again.
@@ -13004,6 +13051,7 @@ namespace
             { "native_wire_timespan_and_version_match_net", [](const std::string&) { NativeWireTimeSpanAndVersionMatchNet(); } },
             { "native_wire_registration_json_matches_net_byte_layout", [](const std::string&) { NativeWireRegistrationJsonMatchesNetByteLayout(); } },
             { "native_wire_log_folder_json_matches_net_byte_layout", [](const std::string&) { NativeWireLogFolderJsonMatchesNetByteLayout(); } },
+            { "native_log_folder_reports_stay_bounded", [](const std::string&) { NativeLogFolderReportsStayBounded(); } },
             { "native_wire_registration_with_previous_paths_matches_net_byte_layout", [](const std::string&) { NativeWireRegistrationWithPreviousPathsMatchesNetByteLayout(); } },
             { "native_default_sensor_wire_matches_net", [](const std::string&) { NativeDefaultSensorWireMatchesNet(); } },
             { "native_default_sensor_group_composition", [](const std::string&) { NativeDefaultSensorGroupComposition(); } },
