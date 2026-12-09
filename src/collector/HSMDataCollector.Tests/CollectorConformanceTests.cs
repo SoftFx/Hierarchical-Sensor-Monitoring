@@ -1232,6 +1232,27 @@ namespace HSMDataCollector.Tests
                     SessionServer(state).StaySilentFor(int.Parse(step.Arg(0)));
                     break;
 
+                case "session_server_stay_silent_on_list":
+                    SessionServer(state).StaySilentOnListContaining(step.Arg(0), int.Parse(step.Arg(1)));
+                    break;
+
+                case "stop_waits_before_value_loops_for_list":
+                {
+                    // text|timeout_ms (#2013): the next stops, right before they stop the loops of the value queues (which
+                    // still send), wait until the server has a list request that contains the text, at most the timeout;
+                    // then a session_server_stay_silent_on_list still armed is lifted.
+                    var server = SessionServer(state);
+                    var text = step.Arg(0);
+                    var holdFor = TimeSpan.FromMilliseconds(int.Parse(step.Arg(1)));
+
+                    state.Collector.BeforeQueueLoopsStopForTests = () => Task.Run(() =>
+                    {
+                        SpinWait.SpinUntil(() => server.Requests.Any(r => r.Op == "list" && r.Frame.Contains(text)), holdFor);
+                        server.StaySilentOnListContaining(text, 0);
+                    });
+                    break;
+                }
+
                 case "session_server_stop_answering_pings":
                     SessionServer(state).StopAnsweringPings();
                     break;

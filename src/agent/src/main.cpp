@@ -8,8 +8,14 @@
 //   --vector-from <dir>     with --install: the bundle's vector folder; install or update the
 //                           agent's Vector (service HsmVector, #2040) from it. --install registers
 //                           HsmVector for a Vector already beside the exe; --uninstall removes it
-//   --apply-update          detached helper: waits for service to stop, swaps binaries, restarts
-//                           with health gate (epic #1174)
+//   --check-update         print the installed version and the one the server offers; changes
+//                           nothing (#2026)
+//   --update [--allow-downgrade] [--allow-untrusted]
+//                           install the version the server offers when it is newer (any version
+//                           with the first flag): stops the service, swaps the binary, starts it
+//                           again and waits for the health gate (#2026). The server's certificate
+//                           is verified; the second flag accepts one that is not trusted. Both
+//                           update commands need elevation and an installed service, as --install does
 //   --restart-service       detached helper: waits for service to stop, then restarts it (no swap) —
 //                           applies a config change pushed by a server directive (#1198)
 //   --config <path>         override the config.json location (default %ProgramData%\HSM Agent)
@@ -17,6 +23,9 @@
 //                           allow the agent's Vector to read <folder> (#2118 part 7, requires elevation):
 //                           adds it to readRoots of %ProgramData%\HSM\logs-policy.json and grants
 //                           NT SERVICE\HsmVector read of it, in one action
+//
+// One mode per command: two different mode flags are refused (exit 1). The last one used to win,
+// which let a mistyped --check-update --update update where an inventory was meant (#2033).
 //
 // The single signed binary is identical across every product download; only the bundled config.json
 // differs (epic #1167 signed-exe invariant).
@@ -26,6 +35,7 @@ namespace hsm { namespace agent { const char* BuildTimestamp(); } }
 #include "agent/agent_runtime.hpp"
 #include "agent/allow_logs_folder.hpp"
 #include "agent/apply_update.hpp"
+#include "agent/update_command.hpp"
 #include "agent/config.hpp"
 #include "agent/event_log.hpp"
 #include "agent/exit_codes.hpp"
@@ -80,7 +90,10 @@ namespace
                      "  --install      register the auto-start service (requires elevation)\n"
                      "  --uninstall    remove the service and the agent's Vector (requires elevation)\n"
                      "  --vector-from <dir>  with --install: install or update the agent's Vector from <dir>\n"
-                     "  --apply-update apply a staged update (spawned automatically by the agent)\n"
+                     "  --check-update print the installed version and the one the server offers (changes nothing)\n"
+                     "  --update       install the version the server offers when it is newer; with\n"
+                     "                 --allow-downgrade also an older one (stops and restarts the service);\n"
+                     "                 the server's certificate is verified unless --allow-untrusted is given\n"
                      "  --restart-service  bounce the service to apply a config change (spawned automatically)\n"
                      "  --config <p>   use config file <p> (default: %ProgramData%\\HSM Agent\\config.json)\n"
                      "  --allow-logs-folder <folder>  allow the agent's Vector to read <folder> (product logs;\n"
@@ -193,6 +206,12 @@ namespace
         g_console_runtime.store(nullptr);
         return rc;
     }
+    // The flags that say what the command does. One of them per command; the rest qualifies.
+    bool IsModeFlag(const std::wstring& arg)
+    {
+        return arg == L"--install" || arg == L"--uninstall" || arg == L"--console" || arg == L"--service" || arg == L"--update" ||
+               arg == L"--check-update" || arg == L"--restart-service";
+    }
 } // namespace
 
 int wmain(int argc, wchar_t** argv)
@@ -203,13 +222,39 @@ int wmain(int argc, wchar_t** argv)
     std::wstring config_path = DefaultConfigPath();
     std::wstring vector_from;
     std::wstring allow_folder;
+    bool allow_downgrade = false; // qualifies --update only
+    bool allow_untrusted = false; // qualifies --update only
+
+    // Read before anything is reported. 2, the usage-error exit code below, is also the "rolled
+    // back" outcome of --update (apply_update.hpp): a command that asks for an update must not
+    // seem to report one because of a misspelt flag.
+    bool update_asked = false;
+    for (int i = 1; i < argc; ++i)
+        update_asked = update_asked || std::wstring(argv[i]) == L"--update";
 
     for (int i = 1; i < argc; ++i)
     {
         const std::wstring arg = argv[i];
-        if (arg == L"--install" || arg == L"--uninstall" || arg == L"--console" || arg == L"--service" || arg == L"--apply-update" || arg == L"--restart-service")
+        if (IsModeFlag(arg))
         {
+            // One mode per command. Two different ones are a mistyped command, and which one would
+            // run was the last one's luck: --check-update --update updated where an inventory was
+            // meant. The same mode twice is one.
+            if (!mode.empty() && mode != arg)
+            {
+                std::wcerr << L"hsm-agent: two modes in one command: " << mode << L" and " << arg << L"\n";
+                PrintUsage();
+                return 1; // not 2 either: see update_asked above
+            }
             mode = arg;
+        }
+        else if (arg == L"--allow-downgrade")
+        {
+            allow_downgrade = true;
+        }
+        else if (arg == L"--allow-untrusted")
+        {
+            allow_untrusted = true;
         }
         else if (arg == L"--config" && i + 1 < argc)
         {
@@ -217,6 +262,13 @@ int wmain(int argc, wchar_t** argv)
         }
         else if (arg == L"--allow-logs-folder" && i + 1 < argc)
         {
+            // A mode with an argument: the same one-mode rule as above.
+            if (!mode.empty() && mode != arg)
+            {
+                std::wcerr << L"hsm-agent: two modes in one command: " << mode << L" and " << arg << L"\n";
+                PrintUsage();
+                return 1;
+            }
             mode = arg;
             allow_folder = argv[++i];
         }
@@ -239,8 +291,19 @@ int wmain(int argc, wchar_t** argv)
         {
             std::wcerr << L"hsm-agent: unknown argument: " << arg << L"\n";
             PrintUsage();
-            return 2;
+            return update_asked ? 1 : 2;
         }
+    }
+
+    // Both flags qualify --update: on their own they are a misspelt command, not an update.
+    if ((allow_downgrade || allow_untrusted) && mode != L"--update")
+    {
+        if (allow_downgrade)
+            std::wcerr << L"hsm-agent: --allow-downgrade qualifies --update.\n";
+        if (allow_untrusted)
+            std::wcerr << L"hsm-agent: --allow-untrusted qualifies --update.\n";
+        PrintUsage();
+        return 1; // not 2 either: see update_asked above
     }
 
     if (mode == L"--install")
@@ -257,7 +320,7 @@ int wmain(int argc, wchar_t** argv)
     if (!vector_from.empty())
     {
         std::cerr << "hsm-agent: --vector-from is used only with --install\n";
-        return 2;
+        return update_asked ? 1 : 2; // see update_asked above
     }
     if (mode == L"--uninstall")
     {
@@ -270,8 +333,10 @@ int wmain(int argc, wchar_t** argv)
     }
     if (mode == L"--allow-logs-folder")
         return RunAllowLogsFolder(allow_folder);
-    if (mode == L"--apply-update")
-        return RunApplyUpdate();
+    if (mode == L"--update")
+        return RunUpdate(config_path, allow_downgrade, allow_untrusted);
+    if (mode == L"--check-update")
+        return RunCheckUpdate(config_path);
     if (mode == L"--restart-service")
         return RunRestartService();
 

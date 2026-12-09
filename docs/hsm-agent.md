@@ -48,6 +48,8 @@ at `%ProgramData%\HSM Agent\config.json` (the default location). The bundled `in
 hsm-agent --console            run in the foreground (Ctrl-C to stop) — debugging
 hsm-agent --install            register the auto-start service (Administrator)
 hsm-agent --uninstall          stop + remove the service (Administrator)
+hsm-agent --check-update       print the installed version and the server's (Administrator; see "Update")
+hsm-agent --update             install the version the server offers (Administrator; see "Update")
 hsm-agent --config <path>      use a config file other than the default
 (no arguments)                 service mode — used by the Windows SCM
 ```
@@ -58,6 +60,70 @@ Run **`uninstall.cmd`** (self-elevating), or `hsm-agent.exe --uninstall`. This s
 `HSMAgent` service and removes the Event Log source. The `%ProgramData%\HSM Agent` data/log folder is
 left in place.
 
+## Update
+
+The agent does not update itself and cannot be made to: the server only serves the binary. An
+administrator updates a machine, from an **Administrator** prompt on it (over SSH, RDP, PowerShell
+Remoting or an orchestrator):
+
+```
+"%ProgramFiles%\HSM Agent\hsm-agent.exe" --check-update
+"%ProgramFiles%\HSM Agent\hsm-agent.exe" --update
+```
+
+Run them **as the installed exe**: the binary the `HSMAgent` service is registered with, wherever
+the agent is installed (the default folder is shown above). Run from another copy (one taken from a
+downloaded archive), each exits with 1 and names that exe: it would compare that copy's version
+instead of the installed agent's, and a copy cannot replace the binary the service runs.
+
+- **`--check-update`** prints the installed version and the one the server offers, and changes nothing
+  — a fleet can be inventoried with it.
+- **`--update`** downloads the version the server offers when it is newer, stops the service, replaces
+  the installed exe, starts the service again and waits up to 30 s until it is running (its health
+  gate). If the new version does not come up, it is stopped — one that hangs while starting is
+  ended — and the previous one is put back and started. The service is left as it was: running when
+  it ran, stopped again when it had been stopped (the gate has to start it for a moment). A disabled
+  service is refused. Waiting for the service's process to exit and ending a hung one take the
+  rights the administrator's token has to a process that runs as SYSTEM; where it has none,
+  `SeDebugPrivilege` is switched on for that call alone. With neither — a token a policy stripped
+  of that privilege — the command says so: the update goes on without the wait, and a version that
+  hangs is left running (exit 1). `--config <path>` selects the config as in every mode;
+  the service itself keeps reading `%ProgramData%\HSM Agent\config.json`.
+- The same version is "already up to date". An **older** version is installed only with
+  `--update --allow-downgrade` (to take back a bad release: point the server at the older agent release
+  first). The agent gone back to has the self-update again. By then this version may have
+  rewritten `config.json` without its `update` section, so 0.6.7 updates itself as if the switch
+  was never set: set `"update": { "enabled": false }` again on a machine where it was off. (Not
+  on a server whose certificate the config does not trust: 0.6.7 never updated itself there.
+  0.6.6 and earlier cannot read the manifest of a server without self-update, see below.)
+- **`--update` verifies the server's certificate.** For a self-signed one add `--allow-untrusted`: the
+  binary is then checked by its SHA-256 alone, which came over the same connection, and the update says
+  so. `--check-update` and the sensor data are not affected. The flag has no effect when the config
+  does not allow untrusted certificates; the command says so. Every request goes over TLS; an `http://`
+  server address too, as the agent always sends it.
+
+Exit codes, so that a script can tell the outcomes apart:
+
+| Code | `--check-update` | `--update` |
+|---|---|---|
+| 0 | up to date | updated, or already up to date |
+| 10 | the server offers a newer version | — |
+| 11 | the server offers an older version | older version: `--allow-downgrade` is needed |
+| 1 | error | error, nothing was changed; or the machine is not as it was, and the message says what is left: the previous version could not be put back or started again, or the new one would not stop for the rollback |
+| 2 | — | the new version did not pass the health gate (it did not start, or did not reach RUNNING within 30 s), was rolled back; the previous version runs again |
+
+A misspelt argument exits with 1 when `--update` was asked for, so that a script never reads a typo
+as an outcome of the update. Two different mode flags in one command (`--check-update --update`) exit
+with 1 too: one mode per command, where the last one used to win.
+
+The other way to update is to download a fresh archive and run its install script again; that is also
+the way for an agent older than 0.6.8, which has no `--update`. An agent of 0.6.7 still updates itself
+once it finds a newer version on the server, at its daily check, and 0.6.8 is its last such update —
+except one whose config accepts an untrusted server certificate: the self-update never ran there. An
+agent up to 0.6.6 cannot read the version manifest of a server without self-update (#2026: it has no
+`updateEnabled`, which those versions require) and stops updating itself there: update it from the
+previous server first, or with the install script.
+
 ## Configuration reference
 
 Default location `%ProgramData%\HSM Agent\config.json`. Only `server.address` and `server.accessKey`
@@ -66,10 +132,10 @@ are required; everything else has a default.
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `server.address` | — (required) | HSM Sensor API base URL, e.g. `https://hsm.company.com` |
-| `server.port` | `443` | HSM server port (one port for everything since #1590; see "Retired ports" below for 44330/44333) |
+| `server.port` | `443` | HSM server port (one port for everything since #1590; see "Retired ports" below for 44330/44333). A port written into `server.address` is ignored, for the data and for `--update` alike |
 | `server.accessKey` | — (required) | per-product access key (GUID) |
-| `server.allowUntrustedCertificate` | `false` | accept a self-signed server certificate |
-| `server.transport` | `"session"` | `"session"` (the default since 0.6.0): one WebSocket to the server's collector session endpoint, nothing over the HTTP routes and no fallback to them; values, files and server directives all travel on it. Needs HSMServer 3.43.0 or later. `"http"`: a request per batch, for an older server or a proxy that does not pass WebSockets. Any other value refuses to start. The periodic update check runs either way |
+| `server.allowUntrustedCertificate` | `false` | accept a self-signed server certificate (not by `--update`: see [Update](#update)) |
+| `server.transport` | `"session"` | `"session"` (the default since 0.6.0): one WebSocket to the server's collector session endpoint, nothing over the HTTP routes and no fallback to them; values, files and server directives all travel on it. Needs HSMServer 3.43.0 or later. `"http"`: a request per batch, for an older server or a proxy that does not pass WebSockets. Any other value refuses to start. |
 | `identity.computerName` | `"auto"` | `"auto"`/blank → the machine host name |
 | `identity.module` | `"HSM Agent"` | module segment for module sensors |
 | `sensors.computer` | `true` | umbrella host bundle (CPU/RAM/disks/network/OS info) |
@@ -82,6 +148,10 @@ are required; everything else has a default.
 | `topCpu.minPercent` | `1.0` | skip processes below this %CPU (of the whole machine) |
 | `topCpu.count` | `10` | how many of the busiest exe names to post per tick |
 | `productVersion` | `"1.0.0.0"` | version reported by module sensors |
+
+`--update` works in the folder the service's `hsm-agent.exe` is in, wherever the agent is
+installed. If a new version does not pass its health gate, the previous one is put back and the
+service is started again on it.
 
 When `topCpu.enabled` is `true`, every `periodMs` the agent samples CPU usage of all processes,
 aggregates by **executable name** (all `chrome.exe` instances summed), and posts the CPU% of the
@@ -114,9 +184,12 @@ are upgraded, and the server cannot see a connection that never arrives.
 - **Older agents** only log `Could not connect to server`. Set `"port": 443` under `"server"` in
   `%ProgramData%\HSM Agent\config.json` and restart the service (`sc stop HSMAgent`, then
   `sc start HSMAgent`), or reinstall from a freshly downloaded bundle.
-- **To let older agents update themselves first:** upgrade the server image to one that ships agent
-  0.5.50 or later while the old ports still answer, wait until the agents report the new version
-  (`.module/Version`), and only then replace the server's compose files.
+- **To let older agents update themselves first** (agents up to 0.6.7, which still update themselves
+  from a server that permits it): upgrade the server image to one that ships agent 0.5.50 or later
+  **and still has agent self-update** — a release earlier than the one that removed it, #2026 — while
+  the old ports still answer, wait until the agents report the new version (`.module/Version`), and
+  only then replace the server's compose files. On a server without self-update, update the agents by
+  hand first: `--update` from agent 0.6.8 on (see "Update"), the install script again for older ones.
 - A server that itself listens on 44330 (no proxy, `Kestrel.Port` set to it) keeps working: the agent
   leaves a retired port alone for as long as it answers.
 
@@ -133,7 +206,7 @@ key belongs to (note the literal `.computer` segment). Verify via the server UI 
 - **Service state.** `sc query HSMAgent` should show `RUNNING` with `START_TYPE` Auto. On a crash the
   service auto-restarts (failure-actions) after a minute.
 - **"Cannot connect to server".** Check `server.address`/`port` reachability from the machine, and the
-  access key. If `port` is 44330 or 44333, see "Retired ports 44330 / 44333" above: the fix is `"port": 443`. For a self-signed server certificate set `server.allowUntrustedCertificate: true`.
+  access key. If `port` is 44330 or 44333, see "Retired ports 44330 / 44333" above: the fix is `"port": 443`. For a self-signed server certificate set `server.allowUntrustedCertificate: true`; `--update` then also needs `--allow-untrusted` (see "Update").
 - **Foreground debugging.** Run `hsm-agent --console` to see live log output on stderr.
 - **Not started by the SCM.** Running `hsm-agent.exe` with no arguments from a console prints guidance —
   that mode is for the service manager; use `--console` for a foreground run.

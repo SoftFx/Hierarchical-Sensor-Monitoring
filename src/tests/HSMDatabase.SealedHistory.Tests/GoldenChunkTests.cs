@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using ColPack.Format;
 using HSMCommon.Model;
 using HSMDatabase.SealedHistory;
 using HSMDatabase.SealedHistory.Format;
@@ -116,15 +117,15 @@ namespace HSMDatabase.SealedHistory.Tests
             foreach (var name in GoldenInputs.Names)
             {
                 var rows = GoldenInputs.Build(name);
-                modes.Add(StringColumn.ChooseMode(rows.Select(r => r.Value.Comment).ToArray()));
+                modes.Add(StringColumnModes.Of(rows.Select(r => r.Value.Comment).ToArray()));
                 if (rows[0].Value is StringValue)
-                    modes.Add(StringColumn.ChooseMode(rows.Select(r => ((StringValue)r.Value).Value).ToArray()));
+                    modes.Add(StringColumnModes.Of(rows.Select(r => ((StringValue)r.Value).Value).ToArray()));
 
                 if (GoldenInputs.IsTemplateCase(name))
-                    Assert.Equal(StringColumn.ModeTemplate, StringColumn.ChooseMode(GoldenInputs.TemplateColumn(name)));
+                    Assert.Equal(StringColumnModes.Template, StringColumnModes.Of(GoldenInputs.TemplateColumn(name)));
             }
 
-            Assert.Equal(new byte[] { StringColumn.ModeConstant, StringColumn.ModeDictionary, StringColumn.ModeTemplate }, modes.Order());
+            Assert.Equal(new byte[] { StringColumnModes.Constant, StringColumnModes.Dictionary, StringColumnModes.Template }, modes.Order());
         }
 
         [Fact]

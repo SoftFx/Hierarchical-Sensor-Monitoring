@@ -244,11 +244,11 @@ This is the supported setup, the same file as [`docker-compose.yml`](https://git
 # profile; without it this file starts exactly app and caddy. See .env.example.
 
 # Every container's own output (docker logs): Docker's json-file driver keeps it unbounded by default; these
-# limits keep at most 3 files of 10 MB per container. HSM's own logs are files under ./Logs, not this output.
+# limits keep at most 3 files of 50 MB per container. HSM's own logs are files under ./Logs, not this output.
 x-hsm-logging: &hsm-logging
   driver: json-file
   options:
-    max-size: '10m'
+    max-size: '50m'
     max-file: '3'
 
 # The bundled log store's instances (below) differ only in their class, retention and disk cap.
@@ -406,7 +406,8 @@ What must stay as it is, if you ever adapt it:
 | Part | Why |
 |---|---|
 | No ports on app | HSM is reachable only through Caddy in this compose setup. |
-| `healthcheck` on `app` + `condition: service_healthy` | Caddy starts only when HSM is serving. The check is an HTTPS request to the Sensor API every 5 min: `docker ps` shows `starting`, then `healthy`, and `unhealthy` if the server stops answering. From this version on the HSM image carries the same check itself, so any deployment — including `docker-compose.direct.yml` and a plain `docker run` — shows HSM's health; the copy here is kept identical so this file also works with an older image. HSM gets 10 minutes to load its database, plus 3 failed probes; past that `app` is `unhealthy`, `docker compose up` reports "dependency failed to start" and Caddy is not created. A database that needs longer: raise `start_period`. A very old installation converts its history on the first start of a new version, which can take longer than that. The conversion keeps running inside the container: wait until `docker ps` shows `hsm-server` healthy again (`docker logs hsm-server` shows `Now listening`), then run `docker compose up -d` again — repeating it earlier gives the same error, and restarting the container only starts the conversion over. |
+| `healthcheck` on `app` + `condition: service_healthy` | Caddy starts only when HSM is serving. The check is an HTTPS request to the Sensor API every 5 min: `docker ps` shows `starting`, then `healthy`, and `unhealthy` if the server stops answering. From this version on the HSM image carries the same check itself, so any deployment — including `docker-compose.direct.yml` and a plain `docker run` — shows HSM's health; the copy here is kept identical so this file also works with an older image. HSM gets 10 minutes to load its database, plus 3 failed probes; past that `app` is `unhealthy`, `docker compose up` reports "dependency failed to start" and Caddy is not created. A database that needs longer: raise `start_period`. A very old installation converts its history on the first start of a new version, which can take longer than that. The conversion keeps running inside the container: wait until `docker ps` shows `hsm-server` healthy again (`Now listening` shows up in `Logs/HSM-all-log.txt`; `docker logs hsm-server` stays empty — HSM logs only to `Logs/`), then run `docker compose up -d` again — repeating it earlier gives the same error, and restarting the container only starts the conversion over. |
+| `logging` on `app` and `caddy` | Caps what Docker keeps of each container's output (`docker logs`): at most 3 files of 50 MB per container. Without it that file grows for as long as the container lives. HSM's own logs under `Logs/` are separate. The cap is fixed when a container is created, so it applies to containers created after this block was added; `docker compose up -d` recreates both services when their definition changes — that recreate restarts `hsm-server` (normal startup and database load, the healthcheck budget above applies) and reloads `hsm-caddy`, so pick the moment like for any server restart. |
 | Every site proxies to the single upstream app:443 | The web UI and the Sensor API share one listener (#1590), so 443 serves both. There are no sites for the old 44330/44333 ports any more (#1696): a client still pointed at one gets a refused connection. |
 | tls_insecure_skip_verify on the upstream | HSM serves its own HTTPS certificate inside the compose network. |
 | HSM_DOMAIN and HSM_CERTIFICATE in Caddy's environment | The entrypoint validates the mode and selects exactly one TLS source. No automatic fallback is used. |

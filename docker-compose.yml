@@ -50,11 +50,11 @@
 # profile; without it this file starts exactly app and caddy. See .env.example.
 
 # Every container's own output (docker logs): Docker's json-file driver keeps it unbounded by default; these
-# limits keep at most 3 files of 10 MB per container. HSM's own logs are files under ./Logs, not this output.
+# limits keep at most 3 files of 50 MB per container. HSM's own logs are files under ./Logs, not this output.
 x-hsm-logging: &hsm-logging
   driver: json-file
   options:
-    max-size: '10m'
+    max-size: '50m'
     max-file: '3'
 
 # The bundled log store's instances (below) differ only in their class, retention and disk cap.

@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using ColPack.Format;
 using HSMCommon.Model;
 
 namespace HSMDatabase.SealedHistory.Format

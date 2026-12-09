@@ -1,3 +1,4 @@
+using ColPack.Batches;
 using HSMServer.Core.Model;
 using HSMServer.Core.Tests.Infrastructure;
 using HSMServer.Core.Tests.MonitoringCoreTests;

@@ -1,6 +1,7 @@
+using ColPack.Batches;
 using HSMTableBlocks;
 using Xunit;
-using T = HSMTableBlocks.TableColumnType;
+using T = ColPack.Batches.TableColumnType;
 
 namespace HSMTableBlocks.Tests
 {

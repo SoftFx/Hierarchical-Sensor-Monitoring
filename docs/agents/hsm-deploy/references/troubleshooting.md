@@ -29,13 +29,16 @@ before Kestrel starts listening, and it keeps running even after compose gave up
 Recovery: wait, do not restart.
 
 ```bash
-ssh -p <port> <ssh> 'docker logs hsm-server --tail 20'   # watch for "Now listening"
+ssh -p <port> <ssh> 'grep -h "Now listening" <dir>/Logs/HSM-all-log.txt | tail -1'
 ssh -p <port> <ssh> 'docker inspect hsm-server --format "{{.State.Health.Status}}"'
 ```
 
-When logs show `Now listening` and health turns `healthy` (next probe can be up to
-5 min away), run `up -d` again with the machine's full `-f` file set (see the top
-of this file) — it then only creates Caddy.
+`docker logs hsm-server` is not where to watch: HSM clears the console providers and
+logs only to `Logs/` (nlog.config), so it stays empty in normal operation. `Now listening`
+appears in the mounted `<dir>/Logs/HSM-all-log.txt` as soon as Kestrel listens; health
+turns `healthy` on the next probe, which can be up to 5 min away. When the file shows
+`Now listening` and health is `healthy`, run `up -d` again with the machine's full `-f`
+file set (see the top of this file) — it then only creates Caddy.
 **Restarting `hsm-server` during the migration starts the migration over.** Re-running
 `up -d` while it is still migrating fails the same way; that is expected, not a new
 error.
@@ -149,6 +152,14 @@ and `Logs/Archives/HSM-structured-log-*.json`, up to ~6 GiB — their NLog targe
 deleted, so nothing ever rotates them; `rm -f` them once), and the two removed
 log-store containers with their named volumes — see the note under
 "Old `.env` after a compose file upgrade".
+
+Docker's own log of container output (`docker logs`, under `/var/lib/docker/containers/`)
+is capped by the `logging` block of both compose files: 50 MB x 3 files per container.
+A container created before that block has no cap until it is recreated — `up -d` recreates
+a service whose definition changed, which here means both: `hsm-server` restarts with its
+normal startup and database load (the health budget of the first section above), and
+`hsm-caddy` reloads. Pick the moment like for any server restart: the Sensor API and the
+Web UI are unavailable while the database loads, and collectors queue or retry.
 
 ## `docker compose pull` fails (rate limit / network)
 

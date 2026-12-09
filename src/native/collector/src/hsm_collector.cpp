@@ -3803,8 +3803,9 @@ namespace
             StopSelfMonitor();
 
             // Large files (#1887): the upload in progress is cut (it continues after the next Start) and
-            // the uploader is joined, before the session it uses is closed.
-            StopLargeFiles();
+            // the uploader is joined, before the session it uses is closed. The routed values no begin was
+            // answered for go back to the queue only once the worker is joined (#2013, below).
+            StopLargeFileUploader();
 
             // The table sensors (#1848): rows are refused from now on, the tick is joined, every buffer
             // is taken and packed, and the losses so far go to the overflow sensor through the fold
@@ -3866,7 +3867,13 @@ namespace
             // posted just before Stop); a send failure or an exhausted stop budget drops the
             // remainder (the graceful stop must not hang on a dead transport) — same contract as
             // the C# stop flush.
+            if (before_worker_stop_for_tests_)
+                before_worker_stop_for_tests_();
             StopWorker();
+            // The routed values no begin was answered for, back to the queue for the drain below (#2013): given
+            // back while the worker still ran, one could be sent by it, its send cancelled by StopWorker after
+            // the server had stored it, re-enqueued, and sent a second time by the drain.
+            ReleaseRoutedLargeFiles();
             if (tables != nullptr)
                 tables->StartDrain();
             DrainQueueOnStop(terminal);
@@ -5716,10 +5723,17 @@ namespace
                 // Back to today's path: the value as it was queued (its time kept), never routed again. Into the
                 // queue whatever the collector's state: a stop gives these back before its drain sends them.
                 const FileRoute back = route;
+                // A given-back value is older than everything queued while it waited, so a full queue drops and counts
+                // it, as it does a retry, instead of evicting a newer value: at a stop the give-back comes after the
+                // flushed last values and bars (#2013), which it must not push out.
                 routed->back_to_queue = [this, back](const large_files::RoutedFile&) {
-                    Enqueue(OutgoingFileJson(back.path, *back.content, back.name, back.extension, back.status, back.comment, back.time_ms), /*is_file=*/true);
+                    std::string json = OutgoingFileJson(back.path, *back.content, back.name, back.extension, back.status, back.comment, back.time_ms);
                     {
                         std::lock_guard<std::mutex> guard(queue_mutex_);
+                        if (queue_.size() >= static_cast<size_t>(max_queue_size_))
+                            queue_overflow_count_.fetch_add(1, std::memory_order_relaxed);
+                        else
+                            queue_.push_back(QueuedPayload{ std::move(json), QueueStamp{ queue_clock_->SteadyNowMs(), /*is_file*/ true }, nullptr });
                         dispatch_kick_ = true;
                     }
                     queue_cv_.notify_all();
@@ -5739,6 +5753,24 @@ namespace
             if (files != nullptr)
                 files->Stop();
         }
+
+        void StopLargeFileUploader() noexcept
+        {
+            large_files::LargeFiles* files = LargeFilesFor(false);
+            if (files != nullptr)
+                files->StopUploader();
+        }
+
+        void ReleaseRoutedLargeFiles() noexcept
+        {
+            large_files::LargeFiles* files = LargeFilesFor(false);
+            if (files != nullptr)
+                files->ReleaseRouted();
+        }
+
+    public:
+        // For tests (#2013): called by a stop right before it joins the worker, while the worker still sends.
+        std::function<void()> before_worker_stop_for_tests_;
 
     private:
 #if defined(HSM_COLLECTOR_LARGE_FILES)
@@ -11190,5 +11222,10 @@ namespace hsm::collector::large_files::test
     {
         auto* files = collector->impl->LargeFilesFor(false);
         return files != nullptr ? files->RoutedWaitingForTests() : 0;
+    }
+
+    void BeforeWorkerStop(hsm_collector_t* collector, std::function<void()> hook)
+    {
+        collector->impl->before_worker_stop_for_tests_ = std::move(hook);
     }
 } // namespace hsm::collector::large_files::test

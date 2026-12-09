@@ -78,6 +78,10 @@ hsm-agent --allow-logs-folder <folder>
                                   %ProgramData%\HSM\logs-policy.json and grants NT SERVICE\HsmVector
                                   read of it (and pass-through, not listing, of the
                                   folders above it); idempotent
+hsm-agent --check-update          print the installed version and the server's (Administrator)
+hsm-agent --update                install the version the server offers when it is newer
+                                  (--allow-downgrade: also an older one; --allow-untrusted: a
+                                  server certificate that is not trusted) (Administrator)
 hsm-agent --config <path>         override the config location
 (no arguments)                    service mode — used by the Windows SCM
 ```
@@ -88,6 +92,10 @@ covers changes nothing, so allowing a parent folder covers the modules that appe
 It refuses, changing nothing, a relative or missing folder, a junction or link on the way, an 8.3
 short name and the agent's own folders. The agent reads the policy again within 30 s: nothing to
 restart. Details: `aicontext/features/agent/feature.md` → *Vector's account and the folders' security*.
+
+The agent does not update itself: an administrator runs `--check-update` or `--update` on the machine,
+as the installed exe (a copy is refused) (#2026; both need the installed service; exit codes in
+[docs/hsm-agent.md](../../docs/hsm-agent.md#update)).
 
 Install drops the service `HSMAgent` as **Automatic (Delayed)** with crash auto-restart, and
 registers the `HSMAgent` Event Log source. Logs go to the Windows **Application** Event Log
@@ -103,8 +111,8 @@ Default location: `%ProgramData%\HSM Agent\config.json` (see
 | `server.address` | — (required) | HSM Sensor API base URL |
 | `server.port` | `443` | HSM server port |
 | `server.accessKey` | — (required) | per-product access key |
-| `server.allowUntrustedCertificate` | `false` | accept a self-signed server cert |
-| `server.transport` | `"session"` | `"session"` (the default since 0.6.0): one WebSocket to the server's collector session endpoint, nothing over the HTTP routes and no fallback to them; values, files and server directives all travel on it. Needs HSMServer 3.43.0 or later. `"http"`: a request per batch, for an older server or a proxy that does not pass WebSockets. Any other value refuses to start. The periodic update check runs either way |
+| `server.allowUntrustedCertificate` | `false` | accept a self-signed server cert (not by `--update`: it needs `--allow-untrusted`) |
+| `server.transport` | `"session"` | `"session"` (the default since 0.6.0): one WebSocket to the server's collector session endpoint, nothing over the HTTP routes and no fallback to them; values, files and server directives all travel on it. Needs HSMServer 3.43.0 or later. `"http"`: a request per batch, for an older server or a proxy that does not pass WebSockets. Any other value refuses to start. |
 | `identity.computerName` | `"auto"` | `"auto"`/blank → the machine host name |
 | `identity.module` | `"HSM Agent"` | module segment for module sensors |
 | `sensors.computer` | `true` | umbrella host bundle (CPU/RAM/disks/network/OS) |

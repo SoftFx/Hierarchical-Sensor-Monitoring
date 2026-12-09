@@ -5,7 +5,6 @@ setlocal
 ::
 :: Expected layout (cmake copies exe here automatically after build):
 ::   install-hsmagent-service.cmd  <- this file
-::   update-hsmagent-service.cmd
 ::   uninstall-hsmagent-service.cmd
 ::   hsm-agent.exe                 <- built by cmake, gitignored
 ::   vector\                       <- optional: fetch-vector.ps1 output (bin\vector.exe + licences)

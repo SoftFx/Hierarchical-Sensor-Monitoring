@@ -1,12 +1,12 @@
 # HSM Agent — Codex Instructions
 
-Directory-scoped rules for `src/agent/` (the native Windows self-update HSM Agent). These supplement
+Directory-scoped rules for `src/agent/` (the native Windows HSM Agent). These supplement
 the root [`CLAUDE.md`](../../CLAUDE.md); where a rule here refines the root, the more specific rule wins.
 
-## Versioning — the agent version is the self-update delivery key
+## Versioning — the agent version is what the update compares
 
-The agent version is **not** just a release-time package number — it is the value the self-update
-channel compares to decide whether a deployed agent receives a new binary.
+The agent version is **not** just a release-time package number — it is the value `hsm-agent.exe
+--update` compares to decide whether a deployed agent receives a new binary (#2026).
 
 - **Location:** `project(HsmAgent VERSION x.y.z ...)` in [`CMakeLists.txt`](CMakeLists.txt), compiled in
   as `HSM_AGENT_VERSION`.
@@ -16,17 +16,19 @@ channel compares to decide whether a deployed agent receives a new binary.
   (new/changed log events, a sensor fix, a transport change) still produces a different agent binary
   and MUST bump `HsmAgent VERSION` to reach already-deployed agents. This overrides the root
   "Versioning" rule ("bump only when preparing a release") for this directory.
-- **Why:** self-update ships a binary only when the server-advertised version is **strictly greater**
-  than the running one — `src/update_checker.cpp` compares semver major → minor → patch; the server
-  advertises `GET /api/agent/version` from its staged `wwwroot/agent/`. A same-version rebuild, even
-  with real behavior changes, is invisible: every deployed agent reports "already up to date" and
-  never receives it.
+- **Why:** `--update` installs a binary only when the server-advertised version is **strictly greater**
+  than the running one (or older with `--allow-downgrade`) — `src/version.cpp` compares semver
+  major → minor → patch; the server advertises `GET /api/agent/version` from its staged
+  `wwwroot/agent/`. A same-version rebuild, even with real behavior changes, is invisible: every
+  deployed agent reports "already up to date" and never receives it. The agent does not update itself
+  (#2026 removed the self-update of epic #1174): an administrator runs the command on each machine.
 - **Exception:** pure test-only, doc-only, or behavior-neutral refactors that leave the shipped
   binary's observable behavior identical do not need a bump.
 
 **Precedent:** the #1221 collector logging events did not bump `HsmAgent VERSION` (stayed `0.5.24`),
-so a rebuilt agent could only be delivered by a manual binary swap — self-update saw `0.5.24 == 0.5.24`
-and declined. Bumping to `0.5.25` in that PR would have let the running agents pick it up on their own.
+so a rebuilt agent could only be delivered by a manual binary swap — the version check saw
+`0.5.24 == 0.5.24` and declined (then through the agent's own self-update). Bumping to `0.5.25` in
+that PR would have let the update deliver it.
 
 ## Release channel — how a built agent reaches servers (#1298)
 
@@ -42,7 +44,7 @@ compiles this code.
   `scripts/local-docker-build.ps1` download the release pinned in
   `src/server/HSMServer/agent-release.txt` and verify its SHA-256. To ship a newer agent to servers,
   bump that pin in a one-line PR after the release exists.
-- **Why a release, not an in-lane rebuild:** self-update serves the exe **byte-identical**
+- **Why a release, not an in-lane rebuild:** `--update` serves the exe **byte-identical**
   (`aicontext/features/server/agent-download/feature.md`); a future signed binary can only be
   downloaded from a blessed release, never reproduced by recompiling. The version bump rule above
   feeds this channel — a bump without a tag ships nothing, a tag without a pin bump ships nothing.

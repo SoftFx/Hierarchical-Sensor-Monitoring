@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using ColPack.Batches;
 using HSMDatabase.AccessManager.TableBatches;
 using HSMDatabase.AccessManager.TableBlocks;
 using HSMDatabase.SealedHistory;
@@ -793,7 +794,7 @@ namespace HSMServer.Core.TableSensors
             if (!sorted)
                 Array.Sort(order, (a, b) => time[a] != time[b] ? time[a].CompareTo(time[b]) : a.CompareTo(b));
 
-            int batchCount = (count + TableBatchCodec.MaxRows - 1) / TableBatchCodec.MaxRows;
+            int batchCount = (count + HsmTableBatchCodec.MaxRows - 1) / HsmTableBatchCodec.MaxRows;
             int baseSize = count / batchCount, larger = count % batchCount;
             var result = new List<TableBatchToWrite>(batchCount);
             int start = 0;
@@ -809,8 +810,8 @@ namespace HSMServer.Core.TableSensors
 
                 try
                 {
-                    bytes = TableBatchCodec.Encode(batch);
-                    var decoded = TableBatchCodec.Decode(bytes);
+                    bytes = HsmTableBatchCodec.Encode(batch);
+                    var decoded = HsmTableBatchCodec.Decode(bytes);
                     AfterDecode?.Invoke(rows.Sensor.Id, decoded);
                     failure = Compare(batch, decoded);
                 }

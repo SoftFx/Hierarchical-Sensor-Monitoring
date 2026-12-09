@@ -1,9 +1,29 @@
+# HSM DataCollector 5.0.0
+
+Stable release: the code of 5.0.0-preview, unchanged. The first stable version since 3.5.0; it brings the previews 3.10.0, 4.0.0, 4.1.0, 4.2.0 and 5.0.0, described below.
+
+## Before upgrading from 3.5.0
+* **The collector session is the default transport** (4.0.0): one WebSocket on 443, no fallback to HTTP. Needs **HSMServer 3.43.0** or later and a proxy that passes WebSockets; otherwise set `CollectorOptions.Transport = Http`.
+* **`net8.0` and `net472` builds** (5.0.0): the `net6.0` build is gone; apps on .NET 6 or 7 move to .NET 8 or stay on 3.5.0.
+* `Service alive` registers a 5-minute inactivity alert (3.10.0): expect real alerts for collectors that are off.
+* New dependency **`ColPack`** 0.1.0 (Apache-2.0, pure managed), besides `ZstdSharp.Port` and `System.IO.Hashing` (4.1.0).
+
+## New since 3.5.0
+* **Table sensors** (`CreateTableSensor`, 4.1.0): needs HSMServer 3.45.0 and the session.
+* **Large files** (`WatchLargeFiles`, `SendLargeFileAsync`, 4.2.0): crash dumps and other big files, resumable; needs HSMServer 3.46.0 and the session.
+* TCP connection failure rate sensor, server directives, `SensorOptions.PreviousPaths` (3.10.0).
+* A log line at every `Start` naming the server and the transport (5.0.0).
+
 # HSM DataCollector 5.0.0-preview
 
-Prerelease for testing. New since 4.2.0-preview: the .NET build of the package targets .NET 8 instead of .NET 6 (#1975). No API or behaviour changes.
+Prerelease for testing. New since 4.2.0-preview: the .NET build of the package targets .NET 8 instead of .NET 6 (#1975), and the table block library bundled in it takes its column types from the ColPack package (ADR-0027). The only behaviour change is one more log line at Start.
 
 ## Breaking changes
 * The package ships **`net8.0`** and **`net472`** builds; the `net6.0` build is gone (.NET 6 has been out of support since November 2024). Apps on .NET 8, 9, 10 and later use the `net8.0` build; apps on .NET Framework 4.7.2 and later keep the `net472` build. An app on .NET 6 or 7 is not supported by 5.0.0 (NuGet would hand it the .NET Framework build with warning NU1701): move it to .NET 8 or later, or stay on 4.x.
+* `HSMTableBlocks.TableColumnType` and `HSMTableBlocks.TableNullMap`, public in the bundled `HSMTableBlocks.dll` though not part of the collector's API, moved to the new dependency **`ColPack`** (Apache-2.0, pure managed): the same names, values and bit order in the namespace `ColPack.Batches`. Code that named them changes its `using`; the collector's own API (`TableColumn`) is unchanged.
+
+## Logging
+* Every `Start` writes one Info line saying where the collector sends and over which transport, e.g. `The collector sends to https://hsm.example.com/api/sensors over the collector session.` (#2006). A password in `ServerAddress` (`https://user:password@host`) is not written.
 
 # HSM DataCollector 4.2.0-preview
 

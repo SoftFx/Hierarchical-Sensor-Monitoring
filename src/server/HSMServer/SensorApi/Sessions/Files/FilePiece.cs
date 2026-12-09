@@ -1,8 +1,8 @@
 using System;
 using System.Buffers.Binary;
 using System.IO.Hashing;
+using ColPack.Format;
 using ZstdSharp;
-using ZstdSharp.Unsafe;
 
 namespace HSMServer.SensorApi.Sessions.Files
 {
@@ -175,42 +175,36 @@ namespace HSMServer.SensorApi.Sessions.Files
 
         // The zstd frame of a piece, checked without decompressing it: exactly one zstd frame (not a skippable
         // one) over every byte, stating its content size, which is `expectedLength`, and asking for a window
-        // of at most 2^`maxWindowLog`. All of it read by zstd's own functions. Null when it holds, else what
-        // is wrong.
-        public static unsafe string CheckFrame(ReadOnlySpan<byte> compressed, long expectedLength, int maxWindowLog)
+        // of at most 2^`maxWindowLog`. All of it read by ColPack's ZstdFrame, which reads it with zstd's own
+        // functions. Null when it holds, else what is wrong.
+        public static string CheckFrame(ReadOnlySpan<byte> compressed, long expectedLength, int maxWindowLog)
         {
             if (compressed.IsEmpty)
                 return "the piece has no zstd frame";
 
-            ZSTD_frameHeader frameHeader;
+            var frame = ZstdFrame.Inspect(compressed);
 
-            fixed (byte* source = compressed)
+            switch (frame.HeaderStatus)
             {
-                var headerResult = Methods.ZSTD_getFrameHeader(&frameHeader, source, (nuint)compressed.Length);
-
-                if (Methods.ZSTD_isError(headerResult))
+                case ZstdFrameHeaderStatus.Invalid:
                     return "the zstd frame header is invalid";
-
-                if (headerResult != 0)
+                case ZstdFrameHeaderStatus.Incomplete:
                     return "the zstd frame header is incomplete";
-
-                if (frameHeader.frameType != ZSTD_frameType_e.ZSTD_frame)
+                case ZstdFrameHeaderStatus.Skippable:
                     return "the piece is not a zstd frame";
-
-                if (frameHeader.frameContentSize == ulong.MaxValue)
-                    return "the zstd frame does not state its content size";
-
-                if (frameHeader.frameContentSize != (ulong)expectedLength)
-                    return $"the zstd frame states {frameHeader.frameContentSize} bytes, the piece has {expectedLength}";
-
-                if (frameHeader.windowSize > 1UL << maxWindowLog)
-                    return $"the zstd frame asks for a window of {frameHeader.windowSize} bytes, more than {1UL << maxWindowLog}";
-
-                var frameSize = Methods.ZSTD_findFrameCompressedSize(source, (nuint)compressed.Length);
-
-                if (Methods.ZSTD_isError(frameSize) || frameSize != (nuint)compressed.Length)
-                    return "the piece is not exactly one zstd frame";
             }
+
+            if (!frame.DeclaresContentSize)
+                return "the zstd frame does not state its content size";
+
+            if (frame.ContentSize != (ulong)expectedLength)
+                return $"the zstd frame states {frame.ContentSize} bytes, the piece has {expectedLength}";
+
+            if (frame.WindowSize > 1UL << maxWindowLog)
+                return $"the zstd frame asks for a window of {frame.WindowSize} bytes, more than {1UL << maxWindowLog}";
+
+            if (!frame.IsExactlyOneFrame)
+                return "the piece is not exactly one zstd frame";
 
             return null;
         }
@@ -220,25 +214,15 @@ namespace HSMServer.SensorApi.Sessions.Files
         // decompresses to more or fewer bytes, or not at all.
         public static string Decompress(ReadOnlySpan<byte> compressed, Span<byte> destination, int maxWindowLog)
         {
-            int written;
+            var result = ZstdFrame.Decompress(compressed, destination, maxWindowLog);
 
-            try
+            return result.Status switch
             {
-                using var decompressor = new Decompressor();
-
-                decompressor.SetParameter(ZSTD_dParameter.ZSTD_d_windowLogMax, maxWindowLog);
-                written = decompressor.Unwrap(compressed, destination);
-            }
-            catch (ZstdException ex) when (ex.Code == ZSTD_ErrorCode.ZSTD_error_dstSize_tooSmall)
-            {
-                return $"the piece decompresses to more than its {destination.Length} bytes";
-            }
-            catch (ZstdException ex)
-            {
-                return $"the piece does not decompress: {ex.Message}";
-            }
-
-            return written == destination.Length ? null : $"the piece decompresses to {written} bytes, not {destination.Length}";
+                ZstdDecompressStatus.DestinationFilled => null,
+                ZstdDecompressStatus.DestinationTooSmall => $"the piece decompresses to more than its {destination.Length} bytes",
+                ZstdDecompressStatus.Corrupt => $"the piece does not decompress: {result.Error.Message}",
+                _ => $"the piece decompresses to {result.Written} bytes, not {destination.Length}",
+            };
         }
     }
 }

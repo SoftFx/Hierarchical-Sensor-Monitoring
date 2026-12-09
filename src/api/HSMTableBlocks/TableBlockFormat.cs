@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.IO.Hashing;
 using System.Runtime.InteropServices;
+using ColPack.Batches;
 
 namespace HSMTableBlocks
 {
@@ -42,8 +43,6 @@ namespace HSMTableBlocks
 
         // The smallest entry and its data: a 1-byte id, one column, one row.
         internal const int MinTableBytes = EntryFixedSize + 1 + 1 + ValueSize;
-
-        internal const uint ZstdFrameMagic = 0xFD2FB528;
 
         // A column type byte of the directory: the type in the low seven bits, and the null flag in bit 7, set when the
         // column of this table carries a null map in this block (#1859).

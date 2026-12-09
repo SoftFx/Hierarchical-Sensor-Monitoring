@@ -1,3 +1,4 @@
+using ColPack.Batches;
 using HSMCommon.Model;
 using HSMDatabase.AccessManager.DatabaseEntities;
 using HSMDatabase.AccessManager.TableBlocks;

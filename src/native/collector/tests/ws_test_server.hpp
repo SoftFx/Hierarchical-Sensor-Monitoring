@@ -660,6 +660,14 @@ namespace hsm::test
         // The next `count` requests are recorded and get no ack.
         void StaySilentFor(int count) { silent_budget_.store(count, std::memory_order_release); }
 
+        // The next `count` list frames that contain `text` are recorded and get no ack (#2013); 0 lifts it.
+        void StaySilentOnListContaining(const std::string& text, int count)
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            silent_list_text_ = text;
+            silent_list_budget_ = count;
+        }
+
         // Stop (or resume) answering application-level pings; they are still counted.
         void AnswerSessionPings(bool answer) { answer_pings_.store(answer, std::memory_order_release); }
 
@@ -2127,6 +2135,15 @@ namespace hsm::test
                 }
                 silent = budget > 0;
             }
+            if (!silent && payload.find("\"op\":\"list\"") != std::string::npos)
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                if (silent_list_budget_ > 0 && payload.find(silent_list_text_) != std::string::npos)
+                {
+                    --silent_list_budget_;
+                    silent = true;
+                }
+            }
             if (silent)
             {
                 std::lock_guard<std::mutex> guard(mutex_);
@@ -2185,6 +2202,8 @@ namespace hsm::test
         std::atomic<int> list_ack_status_{ 0 };         // 0 = ack_status_
         std::atomic<int> commands_ack_status_{ 0 };     // 0 = ack_status_
         std::atomic<int> silent_budget_{ 0 };
+        std::string silent_list_text_; // guarded by mutex_
+        int silent_list_budget_ = 0;   // guarded by mutex_
         std::atomic<bool> answer_pings_{ true };
         std::atomic<int> refused_upgrades_{ 0 };
         std::atomic<int> plain_http_requests_{ 0 };

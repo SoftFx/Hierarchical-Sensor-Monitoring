@@ -18,10 +18,12 @@ services:
     container_name: hsm-server
     restart: unless-stopped
     user: '0'
+    # Cap what Docker keeps of the container's stdout/stderr (`docker logs`); same values as
+    # docker-compose.yml. HSM's own logs under Logs/ are separate and are capped there.
     logging:
       driver: json-file
       options:
-        max-size: '10m'
+        max-size: '50m'
         max-file: '3'
     ports:
       - '443:443'       # single port — Web UI + Sensor API (https)
