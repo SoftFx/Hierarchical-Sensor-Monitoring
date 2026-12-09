@@ -7,6 +7,7 @@
 #include <hsm_agent_logs.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <exception>
 #include <utility>
 
@@ -38,6 +39,51 @@ namespace hsm::agent::logs
         };
 
         const char* OrNull(const std::string& text) { return text.empty() ? nullptr : text.c_str(); }
+
+        // The keys file, at most one byte past the library's 16 KiB (it reports a larger file as such), read
+        // into one buffer of its final size: a growing buffer, or a stream's, would leave keys where it was.
+        // False when it cannot be opened or read (`out` is then empty).
+        bool ReadKeysFile(const std::wstring& path, std::string& out)
+        {
+            constexpr std::size_t kMost = (std::size_t{ 16 } << 10) + 1;
+            WipeSecret(out);
+            HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (handle == INVALID_HANDLE_VALUE)
+                return false;
+            LARGE_INTEGER size{};
+            bool ok = GetFileSizeEx(handle, &size) != 0;
+            if (ok)
+            {
+                out.resize(static_cast<std::size_t>(std::min<long long>(size.QuadPart, static_cast<long long>(kMost))));
+                std::size_t done = 0;
+                while (ok && done < out.size())
+                {
+                    DWORD read = 0;
+                    ok = ReadFile(handle, out.data() + done, static_cast<DWORD>(out.size() - done), &read, nullptr) != 0;
+                    if (ok && read == 0)
+                        break;
+                    done += read;
+                }
+                if (ok)
+                    out.resize(done);
+                else
+                    WipeSecret(out);
+            }
+            CloseHandle(handle);
+            return ok;
+        }
+
+        // Every string of a parsed answer that held keys overwritten, then the answer dropped.
+        void WipeJsonStrings(json& value)
+        {
+            if (value.is_string())
+                WipeSecret(value.get_ref<std::string&>());
+            else if (value.is_structured())
+                for (auto& item : value)
+                    WipeJsonStrings(item);
+            value = nullptr;
+        }
 
         // The library's answer, parsed; false with `error` (the library's, or why it does not parse).
         // `failure` is taken by reference: it is read only after the call that fills it has run (the order
@@ -85,20 +131,25 @@ namespace hsm::agent::logs
         if (!Call(hsm_logs_product_keys_parse(bytes.data(), bytes.size(), OrNull(own_key), &failure), failure, parsed,
                   error))
             return false;
+        bool ok = true;
         try
         {
-            for (const auto& entry : parsed.at("keys"))
-                out.emplace_back(entry.at("line").get<int>(), entry.at("key").get<std::string>());
+            for (auto& entry : parsed.at("keys"))
+            {
+                auto& key = entry.at("key").get_ref<std::string&>();
+                out.emplace_back(entry.at("line").get<int>(), key);
+                // The parsed JSON held the keys too: overwritten before it goes.
+                WipeSecret(key);
+            }
         }
         catch (const std::exception& e)
         {
             error = std::string("the parsed keys are unreadable: ") + e.what();
             out.clear();
-            return false;
+            ok = false;
         }
-        // The parsed JSON held the keys too.
-        parsed = nullptr;
-        return true;
+        WipeJsonStrings(parsed);
+        return ok;
     }
 
     std::optional<ProductKeysReport> ReportProductKeys(const std::string& shown, const std::string& bytes,
@@ -142,6 +193,7 @@ namespace hsm::agent::logs
         if (!Call(hsm_logs_product_keys_add(existing.data(), existing.size(), key.c_str(), OrNull(own_key), &failure),
                   failure, added, error))
             return false;
+        bool ok = true;
         try
         {
             out.added = added.at("added").get<bool>();
@@ -152,10 +204,11 @@ namespace hsm::agent::logs
         catch (const std::exception& e)
         {
             error = std::string("the edit is unreadable: ") + e.what();
-            return false;
+            ok = false;
         }
-        added = nullptr;
-        return true;
+        // The new file (every key in it) was in the JSON too.
+        WipeJsonStrings(added);
+        return ok;
     }
 
     bool AddProductKeyToFile(const fs::path& file, const std::string& key, const std::string& own_key,
@@ -172,7 +225,7 @@ namespace hsm::agent::logs
                 error = shown + " is not a plain file (a link or a folder); nothing was changed";
                 return false;
             }
-            if (!ReadTextFileWide(path, existing))
+            if (!ReadKeysFile(path, existing))
             {
                 error = "cannot read " + shown + "; nothing was changed";
                 return false;
@@ -298,7 +351,7 @@ namespace hsm::agent::logs
         {
             if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
                 problem = "is not a plain file (a link or a folder): no key is read";
-            else if (!ReadTextFileWide(path, bytes))
+            else if (!ReadKeysFile(path, bytes))
                 problem = "cannot be read: no key is read";
             digest = std::hash<std::string>{}(problem.empty() ? bytes : problem);
         }
