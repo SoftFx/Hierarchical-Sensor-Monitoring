@@ -414,20 +414,73 @@ mod linux {
         })
     }
 
-    /// systemd's credential store, made root's `0700` when there is none. One that is there is left
-    /// as it is (systemd's, or the host's); a link or a file in its place is refused.
-    fn ensure_store(store: &std::path::Path) -> std::io::Result<()> {
-        use std::os::unix::fs::DirBuilderExt;
-        match std::fs::symlink_metadata(store) {
-            Ok(meta) if meta.file_type().is_dir() => Ok(()),
-            Ok(_) => Err(std::io::Error::other(
-                "it is not a folder (a link or a file)",
-            )),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::DirBuilder::new().mode(0o700).create(store)
-            }
-            Err(error) => Err(error),
+    /// Why a credential store with this owner and mode must not hold the keys (`None`: it may).
+    /// It must be `owner`'s (root's) and neither its group nor others may write it: whoever can
+    /// write the folder can replace the file in it. A root `0700` or `0750` store is fine.
+    fn store_problem(uid: u32, mode: u32, owner: u32) -> Option<String> {
+        if uid != owner {
+            return Some(format!(
+                "it belongs to uid {uid}, not to root: whoever owns it can replace the keys"
+            ));
         }
+        if mode & 0o022 != 0 {
+            return Some(format!(
+                "its mode is {:o}: its group or others may write it, and so replace the keys \
+                 (make it root's 0700: chmod 0700)",
+                mode & 0o7777
+            ));
+        }
+        None
+    }
+
+    /// systemd's credential store, opened without following a link: made `0700` when there is
+    /// none, refused unless a folder `owner` owns that neither its group nor others may write
+    /// ([`store_problem`]). One that passes is left as it is. The file is then written relative to
+    /// this handle, so nothing put in the path's place after the check is written through.
+    fn open_store(store: &std::path::Path, owner: u32) -> std::io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(store) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let path = CString::new(store.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::other("the path holds a NUL"))?;
+        // SAFETY: a NUL-terminated path; the descriptor is owned below.
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(
+                if error.raw_os_error() == Some(libc::ELOOP)
+                    || error.raw_os_error() == Some(libc::ENOTDIR)
+                {
+                    std::io::Error::other("it is not a folder (a link or a file)")
+                } else {
+                    error
+                },
+            );
+        }
+        // SAFETY: a descriptor just opened, owned from here.
+        let dir = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let meta = std::fs::File::from(dir.try_clone()?).metadata()?;
+        match store_problem(meta.uid(), meta.mode(), owner) {
+            Some(problem) => Err(std::io::Error::other(problem)),
+            None => Ok(dir),
+        }
+    }
+
+    fn at_name(name: &str) -> std::io::Result<CString> {
+        if name.is_empty() || name.contains('/') {
+            return Err(std::io::Error::other("not a file name"));
+        }
+        CString::new(name).map_err(|_| std::io::Error::other("the name holds a NUL"))
     }
 
     /// The key from stdin: one line, at most 1 KiB, read without echo when stdin is a terminal.
@@ -458,41 +511,84 @@ mod linux {
         read.map(|_| line)
     }
 
-    /// The keys file replaced atomically: the caller's (root's), mode 0400 from its creation, never
-    /// through a link. What is in place must be a regular file.
-    fn write_keys_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    /// The keys file `name` in the store `store` replaced atomically: the caller's (root's), mode
+    /// 0400 from its creation. The store is checked and opened by [`open_store`] right before, and
+    /// the temporary file is made and renamed relative to that handle, never through a link. What
+    /// is in place must be a regular file.
+    fn write_keys_file(
+        store: &std::path::Path,
+        name: &str,
+        text: &str,
+        owner: u32,
+    ) -> std::io::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if !meta.file_type().is_file() => {
-                return Err(std::io::Error::other(
-                    "it is not a regular file (a link or a folder)",
-                ))
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = open_store(store, owner)?;
+        let target = at_name(name)?;
+        let temp = at_name(&format!("{name}.add-product-key.tmp"))?;
+        // SAFETY: a zeroed stat that fstatat fills.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: an open directory, a NUL-terminated name, a stat to fill.
+        let found = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                target.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if found == 0 && stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(std::io::Error::other(
+                "it is not a regular file (a link or a folder)",
+            ));
         }
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(".add-product-key.tmp");
-        let temp = path.with_file_name(name);
-        let _ = std::fs::remove_file(&temp);
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o400)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)
-            .and_then(|mut file| {
-                // The umask may only narrow 0400; set it anyway, before the text.
-                file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
-                file.write_all(text.as_bytes())?;
-                file.sync_all()
-            })
-            .and_then(|()| std::fs::rename(&temp, path));
-        written.inspect_err(|_| {
-            let _ = std::fs::remove_file(&temp);
-        })
+        if found != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+        // SAFETY: an open directory and a NUL-terminated name; a stale temp file goes.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), temp.as_ptr(), 0) };
+        // SAFETY: as above; the descriptor is owned below.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                temp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o400 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a descriptor just opened, owned from here.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let written = (|| {
+            // The umask may only narrow 0400; set it anyway, before the text.
+            file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            // SAFETY: the open directory both times, NUL-terminated names.
+            let renamed = unsafe {
+                libc::renameat(
+                    dir.as_raw_fd(),
+                    temp.as_ptr(),
+                    dir.as_raw_fd(),
+                    target.as_ptr(),
+                )
+            };
+            if renamed != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            std::fs::File::from(dir.try_clone()?).sync_all()
+        })();
+        if written.is_err() {
+            // SAFETY: as above.
+            unsafe { libc::unlinkat(dir.as_raw_fd(), temp.as_ptr(), 0) };
+        }
+        written
     }
 
     /// The keys file as text, `""` when there is none. What was read is overwritten on every way
@@ -571,10 +667,12 @@ mod linux {
             );
             return ExitCode::SUCCESS;
         };
-        let written = keys_file
-            .parent()
-            .map_or(Ok(()), ensure_store)
-            .and_then(|()| write_keys_file(keys_file, &text));
+        let store = keys_file.parent().unwrap_or(std::path::Path::new("/"));
+        let name = keys_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let written = write_keys_file(store, name, &text, 0);
         product_keys::wipe(&mut text);
         if let Err(error) = written {
             return fail(format!(
@@ -916,27 +1014,36 @@ mod linux {
             );
         }
 
-        // --allow-folder replaces the policy keeping the file's mode and owner: a 0600 policy does not
-        // become world-readable; a new one is 0644; a link in its place is refused and left alone.
+        /// The keys file is replaced 0400 whatever mode the one before had, and never through a
+        /// link: a link in its place is refused and what it points at is left alone.
         #[test]
         fn the_keys_file_is_written_0400_and_never_through_a_link() {
             use std::os::unix::fs::PermissionsExt;
+            // SAFETY: geteuid has no preconditions.
+            let me = unsafe { libc::geteuid() };
             let dir = std::env::temp_dir().join(format!("hsm-logs-keys-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let file = dir.join("product-keys");
-            write_keys_file(&file, "a\n").unwrap();
+            let store = dir.join("store");
+            let file = store.join("product-keys");
+            write_keys_file(&store, "product-keys", "a\n", me).unwrap();
+            assert_eq!(
+                std::fs::metadata(&store).unwrap().permissions().mode() & 0o077,
+                0,
+                "a store that is not there is made for nobody but its owner"
+            );
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-            write_keys_file(&file, "a\nb\n").unwrap();
+            write_keys_file(&store, "product-keys", "a\nb\n", me).unwrap();
             let meta = std::fs::metadata(&file).unwrap();
             assert_eq!(meta.permissions().mode() & 0o7777, 0o400);
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\n");
-            let link = dir.join("linked");
-            std::os::unix::fs::symlink(&file, &link).unwrap();
-            let error = write_keys_file(&link, "c\n").unwrap_err();
+            std::os::unix::fs::symlink(&file, store.join("linked")).unwrap();
+            let error = write_keys_file(&store, "linked", "c\n", me).unwrap_err();
             assert!(error.to_string().contains("not a regular file"), "{error}");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\n");
-            assert!(!dir.join("linked.add-product-key.tmp").exists());
+            assert!(!store.join("linked.add-product-key.tmp").exists());
+            assert!(write_keys_file(&store, "../escaped", "c\n", me).is_err());
+            assert!(!dir.join("escaped").exists());
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -965,24 +1072,65 @@ mod linux {
             );
         }
 
+        /// A store that is there is left as it is when root's and written by nobody else (`0700`,
+        /// `0750`); one owned by another user, or that its group or others may write, is refused
+        /// and nothing is written into it; a link in its place is refused.
         #[test]
-        fn the_store_is_made_0700_or_left_as_it_is_and_a_link_is_refused() {
+        fn the_store_is_kept_only_when_roots_and_written_by_nobody_else() {
             use std::os::unix::fs::PermissionsExt;
+            // SAFETY: geteuid has no preconditions.
+            let me = unsafe { libc::geteuid() };
             let dir = std::env::temp_dir().join(format!("hsm-logs-store-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let store = dir.join("credstore");
-            ensure_store(&store).unwrap();
-            let mode = std::fs::metadata(&store).unwrap().permissions().mode() & 0o7777;
-            assert_eq!(mode & 0o077, 0, "nobody but root: {mode:o}");
+            let mode = |path: &std::path::Path| {
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+            };
+            open_store(&store, me).unwrap();
+            assert_eq!(mode(&store) & 0o077, 0, "made for nobody but root");
             std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o750)).unwrap();
-            ensure_store(&store).unwrap();
-            let kept = std::fs::metadata(&store).unwrap().permissions().mode() & 0o7777;
-            assert_eq!(kept, 0o750, "one that is there is left as it is");
+            open_store(&store, me).unwrap();
+            assert_eq!(mode(&store), 0o750, "a root 0750 store is left as it is");
+            for writable in [0o770, 0o757, 0o777] {
+                std::fs::set_permissions(&store, std::fs::Permissions::from_mode(writable))
+                    .unwrap();
+                let error = write_keys_file(&store, "keys", "a\n", me).unwrap_err();
+                assert!(error.to_string().contains("may write it"), "{error}");
+                assert!(!store.join("keys").exists());
+                assert_eq!(mode(&store), writable, "a refused store is not changed");
+            }
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // Not the owner asked for (root in the tool, this test's user here): refused.
+            let error = open_store(&store, me.wrapping_add(1)).unwrap_err();
+            assert!(error.to_string().contains("not to root"), "{error}");
+            if me == 0 {
+                // As root (the Docker run): a store really handed to another user is refused.
+                let path = CString::new(store.to_str().unwrap()).unwrap();
+                // SAFETY: a NUL-terminated path.
+                assert_eq!(unsafe { libc::chown(path.as_ptr(), 1000, 1000) }, 0);
+                let error = write_keys_file(&store, "keys", "a\n", 0).unwrap_err();
+                assert!(error.to_string().contains("uid 1000"), "{error}");
+                assert!(!store.join("keys").exists());
+            }
             let link = dir.join("linked");
             std::os::unix::fs::symlink(&store, &link).unwrap();
-            assert!(ensure_store(&link).is_err());
+            let error = open_store(&link, me).unwrap_err();
+            assert!(error.to_string().contains("not a folder"), "{error}");
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_store_problem_names_the_owner_or_the_mode_and_root_0700_or_0750_passes() {
+            assert_eq!(store_problem(0, 0o40700, 0), None);
+            assert_eq!(store_problem(0, 0o40750, 0), None);
+            assert!(store_problem(1000, 0o40700, 0)
+                .unwrap()
+                .contains("uid 1000"));
+            assert!(store_problem(0, 0o40770, 0).unwrap().contains("770"));
+            assert!(store_problem(0, 0o40702, 0)
+                .unwrap()
+                .contains("may write it"));
         }
 
         /// Every text that held a key is overwritten, whatever the outcome; no message holds one.

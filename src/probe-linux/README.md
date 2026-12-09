@@ -1107,7 +1107,10 @@ defence is its input.
   which every process sees and shells keep), adds it on a line of its own to
   `/etc/credstore/hsm-linux-probe.product-keys` (root, 0400, replaced through a temporary file;
   never written through a link; `/etc/credstore`, systemd's credential store, is made root's 0700
-  when there is none), and runs `systemctl try-restart hsm-linux-probe`. The probe's unit hands the
+  when there is none; one that is there is used as it is only when it is a root-owned folder its
+  group and others may not write, such as 0700 or 0750, and otherwise refused with nothing written),
+  and runs `systemctl try-restart hsm-linux-probe`. Loading a credential by its store name needs
+  systemd 251 or newer (every system the package installs on has it). The probe's unit hands the
   file to the unprivileged probe as the credential `product-keys`
   (`LoadCredential=product-keys:hsm-linux-probe.product-keys`, the access key's way), by its name in
   the store rather than by a path: a missing file is then not fatal, so a host without keys, or whose
