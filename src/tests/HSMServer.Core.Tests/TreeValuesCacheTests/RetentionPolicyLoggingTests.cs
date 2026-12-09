@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Threading.Tasks;
 using HSMCommon.Model;
 using HSMSensorDataObjects.SensorValueRequests;
@@ -74,7 +75,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
 
             var (before, after) = await RunPassAsync();
 
-            var cutoff = TimeOf(SingleLine($"Clearing history [{sensor.Id}][{sensor.FullPath}] {text} : values older than "));
+            var cutoff = ReadCleared(sensor, text);
             Assert.DoesNotContain(_memory.Logs, l => l.StartsWith($"Skipped [{sensor.Id}]"));
 
             // The cutoff of this pass, from the pass's own clock.
@@ -96,14 +97,11 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             var sensor = await SeedAsync(product, key, recent);
 
             var historyStart = DateTime.UtcNow.AddDays(-1);
-            Assert.True((await _valuesCache.ClearSensorHistoryAsync(new ClearHistoryRequest(sensor.Id, historyStart))).IsOk);
+            await MoveHistoryStartToAsync(sensor, historyStart);
 
             var (before, after) = await RunPassAsync();
 
-            const string separator = ", nothing older than the cutoff ";
-            var parts = SingleLine($"Skipped [{sensor.Id}][{sensor.FullPath}] Month : history starts at ").Split(separator);
-            Assert.Equal(2, parts.Length);
-            var (start, cutoff) = (TimeOf(parts[0]), TimeOf(parts[1]));
+            var (start, cutoff) = ReadSkipped(sensor, "Month");
             Assert.DoesNotContain(_memory.Logs, l => l.StartsWith($"Clearing history [{sensor.Id}]"));
 
             // The history starts where the clear left it, inside the period; the cutoff is this pass's.
@@ -111,6 +109,66 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.InRange(cutoff, before.AddMonths(-1), after.AddMonths(-1));
 
             Assert.Equal(recent, Assert.Single(await ReadAsync(sensor)).Time);
+        }
+
+        // The cutoff and the decision to clear come from one reading of the clock: a sensor whose history starts about
+        // where the cutoff falls is cleared or skipped as the clock falls, and either way its line is true. The review of
+        // #2018 found the clock read once for TimeIsUp and once more for the cutoff: a history start between the two
+        // readings was announced as cleared, then logged as failed on its empty range, and counted as cleared all the same.
+        [Fact]
+        public async Task HistoryStartingAroundTheCutoff_IsClearedOrSkipped_AndItsLineIsTrue()
+        {
+            var period = TimeSpan.FromHours(2);
+            var (product, key) = await ProductAsync(new TimeIntervalModel(period.Ticks));
+            var text = $"Ticks({period})";
+
+            // Where the cutoff of the pass will fall, give or take the time the rest of the seeding takes. The history
+            // starts are spread around that place, ten times further apart at each step: the first starts ten minutes
+            // before it and the last ten minutes after it, and wherever the cutoff falls in between, the line of a start
+            // next to it has to be true.
+            var about = DateTime.UtcNow - period;
+            var steps = new[] { TimeSpan.Zero, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(10) };
+            var offsets = steps.Reverse().Select(step => -step).Concat(steps.Skip(1));
+            var seeded = new List<(BaseSensorModel Sensor, DateTime Start)>();
+
+            foreach (var offset in offsets)
+            {
+                var sensor = await SeedAsync(product, key, DateTime.UtcNow.AddMinutes(-30));
+
+                var start = about + offset;
+                await MoveHistoryStartToAsync(sensor, start);
+
+                seeded.Add((sensor, start));
+            }
+
+            await _valuesCache.CheckSensorsHistoryAsync();
+
+            var cleared = 0;
+            foreach (var (sensor, start) in seeded)
+            {
+                // One line, and no failure of the clear beside it.
+                var line = Assert.Single(PassLines(sensor));
+
+                if (line.StartsWith($"Clearing history [{sensor.Id}]", StringComparison.Ordinal))
+                {
+                    // The history does start before the cutoff, and the clear reached the cutoff.
+                    var cutoff = ReadCleared(sensor, text);
+                    Assert.True(start < cutoff, $"the history starts at {start:O}, not before the cutoff {cutoff:O}");
+                    Assert.Equal(cutoff, sensor.From);
+
+                    cleared++;
+                }
+                else
+                {
+                    // The history starts at or after the cutoff, and the line says so.
+                    var (loggedStart, cutoff) = ReadSkipped(sensor, text);
+                    Assert.Equal(start, loggedStart);
+                    Assert.True(start >= cutoff, $"the history starts at {start:O}, before the cutoff {cutoff:O}");
+                }
+            }
+
+            // The first sensor seeded starts ten minutes before the cutoff, the last ten minutes after it.
+            Assert.InRange(cleared, 1, seeded.Count - 1);
         }
 
         [Fact]
@@ -136,7 +194,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             var sensor = await SeedAsync(product, key, DateTime.UtcNow.AddHours(-1));
 
             var historyStart = DateTime.UtcNow.AddDays(-1);
-            Assert.True((await _valuesCache.ClearSensorHistoryAsync(new ClearHistoryRequest(sensor.Id, historyStart))).IsOk);
+            await MoveHistoryStartToAsync(sensor, historyStart);
 
             var earlier = historyStart.AddHours(-1);
             Assert.True((await _valuesCache.ClearSensorHistoryAsync(new ClearHistoryRequest(sensor.Id, earlier))).IsOk);
@@ -155,6 +213,10 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
 
             return (before, DateTime.UtcNow);
         }
+
+        // A clear that removes nothing moves From to where it ended, as the clear of an earlier pass does.
+        private async Task MoveHistoryStartToAsync(BaseSensorModel sensor, DateTime start) =>
+            Assert.True((await _valuesCache.ClearSensorHistoryAsync(new ClearHistoryRequest(sensor.Id, start))).IsOk);
 
         // A product of its own with the given "Keep sensor history", and a key that writes to it.
         private async Task<(ProductModel Product, Guid Key)> ProductAsync(TimeIntervalModel keepHistory)
@@ -186,6 +248,26 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.True(_valuesCache.TryGetSensorByPath(product.Id, path, out var sensor));
 
             return sensor;
+        }
+
+        // The lines of the pass about the sensor: its clearing or skipped line, and a failure of its clear if there is one.
+        private List<string> PassLines(BaseSensorModel sensor) =>
+            _memory.Logs.Where(l => l.StartsWith($"Clearing history [{sensor.Id}][", StringComparison.Ordinal)
+                                  || l.StartsWith($"Skipped [{sensor.Id}][", StringComparison.Ordinal)
+                                  || l.StartsWith($"ClearSensorHistory {sensor.Id} ", StringComparison.Ordinal)).ToList();
+
+        // The cutoff that the clearing line of the sensor names.
+        private DateTime ReadCleared(BaseSensorModel sensor, string text) =>
+            TimeOf(SingleLine($"Clearing history [{sensor.Id}][{sensor.FullPath}] {text} : values older than "));
+
+        // The skipped line of a sensor that has a cutoff: where its history starts, and the cutoff.
+        private (DateTime Start, DateTime Cutoff) ReadSkipped(BaseSensorModel sensor, string text)
+        {
+            const string separator = ", nothing older than the cutoff ";
+            var parts = SingleLine($"Skipped [{sensor.Id}][{sensor.FullPath}] {text} : history starts at ").Split(separator);
+            Assert.Equal(2, parts.Length);
+
+            return (TimeOf(parts[0]), TimeOf(parts[1]));
         }
 
         // The one line that starts with the prefix; what follows the prefix is the rest of the line.
