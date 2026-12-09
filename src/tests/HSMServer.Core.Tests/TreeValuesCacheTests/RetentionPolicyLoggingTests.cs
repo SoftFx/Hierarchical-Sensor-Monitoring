@@ -35,8 +35,8 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
     [Collection("NLog isolated")]
     public class RetentionPolicyLoggingTests : MonitoringCoreTestsBase<RetentionPolicyLoggingFixture>, IDisposable
     {
-        // A time as these lines print it: the round-trip format, as UTC.
-        private const string UtcTime = @"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?Z";
+        // A time as these lines print it: the round-trip format, as UTC (seven digits of the fraction, then Z).
+        private const string UtcTimePattern = @"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z";
 
         private readonly MemoryTarget _memory = new() { Layout = "${message}" };
         private readonly LoggingConfiguration _previous = LogManager.Configuration;
@@ -72,9 +72,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             // The premise of #2018: From is not tracked until a load finds rows or a clear moves it.
             Assert.Equal(DateTime.MinValue, sensor.From);
 
-            var before = DateTime.UtcNow;
-            await _valuesCache.CheckSensorsHistoryAsync();
-            var after = DateTime.UtcNow;
+            var (before, after) = await RunPassAsync();
 
             var cutoff = TimeOf(SingleLine($"Clearing history [{sensor.Id}][{sensor.FullPath}] {text} : values older than "));
             Assert.DoesNotContain(_memory.Logs, l => l.StartsWith($"Skipped [{sensor.Id}]"));
@@ -100,9 +98,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             var historyStart = DateTime.UtcNow.AddDays(-1);
             Assert.True((await _valuesCache.ClearSensorHistoryAsync(new ClearHistoryRequest(sensor.Id, historyStart))).IsOk);
 
-            var before = DateTime.UtcNow;
-            await _valuesCache.CheckSensorsHistoryAsync();
-            var after = DateTime.UtcNow;
+            var (before, after) = await RunPassAsync();
 
             const string separator = ", nothing older than the cutoff ";
             var parts = SingleLine($"Skipped [{sensor.Id}][{sensor.FullPath}] Month : history starts at ").Split(separator);
@@ -151,6 +147,15 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
 
         // === Helpers ===
 
+        // The pass, with the moments just before and after it: the cutoff is taken from the clock inside it.
+        private async Task<(DateTime Before, DateTime After)> RunPassAsync()
+        {
+            var before = DateTime.UtcNow;
+            await _valuesCache.CheckSensorsHistoryAsync();
+
+            return (before, DateTime.UtcNow);
+        }
+
         // A product of its own with the given "Keep sensor history", and a key that writes to it.
         private async Task<(ProductModel Product, Guid Key)> ProductAsync(TimeIntervalModel keepHistory)
         {
@@ -189,7 +194,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
         // The time a line ends with, read back. The whole text must be that time, in the one format of these lines.
         private static DateTime TimeOf(string text)
         {
-            Assert.Matches($"^{UtcTime}$", text);
+            Assert.Matches($"^{UtcTimePattern}$", text);
 
             return DateTime.Parse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
         }
