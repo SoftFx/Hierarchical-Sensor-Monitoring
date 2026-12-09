@@ -75,6 +75,16 @@ namespace HSMServer.Mcp
             [Description("The revision the product's log model was read at (from get_product_logs).")] long? expectedRevision = null) =>
             McpToolWriteErrors.Unwrap(_service.SetProductModules(productId, new SetProductLogModulesRequestDto { Modules = modules, ExpectedRevision = expectedRevision }, User));
 
+        [McpServerTool(Name = "remove_reported_product_log_module", ReadOnly = false, Idempotent = false, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Removes a row of a root product's module table that a module's collector reported (origin collector in get_product_log_modules, #2118), for example the row of a host that is gone or renamed: the module's row reported from that host, or with no host its row for every host. Nothing removes such a row on its own. If the module reports its folder again, the row comes back. A row that does not exist is an error naming it. Pass expectedRevision (revision from get_product_log_modules) to refuse a change made over a newer one." + Admin)]
+        public ProductLogsDto RemoveReportedProductLogModule(
+            [Description("Root product id.")] Guid productId,
+            [Description("The module of the reported row.")] string module,
+            [Description("The host the row was reported from (any case); omitted: the module's row for every host.")] string host = null,
+            [Description("The revision the product's log model was read at (from get_product_log_modules or get_product_logs).")] long? expectedRevision = null) =>
+            McpToolWriteErrors.UnwrapNamingTheMissingPart(_service.RemoveReportedModuleFolder(productId,
+                new RemoveReportedModuleFolderRequestDto { Module = module, Host = host, ExpectedRevision = expectedRevision }, User));
+
         [McpServerTool(Name = "set_product_log_sources", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
         [Description("Replaces the log sources of a root product: folders (path, include and exclude masks, deleteUploaded), Windows Event Log channels, journal units, containers. Kinds: 'folder', 'windowsEventLog', 'journal', 'containers'. A source with id 'convention:root' or 'convention:containers' changes or switches off a conventional source. A Windows Event Log channel may be in one source only. Pass expectedRevision and expectedTypeRevision (revision and productTypeRevision from get_product_logs) to refuse a change made over a newer product or type." + Admin)]
         public ProductLogsDto SetProductLogSources(

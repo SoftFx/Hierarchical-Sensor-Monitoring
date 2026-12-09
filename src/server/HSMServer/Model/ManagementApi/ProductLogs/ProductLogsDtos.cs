@@ -282,6 +282,19 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     }
 
 
+    /// <summary>A row a module's collector reported, to remove (#2118): it comes back if the module reports again.</summary>
+    public sealed record RemoveReportedModuleFolderRequestDto
+    {
+        public string Module { get; init; }
+
+        // The host the row was reported from (any case); null or empty: the module's row for every host.
+        public string Host { get; init; }
+
+        // The revision of the product's log model; a newer stored one answers 409. Null: no check.
+        public long? ExpectedRevision { get; init; }
+    }
+
+
     /// <summary>
     /// The product's logs page (#2118): each module of its table with its folder, who set it, its state, and each kind of
     /// it the product's type has, with what its hosts report.

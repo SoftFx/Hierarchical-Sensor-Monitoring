@@ -624,6 +624,105 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Empty(tools.SetLogMaskingRules([]).Rules);
         }
 
+        // #2118: a row a module's collector reported is removed by hand, over REST and MCP alike.
+        private async Task<ProductModel> ProductWithReportedRowsAsync()
+        {
+            var (product, type) = await WorldAsync();
+            Assert.True(_model.SetTypeModules(type, [new LogTypeModule { Name = "Api", Kinds = [new LogTypeKind { Name = "info", Mask = "*.log" }] }], [], null,
+                InitiatorInfo.AsUser("setup")).Success);
+            Assert.True(_model.SetProductType(product.Id, type, InitiatorInfo.AsUser("setup")).Success);
+
+            var collector = InitiatorInfo.AsCollector("api-key", false);
+            Assert.Null(_model.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector));
+            Assert.Null(_model.ReportModuleFolder(product.Id, null, "Api", "/srv/api", collector));
+            _records.Clear();
+
+            return product;
+        }
+
+        [Fact]
+        public async Task AReportedRow_IsRemovedOverRest_WithTheRevisionCheck_AndAMissingRowIsA404NamingIt()
+        {
+            var product = await ProductWithReportedRowsAsync();
+            var revision = _model.GetProduct(product.Id).Value.Model.Revision;
+
+            var stale = Controller().RemoveReportedProductLogModule(product.Id, "Api", "host-a", revision - 1);
+            Assert.Equal(409, StatusOf(stale));
+            Assert.Contains("changed meanwhile", ErrorOf(stale).Message);
+
+            var removed = Controller().RemoveReportedProductLogModule(product.Id, "Api", "HOST-A", revision);
+            Assert.Equal(200, StatusOf(removed));
+            Assert.Equal(revision + 1, Assert.IsType<ProductLogsDto>(BodyOf(removed)).Revision);
+            Assert.Equal([("Api", (string)null)], _model.GetProduct(product.Id).Value.Model.ModuleFolders.Select(r => (r.Module, r.Host)));
+            Assert.Contains(_records, r => r.PropertyName == "Reported module folder" && r.OldValue == "Api on host-a: /var/log/api" && r.NewValue == "");
+
+            // The row is gone: a 404 that says which row, unlike the single body of an unknown product.
+            var missing = Controller().RemoveReportedProductLogModule(product.Id, "Api", "host-a");
+            Assert.Equal(404, StatusOf(missing));
+            Assert.Equal(ManagementApiErrors.NotFoundCode, ErrorOf(missing).Error);
+            Assert.Equal($"Product '{product.DisplayName}' has no folder reported by module 'Api' from host 'host-a'.", ErrorOf(missing).Message);
+
+            var unknown = Controller().RemoveReportedProductLogModule(Guid.NewGuid(), "Api", "host-a");
+            Assert.Equal(404, StatusOf(unknown));
+            Assert.Equal(ManagementApiErrors.NotFoundMessage, ErrorOf(unknown).Message);
+
+            Assert.Equal(422, StatusOf(Controller().RemoveReportedProductLogModule(product.Id, null)));
+
+            // No host: the module's row for every host.
+            Assert.Equal(200, StatusOf(Controller().RemoveReportedProductLogModule(product.Id, "Api")));
+            Assert.Empty(_model.GetProduct(product.Id).Value.Model.ModuleFolders);
+        }
+
+        [Fact]
+        public async Task AReportedRow_IsRemovedOnlyByAnAdministrator_AndAReadOnlyTokenCannot()
+        {
+            var product = await ProductWithReportedRowsAsync();
+            var before = _model.GetProduct(product.Id).Value.Model;
+
+            Admit(read: false, write: false);
+            Assert.Equal(403, StatusOf(Controller().RemoveReportedProductLogModule(product.Id, "Api", "host-a")));
+
+            Admit(read: true, write: false);
+            var readOnly = Controller().RemoveReportedProductLogModule(product.Id, "Api", "host-a");
+            Assert.Equal(403, StatusOf(readOnly));
+            Assert.Equal(PolicyWriteResult.WriteDeniedMessage, ErrorOf(readOnly).Message);
+
+            // The page's cookie seam: a web user who is not an administrator is refused too.
+            var viewer = new User("cookie-viewer") { Id = Guid.NewGuid(), IsAdmin = false };
+            Assert.Equal(403, StatusOf(Service().RemoveReportedModuleFolder(product.Id, new RemoveReportedModuleFolderRequestDto { Module = "Api", Host = "host-a" },
+                viewer, new CookieAdminAccess(viewer)).ToActionResult()));
+
+            Assert.Same(before, _model.GetProduct(product.Id).Value.Model);
+            Assert.Empty(_records);
+        }
+
+        [Fact]
+        public async Task TheRemoveReportedRowMcpTool_RendersTheSameService_AndSaysTheRowComesBack()
+        {
+            var product = await ProductWithReportedRowsAsync();
+            var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
+
+            var description = typeof(ProductLogsMcpTools).GetMethod(nameof(ProductLogsMcpTools.RemoveReportedProductLogModule))!
+                .GetCustomAttribute<System.ComponentModel.DescriptionAttribute>()!.Description;
+            Assert.Contains("If the module reports its folder again, the row comes back.", description);
+
+            var revision = tools.GetProductLogModules(product.Id).Revision;
+            Assert.Throws<McpException>(() => tools.RemoveReportedProductLogModule(product.Id, "Api", "host-a", revision - 1));
+            Assert.Equal(revision + 1, tools.RemoveReportedProductLogModule(product.Id, "Api", "host-a", revision).Revision);
+
+            var missing = Assert.Throws<McpException>(() => tools.RemoveReportedProductLogModule(product.Id, "Api", "host-a"));
+            Assert.Equal($"Product '{product.DisplayName}' has no folder reported by module 'Api' from host 'host-a'.", missing.Message);
+            Assert.Equal(ManagementApiErrors.NotFoundMessage,
+                Assert.Throws<McpException>(() => tools.RemoveReportedProductLogModule(Guid.NewGuid(), "Api")).Message);
+
+            Assert.Equal(revision + 2, tools.RemoveReportedProductLogModule(product.Id, "Api").Revision);
+            Assert.DoesNotContain(tools.GetProductLogModules(product.Id).Modules, m => m.Origin == "collector");
+
+            Admit(read: true, write: false);
+            Assert.Equal(PolicyWriteResult.WriteDeniedMessage,
+                Assert.Throws<McpException>(() => tools.RemoveReportedProductLogModule(product.Id, "Api")).Message);
+        }
+
         // The 409 of the type's rules written over a newer revision, the envelope the other whole-list writes answer too.
         private (string Error, bool Meanwhile) StaleRulesError(string type)
         {
@@ -1382,6 +1481,7 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.GetProductLogHosts), false, c => c.GetProductLogHosts(product)),
             new(nameof(ProductLogsApiController.GetProductLogModules), false, c => c.GetProductLogModules(product)),
             new(nameof(ProductLogsApiController.SetProductLogModules), true, c => c.SetProductLogModules(product, new SetProductLogModulesRequestDto { Modules = [] })),
+            new(nameof(ProductLogsApiController.RemoveReportedProductLogModule), true, c => c.RemoveReportedProductLogModule(product, "Api", "host-a")),
             new(nameof(ProductLogsApiController.SetLogProductTypeModules), true, c => c.SetLogProductTypeModules(type, new SetLogProductTypeModulesRequestDto { Modules = [], Parsings = [] })),
             new(nameof(ProductLogsApiController.GetProductLogSensors), false, c => c.GetProductLogSensors(product)),
             new(nameof(ProductLogsApiController.GetLogNames), false, c => c.GetLogNames()),
@@ -1438,6 +1538,8 @@ namespace HSMServer.Core.Tests.Controllers
                 new(nameof(ProductLogsAdministrationService.GetHosts), false, () => service.GetHosts(product, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductModules), false, () => service.GetProductModules(product, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.SetProductModules), true, () => service.SetProductModules(product, new SetProductLogModulesRequestDto { Modules = [] }, caller, access).ToActionResult()),
+                new(nameof(ProductLogsAdministrationService.RemoveReportedModuleFolder), true, () => service.RemoveReportedModuleFolder(product,
+                    new RemoveReportedModuleFolderRequestDto { Module = "Api", Host = "host-a" }, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.SetProductTypeModules), true, () => service.SetProductTypeModules(type, new SetLogProductTypeModulesRequestDto { Modules = [], Parsings = [] }, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductSensors), false, () => service.GetProductSensors(product, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetLogNames), false, () => service.GetLogNames(false, caller, access).ToActionResult()),

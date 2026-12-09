@@ -6,8 +6,9 @@
 //   and VRL). A parsing is shared by the kinds that choose it; "New parsing" gives the kind its own copy.
 // Each Save writes the whole table or tree with the revision it was read at; a concurrent change is refused (409).
 // Both tabs also draw the rest of the first version as placeholders (placeholders.ts): disabled, marked, doing nothing.
+// A row a module reported is not part of the draft: its Remove asks, then removes it on the server at once.
 
-import { failed, get, ModuleFolder, ModuleLog, PageData, Parsing, post, ProductModuleLogs, ProductType, TypeKind, TypeModule } from './api';
+import { failed, get, ModuleFolder, ModuleLog, PageData, Parsing, post, ProductLogs, ProductModuleLogs, ProductType, TypeKind, TypeModule } from './api';
 import { reportFailure, showSummary } from './errors';
 import { button, byId, cell, clear, el, noteRow, setText, show, whileSaving } from './dom';
 import { NotInTheFirstVersion, notYet, notYetButton, notYetMark, originMark } from './placeholders';
@@ -86,9 +87,13 @@ function openLogsPlaceholder(): HTMLButtonElement {
     return notYetButton('Open logs', "Will open this module's lines in the log viewer.");
 }
 
-function removeReportedPlaceholder(): HTMLButtonElement {
-    return notYetButton('Remove', 'Will remove this reported row (a host that is gone or renamed). Until then a reported row stays.', 'btn btn-sm btn-outline-danger');
+// The example row's Remove: the example is not stored, so there is nothing to remove.
+function removeSamplePlaceholder(): HTMLButtonElement {
+    return notYetButton('Remove', 'On a row a module reported, removes it (a host that is gone or renamed); the row comes back if the module reports again.',
+        'btn btn-sm btn-outline-danger');
 }
+
+const ReportedRowComesBack = 'If the module reports its folder again, the row comes back.';
 
 function sampleReportedRow(): HTMLTableRowElement {
     const willDo = 'An example: a module whose application reports its folder and declares its kinds through its collector. '
@@ -101,7 +106,7 @@ function sampleReportedRow(): HTMLTableRowElement {
         cell('D:\\Logs\\Billing\\Api', 'font-monospace'),
         cell('Application'),
         cell('\u2014'),
-        el('td', { className: 'text-nowrap' }, removeReportedPlaceholder(), ' ', openLogsPlaceholder()));
+        el('td', { className: 'text-nowrap' }, removeSamplePlaceholder(), ' ', openLogsPlaceholder()));
 }
 
 function countersPlaceholder(): HTMLElement {
@@ -168,6 +173,42 @@ function initProductTab(data: PageData): () => Promise<void> {
         show(dirtyNote, dirty);
     }
 
+    function isDirty(): boolean {
+        return !dirtyNote.classList.contains('d-none');
+    }
+
+    // Removes a row a module reported (#2118) on the server, after asking: it is not part of the draft, and Save never
+    // sends it. An unsaved table stays as it is, checked at its next Save against the revision this removal left.
+    async function removeReported(row: ModuleLog): Promise<void> {
+        const id = productId;
+
+        if (!id || !answer)
+            return;
+
+        const where = row.host ? `from host ${row.host}` : 'for every host';
+
+        if (!window.confirm(`Remove the folder ${row.folder} that module ${row.module} reported ${where}?\n\n${ReportedRowComesBack}`))
+            return;
+
+        const body = { module: row.module, host: row.host, expectedRevision: answer.revision };
+        const keepDraft = isDirty();
+
+        await whileSaving(pane, async () => {
+            const result = await post<ProductLogs>('RemoveReportedModuleFolder', { productId: id }, body);
+
+            if (failed(result)) {
+                reportFailure(pane, result, summary);
+                return;
+            }
+
+            // Another product was opened meanwhile: its table is on the page now, and this product's draft is gone with it.
+            if (productId !== id)
+                return;
+
+            await open(id, keepDraft ? result.data.revision : undefined);
+        });
+    }
+
     function render(): void {
         clear(rowsBody);
 
@@ -192,21 +233,26 @@ function initProductTab(data: PageData): () => Promise<void> {
                     ' ', openLogsPlaceholder())));
         });
 
-        // Read-only: a reported row changes with the module's next report.
+        // Read-only: a reported row changes with the module's next report. Remove takes it away on the server at once.
         for (const row of reported)
-            rowsBody.appendChild(el('tr', {},
+            rowsBody.appendChild(el('tr', { attrs: { 'data-pl-reported': '' } },
                 cell(row.module),
                 cell(row.folder, 'font-monospace'),
                 cell(originName(row.origin, row.host)),
                 stateCell(row),
-                el('td', { className: 'text-nowrap' }, removeReportedPlaceholder(), ' ', openLogsPlaceholder())));
+                el('td', { className: 'text-nowrap' },
+                    button('Remove', 'btn btn-sm btn-outline-danger', () => void removeReported(row),
+                        `Remove this reported row (a host that is gone or renamed). ${ReportedRowComesBack}`),
+                    ' ', openLogsPlaceholder())));
 
         // No module reported its folder: an example shows what such a row, with the kinds its application declares, will be.
-        if (reported.length === 0)
+        // Only over a table that was read: after a failed read nothing is known about the reported rows.
+        if (answer && reported.length === 0)
             rowsBody.appendChild(sampleReportedRow());
     }
 
-    async function open(id: string | null): Promise<void> {
+    // keepDraftAt: keep the unsaved administrator's rows, to be saved against this revision (after a reported row's removal).
+    async function open(id: string | null, keepDraftAt?: number): Promise<void> {
         productId = id;
         show(summary, false);
         show(pane, !!id);
@@ -223,8 +269,12 @@ function initProductTab(data: PageData): () => Promise<void> {
         if (failed(result)) {
             reportFailure(pane, result, summary);
             answer = null;
-            rows = [];
             reported = [];
+
+            // The removal went through, only the re-read failed: the unsaved rows stay; reopening the product reads it again.
+            if (keepDraftAt === undefined)
+                rows = [];
+
             render();
             return;
         }
@@ -232,8 +282,15 @@ function initProductTab(data: PageData): () => Promise<void> {
         answer = result.data;
         setText(byId('plModProductName'), answer.productName);
         setText(byId('plModProductType'), answer.productType ?? '(none: no kinds, nothing is read)');
-        rows = answer.modules.filter(m => m.origin !== 'collector').map(m => ({ module: m.module, folder: m.folder, origin: m.origin, state: m }));
         reported = answer.modules.filter(m => m.origin === 'collector');
+
+        if (keepDraftAt !== undefined) {
+            answer.revision = keepDraftAt;
+            render();
+            return;
+        }
+
+        rows = answer.modules.filter(m => m.origin !== 'collector').map(m => ({ module: m.module, folder: m.folder, origin: m.origin, state: m }));
         markDirty(false);
         render();
     }

@@ -40,6 +40,9 @@ namespace HSMServer.Core.ProductLogs
 
         public static ProductLogsResult<T> NotFound() => new(default, ProductLogsOutcome.NotFound, null, null);
 
+        // Not found, saying what: a part of something that exists (a row of a product), not the product itself.
+        public static ProductLogsResult<T> NotFound(string message) => new(default, ProductLogsOutcome.NotFound, null, message);
+
         public static ProductLogsResult<T> Invalid(IDictionary<string, string[]> errors) => new(default, ProductLogsOutcome.Invalid, errors, null);
 
         public static ProductLogsResult<T> Invalid(string key, string message) => Invalid(new Dictionary<string, string[]> { [key] = [message] });
@@ -523,6 +526,55 @@ namespace HSMServer.Core.ProductLogs
 
                 SourcesChanged?.Invoke(productId);
                 return null;
+            }
+        }
+
+        /// <summary>
+        /// Removes a row a module's collector reported (#2118; owner decision 2026-12-09): the row of <paramref name="module"/>
+        /// reported from <paramref name="host"/>, compared as a report compares it (case-insensitively), or, with no host,
+        /// the module's row for every host. Nothing else expires a reported row. If the module reports again, its row comes
+        /// back: that is expected. A row for every host that was set aside only because the module reported per host is
+        /// read again once the last per-host row of the module is gone. Pass expectedRevision (of the product's log model)
+        /// to refuse a change made over a newer one. A row that does not exist is the not-found that names it.
+        /// </summary>
+        public ProductLogsResult<ProductLogsView> RemoveReportedModuleFolder(Guid productId, string module, string host, InitiatorInfo initiator,
+            long? expectedRevision = null)
+        {
+            host = string.IsNullOrEmpty(host) ? null : host;
+
+            if (string.IsNullOrEmpty(module))
+                return ProductLogsResult<ProductLogsView>.Invalid("module", "The module of the reported row to remove is required.");
+
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<ProductLogsView>.NotFound();
+
+                if (_unreadableRows.Contains(ProductRowKey(product.Id)))
+                    return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(ProductRowKey(product.Id)));
+
+                var current = ModelOf(product);
+
+                if (expectedRevision is { } expected && expected != current.Revision)
+                    return ProductLogsResult<ProductLogsView>.Conflict(
+                        $"The log model of product '{product.DisplayName}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+
+                var rows = current.ModuleFolders.ToList();
+                var index = rows.FindIndex(row => row.IsReported && row.Module == module && string.Equals(row.Host, host, StringComparison.OrdinalIgnoreCase));
+
+                if (index < 0)
+                    return ProductLogsResult<ProductLogsView>.NotFound(
+                        $"Product '{product.DisplayName}' has no folder reported by module '{module}' {(host is null ? "for every host" : $"from host '{host}'")}.");
+
+                var removed = rows[index];
+                rows.RemoveAt(index);
+
+                if (Save(product, current with { ModuleFolders = rows }, initiator,
+                        [new("Reported module folder", $"{removed.Module} on {removed.Host ?? "every host"}: {removed.Folder}", "")]) is { } failure)
+                    return ProductLogsResult<ProductLogsView>.Conflict(failure);
+
+                SourcesChanged?.Invoke(productId);
+                return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
             }
         }
 
@@ -1989,9 +2041,10 @@ namespace HSMServer.Core.ProductLogs
 
         /// <summary>
         /// Why an administrator's write is refused for its module sources, or null (#2118, part 4): it counts the sources of
-        /// the administrator's rows alone. The rows collectors reported cannot be removed, so counting them would lock an
-        /// administrator out of a write for good (removing their own row of a module, setting the type, adding a kind); past
-        /// the cap the composition cuts the total (<see cref="ModuleSources"/>) and the rows cut are shown not sent.
+        /// the administrator's rows alone. Counting the rows collectors reported would lock an administrator out of a write
+        /// (removing their own row of a module, setting the type, adding a kind) until they removed those rows one by one,
+        /// and the modules report them again; past the cap the composition cuts the total (<see cref="ModuleSources"/>) and
+        /// the rows cut are shown not sent.
         /// </summary>
         public static string AdministratorSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType) =>
             ModuleSourcesProblem(AdministratorRowsOf(current), currentType, AdministratorRowsOf(next), nextType);

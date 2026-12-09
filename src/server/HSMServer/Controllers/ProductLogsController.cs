@@ -143,6 +143,11 @@ namespace HSMServer.Controllers
 
         [HttpPost]
         [ValidateAntiForgeryToken]
+        public IActionResult RemoveReportedModuleFolder(Guid productId, [FromBody] RemoveReportedModuleFolderRequestDto request) =>
+            _service.RemoveReportedModuleFolder(productId, request, CurrentUser, Access).ToActionResultNamingTheMissingPart();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public IActionResult SetProductTypeModules(string name, [FromBody] SetLogProductTypeModulesRequestDto request) =>
             _service.SetProductTypeModules(name, request, CurrentUser, Access).ToActionResult();
 
