@@ -607,6 +607,42 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(all.Where(id => id != held.Id).OrderBy(id => id, StringComparer.Ordinal), generated.Concat(cut).OrderBy(id => id, StringComparer.Ordinal));
         }
 
+        // The cap check counts the module sources exactly as they are generated (Codex review of part 5c): an id a source of
+        // the product or of its type holds is skipped by the composition, so it is not counted either, and a report that
+        // brings the generated sources to MaxKinds is taken.
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void TheCapCheck_SkipsTheIdsAStoredSourceHolds_AsTheCompositionDoes(bool heldByTheType)
+        {
+            var type = TypeWithTree();
+            var rows = Enumerable.Range(0, ProductLogsValidator.MaxKinds / 2).Select(i => Reported("Api", "/var/log/api", $"host-{i:D3}")).ToList();
+            var held = new LogSource { Id = LogSource.ModuleSourceId("Api", "info", "host-000"), Kind = LogSourceKind.Folder, Path = "/var/log/held", Include = ["*.log"] };
+            var current = ProductWith() with { ModuleFolders = rows };
+
+            if (heldByTheType)
+                type = type with { Sources = [held] };
+            else
+                current = current with { Sources = [held] };
+
+            var next = current with { ModuleFolders = [.. rows, Reported("Api", "/var/log/api", "host-new")] };
+
+            // Api has two kinds: 51 hosts make 102 ids, one of them held, so 101 module sources, one past the cap.
+            Assert.Equal(ProductLogsValidator.MaxKinds - 1, ProductLogsService.ModuleSources(current, type).Count());
+            Assert.Contains($"{ProductLogsValidator.MaxKinds + 1} module sources", ProductLogsService.ModuleSourcesProblem(current, type, next, type));
+
+            // At exactly the cap: the row for host-new reads one kind, the other is held by a stored source too.
+            var heldToo = new LogSource { Id = LogSource.ModuleSourceId("Api", "errors", "host-new"), Kind = LogSourceKind.Folder, Path = "/var/log/held", Include = ["*.log"] };
+            var (atCapCurrent, atCapType) = heldByTheType
+                ? (current, type with { Sources = [held, heldToo] })
+                : (current with { Sources = [held, heldToo] }, type);
+            var atCap = atCapCurrent with { ModuleFolders = next.ModuleFolders };
+
+            Assert.Null(ProductLogsService.ModuleSourcesProblem(atCapCurrent, atCapType, atCap, atCapType));
+            Assert.Equal(ProductLogsValidator.MaxKinds, ProductLogsService.ModuleSources(atCap, atCapType).Count());
+            Assert.Empty(ProductLogsService.ModuleSourcesOverCap(atCap, atCapType));
+        }
+
         // The writes keep a product at MaxKinds module sources; stored data past it (written before the cap) composes the
         // first MaxKinds in the table's order, and the rest are shown as not sent: the configuration stays one the agents take.
         [Fact]

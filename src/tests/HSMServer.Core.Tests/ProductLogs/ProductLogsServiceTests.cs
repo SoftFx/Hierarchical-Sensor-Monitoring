@@ -1893,6 +1893,38 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Contains("module sources", service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector));
         }
 
+        // A stored source that holds a generated id (a row stored before the ids were checked) keeps it, and the composition
+        // skips that module source: the report path counts exactly what the composition generates, so a report that brings
+        // the product to the cap is taken, and the composition stays within it (Codex review of part 5c).
+        [Fact]
+        public async Task AStoredSourceHoldingAGeneratedId_IsNotCountedByTheReportsCap_AsTheCompositionSkipsIt()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+
+            for (var i = 0; i < ProductLogsValidator.MaxKinds; i++)
+                Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector));
+
+            // Stored as it was before the ids were checked: the product's own source holds host-0's generated id.
+            var held = new LogSource { Id = LogSource.ModuleSourceId("Api", "k0", "host-0"), Kind = LogSourceKind.Folder, Path = "/var/log/held", Include = ["*.log"] };
+            var stored = service.GetProduct(product.Id).Value.Model;
+            _databaseCoreManager.DatabaseCore.PutProductLogs(ProductLogsEntityMapper.ToEntity(stored with { Sources = [held] }));
+
+            service = CreateService();
+            Assert.Equal(ProductLogsValidator.MaxKinds - 1, ModuleSourceCount(service, product.Id));
+
+            // The composition gets 100 module sources with it: taken.
+            Assert.Null(service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector));
+            Assert.Equal(ProductLogsValidator.MaxKinds + 1, service.GetProduct(product.Id).Value.Model.ModuleFolders.Count);
+
+            var effective = service.GetProduct(product.Id).Value;
+            Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, product.Id));
+            Assert.Empty(ProductLogsService.ModuleSourcesOverCap(effective.Model, service.GetProductType(effective.Model.ProductType).Value));
+            Assert.Single(effective.EffectiveSources, s => s.Source.Id == held.Id);
+
+            // One more would pass it: refused, counted as the composition counts.
+            Assert.Contains($"{ProductLogsValidator.MaxKinds + 1} module sources", service.ReportModuleFolder(product.Id, "two-more", "Api", "/var/log/api", collector));
+        }
+
         // === Removing a reported row by hand (#2118; owner decision 2026-12-09: no expiry, the row comes back with a report) ===
 
         private async Task<(ProductLogsService Service, ProductModel Product, InitiatorInfo Collector)> ProductWithApiModuleAsync()

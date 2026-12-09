@@ -2121,6 +2121,14 @@ namespace HSMServer.Core.ProductLogs
             return (all.Take(ProductLogsValidator.MaxKinds).ToList(), all.Skip(ProductLogsValidator.MaxKinds).ToList());
         }
 
+        // Every module source the product would generate without the cap: those generated and those cut.
+        private static int ModuleSourceCount(ProductLogs model, LogProductType type)
+        {
+            var (generated, overCap) = SplitModuleSources(model, type, null);
+
+            return generated.Count + overCap.Count;
+        }
+
         // The ids EffectiveSources lists before the module sources: the conventional sources (or the product's own of their
         // ids), the product's own sources and its type's sources the product did not turn off.
         private static HashSet<string> IdsBeforeModuleSources(ProductLogs model, LogProductType type)
@@ -2143,13 +2151,14 @@ namespace HSMServer.Core.ProductLogs
         /// (#2118, part 4): a product's module sources (one per effective row and kind of its module, after an administrator's
         /// row wins, the kinds the modules declared included, part 5c) are at most <see cref="ProductLogsValidator.MaxKinds"/>,
         /// which keeps its host configuration under the agents' limits however many hosts report. A report that does not add
-        /// to them is taken.
+        /// to them is taken. Counted by the enumeration the composition and the page use (<see cref="SplitModuleSources"/>):
+        /// an id a source of the product or its type already holds is not generated, so it is not counted either.
         /// </summary>
         public static string ModuleSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType)
         {
-            var after = AllModuleSources(next, nextType).Count();
+            var after = ModuleSourceCount(next, nextType);
 
-            return after > ProductLogsValidator.MaxKinds && after > AllModuleSources(current, currentType).Count()
+            return after > ProductLogsValidator.MaxKinds && after > ModuleSourceCount(current, currentType)
                 ? $"the product would get {after} module sources (one per module folder and kind of its module, the declared kinds included), at most {ProductLogsValidator.MaxKinds}"
                 : null;
         }
