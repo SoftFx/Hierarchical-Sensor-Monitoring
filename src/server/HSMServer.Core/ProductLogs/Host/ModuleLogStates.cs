@@ -106,16 +106,7 @@ namespace HSMServer.Core.ProductLogs.Host
             {
                 var kinds = ProductLogsService.KindsOfRow(model, type, row);
 
-                if (kinds.Count == 0)
-                {
-                    result.Add(new ModuleFolderState(row, ModuleLogState.NoKinds, !row.IsReported
-                        ? "The product type names no kind of this module: it is not read."
-                        : (row.DeclaredKinds ?? []).Count > 0
-                            ? "The product type names no kind of this module and switched off the kinds the module declared: it is not read."
-                            : "The product type names no kind of this module and the module declared none: it is not read.", []));
-                    continue;
-                }
-
+                // Whether a collector's row is read at all comes first: an overridden or set-aside row is not read, whatever its kinds.
                 // A collector's row set aside by an administrator's row of its module (part 4): that row's folder is read,
                 // through the type's kinds only (the kinds this row declared are not read either, part 5c).
                 if (ProductLogsService.IsOverridden(model, row))
@@ -130,6 +121,16 @@ namespace HSMServer.Core.ProductLogs.Host
                 {
                     result.Add(new ModuleFolderState(row, ModuleLogState.NotSent,
                         "Set aside: this module reports per host, so each host reads the folder it reported.", []));
+                    continue;
+                }
+
+                if (kinds.Count == 0)
+                {
+                    result.Add(new ModuleFolderState(row, ModuleLogState.NoKinds, !row.IsReported
+                        ? "The product type names no kind of this module: it is not read."
+                        : (row.DeclaredKinds ?? []).Count > 0
+                            ? "The product type names no kind of this module and switched off the kinds the module declared: it is not read."
+                            : "The product type names no kind of this module and the module declared none: it is not read.", []));
                     continue;
                 }
 

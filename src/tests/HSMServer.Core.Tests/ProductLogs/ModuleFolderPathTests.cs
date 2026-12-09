@@ -1064,6 +1064,29 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal("The product type names no kind of this module and switched off the kinds the module declared: it is not read.", states[1].Detail);
         }
 
+        // A reported row that is not read at all (an administrator's row of its module, or set aside for its per-host rows)
+        // says so even when the type switched off every kind it declared: whether the row is read comes before its kinds.
+        [Fact]
+        public void ARowNotRead_SaysWhy_EvenWithAllItsDeclaredKindsSwitchedOff()
+        {
+            var type = SwitchingOff(TypeWithTree() with { Modules = [] }, ("Worker", "event"));
+            var administrators = ProductWith(("Worker", "/opt/worker"));
+            var overridden = administrators with { ModuleFolders = [.. administrators.ModuleFolders, Declaring(Reported("Worker", "/var/log/worker", "host-a"), EventKind)] };
+            var setAside = ProductWith() with
+            {
+                ModuleFolders = [Declaring(Reported("Worker", "/srv/worker", null), EventKind), Declaring(Reported("Worker", "/var/log/worker", "host-a"), EventKind)],
+            };
+
+            var overriddenStates = ModuleLogStates.Of(overridden, type, States(HostConfigurationComposerTests.Compose(InputWith(type, overridden))));
+            Assert.Equal(ModuleLogState.NotSent, overriddenStates[1].State);
+            Assert.StartsWith("An administrator set this module's folder", overriddenStates[1].Detail);
+
+            var setAsideStates = ModuleLogStates.Of(setAside, type, States(HostConfigurationComposerTests.Compose(InputWith(type, setAside))));
+            Assert.Equal(ModuleLogState.NotSent, setAsideStates[0].State);
+            Assert.StartsWith("Set aside: this module reports per host", setAsideStates[0].Detail);
+            Assert.Equal(ModuleLogState.NoKinds, setAsideStates[1].State);
+        }
+
 
         // === The state of a row ===
 
