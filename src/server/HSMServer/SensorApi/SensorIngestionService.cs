@@ -186,6 +186,8 @@ namespace HSMServer.SensorApi
         // A module's log folder (#2118, part 4), for the product of the key that sent it, from the
         // host the collector names (its computer name; none: every host of the product). A refusal
         // is the returned error, a fault of the server (the write failed) leaves as an exception.
+        // The report changes what the product's agents read, so it takes the permission a
+        // registration of a new sensor takes: a key that may only read (or only send values) is refused.
         private string ReportLogFolder(PublicApiRequestInfo info, LogFolderRequest report)
         {
             if (info is null)
@@ -193,6 +195,9 @@ namespace HSMServer.SensorApi
 
             if (_moduleFolders is null)
                 return UnsupportedCommand;
+
+            if (!info.Key.IsValid(HSMServer.Core.Model.KeyPermissions.CanAddSensors, out var keyProblem))
+                return $"The log folder report is refused: {keyProblem}";
 
             return _moduleFolders.ReportModuleFolder(info.Product.Id, report.ComputerName, report.Module, report.Folder,
                 HSMServer.Core.TableOfChanges.InitiatorInfo.AsCollector(info.Key.DisplayName, false));

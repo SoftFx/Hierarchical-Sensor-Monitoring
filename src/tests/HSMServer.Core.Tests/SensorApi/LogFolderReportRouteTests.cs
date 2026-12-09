@@ -1,4 +1,5 @@
 using HSMServer.Core.Journal;
+using HSMServer.Core.Model;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.Tests.Infrastructure;
 using HSMServer.Core.Tests.MonitoringCoreTests;
@@ -113,6 +114,32 @@ namespace HSMServer.Core.Tests.SensorApi
         }
 
 
+        // A report changes what the product's agents read: it takes the permission a new sensor's registration takes
+        // (CanAddSensors). A key that may send values but not add sensors is refused per path on both transports; a key
+        // that may only read is refused at the commands route, before any command (406).
+        [Fact]
+        public async Task AReport_FromAKeyThatMayNotAddSensors_IsRefused_OverBothTransports()
+        {
+            await using var host = await SensorApiTestHost.StartAsync(_valuesCache, new CollectorSessionsConfig(), moduleFolders: _logs);
+            var sendOnly = AddKey(KeyPermissions.CanSendSensorData).ToString();
+            using var socket = await OpenSessionAsync(host, sendOnly);
+
+            var http = await PostAsync(host, "commands", $"[{Report("http-host", "Api", "/var/log/api")}]", sendOnly);
+            var ack = await SendAsync(socket, 1, "commands", $"[{Report("session-host", "Api", "/var/log/api")}]");
+            var readOnly = await PostAsync(host, "commands", $"[{Report("read-host", "Api", "/var/log/api")}]", AddKey(KeyPermissions.CanReadSensorData).ToString());
+
+            Assert.Equal(HttpStatusCode.OK, http.Status);
+            Assert.Contains("CanAddSensors", (string)JsonNode.Parse(http.Body)["http-host/Api"]);
+            Assert.Equal(200, (int)ack["status"]);
+            Assert.Contains("CanAddSensors", (string)ack["body"]["session-host/Api"]);
+            Assert.Equal(HttpStatusCode.NotAcceptable, readOnly.Status);
+            Assert.Empty(_logs.GetProduct(TestProductsManager.ProductId).Value.Model.ModuleFolders);
+        }
+
+
+        private Guid AddKey(KeyPermissions permissions) =>
+            _valuesCache.AddAccessKey(new AccessKeyModel(EntitiesFactory.BuildAccessKeyEntity(productId: TestProductsManager.TestProduct.Id, permissions: permissions))).Id;
+
         // The managed collector's bytes (WireFormatGoldenLockTests.Log_folder_report_matches_the_native_golden_bytes).
         private static string Report(string computer, string module, string folder, string path = null) =>
             $"{{\"Type\":1,\"ComputerName\":{(computer is null ? "null" : $"\"{computer}\"")},\"Module\":\"{module}\",\"Folder\":\"{folder}\",\"Key\":null," +
@@ -142,14 +169,16 @@ namespace HSMServer.Core.Tests.SensorApi
             return (response.StatusCode, await response.Content.ReadAsStringAsync(deadline.Token));
         }
 
-        private async Task<ClientWebSocket> OpenSessionAsync(SensorApiTestHost host)
+        private Task<ClientWebSocket> OpenSessionAsync(SensorApiTestHost host) => OpenSessionAsync(host, _key);
+
+        private static async Task<ClientWebSocket> OpenSessionAsync(SensorApiTestHost host, string key)
         {
             using var deadline = new CancellationTokenSource(Patience);
 
             var socket = new ClientWebSocket();
 
             socket.Options.SetRequestHeader("ClientName", ClientName);
-            socket.Options.SetRequestHeader("Key", _key);
+            socket.Options.SetRequestHeader("Key", key);
             socket.Options.AddSubProtocol("hsm.sensors.v1");
 
             await socket.ConnectAsync(host.SessionUri, deadline.Token);
