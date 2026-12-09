@@ -122,7 +122,11 @@ test.describe('Product logs page: placeholders of the first version', () => {
     await expect(notYet.locator('button.pl-not-yet', { hasText: 'Override' })).toHaveCount(2);
     await expect(notYet.locator('button.pl-not-yet', { hasText: 'Switch off' })).toHaveCount(2);
     await expect(notYet).toContainText('Modules only on a product');
-    await expect(notYet.locator('li', { hasText: 'Windows events' })).toContainText('not in the first version');
+    const windowsEvents = notYet.locator('li', { hasText: 'Windows events' });
+    await expect(windowsEvents).toContainText('not in the first version');
+    // Its kind is a sample: marked as an example, with no origin label that could pass for a real one.
+    await expect(windowsEvents.locator('li', { hasText: 'system' })).toContainText('example');
+    await expect(windowsEvents.locator('.pl-origin')).toHaveCount(0);
 
     // The kind editor shows the counters of the open kind as placeholders too.
     await worker.getByRole('button', { name: 'event', exact: true }).click();

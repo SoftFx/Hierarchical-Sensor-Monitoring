@@ -126,7 +126,7 @@ function typePlaceholders(): HTMLElement {
 
     const windowsEvents = notYet('li', 'Will read the Windows event log of the hosts. The owner deferred it past the first version.', 'mb-1 pl-not-yet-node',
         el('span', { className: 'fw-medium', text: 'Windows events' }), ' ', notYetMark(NotInTheFirstVersion),
-        el('ul', { className: 'list-unstyled ms-3 mb-1' }, el('li', {}, el('span', { text: 'system' }), originMark('set here'))));
+        el('ul', { className: 'list-unstyled ms-3 mb-1' }, el('li', {}, el('span', { text: 'system' }), ' ', notYetMark('example'))));
 
     const onlyOnAProduct = notYet('div', 'Will list the modules a product of the type reports or has entered on its page that this tree does not hold, '
         + 'for the product chosen in "State of".', 'mt-2 p-1 pl-not-yet-node',
