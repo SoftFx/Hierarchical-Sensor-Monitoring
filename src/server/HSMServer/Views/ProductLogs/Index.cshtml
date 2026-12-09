@@ -93,6 +93,8 @@
                         <select id="plKindStateOf" class="form-select form-select-sm mb-2" aria-label="State of product"></select>
                         <h6 class="small fw-medium mb-1">Modules and kinds</h6>
                         <ul id="plKindModules" class="list-unstyled small mb-2"></ul>
+                        @* The parts of the tree that come later (#2118): drawn disabled with their mark, they do nothing. *@
+                        <div id="plKindNotYetBox" class="mb-2"></div>
                         <div class="input-group input-group-sm">
                             <input id="plKindNewModule" class="form-control" placeholder="Module name" aria-label="New module" autocomplete="off" />
                             <button id="plKindAddModule" class="btn btn-outline-secondary" type="button">+ Module</button>
@@ -105,7 +107,8 @@
                     <div id="plKindSummary" class="alert alert-danger d-none" role="alert"></div>
 
                     <div id="plKind" class="d-none">
-                        <h6 id="plKindTitle"></h6>
+                        <h6 id="plKindTitle" class="mb-0"></h6>
+                        <div id="plKindCounters" class="mb-2"></div>
                         <div class="row g-2 mb-2">
                             <div class="col-md-4">
                                 <label for="plKindName" class="form-label small mb-0">Kind (the field kind)</label>

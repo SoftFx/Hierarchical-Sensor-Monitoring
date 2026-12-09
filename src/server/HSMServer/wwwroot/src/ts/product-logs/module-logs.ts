@@ -5,10 +5,12 @@
 // - "Logs of a type": the type's tree module -> kind, and the kind editor (name, file mask, parsing with its start pattern
 //   and VRL). A parsing is shared by the kinds that choose it; "New parsing" gives the kind its own copy.
 // Each Save writes the whole table or tree with the revision it was read at; a concurrent change is refused (409).
+// Both tabs also draw the rest of the first version as placeholders (placeholders.ts): disabled, marked, doing nothing.
 
 import { failed, get, ModuleFolder, ModuleLog, PageData, Parsing, post, ProductModuleLogs, ProductType, TypeKind, TypeModule } from './api';
 import { reportFailure, showSummary } from './errors';
 import { button, byId, cell, clear, el, noteRow, setText, show, whileSaving } from './dom';
+import { NotInTheFirstVersion, notYet, notYetButton, notYetMark, originMark } from './placeholders';
 
 export interface ModuleLogsTabs {
     loadProduct(): Promise<void>;
@@ -78,6 +80,66 @@ function fillSelect(select: HTMLSelectElement, items: { value: string; text: str
     select.value = selected ?? '';
 }
 
+// === Placeholders of the first version (#2118): drawn disabled, they do nothing ===
+
+function openLogsPlaceholder(): HTMLButtonElement {
+    return notYetButton('Open logs', "Will open this module's lines in the log viewer.");
+}
+
+function removeReportedPlaceholder(): HTMLButtonElement {
+    return notYetButton('Remove', 'Will remove this reported row (a host that is gone or renamed). Until then a reported row stays.', 'btn btn-sm btn-outline-danger');
+}
+
+function sampleReportedRow(): HTMLTableRowElement {
+    const willDo = 'An example: a module whose application reports its folder and declares its kinds through its collector. '
+        + 'Kinds declared by the application are not reported yet.';
+
+    return notYet('tr', willDo, 'pl-not-yet-row',
+        el('td', {},
+            el('span', { text: 'Api' }), ' ', notYetMark('example'), ' ', notYetMark(),
+            el('div', { className: 'small', text: 'kinds from the application: event, counters' })),
+        cell('D:\\Logs\\Billing\\Api', 'font-monospace'),
+        cell('Application'),
+        cell('\u2014'),
+        el('td', { className: 'text-nowrap' }, removeReportedPlaceholder(), ' ', openLogsPlaceholder()));
+}
+
+function countersPlaceholder(): HTMLElement {
+    return notYet('div', 'Will count the lines of this kind read today, and those its parsing could not parse.', 'small pl-not-yet-counters',
+        'lines today \u2014 \u00b7 unparsed lines \u2014 ', notYetMark());
+}
+
+// The parts of the type's tree that come later: an application's module and kinds with Override and Switch off, the
+// modules only a product has, and Windows events (deferred by the owner past the first version).
+function typePlaceholders(): HTMLElement {
+    const applicationKind = (name: string) => el('li', { className: 'mb-1' },
+        el('span', { text: name }), originMark('application'),
+        el('div', { className: 'd-flex flex-wrap gap-2 my-1' },
+            notYetButton('Override', 'Will copy the kind the application declares into the type, to edit it here.', 'btn btn-link btn-sm p-0'),
+            notYetButton('Switch off', 'Will stop reading this kind on the products of the type.', 'btn btn-link btn-sm p-0')),
+        countersPlaceholder());
+
+    const exampleModule = notYet('li', 'An example: a module whose application declares its kinds through its collector. '
+        + 'Its kinds are shown read-only; Override copies one into the type.', 'mb-1 pl-not-yet-node',
+        el('span', { className: 'fw-medium', text: 'Api' }), originMark('application'), ' ', notYetMark('example'), ' ', notYetMark(),
+        el('ul', { className: 'list-unstyled ms-3 mb-1' }, applicationKind('event'), applicationKind('counters')));
+
+    const windowsEvents = notYet('li', 'Will read the Windows event log of the hosts. The owner deferred it past the first version.', 'mb-1 pl-not-yet-node',
+        el('span', { className: 'fw-medium', text: 'Windows events' }), ' ', notYetMark(NotInTheFirstVersion),
+        el('ul', { className: 'list-unstyled ms-3 mb-1' }, el('li', {}, el('span', { text: 'system' }), originMark('set here'))));
+
+    const onlyOnAProduct = notYet('div', 'Will list the modules a product of the type reports or has entered on its page that this tree does not hold, '
+        + 'for the product chosen in "State of".', 'mt-2 p-1 pl-not-yet-node',
+        el('h6', { className: 'small fw-medium mb-1' }, 'Modules only on a product ', notYetMark()),
+        el('ul', { className: 'list-unstyled mb-0' },
+            el('li', {}, el('span', { text: 'Scheduler' }), ' ', notYetMark('example'),
+                el('span', { className: 'ms-2', text: 'entered on the product, not in this tree' }))));
+
+    return el('div', { attrs: { id: 'plKindNotYet' } },
+        el('ul', { className: 'list-unstyled small mb-1' }, exampleModule, windowsEvents),
+        onlyOnAProduct);
+}
+
 export function initModuleLogs(data: PageData): ModuleLogsTabs {
     return {
         loadProduct: initProductTab(data),
@@ -125,7 +187,9 @@ function initProductTab(data: PageData): () => Promise<void> {
                 el('td', {}, folder),
                 cell(originName(row.origin)),
                 stateCell(row.state),
-                el('td', {}, button('Remove', 'btn btn-sm btn-outline-danger', () => { rows.splice(index, 1); markDirty(true); render(); }))));
+                el('td', { className: 'text-nowrap' },
+                    button('Remove', 'btn btn-sm btn-outline-danger', () => { rows.splice(index, 1); markDirty(true); render(); }),
+                    ' ', openLogsPlaceholder())));
         });
 
         // Read-only: a reported row changes with the module's next report.
@@ -135,7 +199,11 @@ function initProductTab(data: PageData): () => Promise<void> {
                 cell(row.folder, 'font-monospace'),
                 cell(originName(row.origin, row.host)),
                 stateCell(row),
-                el('td')));
+                el('td', { className: 'text-nowrap' }, removeReportedPlaceholder(), ' ', openLogsPlaceholder())));
+
+        // No module reported its folder: an example shows what such a row, with the kinds its application declares, will be.
+        if (reported.length === 0)
+            rowsBody.appendChild(sampleReportedRow());
     }
 
     async function open(id: string | null): Promise<void> {
@@ -236,6 +304,10 @@ function initTypeTab(data: PageData): () => Promise<void> {
     let states: Map<string, ModuleLog> = new Map();
     let filled = false;
 
+    // Drawn once: they do not depend on the type.
+    byId('plKindNotYetBox').appendChild(typePlaceholders());
+    byId('plKindCounters').appendChild(countersPlaceholder());
+
     function markDirty(dirty: boolean): void {
         show(dirtyNote, dirty);
     }
@@ -279,14 +351,17 @@ function initTypeTab(data: PageData): () => Promise<void> {
                 const kindState = state?.kinds.find(s => s.kind === kind.name);
                 const hosts = kindState ? kindState.hosts.filter(h => h.state === 'ok').length + '/' + kindState.hosts.length + ' hosts ok' : '';
 
-                kinds.appendChild(el('li', {},
+                kinds.appendChild(el('li', { className: 'mb-1' },
                     button(kind.name || '(unnamed)', `btn btn-link btn-sm p-0 ${active ? 'fw-bold' : ''}`, () => { selected = { module: m, kind: k }; renderAll(); }),
+                    originMark('set here'),
                     el('span', { className: 'text-muted ms-2', text: kind.mask }),
-                    hosts ? el('span', { className: 'text-muted ms-2', text: hosts }) : null));
+                    hosts ? el('span', { className: 'text-muted ms-2', text: hosts }) : null,
+                    countersPlaceholder()));
             });
 
             modulesList.appendChild(el('li', { className: 'mb-1' },
-                el('span', { className: 'fw-medium me-2', text: module.name }),
+                el('span', { className: 'fw-medium', text: module.name }),
+                originMark('set here'), ' ',
                 state ? stateBadge(state.state, state.detail) : null,
                 button('+ Kind', 'btn btn-link btn-sm p-0 ms-2', () => {
                     module.kinds.push({ name: '', mask: '', parsing: null });

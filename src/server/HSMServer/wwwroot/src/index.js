@@ -63,6 +63,7 @@ import './css/home.css';
 import './css/product.css';
 import './css/dragging.css'
 import './css/dashboards.css'
+import './css/product-logs.css';
 
 import { initAlertScheduleEditor } from './js/alertScheduleEditor';
 window.initAlertScheduleEditor = initAlertScheduleEditor;
