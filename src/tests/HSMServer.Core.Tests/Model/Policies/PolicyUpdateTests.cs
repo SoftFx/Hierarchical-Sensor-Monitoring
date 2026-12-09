@@ -40,6 +40,18 @@ namespace HSMServer.Core.Tests.Model.Policies
             Assert.True(policy.Destination.IsCustom);
         }
 
+        // #2100: this text is what the Journal records of a policy change show, and
+        // "notification" was misspelled in the one action every alert carries.
+        [Fact]
+        public void ToString_NamesTheNotificationAction_SpelledRight()
+        {
+            var policy = Policy.BuildPolicy((byte)SensorType.Integer);
+            Assert.True(policy.TryUpdate(ContentUpdate() with { Template = "$sensor $value" }, out var error), error);
+
+            // What follows the template — the destination — is the destination's own text.
+            Assert.StartsWith("If Value > 0 then send notification with template=$sensor $value", policy.ToString());
+        }
+
 
         private static PolicyUpdate ContentUpdate() => new()
         {

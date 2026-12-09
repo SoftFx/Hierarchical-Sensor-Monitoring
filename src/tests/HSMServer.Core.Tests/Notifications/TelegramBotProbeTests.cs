@@ -93,6 +93,19 @@ namespace HSMServer.Core.Tests.Notifications
                 .ReturnsAsync([]);
         }
 
+        // A GetMe that never answers on its own: it tells `asked` it was reached, then waits to
+        // be cancelled.
+        private static void HoldGetMe(Mock<ITelegramBotClient> client, Action asked = null)
+        {
+            client.Setup(c => c.SendRequest<User>(It.IsAny<IRequest<User>>(), It.IsAny<CancellationToken>()))
+                .Returns(async (IRequest<User> _, CancellationToken cancellation) =>
+                {
+                    asked?.Invoke();
+                    await Task.Delay(Timeout.Infinite, cancellation);
+                    return new User { Username = "hsm_alerts_bot" };
+                });
+        }
+
         private TelegramBot CreateBot(TelegramConfig config, Func<string, ITelegramBotClient> factory) =>
             new(_chats.Object, _folders.Object, config, factory);
 
@@ -468,6 +481,83 @@ namespace HSMServer.Core.Tests.Notifications
             Assert.Contains("while stopping", message);
             Assert.DoesNotContain(Token, message);
             Assert.False(bot.IsBotRunning);
+        }
+
+
+        // ---- a stop and a start in flight -----------------------------------------------
+
+        // #2100: the settings page's save stops the bot when it clears the token, outside the
+        // start gate — so a Restart pressed a moment before may still be in flight. The stop
+        // must end that start, or the bot would come up on a token that is no longer stored.
+
+        [Fact]
+        public async Task StopBotAsync_AStartWaitingForTelegram_IsEndedByIt_AndLeavesNoBotUp()
+        {
+            var asking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var client = new Mock<ITelegramBotClient>();
+            var owned = client.As<IDisposable>();
+            AnswerTheStart(client);
+            HoldGetMe(client, () => asking.TrySetResult());
+            var config = ConfigWith(Token);
+            await using var bot = CreateBot(config, client.Object);
+
+            var start = bot.StartBotAsync();
+            await asking.Task;
+
+            // The page's save: the token is cleared, then the bot is stopped.
+            config.BotToken = string.Empty;
+            Assert.Equal(string.Empty, await bot.StopBotAsync());
+
+            // The start answers a failure — without the token — and its client is gone.
+            var message = await start.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.NotEmpty(message);
+            Assert.DoesNotContain(Token, message);
+            Assert.DoesNotContain(Token, Logs);
+            Assert.False(bot.IsBotRunning);
+            owned.Verify(d => d.Dispose(), Times.Once);
+        }
+
+        [Fact]
+        public async Task StopBotAsync_AStartThatHasReadItsToken_ButHasNoClientYet_IsEndedWhenItComes()
+        {
+            // The stop cancels first and asks nothing: a start held between its token and its
+            // client — the client factory is where — finds its cancellation made by the time
+            // it asks Telegram for anything. A stop that ended only what is up would let this
+            // start come up on the token the save has just cleared.
+            var building = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var release = new ManualResetEventSlim();
+
+            var client = new Mock<ITelegramBotClient>();
+            var owned = client.As<IDisposable>();
+            AnswerTheStart(client);
+            HoldGetMe(client);
+            var config = ConfigWith(Token);
+            await using var bot = CreateBot(config, _ =>
+            {
+                building.TrySetResult();
+                release.Wait(TimeSpan.FromSeconds(10));
+
+                return client.Object;
+            });
+
+            // Off the test's thread: the start blocks inside the factory until released.
+            var start = Task.Run(() => bot.StartBotAsync());
+            await building.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // The page's save while nothing is up to stop.
+            config.BotToken = string.Empty;
+            Assert.False(bot.IsBotRunning);
+            Assert.Equal(string.Empty, await bot.StopBotAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+
+            release.Set();
+
+            var message = await start.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.NotEmpty(message);
+            Assert.DoesNotContain(Token, message);
+            Assert.False(bot.IsBotRunning);
+            owned.Verify(d => d.Dispose(), Times.Once);
         }
 
 
