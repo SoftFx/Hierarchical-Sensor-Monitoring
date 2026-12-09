@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Threading.Tasks;
 
 namespace HSMServer.Model.Configuration
 {
@@ -53,6 +54,8 @@ namespace HSMServer.Model.Configuration
         internal sealed record Change(JournalAppender.Change Record, string LogLine);
 
 
+        private static readonly NLog.Logger _logger = NLog.LogManager.GetLogger(nameof(TelegramSettingsChanges));
+
         // A server setting is no tree node: the bot settings journal under their own fixed
         // id, so the journal's entity filter can address them.
         internal static readonly Guid JournalEntityId = new("D1D5B7C3-6E2A-4B9F-9A71-3C8E2F6A4D15");
@@ -64,10 +67,13 @@ namespace HSMServer.Model.Configuration
         /// The save of the settings page: the changes of the posted form, applied to the
         /// configuration and persisted, then journaled — the journal never precedes the
         /// write it records. Nothing is applied and nothing is journaled when nothing
-        /// changed.
+        /// changed. A save that clears the bot token stops the bot once both have landed
+        /// (#2100): with no token stored there is nothing for it to run on.
+        /// <paramref name="stopTheBot"/> is the bot's own stop; what it answers or throws is
+        /// logged and never fails the save, which has landed by then.
         /// </summary>
-        internal static IReadOnlyList<Change> Save(IServerConfig config, TelegramSettingsViewModel posted, string userName,
-            JournalAppender journal)
+        internal static async Task<IReadOnlyList<Change>> Save(IServerConfig config, TelegramSettingsViewModel posted, string userName,
+            JournalAppender journal, Func<Task<string>> stopTheBot)
         {
             var current = TelegramBotSettings.Of(config.Telegram);
             var target = TelegramBotSettings.Of(posted);
@@ -82,7 +88,30 @@ namespace HSMServer.Model.Configuration
 
             Write(changes, journal, InitiatorInfo.AsUser(userName));
 
+            // An absent and an empty token are the same value, and neither is one to run on.
+            if (diff.TokenChanged && string.IsNullOrEmpty(target.BotToken))
+                await StopTheBotAndLogAsync(stopTheBot);
+
             return changes;
+        }
+
+        // The stop of a save that cleared the token, and what it came to. The save has landed
+        // by now, so what the stop answers or throws goes to the log and nowhere else: a
+        // failure answered to the page would read as "not saved", and the same save again
+        // would change nothing and stop nothing.
+        private static async Task StopTheBotAndLogAsync(Func<Task<string>> stopTheBot)
+        {
+            try
+            {
+                if (await stopTheBot() is { Length: > 0 } error)
+                    _logger.Warn($"The Telegram bot token was cleared, but the bot did not stop cleanly: {error}");
+                else
+                    _logger.Info("The Telegram bot token was cleared: the bot is stopped.");
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "The Telegram bot token was cleared, but stopping the bot threw.");
+            }
         }
 
         /// <summary>

@@ -10,6 +10,7 @@ using Moq;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using Xunit;
 
 namespace HSMServer.Core.Tests.Notifications
@@ -79,7 +80,7 @@ namespace HSMServer.Core.Tests.Notifications
         // The save as the settings page runs it: the posted form is applied and persisted,
         // then journaled — the journal never precedes the write it records (ADR-0010).
         [Fact]
-        public void Save_AppliesAndPersistsThePostedSettings_ThenJournalsTheChanges()
+        public async Task Save_AppliesAndPersistsThePostedSettings_ThenJournalsTheChanges()
         {
             var mark = Records().Count;
             var telegram = new TelegramConfig { BotName = "hsm_alerts_bot", BotToken = OldToken, IsRunning = true };
@@ -93,7 +94,7 @@ namespace HSMServer.Core.Tests.Notifications
                 ShouldFailJournalWrite = _ => journaledTooEarly |= !persisted,
             };
 
-            var config = Save(telegram, new TelegramSettingsViewModel { BotName = "hsm_oncall_bot", BotToken = NewToken, IsEnabled = false },
+            var config = await Save(telegram, new TelegramSettingsViewModel { BotName = "hsm_oncall_bot", BotToken = NewToken, IsEnabled = false },
                 new JournalAppender(new JournalService(db), TimeProvider.System), onPersisted: () => persisted = true);
 
             Assert.False(journaledTooEarly);
@@ -123,12 +124,12 @@ namespace HSMServer.Core.Tests.Notifications
         // The journal is appended after the save landed: a storage failure of the journal
         // must not fail or undo the save.
         [Fact]
-        public void Save_WhenTheJournalWriteFails_StillAppliesAndPersistsTheSettings()
+        public async Task Save_WhenTheJournalWriteFails_StillAppliesAndPersistsTheSettings()
         {
             var telegram = new TelegramConfig { BotName = "hsm_alerts_bot", BotToken = OldToken, IsRunning = true };
             var db = new FailingDatabaseCore(_databaseCoreManager.DatabaseCore, _ => false) { ShouldFailJournalWrite = _ => true };
 
-            var config = Save(telegram, new TelegramSettingsViewModel { BotToken = NewToken },
+            var config = await Save(telegram, new TelegramSettingsViewModel { BotToken = NewToken },
                 new JournalAppender(new JournalService(db), TimeProvider.System));
 
             Assert.Equal(NewToken, telegram.BotToken);
@@ -139,12 +140,12 @@ namespace HSMServer.Core.Tests.Notifications
         [InlineData(null, NewToken, "not set", "set")]
         [InlineData(OldToken, NewToken, "set", "changed")]
         [InlineData(OldToken, "", "set", "removed")]
-        public void Save_TokenChanged_RecordNamesTheStateOfTheSetting_NeverTheToken(
+        public async Task Save_TokenChanged_RecordNamesTheStateOfTheSetting_NeverTheToken(
             string currentToken, string postedToken, string oldValue, string newValue)
         {
             var mark = Records().Count;
 
-            Save(new TelegramConfig { BotToken = currentToken }, new TelegramSettingsViewModel { BotToken = postedToken });
+            await Save(new TelegramConfig { BotToken = currentToken }, new TelegramSettingsViewModel { BotToken = postedToken });
 
             var record = Assert.Single(Records().Skip(mark));
             Assert.Equal(("Bot token", oldValue, newValue), (record.PropertyName, record.OldValue, record.NewValue));
@@ -157,12 +158,12 @@ namespace HSMServer.Core.Tests.Notifications
         }
 
         [Fact]
-        public void Save_NothingChanged_PersistsNothing_AndLeavesNoRecord()
+        public async Task Save_NothingChanged_PersistsNothing_AndLeavesNoRecord()
         {
             var current = new TelegramConfig { BotName = "hsm_alerts_bot", BotToken = OldToken, IsRunning = true };
             var mark = Records().Count;
 
-            var config = Save(current, new TelegramSettingsViewModel { BotName = current.BotName, BotToken = current.BotToken, IsEnabled = current.IsRunning });
+            var config = await Save(current, new TelegramSettingsViewModel { BotName = current.BotName, BotToken = current.BotToken, IsEnabled = current.IsRunning });
 
             config.Verify(c => c.ResaveSettings(), Times.Never);
             Assert.Equal(mark, Records().Count);
@@ -171,11 +172,11 @@ namespace HSMServer.Core.Tests.Notifications
         // A server that was never configured holds nulls, and the form posts an empty field
         // as an empty string: filling in the bot name is one change, not two.
         [Fact]
-        public void Save_FirstSetupWithAnEmptyToken_LeavesABotNameRecordOnly()
+        public async Task Save_FirstSetupWithAnEmptyToken_LeavesABotNameRecordOnly()
         {
             var mark = Records().Count;
 
-            Save(new TelegramConfig(), new TelegramSettingsViewModel { BotName = "hsm_alerts_bot", BotToken = "", IsEnabled = false });
+            await Save(new TelegramConfig(), new TelegramSettingsViewModel { BotName = "hsm_alerts_bot", BotToken = "", IsEnabled = false });
 
             var records = Records().Skip(mark).ToList();
             Assert.Equal([("Bot name", "", "hsm_alerts_bot")], records.Select(r => (r.PropertyName, r.OldValue, r.NewValue)).ToList());
@@ -183,15 +184,16 @@ namespace HSMServer.Core.Tests.Notifications
 
 
         // The save as ConfigurationController.SaveTelegramSettings runs it: the posted form
-        // against the current configuration, journaled under the signed-in user.
-        private Mock<IServerConfig> Save(TelegramConfig current, TelegramSettingsViewModel posted,
+        // against the current configuration, journaled under the signed-in user. The bot's
+        // stop is a no-op here: what it is for is pinned in TelegramTokenClearedTests.
+        private async Task<Mock<IServerConfig>> Save(TelegramConfig current, TelegramSettingsViewModel posted,
             JournalAppender journal = null, Action onPersisted = null)
         {
             var config = new Mock<IServerConfig>();
             config.SetupGet(c => c.Telegram).Returns(current);
             config.Setup(c => c.ResaveSettings()).Callback(() => onPersisted?.Invoke());
 
-            TelegramSettingsChanges.Save(config.Object, posted, "admin", journal ?? _journal);
+            await TelegramSettingsChanges.Save(config.Object, posted, "admin", journal ?? _journal, () => Task.FromResult(string.Empty));
 
             return config;
         }

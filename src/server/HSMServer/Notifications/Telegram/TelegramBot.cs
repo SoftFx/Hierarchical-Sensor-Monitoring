@@ -33,6 +33,7 @@ namespace HSMServer.Notifications
         private const int MaxMessageLength = 1000;
         public const string BotIsNotRunningError = "Telegram Bot is not running.";
         internal const string BotIsDisposedError = "The Telegram bot is disposed.";
+        internal const string MessagesSwitchedOffError = "Telegram messages are switched off in the settings (Enable messages).";
 
         private readonly static NLog.Logger _logger = NLog.LogManager.GetLogger(nameof(TelegramBot));
 
@@ -159,14 +160,19 @@ namespace HSMServer.Notifications
         }
 
         // A test message answers its outcome (#1826): ONE attempt, no retry loop — a broken
-        // binding must report fast, not page for minutes like the delivery path.
+        // binding must report fast, not page for minutes like the delivery path. Its two
+        // refusals are two texts (#2100): one for both sent a caller to the web page's
+        // Restart for a bot that was up and merely switched off.
         internal async Task<ChatDeliveryResult> SendTestWithResultAsync(Chat chat)
         {
             if (chat.TelegramChatId is null)
                 return ChatDeliveryResult.Fail("The chat has no Telegram binding.");
 
-            if (!CanSendNotifications)
+            if (!IsBotRunning)
                 return ChatDeliveryResult.Fail(BotIsNotRunningError);
+
+            if (!_config.IsRunning)
+                return ChatDeliveryResult.Fail(MessagesSwitchedOffError);
 
             try
             {
@@ -433,6 +439,15 @@ namespace HSMServer.Notifications
             return answer;
         }
 
+        // The cancellation first, then the client is forgotten and says its goodbye. Answers
+        // empty, or the error of a client that did not say goodbye cleanly — it is dropped
+        // either way.
+        // The cancellation is not conditional on a client being up (#2100: the settings page's
+        // save stops the bot outside the start gate, so a start may be in flight). A start
+        // makes the source it is cancelled through before it reads its token, so the stop
+        // either cancels that source — and the start's GetMe with it — or comes before it, and
+        // the start then reads the token as it is stored by then. A start in flight therefore
+        // never comes up on the token a save has just cleared.
         internal async Task<string> StopBotAsync()
         {
             await _tokenSource.CancelAsync();
