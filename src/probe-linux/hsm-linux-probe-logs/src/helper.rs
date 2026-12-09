@@ -11,7 +11,7 @@ use crate::apply::{policies_of, Applier, ApplyReport, StateFs, Validator};
 use crate::containers::{ContainerGuard, DEFAULT_DOCKER_ROOT, STATE_FILE as HELD_CONTAINERS};
 use crate::deletion::{Deleter, PassReport};
 use crate::files::Survey;
-use crate::host_config::{HostConfiguration, SourcePolicy};
+use crate::host_config::{this_host_names, HostConfiguration, SourcePolicy};
 use crate::metrics::MetricsSource;
 use crate::policy::{Policy, HELPER_DROP_IN, VECTOR_DROP_IN};
 pub use crate::report::LagTracker;
@@ -62,6 +62,9 @@ pub struct Helper<V, S, M> {
     not_read: NotReadJudge,
     /// The containers not read because Docker cannot read their log (#2101).
     pub containers: ContainerGuard,
+    /// The names this host goes by for a source marked with a `host` (#2118, part 4): `None`
+    /// reads them every pass ([`this_host_names`]); the tests set them.
+    pub host_names: Option<Vec<String>>,
 }
 
 impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
@@ -84,6 +87,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             read_errors: ReadErrorTracker::default(),
             not_read: NotReadJudge::default(),
             containers,
+            host_names: None,
         }
     }
 
@@ -150,7 +154,14 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         ) {
             (None, _) => {}
             (Some(policy), Ok(configuration)) => {
-                let configuration = self.containers.exclude_in(&configuration, now_ms);
+                // The sources marked for another host are left out before anything else sees the
+                // configuration (#2118, part 4): apply, deletion, the status and the sensors all
+                // see the same set. A host whose names cannot be read has none, so every marked
+                // source is left out (`HostConfiguration::for_host`).
+                let names = self.host_names.clone().unwrap_or_else(this_host_names);
+                let configuration = self
+                    .containers
+                    .exclude_in(&configuration.for_host(&names), now_ms);
                 let due = match &self.applied {
                     None => true,
                     Some((last, last_policy, report, at)) => {

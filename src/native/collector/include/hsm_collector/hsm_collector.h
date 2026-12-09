@@ -17,7 +17,7 @@ extern "C"
    returns the packed value at runtime; HSM_COLLECTOR_VERSION_STRING is the "MAJOR.MINOR.PATCH" form
    reported as the ".module/Collector version" sensor. */
 #define HSM_COLLECTOR_VERSION_MAJOR 0
-#define HSM_COLLECTOR_VERSION_MINOR 17
+#define HSM_COLLECTOR_VERSION_MINOR 18
 #define HSM_COLLECTOR_VERSION_PATCH 0
 #define HSM_COLLECTOR_VERSION \
     ((HSM_COLLECTOR_VERSION_MAJOR * 10000) + (HSM_COLLECTOR_VERSION_MINOR * 100) + HSM_COLLECTOR_VERSION_PATCH)
@@ -759,6 +759,37 @@ hsm_result_t hsm_collector_create_enum_sensor_with_sensor_options(
    text read around description changes promptly. */
 size_t hsm_collector_registration_count(const hsm_collector_t* collector);
 hsm_result_t hsm_collector_get_registration_json(
+    const hsm_collector_t* collector,
+    size_t index,
+    const char** out_json);
+
+/* ---- The module's log folder (#2118, since 0.18.0) ------------------------------------------
+   Names the folder this module (the `module` option) writes its logs to, so the HSM server can read
+   them. The server keeps it per product (the access key's), host (the `computer_name` option; a
+   collector without one names no host, and the server then reads the folder on every host of the
+   product) and module. `folder` is an absolute folder of the host, sent as given (copied).
+   - HSM_RESULT_INVALID_ARGUMENT: NULL collector, NULL or whitespace-only folder.
+   - HSM_RESULT_INVALID_STATE: the collector has no module (empty or whitespace-only), or is disposed.
+   Every refusal is logged through the error channel (the logger and ".module/Collector errors") and
+   keeps the folder reported before. The last folder accepted is the one sent. Every Start sends it
+   (after the Start's sensor registrations); a call while the collector is starting or running is also
+   sent on the next send cycle; a call while it is stopped is sent by the next Start. On the wire it is
+   a LogFolder command (/api/sensors/commands, or the session's `commands` frame), always in a request
+   of its own: a server that predates the command refuses it with 400, which is final and logged as an
+   error, and nothing else is lost with it. No answer or a 5xx is retried on the next send cycle
+   (only the latest folder waits). Callable from any thread, concurrently with Start and Stop; never
+   throws across the boundary. */
+hsm_result_t hsm_collector_report_log_folder(hsm_collector_t* collector, const char* folder);
+
+/* The recorded log folder reports, in the canonical text of the conformance corpus
+   ({"Command":"LogFolder","Path":..,"ComputerName":..|null,"Module":..,"Folder":..}): one per Start
+   with a folder and one per call accepted while starting or running, recorded when the report is due
+   to be sent (on any transport). The count is of every report recorded; the collector keeps the text
+   of the last two only, so the memory stays bounded however often it reports or starts: an older
+   index is HSM_RESULT_NOT_FOUND. The text behind a returned pointer stays valid until two more
+   reports are recorded, and at most until the collector is destroyed; copy it to keep it longer. */
+size_t hsm_collector_log_folder_report_count(const hsm_collector_t* collector);
+hsm_result_t hsm_collector_get_log_folder_report_json(
     const hsm_collector_t* collector,
     size_t index,
     const char** out_json);

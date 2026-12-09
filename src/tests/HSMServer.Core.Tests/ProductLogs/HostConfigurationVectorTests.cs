@@ -236,6 +236,49 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // Folders the module reported from two hosts and one for every host (#2118, part 4): the whole set validates in
+        // Vector, the host field never reaches it (the helper's rendering leaves it out, schema.rs), and a line of a host's
+        // source carries the module and kind. Which host reads which file is the agents' (host_config::for_host), proven with
+        // the real Vector by vector_host.rs this_host_reads_only_the_folder_it_reported and windows_vector.rs.
+        [VectorFact]
+        public void FoldersReportedPerHost_ValidateInVector_AndTheirLinesCarryModuleAndKind()
+        {
+            var product = ModuleFolderPathTests.ProductWith() with
+            {
+                ModuleFolders =
+                [
+                    new LogModuleFolder { Module = "Api", Folder = "/var/log/api-a", Origin = LogSourceOrigin.Collector, Host = "host-a" },
+                    new LogModuleFolder { Module = "Api", Folder = "/var/log/api-b", Origin = LogSourceOrigin.Collector, Host = "host-b" },
+                    new LogModuleFolder { Module = "Api", Folder = "/srv/api", Origin = LogSourceOrigin.Collector },
+                ],
+            };
+            var composition = HostConfigurationComposerTests.Compose(ModuleFolderPathTests.InputWith(ModuleFolderPathTests.TypeWithTree(), product));
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+
+            Validate(composition.Configuration);
+
+            var entry = composition.Sources.Single(s => s.SourceId == "module:Api@host-b/errors");
+            var stamp = "stamp-" + entry.ComponentId["src-".Length..];
+            Assert.Equal("host-b", (string)HostConfigurationComposerTests.FileSpec(composition, entry.FileName)["sources"]![entry.ComponentId]!["host"]);
+
+            var whole = Whole(composition.Configuration);
+            Assert.All(whole["sources"]!.AsObject(), source => Assert.False(source.Value!.AsObject().ContainsKey("host"), source.Key));
+
+            whole["tests"] = new JsonArray(
+                Test("a line of a host's folder carries the module and kind", stamp,
+                    new JsonObject { ["message"] = "a,b", ["file"] = "/var/log/api-b/requests.csv" },
+                    $"{HostConfigurationComposer.RouterId}.short", ".module == \"Api\"", ".kind == \"errors\"", ".product == \"gateway-eu\""));
+
+            Run(folder =>
+            {
+                File.WriteAllText(Path.Combine(folder, "vector.json"), whole.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                return "test /w/vector.json";
+            }, composition.Configuration);
+        }
+
+
         // Isolation (#2118): each parsing is a program of its own in the file of its kind. In one product, a parsing Vector
         // cannot compile (an unbalanced brace) is a compile error of that one component, and once the agent has taken its
         // file out (the pruning of what reads a refused file) the rest validates; a parsing that aborts drops its own lines

@@ -26,7 +26,7 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 use crate::apply::{policies_for, Applier, ApplyReport, StateFs, Timeouts};
 use crate::files::Survey;
-use crate::host_config::{HostConfiguration, SourcePolicy, BASE_FILE, MAX_BYTES};
+use crate::host_config::{this_host_names, HostConfiguration, SourcePolicy, BASE_FILE, MAX_BYTES};
 use crate::metrics::MetricsSource;
 use crate::platform::{PathFlavor, Platform};
 use crate::policy::Policy;
@@ -93,6 +93,9 @@ pub struct WindowsAgent<V = WinValidate, S = ScmService, M = FileMetrics> {
     read_errors: ReadErrorTracker,
     /// Which sources Vector does not read, kept for the agent's posting period (#2101).
     not_read: NotReadJudge,
+    /// The names this host goes by for a source marked with a `host` (#2118, part 4): `None`
+    /// reads them every pass ([`this_host_names`]); the tests set them.
+    pub host_names: Option<Vec<String>>,
 }
 
 /// Milliseconds since the system started, in ns (`GetTickCount64`): the status's `monoNs`, a
@@ -157,6 +160,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             deletion: None,
             read_errors: ReadErrorTracker::default(),
             not_read: NotReadJudge::default(),
+            host_names: None,
         })
     }
 
@@ -185,6 +189,12 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
         if let Some(policy) = &policy {
             match read_handover(handover) {
                 Ok(Some(configuration)) => {
+                    // The sources marked for another host are left out before anything else sees
+                    // the configuration (#2118, part 4): apply, deletion, the status and the
+                    // readings all see the same set. A host whose names cannot be read has none,
+                    // so every marked source is left out (`HostConfiguration::for_host`).
+                    let names = self.host_names.clone().unwrap_or_else(this_host_names);
+                    let configuration = configuration.for_host(&names);
                     let due = match &self.applied {
                         None => true,
                         Some((last, last_policy, report, at)) => {
@@ -343,4 +353,217 @@ pub fn read_handover(path: &Path) -> Result<Option<HostConfiguration>, String> {
         .read_to_string(&mut text)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     HostConfiguration::parse(&text).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::BTreeSet;
+    use std::rc::Rc;
+
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::apply::Validator;
+    use crate::host_config::{ConfigFile, Secrets};
+    use crate::metrics::VectorMetrics;
+
+    struct Accept;
+
+    impl Validator for Accept {
+        fn validate(&mut self, _files: &[PathBuf], _dirs: &[PathBuf]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct Service(Rc<Cell<bool>>);
+
+    impl VectorService for Service {
+        fn is_active(&mut self) -> Result<bool, String> {
+            Ok(self.0.get())
+        }
+        fn enable_and_start(&mut self) -> Result<(), String> {
+            self.0.set(true);
+            Ok(())
+        }
+        fn disable_and_stop(&mut self) -> Result<(), String> {
+            self.0.set(false);
+            Ok(())
+        }
+        fn restart(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn reload(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A Vector that confirms every reload: its count goes up at every scrape.
+    struct Metrics(Rc<Cell<bool>>, Cell<f64>);
+
+    impl MetricsSource for Metrics {
+        fn scrape(&self) -> Result<VectorMetrics, String> {
+            if !self.0.get() {
+                return Err("not running".into());
+            }
+            self.1.set(self.1.get() + 1.0);
+            Ok(VectorMetrics {
+                reloaded_total: self.1.get(),
+                ..VectorMetrics::default()
+            })
+        }
+    }
+
+    /// A fresh folder under the long name of %TEMP% (the layer refuses 8.3 names).
+    fn scratch(name: &str) -> PathBuf {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let base = base.display().to_string();
+        let base = PathBuf::from(base.strip_prefix(r"\\?\").unwrap_or(&base));
+        let dir = base.join(format!("hsm-win-agent-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        protect(&dir);
+        dir
+    }
+
+    /// Only SYSTEM, the Administrators and this account on `dir` and below, as on the agent's
+    /// state directory: a %TEMP% may grant others more, which the trust check of the `local`
+    /// folder (#2118 part 8) refuses.
+    fn protect(dir: &Path) {
+        let user = format!(
+            "{}\\{}:(OI)(CI)F",
+            std::env::var("USERDOMAIN").unwrap(),
+            std::env::var("USERNAME").unwrap()
+        );
+        let status = std::process::Command::new("icacls")
+            .arg(dir)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                &user,
+            ])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls {}", dir.display());
+    }
+
+    /// #2118, part 4, on the Windows agent: the folder marked with this host's NetBIOS name (in
+    /// another case) and the unmarked one are applied; the one marked for another host is left
+    /// out before the apply: no refusal, no state, no prune note, its read positions kept.
+    #[test]
+    fn the_agent_applies_only_the_folders_marked_for_its_host() {
+        let dir = scratch("host");
+        let program_data = dir.join("pd");
+        let logs = program_data.join("HSM").join("logs");
+        let layout = Layout {
+            program_data: program_data.display().to_string(),
+            state_dir: dir.join("vector"),
+            vector_bin: dir.join("vector.exe"),
+            policy_file: None,
+            deletion_period_secs: 300,
+            retry_period_secs: 300,
+            validate_timeout_secs: 30,
+        };
+        let state = WinState {
+            state_dir: layout.state_dir.clone(),
+        };
+        let running = Rc::new(Cell::new(false));
+        let mut agent = WindowsAgent::with(
+            &layout,
+            state.clone(),
+            Accept,
+            Service(Rc::clone(&running)),
+            Metrics(Rc::clone(&running), Cell::new(0.0)),
+        )
+        .unwrap();
+        agent.applier.timeouts.poll = Duration::from_millis(10);
+        agent.host_names = Some(vec!["win-a.corp.example".into(), "WIN-A".into()]);
+
+        let folder = |name: &str, host: Option<&str>| {
+            let mut source = json!({
+                "type": "file", "root": logs.join(name).display().to_string(),
+                "include": ["*.log"], "maxLineBytes": 4096, "retentionSecs": 86400,
+                "logFilesOnly": true
+            });
+            if let Some(host) = host {
+                source["host"] = json!(host);
+            }
+            json!({
+                "sources": {format!("src-{name}"): source},
+                "transforms": {format!("stamp-{name}"): {
+                    "type": "remap", "inputs": [format!("src-{name}")], "source": "."
+                }}
+            })
+        };
+        let file = |name: &str, spec: Value| ConfigFile {
+            name: name.into(),
+            version: "r1".into(),
+            spec,
+        };
+        let sent = HostConfiguration {
+            version: "v1".into(),
+            files: vec![
+                file("a.json", folder("a", Some("win-a"))),
+                file("b.json", folder("b", Some("WIN-B"))),
+                file("c.json", folder("c", None)),
+                file(
+                    "pipeline.json",
+                    json!({"transforms": {
+                        "mask": {"type": "remap", "inputs": ["stamp-a", "stamp-b", "stamp-c"],
+                                 "source": ".", "dropOnError": true, "rerouteDropped": true},
+                        "mask_failed": {"type": "remap", "inputs": ["mask.dropped"], "source": "."}
+                    }}),
+                ),
+            ],
+            secrets: Secrets::default(),
+            known_sources: Some(BTreeSet::new()),
+        };
+        let handover = dir.join("host-configuration.json");
+        std::fs::write(&handover, serde_json::to_string(&sent).unwrap()).unwrap();
+        let in_effect = || {
+            let mut names: Vec<String> = std::fs::read_dir(state.config_dir())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let status = agent.pass(&handover, SystemTime::now(), Instant::now(), 0);
+        let applied = status.configuration.as_ref().unwrap();
+        assert_eq!(applied.version, "v1");
+        assert!(applied.complete, "{status:#?}");
+        assert_eq!(
+            applied.problem, None,
+            "nothing refused or pruned: {status:#?}"
+        );
+        assert_eq!(
+            in_effect(),
+            ["00-base.json", "a.json", "c.json", "pipeline.json"]
+        );
+        let pipeline: Value = serde_json::from_str(
+            &std::fs::read_to_string(state.config_dir().join("pipeline.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            pipeline["transforms"]["mask"]["inputs"],
+            json!(["stamp-a", "stamp-c"])
+        );
+        assert!(status.sources.contains_key("src-a"), "{status:#?}");
+        assert!(status.sources.contains_key("src-c"), "{status:#?}");
+        assert!(!status.sources.contains_key("src-b"), "{status:#?}");
+
+        // The other host's read positions stay at the next pass's sweep.
+        let positions = state.data_dir().join("src-b");
+        std::fs::create_dir_all(&positions).unwrap();
+        std::fs::write(positions.join("checkpoints.json"), b"{}").unwrap();
+        let status = agent.pass(&handover, SystemTime::now(), Instant::now(), 0);
+        assert!(positions.exists(), "{status:#?}");
+        assert!(status.notes.is_empty(), "{status:#?}");
+        drop(agent);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

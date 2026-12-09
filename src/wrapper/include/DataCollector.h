@@ -39,6 +39,7 @@ namespace hsm_wrapper
 		void StopAsync();
 		void UseHttpTransport();
 		hsm::collector::Collector& Native();
+		bool ReportLogFolder(const std::string& folder);
 		void InitializeSystemMonitoring(bool is_cpu, bool is_free_ram, bool is_time_in_gc);
 		void InitializeDiskMonitoring(const std::string& target, bool is_free_space, bool is_free_space_prediction, bool is_active_time, bool is_queue_lenght, bool is_average_speed);
 		void InitializeAllDisksMonitoring(bool is_free_space, bool is_free_space_prediction, bool is_active_time, bool is_queue_lenght, bool is_average_speed);
@@ -138,6 +139,16 @@ namespace hsm_wrapper
 		// using the wrapper API. Include <hsm_collector/hsm_collector.hpp> to use the returned object.
 		// The wrapper owns the collector; the reference stays valid for the proxy's lifetime.
 		hsm::collector::Collector& Native();
+
+		// Names the folder this module (the `module` of the constructor) writes its logs to, so the HSM
+		// server can read them (since 2.2.0, #2118). True when accepted; false when the folder is empty or
+		// whitespace, the module is empty, or the collector is disposed (each refusal is logged through
+		// ".module/Collector errors"; the folder reported before is kept). The last folder accepted is sent
+		// by every Start, and on the next send cycle when the collector is running. The wrapper has no
+		// computer name option, so its reports name no host: the server reads the folder on every host of
+		// the product. A server older than log folder reports refuses it (logged, nothing else is lost).
+		// Callable from any thread; never throws.
+		bool ReportLogFolder(const std::string& folder);
 
 		void InitializeSystemMonitoring(bool is_cpu = true, bool is_free_ram = true, bool is_time_in_gc = true);
 		void InitializeDiskMonitoring(const std::string& target, bool is_free_space = true, bool is_free_space_prediction = true, bool is_active_time = true, bool is_queue_lenght = true, bool is_average_speed = true);

@@ -57,8 +57,11 @@ namespace HSMServer.Core.ProductLogs
     public sealed record EffectiveLogSource(LogSource Source, bool FromProductType, bool Implicit, ModuleFolderSource ModuleFolder = null);
 
 
-    /// <summary>The module and kind a generated module-folder source reads (#2118), and the parsing the kind chose (null: none).</summary>
-    public sealed record ModuleFolderSource(string Module, string Kind, LogParsing Parsing);
+    /// <summary>
+    /// The module and kind a generated module-folder source reads (#2118), the parsing the kind chose (null: none) and, for
+    /// a folder a collector reported from one host (part 4), that host: only it reads the source.
+    /// </summary>
+    public sealed record ModuleFolderSource(string Module, string Kind, LogParsing Parsing, string Host = null);
 
 
     /// <summary>The log model of a product as it is in effect.</summary>
@@ -116,7 +119,20 @@ namespace HSMServer.Core.ProductLogs
     }
 
 
-    public sealed class ProductLogsService : IDisposable, ILogReadableNames
+    /// <summary>The log folders the modules of a product report through their collectors (#2118, part 4).</summary>
+    public interface IModuleFolderReports
+    {
+        /// <summary>
+        /// Takes the log folder <paramref name="module"/> reported from <paramref name="host"/> (null: the collector has no
+        /// computer name, and the folder is read on every host) for the root product <paramref name="productId"/>. Returns
+        /// the refusal, or null when the report was taken. A failure of the server's own (the database refused the write)
+        /// is thrown.
+        /// </summary>
+        string ReportModuleFolder(Guid productId, string host, string module, string folder, InitiatorInfo initiator);
+    }
+
+
+    public sealed class ProductLogsService : IDisposable, ILogReadableNames, IModuleFolderReports
     {
         public const string JournalEnviroment = "Product logs";
 
@@ -262,6 +278,9 @@ namespace HSMServer.Core.ProductLogs
 
                 if (ProductLogsValidator.ChannelConflicts(EffectiveSources(next).Select(s => s.Source)) is { Count: > 0 } conflicts)
                     return ProductLogsResult<ProductLogsView>.Invalid(new Dictionary<string, string[]> { ["productType"] = [.. conflicts] });
+
+                if (AdministratorSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
+                    return ProductLogsResult<ProductLogsView>.Invalid("productType", $"The product type is refused: {tooMany}.");
 
                 if (Save(product, next, initiator, [new("Product type", current.ProductType ?? "", typeName ?? "")]) is { } failure)
                     return ProductLogsResult<ProductLogsView>.Conflict(failure);
@@ -426,7 +445,9 @@ namespace HSMServer.Core.ProductLogs
 
                 static string Describe(LogModuleFolder row) => $"{row.Module}: {row.Folder}";
 
-                var before = current.ModuleFolders.Select(Describe).ToList();
+                // The rows the collectors reported (part 4) are theirs: kept as they are, after the administrator's.
+                var reported = current.ModuleFolders.Where(row => row.IsReported).ToList();
+                var before = current.ModuleFolders.Where(row => !row.IsReported).Select(Describe).ToList();
                 var after = normalized.Select(Describe).ToList();
                 var changes = before.Except(after, StringComparer.Ordinal).Select(r => new JournalAppender.Change("Module folder", r, ""))
                     .Concat(after.Except(before, StringComparer.Ordinal).Select(r => new JournalAppender.Change("Module folder", "", r)))
@@ -435,11 +456,73 @@ namespace HSMServer.Core.ProductLogs
                 if (changes.Count == 0)
                     return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
 
-                if (Save(product, current with { ModuleFolders = normalized }, initiator, changes) is { } failure)
+                var next = current with { ModuleFolders = [.. normalized, .. reported] };
+
+                if (AdministratorSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
+                    return ProductLogsResult<ProductLogsView>.Invalid("modules", $"The module table is refused: {tooMany}.");
+
+                if (Save(product, next, initiator, changes) is { } failure)
                     return ProductLogsResult<ProductLogsView>.Conflict(failure);
 
                 SourcesChanged?.Invoke(productId);
                 return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+            }
+        }
+
+
+        /// <summary>
+        /// A module's log folder its collector reported (#2118, part 4): replaces the row the module reported from the same
+        /// host before (host names compared case-insensitively, as the agents compare them; a report without a host replaces
+        /// the module's row for every host), or adds one. The folder is checked as an administrator's is. A report of the
+        /// folder the row holds already changes nothing, so a collector that reports at every start writes once.
+        /// </summary>
+        public string ReportModuleFolder(Guid productId, string host, string module, string folder, InitiatorInfo initiator)
+        {
+            host = string.IsNullOrEmpty(host) ? null : host;
+
+            if (ProductLogsValidator.CheckReportedModuleFolder(host, module, folder) is { } problem)
+                return $"The log folder report is refused: {problem}";
+
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return "The log folder report is refused: the key's product is not a root product.";
+
+                if (_unreadableRows.Contains(ProductRowKey(product.Id)))
+                    return $"The log folder report is refused: {UnreadableMessage(ProductRowKey(product.Id))}";
+
+                var current = ModelOf(product);
+                var rows = current.ModuleFolders.ToList();
+                var index = rows.FindIndex(row => row.IsReported && row.Module == module && string.Equals(row.Host, host, StringComparison.OrdinalIgnoreCase));
+                var next = new LogModuleFolder { Module = module, Folder = folder, Origin = LogSourceOrigin.Collector, Host = host };
+
+                static string Describe(LogModuleFolder row) => $"{row.Module} on {row.Host ?? "every host"}: {row.Folder}";
+
+                if (index >= 0 && rows[index] == next)
+                    return null;
+
+                if (index < 0 && rows.Count(row => row.IsReported) >= ProductLogsValidator.MaxReportedModuleFolders)
+                    return $"The log folder report is refused: the product has {ProductLogsValidator.MaxReportedModuleFolders} module folders reported by collectors, the most it takes.";
+
+                var change = new JournalAppender.Change("Reported module folder", index < 0 ? "" : Describe(rows[index]), Describe(next));
+
+                if (index < 0)
+                    rows.Add(next);
+                else
+                    rows[index] = next;
+
+                var type = TypeOfModel(current);
+                var nextModel = current with { ModuleFolders = rows };
+
+                if (ModuleSourcesProblem(current, type, nextModel, type) is { } tooMany)
+                    return $"The log folder report is refused: {tooMany}.";
+
+                // A failure of the database is the server's own: thrown, so that the collector sends the report again.
+                if (Save(product, nextModel, initiator, [change]) is { } failure)
+                    throw new InvalidOperationException(failure);
+
+                SourcesChanged?.Invoke(productId);
+                return null;
             }
         }
 
@@ -876,6 +959,18 @@ namespace HSMServer.Core.ProductLogs
 
                 if (changes.Count == 0)
                     return ProductLogsResult<LogProductType>.Ok(current);
+
+                // The products of the type get one module source per row and kind, each at most MaxKinds of them from the
+                // administrator's rows (part 4: the rows collectors reported never refuse an administrator's write; the
+                // composition cuts the total at the cap).
+                var tooMany = new List<string>();
+
+                foreach (var product in _products.Values.Where(p => p.OrphanedAt is null && p.ProductType == name))
+                    if (AdministratorSourcesProblem(product, current, product, next) is { } problem)
+                        tooMany.Add($"Product '{NameOf(product)}': {problem}.");
+
+                if (tooMany.Count > 0)
+                    return ProductLogsResult<LogProductType>.Invalid(new Dictionary<string, string[]> { ["modules"] = [.. tooMany.Take(20)] });
 
                 var result = SaveType(current, next, initiator, changes);
 
@@ -1821,7 +1916,7 @@ namespace HSMServer.Core.ProductLogs
             if (type is not null && type.Name == model.ProductType)
             {
                 result.AddRange(type.Sources.Where(s => !model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => new EffectiveLogSource(s, true, false)));
-                result.AddRange(ModuleSources(model, type, result.Select(e => e.Source.Id).ToHashSet(StringComparer.Ordinal)));
+                result.AddRange(ModuleSources(model, type));
             }
 
             return result;
@@ -1833,17 +1928,95 @@ namespace HSMServer.Core.ProductLogs
         /// kind. A module the type has no kind for is not read. Their ids (<see cref="LogSource.ModuleSourceId"/>) follow the
         /// module and kind names, so the hosts keep their read positions while the names stay; they hold a '/', which no
         /// written source id has (<see cref="ProductLogsValidator.SourceIdRegex"/>). An id <paramref name="taken"/> holds
-        /// already (a stored row that was never checked) is not generated: the stored source keeps it, as it was.
+        /// already (a stored row that was never checked) is not generated: the stored source keeps it, as it was. At most
+        /// <see cref="ProductLogsValidator.MaxKinds"/> are generated, the first in the table's order (the administrator's rows
+        /// come first): a collector's report is kept under it (<see cref="ModuleSourcesProblem"/>), an administrator's write
+        /// is not refused for the reported rows (<see cref="AdministratorSourcesProblem"/>), so the total can pass it; the
+        /// rows cut are shown as not sent (<see cref="ModuleSourcesOverCap"/>).
         /// </summary>
-        public static IEnumerable<EffectiveLogSource> ModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null)
+        public static IEnumerable<EffectiveLogSource> ModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null) =>
+            SplitModuleSources(model, type, taken).Generated;
+
+        /// <summary>
+        /// The ids of the module sources past <see cref="ProductLogsValidator.MaxKinds"/>, not generated (#2118, part 4): the
+        /// same enumeration as <see cref="ModuleSources"/>, with the same ids taken, so the page names exactly what the host
+        /// configuration left out.
+        /// </summary>
+        public static IReadOnlySet<string> ModuleSourcesOverCap(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null) =>
+            SplitModuleSources(model, type, taken).OverCap.Select(s => s.Source.Id).ToHashSet(StringComparer.Ordinal);
+
+        // The module sources as the composer gets them: the first MaxKinds, in the table's order, and the rest. An id taken
+        // (by default, one a source of the product or its type holds: IdsBeforeModuleSources) is skipped by both.
+        private static (IReadOnlyList<EffectiveLogSource> Generated, IReadOnlyList<EffectiveLogSource> OverCap) SplitModuleSources(
+            ProductLogs model, LogProductType type, IReadOnlySet<string> taken)
+        {
+            var all = AllModuleSources(model, type, taken ?? IdsBeforeModuleSources(model, type)).ToList();
+
+            return (all.Take(ProductLogsValidator.MaxKinds).ToList(), all.Skip(ProductLogsValidator.MaxKinds).ToList());
+        }
+
+        // The ids EffectiveSources lists before the module sources: the conventional sources (or the product's own of their
+        // ids), the product's own sources and its type's sources the product did not turn off.
+        private static HashSet<string> IdsBeforeModuleSources(ProductLogs model, LogProductType type)
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal) { LogSource.ConventionRootId, LogSource.ConventionContainersId };
+
+            if (model is null)
+                return ids;
+
+            ids.UnionWith(model.Sources.Select(s => s.Id));
+
+            if (type is not null)
+                ids.UnionWith(type.Sources.Where(s => !model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => s.Id));
+
+            return ids;
+        }
+
+        /// <summary>
+        /// Why a collector's report that turns <paramref name="current"/> into <paramref name="next"/> is refused, or null
+        /// (#2118, part 4): a product's module sources (one per effective row and kind of its module, after an administrator's
+        /// row wins) are at most <see cref="ProductLogsValidator.MaxKinds"/>, which keeps its host configuration under the
+        /// agents' limits however many hosts report. A report that does not add to them is taken.
+        /// </summary>
+        public static string ModuleSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType)
+        {
+            var after = AllModuleSources(next, nextType).Count();
+
+            return after > ProductLogsValidator.MaxKinds && after > AllModuleSources(current, currentType).Count()
+                ? $"the product would get {after} module sources (one per module folder and kind of its module), at most {ProductLogsValidator.MaxKinds}"
+                : null;
+        }
+
+        /// <summary>
+        /// Why an administrator's write is refused for its module sources, or null (#2118, part 4): it counts the sources of
+        /// the administrator's rows alone. The rows collectors reported cannot be removed, so counting them would lock an
+        /// administrator out of a write for good (removing their own row of a module, setting the type, adding a kind); past
+        /// the cap the composition cuts the total (<see cref="ModuleSources"/>) and the rows cut are shown not sent.
+        /// </summary>
+        public static string AdministratorSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType) =>
+            ModuleSourcesProblem(AdministratorRowsOf(current), currentType, AdministratorRowsOf(next), nextType);
+
+        private static ProductLogs AdministratorRowsOf(ProductLogs model) =>
+            model with { ModuleFolders = model.ModuleFolders.Where(row => !row.IsReported).ToList() };
+
+        private LogProductType TypeOfModel(ProductLogs model) =>
+            model.ProductType is not null && _types.TryGetValue(model.ProductType, out var type) ? type : null;
+
+        private static IEnumerable<EffectiveLogSource> AllModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null)
         {
             if (model is null || type is null)
                 yield break;
 
             foreach (var row in model.ModuleFolders)
+            {
+                // An administrator's row of a module wins over the rows its collectors reported, on every host; a module
+                // that reports per host is read through those rows only (part 4).
+                if (IsOverridden(model, row) || IsSetAsideForHosts(model, row))
+                    continue;
+
                 foreach (var kind in type.Modules.FirstOrDefault(m => m.Name == row.Module)?.Kinds ?? [])
                 {
-                    var id = LogSource.ModuleSourceId(row.Module, kind.Name);
+                    var id = LogSource.ModuleSourceId(row.Module, kind.Name, row.Host);
 
                     if (taken?.Contains(id) == true)
                         continue;
@@ -1854,14 +2027,27 @@ namespace HSMServer.Core.ProductLogs
                     {
                         Id = id,
                         Kind = LogSourceKind.Folder,
-                        Origin = LogSourceOrigin.Administrator,
+                        Origin = row.Origin,
                         Module = row.Module,
                         LogKind = kind.Name,
                         Path = row.Folder,
                         Include = [kind.Mask],
-                    }, false, false, new ModuleFolderSource(row.Module, kind.Name, parsing));
+                    }, false, false, new ModuleFolderSource(row.Module, kind.Name, parsing, row.Host));
                 }
+            }
         }
+
+        /// <summary>Whether a collector's row of the module table is set aside: an administrator's row names its module (#2118, part 4).</summary>
+        public static bool IsOverridden(ProductLogs model, LogModuleFolder row) =>
+            row.IsReported && model.ModuleFolders.Any(other => !other.IsReported && other.Module == row.Module);
+
+        /// <summary>
+        /// Whether a collector's row for every host is set aside (#2118, part 4): the module also reports from named hosts,
+        /// so a host would read the same folder twice and store every line twice. The rows of the named hosts are read; a
+        /// host without one reads nothing of the module until it reports with its computer name.
+        /// </summary>
+        public static bool IsSetAsideForHosts(ProductLogs model, LogModuleFolder row) =>
+            row.IsReported && row.Host is null && model.ModuleFolders.Any(other => other.IsReported && other.Host is not null && other.Module == row.Module);
 
         private LogTenant TenantOf(ProductModel product) => TenantOfFolder(product.FolderId);
 

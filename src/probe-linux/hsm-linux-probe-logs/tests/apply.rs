@@ -2531,3 +2531,148 @@ fn a_single_routine_error_is_not_a_source_not_read() {
     assert_eq!(status.sources["src-app"].state, Some(SourceState::Error));
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// #2118, part 4: the server composes one configuration for every host of a product, with a
+/// module's folder marked with the host that reported it. The helper applies its own host's
+/// (matched by the first label, in any case: what a .NET application reports) and the unmarked
+/// source; the other host's file is not refused, not reported and not a state of its own, and the
+/// shared pipeline is not pruned. Its read positions stay (it joins `knownSources`), and when the
+/// host's name changes the other file is applied instead.
+#[test]
+fn a_helper_applies_only_the_folders_marked_for_its_host() {
+    use hsm_linux_probe_logs::deletion::Deleter;
+    use hsm_linux_probe_logs::helper::{Helper, Settings};
+    use hsm_linux_probe_logs::status::Status;
+    use std::time::{Instant, SystemTime};
+
+    let dir = scratch_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let me = fs::metadata(&dir).unwrap().uid();
+    let world = new_world();
+    let applier = fake_applier(
+        &dir,
+        &world,
+        &Rc::new(RefCell::new(0)),
+        &Rc::new(RefCell::new(Vec::new())),
+        None,
+    );
+    let data = applier.layout.data_dir();
+    let config_dir = applier.layout.config_dir();
+    let handover = dir.join("host-configuration.json");
+    let settings = Settings {
+        host_configuration: handover.clone(),
+        policy: dir.join("no-policy.json"),
+        owners: vec![me],
+        unit_folder: None,
+        deletion_period: Duration::from_secs(300),
+        retry_period: Duration::from_secs(300),
+    };
+    let deleter = Deleter::new(
+        Policy::default(),
+        dir.join("logs"),
+        dir.join("proc"),
+        dir.join("deleting.json"),
+    );
+    let mut helper = Helper::new(applier, deleter, settings);
+    helper.host_names = Some(vec!["web-1.example.com".into(), "web-1".into()]);
+
+    let marked = |name: &str, host: &str| {
+        let mut spec = source(name, &format!(".{name} = 1"));
+        spec["sources"][format!("src-{name}")]["host"] = json!(host);
+        spec["sources"][format!("src-{name}")]["logFilesOnly"] = json!(true);
+        spec
+    };
+    // The policy's defaults allow no sink: the pipeline here is its transforms.
+    let mut shared = pipeline(&["stamp-a", "stamp-b", "stamp-c"]);
+    shared.as_object_mut().unwrap().remove("sinks");
+    let sent = configuration(
+        "v1",
+        vec![
+            file("a.json", "r1", marked("a", "WEB-1")),
+            file("b.json", "r1", marked("b", "web-2")),
+            file("c.json", "r1", source("c", ".c = 1")),
+            file("pipeline.json", "r1", shared),
+        ],
+    );
+    fs::write(&handover, serde_json::to_string(&sent).unwrap()).unwrap();
+    fs::set_permissions(&handover, fs::Permissions::from_mode(0o600)).unwrap();
+    let pass = |helper: &mut Helper<FakeValidator, FakeService, FakeMetrics>| {
+        let mut status = Status::new(1, 2);
+        helper.pass(SystemTime::now(), Instant::now(), &mut status, None);
+        status
+    };
+    let in_effect = || {
+        let mut names: Vec<String> = fs::read_dir(&config_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let mask_inputs = || {
+        let text = fs::read_to_string(config_dir.join("pipeline.json")).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["transforms"]["mask"]["inputs"].clone()
+    };
+
+    let status = pass(&mut helper);
+    let applied = status.configuration.as_ref().unwrap();
+    assert_eq!(applied.version, "v1");
+    assert!(applied.complete, "{status:#?}");
+    assert_eq!(
+        applied.problem, None,
+        "nothing refused or pruned: {status:#?}"
+    );
+    assert_eq!(
+        in_effect(),
+        ["00-base.json", "a.json", "c.json", "pipeline.json"]
+    );
+    assert_eq!(mask_inputs(), json!(["stamp-a", "stamp-c"]));
+    assert!(status.sources.contains_key("src-a"), "{status:#?}");
+    assert!(status.sources.contains_key("src-c"), "{status:#?}");
+    assert!(!status.sources.contains_key("src-b"), "{status:#?}");
+    assert!(
+        !status
+            .problems
+            .iter()
+            .any(|problem| problem.contains("src-b") || problem.contains("b.json")),
+        "{status:#?}"
+    );
+
+    // The other host's read positions stay: its source is known, not gone.
+    for id in ["src-a", "src-b"] {
+        fs::create_dir_all(data.join(id)).unwrap();
+        fs::write(data.join(id).join("checkpoints.json"), b"{}").unwrap();
+    }
+    pass(&mut helper);
+    assert!(data.join("src-b").exists());
+    assert!(helper
+        .take_notes()
+        .iter()
+        .all(|note| !note.starts_with("removed the read positions")));
+
+    // The host is renamed web-2: the other folder is its own now, and the first one keeps its
+    // read positions in turn.
+    helper.host_names = Some(vec!["web-2".into()]);
+    let status = pass(&mut helper);
+    assert!(
+        status.configuration.as_ref().unwrap().complete,
+        "{status:#?}"
+    );
+    assert_eq!(
+        in_effect(),
+        ["00-base.json", "b.json", "c.json", "pipeline.json"]
+    );
+    assert_eq!(mask_inputs(), json!(["stamp-b", "stamp-c"]));
+    assert!(data.join("src-a").exists() && data.join("src-b").exists());
+
+    // A host whose names cannot be read reads no marked folder.
+    helper.host_names = Some(Vec::new());
+    let status = pass(&mut helper);
+    assert!(
+        status.configuration.as_ref().unwrap().complete,
+        "{status:#?}"
+    );
+    assert_eq!(in_effect(), ["00-base.json", "c.json", "pipeline.json"]);
+    assert_eq!(mask_inputs(), json!(["stamp-c"]));
+    fs::remove_dir_all(&dir).unwrap();
+}

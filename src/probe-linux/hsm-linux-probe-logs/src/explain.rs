@@ -22,7 +22,7 @@ use crate::apply::{policies_of, topology_in};
 use crate::deletion::{Deleter, Explanation, JOURNAL_FILE};
 use crate::files::{Survey, SurveyedFile};
 use crate::fingerprint::Fingerprint;
-use crate::host_config::{HostConfiguration, SourcePolicy};
+use crate::host_config::{this_host_names, HostConfiguration, SourcePolicy};
 use crate::policy::Policy;
 use crate::rule::{undelivered_reason, Kept, Verdict};
 use crate::topology::FileSource;
@@ -78,11 +78,25 @@ pub fn explain_with(policy: Result<Policy, String>, inputs: &Inputs, now: System
 
     // What a helper that applied this file would use: its sources' retention and line limit.
     let policies = match HostConfiguration::read_from(&inputs.host_configuration, &inputs.owners) {
-        Ok(configuration) => {
+        Ok(sent) => {
+            // As the helper takes it: without the sources marked for another host (#2118, part 4).
+            let names = this_host_names();
+            let configuration = sent.for_host(&names);
             let files: Vec<String> = configuration
                 .files
                 .iter()
                 .map(|file| format!("{} {}", file.name, file.version))
+                .collect();
+            let other_hosts: Vec<&str> = sent
+                .files
+                .iter()
+                .filter(|file| {
+                    !configuration
+                        .files
+                        .iter()
+                        .any(|kept| kept.name == file.name)
+                })
+                .map(|file| file.name.as_str())
                 .collect();
             let _ = writeln!(
                 out,
@@ -91,6 +105,14 @@ pub fn explain_with(policy: Result<Policy, String>, inputs: &Inputs, now: System
                 configuration.version,
                 files.join(", ")
             );
+            if !other_hosts.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "left out as another host's folders (this host is [{}]): [{}]",
+                    names.join(", "),
+                    other_hosts.join(", ")
+                );
+            }
             policies_of(&configuration)
         }
         Err(error) => {

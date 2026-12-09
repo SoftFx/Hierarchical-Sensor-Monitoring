@@ -17,7 +17,7 @@ namespace HSMServer.Core.ProductLogs
             Names = [.. model.Names.Select(ToEntity)],
             Sources = [.. model.Sources.Select(ToEntity)],
             DisabledTypeSourceIds = [.. model.DisabledTypeSourceIds],
-            ModuleFolders = model.ModuleFolders.Count == 0 ? null : [.. model.ModuleFolders.Select(f => new LogModuleFolderEntity { Module = f.Module, Folder = f.Folder, Origin = (byte)f.Origin })],
+            ModuleFolders = model.ModuleFolders.Count == 0 ? null : [.. model.ModuleFolders.Select(f => new LogModuleFolderEntity { Module = f.Module, Folder = f.Folder, Origin = (byte)f.Origin, Host = f.Host })],
             Revision = model.Revision,
         };
 
@@ -31,7 +31,7 @@ namespace HSMServer.Core.ProductLogs
             Sources = [.. (entity.Sources ?? []).Where(s => s is not null).Select(FromEntity)],
             DisabledTypeSourceIds = [.. entity.DisabledTypeSourceIds ?? []],
             ModuleFolders = [.. (entity.ModuleFolders ?? []).Where(f => f is not null)
-                .Select(f => new LogModuleFolder { Module = f.Module, Folder = f.Folder, Origin = (LogSourceOrigin)f.Origin })],
+                .Select(f => new LogModuleFolder { Module = f.Module, Folder = f.Folder, Origin = (LogSourceOrigin)f.Origin, Host = string.IsNullOrEmpty(f.Host) ? null : f.Host })],
             Revision = entity.Revision,
         };
 

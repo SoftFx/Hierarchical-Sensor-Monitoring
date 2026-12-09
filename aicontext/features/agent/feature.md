@@ -897,6 +897,23 @@ agent lanes. No C++ change.
 
 0.9.8 (#2118 part 8): Vector also reads `%ProgramData%\HSM\vector\local\`, the host administrator's own configuration (a second `--config-dir`); `--install` gives it the read-zone ACL every time, and the shared crate holds HSM's changes while that folder is not trusted or does not validate (see *The local folder* above).
 
+0.9.9 (#2118 part 4): a Windows `file` source may carry `host`, the computer that reported a
+module's folder (the server composes one configuration for every Windows host of a product). The
+shared crate's pass (`win::agent::WindowsAgent::pass`) takes the handed-over configuration through
+`HostConfiguration::for_host(this_host_names())` before the apply, the deletion rule, the status and
+the readings see it. This host's names, compared case-insensitively: `GetComputerNameExW` with
+`ComputerNamePhysicalDnsHostname` (what Vector's `host` field and the agent's own computer name are)
+and with `ComputerNamePhysicalNetBIOS` (what a .NET module's `Environment.MachineName` is, cut to 15
+characters). A source marked with another name is left out silently (not refused, no state, the
+pipeline's inputs of it removed without a prune note, its id added to `knownSources` so its read
+positions stay); with no name readable every marked source is left out. The rules are the Linux
+agent's: `linux-probe/feature.md` → *A module folder reported by a host*. An agent before 0.9.9
+refuses the field as unknown and reports that file `not applied`. No C++ change. Tested by
+`win::agent::tests::the_agent_applies_only_the_folders_marked_for_its_host` (fake Vector) and, with
+the real `vector.exe`, `tests/windows_vector.rs` `vector_validates_only_this_hosts_folder` (in the
+agent lanes) and `this_host_reads_only_its_own_folder_end_to_end` (delivery to a receiver; needs
+`--features insecure-test-sinks`, run by hand).
+
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 
 The agent's lanes (`agent-windows-build.yml` per PR, `agent-release.yml` before a release) run on

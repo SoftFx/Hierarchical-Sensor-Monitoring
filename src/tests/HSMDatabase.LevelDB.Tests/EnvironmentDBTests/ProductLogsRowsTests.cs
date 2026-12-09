@@ -96,7 +96,12 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
             _worker.PutProductLogs(new ProductLogsEntity
             {
                 ProductId = productId,
-                ModuleFolders = [new LogModuleFolderEntity { Module = "Api", Folder = @"D:\Logs\Billing\Api" }],
+                ModuleFolders =
+                [
+                    new LogModuleFolderEntity { Module = "Api", Folder = @"D:\Logs\Billing\Api" },
+                    // A folder a collector reported from one host (#2118, part 4).
+                    new LogModuleFolderEntity { Module = "Api", Folder = "/var/log/api", Origin = 2, Host = "host-a" },
+                ],
             });
             _worker.PutLogProductType(new LogProductTypeEntity
             {
@@ -105,7 +110,14 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
                 Parsings = [new LogParsingEntity { Name = "p", StartPattern = @"^\d", Vrl = ".a = 1" }],
             });
 
-            Assert.Equal(@"D:\Logs\Billing\Api", Assert.Single(Assert.Single(_worker.ReadAllProductLogs().Rows).ModuleFolders).Folder);
+            var folders = Assert.Single(_worker.ReadAllProductLogs().Rows).ModuleFolders;
+            Assert.Equal([(@"D:\Logs\Billing\Api", (byte)0, null), ("/var/log/api", (byte)2, "host-a")], folders.Select(f => (f.Folder, f.Origin, f.Host)));
+
+            // A module row an older server wrote has no host.
+            var olderId = Guid.NewGuid();
+            _adapter.Put(Encoding.UTF8.GetBytes($"ProductLogs_{olderId}"), Encoding.UTF8.GetBytes(
+                $$"""{"ProductId":"{{olderId}}","ModuleFolders":[{"Module":"Api","Folder":"/var/log/api","Origin":0}]}"""));
+            Assert.Contains(_worker.ReadAllProductLogs().Rows, r => r.ModuleFolders?.Count == 1 && r.ModuleFolders[0].Folder == "/var/log/api" && r.ModuleFolders[0].Host is null);
 
             var type = Assert.Single(_worker.ReadAllLogProductTypes().Rows);
             Assert.Equal(("info", "* Info.log", "p"), (type.Modules[0].Kinds[0].Name, type.Modules[0].Kinds[0].Mask, type.Modules[0].Kinds[0].Parsing));

@@ -1,0 +1,94 @@
+# HSM collector conformance v1 — a module reports its log folder (#2118 part 4).
+# The report is a command of its own (wire "Type":1, LogFolderRequest), sent in a request of its own,
+# never in one with registrations: a server before it refuses the whole request with 400.
+# New verbs:
+# report_log_folder|folder                            the call is accepted (managed true, native HSM_RESULT_OK)
+# expect_report_log_folder_refused|folder             the call is refused locally (managed false, native not OK)
+# expect_log_folder_report_count|count[|timeout_s]    the log folder reports sent so far (polls with a timeout)
+# expect_log_folder_report_contains|index|substring   substring of a report's canonical text; a negative index counts from the end
+# Canonical text of a report:
+# {"Command":"LogFolder","Path":"<computer>/<module>","ComputerName":"<computer>"|null,"Module":"<module>","Folder":"<folder>"}
+# Contract notes:
+# - The module is the collector's own (CollectorOptions.Module); without one the call is refused and logged.
+# - A null or whitespace-only folder is refused; a refused call keeps the folder reported before.
+# - A folder reported while the collector is stopped is sent by the next Start; every Start sends it again.
+# - While the collector is starting or running every call is sent at once; the last folder reported wins.
+# - Without a computer name the report names no host (ComputerName null, Path is the module).
+
+reported_before_start_is_sent_by_start|create_collector_with_identity|host-a|Api
+reported_before_start_is_sent_by_start|report_log_folder|/var/log/api
+reported_before_start_is_sent_by_start|expect_log_folder_report_count|0
+reported_before_start_is_sent_by_start|start
+reported_before_start_is_sent_by_start|expect_log_folder_report_count|1|5
+reported_before_start_is_sent_by_start|stop
+reported_before_start_is_sent_by_start|expect_log_folder_report_count|1
+reported_before_start_is_sent_by_start|expect_log_folder_report_contains|0|{"Command":"LogFolder","Path":"host-a/Api","ComputerName":"host-a","Module":"Api","Folder":"/var/log/api"}
+
+every_start_sends_it_again|create_collector_with_identity|host-a|Api
+every_start_sends_it_again|report_log_folder|D:\Logs\Api
+every_start_sends_it_again|start
+every_start_sends_it_again|expect_log_folder_report_count|1|5
+every_start_sends_it_again|stop
+every_start_sends_it_again|start
+every_start_sends_it_again|expect_log_folder_report_count|2|5
+every_start_sends_it_again|stop
+every_start_sends_it_again|expect_log_folder_report_contains|-1|"Folder":"D:\\Logs\\Api"}
+
+reported_while_stopped_waits_for_the_next_start|create_collector_with_identity|host-a|Api
+reported_while_stopped_waits_for_the_next_start|start
+reported_while_stopped_waits_for_the_next_start|stop
+reported_while_stopped_waits_for_the_next_start|report_log_folder|/var/log/api
+reported_while_stopped_waits_for_the_next_start|expect_log_folder_report_count|0
+reported_while_stopped_waits_for_the_next_start|start
+reported_while_stopped_waits_for_the_next_start|expect_log_folder_report_count|1|5
+reported_while_stopped_waits_for_the_next_start|stop
+reported_while_stopped_waits_for_the_next_start|expect_log_folder_report_contains|0|"Folder":"/var/log/api"}
+
+reported_while_running_is_sent_at_once|create_collector_with_identity|host-a|Api
+reported_while_running_is_sent_at_once|start
+reported_while_running_is_sent_at_once|report_log_folder|/var/log/api
+reported_while_running_is_sent_at_once|expect_log_folder_report_count|1|5
+reported_while_running_is_sent_at_once|report_log_folder|/var/log/api-2
+reported_while_running_is_sent_at_once|expect_log_folder_report_count|2|5
+reported_while_running_is_sent_at_once|stop
+reported_while_running_is_sent_at_once|expect_log_folder_report_contains|-1|"Folder":"/var/log/api-2"}
+
+the_last_folder_reported_is_the_one_sent|create_collector_with_identity|host-a|Api
+the_last_folder_reported_is_the_one_sent|report_log_folder|/var/log/old
+the_last_folder_reported_is_the_one_sent|report_log_folder|/var/log/new
+the_last_folder_reported_is_the_one_sent|start
+the_last_folder_reported_is_the_one_sent|expect_log_folder_report_count|1|5
+the_last_folder_reported_is_the_one_sent|stop
+the_last_folder_reported_is_the_one_sent|expect_log_folder_report_count|1
+the_last_folder_reported_is_the_one_sent|expect_log_folder_report_contains|0|"Folder":"/var/log/new"}
+
+a_collector_without_a_computer_name_reports_no_host|create_collector_with_identity|token:null|Api
+a_collector_without_a_computer_name_reports_no_host|report_log_folder|/var/log/api
+a_collector_without_a_computer_name_reports_no_host|start
+a_collector_without_a_computer_name_reports_no_host|expect_log_folder_report_count|1|5
+a_collector_without_a_computer_name_reports_no_host|stop
+a_collector_without_a_computer_name_reports_no_host|expect_log_folder_report_contains|0|{"Command":"LogFolder","Path":"Api","ComputerName":null,"Module":"Api","Folder":"/var/log/api"}
+
+a_collector_without_a_module_cannot_report|create_collector_with_identity|host-a|token:null
+a_collector_without_a_module_cannot_report|expect_report_log_folder_refused|/var/log/api
+a_collector_without_a_module_cannot_report|start
+a_collector_without_a_module_cannot_report|expect_report_log_folder_refused|/var/log/api
+a_collector_without_a_module_cannot_report|stop
+a_collector_without_a_module_cannot_report|expect_log_folder_report_count|0
+
+a_blank_folder_is_refused_and_keeps_the_one_before|create_collector_with_identity|host-a|Api
+a_blank_folder_is_refused_and_keeps_the_one_before|report_log_folder|/var/log/api
+a_blank_folder_is_refused_and_keeps_the_one_before|expect_report_log_folder_refused|token:blank
+a_blank_folder_is_refused_and_keeps_the_one_before|expect_report_log_folder_refused|token:null
+a_blank_folder_is_refused_and_keeps_the_one_before|start
+a_blank_folder_is_refused_and_keeps_the_one_before|expect_log_folder_report_count|1|5
+a_blank_folder_is_refused_and_keeps_the_one_before|stop
+a_blank_folder_is_refused_and_keeps_the_one_before|expect_log_folder_report_count|1
+a_blank_folder_is_refused_and_keeps_the_one_before|expect_log_folder_report_contains|0|"Folder":"/var/log/api"}
+
+nothing_is_sent_when_no_folder_was_reported|create_collector_with_identity|host-a|Api
+nothing_is_sent_when_no_folder_was_reported|create_int_sensor|contract/log-folder/none
+nothing_is_sent_when_no_folder_was_reported|start
+nothing_is_sent_when_no_folder_was_reported|stop
+nothing_is_sent_when_no_folder_was_reported|expect_registration_count|1
+nothing_is_sent_when_no_folder_was_reported|expect_log_folder_report_count|0

@@ -27,7 +27,7 @@ namespace HSMDataCollector.Core
     }
 
 
-    public sealed class DataCollector : IDataCollector, ICollectorRegistrationState, ILifecycleObservableCollector, ITableSensorCollector, ILargeFileCollector
+    public sealed class DataCollector : IDataCollector, ICollectorRegistrationState, ILifecycleObservableCollector, ITableSensorCollector, ILargeFileCollector, ILogFolderCollector
     {
         private readonly LoggerManager _logger = new LoggerManager();
 
@@ -82,6 +82,21 @@ namespace HSMDataCollector.Core
         public string ComputerName => _options?.ComputerName;
 
         public string Module => _options?.Module;
+
+
+        /// <inheritdoc/>
+        public bool ReportLogFolder(string folder)
+        {
+            try
+            {
+                return _dataProcessor.ReportLogFolder(folder, _options.Module);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error($"DataCollector could not report the log folder: {ex}");
+                return false;
+            }
+        }
 
 
         // Raised by LogAndRaise under _opLock, together with the transition, so subscribers see the

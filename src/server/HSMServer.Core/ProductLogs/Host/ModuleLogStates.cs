@@ -93,6 +93,7 @@ namespace HSMServer.Core.ProductLogs.Host
         public static IReadOnlyList<ModuleFolderState> Of(ProductLogs model, LogProductType type, HostLogStates hosts)
         {
             var result = new List<ModuleFolderState>();
+            var overCap = model is null ? null : ProductLogsService.ModuleSourcesOverCap(model, type);
 
             foreach (var row in model?.ModuleFolders ?? [])
             {
@@ -101,6 +102,22 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (kinds.Count == 0)
                 {
                     result.Add(new ModuleFolderState(row, ModuleLogState.NoKinds, "The product type names no kind of this module: it is not read.", []));
+                    continue;
+                }
+
+                // A collector's row set aside by an administrator's row of its module (part 4): that row's folder is read.
+                if (ProductLogsService.IsOverridden(model, row))
+                {
+                    result.Add(new ModuleFolderState(row, ModuleLogState.NotSent,
+                        "An administrator set this module's folder: that folder is read on every host instead of the one reported.", []));
+                    continue;
+                }
+
+                // A collector's row for every host of a module that also reports per host (part 4): those rows are read.
+                if (ProductLogsService.IsSetAsideForHosts(model, row))
+                {
+                    result.Add(new ModuleFolderState(row, ModuleLogState.NotSent,
+                        "Set aside: this module reports per host, so each host reads the folder it reported.", []));
                     continue;
                 }
 
@@ -121,11 +138,15 @@ namespace HSMServer.Core.ProductLogs.Host
 
                 foreach (var kind in kinds)
                 {
-                    var sourceId = LogSource.ModuleSourceId(row.Module, kind.Name);
+                    // A folder reported from one host is read by that host alone (part 4): only it reports the source.
+                    var sourceId = LogSource.ModuleSourceId(row.Module, kind.Name, row.Host);
                     var entry = composition?.Sources.FirstOrDefault(s => s.ModuleFolder && s.SourceId == sourceId);
                     var reports = new List<ModuleKindHostState>();
 
-                    if (composition is null || composition.Outcome != HostCompositionOutcome.Composed)
+                    // Stored rows past the product's cap of module sources are not generated (part 4).
+                    if (overCap?.Contains(sourceId) == true)
+                        Note(ModuleLogState.NotSent, $"{kind.Name}: not sent, the product has more than {ProductLogsValidator.MaxKinds} module sources (one per module folder and kind).");
+                    else if (composition is null || composition.Outcome != HostCompositionOutcome.Composed)
                         Note(ModuleLogState.NotSent, composition?.Reason ?? "No host configuration is composed.");
                     else if (entry is null)
                         Note(ModuleLogState.NotSent, $"{kind.Name}: not in the host configuration.");

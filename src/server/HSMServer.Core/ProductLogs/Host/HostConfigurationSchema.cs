@@ -291,7 +291,7 @@ namespace HSMServer.Core.ProductLogs.Host
             switch (Text(source, "type"))
             {
                 case "file":
-                    if (Unknown(source, "type", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly", "startPattern") is { } unknown)
+                    if (Unknown(source, "type", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly", "host", "startPattern") is { } unknown)
                         return $"{what}: unknown field '{unknown}'";
 
                     var include = Strings(source, "include");
@@ -306,6 +306,9 @@ namespace HSMServer.Core.ProductLogs.Host
 
                     if (LogFilesOnlyProblem(what, source, include) is { } notLogFiles)
                         return notLogFiles;
+
+                    if (HostProblem(what, source) is { } badHost)
+                        return badHost;
 
                     if (Number(source, "maxLineBytes") is not (>= 1 and <= 1L << 30))
                         return $"{what}: maxLineBytes 1 to 1 GiB";
@@ -375,6 +378,18 @@ namespace HSMServer.Core.ProductLogs.Host
             return null;
         }
 
+        // host (#2118, part 4): the host that reported a module's folder, the only one that reads the source
+        // (host_config::for_host); the agents' shape (host_config::valid_host_name).
+        private static string HostProblem(string what, JsonObject source)
+        {
+            if (!source.ContainsKey("host"))
+                return null;
+
+            return source["host"]?.GetValueKind() == System.Text.Json.JsonValueKind.String && ProductLogsValidator.IsHostName((string)source["host"])
+                ? null
+                : $"{what}: host is not 1 to 253 of letters, digits, '.', '_' or '-' starting with a letter or digit";
+        }
+
         /// <summary>
         /// The longest start pattern of a <c>file</c> source (#2118, part 3), in characters: a parsing's own limit
         /// (<see cref="ProductLogsValidator.MaxPatternLength"/>), as the agents take it (<c>schema::MAX_START_PATTERN_CHARS</c>).
@@ -413,7 +428,7 @@ namespace HSMServer.Core.ProductLogs.Host
             switch (Text(source, "type"))
             {
                 case "file":
-                    if (Unknown(source, "type", "root", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly", "startPattern") is { } unknown)
+                    if (Unknown(source, "type", "root", "include", "exclude", "maxLineBytes", "retentionSecs", "deleteOutsideRoot", "globMinimumCooldownMs", "logFilesOnly", "host", "startPattern") is { } unknown)
                         return $"{what}: unknown field '{unknown}'";
 
                     var root = Text(source, "root");
@@ -444,6 +459,9 @@ namespace HSMServer.Core.ProductLogs.Host
 
                     if (LogFilesOnlyProblem(what, source, include) is { } notLogFiles)
                         return notLogFiles;
+
+                    if (HostProblem(what, source) is { } badHost)
+                        return badHost;
 
                     if (Number(source, "maxLineBytes") is not (>= 1 and <= 1L << 30))
                         return $"{what}: maxLineBytes 1 to 1 GiB";

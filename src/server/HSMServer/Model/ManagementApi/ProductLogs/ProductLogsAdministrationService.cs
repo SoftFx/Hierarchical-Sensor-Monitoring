@@ -163,6 +163,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                         Module = s.Row.Module,
                         Folder = s.Row.Folder,
                         Origin = ProductLogsDtoMapper.ToDto(s.Row).Origin,
+                        Host = s.Row.Host,
                         State = ProductLogsDtoMapper.ModuleStateName(s.State),
                         Detail = s.Detail,
                         Kinds = [.. s.Kinds.Select(k => new ProductModuleKindDto

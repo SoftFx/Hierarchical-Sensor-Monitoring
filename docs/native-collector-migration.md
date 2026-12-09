@@ -50,6 +50,7 @@ relinked DLL — no longer provides).
 | `InitializeSystemMonitoring` / `…ProcessMonitoring` / `…DiskMonitoring` / `…OsMonitoring` / `…NetworkMonitoring` / `…QueueDiagnostic` / `…CollectorMonitoring` | `AddSystemMonitoringSensors` / `AddProcessMonitoringSensors` / `AddDiskMonitoringSensors` / `AddWindowsInfoMonitoringSensors` / `AddAllNetworkSensors` / `AddAllQueueDiagnosticSensors` / `AddCollectorMonitoringSensors` (or `AddAllComputerSensors` / `AddAllModuleSensors` / `AddAllDefaultSensors`) | shim — group helpers instead of boolean flags |
 | `InitializeProductVersion(version)` | `AddAllModuleSensors(product_version)` / `AddDefaultSensor(DefaultSensor::ProductVersion, …)` | shim |
 | `Initialize*TimeInGC(...)` (time-in-GC) | — | **dropped** (#1099) — no managed GC in a native host |
+| `ReportLogFolder(folder)` (wrapper 2.2.0) | `ReportLogFolder(folder)` (native 0.18.0) | unchanged spelling — the module names its log folder to the server (#2118); `bool`, never throws. The wrapper has no computer name option, so its report names no host (the server reads the folder on every host of the product); a native collector names its `computer_name` |
 
 ## Errors
 
@@ -101,7 +102,8 @@ leftovers** (`HSMDataCollector.dll`, `HSMSensorDataObjects.dll`). The exact reci
 `MANIFEST.md` inside each bundle. The exported ABI only grows: `dumpbin /EXPORTS` of 2.0.0 lists every
 earlier export unchanged, plus `DataCollectorProxy::UseHttpTransport` (and its private twin on
 `DataCollectorImplWrapper`) and the table functions of the re-exported C ABI, so the link resolves with
-no source edits.
+no source edits. 2.2.0 adds `DataCollectorProxy::ReportLogFolder` (and its private twin) and the log folder
+functions of the C ABI the same way.
 
 ### Transport: the collector session by default (wrapper 2.0.0)
 

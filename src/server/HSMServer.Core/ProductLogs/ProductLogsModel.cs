@@ -80,7 +80,7 @@ namespace HSMServer.Core.ProductLogs
         // entry with the convention's id changes or switches it off.
         Convention = 1,
 
-        // Reported by a collector (later, not used yet).
+        // Reported by a collector: a module's log folder (#2118, part 4).
         Collector = 2,
     }
 
@@ -151,15 +151,20 @@ namespace HSMServer.Core.ProductLogs
         // The id of a source of the module-folder path (#2118): one per module and kind, generated from a product's module
         // folder and its type's kind. The '/' keeps it out of the ids an administrator can write (SourceIdRegex has none).
         // The id names the source only: the composer knows these sources by how they were made
-        // (EffectiveLogSource.ModuleFolder), never by the shape of an id.
-        public static string ModuleSourceId(string module, string kind) => $"module:{module}/{kind}";
+        // (EffectiveLogSource.ModuleFolder), never by the shape of an id. A folder a collector reported for one host
+        // (part 4) puts the host, in lower case, after an '@', which no module name has (ModuleNameRegex); one reported
+        // for every host has the id of an administrator's row, which it never meets (the administrator's row wins).
+        public static string ModuleSourceId(string module, string kind, string host = null) =>
+            host is null ? $"module:{module}/{kind}" : $"module:{module}@{host.ToLowerInvariant()}/{kind}";
     }
 
 
     /// <summary>
-    /// A row of a product's module table (#2118): where a module of the product keeps its logs. The same folder on every
-    /// host of the product (part 2; rows a collector reports per host are part 4). Entered by an administrator now;
-    /// <see cref="LogSourceOrigin.Collector"/> is kept for the rows a module will report.
+    /// A row of a product's module table (#2118): where a module of the product keeps its logs. An administrator's row
+    /// (<see cref="LogSourceOrigin.Administrator"/>, part 2) is the folder on every host of the product, one per module. A
+    /// collector's row (<see cref="LogSourceOrigin.Collector"/>, part 4) is the folder a module reported from
+    /// <see cref="Host"/>, one per module and host; without a host (the collector has no computer name) it is the folder
+    /// on every host. An administrator's row of a module wins over every collector's row of it, on every host.
     /// </summary>
     public sealed record LogModuleFolder
     {
@@ -168,6 +173,12 @@ namespace HSMServer.Core.ProductLogs
         public string Folder { get; init; }
 
         public LogSourceOrigin Origin { get; init; }
+
+        // The host a collector reported the folder from (its computer name, as it sent it); null on an administrator's
+        // row and on a collector's row for every host.
+        public string Host { get; init; }
+
+        public bool IsReported => Origin == LogSourceOrigin.Collector;
     }
 
 

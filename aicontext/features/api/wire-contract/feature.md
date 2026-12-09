@@ -104,6 +104,16 @@ differ by exactly that one member (pinned by `WireFormatGoldenLockTests` ↔ `Na
 
 `previousPaths` is the one member **omitted when unused** instead of serialized as `null`: both collectors leave it out of the wire when the list is null/empty (managed: `JsonRequestConverter` drops a null `PreviousPaths`; native: `BuildPreviousPathsMember` renders nothing), so a registration without previous paths is byte-identical to the pre-#1724 wire. When present it sits right after `EnumOptions` (the DTO declaration order). An older server ignores the member (System.Text.Json skips unknown properties), so a new collector against an old server simply registers the new path.
 
+### A module's log folder (#2118, part 4)
+
+`LogFolderRequest` (`SensorRequests/LogFolder/`, `Command.LogFolder` = 1, HSMSensorDataObjects 3.4.0): `ComputerName` (the collector's computer name, `null` without one), `Module`, `Folder` (where the module writes its logs on that computer), `Path` (`computer/module`, the module alone without a computer name; the key of the per-path error). It goes on the commands route and the session's `commands` op, always as the only command of its request, since a server before 3.4.0 cannot read `Type` 1 and answers the whole request `400` (session: the malformed-body ack). A server that reads it answers a refusal as the per-path error of a `200`, like a refused registration, and a failed write `500`. The bytes both collectors send (`WireFormatGoldenLockTests.Log_folder_report_matches_the_native_golden_bytes`, native `NativeWireLogFolderJsonMatchesNetByteLayout`):
+
+```json
+{"Type":1,"ComputerName":"host-a","Module":"Api","Folder":"/var/log/api","Key":null,"Path":"host-a/Api"}
+```
+
+What the server does with it: `aicontext/features/server/product-logs/feature.md`, "A folder the module reports".
+
 ### Table sensor registration (#1845)
 
 A table sensor (ADR-0021, `aicontext/features/server/table-sensors/feature.md`) is registered like any sensor, on `commands` (HTTP or the session's `commands` op) or `addOrUpdate`, with `SensorType` 11 and its schema in `TableColumns` (`List<TableColumnRequest>`, `TableColumnRequest { Name: string, Type: TableColumnType }`): the columns in order, the first of which is the time. The schema id is never sent: both sides compute it from the columns (`aicontext/features/api/table-block/feature.md`, "Table schema").

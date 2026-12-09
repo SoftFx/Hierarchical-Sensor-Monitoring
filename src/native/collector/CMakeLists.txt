@@ -12,7 +12,7 @@ endif()
 
 # VERSION tracks the C ABI semver (HSM_COLLECTOR_VERSION_* in include/hsm_collector/hsm_collector.h);
 # keep the two in sync. It feeds the find_package(hsm_collector x.y) version check (#1100).
-project(HsmCollectorNative VERSION 0.17.0 LANGUAGES CXX)
+project(HsmCollectorNative VERSION 0.18.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # Target topology (epic #1093 / issue #1095 §1 — "core lib / C ABI lib / C++
@@ -783,6 +783,19 @@ if(HSM_COLLECTOR_HTTP)
     add_test(NAME native_http_recovery_log_credits_only_retried_registrations
         COMMAND hsm_collector_tests native_http_recovery_log_credits_only_retried_registrations
     )
+    # A module's log folder (#2118 part 4): a request of its own after the registrations; 4xx final, 5xx retried.
+    add_test(NAME native_http_log_folder_report_goes_alone_after_registrations
+        COMMAND hsm_collector_tests native_http_log_folder_report_goes_alone_after_registrations
+    )
+    add_test(NAME native_http_log_folder_refusal_is_final_and_logged
+        COMMAND hsm_collector_tests native_http_log_folder_refusal_is_final_and_logged
+    )
+    add_test(NAME native_http_log_folder_is_retried_after_5xx
+        COMMAND hsm_collector_tests native_http_log_folder_is_retried_after_5xx
+    )
+    add_test(NAME native_session_log_folder_report_is_a_commands_frame_of_its_own
+        COMMAND hsm_collector_tests native_session_log_folder_report_is_a_commands_frame_of_its_own
+    )
 endif()
 
 # Table sensors in every build (#1848): the C ABI, the wrapper and the pipeline's parts. Without
@@ -881,6 +894,8 @@ set(NATIVE_REGRESSION_TESTS
     native_wire_file_json_matches_net_byte_layout
     native_wire_timespan_and_version_match_net
     native_wire_registration_json_matches_net_byte_layout
+    native_wire_log_folder_json_matches_net_byte_layout
+    native_log_folder_reports_stay_bounded
     native_wire_registration_with_previous_paths_matches_net_byte_layout
     native_wire_registration_with_alerts_matches_net_byte_layout
     native_wire_registration_full_options_matches_net_byte_layout
@@ -1104,6 +1119,7 @@ add_conformance_test(conformance_unix_default_sensors_contract unix_default_sens
 add_conformance_test(conformance_module_markers_contract module_markers_contract.hsmtest)
 add_conformance_test(conformance_metric_source_contract metric_source_contract.hsmtest)
 add_conformance_test(conformance_default_endpoint_contract default_endpoint_contract.hsmtest)
+add_conformance_test(conformance_log_folder_contract log_folder_contract.hsmtest)
 
 # The collector session scenarios (#1660 step 3) need the session transport, which exists in the
 # HTTP build only. Their must-fail fixtures go with them.

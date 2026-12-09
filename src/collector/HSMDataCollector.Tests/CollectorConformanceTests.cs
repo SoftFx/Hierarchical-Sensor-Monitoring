@@ -625,6 +625,29 @@ namespace HSMDataCollector.Tests
                     Assert.Contains(step.Arg(1), RegistrationText(RegistrationAt(state, step.Arg(0))));
                     break;
 
+                // (#2118 part 4) A module reports its log folder: log_folder_contract.hsmtest.
+                case "report_log_folder":
+                    Assert.True(state.Collector.ReportLogFolder(ExpandTextToken(step.Arg(0))), "ReportLogFolder refused the folder.");
+                    break;
+
+                case "expect_report_log_folder_refused":
+                    Assert.False(state.Collector.ReportLogFolder(ExpandTextToken(step.Arg(0))), "ReportLogFolder accepted the folder.");
+                    break;
+
+                case "expect_log_folder_report_count":
+                    var logFolderTimeout = step.TryArg(1, out var logFolderSeconds)
+                        ? TimeSpan.FromSeconds(int.Parse(logFolderSeconds))
+                        : TimeSpan.Zero;
+
+                    Assert.True(
+                        await state.Sender.WaitForLogFolderReportCountAsync(int.Parse(step.Arg(0)), logFolderTimeout).ConfigureAwait(false),
+                        $"Expected {step.Arg(0)} log folder report(s), got {state.Sender.LogFolderReports.Count}.");
+                    break;
+
+                case "expect_log_folder_report_contains":
+                    Assert.Contains(step.Arg(1), LogFolderText(LogFolderReportAt(state, step.Arg(0))));
+                    break;
+
                 case "expect_payload_not_contains":
                     Assert.DoesNotContain(step.Arg(1), PayloadText(PayloadAt(state, step.Arg(0))));
                     break;
@@ -2321,6 +2344,26 @@ namespace HSMDataCollector.Tests
         }
 
         // A registration index; a NEGATIVE index counts back from the end (-1 = last), like PayloadAt.
+        // The canonical text of a log folder report (log_folder_contract.hsmtest), as the native driver writes it.
+        private static string LogFolderText(LogFolderRequest report) =>
+            $"{{\"Command\":\"LogFolder\",\"Path\":\"{EscapeJson(report.Path)}\"," +
+            $"\"ComputerName\":{(report.ComputerName == null ? "null" : $"\"{EscapeJson(report.ComputerName)}\"")}," +
+            $"\"Module\":\"{EscapeJson(report.Module)}\",\"Folder\":\"{EscapeJson(report.Folder)}\"}}";
+
+        private static LogFolderRequest LogFolderReportAt(ContractState state, string index)
+        {
+            var reports = state.Sender.LogFolderReports;
+            var position = int.Parse(index);
+
+            if (position < 0)
+                position += reports.Count;
+
+            Assert.NotEmpty(reports);
+            Assert.InRange(position, 0, reports.Count - 1);
+
+            return reports[position];
+        }
+
         private static AddOrUpdateSensorRequest RegistrationAt(ContractState state, string index)
         {
             var registrations = state.Sender.Registrations;
@@ -3088,12 +3131,52 @@ namespace HSMDataCollector.Tests
 
                 lock (_lock)
                 {
-                    foreach (var command in commands)
+                    var list = commands.ToList();
+
+                    foreach (var command in list)
+                    {
                         if (command is AddOrUpdateSensorRequest registration)
                             _registrations.Add(registration);
+                        else if (command is LogFolderRequest report)
+                        {
+                            // A log folder report always travels in a request of its own (#2118): an older server refuses
+                            // the whole request, and the registrations in it would be lost.
+                            if (list.Count != 1)
+                                throw new InvalidOperationException($"A log folder report was sent with {list.Count - 1} other command(s).");
+
+                            _logFolderReports.Add(report);
+                        }
+                    }
                 }
 
                 return default;
+            }
+
+            private readonly List<LogFolderRequest> _logFolderReports = new List<LogFolderRequest>();
+
+            public IReadOnlyList<LogFolderRequest> LogFolderReports
+            {
+                get
+                {
+                    lock (_lock)
+                        return _logFolderReports.ToList();
+                }
+            }
+
+            // Zero timeout: checked once.
+            public async Task<bool> WaitForLogFolderReportCountAsync(int count, TimeSpan timeout)
+            {
+                var stopAt = DateTime.UtcNow + timeout;
+
+                while (DateTime.UtcNow < stopAt)
+                {
+                    if (LogFolderReports.Count == count)
+                        return true;
+
+                    await Task.Delay(10).ConfigureAwait(false);
+                }
+
+                return LogFolderReports.Count == count;
             }
 
             // Record a registration built outside the live send path (#1099 default-sensor catalog:

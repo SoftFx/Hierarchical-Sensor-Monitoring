@@ -156,12 +156,16 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             Module = row.Module,
             Folder = row.Folder,
             Origin = SourceOrigins[row.Origin],
+            Host = row.Host,
         };
 
-        // The wire's origin of a module folder is answered, not read: every row written through this surface is an
-        // administrator's (#2118; a collector's rows are part 4).
+        // Every row written through this surface is an administrator's (#2118). A row the wire marks "collector" is one a
+        // collector reported (part 4), answered by a read and sent back with the table: it is left out, and the stored
+        // reported rows stay as they are. Any other origin is not read.
         public static IReadOnlyList<LogModuleFolder> ToModel(IReadOnlyList<LogModuleFolderDto> rows) =>
-            [.. (rows ?? []).Select(r => r is null ? null : new LogModuleFolder { Module = r.Module, Folder = r.Folder, Origin = LogSourceOrigin.Administrator })];
+            [.. (rows ?? [])
+                .Where(r => r?.Origin != SourceOrigins[LogSourceOrigin.Collector])
+                .Select(r => r is null ? null : new LogModuleFolder { Module = r.Module, Folder = r.Folder, Origin = LogSourceOrigin.Administrator })];
 
         public static IReadOnlyList<LogTypeModule> ToModel(IReadOnlyList<LogTypeModuleDto> modules) =>
             [.. (modules ?? []).Select(m => m is null ? null : new LogTypeModule

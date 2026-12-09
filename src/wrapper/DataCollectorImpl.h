@@ -50,6 +50,9 @@ namespace hsm_wrapper
 		// hsm::collector while existing sensors still go through the wrapper (same collector, same
 		// connection). The wrapper owns it; the reference is valid for the wrapper's lifetime.
 		hsm::collector::Collector& Native() { return collector_; }
+
+		// The module's log folder (#2118): the native ReportLogFolder, which never throws.
+		bool ReportLogFolder(const std::string& folder) noexcept { return collector_.ReportLogFolder(folder); }
 		void InitializeSystemMonitoring(bool is_cpu, bool is_free_ram, bool is_time_in_gc);
 		void InitializeDiskMonitoring(const std::string& target, bool is_free_space, bool is_free_space_prediction, bool is_active_time, bool is_queue_lenght, bool is_average_speed);
 		void InitializeAllDisksMonitoring(bool is_free_space, bool is_free_space_prediction, bool is_active_time, bool is_queue_lenght, bool is_average_speed);

@@ -156,6 +156,11 @@ by `find_package(hsm_collector)` tracks this ABI semver.
 
 Version history:
 
+- **0.18.0** (#2118 part 4) — additive: a module names its log folder to the server.
+  `hsm_collector_report_log_folder`, and the recorded reports `hsm_collector_log_folder_report_count` /
+  `hsm_collector_get_log_folder_report_json` (the count is of every report recorded; only the last two texts are kept). C++:
+  `Collector::ReportLogFolder` (noexcept, true when accepted), `LogFolderReportCount`, `LogFolderReportJson`.
+  See "The module's log folder (0.18.0)" below.
 - **0.15.2** (#1848, table sensors step 6) — no ABI change: every WebSocket send of the collector (the session,
   the table connection) ends by its timeout or a cancel on every TLS backend. Before, on Windows with TLS (libcurl's
   Schannel backend), a send to a server that stopped reading waited inside libcurl until the server read again, and
@@ -594,6 +599,41 @@ hsm_large_file_watch_release(w);                             /* stops watching *
 - **`hsm_large_file_cancel` racing `stored`.** A cancel before the collector commits the outcome keeps the source
   and the outcome stays `CANCELLED`; once the collector has the server's `stored` and has decided the delete, the
   outcome is `STORED` (and `source_deleted` says whether the delete was done).
+
+## The module's log folder (0.18.0)
+
+`hsm_collector_report_log_folder(collector, folder)` names the folder the collector's module (the `module`
+option) writes its logs to. The server keeps it per product (the access key's), host (the `computer_name`
+option) and module, and reads the folder through the kinds the product's type names for the module.
+
+- **Refusals.** `HSM_RESULT_INVALID_ARGUMENT` for a NULL collector and a NULL or whitespace-only folder;
+  `HSM_RESULT_INVALID_STATE` when the collector has no module (empty or whitespace-only) or is disposed.
+  Every refusal is logged through the error channel ("The log folder was not reported: ...", the logger and
+  `.module/Collector errors`) and keeps the folder reported before. The folder itself is sent as given.
+- **When it is sent.** The last folder accepted is kept. Every Start sends it, after the Start's registration
+  batch; a call while the collector is starting or running is sent on the worker's next send cycle (before
+  that cycle's values, like a runtime registration); a call while it is stopped (or stopping) is sent by the
+  next Start. The stop drain sends one still due, within the stop budget; one it cannot deliver goes with the
+  next Start.
+- **Wire.** A `LogFolderRequest` (`"Type":1`, `Command.LogFolder`) in `POST /api/sensors/commands`, or the
+  session's `commands` frame: `{"Type":1,"ComputerName":"host-a","Module":"Api","Folder":"/var/log/api",
+  "Key":null,"Path":"host-a/Api"}`, `ComputerName` null when the collector has none and `Path` the module's
+  node (computer and module joined as sensor paths join them). Strings escape as the rest of the wire
+  (System.Text.Json's default encoder). **Always in a request of its own**: a server that predates the
+  command refuses the whole body with 400, and a 4xx on a commands request is final, so registrations in
+  the same body would be lost.
+- **Failures.** No session, no answer or a 5xx: posted again on the next send cycle; only the latest folder
+  waits (no queue). A 4xx: final, logged as an error naming the status and saying a server that predates log
+  folder reports does not take them. A 200 whose per-path errors name the node: logged as an error, not
+  posted again. In each final case the next Start (or report) sends it again.
+- **Recording.** Each report is recorded in the canonical text of the conformance corpus
+  (`{"Command":"LogFolder","Path":..,"ComputerName":..|null,"Module":..,"Folder":..}`) when it is due to be
+  sent (at Start with a folder; at a call while starting or running), on every build and transport, like the
+  registrations, except that only the last two texts are kept, so a collector that reports often or starts many
+  times holds a bounded amount: `hsm_collector_log_folder_report_count` counts every report, an older index is
+  `HSM_RESULT_NOT_FOUND`, and a pointer from `hsm_collector_get_log_folder_report_json` stays valid until two more
+  reports are recorded (at most until the collector is destroyed). Scenario: `tests/conformance/collector/log_folder_contract.hsmtest`.
+- **Threads.** Callable from any thread, concurrently with Start and Stop; never throws across the boundary.
 
 ## Alerts (registration payload)
 

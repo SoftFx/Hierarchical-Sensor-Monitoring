@@ -149,6 +149,12 @@ pub struct FileSourceSpec {
     /// A module's log folder (#2118): only files of [`LOG_FILE_EXTENSIONS`] are read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log_files_only: bool,
+    /// The host that reported this module's folder (#2118, part 4): a host whose names
+    /// ([`crate::host_config::this_host_names`]) do not include it leaves the source's file out
+    /// before anything else sees it ([`crate::host_config::HostConfiguration::for_host`]). Never
+    /// rendered into Vector's file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// The regex a record starts with (#2118, part 3): rendered as Vector's `multiline`, so the
     /// lines up to the next line that matches it (a stack trace) are one event
     /// ([`check_start_pattern`], [`MULTILINE_TIMEOUT_MS`]).
@@ -230,6 +236,8 @@ mod linux {
         #[serde(default)]
         pub log_files_only: bool,
         #[serde(default)]
+        pub host: Option<String>,
+        #[serde(default)]
         pub start_pattern: Option<String>,
     }
 
@@ -249,6 +257,7 @@ mod linux {
                             delete_outside_root: file.delete_outside_root,
                             glob_minimum_cooldown_ms: file.glob_minimum_cooldown_ms,
                             log_files_only: file.log_files_only,
+                            host: file.host,
                             start_pattern: file.start_pattern,
                         }),
                         Source::Journald(journald) => SourceSpec::Journald(journald),
@@ -308,6 +317,8 @@ mod windows {
         #[serde(default)]
         pub log_files_only: bool,
         #[serde(default)]
+        pub host: Option<String>,
+        #[serde(default)]
         pub start_pattern: Option<String>,
     }
 
@@ -327,6 +338,7 @@ mod windows {
                             delete_outside_root: file.delete_outside_root,
                             glob_minimum_cooldown_ms: file.glob_minimum_cooldown_ms,
                             log_files_only: file.log_files_only,
+                            host: file.host,
                             start_pattern: file.start_pattern,
                         }),
                         Source::WindowsEventLog(events) => SourceSpec::WindowsEventLog(events),
@@ -620,6 +632,17 @@ pub fn check_log_file_pattern(what: &str, pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A `file` source's `host` (#2118, part 4), the server's rule: 1 to 253 of `A-Z a-z 0-9 . _ -`,
+/// starting with a letter or digit ([`crate::host_config::valid_host_name`]).
+fn check_host(what: &str, file: &FileSourceSpec) -> Result<(), String> {
+    match &file.host {
+        Some(host) if !crate::host_config::valid_host_name(host) => Err(format!(
+            "{what}: host is not 1 to 253 of letters, digits, '.', '_' or '-' starting with a letter or digit"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The start pattern of a `file` source (#2118, part 3): 1 to [`MAX_START_PATTERN_CHARS`]
 /// characters, no control characters, no `SECRET[`, and a regex the `regex` crate compiles, as
 /// Vector compiles it when the source starts. `vector validate` does not compile it, so this is
@@ -769,6 +792,7 @@ impl FileSpec {
                     return Err(format!("{what}: unknown source type for a Windows agent"));
                 }
                 SourceSpec::File(file) => {
+                    check_host(&what, file)?;
                     if file.include.is_empty() || file.include.len() > 64 || file.exclude.len() > 64
                     {
                         return Err(format!(
@@ -1075,6 +1099,7 @@ impl FileSpec {
 /// A Windows agent's `file` source (the server's `CheckWindowsSource`): a root, masks relative to
 /// it, every folder they read under the policy's `readRoots`.
 fn check_windows_file(what: &str, file: &FileSourceSpec, policy: &Policy) -> Result<(), String> {
+    check_host(what, file)?;
     if file.include.is_empty() || file.include.len() > 64 || file.exclude.len() > 64 {
         return Err(format!(
             "{what}: 1 to 64 include and 0 to 64 exclude patterns"
@@ -2182,6 +2207,74 @@ mod tests {
         linux["sources"]["app"]["include"] = json!(["/var/log/billing/api/*.log"]);
         let error = render(&linux, &policy()).unwrap_err();
         assert!(error.contains("readRoots"), "{error}");
+    }
+
+    #[test]
+    fn a_file_source_takes_the_host_that_reported_it_and_never_renders_it() {
+        // #2118, part 4: on both platforms; a valid name passes and is not Vector's.
+        let mut linux = standard();
+        linux["sources"]["app"]["host"] = json!("Host-a.example_1");
+        let parsed = FileSpec::parse(&linux).unwrap();
+        let SourceSpec::File(file) = &parsed.sources["app"] else {
+            panic!("a file source");
+        };
+        assert_eq!(file.host.as_deref(), Some("Host-a.example_1"));
+        let text = render(&linux, &policy()).unwrap();
+        assert!(
+            !text.contains("Host-a") && !text.contains("\"host\""),
+            "{text}"
+        );
+        let mut windows = windows_standard();
+        windows["sources"]["gw"]["host"] = json!("WIN-01");
+        let parsed = FileSpec::parse_for(&windows, PathFlavor::Windows).unwrap();
+        let SourceSpec::File(file) = &parsed.sources["gw"] else {
+            panic!("a file source");
+        };
+        assert_eq!(file.host.as_deref(), Some("WIN-01"));
+        let text = render(&windows, &windows_policy()).unwrap();
+        assert!(
+            !text.contains("WIN-01") && !text.contains("\"host\""),
+            "{text}"
+        );
+        // Unmarked, the field is not written back either.
+        let unmarked = serde_json::to_value(FileSpec::parse(&standard()).unwrap()).unwrap();
+        assert!(unmarked["sources"]["app"].get("host").is_none());
+        assert!(render(&linux_with_host(&"a".repeat(253)), &policy()).is_ok());
+
+        // A bad shape is refused, with the file, on both platforms.
+        for bad in [
+            json!(""),
+            json!("-host"),
+            json!(".host"),
+            json!("host a"),
+            json!("host/a"),
+            json!("hôte"),
+            json!("a".repeat(254)),
+        ] {
+            let mut linux = standard();
+            linux["sources"]["app"]["host"] = bad.clone();
+            let error = render(&linux, &policy()).unwrap_err();
+            assert!(error.contains("host is not"), "{bad}: {error}");
+            let mut windows = windows_standard();
+            windows["sources"]["gw"]["host"] = bad.clone();
+            let error = render(&windows, &windows_policy()).unwrap_err();
+            assert!(error.contains("host is not"), "{bad}: {error}");
+        }
+        for bad in [json!(17), json!(["host-a"]), json!({"name": "host-a"})] {
+            let mut linux = standard();
+            linux["sources"]["app"]["host"] = bad.clone();
+            assert!(render(&linux, &policy()).is_err(), "{bad}");
+        }
+        // Only a file source takes it.
+        let mut journal = standard();
+        journal["sources"]["web"]["host"] = json!("host-a");
+        assert!(render(&journal, &policy()).is_err());
+    }
+
+    fn linux_with_host(host: &str) -> Value {
+        let mut spec = standard();
+        spec["sources"]["app"]["host"] = json!(host);
+        spec
     }
 
     /// #2118, part 3: a start pattern becomes Vector's `multiline` on that `file` source, on

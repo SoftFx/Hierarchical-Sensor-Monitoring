@@ -54,6 +54,10 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         public string Folder { get; set; }
 
         public byte Origin { get; set; }
+
+        // The host a collector reported the folder from (#2118, part 4); null on an administrator's row and on a collector's
+        // row for every host. Added to the row: a server before it ignores the field.
+        public string Host { get; set; }
     }
 
 
