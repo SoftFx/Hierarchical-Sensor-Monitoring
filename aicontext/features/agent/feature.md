@@ -1072,6 +1072,8 @@ reloaded an earlier state of `local`); the wait goes on for the reload of the ch
 back reports the version kept (the one in effect before), not an empty one. The rules are the Linux
 agent's 0.18.10: `linux-probe/feature.md` → the reload confirmation. No C++ change.
 
+0.9.11 (#2118 part 5b): the bundled native collector is 0.19.0, which adds `hsm_collector_report_log_folder_with_kinds`. The agent does not call it; nothing else in the agent changes.
+
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 
 The agent's lanes (`agent-windows-build.yml` per PR, `agent-release.yml` before a release) run on
