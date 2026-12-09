@@ -818,6 +818,34 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(("module:Api@host-a/info", "declared *.log"), (declared.Source.Id, declared.Source.Include.Single()));
         }
 
+        // Override (part 5d): the kind the page copies into the type's tree (the declared mask, and the start pattern and VRL
+        // as a parsing) composes the kind's source as the declaration did: the same id, so the same components (src-<key>,
+        // whose read positions the host keeps) and the same file, byte for byte.
+        [Fact]
+        public void ADeclaredKindCopiedIntoTheType_ComposesTheSameSourceAndFile()
+        {
+            var type = TypeWithTree();
+            var product = ProductWith() with { ModuleFolders = [Declaring(Reported("Api", "/var/log/api", "host-a"), CountersKind, EventKind)] };
+            var api = type.Modules[0];
+            var overriding = type with
+            {
+                Modules = [api with { Kinds = [.. api.Kinds, new LogTypeKind { Name = "counters", Mask = CountersKind.Mask, Parsing = "Api-counters" }] }, type.Modules[1]],
+                Parsings = [.. type.Parsings, new LogParsing { Name = "Api-counters", StartPattern = CountersKind.StartPattern, Vrl = CountersKind.Vrl }],
+            };
+
+            var declared = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            var overridden = HostConfigurationComposerTests.Compose(InputWith(overriding, product));
+            Assert.True(overridden.Outcome == HostCompositionOutcome.Composed, overridden.Reason);
+
+            var before = declared.Sources.Single(s => s.SourceId == "module:Api@host-a/counters");
+            var after = overridden.Sources.Single(s => s.SourceId == "module:Api@host-a/counters");
+            Assert.True(after.Included && after.ModuleFolder, after.Skipped);
+            Assert.Equal((before.ComponentId, before.FileName), (after.ComponentId, after.FileName));
+            Assert.Equal(HostConfigurationComposerTests.FileSpec(declared, before.FileName).ToJsonString(),
+                HostConfigurationComposerTests.FileSpec(overridden, after.FileName).ToJsonString());
+            Assert.False(ProductLogsService.ModuleSources(product, overriding).Single(s => s.Source.LogKind == "counters").ModuleFolder.Declared);
+        }
+
         // The set-aside rule of part 4 covers a row's declared kinds: a module that reports per host is read through its
         // hosts' rows, with their kinds; the declared kinds of its row for every host are not read.
         [Fact]

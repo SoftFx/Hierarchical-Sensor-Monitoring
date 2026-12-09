@@ -1835,6 +1835,64 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal("typed *.log", service.GetProduct(product.Id).Value.EffectiveSources.Single(s => s.Source.Id == "module:Api@host-a/event").Source.Include.Single());
         }
 
+        // === Override of a declared kind on the type (#2118, part 5d) ===
+
+        private static EffectiveLogSource SourceOfKind(ProductLogsService service, Guid productId, string kind) =>
+            service.GetProduct(productId).Value.EffectiveSources.Single(s => s.ModuleFolder?.Kind == kind);
+
+        // Override on "Logs of a type" puts the declared kind into the type's draft as a kind set here, with the declared
+        // mask and its start pattern and VRL as a parsing, and Save writes the tree. That kind is then read for every product
+        // of the type instead of the declared one (the declaration stays stored), under the same source ids, so the hosts
+        // keep their read positions; an edit of it here is what is read.
+        [Fact]
+        public async Task AKindOverriddenOnTheType_IsReadForEveryProductOfTheType_InsteadOfTheDeclaredOne_UnderTheSameIds()
+        {
+            var (service, a, collector) = await ProductWithApiModuleAsync();
+            var type = service.GetProduct(a.Id).Value.Model.ProductType;
+            var b = await AddProductAsync();
+            Assert.True(service.SetProductType(b.Id, type, Admin).Success);
+
+            Assert.Null(service.ReportModuleFolder(a.Id, "host-a", "Api", "/var/log/api", collector, [EventKind, CountersKind]));
+            Assert.Null(service.ReportModuleFolder(b.Id, null, "Api", "/srv/api", collector, [CountersKind]));
+
+            var products = new[] { a.Id, b.Id };
+            var before = products.ToDictionary(id => id, id => ModuleSourceIds(service, id));
+            Assert.Equal(["module:Api@host-a/k0", "module:Api@host-a/event", "module:Api@host-a/counters"], before[a.Id]);
+            Assert.Equal(["module:Api/k0", "module:Api/counters"], before[b.Id]);
+            Assert.All(products, id => Assert.True(SourceOfKind(service, id, "counters").ModuleFolder.Declared));
+
+            // What Override puts into the draft, saved as any tree edit.
+            var current = service.GetProductType(type).Value;
+            var api = current.Modules.Single(m => m.Name == "Api");
+            var parsing = new LogParsing { Name = "Api-counters", StartPattern = CountersKind.StartPattern, Vrl = CountersKind.Vrl };
+            var overriding = new LogTypeKind { Name = "counters", Mask = CountersKind.Mask, Parsing = parsing.Name };
+            Assert.True(service.SetTypeModules(type, [api with { Kinds = [.. api.Kinds, overriding] }], [.. current.Parsings, parsing], current.Revision, Admin).Success);
+            Assert.True(ProductLogsService.IsDeclaredKindOverridden(service.GetProductType(type).Value, "Api", "counters"));
+
+            // The same ids (a type's kinds are listed before the declared ones, so the order may change).
+            foreach (var id in products)
+            {
+                Assert.Equal(before[id].Order(), ModuleSourceIds(service, id).Order());
+
+                var counters = SourceOfKind(service, id, "counters");
+                Assert.False(counters.ModuleFolder.Declared);
+                Assert.Equal(parsing, counters.ModuleFolder.Parsing);
+                Assert.Equal([CountersKind.Mask], counters.Source.Include);
+                Assert.Contains(CountersKind, service.GetProduct(id).Value.Model.ModuleFolders.Single().DeclaredKinds);
+            }
+
+            // The kind is edited here like any other: the edit is read, the ids stay.
+            current = service.GetProductType(type).Value;
+            api = current.Modules.Single(m => m.Name == "Api");
+            Assert.True(service.SetTypeModules(type, [api with { Kinds = [api.Kinds[0], overriding with { Mask = "edited *.csv" }] }], current.Parsings, current.Revision, Admin).Success);
+
+            foreach (var id in products)
+            {
+                Assert.Equal(before[id].Order(), ModuleSourceIds(service, id).Order());
+                Assert.Equal(["edited *.csv"], SourceOfKind(service, id, "counters").Source.Include);
+            }
+        }
+
         // === The cap of a product's module sources (#2118, part 4): one per effective row and kind, at most MaxKinds ===
 
         private static LogTypeModule ModuleOf(string name, int kinds) =>

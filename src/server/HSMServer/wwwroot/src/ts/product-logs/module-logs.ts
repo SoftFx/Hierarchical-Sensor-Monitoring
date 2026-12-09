@@ -7,12 +7,12 @@
 // - "Logs of a type": the type's tree module -> kind, and the kind editor (name, file mask, parsing with its start pattern
 //   and VRL). A parsing is shared by the kinds that choose it; "New parsing" gives the kind its own copy. The kinds the
 //   applications of the type's products declare are shown read-only with the origin "application" (part 5c); a kind set
-//   here of the same module and name wins over them.
+//   here of the same module and name wins over them. Override (part 5d) copies a declared kind into the draft as such a kind.
 // Each Save writes the whole table or tree with the revision it was read at; a concurrent change is refused (409).
 // Both tabs also draw the rest of the first version as placeholders (placeholders.ts): disabled, marked, doing nothing.
 // A row a module reported is not part of the draft: its Remove asks, then removes it on the server at once.
 
-import { failed, get, ModuleFolder, ModuleKindHost, ModuleKindState, ModuleLog, PageData, Parsing, post, ProductLogs, ProductModuleLogs, ProductType, TypeKind, TypeModule } from './api';
+import { DeclaredKind, failed, get, ModuleFolder, ModuleKindHost, ModuleKindState, ModuleLog, PageData, Parsing, post, ProductLogs, ProductModuleLogs, ProductType, TypeKind, TypeModule } from './api';
 import { reportFailure, showSummary } from './errors';
 import { button, byId, cell, clear, el, noteRow, setText, show, whileSaving } from './dom';
 import { NotInTheFirstVersion, notYet, notYetButton, notYetMark, originMark } from './placeholders';
@@ -162,11 +162,22 @@ function countersPlaceholder(): HTMLElement {
         'lines today \u2014 \u00b7 unparsed lines \u2014 ', notYetMark());
 }
 
-// What an application's kind on the type's tree will offer (#2118 parts 5d and 5e): drawn disabled, they do nothing.
-function applicationKindActions(): HTMLElement {
+// What an application's kind on the type's tree offers (#2118): Override (part 5d) copies it into the type's draft as a
+// kind set here; Switch off (part 5e) is drawn disabled and does nothing yet. A kind the tree already has a kind of the
+// same name for is overridden: its Override is disabled and says why.
+const OverrideTitle = "Adds this kind to the type's tree as a kind set here, with the mask, start pattern and VRL the application "
+    + 'declares, to edit here. After Save it wins over the declared kind on every product of the type.';
+
+const AlreadyOverridden = "The type's tree has a kind of this name in the module already: it wins over the declared kind.";
+
+function applicationKindActions(overridden: boolean, onOverride: () => void): HTMLElement {
+    const override = button('Override', 'btn btn-link btn-sm p-0', onOverride, overridden ? AlreadyOverridden : OverrideTitle);
+    override.setAttribute('data-pl-override', '');
+    override.disabled = overridden;
+
     return el('div', { className: 'd-flex flex-wrap gap-2 my-1' },
-        notYetButton('Override', 'Will copy the kind the application declares into the type, to edit it here.', 'btn btn-link btn-sm p-0'),
-        notYetButton('Switch off', 'Will stop reading this kind on the products of the type.', 'btn btn-link btn-sm p-0'));
+        override,
+        overridden ? null : notYetButton('Switch off', 'Will stop reading this kind on the products of the type.', 'btn btn-link btn-sm p-0'));
 }
 
 // A kind the applications of the type's products declare for one module (#2118 part 5c), as the type tab gathers it: its
@@ -175,6 +186,9 @@ function applicationKindActions(): HTMLElement {
 interface DeclaredOnType {
     name: string;
     masks: Set<string>;
+    // The first declaration met (mask, start pattern and VRL), the one Override copies, and the distinct declarations.
+    first: DeclaredKind;
+    declarations: Set<string>;
     where: Set<string>;
     // What the hosts report for the kind, over every row of the product chosen in "State of" (null: none chosen).
     hosts: ModuleKindHost[] | null;
@@ -186,12 +200,21 @@ function hostsOk(state: { hosts: ModuleKindHost[] } | null | undefined): string 
 
 const MaxWhere = 5;
 
+// The base of a parsing name Override makes ("<module>-<kind>"): a parsing name is at most 64 characters, and
+// uniqueParsingName may add " <n>".
+const MaxMadeParsingName = 56;
+
 // A kind an application declares, on the type's tree: read-only, with the origin "application". Where the tree has a kind
-// of the same name in the module, it is marked overridden (the kind set here wins) and offers nothing.
-function applicationKindItem(kind: DeclaredOnType, overridden: boolean): HTMLElement {
+// of the same name in the module, it is marked overridden (the kind set here wins) and its Override is disabled.
+function applicationKindItem(kind: DeclaredOnType, overridden: boolean, onOverride: () => void): HTMLElement {
     const where = [...kind.where];
     const shown = where.slice(0, MaxWhere).join(', ') + (where.length > MaxWhere ? ` and ${where.length - MaxWhere} more` : '');
     const hosts = overridden || !kind.hosts ? '' : hostsOk({ hosts: kind.hosts });
+    // Declared differently on several rows: Override copies the first, to be edited here.
+    const differs = !overridden && kind.declarations.size > 1
+        ? el('div', { className: 'small text-muted', attrs: { 'data-pl-override-first': '' },
+            text: `declared in ${kind.declarations.size} ways: Override copies the first (mask ${kind.first.mask})` })
+        : null;
 
     return el('li', { className: 'mb-1', attrs: { 'data-pl-application-kind': kind.name } },
         el('span', { text: kind.name }), originMark('application'),
@@ -199,7 +222,8 @@ function applicationKindItem(kind: DeclaredOnType, overridden: boolean): HTMLEle
         overridden ? el('span', { className: 'ms-2' }, overriddenMark('overridden: set here wins')) : null,
         hosts ? el('span', { className: 'text-muted ms-2', text: hosts }) : null,
         el('div', { className: 'small text-muted', text: `declared by ${shown}` }),
-        overridden ? null : applicationKindActions(),
+        differs,
+        applicationKindActions(overridden, onOverride),
         overridden ? null : countersPlaceholder());
 }
 
@@ -498,7 +522,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
             // The kinds the applications declare for this module; one of the name of a kind set here is overridden by it.
             for (const kind of declared.get(module.name)?.values() ?? [])
-                kinds.appendChild(applicationKindItem(kind, module.kinds.some(k => k.name === kind.name)));
+                kinds.appendChild(applicationKindItem(kind, module.kinds.some(k => k.name === kind.name), () => override(module.name, kind)));
 
             modulesList.appendChild(el('li', { className: 'mb-1' },
                 el('span', { className: 'fw-medium', text: module.name }),
@@ -527,11 +551,51 @@ function initTypeTab(data: PageData): () => Promise<void> {
             const kinds = el('ul', { className: 'list-unstyled ms-3 mb-1' });
 
             for (const kind of moduleKinds.values())
-                kinds.appendChild(applicationKindItem(kind, false));
+                kinds.appendChild(applicationKindItem(kind, false, () => override(name, kind)));
 
             modulesList.appendChild(el('li', { className: 'mb-1', attrs: { 'data-pl-application-module': name } },
                 el('span', { className: 'fw-medium', text: name }), originMark('application'), kinds));
         }
+    }
+
+    // Override (#2118 part 5d): the declared kind becomes a kind set here of the same module and name, in the draft, with
+    // the declared mask, and its start pattern and VRL as its parsing: a parsing of the tree with the same start pattern
+    // and VRL is reused, else one named "<module>-<kind>" is made. A module the tree lacks is added. Save writes it; the
+    // kind set here then wins over the declared one on every product of the type (part 5c), under the same source ids.
+    function override(moduleName: string, kind: DeclaredOnType): void {
+        if (!type)
+            return;
+
+        let m = modules.findIndex(x => x.name === moduleName);
+
+        if (m < 0) {
+            modules.push({ name: moduleName, kinds: [] });
+            m = modules.length - 1;
+        }
+
+        const module = modules[m];
+
+        if (module.kinds.some(k => k.name === kind.name))
+            return;
+
+        const startPattern = kind.first.startPattern || null;
+        const code = kind.first.vrl || null;
+        let parsing: string | null = null;
+
+        if (startPattern || code) {
+            parsing = parsings.find(p => (p.startPattern || null) === startPattern && (p.vrl || null) === code)?.name ?? null;
+
+            if (!parsing) {
+                const made: Parsing = { name: uniqueParsingName(`${moduleName}-${kind.name}`.slice(0, MaxMadeParsingName).trim()), startPattern, vrl: code };
+                parsings.push(made);
+                parsing = made.name;
+            }
+        }
+
+        module.kinds.push({ name: kind.name, mask: kind.first.mask, parsing });
+        selected = { module: m, kind: module.kinds.length - 1 };
+        markDirty(true);
+        renderAll();
     }
 
     function renderEditor(): void {
@@ -754,8 +818,10 @@ function initTypeTab(data: PageData): () => Promise<void> {
                         declared.set(module.module, new Map());
 
                     const byName = declared.get(module.module)!;
-                    const entry = byName.get(kind.name) ?? { name: kind.name, masks: new Set<string>(), where: new Set<string>(), hosts: productId ? [] : null };
+                    const entry = byName.get(kind.name)
+                        ?? { name: kind.name, masks: new Set<string>(), first: kind, declarations: new Set<string>(), where: new Set<string>(), hosts: productId ? [] : null };
                     entry.masks.add(kind.mask);
+                    entry.declarations.add(JSON.stringify([kind.mask, kind.startPattern || null, kind.vrl || null]));
                     entry.where.add(where);
                     // Each host's row reads its own sources: the kind's hosts are those of all the rows that read it.
                     entry.hosts?.push(...(module.kinds.find(k => k.origin === 'application' && k.kind === kind.name)?.hosts ?? []));
