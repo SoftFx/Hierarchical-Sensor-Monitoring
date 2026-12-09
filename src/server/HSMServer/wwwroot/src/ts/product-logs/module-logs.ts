@@ -714,6 +714,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
     // The states of the product chosen in "State of", and the kinds the applications declare: of that product, or, with
     // none chosen, of every product of the type (#2118 part 5c).
+    const StatesReadsAtOnce = 4;
+
     async function loadStates(): Promise<void> {
         const productId = stateOf.value;
         const typeName = type?.name;
@@ -721,7 +723,10 @@ function initTypeTab(data: PageData): () => Promise<void> {
         states = new Map();
         declared = new Map();
 
-        const results = await Promise.all(products.map(id => get<ProductModuleLogs>('ProductModules', { productId: id })));
+        // At most a few reads at a time: a type may be shared by many products.
+        const results: Awaited<ReturnType<typeof get<ProductModuleLogs>>>[] = [];
+        for (let i = 0; i < products.length; i += StatesReadsAtOnce)
+            results.push(...await Promise.all(products.slice(i, i + StatesReadsAtOnce).map(id => get<ProductModuleLogs>('ProductModules', { productId: id }))));
 
         if (productId !== stateOf.value || typeName !== type?.name)
             return;
@@ -740,6 +745,11 @@ function initTypeTab(data: PageData): () => Promise<void> {
                 const where = module.host ? `${result.data.productName} (${module.host})` : result.data.productName;
 
                 for (const kind of module.declaredKinds ?? []) {
+                    // Only what the server reads: a row an administrator's row overrides, or one set aside for the module's
+                    // per-host rows, has no kinds in its state, and its declared kinds are not read.
+                    if (!module.kinds.some(k => k.kind === kind.name))
+                        continue;
+
                     if (!declared.has(module.module))
                         declared.set(module.module, new Map());
 
