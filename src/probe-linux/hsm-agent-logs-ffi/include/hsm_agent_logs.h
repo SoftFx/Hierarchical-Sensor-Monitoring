@@ -125,10 +125,38 @@ char* hsm_logs_host_configuration_version(const char* configuration, char** erro
 char* hsm_logs_allow_read_root(const char* policy_text, const char* program_data, const char* folder,
                                char** error);
 
+/*
+ * The keys of other products on this host (#2118 part 6a): the same code as the Linux agent's
+ * (hsm_linux_probe_logs::product_keys). file_bytes/file_length: the file as read (NULL with 0: an
+ * empty file); own_key: the agent's own access key (NULL: none), which the file must not hold.
+ * Every message names a line, never a key. Need no handle.
+ *
+ * hsm_logs_product_keys_parse: the keys to check, {"keys": [{"line": N, "key": "..."}]} (at most
+ * 20; the rest of the file is judged by the report).
+ *
+ * hsm_logs_product_keys_report: report_json is
+ *   {"file": "<the file as the sensor names it>", "fileProblem": "why it was not read" (optional),
+ *    "answers": [{"line": N, "status": S, "body": "..."} | {"line": N, "error": "no answer: why"}]}
+ * with one answer per key of the parse (GET /api/agent/key with that key as Key). Returns
+ * {"value": "<the Other products sensor's value>", "error": true|false, "retrySoon": true|false}.
+ *
+ * hsm_logs_product_keys_add: the file with key added on a line of its own (`hsm-agent
+ * --add-product-key`): {"added": true, "line": N, "text": "<the new file>"}, or, when the key is
+ * there, {"added": false, "line": N}; NULL with *error set for what is not a key, the agent's own
+ * key, a file of 20 keys or one that is not UTF-8. Writes nothing.
+ *
+ * The answers of parse and add hold keys: hsm_logs_free overwrites a string before freeing it.
+ */
+char* hsm_logs_product_keys_parse(const char* file_bytes, size_t file_length, const char* own_key, char** error);
+char* hsm_logs_product_keys_report(const char* report_json, const char* file_bytes, size_t file_length,
+                                   const char* own_key, char** error);
+char* hsm_logs_product_keys_add(const char* file_bytes, size_t file_length, const char* key, const char* own_key,
+                                char** error);
+
 /* The sensor table (the golden tests/contracts/product-logs/sensors.json), JSON. */
 char* hsm_logs_sensor_table(char** error);
 
-/* Frees a string this library returned. NULL is ignored. */
+/* Frees a string this library returned, overwriting it first. NULL is ignored. */
 void hsm_logs_free(char* text);
 
 /* Closes a handle. NULL is ignored. During a pass on the same handle (a callback, or another

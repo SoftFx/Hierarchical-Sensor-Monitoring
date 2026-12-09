@@ -79,6 +79,18 @@ pub fn run(config: &Config, logger: Arc<Logger>) -> Result<(), Box<dyn std::erro
         delivery,
         &logger,
     ));
+    // The keys of other products (#2118 part 6a): each checked with the probe's own options.
+    probe_only_sources.extend(probe_only::product_keys::register(
+        &collector,
+        &config.product_logs,
+        collector_options(config, "-"),
+        secret::resolve_key_path(
+            &config.hsm.access_key_file,
+            std::env::var_os("CREDENTIALS_DIRECTORY").as_deref(),
+        )
+        .ok(),
+        &logger,
+    ));
 
     logger.info(format!(
         "starting: collector {} -> {}:{} (sensors under {})",

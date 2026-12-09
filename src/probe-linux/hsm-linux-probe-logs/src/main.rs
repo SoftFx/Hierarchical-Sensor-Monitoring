@@ -10,6 +10,7 @@
 //!                      [--state-dir <path>] [--vector <path>] [--unit-folder <path>] [--once]
 //! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --write-unit-drop-ins
 //! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --allow-folder <folder>
+//! hsm-linux-probe-logs --add-product-key   (the key on stdin)
 //! hsm-linux-probe-logs [--policy <path>] --prepare-view read|delete
 //! hsm-linux-probe-logs --clear-view read|delete
 //! hsm-linux-probe-logs [--host-configuration <path>] [--policy <path>] [--state-dir <path>]
@@ -36,6 +37,16 @@
 //! `CAP_DAC_READ_SEARCH`, and what it reads is cut down to the roots its unit binds. A folder that
 //! does not exist, or that another user could replace (the view would leave it out), is refused.
 //! It needs root.
+//!
+//! `--add-product-key` (#2118 part 6a) lets this host's agent serve one more product: it reads
+//! the product's access key from stdin (a prompt that does not echo it when stdin is a terminal;
+//! never from the command line, which other users can see), adds it on a line of its own to
+//! `/etc/credstore/hsm-linux-probe.product-keys` (root's, `0400`, replaced atomically; the rest of
+//! the file is kept; `/etc/credstore` is made root's `0700` when there is none), which the probe's
+//! unit hands to the probe as the credential `product-keys` (as its access key), and runs
+//! `systemctl try-restart hsm-linux-probe`: the probe reads the copy systemd makes at its start. A
+//! key already there changes nothing; what is not a key, the agent's own key and a 21st key are
+//! refused. Nothing it prints holds the key. It needs root.
 //!
 //! `--prepare-view` and `--clear-view` are the `ExecStart=` and `ExecStop=` of
 //! `hsm-vector-view.service` and `hsm-linux-probe-logs-view.service`, which each unit requires: the
@@ -71,6 +82,7 @@ mod linux {
     use hsm_linux_probe_logs::metrics::SocketMetrics;
     use hsm_linux_probe_logs::platform::Platform;
     use hsm_linux_probe_logs::policy::{self, Allowed, Policy, ViewKind};
+    use hsm_linux_probe_logs::product_keys::{self, Added};
     use hsm_linux_probe_logs::service::Systemd;
     use hsm_linux_probe_logs::status::{write_atomic, Status, DEFAULT_PATH};
     use hsm_linux_probe_logs::view;
@@ -109,6 +121,7 @@ mod linux {
         clear_view: Option<ViewKind>,
         explain: bool,
         allow_folder: Option<String>,
+        add_product_key: bool,
     }
 
     fn parse_args() -> Result<Args, String> {
@@ -130,6 +143,7 @@ mod linux {
             clear_view: None,
             explain: false,
             allow_folder: None,
+            add_product_key: false,
         };
         let mut list = list.into_iter();
         while let Some(arg) = list.next() {
@@ -153,6 +167,7 @@ mod linux {
                 "--policy" => args.policy = value(&arg)?.into(),
                 "--write-unit-drop-ins" => args.write_unit_drop_ins = true,
                 "--allow-folder" => args.allow_folder = Some(value(&arg)?),
+                "--add-product-key" => args.add_product_key = true,
                 "--once" => args.once = true,
                 "--explain" => args.explain = true,
                 "--version" => {
@@ -169,6 +184,7 @@ mod linux {
             ("--prepare-view", args.prepare_view.is_some()),
             ("--clear-view", args.clear_view.is_some()),
             ("--allow-folder", args.allow_folder.is_some()),
+            ("--add-product-key", args.add_product_key),
         ];
         if args.explain {
             if let Some((other, _)) = others.iter().find(|(_, set)| *set) {
@@ -180,6 +196,11 @@ mod linux {
         if args.allow_folder.is_some() {
             if let Some((other, _)) = others[..3].iter().find(|(_, set)| *set) {
                 return Err(format!("--allow-folder cannot be combined with {other}"));
+            }
+        }
+        if args.add_product_key {
+            if let Some((other, _)) = others[..4].iter().find(|(_, set)| *set) {
+                return Err(format!("--add-product-key cannot be combined with {other}"));
             }
         }
         Ok(args)
@@ -393,6 +414,299 @@ mod linux {
         })
     }
 
+    /// Why a credential store with this owner and mode must not hold the keys (`None`: it may).
+    /// It must be `owner`'s (root's) and neither its group nor others may write it: whoever can
+    /// write the folder can replace the file in it. A root `0700` or `0750` store is fine.
+    fn store_problem(uid: u32, mode: u32, owner: u32) -> Option<String> {
+        if uid != owner {
+            return Some(format!(
+                "it belongs to uid {uid}, not to root: whoever owns it can replace the keys"
+            ));
+        }
+        if mode & 0o022 != 0 {
+            return Some(format!(
+                "its mode is {:o}: its group or others may write it, and so replace the keys \
+                 (make it root's 0700: chmod 0700)",
+                mode & 0o7777
+            ));
+        }
+        None
+    }
+
+    /// systemd's credential store, opened without following a link: made `0700` when there is
+    /// none, refused unless a folder `owner` owns that neither its group nor others may write
+    /// ([`store_problem`]). One that passes is left as it is. The file is then written relative to
+    /// this handle, so nothing put in the path's place after the check is written through.
+    fn open_store(store: &std::path::Path, owner: u32) -> std::io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(store) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let path = CString::new(store.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::other("the path holds a NUL"))?;
+        // SAFETY: a NUL-terminated path; the descriptor is owned below.
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(
+                if error.raw_os_error() == Some(libc::ELOOP)
+                    || error.raw_os_error() == Some(libc::ENOTDIR)
+                {
+                    std::io::Error::other("it is not a folder (a link or a file)")
+                } else {
+                    error
+                },
+            );
+        }
+        // SAFETY: a descriptor just opened, owned from here.
+        let dir = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let meta = std::fs::File::from(dir.try_clone()?).metadata()?;
+        match store_problem(meta.uid(), meta.mode(), owner) {
+            Some(problem) => Err(std::io::Error::other(problem)),
+            None => Ok(dir),
+        }
+    }
+
+    fn at_name(name: &str) -> std::io::Result<CString> {
+        if name.is_empty() || name.contains('/') {
+            return Err(std::io::Error::other("not a file name"));
+        }
+        CString::new(name).map_err(|_| std::io::Error::other("the name holds a NUL"))
+    }
+
+    /// The key from stdin: one line, at most 1 KiB, read without echo when stdin is a terminal.
+    fn read_key_from_stdin() -> std::io::Result<String> {
+        use std::io::{BufRead, Read};
+        // SAFETY: isatty has no preconditions.
+        let terminal = unsafe { libc::isatty(0) } == 1;
+        let mut saved: Option<libc::termios> = None;
+        if terminal {
+            eprint!("The access key of the other product (not shown): ");
+            // SAFETY: tcgetattr fills the zeroed termios it is given; tcsetattr reads it.
+            unsafe {
+                let mut mode: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(0, &mut mode) == 0 {
+                    saved = Some(mode);
+                    mode.c_lflag &= !libc::ECHO;
+                    libc::tcsetattr(0, libc::TCSANOW, &mode);
+                }
+            }
+        }
+        let mut line = String::new();
+        let read = std::io::stdin().lock().take(1024).read_line(&mut line);
+        if let Some(mode) = saved {
+            // SAFETY: the termios read above, put back.
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, &mode) };
+            eprintln!();
+        }
+        read.map(|_| line)
+    }
+
+    /// The keys file `name` in the store `store` replaced atomically: the caller's (root's), mode
+    /// 0400 from its creation. The store is checked and opened by [`open_store`] right before, and
+    /// the temporary file is made and renamed relative to that handle, never through a link. What
+    /// is in place must be a regular file.
+    fn write_keys_file(
+        store: &std::path::Path,
+        name: &str,
+        text: &str,
+        owner: u32,
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = open_store(store, owner)?;
+        let target = at_name(name)?;
+        let temp = at_name(&format!("{name}.add-product-key.tmp"))?;
+        // SAFETY: a zeroed stat that fstatat fills.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: an open directory, a NUL-terminated name, a stat to fill.
+        let found = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                target.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if found == 0 && stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(std::io::Error::other(
+                "it is not a regular file (a link or a folder)",
+            ));
+        }
+        if found != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+        // SAFETY: an open directory and a NUL-terminated name; a stale temp file goes.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), temp.as_ptr(), 0) };
+        // SAFETY: as above; the descriptor is owned below.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                temp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o400 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a descriptor just opened, owned from here.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let written = (|| {
+            // The umask may only narrow 0400; set it anyway, before the text.
+            file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            // SAFETY: the open directory both times, NUL-terminated names.
+            let renamed = unsafe {
+                libc::renameat(
+                    dir.as_raw_fd(),
+                    temp.as_ptr(),
+                    dir.as_raw_fd(),
+                    target.as_ptr(),
+                )
+            };
+            if renamed != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            std::fs::File::from(dir.try_clone()?).sync_all()
+        })();
+        if written.is_err() {
+            // SAFETY: as above.
+            unsafe { libc::unlinkat(dir.as_raw_fd(), temp.as_ptr(), 0) };
+        }
+        written
+    }
+
+    /// The keys file as text, `""` when there is none. What was read is overwritten on every way
+    /// out but the text handed back, which the caller wipes.
+    fn read_keys_file(keys_file: &std::path::Path) -> Result<String, String> {
+        match std::fs::read(keys_file) {
+            Ok(bytes) => String::from_utf8(bytes).map_err(|error| {
+                product_keys::wipe_bytes(&mut error.into_bytes());
+                format!(
+                    "{} is not UTF-8 text; nothing was changed",
+                    keys_file.display()
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(error) => Err(format!(
+                "cannot read {}: {error}; nothing was changed",
+                keys_file.display()
+            )),
+        }
+    }
+
+    /// The keys file with `key` added: what to write (None: the key is there already), and the
+    /// line. Every text that held a key is overwritten here but the new file's, which the caller
+    /// wipes.
+    fn keys_file_with(
+        keys_file: &std::path::Path,
+        key: &mut String,
+        own: &mut String,
+    ) -> Result<(Option<String>, usize), String> {
+        let existing = read_keys_file(keys_file);
+        let added = existing
+            .as_ref()
+            .map_err(String::clone)
+            .and_then(|existing| {
+                product_keys::add_key(existing, key, Some(own.trim()))
+                    .map_err(|error| format!("{}: {error}", keys_file.display()))
+            });
+        if let Ok(mut existing) = existing {
+            product_keys::wipe(&mut existing);
+        }
+        product_keys::wipe(key);
+        product_keys::wipe(own);
+        match added? {
+            Added::Present { line } => Ok((None, line)),
+            Added::Added { line, text } => Ok((Some(text), line)),
+        }
+    }
+
+    /// `--add-product-key`: the key from stdin added to the keys file in systemd's credential
+    /// store, the probe restarted to read it. Nothing it prints holds the key.
+    fn add_product_key(keys_file: &std::path::Path, own_key_file: &std::path::Path) -> ExitCode {
+        let fail = |message: String| {
+            eprintln!("hsm-linux-probe-logs: {message}");
+            ExitCode::FAILURE
+        };
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return fail(format!(
+                "--add-product-key changes {}: run it as root (sudo hsm-linux-probe-logs --add-product-key)",
+                keys_file.display()
+            ));
+        }
+        let mut key = match read_key_from_stdin() {
+            Ok(key) => key,
+            Err(error) => return fail(format!("cannot read the key from stdin: {error}")),
+        };
+        let mut own = std::fs::read_to_string(own_key_file).unwrap_or_default();
+        let (text, line) = match keys_file_with(keys_file, &mut key, &mut own) {
+            Ok(edit) => edit,
+            Err(error) => return fail(error),
+        };
+        let Some(mut text) = text else {
+            println!(
+                "the key is already on line {line} of {}; nothing to do",
+                keys_file.display()
+            );
+            return ExitCode::SUCCESS;
+        };
+        let store = keys_file.parent().unwrap_or(std::path::Path::new("/"));
+        let name = keys_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let written = write_keys_file(store, name, &text, 0);
+        product_keys::wipe(&mut text);
+        if let Err(error) = written {
+            return fail(format!(
+                "cannot write {}: {error}; nothing was changed",
+                keys_file.display()
+            ));
+        }
+        println!(
+            "added the key on line {line} of {} (root's, mode 0400)",
+            keys_file.display()
+        );
+        // The probe reads the copy systemd makes when it starts (LoadCredential=): a restart.
+        let shown = "systemctl try-restart hsm-linux-probe";
+        let restarted = match std::process::Command::new("systemctl")
+            .args(["try-restart", "hsm-linux-probe"])
+            .status()
+        {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("{shown} failed ({status})")),
+            Err(error) => Err(format!("cannot run {shown}: {error}")),
+        };
+        if let Err(error) = restarted {
+            return fail(format!(
+                "{error}: the key is in the file; restart the probe for it to read it"
+            ));
+        }
+        println!("ran {shown}");
+        println!(
+            "the probe checks the keys against the server now (with productLogs on): see \
+             Product logs/Other products"
+        );
+        ExitCode::SUCCESS
+    }
+
     /// `--prepare-view`: the binds of the policy's roots for one unit, before it starts. A root
     /// left out is reported and the unit starts without it; only a view folder that cannot be
     /// made fails (the unit then does not start).
@@ -452,6 +766,12 @@ mod linux {
         }
         if let Some(folder) = &args.allow_folder {
             return allow_folder(&args.policy, &args.unit_folder, folder);
+        }
+        if args.add_product_key {
+            return add_product_key(
+                std::path::Path::new(product_keys::LINUX_FILE),
+                std::path::Path::new(product_keys::LINUX_ACCESS_KEY),
+            );
         }
         if args.write_unit_drop_ins {
             return write_unit_drop_ins(&args.policy, &args.unit_folder);
@@ -666,6 +986,22 @@ mod linux {
                     "{error}"
                 );
             }
+            // --add-product-key takes no value (the key comes on stdin) and no other mode.
+            assert!(parse(&["--add-product-key"]).unwrap().add_product_key);
+            for other in [
+                &["--write-unit-drop-ins"][..],
+                &["--prepare-view", "read"],
+                &["--clear-view", "delete"],
+                &["--allow-folder", "/srv/logs"],
+            ] {
+                let error = parse(&[&["--add-product-key"][..], other].concat())
+                    .err()
+                    .unwrap_or_default();
+                assert!(
+                    error.contains("--add-product-key cannot be combined with"),
+                    "{error}"
+                );
+            }
             // The other modes alone parse as before.
             assert!(parse(&["--clear-view", "read"])
                 .unwrap()
@@ -678,8 +1014,164 @@ mod linux {
             );
         }
 
-        // --allow-folder replaces the policy keeping the file's mode and owner: a 0600 policy does not
-        // become world-readable; a new one is 0644; a link in its place is refused and left alone.
+        /// The keys file is replaced 0400 whatever mode the one before had, and never through a
+        /// link: a link in its place is refused and what it points at is left alone.
+        #[test]
+        fn the_keys_file_is_written_0400_and_never_through_a_link() {
+            use std::os::unix::fs::PermissionsExt;
+            // SAFETY: geteuid has no preconditions.
+            let me = unsafe { libc::geteuid() };
+            let dir = std::env::temp_dir().join(format!("hsm-logs-keys-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = dir.join("store");
+            let file = store.join("product-keys");
+            write_keys_file(&store, "product-keys", "a\n", me).unwrap();
+            assert_eq!(
+                std::fs::metadata(&store).unwrap().permissions().mode() & 0o077,
+                0,
+                "a store that is not there is made for nobody but its owner"
+            );
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_keys_file(&store, "product-keys", "a\nb\n", me).unwrap();
+            let meta = std::fs::metadata(&file).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o400);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\n");
+            std::os::unix::fs::symlink(&file, store.join("linked")).unwrap();
+            let error = write_keys_file(&store, "linked", "c\n", me).unwrap_err();
+            assert!(error.to_string().contains("not a regular file"), "{error}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\n");
+            assert!(!store.join("linked.add-product-key.tmp").exists());
+            assert!(write_keys_file(&store, "../escaped", "c\n", me).is_err());
+            assert!(!dir.join("escaped").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// The probe's unit loads the keys by their name in systemd's credential store, never by
+        /// a path: for that form a missing file is not fatal, so removing the file never stops
+        /// the probe from starting (a missing absolute path would).
+        #[test]
+        fn the_unit_loads_the_keys_by_store_name_so_a_missing_file_is_not_fatal() {
+            let unit = include_str!("../../packaging/hsm-linux-probe.service");
+            let wanted = format!(
+                "\nLoadCredential={}:{}\n",
+                product_keys::CREDENTIAL,
+                product_keys::LINUX_STORE_NAME
+            );
+            assert!(unit.contains(&wanted), "{wanted}");
+            let lines: Vec<&str> = unit
+                .lines()
+                .filter(|line| line.starts_with("LoadCredential=product-keys"))
+                .collect();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(!lines[0].contains(":/"), "no absolute path: {}", lines[0]);
+            assert_eq!(
+                std::path::Path::new(product_keys::LINUX_STORE)
+                    .join(product_keys::LINUX_STORE_NAME),
+                std::path::Path::new(product_keys::LINUX_FILE)
+            );
+        }
+
+        /// A store that is there is left as it is when root's and written by nobody else (`0700`,
+        /// `0750`); one owned by another user, or that its group or others may write, is refused
+        /// and nothing is written into it; a link in its place is refused.
+        #[test]
+        fn the_store_is_kept_only_when_roots_and_written_by_nobody_else() {
+            use std::os::unix::fs::PermissionsExt;
+            // SAFETY: geteuid has no preconditions.
+            let me = unsafe { libc::geteuid() };
+            let dir = std::env::temp_dir().join(format!("hsm-logs-store-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = dir.join("credstore");
+            let mode = |path: &std::path::Path| {
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+            };
+            open_store(&store, me).unwrap();
+            assert_eq!(mode(&store) & 0o077, 0, "made for nobody but root");
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o750)).unwrap();
+            open_store(&store, me).unwrap();
+            assert_eq!(mode(&store), 0o750, "a root 0750 store is left as it is");
+            for writable in [0o770, 0o757, 0o777] {
+                std::fs::set_permissions(&store, std::fs::Permissions::from_mode(writable))
+                    .unwrap();
+                let error = write_keys_file(&store, "keys", "a\n", me).unwrap_err();
+                assert!(error.to_string().contains("may write it"), "{error}");
+                assert!(!store.join("keys").exists());
+                assert_eq!(mode(&store), writable, "a refused store is not changed");
+            }
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // Not the owner asked for (root in the tool, this test's user here): refused.
+            let error = open_store(&store, me.wrapping_add(1)).unwrap_err();
+            assert!(error.to_string().contains("not to root"), "{error}");
+            if me == 0 {
+                // As root (the Docker run): a store really handed to another user is refused.
+                let path = CString::new(store.to_str().unwrap()).unwrap();
+                // SAFETY: a NUL-terminated path.
+                assert_eq!(unsafe { libc::chown(path.as_ptr(), 1000, 1000) }, 0);
+                let error = write_keys_file(&store, "keys", "a\n", 0).unwrap_err();
+                assert!(error.to_string().contains("uid 1000"), "{error}");
+                assert!(!store.join("keys").exists());
+            }
+            let link = dir.join("linked");
+            std::os::unix::fs::symlink(&store, &link).unwrap();
+            let error = open_store(&link, me).unwrap_err();
+            assert!(error.to_string().contains("not a folder"), "{error}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_store_problem_names_the_owner_or_the_mode_and_root_0700_or_0750_passes() {
+            assert_eq!(store_problem(0, 0o40700, 0), None);
+            assert_eq!(store_problem(0, 0o40750, 0), None);
+            assert!(store_problem(1000, 0o40700, 0)
+                .unwrap()
+                .contains("uid 1000"));
+            assert!(store_problem(0, 0o40770, 0).unwrap().contains("770"));
+            assert!(store_problem(0, 0o40702, 0)
+                .unwrap()
+                .contains("may write it"));
+        }
+
+        /// Every text that held a key is overwritten, whatever the outcome; no message holds one.
+        #[test]
+        fn the_keys_read_and_given_are_wiped_on_every_way_out() {
+            const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+            const B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+            const OWN: &str = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+            let dir = std::env::temp_dir().join(format!("hsm-logs-wipe-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("keys");
+
+            let run = |key: &str| {
+                let (mut key, mut own) = (key.to_string(), OWN.to_string());
+                let outcome = keys_file_with(&file, &mut key, &mut own);
+                assert!(
+                    key.is_empty() && own.is_empty(),
+                    "the key and the own key are wiped"
+                );
+                outcome
+            };
+
+            // No file: added on line 1.
+            let (text, line) = run(B).unwrap();
+            assert_eq!((text.as_deref(), line), (Some(&*format!("{B}\n")), 1));
+            std::fs::write(&file, format!("{A}\n")).unwrap();
+            assert_eq!(run(A).unwrap(), (None, 1), "there already");
+            for refused in [OWN, "not a key"] {
+                let error = run(refused).unwrap_err();
+                assert!(
+                    !error.contains(&A[..8]) && !error.contains(&OWN[..8]),
+                    "{error}"
+                );
+            }
+            std::fs::write(&file, b"\xff\xfe not text").unwrap();
+            let error = run(B).unwrap_err();
+            assert!(error.contains("not UTF-8"), "{error}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         #[test]
         fn the_replaced_policy_keeps_its_mode_and_owner() {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};

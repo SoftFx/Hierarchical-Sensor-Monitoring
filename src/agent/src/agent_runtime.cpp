@@ -378,7 +378,7 @@ namespace hsm::agent
 
 #ifdef _WIN32
             product_logs = logs::MakeAgentProductLogs(config_.product_logs_enabled, collector.handle(),
-                                                      std::filesystem::path(CurrentExePath()), log_);
+                                                      std::filesystem::path(CurrentExePath()), log_, &opts);
             // Its thread fetches and posts through the collector: stopped before the collector goes,
             // on every way out of this scope.
             struct StopProductLogs

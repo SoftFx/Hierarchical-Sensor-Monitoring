@@ -10,12 +10,25 @@ using HSMServer.Core.Tests.Infrastructure;
 using HSMServer.Core.Tests.MonitoringCoreTests;
 using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
 using HSMServer.Core.Tests.SensorApi;
+using HSMServer.Authentication;
+using HSMServer.Controllers;
+using HSMServer.Core.Cache;
+using HSMServer.Middleware;
+using HSMServer.Middleware.Telemetry;
 using HSMServer.SensorApi;
+using HSMServer.ServerConfiguration;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Moq;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Threading.Tasks;
 using Xunit;
 
@@ -198,6 +211,145 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             Assert.Equal(HostConfigurationAnswerStatus.Unauthorized, answer.Status);
             Assert.Null(answer.Configuration);
+        }
+
+        // === The check of a key for another product (#2118 part 6a) ===
+
+        [Fact]
+        public async Task AKeyCheck_NamesTheProduct_AndWhetherTheKeyMaySendLogs()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var logKey = AddKey(a, LogKey);
+            var plainKey = AddKey(a, AccessKeyModel.FullPermissions);
+
+            var withLogs = hosts.CheckKey(logKey.Id.ToString());
+            var without = hosts.CheckKey(plainKey.Id.ToString());
+
+            Assert.Equal((ProductKeyCheckStatus.Ok, a.DisplayName, true), (withLogs.Status, withLogs.Product, withLogs.CanSendLogs));
+            Assert.Equal((ProductKeyCheckStatus.Ok, a.DisplayName, false), (without.Status, without.Product, without.CanSendLogs));
+            // A check is not a delivery.
+            Assert.Empty(hosts.GetStates(a.Id).Deliveries);
+        }
+
+        [Fact]
+        public async Task AKeyCheck_OfABlockedOrExpiredKey_IsForbidden_AndNamesNoProduct()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var blocked = AddKey(a, LogKey, KeyState.Blocked);
+            var expired = AddKey(a, LogKey, expiration: DateTime.UtcNow.AddDays(-1));
+
+            foreach (var key in new[] { blocked, expired })
+            {
+                var check = hosts.CheckKey(key.Id.ToString());
+
+                Assert.Equal(ProductKeyCheckStatus.Forbidden, check.Status);
+                Assert.Null(check.Product);
+                Assert.False(string.IsNullOrEmpty(check.Message));
+                Assert.DoesNotContain(key.Id.ToString(), check.Message, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        // Through the server's own pipeline: the telemetry middleware (which registers every request with a Key header as
+        // that key's use, and answers 406 to a key it cannot resolve) runs before the action. The check is exempt: the
+        // action answers every key, and nothing records the check as the key's use.
+        [Fact]
+        public async Task AKeyCheck_ThroughThePipeline_IsAnsweredByTheAction_AndRecordsNoUse()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var valid = AddKey(a, LogKey);
+            var blocked = AddKey(a, LogKey, KeyState.Blocked);
+            var telemetry = new Mock<ISensorApiTelemetry>();
+
+            using var host = await StartKeyCheckHostAsync(hosts, telemetry.Object);
+            using var client = host.GetTestClient();
+
+            async Task<(HttpStatusCode Status, string Body)> Check(string key)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, "/api/agent/key");
+                request.Headers.TryAddWithoutValidation("Key", key);
+                using var response = await client.SendAsync(request);
+
+                return (response.StatusCode, await response.Content.ReadAsStringAsync());
+            }
+
+            Assert.Equal(HttpStatusCode.Unauthorized, (await Check(Guid.NewGuid().ToString())).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await Check("not-a-key")).Status);
+
+            var refused = await Check(blocked.Id.ToString());
+            Assert.Equal(HttpStatusCode.Forbidden, refused.Status);
+            Assert.DoesNotContain(a.DisplayName, refused.Body);
+
+            var lastUse = (valid.LastUseTime, valid.LastIP);
+            var answer = await Check(valid.Id.ToString());
+            Assert.Equal(HttpStatusCode.OK, answer.Status);
+            using (var json = System.Text.Json.JsonDocument.Parse(answer.Body))
+            {
+                Assert.Equal(a.DisplayName, json.RootElement.GetProperty("product").GetString());
+                Assert.True(json.RootElement.GetProperty("canSendLogs").GetBoolean());
+            }
+
+            Assert.True(_valuesCache.TryGetKey(valid.Id, out var stored, out _));
+            Assert.Equal(lastUse, (stored.LastUseTime, stored.LastIP));
+            telemetry.Verify(t => t.AddRequest(It.IsAny<PublicApiRequestInfo>(), It.IsAny<long?>()), Times.Never);
+            telemetry.Verify(t => t.AddResponse(It.IsAny<PublicApiRequestInfo>(), It.IsAny<long?>()), Times.Never);
+            Assert.Empty(hosts.GetStates(a.Id).Deliveries);
+        }
+
+        // The pipeline pieces the check passes through in the app: routing, the telemetry middleware, authorization
+        // (the controller requires it, the action allows anonymous), the agent controller.
+        private async Task<IHost> StartKeyCheckHostAsync(HostLogConfigurationService hosts, ISensorApiTelemetry telemetry)
+        {
+            var config = new Mock<IServerConfig>();
+            var host = Host.CreateDefaultBuilder()
+                .UseEnvironment(Environments.Development)
+                .ConfigureWebHost(web =>
+                {
+                    web.UseTestServer();
+                    web.ConfigureServices(services =>
+                    {
+                        services.AddRouting();
+                        services.AddControllers().AddApplicationPart(typeof(AgentController).Assembly);
+                        services.AddAuthentication();
+                        services.AddAuthorization();
+
+                        services.AddSingleton<ITreeValuesCache>(_valuesCache);
+                        services.AddSingleton(telemetry);
+                        services.AddSingleton(hosts);
+                        services.AddSingleton(new Mock<IUserManager>().Object);
+                        services.AddSingleton(config.Object);
+                    });
+                    web.Configure(app =>
+                    {
+                        app.UseRouting();
+                        app.UseAuthentication();
+                        app.UseAuthorization();
+                        app.UseMiddleware<TelemetryMiddleware>();
+                        app.UseEndpoints(endpoints => endpoints.MapControllers());
+                    });
+                })
+                .Build();
+
+            _disposables.Add(host);
+            await host.StartAsync();
+
+            return host;
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("not-a-key")]
+        [InlineData("6f0f8c34-3f5e-4bcb-9a52-6d1d00002038")]
+        public void AKeyCheck_OfAnUnknownKey_IsUnauthorized(string header)
+        {
+            var (_, hosts) = CreateServices();
+
+            var check = hosts.CheckKey(header);
+
+            Assert.Equal(ProductKeyCheckStatus.Unauthorized, check.Status);
+            Assert.Null(check.Product);
         }
 
         [Fact]
@@ -843,9 +995,9 @@ namespace HSMServer.Core.Tests.ProductLogs
             return _valuesCache.GetProduct(product.Id);
         }
 
-        private AccessKeyModel AddKey(ProductModel product, KeyPermissions permissions, KeyState state = KeyState.Active)
+        private AccessKeyModel AddKey(ProductModel product, KeyPermissions permissions, KeyState state = KeyState.Active, DateTime? expiration = null)
         {
-            var key = new AccessKeyModel(Guid.NewGuid(), product.Id) { ExpirationTime = DateTime.MaxValue }
+            var key = new AccessKeyModel(Guid.NewGuid(), product.Id) { ExpirationTime = expiration ?? DateTime.MaxValue }
                 .Update(new AccessKeyUpdate(Guid.Empty, state) { Permissions = permissions, DisplayName = Unique("key") });
 
             Assert.NotNull(_valuesCache.AddAccessKey(key));

@@ -11,6 +11,7 @@
 //   - disabled: nothing is made; an error of the library is reported, never thrown.
 
 #include "agent/allow_logs_folder.hpp"
+#include "agent/product_keys.hpp"
 #include "agent/product_logs.hpp"
 
 #include "http_capture_server.hpp"
@@ -475,6 +476,8 @@ namespace
         bool prepare_ok = true;
         std::uint64_t now = 0;
         std::vector<std::vector<logs::Reading>> posts;
+        /// What the keys of other products hand the worker on its next step (#2118 part 6a).
+        std::optional<logs::Reading> other_products;
         std::unique_ptr<logs::ProductLogsWorker> worker;
 
         explicit WorkerWorld(const std::string& name, std::string layout = {})
@@ -501,7 +504,12 @@ namespace
             deps.log = logged.Fn();
             deps.now_ms = [this] { return now; };
             deps.wall_ms = [this] { return static_cast<std::int64_t>(1700000000000 + now); };
-            worker = std::make_unique<logs::ProductLogsWorker>(std::move(deps));
+            deps.other_products = [this](std::uint64_t) {
+                auto reading = std::move(other_products);
+                other_products.reset();
+                return reading;
+            };
+            worker =std::make_unique<logs::ProductLogsWorker>(std::move(deps));
         }
         void At(std::uint64_t ms)
         {
@@ -582,8 +590,9 @@ namespace
         const std::vector<std::string> expected = { "Product logs/Vector running", "Product logs/Undelivered bytes",
                                                     "Product logs/Oldest undelivered", "Product logs/Errors",
                                                     "Product logs/Discarded events", "Product logs/Undelivered files deleted",
-                                                    "Product logs/Not read", "Product logs/Configuration" };
-        Check(paths == expected, "the eight sensors, in order");
+                                                    "Product logs/Not read", "Product logs/Configuration",
+                                                    "Product logs/Other products" };
+        Check(paths == expected, "the nine sensors, in order");
         bool is_source = false;
         Check(table.SpecFor("Product logs/Sources/app", is_source) == &table.source && is_source, "a source's path");
         Check(table.SpecFor("Product logs/Sources/a/b", is_source) == nullptr, "not a nested one");
@@ -975,6 +984,176 @@ namespace
         fs::remove_all(base, ec);
     }
 
+    // --- The keys of other products (#2118 part 6a) ---------------------------------------------------------
+
+    constexpr const char* kKeyA = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    constexpr const char* kKeyB = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+    constexpr const char* kOwnKey = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+
+    // No message names a key, nor its first 8 characters.
+    void CheckNoKey(const std::string& text, const std::string& what)
+    {
+        for (const char* key : { kKeyA, kKeyB, kOwnKey })
+            Check(text.find(std::string(key).substr(0, 8)) == std::string::npos, what + " names no key: ", text);
+    }
+
+    void ProductKeysAreParsedReportedAndAddedWithoutAKey()
+    {
+        const std::string file = std::string("# keys\n") + kKeyA + "\nnot a key\n" + kOwnKey + "\n" + kKeyB + "\n";
+        std::vector<logs::KeyLine> keys;
+        std::string error;
+        Check(logs::ParseProductKeys(file, kOwnKey, keys, error), "parsed: ", error);
+        CheckEq(keys.size(), std::size_t{ 2 }, "two keys to check");
+        if (keys.size() == 2)
+        {
+            CheckEq(keys[0].line, 2, "the first on line 2");
+            CheckEq(keys[1].line, 5, "the second on line 5");
+        }
+
+        const auto report = logs::ReportProductKeys(
+            "C:\\ProgramData\\HSM Agent\\product-keys.txt", file, kOwnKey, "",
+            { { 2, Http(200, "{\"product\":\"Billing\",\"canSendLogs\":true}") },
+              { 5, Http(403, std::string("\"AccessKey ") + kKeyB + " is blocked.\"") } },
+            error);
+        Check(report.has_value(), "reported: ", error);
+        if (report)
+        {
+            Check(report->value.rfind("serves also: Billing; ", 0) == 0, "the product it serves: ", report->value);
+            Check(report->value.find("line 3: not an access key") != std::string::npos, "the line that is no key: ", report->value);
+            Check(report->value.find("line 4: this agent's own access key") != std::string::npos, "its own key: ", report->value);
+            Check(report->value.find("line 5: the server refuses this key: AccessKey <key> is blocked.") != std::string::npos,
+                  "the refused key, redacted: ", report->value);
+            Check(report->error, "an Error status");
+            CheckNoKey(report->value, "the report");
+        }
+        {
+            logs::Answer none;
+            none.error = std::string("cannot connect, key ") + kKeyA;
+            const auto r = logs::ReportProductKeys("f", std::string(kKeyA) + "\n", "", "", { { 1, none } }, error);
+            Check(r && r->retry_soon && r->value.find("not checked") != std::string::npos, "no answer is tried again soon");
+            if (r)
+                CheckNoKey(r->value, "no answer");
+        }
+
+        logs::AddedKey added;
+        Check(logs::AddProductKey(file, "7C9E6679-7425-40DE-944B-E07FC1F90AE7", kOwnKey, added, error) && !added.added &&
+                  added.line == 5,
+              "a key in the file, in another case, is there already: ", error);
+        Check(!logs::AddProductKey(file, kOwnKey, kOwnKey, added, error) && error.find("own access key") != std::string::npos,
+              "the agent's own key is refused");
+        CheckNoKey(error, "the refusal");
+        Check(!logs::AddProductKey(file, std::string(kKeyA) + "x", kOwnKey, added, error), "not a key is refused");
+        CheckNoKey(error, "the refusal of a malformed key");
+    }
+
+    // The real check: a collector of its own with the other product's key, never started, one GET.
+    void ProductKeyCheckThroughACollectorAgainstAFakeServer()
+    {
+        hsm::test::HttpCaptureServer server(200, {}, {}, "{\"product\":\"Billing\",\"canSendLogs\":false}");
+        hc::CollectorOptions options;
+        options.access_key = kOwnKey;
+        options.server_address = "http://127.0.0.1";
+        options.port = server.Port();
+        options.allow_plaintext_transport = true;
+        options.extra_request_headers.push_back({ "X-Agent-Version", "0.9.12" });
+        const logs::KeyGetFn get = logs::MakeCollectorKeyCheck(options, {});
+        const logs::Answer answer = get(kKeyA);
+        Check(answer.ok && answer.status == 200 && answer.body.find("Billing") != std::string::npos, "the answer: ", answer.error);
+        const auto& request = server.Request();
+        CheckEq(request.method + " " + request.path, std::string("GET /api/agent/key"), "the key check");
+        const std::string headers = "\r\n" + request.headers + "\r\n";
+        Check(headers.find(std::string("\r\nKey: ") + kKeyA + "\r\n") != std::string::npos, "the other product's key travels");
+        Check(headers.find(kOwnKey) == std::string::npos, "the agent's own key does not");
+        Check(headers.find("X-Agent-Version") == std::string::npos, "nor the agent's headers");
+    }
+
+    // The worker's part: when it looks, when it checks, what it posts.
+    void ProductKeysAreCheckedAtStartHourlyAndOnChange()
+    {
+        const fs::path dir = Scratch("product-keys");
+        const fs::path file = dir / "product-keys.txt";
+        std::vector<std::string> asked;
+        Logged logged;
+        logs::ProductKeys keys(file, kOwnKey, [&asked](const std::string& key) {
+            asked.push_back(key);
+            return key == kKeyA ? Http(200, "{\"product\":\"Billing\",\"canSendLogs\":true}") : Http(401, "");
+        }, logged.Fn());
+
+        Check(!keys.Step(0), "no file: no value");
+        WriteFile(file, std::string(kKeyA) + "\n");
+        Check(!keys.Step(30000), "the file is looked at once a minute");
+        Check(!keys.Step(60000), "a key is checked in a step of its own");
+        const auto first = keys.Step(61000);
+        Check(first && first->path == logs::kOtherProductsPath && first->string_value == "serves also: Billing" && !first->error,
+              "serves also: Billing");
+        CheckEq(asked.size(), std::size_t{ 1 }, "one check");
+        Check(!keys.Step(121000), "nothing changed: no check");
+        CheckEq(asked.size(), std::size_t{ 1 }, "still one");
+
+        WriteFile(file, std::string(kKeyA) + "\n" + kKeyB + "\n");
+        keys.Step(181000);
+        keys.Step(182000);
+        const auto changed = keys.Step(183000);
+        Check(changed && changed->string_value == std::string("serves also: Billing; a key in ") + file.u8string() +
+                             " line 2: the server does not know this key" && changed->error,
+              "the change is checked: ", changed ? changed->string_value : std::string("no value"));
+        CheckEq(asked.size(), std::size_t{ 3 }, "both keys checked");
+
+        // An hour later the keys are checked again.
+        keys.Step(183000 + logs::kProductKeysCheckMs);
+        keys.Step(184000 + logs::kProductKeysCheckMs);
+        Check(keys.Step(185000 + logs::kProductKeysCheckMs).has_value(), "checked again after an hour");
+        CheckEq(asked.size(), std::size_t{ 5 }, "both again");
+
+        fs::remove(file);
+        const auto gone = keys.Step(185000 + 2 * logs::kProductKeysCheckMs);
+        Check(gone && gone->string_value == "serves no other product" && !gone->error, "the file gone says so");
+        for (const auto& line : logged.lines)
+            CheckNoKey(line.second, "the log");
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+
+    void AddProductKeyWritesTheFileThroughATemporaryOne()
+    {
+        const fs::path dir = Scratch("add-product-key");
+        const fs::path file = dir / "product-keys.txt";
+        std::vector<std::string> out;
+        std::string error;
+        Check(logs::AddProductKeyToFile(file, kKeyA, kOwnKey, out, error), "added to no file: ", error);
+        CheckEq(ReadFile(file), std::string(kKeyA) + "\n", "the file holds the key");
+        Check(logs::AddProductKeyToFile(file, kKeyB, kOwnKey, out, error), "a second: ", error);
+        CheckEq(ReadFile(file), std::string(kKeyA) + "\n" + kKeyB + "\n", "on a line of its own");
+        Check(logs::AddProductKeyToFile(file, kKeyA, kOwnKey, out, error) && out.back().find("already on line 1") != std::string::npos,
+              "a key there already changes nothing");
+        Check(!fs::exists(fs::path(file).concat(L".add-product-key.tmp")), "no temp file left");
+        Check(!logs::AddProductKeyToFile(file, kOwnKey, kOwnKey, out, error), "the agent's own key is refused");
+        CheckEq(ReadFile(file), std::string(kKeyA) + "\n" + kKeyB + "\n", "and nothing changed");
+        Check(!logs::AddProductKeyToFile(dir, kKeyA, kOwnKey, out, error) && error.find("not a plain file") != std::string::npos,
+              "a folder is refused: ", error);
+        for (const auto& line : out)
+            CheckNoKey(line, "the output");
+        CheckNoKey(error, "the error");
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+
+    void WorkerPostsOtherProducts()
+    {
+        WorkerWorld world("other-products");
+        logs::Reading reading;
+        reading.path = logs::kOtherProductsPath;
+        reading.type = logs::Reading::Type::String;
+        reading.string_value = "serves also: Billing";
+        world.other_products = reading;
+        world.At(0);
+        bool posted = false;
+        for (const auto& post : world.posts)
+            if (const auto* r = world.Find(post, "Other products"))
+                posted = r->string_value == "serves also: Billing";
+        Check(posted, "the worker posts Other products");
+    }
+
     using TestFn = void (*)();
     const std::map<std::string, TestFn>& Tests()
     {
@@ -997,6 +1176,11 @@ namespace
             { "product_logs_disabled_runs_nothing", DisabledRunsNothing },
             { "product_logs_library_error_is_reported_not_thrown", LibraryErrorIsReportedNotThrown },
             { "product_logs_allow_folder_edits_the_policy_and_grants_vector", AllowLogsFolderEditsThePolicyAndGrantsVector },
+            { "product_keys_are_parsed_reported_and_added_without_a_key", ProductKeysAreParsedReportedAndAddedWithoutAKey },
+            { "product_keys_check_through_a_collector_against_a_fake_server", ProductKeyCheckThroughACollectorAgainstAFakeServer },
+            { "product_keys_are_checked_at_start_hourly_and_on_change", ProductKeysAreCheckedAtStartHourlyAndOnChange },
+            { "product_keys_add_writes_the_file_through_a_temporary_one", AddProductKeyWritesTheFileThroughATemporaryOne },
+            { "product_keys_worker_posts_other_products", WorkerPostsOtherProducts },
         };
         return tests;
     }

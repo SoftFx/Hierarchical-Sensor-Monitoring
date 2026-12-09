@@ -33,7 +33,7 @@ if(CMAKE_HOST_WIN32 AND NOT DEFINED VCPKG_TARGET_TRIPLET)
     set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "vcpkg triplet for the self-contained agent build")
 endif()
 
-project(HsmAgent VERSION 0.9.11 LANGUAGES CXX)
+project(HsmAgent VERSION 0.9.12 LANGUAGES CXX)
 
 if(MSVC)
     # Static CRT (/MT) to match the static triplet — the exe must run on a clean machine with no VC++
@@ -138,6 +138,7 @@ if(WIN32)
     add_library(hsm_agent_logs STATIC
         src/logs/product_logs.cpp
         src/logs/product_logs_collector.cpp
+        src/logs/product_keys.cpp
         src/logs/allow_logs_folder.cpp)
     target_include_directories(hsm_agent_logs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_features(hsm_agent_logs PUBLIC cxx_std_17)
@@ -351,7 +352,12 @@ if(HSM_AGENT_BUILD_TESTS)
                 product_logs_worker_prepares_only_while_vector_is_stopped
                 product_logs_disabled_runs_nothing
                 product_logs_library_error_is_reported_not_thrown
-                product_logs_allow_folder_edits_the_policy_and_grants_vector)
+                product_logs_allow_folder_edits_the_policy_and_grants_vector
+                product_keys_are_parsed_reported_and_added_without_a_key
+                product_keys_check_through_a_collector_against_a_fake_server
+                product_keys_are_checked_at_start_hourly_and_on_change
+                product_keys_add_writes_the_file_through_a_temporary_one
+                product_keys_worker_posts_other_products)
             add_test(NAME ${name} COMMAND hsm_agent_logs_tests ${name})
             set_tests_properties(${name} PROPERTIES TIMEOUT 120)
         endforeach()

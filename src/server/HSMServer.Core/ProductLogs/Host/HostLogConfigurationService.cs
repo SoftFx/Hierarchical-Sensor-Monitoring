@@ -37,6 +37,24 @@ namespace HSMServer.Core.ProductLogs.Host
     public sealed record HostConfigurationAnswer(HostConfigurationAnswerStatus Status, HostConfiguration Configuration, string Message, bool KnownSources = false);
 
 
+    public enum ProductKeyCheckStatus : byte
+    {
+        Ok = 0,
+
+        // No valid product access key: not a key, unknown, the master key, or its product is gone.
+        Unauthorized = 1,
+
+        // A known key that is blocked or expired.
+        Forbidden = 2,
+    }
+
+    /// <summary>
+    /// The check of a key an agent was given for another product on its host (#2118 part 6a): the product it belongs to
+    /// and whether it may receive the log configuration. <see cref="Product"/> only for <see cref="ProductKeyCheckStatus.Ok"/>.
+    /// </summary>
+    public sealed record ProductKeyCheck(ProductKeyCheckStatus Status, string Product, bool CanSendLogs, string Message);
+
+
     /// <summary>
     /// The last time a key fetched the host configuration of a platform (the version sent). One key may serve a Linux and
     /// a Windows agent, so a delivery is kept per key and platform. In memory: gone after a restart.
@@ -317,6 +335,33 @@ namespace HSMServer.Core.ProductLogs.Host
                 default:
                     return new(HostConfigurationAnswerStatus.NotFound, null, composition.Reason);
             }
+        }
+
+        /// <summary>
+        /// What a key an agent holds for another product is (#2118 part 6a): its product and whether it has canSendLogs.
+        /// Records nothing (no delivery, no last use): the agent checks its keys at start and every hour. A key that is
+        /// not one, unknown, the master key or of a product that is gone is Unauthorized; a blocked or expired one is
+        /// Forbidden with why, and names no product.
+        /// </summary>
+        public ProductKeyCheck CheckKey(string keyHeader)
+        {
+            const string keyRequired = "A valid product access key is required in the 'Key' header.";
+
+            if (!Guid.TryParse(keyHeader, out var keyId))
+                return new(ProductKeyCheckStatus.Unauthorized, null, false, keyRequired);
+
+            _cache.TryGetKey(keyId, out var key, out _);
+
+            if (key is null or InvalidAccessKey || key.IsMaster)
+                return new(ProductKeyCheckStatus.Unauthorized, null, false, keyRequired);
+
+            if (!key.IsValidState(out var message))
+                return new(ProductKeyCheckStatus.Forbidden, null, false, message);
+
+            if (!_cache.TryGetRootProduct(key.ProductId, out var product, out _))
+                return new(ProductKeyCheckStatus.Unauthorized, null, false, keyRequired);
+
+            return new(ProductKeyCheckStatus.Ok, product.DisplayName, key.Permissions.HasFlag(KeyPermissions.CanSendLogs), null);
         }
 
         /// <summary>The product's configuration for each platform, the versions its keys fetched, and what its hosts report.</summary>

@@ -1100,6 +1100,29 @@ defence is its input.
   and the agent's own folders (`/etc/hsm-linux-probe`, `/var/lib/hsm-linux-probe`,
   `/var/lib/hsm-vector` and the folders above them). It needs root and says so without it. A product
   page's row "Not allowed on this host" names this command with the row's folder.
+
+- **Keys of other products** (#2118 part 6a, 0.18.12): the host's administrator lists the access keys
+  of other products this agent may serve (the server can never add one). `sudo hsm-linux-probe-logs
+  --add-product-key` reads one key from stdin (without echo on a terminal; never from the command line,
+  which every process sees and shells keep), adds it on a line of its own to
+  `/etc/credstore/hsm-linux-probe.product-keys` (root, 0400, replaced through a temporary file;
+  never written through a link; `/etc/credstore`, systemd's credential store, is made root's 0700
+  when there is none; one that is there is used as it is only when it is a root-owned folder its
+  group and others may not write, such as 0700 or 0750, and otherwise refused with nothing written),
+  and runs `systemctl try-restart hsm-linux-probe`. Loading a credential by its store name needs
+  systemd 251 or newer (every system the package installs on has it). The probe's unit hands the
+  file to the unprivileged probe as the credential `product-keys`
+  (`LoadCredential=product-keys:hsm-linux-probe.product-keys`, the access key's way), by its name in
+  the store rather than by a path: a missing file is then not fatal, so a host without keys, or whose
+  file was removed, starts the probe as before. systemd copies the file when the probe starts: **a
+  change is seen after a restart of the probe**, which the command makes; after an edit by hand
+  (removing a key: delete its line, as root), run `sudo systemctl restart hsm-linux-probe`.
+  A key already there changes nothing; the probe's own key and anything that is not a key are
+  refused. While product logs are on, the probe checks each key (`GET /api/agent/key` with that key)
+  at start, hourly and 5 minutes after a check that got no answer, and posts `Product logs/Other
+  products`: `serves also: A, B`, then each problem by line number. A copy of the file readable beyond
+  its owner is refused. No key is logged, printed or posted. Nothing is read for those products yet
+  (parts 6b, 6c).
 - **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
   a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in
   [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md)), and the log

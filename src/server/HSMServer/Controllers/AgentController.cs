@@ -281,6 +281,28 @@ namespace HSMServer.Controllers
         }
 
 
+        /// <summary>
+        /// The check of a key an agent's host gave it for another product (#2118 part 6a): 200 with
+        /// <c>{"product": "&lt;name&gt;", "canSendLogs": true|false}</c>; 401 when the Key header holds no valid
+        /// product key; 403 with why for a blocked or expired one. Key-header authentication as <see cref="GetExe"/>.
+        /// Records nothing; never cached.
+        /// </summary>
+        [HttpGet("key")]
+        [AllowAnonymous]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public IActionResult CheckKey([FromServices] HostLogConfigurationService logs)
+        {
+            var check = logs.CheckKey(Request.Headers["Key"].ToString());
+
+            return check.Status switch
+            {
+                ProductKeyCheckStatus.Ok => Ok(new { product = check.Product, canSendLogs = check.CanSendLogs }),
+                ProductKeyCheckStatus.Forbidden => StatusCode(StatusCodes.Status403Forbidden, check.Message),
+                _ => Unauthorized(check.Message),
+            };
+        }
+
+
         private static string Sanitize(string name)
         {
             if (string.IsNullOrWhiteSpace(name))

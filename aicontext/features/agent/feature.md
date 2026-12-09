@@ -1074,6 +1074,22 @@ agent's 0.18.10: `linux-probe/feature.md` → the reload confirmation. No C++ ch
 
 0.9.11 (#2118 part 5b): the bundled native collector is 0.19.0, which adds `hsm_collector_report_log_folder_with_kinds`. The agent does not call it; nothing else in the agent changes.
 
+0.9.12 (#2118 part 6a, "one agent, many products"): the keys of other products this agent may serve.
+`%ProgramData%\HSM Agent\product-keys.txt` (beside `config.json`, so under the same SYSTEM and
+Administrators only DACL as the agent's own key) lists them, one per line. While product logs are on,
+the worker checks each against the server (`GET /api/agent/key`, through a collector made for the check
+with the agent's address, port and TLS settings and that key, never started; at most one key per worker
+step) at start, hourly, 5 minutes after a check that got no answer and when the file changes (looked at
+once a minute), and posts `Product logs/Other products` (`serves also: A, B`, then `; a key in <file>
+line N: <problem>`; Error when there is a problem). Parsing, judgement and text are the shared Rust code's
+(`hsm_logs_product_keys_parse` / `_report` / `_add`, the Linux agent's 0.18.12 too); `hsm_logs_free`
+now overwrites a string before freeing it. `hsm-agent --add-product-key` (elevated) reads the key from
+stdin, without echo on a console, applies the folder's DACL (refusing when it cannot), and replaces the
+file through a temporary one in the same folder; a key already there changes nothing, the agent's own
+key and anything that is not a key are refused. No key is ever logged, printed or posted
+(`include/agent/product_keys.hpp`; the rules: `aicontext/features/server/product-logs/feature.md` →
+*The keys of other products on the host*).
+
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 
 The agent's lanes (`agent-windows-build.yml` per PR, `agent-release.yml` before a release) run on

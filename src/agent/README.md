@@ -78,6 +78,9 @@ hsm-agent --allow-logs-folder <folder>
                                   %ProgramData%\HSM\logs-policy.json and grants NT SERVICE\HsmVector
                                   read of it (and pass-through, not listing, of the
                                   folders above it); idempotent
+hsm-agent --add-product-key       add the access key of another product this agent may serve to
+                                  %ProgramData%\HSM Agent\product-keys.txt (#2118 part 6a;
+                                  Administrator); the key is read from stdin, never argv
 hsm-agent --check-update          print the installed version and the server's (Administrator)
 hsm-agent --update                install the version the server offers when it is newer
                                   (--allow-downgrade: also an older one; --allow-untrusted: a
