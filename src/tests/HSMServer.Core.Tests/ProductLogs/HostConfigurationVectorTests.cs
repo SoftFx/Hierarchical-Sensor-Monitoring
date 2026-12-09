@@ -279,6 +279,58 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // Declared kinds (#2118, part 5c) compose as a type's kinds do: a configuration with the kinds a module declared (a
+        // start pattern and the module's own VRL, on a host's row and on a row for every host, one named as a type's kind)
+        // validates in Vector, and a line of a declared kind carries its module and kind and what its VRL sets.
+        [VectorFact]
+        public void DeclaredKinds_ValidateInVector_AndTheirLinesCarryModuleKindAndWhatTheirVrlSets()
+        {
+            LogModuleFolder Reported(string module, string folder, string host) => new() { Module = module, Folder = folder, Origin = LogSourceOrigin.Collector, Host = host };
+
+            var product = ModuleFolderPathTests.ProductWith() with
+            {
+                ModuleFolders =
+                [
+                    ModuleFolderPathTests.Declaring(Reported("Api", "/var/log/api", "host-a"), ModuleFolderPathTests.CountersKind, ModuleFolderPathTests.EventKind,
+                        new LogDeclaredKind { Name = "info", Mask = "declared *.log", Vrl = ".from_declaration = true" }),
+                    ModuleFolderPathTests.Declaring(Reported("Worker", "/srv/worker", null), ModuleFolderPathTests.EventKind),
+                ],
+            };
+            var composition = HostConfigurationComposerTests.Compose(ModuleFolderPathTests.InputWith(ModuleFolderPathTests.TypeWithTree(), product));
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+            Assert.Contains(composition.Sources, s => s.SourceId == "module:Worker/event" && s.Included);
+
+            var entry = composition.Sources.Single(s => s.SourceId == "module:Api@host-a/counters");
+            var rendered = Render(HostConfigurationComposerTests.FileSpec(composition, entry.FileName));
+            Assert.Equal("halt_before", (string)rendered["sources"]![entry.ComponentId]!["multiline"]!["mode"]);
+
+            Validate(composition.Configuration);
+
+            var stamp = "stamp-" + entry.ComponentId["src-".Length..];
+            var info = composition.Sources.Single(s => s.SourceId == "module:Api@host-a/info");
+
+            var whole = Whole(composition.Configuration);
+            whole["tests"] = new JsonArray(
+                Test("a line of a declared kind is parsed by the VRL its module declared", stamp,
+                    new JsonObject { ["message"] = "2026-12-09 12:00:00,5", ["file"] = "/var/log/api/counters-1.csv" },
+                    $"{HostConfigurationComposer.RouterId}.short",
+                    ".module == \"Api\"", ".kind == \"counters\"", ".declared_by == \"application\"", ".product == \"gateway-eu\""),
+                // The type's kind of the same name wins: its parsing runs, never the declared VRL.
+                Test("a kind the type overrides runs the type's parsing", "stamp-" + info.ComponentId["src-".Length..],
+                    new JsonObject { ["message"] = "{\"user\": \"u1\"}", ["file"] = "/var/log/api/2026-12-09 Info.log" },
+                    $"{HostConfigurationComposer.RouterId}.short",
+                    ".kind == \"info\"", ".parsed_by == \"api-json\"", "!exists(.from_declaration)"));
+
+            Run(folder =>
+            {
+                File.WriteAllText(Path.Combine(folder, "vector.json"), whole.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                return "test /w/vector.json";
+            }, composition.Configuration);
+        }
+
+
         // Isolation (#2118): each parsing is a program of its own in the file of its kind. In one product, a parsing Vector
         // cannot compile (an unbalanced brace) is a compile error of that one component, and once the agent has taken its
         // file out (the pruning of what reads a refused file) the rest validates; a parsing that aborts drops its own lines

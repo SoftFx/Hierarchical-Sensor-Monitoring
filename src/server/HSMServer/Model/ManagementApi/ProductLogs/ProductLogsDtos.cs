@@ -336,9 +336,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public IReadOnlyList<ProductModuleKindDto> Kinds { get; init; }
 
-        // The kinds the module declared through its collector with this row's report (#2118 part 5a); empty on an
-        // administrator's row. Answered only: stored and shown, not read yet (they are read from part 5c), so no host reads
-        // a line of them and they make no source and no state.
+        // The kinds the module declared through its collector with this row's latest report (#2118 part 5a); empty on an
+        // administrator's row. Read from part 5c: each one the type does not override is also in Kinds (origin
+        // "application"), with its source and state; one the type overrides is marked OverriddenByType and is not read.
         public IReadOnlyList<DeclaredLogKindDto> DeclaredKinds { get; init; }
     }
 
@@ -357,6 +357,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // Its VRL; null: none.
         public string Vrl { get; init; }
+
+        // The product's type has a kind of the same name in the module (#2118 part 5c): the type's kind is read instead.
+        public bool OverriddenByType { get; init; }
     }
 
 
@@ -374,6 +377,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // What each host reports for it.
         public IReadOnlyList<ProductModuleKindHostDto> Hosts { get; init; }
+
+        // "type": a kind of the type's tree; "application": a kind the module declared through its collector (#2118 part 5c).
+        public string Origin { get; init; }
+
+        // The kind's own state (the values of the row's state) and its detail: the row's state is the worst of its kinds'.
+        public string State { get; init; }
+
+        public string Detail { get; init; }
     }
 
 

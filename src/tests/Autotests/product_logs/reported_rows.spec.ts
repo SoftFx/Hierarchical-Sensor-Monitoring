@@ -151,8 +151,9 @@ test.describe('Product logs page: removing a reported row', () => {
     await expect(reportedRow(page)).toContainText(folder);
   });
 
-  // #2118 part 5a: the kinds a module declares are shown on its reported row, read-only, and marked plainly as not read.
-  test('The kinds the module declares are shown on its row, read-only and marked not read yet', async ({ adminPage: page }) => {
+  // #2118 part 5a: the kinds a module declares are shown on its reported row, read-only; part 5c: they are read, each with
+  // its state, and one the type has a kind of the same name for is marked overridden by it.
+  test('The kinds the module declares are shown on its row, read-only, read with their state, or overridden by the type', async ({ adminPage: page }) => {
     await report([
       { Name: 'event', Mask: '*.log', StartPattern: '^\\d{4}-', Vrl: '.kind = "event"' },
       { Name: 'counters', Mask: '*.csv' },
@@ -165,13 +166,19 @@ test.describe('Product logs page: removing a reported row', () => {
     const declared = row.locator('[data-pl-declared-kinds]');
     await expect(declared).toBeVisible();
     await expect(declared).toContainText('Kinds declared by the application');
-    await expect(declared.locator('.pl-not-yet-mark')).toHaveText('not read yet');
-    await expect(declared).toContainText('Not read yet: the kinds an application declares are read in a later version, so no line comes from them.');
+    // Read now: no "not read yet" mark.
+    await expect(declared.locator('.pl-not-yet-mark')).toHaveCount(0);
+    await expect(declared).not.toContainText('not read yet', { ignoreCase: true });
 
     await expect(declared.locator('[data-pl-declared-kind]')).toHaveCount(2);
     const event = declared.locator('[data-pl-declared-kind="event"]');
     await expect(event).toContainText('*.log');
     await expect(declared.locator('[data-pl-declared-kind="counters"]')).toContainText('*.csv');
+
+    // The type has a kind "event" in the module: it wins, and the declared one says so. "counters" is read: it has a state.
+    await expect(event.locator('.pl-declared-overridden')).toHaveText("overridden by the type's kind");
+    await expect(declared.locator('[data-pl-declared-kind="counters"] .badge')).toHaveCount(1);
+    await expect(declared.locator('[data-pl-declared-kind="counters"] .pl-declared-overridden')).toHaveCount(0);
 
     // The parsing is behind an expander: closed at first, it shows the start pattern and the VRL when opened.
     await expect(event.locator('pre')).toBeHidden();
@@ -184,10 +191,31 @@ test.describe('Product logs page: removing a reported row', () => {
     await expect(declared.locator('input, textarea, select')).toHaveCount(0);
     await expect(page.locator('#plModDirty')).toBeHidden();
 
-    // The read answers them too; a report without kinds leaves the row none.
+    // The read answers them too, with the kinds read: the type's "event" and the declared "counters".
     const modules = await (await page.request.get(`/ProductLogs/ProductModules?productId=${productId}`)).json();
-    expect(modules.modules[0].declaredKinds.map((k: { name: string }) => k.name)).toEqual(['event', 'counters']);
+    expect(modules.modules[0].declaredKinds.map((k: { name: string; overriddenByType: boolean }) => [k.name, k.overriddenByType])).toEqual([['event', true], ['counters', false]]);
+    expect(modules.modules[0].kinds.map((k: { kind: string; origin: string }) => [k.kind, k.origin])).toEqual([['event', 'type'], ['counters', 'application']]);
 
+    // On the type's tab, the declared kinds show with the origin "application", grouped under their module: "counters"
+    // read-only with its (disabled) Override and Switch off, "event" overridden by the kind set here.
+    await page.goto('/ProductLogs?tab=kinds');
+    await page.locator('#plKindTypeSelect').selectOption(typeName);
+    await expect(page.locator('#plKindTree')).toBeVisible();
+    const api = page.locator('#plKindModules > li').filter({ hasText: 'Api' });
+    const counters = api.locator('[data-pl-application-kind="counters"]');
+    await expect(counters.locator('.pl-origin-application')).toHaveText('application');
+    await expect(counters).toContainText('*.csv');
+    await expect(counters).toContainText(`declared by ${productName} (${host})`);
+    await expect(counters.locator('button.pl-not-yet', { hasText: 'Override' })).toBeDisabled();
+    await expect(counters.locator('button.pl-not-yet', { hasText: 'Switch off' })).toBeDisabled();
+    await expect(api.locator('[data-pl-application-kind="event"] .pl-declared-overridden')).toHaveText('overridden: set here wins');
+    await expect(page.locator('#plKindDirty')).toBeHidden();
+
+    // With the product chosen in "State of", the same kinds, with their hosts' state.
+    await page.locator('#plKindStateOf').selectOption(productId);
+    await expect(api.locator('[data-pl-application-kind="counters"]')).toContainText('hosts ok');
+
+    // A report without kinds leaves the row none.
     await report();
     await openTab(page);
     await expect(reportedRow(page)).toHaveCount(1);

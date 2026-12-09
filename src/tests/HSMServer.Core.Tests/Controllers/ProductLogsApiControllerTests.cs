@@ -729,7 +729,12 @@ namespace HSMServer.Core.Tests.Controllers
         public async Task TheModuleTableRead_AnswersTheDeclaredKindsOfAReportedRow_OverRestAndMcp()
         {
             var product = await ProductWithReportedRowsAsync();
-            LogDeclaredKind[] declared = [new() { Name = "event", Mask = "*.log", StartPattern = @"^\d", Vrl = ".x = 1" }, new() { Name = "counters", Mask = "*.csv" }];
+            LogDeclaredKind[] declared =
+            [
+                new() { Name = "event", Mask = "*.log", StartPattern = @"^\d", Vrl = ".x = 1" },
+                new() { Name = "counters", Mask = "*.csv" },
+                new() { Name = "info", Mask = "declared *.log" },
+            ];
             Assert.Null(_model.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", InitiatorInfo.AsCollector("api-key", false), declared));
 
             var rest = Assert.IsType<ProductModuleLogsDto>(BodyOf(Controller().GetProductLogModules(product.Id)));
@@ -738,9 +743,14 @@ namespace HSMServer.Core.Tests.Controllers
             foreach (var read in new[] { rest, mcp })
             {
                 var hostRow = read.Modules.Single(m => m.Host == "host-a");
-                Assert.Equal([("event", "*.log", @"^\d", ".x = 1"), ("counters", "*.csv", null, null)],
-                    hostRow.DeclaredKinds.Select(k => (k.Name, k.Mask, k.StartPattern, k.Vrl)));
+                Assert.Equal([("event", "*.log", @"^\d", ".x = 1", false), ("counters", "*.csv", null, null, false), ("info", "declared *.log", null, null, true)],
+                    hostRow.DeclaredKinds.Select(k => (k.Name, k.Mask, k.StartPattern, k.Vrl, k.OverriddenByType)));
                 Assert.Empty(read.Modules.Single(m => m.Origin == "collector" && m.Host is null).DeclaredKinds);
+
+                // Part 5c: the declared kinds the type does not override are read, each with its source and its own state.
+                Assert.Equal([("info", "type", "module:Api@host-a/info"), ("event", "application", "module:Api@host-a/event"), ("counters", "application", "module:Api@host-a/counters")],
+                    hostRow.Kinds.Select(k => (k.Kind, k.Origin, k.SourceId)));
+                Assert.All(hostRow.Kinds, k => Assert.False(string.IsNullOrEmpty(k.State)));
             }
 
             // The table read and sent back (with the reported rows marked collector) leaves the declared kinds as they are.

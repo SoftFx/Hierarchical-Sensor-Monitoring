@@ -200,7 +200,7 @@ namespace HSMServer.SensorApi
             if (!info.Key.IsValid(HSMServer.Core.Model.KeyPermissions.CanAddSensors, out var keyProblem))
                 return $"The log folder report is refused: {keyProblem}";
 
-            // The kinds the module declared (part 5a): checked and stored with its row, shown, not read yet.
+            // The kinds the module declared (part 5a): checked and stored with its row, read from part 5c.
             var kinds = report.Kinds?.Select(k => k is null ? null : new HSMServer.Core.ProductLogs.LogDeclaredKind
             {
                 Name = k.Name,

@@ -31,15 +31,22 @@ namespace HSMServer.Core.ProductLogs.Host
     public sealed record ModuleKindHostState(string Host, string State, string Detail);
 
 
-    public sealed record ModuleKindState(string Kind, string SourceId, string ComponentId, string Skipped, IReadOnlyList<ModuleKindHostState> Hosts);
+    /// <summary>
+    /// A kind a row is read through, with its own state and detail (the worst of what the server and its hosts say of its
+    /// source). <see cref="Declared"/>: the module declared it through its collector (#2118 part 5c); otherwise it is a kind
+    /// of the type's tree.
+    /// </summary>
+    public sealed record ModuleKindState(string Kind, string SourceId, string ComponentId, string Skipped, IReadOnlyList<ModuleKindHostState> Hosts,
+        bool Declared = false, ModuleLogState State = ModuleLogState.Read, string Detail = null);
 
 
     public sealed record ModuleFolderState(LogModuleFolder Row, ModuleLogState State, string Detail, IReadOnlyList<ModuleKindState> Kinds);
 
 
     /// <summary>
-    /// What the product's logs page shows per module (#2118), from what exists already: the type's kinds of the module, the
-    /// sources the server composed for the platform of the module's folder (a drive-letter or <c>\\</c> folder is read by
+    /// What the product's logs page shows per module (#2118), from what exists already: the kinds a row is read through (the
+    /// type's kinds of the module and, on a reported row, the kinds its module declared that the type does not override,
+    /// <see cref="ProductLogsService.KindsOfRow"/>), the sources the server composed for the platform of the module's folder (a drive-letter or <c>\\</c> folder is read by
     /// Windows agents, any other by Linux agents) and the state each host reports per source (<c>Product logs/Sources/&lt;id&gt;</c>).
     /// A pure function.
     /// </summary>
@@ -97,19 +104,22 @@ namespace HSMServer.Core.ProductLogs.Host
 
             foreach (var row in model?.ModuleFolders ?? [])
             {
-                var kinds = type?.Modules.FirstOrDefault(m => m.Name == row.Module)?.Kinds ?? [];
+                var kinds = ProductLogsService.KindsOfRow(model, type, row);
 
                 if (kinds.Count == 0)
                 {
-                    result.Add(new ModuleFolderState(row, ModuleLogState.NoKinds, "The product type names no kind of this module: it is not read.", []));
+                    result.Add(new ModuleFolderState(row, ModuleLogState.NoKinds, row.IsReported
+                        ? "The product type names no kind of this module and the module declared none: it is not read."
+                        : "The product type names no kind of this module: it is not read.", []));
                     continue;
                 }
 
-                // A collector's row set aside by an administrator's row of its module (part 4): that row's folder is read.
+                // A collector's row set aside by an administrator's row of its module (part 4): that row's folder is read,
+                // through the type's kinds only (the kinds this row declared are not read either, part 5c).
                 if (ProductLogsService.IsOverridden(model, row))
                 {
                     result.Add(new ModuleFolderState(row, ModuleLogState.NotSent,
-                        "An administrator set this module's folder: that folder is read on every host instead of the one reported.", []));
+                        "An administrator set this module's folder: that folder is read on every host, through the type's kinds, instead of the one reported.", []));
                     continue;
                 }
 
@@ -127,17 +137,27 @@ namespace HSMServer.Core.ProductLogs.Host
                 var worst = ModuleLogState.Read;
                 string detail = null;
 
-                void Note(ModuleLogState state, string text)
-                {
-                    if (state < worst)
-                    {
-                        worst = state;
-                        detail = text;
-                    }
-                }
-
                 foreach (var kind in kinds)
                 {
+                    var kindWorst = ModuleLogState.Read;
+                    string kindDetail = null;
+
+                    // The kind's own state, and the row's: the worst of its kinds.
+                    void Note(ModuleLogState state, string text)
+                    {
+                        if (state < kindWorst)
+                        {
+                            kindWorst = state;
+                            kindDetail = text;
+                        }
+
+                        if (state < worst)
+                        {
+                            worst = state;
+                            detail = text;
+                        }
+                    }
+
                     // A folder reported from one host is read by that host alone (part 4): only it reports the source.
                     var sourceId = LogSource.ModuleSourceId(row.Module, kind.Name, row.Host);
                     var entry = composition?.Sources.FirstOrDefault(s => s.ModuleFolder && s.SourceId == sourceId);
@@ -175,7 +195,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     if (entry is { Included: true } && reports.Count == 0)
                         Note(ModuleLogState.Waiting, $"{kind.Name}: no host reports it yet.");
 
-                    states.Add(new ModuleKindState(kind.Name, sourceId, entry?.ComponentId, entry?.Skipped, reports));
+                    states.Add(new ModuleKindState(kind.Name, sourceId, entry?.ComponentId, entry?.Skipped, reports, kind.Declared, kindWorst, kindDetail));
                 }
 
                 result.Add(new ModuleFolderState(row, worst, detail, states));

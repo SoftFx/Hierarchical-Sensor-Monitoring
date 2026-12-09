@@ -62,9 +62,19 @@ namespace HSMServer.Core.ProductLogs
 
     /// <summary>
     /// The module and kind a generated module-folder source reads (#2118), the parsing the kind chose (null: none) and, for
-    /// a folder a collector reported from one host (part 4), that host: only it reads the source.
+    /// a folder a collector reported from one host (part 4), that host: only it reads the source. <see cref="Declared"/>:
+    /// the kind is one the module declared through its collector (part 5c), its parsing the declaration's start pattern and
+    /// VRL; otherwise it is a kind of the type's tree.
     /// </summary>
-    public sealed record ModuleFolderSource(string Module, string Kind, LogParsing Parsing, string Host = null);
+    public sealed record ModuleFolderSource(string Module, string Kind, LogParsing Parsing, string Host = null, bool Declared = false);
+
+
+    /// <summary>
+    /// A kind a row of the module table is read through (#2118): a kind of its module in the type's tree, or, on a reported
+    /// row, a kind its module declared that the tree has no kind of that name for (part 5c). <see cref="Parsing"/> is the
+    /// type's parsing the kind chose, or the declaration's start pattern and VRL (null: none).
+    /// </summary>
+    public sealed record ModuleRowKind(string Name, string Mask, LogParsing Parsing, bool Declared);
 
 
     /// <summary>The log model of a product as it is in effect.</summary>
@@ -487,12 +497,14 @@ namespace HSMServer.Core.ProductLogs
         /// kinds are taken, and the answer names each kind left out (<c>kinds[i]...</c>).
         ///
         /// No cap on declared kinds ever refuses the folder (a 5a feature must not stop part 4's delivery). More than
-        /// <see cref="ProductLogsValidator.MaxKindsPerModule"/> kinds in the report, or a product whose reported rows would
+        /// <see cref="ProductLogsValidator.MaxKindsPerModule"/> kinds in the report, a product whose reported rows would
         /// hold more than <see cref="ProductLogsValidator.MaxDeclaredKinds"/> kinds or
-        /// <see cref="ProductLogsValidator.MaxDeclaredKindBytes"/> of their text, leaves out all the kinds of the report: the
-        /// folder is taken, the row keeps the declared kinds it had (none for a new row), and the answer says the kinds were
-        /// left out for the cap. The declared kinds are stored and shown; nothing composes them into a host configuration yet
-        /// (part 5c).
+        /// <see cref="ProductLogsValidator.MaxDeclaredKindBytes"/> of their text, or (part 5c) whose module sources would pass
+        /// <see cref="ProductLogsValidator.MaxKinds"/> with the report's kinds and not without them, leaves out all the kinds
+        /// of the report: the folder is taken, the row has no declared kinds (those it had are cleared, so the kinds read are
+        /// always the module's latest accepted declaration, or none), and the answer says the kinds were left out for the
+        /// cap. A folder that passes <see cref="ProductLogsValidator.MaxKinds"/> without its kinds is refused, as before.
+        /// The declared kinds of a row are read (part 5c): see <see cref="KindsOfRow"/>.
         /// </summary>
         public string ReportModuleFolder(Guid productId, string host, string module, string folder, InitiatorInfo initiator,
             IReadOnlyList<LogDeclaredKind> declaredKinds = null)
@@ -505,7 +517,7 @@ namespace HSMServer.Core.ProductLogs
 
             var refusedKinds = new ProductLogsValidator.Errors();
 
-            // Null: the report's kinds are left out for a cap, and the row keeps the kinds it had.
+            // Null: the report's kinds are left out for a cap, and the row has none.
             IReadOnlyList<LogDeclaredKind> takenKinds = null;
             string capProblem = null;
 
@@ -543,35 +555,60 @@ namespace HSMServer.Core.ProductLogs
                         takenKinds = null;
                 }
 
-                var next = new LogModuleFolder { Module = module, Folder = folder, Origin = LogSourceOrigin.Collector, Host = host, DeclaredKinds = takenKinds ?? previousKinds };
+                if (index < 0 && rows.Count(row => row.IsReported) >= ProductLogsValidator.MaxReportedModuleFolders)
+                    return $"The log folder report is refused: the product has {ProductLogsValidator.MaxReportedModuleFolders} module folders reported by collectors, the most it takes.";
+
+                // A cap clears the row's kinds (part 5c): kinds kept from an earlier report would go on being read as if the
+                // module still declared them.
+                var next = new LogModuleFolder { Module = module, Folder = folder, Origin = LogSourceOrigin.Collector, Host = host, DeclaredKinds = takenKinds ?? [] };
+                var type = TypeOfModel(current);
+
+                ProductLogs With(LogModuleFolder row)
+                {
+                    var changed = rows.ToList();
+
+                    if (index < 0)
+                        changed.Add(row);
+                    else
+                        changed[index] = row;
+
+                    return current with { ModuleFolders = changed };
+                }
+
+                // The product's module sources, its declared kinds' included (part 5c). Past the cap with the report's kinds
+                // and not without them, the kinds are left out and the folder is taken; past it without them, the report is
+                // refused as before.
+                var nextModel = With(next);
+
+                if (ModuleSourcesProblem(current, type, nextModel, type) is { } tooMany)
+                {
+                    if (next.DeclaredKinds.Count == 0)
+                        return $"The log folder report is refused: {tooMany}.";
+
+                    var bare = next with { DeclaredKinds = [] };
+
+                    if (ModuleSourcesProblem(current, type, With(bare), type) is { } bareTooMany)
+                        return $"The log folder report is refused: {bareTooMany}.";
+
+                    capProblem = tooMany;
+                    next = bare;
+                    nextModel = With(bare);
+                }
 
                 // What is answered once the folder was taken: the kinds left out for a cap, or each kind refused by its index.
                 var partial = capProblem is not null
-                    ? $"The log folder is taken; its {declaredKinds.Count} declared kinds are not stored " +
-                      (previousKinds.Count == 0 ? "and the row has none" : $"and the row keeps the {previousKinds.Count} it had") + $": {capProblem}." +
+                    ? $"The log folder is taken; its {declaredKinds.Count} declared kinds are not stored and the row has none" +
+                      (previousKinds.Count == 0 ? "" : $" (the {previousKinds.Count} it had are cleared)") + $": {capProblem}." +
                       (refusedKinds.Any ? $" Refused besides: {refusedKinds}" : "")
                     : refusedKinds.Any
                         ? $"The log folder is taken; {declaredKinds.Count - takenKinds.Count} of its {declaredKinds.Count} declared kinds are refused and not stored: {refusedKinds}"
                         : null;
 
+                // The same report again changes nothing (a collector reports at every start); the answer is the same.
                 if (index >= 0 && rows[index] == next)
                     return partial;
 
-                if (index < 0 && rows.Count(row => row.IsReported) >= ProductLogsValidator.MaxReportedModuleFolders)
-                    return $"The log folder report is refused: the product has {ProductLogsValidator.MaxReportedModuleFolders} module folders reported by collectors, the most it takes.";
-
                 var change = new JournalAppender.Change("Reported module folder", index < 0 ? "" : DescribeReported(rows[index]), DescribeReported(next));
-
-                if (index < 0)
-                    rows.Add(next);
-                else
-                    rows[index] = next;
-
-                var type = TypeOfModel(current);
-                var nextModel = current with { ModuleFolders = rows };
-
-                if (ModuleSourcesProblem(current, type, nextModel, type) is { } tooMany)
-                    return $"The log folder report is refused: {tooMany}.";
 
                 // A failure of the database is the server's own: thrown, so that the collector sends the report again.
                 if (Save(product, nextModel, initiator, [change]) is { } failure)
@@ -2044,6 +2081,9 @@ namespace HSMServer.Core.ProductLogs
                 result.AddRange(type.Sources.Where(s => !model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => new EffectiveLogSource(s, true, false)));
                 result.AddRange(ModuleSources(model, type));
             }
+            else if (model.ProductType is null)
+                // No type: the module table is read through the kinds its modules declared (part 5c).
+                result.AddRange(ModuleSources(model, null));
 
             return result;
         }
@@ -2081,6 +2121,14 @@ namespace HSMServer.Core.ProductLogs
             return (all.Take(ProductLogsValidator.MaxKinds).ToList(), all.Skip(ProductLogsValidator.MaxKinds).ToList());
         }
 
+        // Every module source the product would generate without the cap: those generated and those cut.
+        private static int ModuleSourceCount(ProductLogs model, LogProductType type)
+        {
+            var (generated, overCap) = SplitModuleSources(model, type, null);
+
+            return generated.Count + overCap.Count;
+        }
+
         // The ids EffectiveSources lists before the module sources: the conventional sources (or the product's own of their
         // ids), the product's own sources and its type's sources the product did not turn off.
         private static HashSet<string> IdsBeforeModuleSources(ProductLogs model, LogProductType type)
@@ -2101,15 +2149,17 @@ namespace HSMServer.Core.ProductLogs
         /// <summary>
         /// Why a collector's report that turns <paramref name="current"/> into <paramref name="next"/> is refused, or null
         /// (#2118, part 4): a product's module sources (one per effective row and kind of its module, after an administrator's
-        /// row wins) are at most <see cref="ProductLogsValidator.MaxKinds"/>, which keeps its host configuration under the
-        /// agents' limits however many hosts report. A report that does not add to them is taken.
+        /// row wins, the kinds the modules declared included, part 5c) are at most <see cref="ProductLogsValidator.MaxKinds"/>,
+        /// which keeps its host configuration under the agents' limits however many hosts report. A report that does not add
+        /// to them is taken. Counted by the enumeration the composition and the page use (<see cref="SplitModuleSources"/>):
+        /// an id a source of the product or its type already holds is not generated, so it is not counted either.
         /// </summary>
         public static string ModuleSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType)
         {
-            var after = AllModuleSources(next, nextType).Count();
+            var after = ModuleSourceCount(next, nextType);
 
-            return after > ProductLogsValidator.MaxKinds && after > AllModuleSources(current, currentType).Count()
-                ? $"the product would get {after} module sources (one per module folder and kind of its module), at most {ProductLogsValidator.MaxKinds}"
+            return after > ProductLogsValidator.MaxKinds && after > ModuleSourceCount(current, currentType)
+                ? $"the product would get {after} module sources (one per module folder and kind of its module, the declared kinds included), at most {ProductLogsValidator.MaxKinds}"
                 : null;
         }
 
@@ -2131,24 +2181,24 @@ namespace HSMServer.Core.ProductLogs
 
         private static IEnumerable<EffectiveLogSource> AllModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null)
         {
-            if (model is null || type is null)
+            if (!ReadsModules(model, type))
                 yield break;
 
             foreach (var row in model.ModuleFolders)
             {
-                // An administrator's row of a module wins over the rows its collectors reported, on every host; a module
-                // that reports per host is read through those rows only (part 4).
+                // An administrator's row of a module wins over the rows its collectors reported, on every host, with their
+                // declared kinds; a module that reports per host is read through those rows only (part 4).
                 if (IsOverridden(model, row) || IsSetAsideForHosts(model, row))
                     continue;
 
-                foreach (var kind in type.Modules.FirstOrDefault(m => m.Name == row.Module)?.Kinds ?? [])
+                foreach (var kind in KindsOfRow(model, type, row))
                 {
+                    // A declared kind has the id a type's kind of its name would have: none collides, since the type's
+                    // kind wins by name, and the hosts keep their read positions when the type takes a kind over.
                     var id = LogSource.ModuleSourceId(row.Module, kind.Name, row.Host);
 
                     if (taken?.Contains(id) == true)
                         continue;
-
-                    var parsing = kind.Parsing is null ? null : type.Parsings.FirstOrDefault(p => p.Name == kind.Parsing);
 
                     yield return new EffectiveLogSource(new LogSource
                     {
@@ -2159,10 +2209,55 @@ namespace HSMServer.Core.ProductLogs
                         LogKind = kind.Name,
                         Path = row.Folder,
                         Include = [kind.Mask],
-                    }, false, false, new ModuleFolderSource(row.Module, kind.Name, parsing, row.Host));
+                    }, false, false, new ModuleFolderSource(row.Module, kind.Name, kind.Parsing, row.Host, kind.Declared));
                 }
             }
         }
+
+        // Whether the product's module table is read with this type: with its type, or with none when the product has none
+        // (part 5c: its modules' declared kinds are read). A product whose type cannot be read reads nothing of it.
+        private static bool ReadsModules(ProductLogs model, LogProductType type) =>
+            model is not null && (type is not null || model.ProductType is null);
+
+        /// <summary>
+        /// The kinds <paramref name="row"/> is read through (#2118): the kinds of its module in <paramref name="type"/>'s
+        /// tree, then, on a reported row, the kinds its module declared (part 5c) that the tree has no kind of that name for
+        /// in the module (names compared ordinally): a type's kind of the same module and kind name wins over the declared
+        /// one (the implicit override). An administrator's row has no declared kinds, so it reads the type's kinds only.
+        /// Whether the row is read at all (an administrator's row of its module, the set-aside rule) is not decided here.
+        /// </summary>
+        public static IReadOnlyList<ModuleRowKind> KindsOfRow(ProductLogs model, LogProductType type, LogModuleFolder row)
+        {
+            if (row is null || !ReadsModules(model, type))
+                return [];
+
+            var typeKinds = type?.Modules.FirstOrDefault(m => m.Name == row.Module)?.Kinds ?? [];
+            var kinds = typeKinds
+                .Select(k => new ModuleRowKind(k.Name, k.Mask, k.Parsing is null ? null : type.Parsings.FirstOrDefault(p => p.Name == k.Parsing), false))
+                .ToList();
+
+            if (!row.IsReported)
+                return kinds;
+
+            foreach (var declared in row.DeclaredKinds ?? [])
+                if (!IsDeclaredKindOverridden(type, row.Module, declared.Name))
+                    kinds.Add(new ModuleRowKind(declared.Name, declared.Mask, DeclaredParsing(declared), true));
+
+            return kinds;
+        }
+
+        /// <summary>
+        /// Whether a kind a module declared is overridden by the type (#2118, part 5c): the type's tree has a kind of the same
+        /// name in the same module, which is read instead (its mask and parsing; the declared ones are not read).
+        /// </summary>
+        public static bool IsDeclaredKindOverridden(LogProductType type, string module, string kind) =>
+            type?.Modules.FirstOrDefault(m => m.Name == module)?.Kinds.Any(k => k.Name == kind) == true;
+
+        // A declared kind's start pattern and VRL as the parsing of its source; null when it has neither.
+        private static LogParsing DeclaredParsing(LogDeclaredKind kind) =>
+            kind.StartPattern is null && string.IsNullOrEmpty(kind.Vrl)
+                ? null
+                : new LogParsing { Name = $"declared for {kind.Name}", StartPattern = kind.StartPattern, Vrl = kind.Vrl };
 
         /// <summary>Whether a collector's row of the module table is set aside: an administrator's row names its module (#2118, part 4).</summary>
         public static bool IsOverridden(ProductLogs model, LogModuleFolder row) =>

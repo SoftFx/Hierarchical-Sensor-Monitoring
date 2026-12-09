@@ -93,6 +93,11 @@
                         <select id="plKindStateOf" class="form-select form-select-sm mb-2" aria-label="State of product"></select>
                         <h6 class="small fw-medium mb-1">Modules and kinds</h6>
                         <ul id="plKindModules" class="list-unstyled small mb-2"></ul>
+                        <p id="plKindOverrideHint" class="text-muted small mb-2">
+                            Kinds marked "application" are declared by a module's application through its collector, for the product chosen in
+                            "State of" or, without one, for every product of the type, and are read. A kind set here wins over a kind of the same
+                            name that an application declares for the same module: the application's kind is then not read.
+                        </p>
                         @* The parts of the tree that come later (#2118): drawn disabled with their mark, they do nothing. *@
                         <div id="plKindNotYetBox" class="mb-2"></div>
                         <div class="input-group input-group-sm">
