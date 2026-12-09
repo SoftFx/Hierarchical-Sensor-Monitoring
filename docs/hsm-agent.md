@@ -47,17 +47,20 @@ at `%ProgramData%\HSM Agent\config.json` (the default location). The bundled `in
 ```
 hsm-agent --console            run in the foreground (Ctrl-C to stop) — debugging
 hsm-agent --install            register the auto-start service (Administrator)
-hsm-agent --uninstall          stop + remove the service (Administrator)
+hsm-agent --install --vector-from <dir>  also install or update the agent's Vector from <dir> (Administrator)
+hsm-agent --uninstall          stop + remove the service and the agent's Vector (Administrator)
 hsm-agent --check-update       print the installed version and the server's (Administrator; see "Update")
 hsm-agent --update             install the version the server offers (Administrator; see "Update")
+hsm-agent --allow-logs-folder <folder>  allow the agent's Vector to read <folder> for product logs (Administrator)
 hsm-agent --config <path>      use a config file other than the default
 (no arguments)                 service mode — used by the Windows SCM
 ```
 
 ## Uninstall
 
-Run **`uninstall.cmd`** (self-elevating), or `hsm-agent.exe --uninstall`. This stops and deletes the
-`HSMAgent` service and removes the Event Log source. The `%ProgramData%\HSM Agent` data/log folder is
+Run **`uninstall.cmd`** (self-elevating), or `hsm-agent.exe --uninstall`. This first removes the agent's
+Vector (the `HsmVector` service), then stops and deletes the `HSMAgent` service and removes the Event
+Log source; the agent's service is removed even when removing Vector fails, and the exit code says so. The `%ProgramData%\HSM Agent` data/log folder is
 left in place.
 
 ## Update
