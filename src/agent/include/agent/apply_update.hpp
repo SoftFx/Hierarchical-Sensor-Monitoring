@@ -145,34 +145,43 @@ namespace hsm::agent
     /// `ERROR_INVALID_PARAMETER`.
     HANDLE OpenServiceProcess(DWORD process_id, DWORD access, DWORD& error);
 
-    /// The mutex that makes --update one at a time on a machine (`UpdateMutex`).
-    constexpr const wchar_t* kUpdateMutex = L"Global\\HSMAgentUpdate";
+    /// The name of the file --update locks, in the agent's data directory (`ProgramDataAgentDir`).
+    constexpr const wchar_t* kUpdateLockFile = L"update.lock";
 
     /// One --update at a time on a machine, taken for the whole command. Two would stage under each
     /// other's swap, stop the service under each other's health gate and move the same three files:
-    /// one of them would report a good version as failed and put the previous binary back. Named,
-    /// so it holds across sessions; it exists only while a handle is open, so an update that died
-    /// leaves nothing to be cleared. --check-update takes none: it changes nothing.
-    class UpdateMutex
+    /// one of them would report a good version as failed and put the previous binary back.
+    ///
+    /// The lock is a file of the data directory, whose access admits only SYSTEM and Administrators
+    /// (#1279): whoever can hold it could have run an --update anyway. A name any user could make —
+    /// a mutex in `Global\` needs no privilege to create — would let one unprivileged account hold
+    /// it forever and refuse every update with a claim that another update runs. It is opened
+    /// without sharing, so a second open while one is held is refused, and deleted as its handle
+    /// closes, so an update that died leaves nothing to be cleared. --check-update takes none: it
+    /// changes nothing, and is not serialized either — run during an --update, it is served by
+    /// whichever binary is in place as its process starts.
+    class UpdateLock
     {
     public:
         enum class State
         {
             Taken,         ///< this process runs the update, until the object is gone
-            HeldByAnother, ///< another --update runs: refuse
-            NotTaken       ///< the mutex could not be made on this machine (`error()`)
+            HeldByAnother, ///< the lock is held by another process — another --update: refuse
+            NotTaken       ///< the lock could not be taken on this machine (`error()`)
         };
 
-        UpdateMutex();
-        ~UpdateMutex();
-        UpdateMutex(const UpdateMutex&) = delete;
-        UpdateMutex& operator=(const UpdateMutex&) = delete;
+        /// Takes the lock at `lock_path` — the data directory's `kUpdateLockFile`; the path is
+        /// given so the tests can lock one of their own.
+        explicit UpdateLock(const std::wstring& lock_path);
+        ~UpdateLock();
+        UpdateLock(const UpdateLock&) = delete;
+        UpdateLock& operator=(const UpdateLock&) = delete;
 
         State state() const { return state_; }
         DWORD error() const { return error_; }
 
     private:
-        HANDLE mutex_ = nullptr;
+        HANDLE file_ = nullptr;
         State state_ = State::NotTaken;
         DWORD error_ = ERROR_SUCCESS;
     };

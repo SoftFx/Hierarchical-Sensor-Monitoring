@@ -1848,28 +1848,27 @@ namespace
         }
     }
 
-    // One --update at a time on a machine (UpdateMutex). The PR's eleventh review found nothing to
+    // One --update at a time on a machine (UpdateLock). The PR's eleventh review found nothing to
     // keep two apart: a second one, staging its binary while the first is in its health gate, would
-    // stop the service under that gate, and a good version be rolled back. A token that cannot make
-    // a mutex in the global namespace has nothing to show here; elevated — as --update needs, and as
-    // the CI runner is — it must be able to.
+    // stop the service under that gate, and a good version be rolled back. The lock is a file of
+    // the data directory, which admits only SYSTEM and Administrators (#1279): a name any user
+    // could make — as a mutex in Global\ can be, without a privilege — would let one unprivileged
+    // account hold it forever and refuse every update. Here it is taken in the temp directory,
+    // where every token may write, so no precondition is needed.
     void UpdateOneUpdateAtATime()
     {
+        const std::wstring lock = (std::filesystem::temp_directory_path() /
+                                   ("hsm_agent_update_lock_" + std::to_string(GetCurrentProcessId()) + ".lock"))
+                                      .wstring();
         {
-            const hsm::agent::UpdateMutex first;
-            if (first.state() == hsm::agent::UpdateMutex::State::NotTaken && !IsElevatedAdmin())
-            {
-                std::cout << "  this token cannot make a mutex in the global namespace (error " << first.error() << ")\n";
-                g_skipped = true;
-                return;
-            }
-            Check(first.state() == hsm::agent::UpdateMutex::State::Taken, "the update's mutex is taken: error " + std::to_string(first.error()));
-            const hsm::agent::UpdateMutex second;
-            Check(second.state() == hsm::agent::UpdateMutex::State::HeldByAnother, "and one taken meanwhile is another update's");
+            const hsm::agent::UpdateLock first(lock);
+            Check(first.state() == hsm::agent::UpdateLock::State::Taken, "the update's lock is taken: error " + std::to_string(first.error()));
+            const hsm::agent::UpdateLock second(lock);
+            Check(second.state() == hsm::agent::UpdateLock::State::HeldByAnother, "and one taken meanwhile is another update's");
         }
-        const hsm::agent::UpdateMutex again;
-        Check(again.state() == hsm::agent::UpdateMutex::State::Taken,
-              "let go of, it is taken again: an update that ended leaves nothing behind");
+        Check(!std::filesystem::exists(lock), "nothing is left at the name once the update has let go");
+        const hsm::agent::UpdateLock again(lock);
+        Check(again.state() == hsm::agent::UpdateLock::State::Taken, "let go of, it is taken again");
     }
 
     // --- What stands between the server and the binary --update installs (#2026) -------------------

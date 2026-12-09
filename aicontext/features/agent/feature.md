@@ -292,12 +292,19 @@ names another server, or another key, updates from that server what the service 
      installs nothing: the staged file is removed (`StageDownloaded`).
      The staged file is held open, without sharing, until the service is stopped (`StagedFile`): a
      service started again meanwhile cannot delete it as a leftover.
-     The whole command is one at a time on a machine: a named mutex (`UpdateMutex`,
-     `Global\HSMAgentUpdate`) is held from before anything is read to the end, and a second
-     `--update` is refused with exit 1. It would stage its binary under the first one's swap — the
-     staged file is let go of there — and stop the service under its health gate, which reports a
-     good version as failed and puts the previous one back. `--check-update` takes none: it changes
-     nothing.
+     The whole command is one at a time on a machine: a lock file (`UpdateLock`,
+     `update.lock` of the data directory) is held open, without sharing, from before anything is
+     read to the end, and a second `--update` is refused with exit 1. It would stage its binary
+     under the first one's swap — the staged file is let go of there — and stop the service under
+     its health gate, which reports a good version as failed and puts the previous one back. The
+     lock is deleted as its handle closes, so an update that died leaves nothing to be cleared,
+     and it lives in the data directory, whose access admits only SYSTEM and Administrators
+     (#1279): a lock any local user could create would let one unprivileged account hold it
+     forever and refuse every update with a claim that another update runs. A lock that cannot be
+     taken at all — a token the data directory keeps out, the directory gone — is refused as that,
+     with its error, and not taken for another update's. `--check-update` takes none: it changes
+     nothing, and is not serialized either — one run during an `--update` is served by whichever
+     binary is in place as its process starts, and reports that version.
   3. Stop the service through the SCM (`SERVICE_CONTROL_STOP`, the same graceful `RequestStop()` the
      agent always had) and wait for `STOPPED`, at most 60 s — and for the process of the service to
      exit: until it does, the previous process still holds the single-instance mutex, and a start in
@@ -660,10 +667,9 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   may stop and a process it cannot open; the manual scenario below checks that the line is absent
   on a machine where all can be had.
 - Windows-only test of one `--update` at a time (#2033, the PR's eleventh review: nothing kept two
-  apart between the stop and the swap): `agent_update_one_update_at_a_time`. A second `UpdateMutex`
-  taken while one lives is `HeldByAnother`; let go of, it is `Taken` again — the mutex exists only
-  while a handle is open. With another update's mutex taken for free, or one that is already there
-  reported as not made, it fails.
+  apart between the stop and the swap): `agent_update_one_update_at_a_time`. A second `UpdateLock`
+  taken while one lives is `HeldByAnother`; let go of, it is `Taken` again, and nothing is left at
+  the name — the file is deleted as its handle closes.
 - **CI build lane (W8):** `.github/workflows/agent-windows-build.yml` — windows-latest, vcpkg curl,
   configures + builds `src/agent` Release with warnings-as-errors, runs the agent's `ctest` (the whole
   suite, the Windows-only tests of this section included), and uploads

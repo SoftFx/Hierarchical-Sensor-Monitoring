@@ -572,31 +572,40 @@ namespace hsm::agent
         return process;
     }
 
-    UpdateMutex::UpdateMutex()
+    UpdateLock::UpdateLock(const std::wstring& lock_path)
     {
-        // No ownership is taken: the mutex stands for "an update runs" by existing, and it exists
-        // for as long as the update holds its handle.
+        // The file is opened without sharing, so a second open while one is held is refused, and
+        // deleted as its handle closes, so an update that ended — or died — leaves nothing to be
+        // cleared. DELETE is asked for explicitly: without it the handle would not delete the
+        // file on close.
         SetLastError(ERROR_SUCCESS);
-        mutex_ = CreateMutexW(nullptr, FALSE, kUpdateMutex);
-        if (mutex_ == nullptr)
+        file_ = CreateFileW(lock_path.c_str(), DELETE | GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (file_ != INVALID_HANDLE_VALUE)
         {
-            error_ = GetLastError();
+            state_ = State::Taken;
             return;
         }
-        if (GetLastError() == ERROR_ALREADY_EXISTS)
+        error_ = GetLastError();
+
+        // Refused for access. A file being deleted (the holder's handle carries
+        // FILE_FLAG_DELETE_ON_CLOSE) refuses to be opened, and only its holder puts it in that
+        // state; one held without sharing is refused as well. What a file the token cannot even
+        // see — a directory that keeps the token out — answers is not told apart from the rest:
+        // the lock is NotTaken, and the error says so. (--update asks for elevation next, and
+        // says what to do.) Only an account the data directory admits can hold the file, and the
+        // only one that takes it is --update.
+        if ((error_ == ERROR_ACCESS_DENIED || error_ == ERROR_SHARING_VIOLATION) && IsFile(lock_path))
         {
-            CloseHandle(mutex_);
-            mutex_ = nullptr;
+            error_ = ERROR_SUCCESS;
             state_ = State::HeldByAnother;
-            return;
         }
-        state_ = State::Taken;
     }
 
-    UpdateMutex::~UpdateMutex()
+    UpdateLock::~UpdateLock()
     {
-        if (mutex_ != nullptr)
-            CloseHandle(mutex_);
+        if (file_ != nullptr)
+            CloseHandle(file_); // the file goes with it: the handle carries FILE_FLAG_DELETE_ON_CLOSE
     }
 
     std::unique_ptr<ServiceControl> ScmServiceControlFor(SC_HANDLE service, const ApplyLogFn& log)

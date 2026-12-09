@@ -11,9 +11,10 @@
 // agent is installed (#1812) — and refuse any other copy (one run from a downloaded bundle): the
 // version they compare is the one compiled into the exe that runs them, and only the service's own
 // binary can be swapped under the service. --update then goes on, in this very process:
-//   1. One at a time on a machine (UpdateMutex, a named mutex held for the whole command): a second
-//      --update, while one runs, is refused with exit 1 before anything is read. It would stage its
-//      binary while the first is in its health gate, and stop the service under that gate.
+//   1. One at a time on a machine (UpdateLock, a file of the data directory held open for the
+//      whole command): a second --update, while one runs, is refused with exit 1 before anything
+//      is read. It would stage its binary while the first is in its health gate, and stop the
+//      service under that gate.
 //   2. Refuse a service whose start type is disabled: the health gate could not start it.
 //   3. Download GET /api/agent/exe (Key header), verify the SHA-256 against the manifest, stage
 //      the file as hsm-agent.new.exe — held open until the service is stopped, so that a service
@@ -375,11 +376,13 @@ namespace hsm::agent
     {
         // One at a time, for the whole command. A second --update, staging its binary while this one
         // is in its health gate, would stop the service under the gate: a good version rolled back.
-        const UpdateMutex one;
-        if (one.state() == UpdateMutex::State::HeldByAnother)
+        // The lock is a file of the data directory (UpdateLock): only SYSTEM and Administrators can
+        // hold it (#1279), and the only process that takes it is --update.
+        const UpdateLock one{ ProgramDataAgentDir() + L"\\" + kUpdateLockFile };
+        if (one.state() == UpdateLock::State::HeldByAnother)
             return Refuse("another --update is running on this machine; nothing is changed. Run it again once that one has ended");
-        if (one.state() == UpdateMutex::State::NotTaken)
-            return Refuse("cannot take the mutex that keeps updates one at a time on this machine (error " + std::to_string(one.error()) +
+        if (one.state() == UpdateLock::State::NotTaken)
+            return Refuse("cannot take the lock that keeps updates one at a time on this machine (error " + std::to_string(one.error()) +
                           "); nothing is changed");
 
         ServiceRegistration registration;
