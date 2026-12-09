@@ -140,6 +140,16 @@ export interface ModuleLog {
     state: string;
     detail: string | null;
     kinds: ModuleKindState[];
+    // The kinds the module declared through its collector with this reported row (#2118 part 5a): shown, not read yet.
+    declaredKinds?: DeclaredKind[] | null;
+}
+
+// A kind a module declared through its collector (DeclaredLogKindDto): read-only on the page.
+export interface DeclaredKind {
+    name: string;
+    mask: string;
+    startPattern: string | null;
+    vrl: string | null;
 }
 
 export interface ProductModuleLogs {

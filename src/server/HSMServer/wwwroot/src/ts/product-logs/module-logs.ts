@@ -1,14 +1,15 @@
 // The simple path of product logs (#2118), two tabs of the page:
 // - "Logs of a product": the product's module table (Module | Log folder | Set by | State), the folder each module writes
 //   its logs to, entered by an administrator (one folder on every host) or reported by the module through its collector
-//   (#2118 part 4: per host, shown read-only and never sent by Save; an administrator's row of a module wins on every host);
+//   (#2118 part 4: per host, shown read-only and never sent by Save; an administrator's row of a module wins on every host;
+//   part 5a: with the kinds its application declared, shown read-only and marked not read yet);
 // - "Logs of a type": the type's tree module -> kind, and the kind editor (name, file mask, parsing with its start pattern
 //   and VRL). A parsing is shared by the kinds that choose it; "New parsing" gives the kind its own copy.
 // Each Save writes the whole table or tree with the revision it was read at; a concurrent change is refused (409).
 // Both tabs also draw the rest of the first version as placeholders (placeholders.ts): disabled, marked, doing nothing.
 // A row a module reported is not part of the draft: its Remove asks, then removes it on the server at once.
 
-import { failed, get, ModuleFolder, ModuleLog, PageData, Parsing, post, ProductLogs, ProductModuleLogs, ProductType, TypeKind, TypeModule } from './api';
+import { DeclaredKind, failed, get, ModuleFolder, ModuleLog, PageData, Parsing, post, ProductLogs, ProductModuleLogs, ProductType, TypeKind, TypeModule } from './api';
 import { reportFailure, showSummary } from './errors';
 import { button, byId, cell, clear, el, noteRow, setText, show, whileSaving } from './dom';
 import { NotInTheFirstVersion, notYet, notYetButton, notYetMark, originMark } from './placeholders';
@@ -95,9 +96,43 @@ function removeSamplePlaceholder(): HTMLButtonElement {
 
 const ReportedRowComesBack = 'If the module reports its folder again, the row comes back.';
 
+const DeclaredKindsNotRead = 'Not read yet: the kinds an application declares are read in a later version, so no line comes from them.';
+
+// The kinds a module declared through its collector with its reported row (#2118 part 5a), read-only: each name and mask,
+// its start pattern and VRL behind an expander. Marked plainly as not read: they are stored and shown, and no host reads
+// them until a later version (part 5c) composes them.
+function declaredKinds(kinds: DeclaredKind[]): HTMLElement {
+    const list = el('ul', { className: 'list-unstyled mb-0 ms-2' });
+
+    for (const kind of kinds) {
+        const item = el('li', { attrs: { 'data-pl-declared-kind': kind.name } },
+            el('span', { className: 'fw-medium', text: kind.name }), ' ',
+            el('code', { className: 'small', text: kind.mask }));
+
+        if (kind.startPattern || kind.vrl) {
+            const details = el('details', { className: 'ms-2' }, el('summary', { className: 'small text-muted', text: 'Parsing' }));
+
+            if (kind.startPattern)
+                details.appendChild(el('div', { className: 'small' }, 'Start pattern: ', el('code', { text: kind.startPattern })));
+
+            if (kind.vrl)
+                details.appendChild(el('div', { className: 'small' }, 'VRL:', el('pre', { className: 'small mb-1 pl-declared-vrl', text: kind.vrl })));
+
+            item.appendChild(details);
+        }
+
+        list.appendChild(item);
+    }
+
+    return el('div', { className: 'small mt-1 pl-declared-kinds', attrs: { 'data-pl-declared-kinds': '', title: DeclaredKindsNotRead } },
+        el('div', { className: 'text-muted' }, 'Kinds declared by the application ', notYetMark('not read yet')),
+        list,
+        el('div', { className: 'text-muted fst-italic', text: DeclaredKindsNotRead }));
+}
+
 function sampleReportedRow(): HTMLTableRowElement {
     const willDo = 'An example: a module whose application reports its folder and declares its kinds through its collector. '
-        + 'Kinds declared by the application are not reported yet.';
+        + 'Kinds declared by the application are shown on its row and not read yet.';
 
     return notYet('tr', willDo, 'pl-not-yet-row',
         el('td', {},
@@ -236,7 +271,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         // Read-only: a reported row changes with the module's next report. Remove takes it away on the server at once.
         for (const row of reported)
             rowsBody.appendChild(el('tr', { attrs: { 'data-pl-reported': '' } },
-                cell(row.module),
+                el('td', {}, row.module, row.declaredKinds?.length ? declaredKinds(row.declaredKinds) : null),
                 cell(row.folder, 'font-monospace'),
                 cell(originName(row.origin, row.host)),
                 stateCell(row),

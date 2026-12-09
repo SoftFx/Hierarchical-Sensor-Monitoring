@@ -68,3 +68,17 @@
     color: var(--bs-info-text-emphasis);
     background-color: var(--bs-info-bg-subtle);
 }
+
+/* The kinds a module declared through its collector on its reported row (#2118 part 5a): shown, not read yet. */
+#productLogsPage .pl-declared-kinds {
+    border-left: 2px dashed var(--bs-border-color);
+    padding-left: 0.5rem;
+}
+
+#productLogsPage .pl-declared-vrl {
+    max-height: 12rem;
+    overflow: auto;
+    white-space: pre;
+    background-color: var(--bs-tertiary-bg);
+    padding: 0.25rem;
+}

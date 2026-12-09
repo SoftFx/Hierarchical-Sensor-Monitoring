@@ -17,7 +17,15 @@ namespace HSMServer.Core.ProductLogs
             Names = [.. model.Names.Select(ToEntity)],
             Sources = [.. model.Sources.Select(ToEntity)],
             DisabledTypeSourceIds = [.. model.DisabledTypeSourceIds],
-            ModuleFolders = model.ModuleFolders.Count == 0 ? null : [.. model.ModuleFolders.Select(f => new LogModuleFolderEntity { Module = f.Module, Folder = f.Folder, Origin = (byte)f.Origin, Host = f.Host })],
+            ModuleFolders = model.ModuleFolders.Count == 0 ? null : [.. model.ModuleFolders.Select(f => new LogModuleFolderEntity
+            {
+                Module = f.Module,
+                Folder = f.Folder,
+                Origin = (byte)f.Origin,
+                Host = f.Host,
+                Kinds = f.DeclaredKinds is not { Count: > 0 } kinds ? null
+                    : [.. kinds.Select(k => new LogDeclaredKindEntity { Name = k.Name, Mask = k.Mask, StartPattern = k.StartPattern, Vrl = k.Vrl })],
+            })],
             Revision = model.Revision,
         };
 
@@ -31,7 +39,15 @@ namespace HSMServer.Core.ProductLogs
             Sources = [.. (entity.Sources ?? []).Where(s => s is not null).Select(FromEntity)],
             DisabledTypeSourceIds = [.. entity.DisabledTypeSourceIds ?? []],
             ModuleFolders = [.. (entity.ModuleFolders ?? []).Where(f => f is not null)
-                .Select(f => new LogModuleFolder { Module = f.Module, Folder = f.Folder, Origin = (LogSourceOrigin)f.Origin, Host = string.IsNullOrEmpty(f.Host) ? null : f.Host })],
+                .Select(f => new LogModuleFolder
+                {
+                    Module = f.Module,
+                    Folder = f.Folder,
+                    Origin = (LogSourceOrigin)f.Origin,
+                    Host = string.IsNullOrEmpty(f.Host) ? null : f.Host,
+                    DeclaredKinds = [.. (f.Kinds ?? []).Where(k => k is not null)
+                        .Select(k => new LogDeclaredKind { Name = k.Name, Mask = k.Mask, StartPattern = k.StartPattern, Vrl = k.Vrl })],
+                })],
             Revision = entity.Revision,
         };
 

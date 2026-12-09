@@ -870,7 +870,7 @@ namespace HSMServer.Core.ProductLogs
 
                 CheckPath(row.Folder, $"{key}.folder", errors);
 
-                result.Add(row with { Origin = LogSourceOrigin.Administrator, Host = null });
+                result.Add(row with { Origin = LogSourceOrigin.Administrator, Host = null, DeclaredKinds = [] });
             }
 
             return result;
@@ -1009,6 +1009,84 @@ namespace HSMServer.Core.ProductLogs
                 }
             }
         }
+
+        // === Declared kinds (#2118, part 5a) ===
+
+        // The kinds a module declares with one report are at most MaxKindsPerModule, the kinds of a module of a type's tree.
+        // The kinds the collectors' rows of one product hold are at most MaxDeclaredKinds, and their text (names, masks,
+        // start patterns and VRL, in UTF-8) at most MaxDeclaredKindBytes: the product's row is written whole on every change,
+        // and a VRL alone may take 64 KiB. A report past one of them is refused whole, and the row stays as it was.
+        public const int MaxDeclaredKinds = 500;
+        public const int MaxDeclaredKindBytes = 1024 * 1024;
+
+        /// <summary>
+        /// The kinds a module declared with its log folder report (#2118, part 5a), each checked as an administrator's kind
+        /// of a type's tree and its parsing are (<see cref="CheckTypeModules"/>): the name as a kind's name, once per report;
+        /// the mask relative to the module's folder, valid on Linux and Windows, naming <c>.log</c> or <c>.csv</c> files; the
+        /// start pattern of 1 to <see cref="MaxPatternLength"/> characters without control characters or <c>SECRET[</c>; the
+        /// VRL without a denied function, at most 64 KiB, without <c>SECRET[</c>. The start pattern is also read as the
+        /// regular expressions of the parsing rules are (<see cref="LogRegexBudget"/>: a group left open or closed twice,
+        /// look-around, a lone '\', the cost budget), since a collector, not an administrator, wrote it. Returns the kinds
+        /// that pass, in their order (an empty VRL is none); each kind refused is named in <paramref name="refused"/> under
+        /// <c>kinds[i]</c> and left out alone. The count is the caller's to check (<see cref="MaxKindsPerModule"/>).
+        /// </summary>
+        public static IReadOnlyList<LogDeclaredKind> CheckDeclaredKinds(IReadOnlyList<LogDeclaredKind> kinds, Errors refused)
+        {
+            var taken = new List<LogDeclaredKind>();
+            var names = new HashSet<string>(StringComparer.Ordinal);
+
+            for (var i = 0; i < (kinds?.Count ?? 0); i++)
+            {
+                var key = $"kinds[{i}]";
+                var kind = kinds[i];
+
+                if (kind is null)
+                {
+                    refused.Add(key, "A kind must not be null.");
+                    continue;
+                }
+
+                var errors = new Errors();
+
+                CheckModuleName(kind.Name, $"{key}.name", errors, required: true);
+
+                if (kind.Name is not null && !names.Add(kind.Name))
+                    errors.Add($"{key}.name", $"The kind '{kind.Name}' is declared twice in the report.");
+
+                CheckKindMask(kind.Mask, $"{key}.mask", errors);
+
+                if (kind.StartPattern is not null)
+                {
+                    if (kind.StartPattern.Length is 0 or > MaxPatternLength || HasControl(kind.StartPattern))
+                        errors.Add($"{key}.startPattern", $"A pattern of 1 to {MaxPatternLength} characters, no control characters.");
+                    else if (HasSecretReference(kind.StartPattern))
+                        errors.Add($"{key}.startPattern", SecretReferenceProblem);
+                    else if (LogRegexBudget.Of(kind.StartPattern).Problem is { } badPattern)
+                        errors.Add($"{key}.startPattern", badPattern);
+                }
+
+                if (!string.IsNullOrEmpty(kind.Vrl) && Host.HostConfigurationSchema.CheckVrl("VRL", kind.Vrl) is { } badVrl)
+                    errors.Add($"{key}.vrl", badVrl + ".");
+
+                if (errors.Any)
+                {
+                    foreach (var (errorKey, messages) in errors.ToDictionary())
+                        foreach (var message in messages)
+                            refused.Add(errorKey, message);
+
+                    continue;
+                }
+
+                taken.Add(kind with { Vrl = string.IsNullOrEmpty(kind.Vrl) ? null : kind.Vrl });
+            }
+
+            return taken;
+        }
+
+        /// <summary>The size <see cref="MaxDeclaredKindBytes"/> counts: the UTF-8 bytes of a declared kind's texts.</summary>
+        public static long DeclaredKindBytes(LogDeclaredKind kind) =>
+            kind is null ? 0 : (long)Encoding.UTF8.GetByteCount(kind.Name ?? "") + Encoding.UTF8.GetByteCount(kind.Mask ?? "") +
+                               Encoding.UTF8.GetByteCount(kind.StartPattern ?? "") + Encoding.UTF8.GetByteCount(kind.Vrl ?? "");
 
         // A kind's mask: relative to the module's folder, valid on Linux and Windows, naming log files only.
         private static void CheckKindMask(string mask, string key, Errors errors)

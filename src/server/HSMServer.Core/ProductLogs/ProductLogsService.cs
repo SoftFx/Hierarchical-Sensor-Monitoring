@@ -127,11 +127,13 @@ namespace HSMServer.Core.ProductLogs
     {
         /// <summary>
         /// Takes the log folder <paramref name="module"/> reported from <paramref name="host"/> (null: the collector has no
-        /// computer name, and the folder is read on every host) for the root product <paramref name="productId"/>. Returns
-        /// the refusal, or null when the report was taken. A failure of the server's own (the database refused the write)
-        /// is thrown.
+        /// computer name, and the folder is read on every host) for the root product <paramref name="productId"/>, with the
+        /// kinds the module declared (part 5a; null or empty: none). Returns what was refused (the whole report, or the
+        /// declared kinds that were left out while the rest was taken), or null when all of it was taken. A failure of the
+        /// server's own (the database refused the write) is thrown.
         /// </summary>
-        string ReportModuleFolder(Guid productId, string host, string module, string folder, InitiatorInfo initiator);
+        string ReportModuleFolder(Guid productId, string host, string module, string folder, InitiatorInfo initiator,
+            IReadOnlyList<LogDeclaredKind> declaredKinds = null);
     }
 
 
@@ -478,13 +480,35 @@ namespace HSMServer.Core.ProductLogs
         /// host before (host names compared case-insensitively, as the agents compare them; a report without a host replaces
         /// the module's row for every host), or adds one. The folder is checked as an administrator's is. A report of the
         /// folder the row holds already changes nothing, so a collector that reports at every start writes once.
+        ///
+        /// The kinds the module declared (part 5a, "declared kinds") are the module's whole declaration and replace the
+        /// row's (a report without them leaves the row none). Each is checked as an administrator's kind and parsing are
+        /// (<see cref="ProductLogsValidator.CheckDeclaredKinds"/>): a bad kind is left out alone, the folder and the other
+        /// kinds are taken, and the answer names each kind left out (<c>kinds[i]...</c>). More than
+        /// <see cref="ProductLogsValidator.MaxKindsPerModule"/> kinds in the report, or a product whose reported rows would
+        /// hold more than <see cref="ProductLogsValidator.MaxDeclaredKinds"/> kinds or
+        /// <see cref="ProductLogsValidator.MaxDeclaredKindBytes"/> of their text, refuses the whole report, and the row stays
+        /// as it was. The declared kinds are stored and shown; nothing composes them into a host configuration yet (part 5c).
         /// </summary>
-        public string ReportModuleFolder(Guid productId, string host, string module, string folder, InitiatorInfo initiator)
+        public string ReportModuleFolder(Guid productId, string host, string module, string folder, InitiatorInfo initiator,
+            IReadOnlyList<LogDeclaredKind> declaredKinds = null)
         {
             host = string.IsNullOrEmpty(host) ? null : host;
+            declaredKinds ??= [];
 
             if (ProductLogsValidator.CheckReportedModuleFolder(host, module, folder) is { } problem)
                 return $"The log folder report is refused: {problem}";
+
+            if (declaredKinds.Count > ProductLogsValidator.MaxKindsPerModule)
+                return $"The log folder report is refused: it declares {declaredKinds.Count} kinds, at most {ProductLogsValidator.MaxKindsPerModule} for a module.";
+
+            var refusedKinds = new ProductLogsValidator.Errors();
+            var takenKinds = ProductLogsValidator.CheckDeclaredKinds(declaredKinds, refusedKinds);
+
+            // What is answered once the folder and the kinds that pass were taken: the kinds left out, each by its index.
+            var partial = refusedKinds.Any
+                ? $"The log folder is taken; {declaredKinds.Count - takenKinds.Count} of its {declaredKinds.Count} declared kinds are refused and not stored: {refusedKinds}"
+                : null;
 
             lock (_lock)
             {
@@ -497,17 +521,26 @@ namespace HSMServer.Core.ProductLogs
                 var current = ModelOf(product);
                 var rows = current.ModuleFolders.ToList();
                 var index = rows.FindIndex(row => row.IsReported && row.Module == module && string.Equals(row.Host, host, StringComparison.OrdinalIgnoreCase));
-                var next = new LogModuleFolder { Module = module, Folder = folder, Origin = LogSourceOrigin.Collector, Host = host };
-
-                static string Describe(LogModuleFolder row) => $"{row.Module} on {row.Host ?? "every host"}: {row.Folder}";
+                var next = new LogModuleFolder { Module = module, Folder = folder, Origin = LogSourceOrigin.Collector, Host = host, DeclaredKinds = takenKinds };
 
                 if (index >= 0 && rows[index] == next)
-                    return null;
+                    return partial;
 
                 if (index < 0 && rows.Count(row => row.IsReported) >= ProductLogsValidator.MaxReportedModuleFolders)
                     return $"The log folder report is refused: the product has {ProductLogsValidator.MaxReportedModuleFolders} module folders reported by collectors, the most it takes.";
 
-                var change = new JournalAppender.Change("Reported module folder", index < 0 ? "" : Describe(rows[index]), Describe(next));
+                // The kinds of the product's other reported rows, and this row's as reported now.
+                var others = rows.Where((row, i) => row.IsReported && i != index).SelectMany(row => row.DeclaredKinds).ToList();
+                var kindCount = others.Count + takenKinds.Count;
+                var kindBytes = others.Concat(takenKinds).Sum(ProductLogsValidator.DeclaredKindBytes);
+
+                if (takenKinds.Count > 0 && kindCount > ProductLogsValidator.MaxDeclaredKinds)
+                    return $"The log folder report is refused: the product's reported rows would hold {kindCount} declared kinds, at most {ProductLogsValidator.MaxDeclaredKinds}.";
+
+                if (takenKinds.Count > 0 && kindBytes > ProductLogsValidator.MaxDeclaredKindBytes)
+                    return $"The log folder report is refused: the declared kinds of the product's reported rows would take {kindBytes} bytes, at most {ProductLogsValidator.MaxDeclaredKindBytes}.";
+
+                var change = new JournalAppender.Change("Reported module folder", index < 0 ? "" : DescribeReported(rows[index]), DescribeReported(next));
 
                 if (index < 0)
                     rows.Add(next);
@@ -525,17 +558,38 @@ namespace HSMServer.Core.ProductLogs
                     throw new InvalidOperationException(failure);
 
                 SourcesChanged?.Invoke(productId);
-                return null;
+                return partial;
             }
+        }
+
+        // A reported row as the journal names it: the module, the host and the folder, then the kinds it declared (name and
+        // mask; '+' marks a start pattern or VRL).
+        private static string DescribeReported(LogModuleFolder row)
+        {
+            var text = $"{row.Module} on {row.Host ?? "every host"}: {row.Folder}";
+
+            if (row.DeclaredKinds is not { Count: > 0 } kinds)
+                return text;
+
+            static string Parsing(LogDeclaredKind kind) =>
+                (kind.StartPattern, kind.Vrl) switch
+                {
+                    (null, null) => "",
+                    (not null, null) => " +start pattern",
+                    (null, not null) => " +VRL",
+                    _ => " +start pattern +VRL",
+                };
+
+            return $"{text}; declared kinds: {string.Join(", ", kinds.Select(k => $"{k.Name} ({k.Mask}{Parsing(k)})"))}";
         }
 
         /// <summary>
         /// Removes a row a module's collector reported (#2118; owner decision 2026-12-09): the row of <paramref name="module"/>
         /// reported from <paramref name="host"/>, compared as a report compares it (case-insensitively), or, with no host,
-        /// the module's row for every host. Nothing else expires a reported row. If the module reports again, its row comes
-        /// back: that is expected. A row for every host that was set aside only because the module reported per host is
-        /// read again once the last per-host row of the module is gone. Pass expectedRevision (of the product's log model)
-        /// to refuse a change made over a newer one. A row that does not exist is the not-found that names it.
+        /// the module's row for every host, with the kinds it declared (part 5a). Nothing else expires a reported row. If the
+        /// module reports again, its row comes back: that is expected. A row for every host that was set aside only because
+        /// the module reported per host is read again once the last per-host row of the module is gone. Pass
+        /// expectedRevision (of the product's log model) to refuse a change made over a newer one. A row that does not exist is the not-found that names it.
         /// </summary>
         public ProductLogsResult<ProductLogsView> RemoveReportedModuleFolder(Guid productId, string module, string host, InitiatorInfo initiator,
             long? expectedRevision = null)
@@ -570,7 +624,7 @@ namespace HSMServer.Core.ProductLogs
                 rows.RemoveAt(index);
 
                 if (Save(product, current with { ModuleFolders = rows }, initiator,
-                        [new("Reported module folder", $"{removed.Module} on {removed.Host ?? "every host"}: {removed.Folder}", "")]) is { } failure)
+                        [new("Reported module folder", DescribeReported(removed), "")]) is { } failure)
                     return ProductLogsResult<ProductLogsView>.Conflict(failure);
 
                 SourcesChanged?.Invoke(productId);

@@ -63,7 +63,7 @@ namespace HSMServer.Mcp
             McpToolWriteErrors.Unwrap(_service.RemoveLogName(productId, name, tenant, User));
 
         [McpServerTool(Name = "get_product_log_modules", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("The module table of a root product (#2118): each module with its log folder, who set it (origin administrator, or collector with the host it reported from: null means every host; an administrator's row of a module wins over its collectors' rows on every host) and its state (noKinds, notAllowed: a host refuses the folder because it is not under the host's readRoots, problem, notSent, waiting, read), and each kind of it with what each host reports." + Admin)]
+        [Description("The module table of a root product (#2118): each module with its log folder, who set it (origin administrator, or collector with the host it reported from: null means every host; an administrator's row of a module wins over its collectors' rows on every host) and its state (noKinds, notAllowed: a host refuses the folder because it is not under the host's readRoots, problem, notSent, waiting, read), and each kind of it with what each host reports. A reported row also lists the kinds its module declared through its collector (declaredKinds: name, mask, startPattern, vrl), read-only and not read yet." + Admin)]
         public ProductModuleLogsDto GetProductLogModules([Description("Root product id.")] Guid productId) =>
             McpToolErrors.Unwrap(_service.GetProductModules(productId, User));
 

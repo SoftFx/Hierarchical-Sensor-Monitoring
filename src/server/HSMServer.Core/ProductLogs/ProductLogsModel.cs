@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 
 namespace HSMServer.Core.ProductLogs
 {
@@ -178,7 +179,38 @@ namespace HSMServer.Core.ProductLogs
         // row and on a collector's row for every host.
         public string Host { get; init; }
 
+        // The kinds the module declared with its report (#2118 part 5a), those the server took; empty on an administrator's
+        // row. Stored and shown only: nothing composes them into a host configuration yet (part 5c).
+        public IReadOnlyList<LogDeclaredKind> DeclaredKinds { get; init; } = [];
+
         public bool IsReported => Origin == LogSourceOrigin.Collector;
+
+
+        // Value equality over the declared kinds too (a record compares a list by reference): the same report again is the
+        // same row, and changes nothing.
+        public bool Equals(LogModuleFolder other) =>
+            other is not null && Module == other.Module && Folder == other.Folder && Origin == other.Origin && Host == other.Host &&
+            (DeclaredKinds ?? []).SequenceEqual(other.DeclaredKinds ?? []);
+
+        public override int GetHashCode() => HashCode.Combine(Module, Folder, Origin, Host, (DeclaredKinds ?? []).Count);
+    }
+
+
+    /// <summary>
+    /// A kind a module declared for its logs through its collector (#2118 part 5a, a "declared kind"): the shape of a kind of
+    /// a type's tree with its parsing inline. <see cref="Name"/> is the value of the field <c>kind</c> of its lines,
+    /// <see cref="Mask"/> the files under the module's folder, <see cref="StartPattern"/> and <see cref="Vrl"/> its parsing
+    /// (null: none). Checked as an administrator's kind and parsing are (<see cref="ProductLogsValidator.CheckDeclaredKinds"/>).
+    /// </summary>
+    public sealed record LogDeclaredKind
+    {
+        public string Name { get; init; }
+
+        public string Mask { get; init; }
+
+        public string StartPattern { get; init; }
+
+        public string Vrl { get; init; }
     }
 
 

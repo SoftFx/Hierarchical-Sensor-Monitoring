@@ -1520,6 +1520,191 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(ProductLogsValidator.MaxReportedModuleFolders, service.GetProduct(product.Id).Value.Model.ModuleFolders.Count);
         }
 
+        // === Declared kinds (#2118, part 5a): taken with the report, stored with its row, shown; not read yet ===
+
+        private static readonly LogDeclaredKind EventKind = new() { Name = "event", Mask = "*.log" };
+
+        private static readonly LogDeclaredKind CountersKind = new() { Name = "counters", Mask = @"Counters\*.csv", StartPattern = @"^\d{4}-", Vrl = ".kind = \"counters\"" };
+
+        [Fact]
+        public async Task DeclaredKinds_AreStoredWithTheHostsRow_JournaledAndReplacedByTheNextReport_AndAReportWithoutThemStillWorks()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, [EventKind, CountersKind]));
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-b", "Api", "/var/log/api", collector, [CountersKind]));
+            // A collector before part 5 sends none: taken as before.
+            Assert.Null(service.ReportModuleFolder(product.Id, null, "Worker", "/var/log/worker", collector));
+
+            var rows = service.GetProduct(product.Id).Value.Model.ModuleFolders;
+            Assert.Equal([EventKind, CountersKind], rows.Single(r => r.Host == "host-a").DeclaredKinds);
+            // Each host's row keeps what its module declared there.
+            Assert.Equal([CountersKind], rows.Single(r => r.Host == "host-b").DeclaredKinds);
+            Assert.Empty(rows.Single(r => r.Module == "Worker").DeclaredKinds);
+            Assert.Contains(_records, r => r.PropertyName == "Reported module folder" &&
+                                           r.NewValue == @"Api on host-a: /var/log/api; declared kinds: event (*.log), counters (Counters\*.csv +start pattern +VRL)");
+            Assert.Contains(_records, r => r.PropertyName == "Reported module folder" && r.NewValue == "Worker on every host: /var/log/worker");
+
+            // Stored: a service started again reads the same.
+            Assert.Equal(rows, CreateService().GetProduct(product.Id).Value.Model.ModuleFolders);
+
+            // The same report again changes nothing.
+            var revision = service.GetProduct(product.Id).Value.Model.Revision;
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, [EventKind, CountersKind]));
+            Assert.Equal(revision, service.GetProduct(product.Id).Value.Model.Revision);
+
+            // A report is the module's whole declaration: the next one replaces the kinds, one without them leaves none.
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, [CountersKind with { Vrl = ".kind = \"other\"" }]));
+            Assert.Equal(revision + 1, service.GetProduct(product.Id).Value.Model.Revision);
+            Assert.Equal(".kind = \"other\"", service.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => r.Host == "host-a").DeclaredKinds.Single().Vrl);
+
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector));
+            Assert.Empty(service.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => r.Host == "host-a").DeclaredKinds);
+
+            // Not composed (part 5c reads them): the sources are those of the type's kinds alone.
+            Assert.Equal(["module:Api@host-a/k0", "module:Api@host-b/k0"], ModuleSourceIds(service, product.Id));
+        }
+
+        [Fact]
+        public async Task ABadDeclaredKind_IsRefusedAlone_TheFolderAndTheOtherKindsAreTaken_AndTheAnswerNamesEach()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+
+            LogDeclaredKind[] kinds =
+            [
+                EventKind,
+                new() { Name = "escape", Mask = "../other/*.log" },
+                new() { Name = "text", Mask = "*.txt" },
+                new() { Name = "logs", Mask = "*.log", Vrl = "log(\"x\")" },
+                new() { Name = "open", Mask = "*.log", StartPattern = "(abc" },
+                new() { Name = "ahead", Mask = "*.log", StartPattern = "(?=x)" },
+                new() { Name = "secret", Mask = "*.log", StartPattern = "SECRET[a.b]" },
+                new() { Name = "bad name", Mask = "*.log" },
+                new() { Name = "event", Mask = "again *.log" },
+                null,
+                CountersKind,
+            ];
+
+            var answer = service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, kinds);
+
+            Assert.StartsWith("The log folder is taken; 9 of its 11 declared kinds are refused and not stored: ", answer);
+            Assert.Contains("kinds[1].mask:", answer);
+            Assert.Contains("kinds[2].mask: Only files ending with", answer);
+            Assert.Contains("kinds[3].vrl: VRL: the VRL function log is not allowed.", answer);
+            Assert.Contains("kinds[4].startPattern: The pattern does not close a group it opened.", answer);
+            Assert.Contains("kinds[5].startPattern:", answer);
+            Assert.Contains("kinds[6].startPattern: Must not contain 'SECRET['", answer);
+            Assert.Contains("kinds[7].name:", answer);
+            Assert.Contains("kinds[8].name: The kind 'event' is declared twice in the report.", answer);
+            Assert.Contains("kinds[9]: A kind must not be null.", answer);
+            Assert.DoesNotContain("kinds[0]", answer);
+            Assert.DoesNotContain("kinds[10]", answer);
+
+            var row = Assert.Single(service.GetProduct(product.Id).Value.Model.ModuleFolders);
+            Assert.Equal(("/var/log/api", "host-a"), (row.Folder, row.Host));
+            Assert.Equal([EventKind, CountersKind], row.DeclaredKinds);
+
+            // The same report again writes nothing, and answers the same refusals.
+            var revision = service.GetProduct(product.Id).Value.Model.Revision;
+            Assert.Equal(answer, service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, kinds));
+            Assert.Equal(revision, service.GetProduct(product.Id).Value.Model.Revision);
+
+            // A bad folder still refuses the whole report, kinds and all.
+            Assert.StartsWith("The log folder report is refused", service.ReportModuleFolder(product.Id, "host-a", "Api", "relative", collector, [EventKind]));
+            Assert.Equal(revision, service.GetProduct(product.Id).Value.Model.Revision);
+        }
+
+        [Fact]
+        public async Task DeclaredKinds_AreCappedPerModuleAndPerProduct_AndAReportPastACapIsRefusedWhole()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+
+            static LogDeclaredKind[] Kinds(int count, string vrl = null) =>
+                [.. Enumerable.Range(0, count).Select(i => new LogDeclaredKind { Name = $"k{i}", Mask = $"*.{i}.log", Vrl = vrl })];
+
+            // Per module: at most MaxKindsPerModule in a report.
+            var tooMany = service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, Kinds(ProductLogsValidator.MaxKindsPerModule + 1));
+            Assert.Contains($"declares {ProductLogsValidator.MaxKindsPerModule + 1} kinds, at most {ProductLogsValidator.MaxKindsPerModule}", tooMany);
+            Assert.Empty(service.GetProduct(product.Id).Value.Model.ModuleFolders);
+
+            // Per product: at most MaxDeclaredKinds over all reported rows.
+            var hosts = ProductLogsValidator.MaxDeclaredKinds / ProductLogsValidator.MaxKindsPerModule;
+
+            for (var i = 0; i < hosts; i++)
+                Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector, Kinds(ProductLogsValidator.MaxKindsPerModule)));
+
+            var overProduct = service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector, Kinds(1));
+            Assert.Contains($"{ProductLogsValidator.MaxDeclaredKinds + 1} declared kinds, at most {ProductLogsValidator.MaxDeclaredKinds}", overProduct);
+            Assert.Equal(hosts, service.GetProduct(product.Id).Value.Model.ModuleFolders.Count);
+
+            // A report that declares nothing is still taken, and a host's next report that adds nothing is too.
+            Assert.Null(service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector));
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-0", "Api", "/var/log/api-2", collector, Kinds(ProductLogsValidator.MaxKindsPerModule)));
+
+            // The row stays as it was when its report is refused: host-0 declared 50 kinds; 51 is refused whole.
+            service.ReportModuleFolder(product.Id, "host-0", "Api", "/var/log/api-3", collector, Kinds(ProductLogsValidator.MaxKindsPerModule + 1));
+            var host0 = service.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => r.Host == "host-0");
+            Assert.Equal(("/var/log/api-2", ProductLogsValidator.MaxKindsPerModule), (host0.Folder, host0.DeclaredKinds.Count));
+        }
+
+        [Fact]
+        public async Task DeclaredKinds_AreCappedInBytesPerProduct()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+            var vrl = "# " + new string('x', 63_998);
+
+            static LogDeclaredKind[] Kinds(int count, string vrl) =>
+                [.. Enumerable.Range(0, count).Select(i => new LogDeclaredKind { Name = $"k{i}", Mask = $"*.{i}.log", Vrl = vrl })];
+
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, Kinds(10, vrl)));
+
+            var refused = service.ReportModuleFolder(product.Id, "host-b", "Api", "/var/log/api", collector, Kinds(7, vrl));
+            Assert.Contains($"at most {ProductLogsValidator.MaxDeclaredKindBytes}", refused);
+            Assert.Single(service.GetProduct(product.Id).Value.Model.ModuleFolders);
+
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-b", "Api", "/var/log/api", collector, Kinds(6, vrl)));
+            Assert.Equal(16, service.GetProduct(product.Id).Value.Model.ModuleFolders.Sum(r => r.DeclaredKinds.Count));
+        }
+
+        [Fact]
+        public async Task RemovingAReportedRowByHand_RemovesItsDeclaredKinds()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, [EventKind]));
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-b", "Api", "/var/log/api", collector, [CountersKind]));
+            _records.Clear();
+
+            Assert.True(service.RemoveReportedModuleFolder(product.Id, "Api", "host-a", Admin).Success);
+
+            var row = Assert.Single(service.GetProduct(product.Id).Value.Model.ModuleFolders);
+            Assert.Equal([CountersKind], row.DeclaredKinds);
+            Assert.Equal("Api on host-a: /var/log/api; declared kinds: event (*.log)", Assert.Single(_records).OldValue);
+            Assert.Equal([row], CreateService().GetProduct(product.Id).Value.Model.ModuleFolders);
+
+            // The module's next report brings back what it declares then, as a first report.
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector));
+            Assert.Empty(service.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => r.Host == "host-a").DeclaredKinds);
+        }
+
+        // A row stored before part 5a has no kinds field: it reads as a row without declared kinds, and a row without them is
+        // stored as before (no field).
+        [Fact]
+        public async Task AStoredRowWithoutTheKindsField_ReadsAsARowWithoutDeclaredKinds()
+        {
+            var product = await AddProductAsync();
+            var json = $"{{\"ProductId\":\"{product.Id}\",\"LastSeenOwnName\":\"{product.DisplayName}\",\"ModuleFolders\":" +
+                       "[{\"Module\":\"Api\",\"Folder\":\"/var/log/api\",\"Origin\":2,\"Host\":\"host-a\"}],\"Revision\":3}";
+            _databaseCoreManager.DatabaseCore.PutProductLogs(JsonSerializer.Deserialize<ProductLogsEntity>(json));
+
+            var row = Assert.Single(CreateService().GetProduct(product.Id).Value.Model.ModuleFolders);
+            Assert.Equal(("Api", "host-a", LogSourceOrigin.Collector), (row.Module, row.Host, row.Origin));
+            Assert.Empty(row.DeclaredKinds);
+
+            Assert.Null(ProductLogsEntityMapper.ToEntity(new HSMServer.Core.ProductLogs.ProductLogs { ModuleFolders = [row] }).ModuleFolders.Single().Kinds);
+            Assert.Equal(2, ProductLogsEntityMapper.ToEntity(new HSMServer.Core.ProductLogs.ProductLogs { ModuleFolders = [row with { DeclaredKinds = [EventKind, CountersKind] }] })
+                .ModuleFolders.Single().Kinds.Count);
+        }
+
         // === The cap of a product's module sources (#2118, part 4): one per effective row and kind, at most MaxKinds ===
 
         private static LogTypeModule ModuleOf(string name, int kinds) =>

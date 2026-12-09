@@ -112,7 +112,9 @@ differ by exactly that one member (pinned by `WireFormatGoldenLockTests` ↔ `Na
 {"Type":1,"ComputerName":"host-a","Module":"Api","Folder":"/var/log/api","Key":null,"Path":"host-a/Api"}
 ```
 
-What the server does with it: `aicontext/features/server/product-logs/feature.md`, "A folder the module reports".
+- **`Kinds` (#2118 part 5a, HSMSensorDataObjects 3.5.0) is omitted when unused**, like `previousPaths`: the kinds the module declares, a list of `LogKindDeclaration { Name, Mask, StartPattern, Vrl }` (the shape of a kind of a product type's tree with its parsing inline; `StartPattern` and `Vrl` optional). The managed collector's `JsonRequestConverter` drops a null member, so a report without kinds keeps the bytes above (the golden is unchanged). When present it sits right after `Folder` (the DTO declaration order). No collector sends it yet: the collector call is part 5b, which pins its bytes in both collectors. A server before 3.5.0 ignores the member. A server that reads it stores and shows the kinds and does not read them yet (part 5c); a bad kind is left out alone and named in the per-path answer of the `200` while the folder and the other kinds are taken (`The log folder is taken; N of its M declared kinds are refused and not stored: kinds[i]...`); a report past a cap (more than 50 kinds, a product past 500 declared kinds or 1 MiB of their text) is refused whole.
+
+What the server does with it: `aicontext/features/server/product-logs/feature.md`, "A folder the module reports" and "Kinds the module declares".
 
 ### Table sensor registration (#1845)
 
