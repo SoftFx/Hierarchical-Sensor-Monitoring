@@ -173,7 +173,12 @@ pub fn parse_bytes(bytes: &[u8], own_key: Option<&str>) -> Parsed {
 /// problems; after [`MAX_KEYS`] keys the rest is one problem.
 pub fn parse(text: &str, own_key: Option<&str>) -> Parsed {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let own = own_key.map(|key| key.trim().to_ascii_lowercase());
+    // Every lower-case copy is a `Key`, overwritten when it goes: the agent's own here, each line's
+    // below (one that is refused as well).
+    let own = own_key.map(|key| Key {
+        line: 0,
+        value: key.trim().to_ascii_lowercase(),
+    });
     let mut parsed = Parsed::default();
     for (index, raw) in text.split('\n').enumerate() {
         let line = index + 1;
@@ -185,15 +190,18 @@ pub fn parse(text: &str, own_key: Option<&str>) -> Parsed {
             parsed.problems.push(Problem::at(line, NOT_A_KEY));
             continue;
         }
-        let key = entry.to_ascii_lowercase();
-        if own.as_deref() == Some(key.as_str()) {
+        let key = Key {
+            line,
+            value: entry.to_ascii_lowercase(),
+        };
+        if own.as_ref().is_some_and(|own| own.value == key.value) {
             parsed.problems.push(Problem::at(
                 line,
                 "this agent's own access key: it serves its own product already",
             ));
             continue;
         }
-        if let Some(earlier) = parsed.keys.iter().find(|k| k.value == key) {
+        if let Some(earlier) = parsed.keys.iter().find(|k| k.value == key.value) {
             parsed.problems.push(Problem::at(
                 line,
                 format!("the same key as line {}", earlier.line),
@@ -209,7 +217,7 @@ pub fn parse(text: &str, own_key: Option<&str>) -> Parsed {
             ));
             break;
         }
-        parsed.keys.push(Key { line, value: key });
+        parsed.keys.push(key);
     }
     parsed
 }
@@ -234,20 +242,25 @@ pub enum Check {
 /// `text` with every spelling of `key` (any case, with or without its hyphens) replaced.
 pub fn redact(text: &str, key: &str) -> String {
     let mut out = text.to_string();
-    let plain = key.replace('-', "");
+    // The copies of the key made here are overwritten when they go, the text's lower case too.
+    let mut plain = key.replace('-', "");
     for needle in [key, plain.as_str()] {
         if needle.len() < 8 {
             continue;
         }
-        let needle = needle.to_ascii_lowercase();
+        let mut needle = needle.to_ascii_lowercase();
         loop {
-            let lower = out.to_ascii_lowercase();
-            match lower.find(&needle) {
+            let mut lower = out.to_ascii_lowercase();
+            let found = lower.find(&needle);
+            wipe(&mut lower);
+            match found {
                 Some(at) => out.replace_range(at..at + needle.len(), "<key>"),
                 None => break,
             }
         }
+        wipe(&mut needle);
     }
+    wipe(&mut plain);
     out
 }
 

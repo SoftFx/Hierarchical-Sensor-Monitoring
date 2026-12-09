@@ -95,10 +95,14 @@ impl<C: KeyCheck> Checker<C> {
         // Room for the most read at once: a growing buffer would leave keys where it was.
         let mut bytes = Vec::with_capacity(MAX_BYTES + 1);
         Some(
-            file.take(MAX_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-                .map_err(|error| Problem::file(format!("cannot be read: {error}"))),
+            match file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes) {
+                Ok(_) => Ok(bytes),
+                Err(error) => {
+                    // What was read before the error is overwritten too.
+                    product_keys::wipe_bytes(&mut bytes);
+                    Err(Problem::file(format!("cannot be read: {error}")))
+                }
+            },
         )
     }
 
