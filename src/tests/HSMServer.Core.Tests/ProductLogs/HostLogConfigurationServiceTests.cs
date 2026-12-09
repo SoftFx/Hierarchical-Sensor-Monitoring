@@ -10,12 +10,25 @@ using HSMServer.Core.Tests.Infrastructure;
 using HSMServer.Core.Tests.MonitoringCoreTests;
 using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
 using HSMServer.Core.Tests.SensorApi;
+using HSMServer.Authentication;
+using HSMServer.Controllers;
+using HSMServer.Core.Cache;
+using HSMServer.Middleware;
+using HSMServer.Middleware.Telemetry;
 using HSMServer.SensorApi;
+using HSMServer.ServerConfiguration;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Moq;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Threading.Tasks;
 using Xunit;
 
@@ -236,6 +249,93 @@ namespace HSMServer.Core.Tests.ProductLogs
                 Assert.False(string.IsNullOrEmpty(check.Message));
                 Assert.DoesNotContain(key.Id.ToString(), check.Message, StringComparison.OrdinalIgnoreCase);
             }
+        }
+
+        // Through the server's own pipeline: the telemetry middleware (which registers every request with a Key header as
+        // that key's use, and answers 406 to a key it cannot resolve) runs before the action. The check is exempt: the
+        // action answers every key, and nothing records the check as the key's use.
+        [Fact]
+        public async Task AKeyCheck_ThroughThePipeline_IsAnsweredByTheAction_AndRecordsNoUse()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var valid = AddKey(a, LogKey);
+            var blocked = AddKey(a, LogKey, KeyState.Blocked);
+            var telemetry = new Mock<ISensorApiTelemetry>();
+
+            using var host = await StartKeyCheckHostAsync(hosts, telemetry.Object);
+            using var client = host.GetTestClient();
+
+            async Task<(HttpStatusCode Status, string Body)> Check(string key)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, "/api/agent/key");
+                request.Headers.TryAddWithoutValidation("Key", key);
+                using var response = await client.SendAsync(request);
+
+                return (response.StatusCode, await response.Content.ReadAsStringAsync());
+            }
+
+            Assert.Equal(HttpStatusCode.Unauthorized, (await Check(Guid.NewGuid().ToString())).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await Check("not-a-key")).Status);
+
+            var refused = await Check(blocked.Id.ToString());
+            Assert.Equal(HttpStatusCode.Forbidden, refused.Status);
+            Assert.DoesNotContain(a.DisplayName, refused.Body);
+
+            var lastUse = (valid.LastUseTime, valid.LastIP);
+            var answer = await Check(valid.Id.ToString());
+            Assert.Equal(HttpStatusCode.OK, answer.Status);
+            using (var json = System.Text.Json.JsonDocument.Parse(answer.Body))
+            {
+                Assert.Equal(a.DisplayName, json.RootElement.GetProperty("product").GetString());
+                Assert.True(json.RootElement.GetProperty("canSendLogs").GetBoolean());
+            }
+
+            Assert.True(_valuesCache.TryGetKey(valid.Id, out var stored, out _));
+            Assert.Equal(lastUse, (stored.LastUseTime, stored.LastIP));
+            telemetry.Verify(t => t.AddRequest(It.IsAny<PublicApiRequestInfo>(), It.IsAny<long?>()), Times.Never);
+            telemetry.Verify(t => t.AddResponse(It.IsAny<PublicApiRequestInfo>(), It.IsAny<long?>()), Times.Never);
+            Assert.Empty(hosts.GetStates(a.Id).Deliveries);
+        }
+
+        // The pipeline pieces the check passes through in the app: routing, the telemetry middleware, authorization
+        // (the controller requires it, the action allows anonymous), the agent controller.
+        private async Task<IHost> StartKeyCheckHostAsync(HostLogConfigurationService hosts, ISensorApiTelemetry telemetry)
+        {
+            var config = new Mock<IServerConfig>();
+            var host = Host.CreateDefaultBuilder()
+                .UseEnvironment(Environments.Development)
+                .ConfigureWebHost(web =>
+                {
+                    web.UseTestServer();
+                    web.ConfigureServices(services =>
+                    {
+                        services.AddRouting();
+                        services.AddControllers().AddApplicationPart(typeof(AgentController).Assembly);
+                        services.AddAuthentication();
+                        services.AddAuthorization();
+
+                        services.AddSingleton<ITreeValuesCache>(_valuesCache);
+                        services.AddSingleton(telemetry);
+                        services.AddSingleton(hosts);
+                        services.AddSingleton(new Mock<IUserManager>().Object);
+                        services.AddSingleton(config.Object);
+                    });
+                    web.Configure(app =>
+                    {
+                        app.UseRouting();
+                        app.UseAuthentication();
+                        app.UseAuthorization();
+                        app.UseMiddleware<TelemetryMiddleware>();
+                        app.UseEndpoints(endpoints => endpoints.MapControllers());
+                    });
+                })
+                .Build();
+
+            _disposables.Add(host);
+            await host.StartAsync();
+
+            return host;
         }
 
         [Theory]
