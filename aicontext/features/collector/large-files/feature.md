@@ -189,8 +189,14 @@ as soon as it is taken, as a queued value does.
   the uploader's stop has given them back, and the uploader's stop gives them back only once the file queue's loop is
   over (stopped, or past its stop bound, in which case the file queue is not drained) (#2013): given back while that
   loop still ran, a value could be taken and sent by it, its send cut by the queue's stop after the server had stored
-  the frame, and sent again by the drain. So the drain is the only sender of a given-back value: it sends it at most once
-  (not at all when the file queue is not drained, or an earlier value send of the drain failed). A routed value whose
+  the frame, and sent again by the drain. So the drain is the only sender of a given-back value: it sends it at most once.
+  When it does not send it, the value is not lost unsaid. Either the file queue is drained and the drain does not reach it (an
+  earlier value send of the drain failed, or the drain's budget was spent): it is discarded with the file queue's other
+  values, one Info line, `File queue discarded N item(s) during collector shutdown.` Or the file queue's loop did not stop
+  within its bound and the queue is not drained: a Stop leaves the value in the queue for the next Start, a Dispose drops
+  it with the file queue's rest (`N file value(s) were dropped: the collector was disposed before they were sent.`, an
+  Error, counted under the file queue). The drain's budget starts only once the values are given back (#2128), as the
+  native drain window opens after `ReleaseRoutedLargeFiles`: the wait for the upload in progress is not the drain's. A routed value whose
   upload had begun is dropped and counted as soon as the upload in progress is over, before that wait. The
   native collector gives them back once its worker is joined (`LargeFiles::StopUploader` before the worker's stop,
   `LargeFiles::ReleaseRouted` after it). Conformance: `large_file_contract`,
