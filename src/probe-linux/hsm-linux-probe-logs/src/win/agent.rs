@@ -202,6 +202,8 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
                                 || last_policy != policy
                                 || (report.retry_wanted()
                                     && mono.saturating_duration_since(*at) >= self.retry_period)
+                                // The `local` folder changed (#2118 part 8): judged again.
+                                || report.local_changed(&self.applier.layout.local_dir())
                         }
                     };
                     if due {
@@ -235,6 +237,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
                 complete: report.complete(),
                 problem: problem_of(report),
             });
+            status.local.clone_from(&report.local);
             status
                 .problems
                 .extend(report.checkpoint_problems.iter().cloned());
@@ -368,7 +371,7 @@ mod tests {
     struct Accept;
 
     impl Validator for Accept {
-        fn validate(&mut self, _files: &[PathBuf]) -> Result<(), String> {
+        fn validate(&mut self, _files: &[PathBuf], _dirs: &[PathBuf]) -> Result<(), String> {
             Ok(())
         }
     }
@@ -419,7 +422,32 @@ mod tests {
         let dir = base.join(format!("hsm-win-agent-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        protect(&dir);
         dir
+    }
+
+    /// Only SYSTEM, the Administrators and this account on `dir` and below, as on the agent's
+    /// state directory: a %TEMP% may grant others more, which the trust check of the `local`
+    /// folder (#2118 part 8) refuses.
+    fn protect(dir: &Path) {
+        let user = format!(
+            "{}\\{}:(OI)(CI)F",
+            std::env::var("USERDOMAIN").unwrap(),
+            std::env::var("USERNAME").unwrap()
+        );
+        let status = std::process::Command::new("icacls")
+            .arg(dir)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                &user,
+            ])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls {}", dir.display());
     }
 
     /// #2118, part 4, on the Windows agent: the folder marked with this host's NetBIOS name (in

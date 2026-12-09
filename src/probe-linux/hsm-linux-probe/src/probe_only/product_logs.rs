@@ -335,7 +335,12 @@ impl ProductLogs<'_> {
                 }
             }
             if let Some(sensor) = &self.sensors.configuration {
-                if let Err(error) = sensor.add_with(text, collector_status(*status), None) {
+                // The comment: the `local` folder's line (#2118 part 8).
+                if let Err(error) = sensor.add_with(
+                    text,
+                    collector_status(*status),
+                    readings.configuration_comment.as_deref(),
+                ) {
                     problems.push(format!("{CONFIGURATION}: {error}"));
                 }
             }

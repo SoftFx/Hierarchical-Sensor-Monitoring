@@ -75,7 +75,8 @@ namespace hsm::agent::vector
 
     StateZone ZoneOf(const std::wstring& name)
     {
-        if (EqualsIgnoreCase(name, L"config") || EqualsIgnoreCase(name, L"incoming") || EqualsIgnoreCase(name, L"shared"))
+        if (EqualsIgnoreCase(name, L"config") || EqualsIgnoreCase(name, L"local") || EqualsIgnoreCase(name, L"incoming") ||
+            EqualsIgnoreCase(name, L"shared"))
             return StateZone::Read;
         if (EqualsIgnoreCase(name, L"data") || EqualsIgnoreCase(name, L"metrics"))
             return StateZone::Write;
@@ -84,7 +85,8 @@ namespace hsm::agent::vector
 
     const std::vector<std::wstring>& StateFolders()
     {
-        static const std::vector<std::wstring> folders{ L"config", L"incoming", L"shared", L"data", L"metrics", L"staging", L"handover" };
+        static const std::vector<std::wstring> folders{ L"config",  L"local",   L"incoming", L"shared",
+                                                        L"data",    L"metrics", L"staging",  L"handover" };
         return folders;
     }
 
@@ -136,6 +138,10 @@ namespace hsm::agent::vector
     {
         return "O:" + who.owner + "D:PAI" + Full(who, "") + Ace("A", "", "FR", who.users);
     }
+
+    std::string ReadRootAce(const std::string& vector) { return Ace("A", "OICI", Hex(rights::kReadExecute), vector); }
+
+    std::string ReadRootParentAce(const std::string& vector) { return Ace("A", "", Hex(rights::kPassThrough), vector); }
 
     std::string ServiceSidString(const std::wstring& service_name)
     {

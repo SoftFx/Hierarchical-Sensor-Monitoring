@@ -6,6 +6,9 @@
 //! `ignored_header_bytes`, and a first line longer than `max_line_bytes`. Once Vector has read
 //! everything, every checkpoint it wrote must be one the agent predicts, at the file's size.
 //!
+//! The same binary reads a module's file with a start pattern (#2118, part 3), rendered by the
+//! agent's own `schema::render`: a stack trace arrives as one event.
+//!
 //! The same code reads the checkpoints on both agents, so the test runs on both systems against
 //! each one's pinned Vector (`src/vector/vector.pin`). `#[ignore]`d because it needs that binary:
 //!
@@ -331,5 +334,152 @@ fn the_agent_reads_the_checkpoints_of_the_bundled_vector() {
     }
 
     drop(vector_process);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The scratch folder by its long name: a Windows agent refuses an 8.3 name (`USERNA~1`) in a
+/// `root`, and the path of `%TEMP%` often holds one.
+#[cfg(feature = "helper")]
+fn long_scratch_dir() -> PathBuf {
+    let dir = scratch_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let dir = fs::canonicalize(&dir).unwrap().display().to_string();
+    PathBuf::from(dir.strip_prefix(r"\\?\").unwrap_or(&dir))
+}
+
+/// #2118, part 3: a module's kind whose parsing has a start pattern. The agent renders the
+/// `file` source (`schema::render`, as it writes it into Vector's folder) and the bundled Vector
+/// reads a file of two records, the first a stack trace of four lines: two events arrive, the
+/// stack trace as one, its lines joined by line breaks. The sink is a local file instead of the
+/// store.
+#[cfg(feature = "helper")]
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; build-deb.sh and the agent lanes run it"]
+fn a_start_pattern_makes_a_stack_trace_one_event() {
+    use hsm_linux_probe_logs::policy::Policy;
+    use hsm_linux_probe_logs::schema;
+    use serde_json::Value;
+
+    let vector = std::env::var_os("HSM_VECTOR_BIN")
+        .map(PathBuf::from)
+        .expect("HSM_VECTOR_BIN must name the Vector binary the package ships");
+
+    let root = long_scratch_dir();
+    let folder = root.join("logs").join("api");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(root.join("data")).unwrap();
+    let stack_trace = [
+        "2026-12-08 10:00:00.120 ERROR Request failed",
+        "System.InvalidOperationException: The order is closed",
+        "   at Billing.Api.Orders.Close(Int64 id)",
+        "   at Billing.Api.Program.Main()",
+    ];
+    let next = "2026-12-08 10:00:01.005 INFO Request done";
+    fs::write(
+        folder.join("2026-12-08 Info.log"),
+        format!("{}\n{next}\n", stack_trace.join("\n")),
+    )
+    .unwrap();
+
+    let pattern = r"^\d{4}-\d{2}-\d{2} ";
+    let folder_text = folder.display().to_string();
+    let (spec, policy) = if cfg!(windows) {
+        let policy = Policy::parse_for(
+            &json!({"sinkHosts": ["logs.example.com"], "readRoots": [folder_text]}).to_string(),
+            hsm_linux_probe_logs::platform::Platform::windows(r"C:\ProgramData").unwrap(),
+        )
+        .unwrap();
+        let spec = json!({"sources": {"api": {
+            "type": "file", "root": folder_text, "include": ["* Info.log"],
+            "maxLineBytes": 4194304, "retentionSecs": 2592000,
+            "logFilesOnly": true, "startPattern": pattern
+        }}});
+        (spec, policy)
+    } else {
+        let policy = Policy::parse(
+            &json!({"sinkHosts": ["logs.example.com"], "readRoots": [folder_text]}).to_string(),
+        )
+        .unwrap();
+        let spec = json!({"sources": {"api": {
+            "type": "file", "include": [format!("{folder_text}/* Info.log")],
+            "maxLineBytes": 4194304, "retentionSecs": 2592000,
+            "logFilesOnly": true, "startPattern": pattern
+        }}});
+        (spec, policy)
+    };
+    let rendered: Value = serde_json::from_str(&schema::render(&spec, &policy).unwrap()).unwrap();
+    assert_eq!(
+        rendered["sources"]["api"]["multiline"]["mode"],
+        "halt_before"
+    );
+
+    let out = root.join("out.json");
+    let config_path = root.join("vector.json");
+    fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&json!({
+            "data_dir": root.join("data"),
+            "sources": rendered["sources"],
+            "sinks": {"out": {
+                "type": "file", "inputs": ["api"], "path": out,
+                "encoding": {"codec": "json"},
+            }},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let log_path = root.join("vector.log");
+    let log = fs::File::create(&log_path).unwrap();
+    let mut command = Command::new(&vector);
+    command
+        .arg("--config")
+        .arg(&config_path)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    #[cfg(windows)]
+    for name in ["SystemRoot", "SystemDrive", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut vector_process = VectorProcess(command.spawn().expect("start Vector"));
+
+    // The last record is sent once no line followed it for the multiline timeout.
+    let started = Instant::now();
+    let messages = loop {
+        let messages: Vec<String> = fs::read_to_string(&out)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let event: Value = serde_json::from_str(line).unwrap();
+                event["message"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        if messages.len() >= 2 || started.elapsed() > DEADLINE {
+            break messages;
+        }
+        if let Ok(Some(status)) = vector_process.0.try_wait() {
+            panic!(
+                "Vector exited early ({status}):\n{}",
+                fs::read_to_string(&log_path).unwrap_or_default()
+            );
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
+    // Nothing more arrives after the two.
+    thread::sleep(Duration::from_secs(2));
+    let total = fs::read_to_string(&out).unwrap_or_default().lines().count();
+    drop(vector_process);
+
+    assert_eq!(
+        messages,
+        vec![stack_trace.join("\n"), next.to_string()],
+        "Vector's log:\n{}",
+        fs::read_to_string(&log_path).unwrap_or_default()
+    );
+    assert_eq!(total, 2, "events beyond the two records");
     let _ = fs::remove_dir_all(&root);
 }

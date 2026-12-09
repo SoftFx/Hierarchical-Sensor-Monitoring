@@ -75,7 +75,7 @@ impl WinValidate {
 }
 
 impl Validator for WinValidate {
-    fn validate(&mut self, files: &[PathBuf]) -> Result<(), String> {
+    fn validate(&mut self, files: &[PathBuf], dirs: &[PathBuf]) -> Result<(), String> {
         let mut args: Vec<OsString> = ["validate", "--no-environment", "--resolve-secrets"]
             .iter()
             .map(OsString::from)
@@ -83,6 +83,10 @@ impl Validator for WinValidate {
         for file in files {
             args.push("--config-json".into());
             args.push(file.as_os_str().to_owned());
+        }
+        for dir in dirs {
+            args.push("--config-dir".into());
+            args.push(dir.as_os_str().to_owned());
         }
         let output = run_restricted(&self.binary, &args, self.timeout, self.memory_limit)?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();

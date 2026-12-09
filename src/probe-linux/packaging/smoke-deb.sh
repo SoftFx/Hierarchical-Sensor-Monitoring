@@ -263,6 +263,9 @@ VPASSWD="$(getent passwd hsm-vector)" || fail "postinst did not create the hsm-v
 [[ "$VPASSWD" == *":/nonexistent:/usr/sbin/nologin" ]] || fail "hsm-vector has an unexpected home or shell"
 [[ "$(stat -c '%U:%G %a' /var/lib/hsm-vector)" == "root:hsm-vector 750" ]] ||
     fail "/var/lib/hsm-vector is $(stat -c '%U:%G %a' /var/lib/hsm-vector), expected root:hsm-vector 750"
+# The local folder (#2118 part 8): Vector's second --config-dir, empty, root's, Vector's group reads.
+[[ "$(stat -c '%U:%G %a' /var/lib/hsm-vector/local)" == "root:hsm-vector 750" ]] ||
+    fail "/var/lib/hsm-vector/local is $(stat -c '%U:%G %a' /var/lib/hsm-vector/local), expected root:hsm-vector 750"
 cmp /usr/share/hsm-linux-probe/logs-policy.example.json /etc/hsm-linux-probe/logs-policy.json ||
     fail "postinst did not seed /etc/hsm-linux-probe/logs-policy.json"
 [[ "$(stat -c '%U %a' /etc/hsm-linux-probe/logs-policy.json)" == "root 644" ]] ||
@@ -286,7 +289,7 @@ grep -qx 'TemporaryFileSystem=/:ro' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service does not start from an empty root"
 grep -qx 'PrivatePIDs=yes' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service shares the host's PID namespace"
-grep -qx 'BindReadOnlyPaths=/var/lib/hsm-vector/config /var/lib/hsm-vector/shared' /lib/systemd/system/hsm-vector.service ||
+grep -qx 'BindReadOnlyPaths=/var/lib/hsm-vector/config /var/lib/hsm-vector/local /var/lib/hsm-vector/shared' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service binds more of the helper's state than config/ and shared/"
 # Each unit requires the unit that makes its view, which is part of it.
 for unit in hsm-vector:read hsm-linux-probe-logs:delete; do
@@ -298,6 +301,60 @@ for unit in hsm-vector:read hsm-linux-probe-logs:delete; do
         fail "$name.service does not get its view from $name-view.service"
     fi
 done
+
+echo "==> allowing a folder on the host in one action (#2118 part 7)"
+# On a copy of the policy and a unit folder of its own, so the checks above and below keep the
+# packaged files. No systemd as PID 1 here: a systemctl first in PATH records what it is asked.
+ALLOW="$(mktemp -d)"
+install -m 0644 /etc/hsm-linux-probe/logs-policy.json "$ALLOW/policy.json"
+mkdir -p "$ALLOW/bin" /srv/billing/logs/api /srv/open
+printf '#!/bin/sh\necho "$*" >>%s/systemctl.log\n' "$ALLOW" >"$ALLOW/bin/systemctl"
+chmod 0755 "$ALLOW/bin/systemctl"
+allow_folder() {
+    PATH="$ALLOW/bin:$PATH" hsm-linux-probe-logs --policy "$ALLOW/policy.json" --unit-folder "$ALLOW/units" \
+        --allow-folder "$@"
+}
+allow_folder /srv/billing/logs/ >"$ALLOW/out.log" 2>&1 || fail "--allow-folder failed: $(cat "$ALLOW/out.log")"
+cat "$ALLOW/out.log"
+grep -qF '"readRoots": ["/var/log/hsm","/srv/billing/logs"]' "$ALLOW/policy.json" ||
+    fail "--allow-folder did not add the folder to readRoots: $(cat "$ALLOW/policy.json")"
+for kept in '"sinkHosts": []' '"deletionRoots": ["/var/log/hsm"]' '"minRetentionSecs": 3600' \
+    '"deleteUndelivered": true' '"journaldUnits": []' '"containers": []'; do
+    grep -qF "$kept" "$ALLOW/policy.json" || fail "--allow-folder lost $kept: $(cat "$ALLOW/policy.json")"
+done
+[[ "$(stat -c '%U %a' "$ALLOW/policy.json")" == "root 644" ]] ||
+    fail "--allow-folder left the policy $(stat -c '%U %a' "$ALLOW/policy.json"), expected root 644"
+grep -qx 'BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/srv/billing/logs:/srv/billing/logs' \
+    "$ALLOW/units/hsm-vector.service.d/policy.conf" ||
+    fail "Vector's drop-in does not bind the allowed folder: $(cat "$ALLOW/units/hsm-vector.service.d/policy.conf" 2>&1)"
+[[ "$(cat "$ALLOW/systemctl.log")" == $'daemon-reload\ntry-restart hsm-linux-probe-logs hsm-vector' ]] ||
+    fail "--allow-folder asked systemd for: $(cat "$ALLOW/systemctl.log")"
+# Again, and for a folder below it: nothing to do, nothing written, systemd not asked.
+cp -p "$ALLOW/policy.json" "$ALLOW/before.json"
+for folder in /srv/billing/logs /srv/billing/logs/api; do
+    allow_folder "$folder" >"$ALLOW/out.log" 2>&1 || fail "--allow-folder $folder failed: $(cat "$ALLOW/out.log")"
+    grep -q "already allowed" "$ALLOW/out.log" || fail "--allow-folder $folder: $(cat "$ALLOW/out.log")"
+done
+cmp -s "$ALLOW/before.json" "$ALLOW/policy.json" || fail "--allow-folder changed the policy for a covered folder"
+[[ "$(wc -l <"$ALLOW/systemctl.log")" -eq 2 ]] || fail "--allow-folder asked systemd again for a covered folder"
+# Refused, the policy untouched: a relative folder, a missing one, one another user could replace
+# (the view would leave it out), and a caller that is not root.
+chmod 0777 /srv/open
+mkdir -p /srv/open/logs
+for folder in srv/logs /srv/missing /srv/open/logs; do
+    if allow_folder "$folder" >"$ALLOW/out.log" 2>&1; then
+        fail "--allow-folder took $folder: $(cat "$ALLOW/out.log")"
+    fi
+    grep -q "nothing was changed" "$ALLOW/out.log" || fail "--allow-folder $folder: $(cat "$ALLOW/out.log")"
+done
+if setpriv --reuid=hsm-vector --regid=hsm-vector --clear-groups \
+    hsm-linux-probe-logs --policy "$ALLOW/policy.json" --allow-folder /srv/other >"$ALLOW/out.log" 2>&1; then
+    fail "--allow-folder ran without root"
+fi
+grep -q "run it as root" "$ALLOW/out.log" || fail "--allow-folder without root: $(cat "$ALLOW/out.log")"
+cmp -s "$ALLOW/before.json" "$ALLOW/policy.json" || fail "a refused --allow-folder changed the policy"
+rm -rf /srv/billing /srv/open
+# (end of the --allow-folder checks)
 
 echo "==> run against an unreachable server, then SIGTERM"
 WORK="$(mktemp -d)"
@@ -330,7 +387,16 @@ fi
 echo "==> reinstall keeps an edited config (no conffile prompt)"
 sed -i 's/"level": "info"/"level": "warn"/' /etc/hsm-linux-probe/config.json
 EDITED="$(sha256sum /etc/hsm-linux-probe/config.json)"
+# The local folder (#2118 part 8) loosened by hand, with a file in it: the configure puts the
+# folder back to root:hsm-vector 0750 and leaves the file as it is.
+chown nobody /var/lib/hsm-vector/local
+chmod 0777 /var/lib/hsm-vector/local
+printf '# kept\n' > /var/lib/hsm-vector/local/kept.toml
 apt-get install -y -qq --reinstall "$DEB" </dev/null >/dev/null
+[[ "$(stat -c '%U:%G %a' /var/lib/hsm-vector/local)" == "root:hsm-vector 750" ]] ||
+    fail "the reinstall left /var/lib/hsm-vector/local $(stat -c '%U:%G %a' /var/lib/hsm-vector/local)"
+[[ "$(cat /var/lib/hsm-vector/local/kept.toml)" == "# kept" ]] || fail "the reinstall changed a local file"
+rm /var/lib/hsm-vector/local/kept.toml
 [[ "$(sha256sum /etc/hsm-linux-probe/config.json)" == "$EDITED" ]] || fail "the reinstall changed the operator's config"
 if ls /etc/hsm-linux-probe/*.dpkg-* >/dev/null 2>&1; then
     fail "dpkg left conffile debris: $(ls /etc/hsm-linux-probe/)"
@@ -367,6 +433,7 @@ apt-get remove -y -qq hsm-linux-probe >/dev/null
 [[ ! -e /var/lib/hsm-vector/incoming ]] || fail "remove left the folder Vector's configuration is written in"
 [[ ! -e /var/lib/hsm-vector/secrets.json ]] || fail "remove left the log store's write login in secrets.json"
 [[ ! -e /var/lib/hsm-vector/shared ]] || fail "remove left the shared folder: $(ls -A /var/lib/hsm-vector/shared)"
+[[ -d /var/lib/hsm-vector/local ]] || fail "remove dropped the administrator's local Vector folder"
 [[ ! -e /run/hsm-linux-probe-view ]] || fail "remove left the views: $(find /run/hsm-linux-probe-view)"
 [[ -e /var/lib/hsm-vector/data/files_root/checkpoints.json ]] || fail "remove dropped Vector's read positions"
 [[ ! -e /var/lib/hsm-vector/applied.json ]] || fail "remove left the record of the applied configuration"

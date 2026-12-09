@@ -174,6 +174,96 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === Multi-line records (part 3) ===
+
+        // The start pattern of a kind's parsing is the startPattern of its source, for both agents; a kind without a parsing,
+        // or whose parsing has no start pattern, is composed as before.
+        [Fact]
+        public void AParsingsStartPattern_IsTheStartPatternOfItsKindsSource_OnBothPlatforms()
+        {
+            var linux = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), ProductWith(("Api", "/var/log/billing/api"))));
+            var windows = HostConfigurationComposerWindowsTests.Compose(InputWith(TypeWithTree(), ProductWith(("Api", @"D:\Logs\Billing\Api"))));
+
+            Assert.Null(HostConfigurationSchema.Check(linux.Configuration));
+            Assert.Null(HostConfigurationSchema.Check(windows.Configuration, HostPlatform.Windows));
+
+            foreach (var composition in new[] { linux, windows })
+            {
+                Assert.Equal(@"^\d{4}-", (string)Source(composition, "module:Api/info")["startPattern"]);
+                Assert.Null(Source(composition, "module:Api/errors")["startPattern"]);
+            }
+
+            // Only module sources carry one.
+            Assert.Equal(1, linux.Configuration.Files.Count(f => f.Spec.ToJsonString().Contains("startPattern")));
+        }
+
+        [Fact]
+        public void AParsingWithoutAStartPattern_ComposesItsSourceAsBefore_AndOneWithoutVrlStillJoinsLines()
+        {
+            var product = ProductWith(("Api", "/var/log/billing/api"));
+            var with = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), product));
+            var without = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree() with { Parsings = [new LogParsing { Name = "api-json", Vrl = ParsingVrl }] }, product));
+
+            var source = Source(without, "module:Api/info");
+            Assert.Null(source["startPattern"]);
+
+            // The file differs by the field alone.
+            var withSpec = Spec(with, "module:Api/info").DeepClone().AsObject();
+            withSpec["sources"]![with.Sources.Single(s => s.SourceId == "module:Api/info").ComponentId]!.AsObject().Remove("startPattern");
+            Assert.Equal(Spec(without, "module:Api/info").ToJsonString(), withSpec.ToJsonString());
+
+            // The other files do not change with it.
+            var changed = with.Configuration.Files.Zip(without.Configuration.Files).Where(p => p.First.Version != p.Second.Version).Select(p => p.First.Name);
+            Assert.Equal([with.Sources.Single(s => s.SourceId == "module:Api/info").FileName], changed);
+
+            // A start pattern with no VRL: the lines are joined and kept as text.
+            var joinOnly = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree() with { Parsings = [new LogParsing { Name = "api-json", StartPattern = @"^\[" }] }, product));
+            Assert.Null(HostConfigurationSchema.Check(joinOnly.Configuration));
+            Assert.Equal(@"^\[", (string)Source(joinOnly, "module:Api/info")["startPattern"]);
+            Assert.Single(Transforms(joinOnly, joinOnly.Sources.Single(s => s.SourceId == "module:Api/info").FileName));
+        }
+
+        [Fact]
+        public void TheHelperChecks_RefuseAStartPatternTheAgentsRefuse()
+        {
+            var composition = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), ProductWith(("Api", "/var/log/billing/api"))));
+            var windows = HostConfigurationComposerWindowsTests.Compose(InputWith(TypeWithTree(), ProductWith(("Api", @"D:\Logs\Billing\Api"))));
+
+            foreach (var (from, platform) in new[] { (composition, HostPlatform.Linux), (windows, HostPlatform.Windows) })
+            {
+                var entry = from.Sources.Single(s => s.SourceId == "module:Api/info");
+                var spec = HostConfigurationComposerTests.FileSpec(from, entry.FileName).DeepClone().AsObject();
+                var source = spec["sources"]![entry.ComponentId]!.AsObject();
+
+                foreach (var (bad, problem) in new (JsonNode Value, string Problem)[]
+                {
+                    (42, "startPattern is not text"),
+                    ("", "startPattern: empty"),
+                    (new string('a', HostConfigurationSchema.MaxStartPatternLength + 1), "startPattern: empty or longer"),
+                    ("^a\tb", "startPattern: control characters"),
+                    ("^SECRET[store.x]", "startPattern: SECRET["),
+                })
+                {
+                    source["startPattern"] = bad;
+                    Assert.Contains(problem, HostConfigurationSchema.CheckSpec(spec, platform));
+                }
+
+                source["startPattern"] = "^Ошибка";
+                Assert.Null(HostConfigurationSchema.CheckSpec(spec, platform));
+
+                // Whether it is a regex is the agent's check (schema.rs a_start_pattern_that_is_not_a_plain_regex_is_refused).
+                source["startPattern"] = @"^(\d{4}-";
+                Assert.Null(HostConfigurationSchema.CheckSpec(spec, platform));
+            }
+        }
+
+        private static JsonObject Spec(HostComposition composition, string sourceId) =>
+            HostConfigurationComposerTests.FileSpec(composition, composition.Sources.Single(s => s.SourceId == sourceId).FileName);
+
+        private static JsonObject Source(HostComposition composition, string sourceId) =>
+            Spec(composition, sourceId)["sources"]![composition.Sources.Single(s => s.SourceId == sourceId).ComponentId]!.AsObject();
+
+
         // === Provenance, not the shape of an id (Codex review) ===
 
         [Fact]
@@ -575,6 +665,23 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             Assert.Equal(ModuleLogState.NotAllowed, refused.State);
             Assert.Contains("web-1", refused.Detail);
+            // The row tells the host's administrator the one command that allows the folder on that host (#2118 part 7).
+            // The command is the line's end, alone: copied as it is, nothing after it becomes an argument.
+            Assert.EndsWith("To allow the folder, run this in a shell on web-1: sudo hsm-linux-probe-logs --allow-folder /var/log/billing/api", refused.Detail);
         }
+
+        [Theory]
+        [InlineData(HostPlatform.Linux, "/var/log/billing/api", "sudo hsm-linux-probe-logs --allow-folder /var/log/billing/api")]
+        [InlineData(HostPlatform.Linux, "/srv/my logs/it's", "sudo hsm-linux-probe-logs --allow-folder '/srv/my logs/it'\\''s'")]
+        [InlineData(HostPlatform.Windows, @"D:\Logs\Billing\Api\",
+            @"& ""$env:ProgramFiles\HSM Agent\hsm-agent.exe"" --allow-logs-folder 'D:\Logs\Billing\Api'")]
+        // PowerShell single quotes: '%' (CMD would expand %NAME% even in double quotes), '$' and spaces stay literal; a quote is doubled.
+        [InlineData(HostPlatform.Windows, @"D:\100% Logs\%TEMP%\it's $HOME",
+            @"& ""$env:ProgramFiles\HSM Agent\hsm-agent.exe"" --allow-logs-folder 'D:\100% Logs\%TEMP%\it''s $HOME'")]
+        // PowerShell reads a curly single quote as a quote too.
+        [InlineData(HostPlatform.Windows, "D:\\Logs\\it\u2019s",
+            "& \"$env:ProgramFiles\\HSM Agent\\hsm-agent.exe\" --allow-logs-folder 'D:\\Logs\\it\u2019\u2019s'")]
+        public void TheAllowFolderCommand_IsTheAgentsOwnForTheFoldersPlatform(HostPlatform platform, string folder, string expected) =>
+            Assert.Equal(expected, ModuleLogStates.AllowFolderCommand(platform, folder));
     }
 }

@@ -342,6 +342,9 @@ export interface LogHostsItem {
     status: string | null;
     skippedSources: { sourceId: string; reason: string }[];
     sourceProblems: { componentId: string; sourceId: string | null; state: string; detail: string | null }[];
+    // The host's line about its local Vector folder (#2118 part 8); null from an agent that sends none.
+    localConfig: string | null;
+    localConfigValid: boolean | null;
     lastSeen: string | null;
 }
 

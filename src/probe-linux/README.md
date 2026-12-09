@@ -1009,14 +1009,18 @@ nothing runs on its own yet:
   `Depends`.
 - **Its own unit**, `hsm-vector.service`, installed **disabled** and inert until the probe has written
   `/var/lib/hsm-vector/config/00-base.json`: `vector --config-dir /var/lib/hsm-vector/config
-  --watch-config --threads 2`, from 0.16.0 as its own system user `hsm-vector` (not root) with one
+  --config-dir /var/lib/hsm-vector/local --watch-config --threads 2` (`local`, from 0.18.8, is the
+  host administrator's own Vector configuration: postinst creates it empty and sets the folder itself
+  to root:hsm-vector 0750 on every configure, the probe never writes or deletes in it, refuses it while
+  anyone but root could write it, validates it with its own files and reports it as the comment of
+  the `Configuration` sensor; remove keeps it, purge deletes it), from 0.16.0 as its own system user `hsm-vector` (not root) with one
   ambient capability, `CAP_DAC_READ_SEARCH` (read every log file and the journal; nothing else in
   the bounding set), so a Vector made to misbehave cannot drive systemd over D-Bus or write outside
   `/var/lib/hsm-vector/data`; the Docker socket only through a `docker.conf` drop-in, written where
   the operator left the probe its Docker access (`docker-access.sh install hsm-vector`; the docker
   group is root-equivalent). Because the capability reads any file it can reach, the unit starts
   from an empty read-only root (`TemporaryFileSystem=/:ro`) and binds in only programs, CA
-  certificates, name resolution, its configuration and logins (`config/` and `shared/` of
+  certificates, name resolution, its configuration and logins (`config/`, `local/` and `shared/` of
   `/var/lib/hsm-vector`, read-only; not the helper's `staging/`, `applied.json` or `deleting.json`),
   its `data/`, and — from the `hsm-vector.service.d/policy.conf` drop-in the policy makes — the
   policy's read folders, the journal (only when `journaldUnits` names a unit) and the Docker socket
@@ -1083,6 +1087,19 @@ defence is its input.
   && sudo systemctl daemon-reload && sudo systemctl try-restart hsm-linux-probe-logs hsm-vector`;
   until then the helper reports the drop-ins, and a unit that started before they or the policy
   changed, as out of date.
+
+- **Allowing a folder** (#2118 part 7, 0.18.7): `sudo hsm-linux-probe-logs --allow-folder
+  /srv/billing/logs` does all of the above for one folder in one action: it adds the folder to
+  `readRoots` (unless a listed root already covers it: then it changes nothing; allowing a parent
+  folder covers the modules that appear under it later), keeps every other key of the file and
+  replaces it atomically (keeping the file's mode and owner), writes the drop-ins, and runs `systemctl daemon-reload` and
+  `systemctl try-restart hsm-linux-probe-logs hsm-vector`. No file permission is changed: Vector
+  reads through `CAP_DAC_READ_SEARCH`, and what it reads is cut down to the roots its unit binds. It
+  refuses, changing nothing, a relative folder, one that does not exist, one another user could
+  replace (the view would leave it out), one the policy cannot hold as a root (a space, `:`, ...)
+  and the agent's own folders (`/etc/hsm-linux-probe`, `/var/lib/hsm-linux-probe`,
+  `/var/lib/hsm-vector` and the folders above them). It needs root and says so without it. A product
+  page's row "Not allowed on this host" names this command with the row's folder.
 - **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
   a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in
   [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md)), and the log

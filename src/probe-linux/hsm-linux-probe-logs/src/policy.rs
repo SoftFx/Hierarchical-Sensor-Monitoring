@@ -390,23 +390,10 @@ impl Policy {
     /// blocking (a FIFO is refused, not waited on).
     #[cfg(unix)]
     pub fn read_from(path: &Path) -> Result<Policy, String> {
-        use std::os::unix::fs::MetadataExt;
-        let (metadata, text) = match read_regular(path, 1 << 20) {
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Policy::default())
-            }
-            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
-        };
-        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err(format!(
-                "{} must be owned by root and writable by root only (uid {}, mode {:o})",
-                path.display(),
-                metadata.uid(),
-                metadata.mode() & 0o7777
-            ));
+        match read_text_from(path)? {
+            Some(text) => Policy::parse(&text),
+            None => Ok(Policy::default()),
         }
-        Policy::parse(&text)
     }
 
     /// The single check of a sink's destination. `host` is the host part of its `https` URI.
@@ -580,6 +567,178 @@ impl Policy {
         }
         text
     }
+}
+
+/// The text of the Linux policy file at `path`, under the rules of [`Policy::read_from`]: `None`
+/// when there is none.
+#[cfg(unix)]
+pub fn read_text_from(path: &Path) -> Result<Option<String>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let (metadata, text) = match read_regular(path, 1 << 20) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{} must be owned by root and writable by root only (uid {}, mode {:o})",
+            path.display(),
+            metadata.uid(),
+            metadata.mode() & 0o7777
+        ));
+    }
+    Ok(Some(text))
+}
+
+/// What [`allow_read_root`] made of the policy file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Allowed {
+    /// The folder was added to `readRoots`: the new text of the file.
+    Added { folder: PathBuf, text: String },
+    /// A listed root already covers the folder: the file stays as it is.
+    Covered { folder: PathBuf, root: PathBuf },
+}
+
+/// The keys of the policy file in the order the package and the Windows install write them.
+const LINUX_KEYS: &[&str] = &[
+    "sinkHosts",
+    "readRoots",
+    "deletionRoots",
+    "minRetentionSecs",
+    "deleteUndelivered",
+    "journaldUnits",
+    "containers",
+];
+const WINDOWS_KEYS: &[&str] = &[
+    "sinkHosts",
+    "readRoots",
+    "deletionRoots",
+    "minRetentionSecs",
+    "deleteUndelivered",
+    "eventLogChannels",
+];
+
+/// The folders of the agent and its Vector that hold their configuration and logins: never
+/// allowed as a log folder, nor a folder above one.
+fn agent_folders(platform: &Platform) -> Vec<PathBuf> {
+    match platform.flavor {
+        PathFlavor::Posix => [
+            "/etc/hsm-linux-probe",
+            "/var/lib/hsm-linux-probe",
+            "/var/lib/hsm-vector",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect(),
+        PathFlavor::Windows => {
+            // `<ProgramData>\HSM\logs` (`Platform::windows`): the state is beside the logs, the
+            // agent's own data folder beside `HSM`.
+            let logs = platform.conventional_root.to_string_lossy();
+            let Some(hsm) = logs.strip_suffix(r"\logs") else {
+                return Vec::new();
+            };
+            let program_data = hsm.strip_suffix(r"\HSM").unwrap_or(hsm);
+            vec![
+                PathBuf::from(format!(r"{hsm}\vector")),
+                PathBuf::from(format!(r"{program_data}\HSM Agent")),
+            ]
+        }
+    }
+}
+
+/// Allow Vector to read `folder` on this host (#2118 part 7): the edit of the policy file both
+/// agents make for `hsm-linux-probe-logs --allow-folder` and `hsm-agent --allow-logs-folder`, so
+/// they edit it the same way. `text` is the file as it is (`"{}"` for a missing one), checked as
+/// the agent reads it; a file that does not parse is not edited.
+///
+/// `folder` must be absolute (trailing separators are dropped). When a root of `readRoots` (the
+/// default one included, when the file has none) already covers it, nothing changes. Otherwise it
+/// is appended to `readRoots`, every other key keeps its value, and the text is written one key a
+/// line in the package's order; the result is checked as the agent will read it, so a folder the
+/// file cannot hold as a root (a space or `:` in a Linux one, an 8.3 name in a Windows one) is
+/// refused here, before anything is written. So is a folder that is, or holds, one of the
+/// agent's own folders (its configuration and the log store's logins). Whether the folder exists,
+/// and the rights Vector needs to read it, are the caller's (they differ per host).
+pub fn allow_read_root(text: &str, platform: Platform, folder: &str) -> Result<Allowed, String> {
+    let flavor = platform.flavor;
+    let file = platform.policy_file.clone();
+    let policy = Policy::parse_for(text, platform.clone())
+        .map_err(|error| format!("{error}; fix the file first, nothing was changed"))?;
+    let trimmed = match flavor {
+        PathFlavor::Posix => folder.trim_end_matches('/'),
+        PathFlavor::Windows => folder.trim_end_matches(['\\', '/']),
+    };
+    let absolute = match flavor {
+        PathFlavor::Posix => trimmed.starts_with('/') && is_plain_absolute(Path::new(trimmed)),
+        PathFlavor::Windows => {
+            platform::check_windows_folder(trimmed).is_ok()
+                && platform::is_plain_absolute(Path::new(trimmed), PathFlavor::Windows)
+                && trimmed.len() > 3
+        }
+    };
+    if !absolute {
+        let example = match flavor {
+            PathFlavor::Posix => "/srv/app/logs",
+            PathFlavor::Windows => r"D:\Logs\App",
+        };
+        return Err(format!(
+            "'{folder}' is not an absolute folder below the root ({example}): nothing was changed"
+        ));
+    }
+    let folder = PathBuf::from(match flavor {
+        PathFlavor::Posix => trimmed.to_string(),
+        PathFlavor::Windows => trimmed.replace('/', "\\"),
+    });
+    if let Some(own) = agent_folders(&platform).into_iter().find(|own| {
+        platform::is_under(&folder, own, flavor) || platform::is_under(own, &folder, flavor)
+    }) {
+        return Err(format!(
+            "'{}' is or holds the agent's own folder '{}' (its configuration and logins): it is not a log folder; nothing was changed",
+            folder.display(),
+            own.display()
+        ));
+    }
+    if let Some(root) = policy
+        .read_roots
+        .iter()
+        .find(|root| platform::is_under(&folder, root, flavor))
+    {
+        return Ok(Allowed::Covered {
+            folder,
+            root: root.clone(),
+        });
+    }
+
+    let mut fields: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(text).map_err(|error| format!("{file} does not parse: {error}"))?;
+    // A file without readRoots reads the conventional root: it stays a root.
+    let mut roots = policy.read_roots.clone();
+    roots.push(folder.clone());
+    let roots: Vec<String> = roots
+        .iter()
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect();
+    fields.insert("readRoots".into(), serde_json::json!(roots));
+    let keys = match flavor {
+        PathFlavor::Posix => LINUX_KEYS,
+        PathFlavor::Windows => WINDOWS_KEYS,
+    };
+    let lines: Vec<String> = keys
+        .iter()
+        .filter_map(|key| {
+            fields
+                .get(*key)
+                .map(|value| format!("  \"{key}\": {value}"))
+        })
+        .collect();
+    let out = format!("{{\n{}\n}}\n", lines.join(",\n"));
+    Policy::parse_for(&out, platform).map_err(|error| {
+        format!(
+            "'{}' cannot be a root of {file}: {error}; nothing was changed",
+            folder.display()
+        )
+    })?;
+    Ok(Allowed::Added { folder, text: out })
 }
 
 /// Where root prepares the folders the units bind (`crate::view`): binds of the policy's roots
@@ -933,6 +1092,150 @@ mod tests {
         }
         // And a Linux host refuses the Windows field.
         assert!(Policy::parse(r#"{"eventLogChannels": ["Application"]}"#).is_err());
+    }
+
+    /// `--allow-folder` (#2118 part 7) on a Linux file: the folder is appended to readRoots and
+    /// every other key keeps its value, in the package's order.
+    #[test]
+    fn allowing_a_folder_adds_it_to_read_roots_and_keeps_the_rest() {
+        let file = r#"{"containers": ["app-"], "sinkHosts": ["logs.example.com"],
+                       "readRoots": ["/var/log/hsm"], "deletionRoots": ["/var/log/hsm", "/srv/old"],
+                       "minRetentionSecs": 86400, "deleteUndelivered": false, "journaldUnits": ["nginx.service"]}"#;
+        let Allowed::Added { folder, text } =
+            allow_read_root(file, Platform::linux(), "/srv/billing/logs/").unwrap()
+        else {
+            panic!("not added");
+        };
+        assert_eq!(folder, PathBuf::from("/srv/billing/logs"));
+        assert_eq!(
+            text,
+            "{\n  \"sinkHosts\": [\"logs.example.com\"],\n  \"readRoots\": [\"/var/log/hsm\",\"/srv/billing/logs\"],\n  \
+             \"deletionRoots\": [\"/var/log/hsm\",\"/srv/old\"],\n  \"minRetentionSecs\": 86400,\n  \
+             \"deleteUndelivered\": false,\n  \"journaldUnits\": [\"nginx.service\"],\n  \"containers\": [\"app-\"]\n}\n"
+        );
+        let before = Policy::parse(file).unwrap();
+        let after = Policy::parse(&text).unwrap();
+        assert_eq!(
+            after,
+            Policy {
+                read_roots: vec!["/var/log/hsm".into(), "/srv/billing/logs".into()],
+                ..before
+            }
+        );
+        assert!(after.check_read(Path::new("/srv/billing/logs/api")).is_ok());
+        // Run again on what it wrote: nothing to do.
+        assert_eq!(
+            allow_read_root(&text, Platform::linux(), "/srv/billing/logs").unwrap(),
+            Allowed::Covered {
+                folder: "/srv/billing/logs".into(),
+                root: "/srv/billing/logs".into()
+            }
+        );
+    }
+
+    /// A folder a listed root covers changes nothing; a file without readRoots (or no file, `{}`)
+    /// keeps its default root beside the new one.
+    #[test]
+    fn allowing_a_covered_folder_changes_nothing_and_the_default_root_stays() {
+        assert_eq!(
+            allow_read_root("{}", Platform::linux(), "/var/log/hsm/billing").unwrap(),
+            Allowed::Covered {
+                folder: "/var/log/hsm/billing".into(),
+                root: "/var/log/hsm".into()
+            }
+        );
+        let Allowed::Added { text, .. } =
+            allow_read_root(r#"{"sinkHosts": []}"#, Platform::linux(), "/opt/app/logs").unwrap()
+        else {
+            panic!("not added");
+        };
+        assert_eq!(
+            text,
+            "{\n  \"sinkHosts\": [],\n  \"readRoots\": [\"/var/log/hsm\",\"/opt/app/logs\"]\n}\n"
+        );
+        // A parent covers what appears under it later.
+        let Allowed::Added { text, .. } =
+            allow_read_root("{}", Platform::linux(), "/srv/apps").unwrap()
+        else {
+            panic!("not added");
+        };
+        assert!(matches!(
+            allow_read_root(&text, Platform::linux(), "/srv/apps/new-module/logs").unwrap(),
+            Allowed::Covered { .. }
+        ));
+    }
+
+    /// A relative folder, `/`, `..`, a folder the file cannot hold as a root and a broken file
+    /// are refused, and nothing is written.
+    #[test]
+    fn allowing_a_folder_refuses_what_cannot_be_a_root() {
+        for folder in [
+            "logs",
+            "srv/logs",
+            "/",
+            "",
+            "/srv/../etc",
+            "/srv/./logs",
+            "/srv/my logs",
+            "/srv/a:b",
+            // The agent's own folders, and the folders above them.
+            "/var/lib/hsm-vector",
+            "/var/lib/hsm-vector/shared",
+            "/var/lib",
+            "/etc",
+            "/etc/hsm-linux-probe",
+        ] {
+            let error = allow_read_root("{}", Platform::linux(), folder).unwrap_err();
+            assert!(error.contains("nothing was changed"), "{folder}: {error}");
+        }
+        let error =
+            allow_read_root("{\"unknown\": 1}", Platform::linux(), "/srv/logs").unwrap_err();
+        assert!(error.contains("fix the file first"), "{error}");
+        assert!(allow_read_root("not json", Platform::linux(), "/srv/logs").is_err());
+    }
+
+    /// The same edit on a Windows file: its own keys, drive-letter folders compared without case,
+    /// `/` written as `\`.
+    #[test]
+    fn allowing_a_folder_on_windows() {
+        let file = r#"{"sinkHosts": ["logs.example.com"], "eventLogChannels": ["Application"]}"#;
+        let Allowed::Added { folder, text } =
+            allow_read_root(file, windows(), r"D:/Logs/Billing\").unwrap()
+        else {
+            panic!("not added");
+        };
+        assert_eq!(folder, PathBuf::from(r"D:\Logs\Billing"));
+        assert_eq!(
+            text,
+            "{\n  \"sinkHosts\": [\"logs.example.com\"],\n  \"readRoots\": [\"C:\\\\ProgramData\\\\HSM\\\\logs\",\"D:\\\\Logs\\\\Billing\"],\n  \
+             \"eventLogChannels\": [\"Application\"]\n}\n"
+        );
+        let policy = Policy::parse_for(&text, windows()).unwrap();
+        assert_eq!(policy.event_log_channels, vec!["Application".to_string()]);
+        assert!(matches!(
+            allow_read_root(&text, windows(), r"d:\logs\billing\api").unwrap(),
+            Allowed::Covered { .. }
+        ));
+        for folder in [
+            r"Logs\App",
+            r"D:\",
+            r"\\server\share\logs",
+            r"D:\PROGRA~1\App",
+            "/var/log/app",
+            // The agent's own folders, and the folders above them.
+            r"C:\ProgramData",
+            r"C:\ProgramData\HSM",
+            r"c:\programdata\hsm\vector\shared",
+            r"C:\ProgramData\HSM Agent",
+        ] {
+            let error = allow_read_root(file, windows(), folder).unwrap_err();
+            assert!(error.contains("nothing was changed"), "{folder}: {error}");
+        }
+        // The conventional root is not the agent's state: below it is covered.
+        assert!(matches!(
+            allow_read_root(file, windows(), r"C:\ProgramData\HSM\logs\billing").unwrap(),
+            Allowed::Covered { .. }
+        ));
     }
 
     #[cfg(unix)]

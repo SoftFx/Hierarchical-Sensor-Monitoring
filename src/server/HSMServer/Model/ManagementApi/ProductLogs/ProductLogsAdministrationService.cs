@@ -397,6 +397,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                                 .Select(s => new LogHostSkippedSourceDto { SourceId = s.SourceId, Reason = s.Skipped })],
                             SourceProblems = [.. host.Sources.Where(s => s.State is not null && s.State != "ok" && s.At >= host.At - StaleSourceReport)
                                 .Select(s => new LogHostSourceProblemDto { ComponentId = s.ComponentId, SourceId = s.SourceId, State = s.State, Detail = s.Detail })],
+                            LocalConfig = host.Local?.Text,
+                            LocalConfigValid = host.Local?.Valid,
                             LastSeen = host.At,
                         });
                     }

@@ -13,6 +13,10 @@
 //   --restart-service       detached helper: waits for service to stop, then restarts it (no swap) —
 //                           applies a config change pushed by a server directive (#1198)
 //   --config <path>         override the config.json location (default %ProgramData%\HSM Agent)
+//   --allow-logs-folder <folder>
+//                           allow the agent's Vector to read <folder> (#2118 part 7, requires elevation):
+//                           adds it to readRoots of %ProgramData%\HSM\logs-policy.json and grants
+//                           NT SERVICE\HsmVector read of it, in one action
 //
 // The single signed binary is identical across every product download; only the bundled config.json
 // differs (epic #1167 signed-exe invariant).
@@ -20,6 +24,7 @@
 namespace hsm { namespace agent { const char* BuildTimestamp(); } }
 
 #include "agent/agent_runtime.hpp"
+#include "agent/allow_logs_folder.hpp"
 #include "agent/apply_update.hpp"
 #include "agent/config.hpp"
 #include "agent/event_log.hpp"
@@ -78,6 +83,9 @@ namespace
                      "  --apply-update apply a staged update (spawned automatically by the agent)\n"
                      "  --restart-service  bounce the service to apply a config change (spawned automatically)\n"
                      "  --config <p>   use config file <p> (default: %ProgramData%\\HSM Agent\\config.json)\n"
+                     "  --allow-logs-folder <folder>  allow the agent's Vector to read <folder> (product logs;\n"
+                     "                 requires elevation): adds it to readRoots of the host's policy file and\n"
+                     "                 grants NT SERVICE\\HsmVector read of it\n"
                      "  --version      print version and exit\n";
     }
 
@@ -117,6 +125,31 @@ namespace
         if (!ok)
             std::cerr << "hsm-agent: Vector: " << error << '\n';
         return ok;
+    }
+
+    // --allow-logs-folder (#2118 part 7): the host's administrator allows a folder of product logs.
+    int RunAllowLogsFolder(const std::wstring& folder)
+    {
+        using namespace hsm::agent;
+        if (!IsElevated())
+        {
+            std::cerr << "hsm-agent: --allow-logs-folder changes %ProgramData%\\HSM\\logs-policy.json and the folder's "
+                         "permissions: run it from an elevated prompt (Run as administrator); nothing was changed\n";
+            return 1;
+        }
+        vector::AllowLogsFolderOptions options;
+        options.program_data = ProgramDataDir();
+        std::vector<std::string> out;
+        std::string error;
+        const bool ok = vector::AllowLogsFolder(folder, options, out, error);
+        for (const auto& line : out)
+            std::cout << "hsm-agent: " << line << '\n';
+        if (!ok)
+        {
+            std::cerr << "hsm-agent: " << error << '\n';
+            return 1;
+        }
+        return 0;
     }
 
     int RunConsole(const std::wstring& config_path)
@@ -169,6 +202,7 @@ int wmain(int argc, wchar_t** argv)
     std::wstring mode;
     std::wstring config_path = DefaultConfigPath();
     std::wstring vector_from;
+    std::wstring allow_folder;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -180,6 +214,11 @@ int wmain(int argc, wchar_t** argv)
         else if (arg == L"--config" && i + 1 < argc)
         {
             config_path = argv[++i];
+        }
+        else if (arg == L"--allow-logs-folder" && i + 1 < argc)
+        {
+            mode = arg;
+            allow_folder = argv[++i];
         }
         else if (arg == L"--vector-from" && i + 1 < argc)
         {
@@ -229,6 +268,8 @@ int wmain(int argc, wchar_t** argv)
         const int rc = UninstallService();
         return AgentAndVectorExitCode(rc, vector_ok);
     }
+    if (mode == L"--allow-logs-folder")
+        return RunAllowLogsFolder(allow_folder);
     if (mode == L"--apply-update")
         return RunApplyUpdate();
     if (mode == L"--restart-service")

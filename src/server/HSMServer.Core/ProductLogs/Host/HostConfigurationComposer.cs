@@ -427,7 +427,7 @@ namespace HSMServer.Core.ProductLogs.Host
         // (LogVrlGenerator.ModuleParsing): a parsing Vector refuses refuses this file alone. Returns the component the
         // pipeline takes the source's lines from, or the reason the source is skipped. A folder a collector reported from
         // one host (part 4) names that host: every other host leaves the file out, as if it had not been sent
-        // (host_config::for_host); an agent before 0.18.6 (Linux) or 0.9.6 (Windows) refuses the field, with this file only.
+        // (host_config::for_host); an agent before 0.18.9 (Linux) or 0.9.9 (Windows) refuses the field, with this file only.
         private static (string Output, string Skipped) AddModuleFolder(HostLogInput input, ModuleFolderSource module, JsonObject spec, string key,
             string componentId, string stampId)
         {
@@ -435,6 +435,11 @@ namespace HSMServer.Core.ProductLogs.Host
 
             if (module.Host is { } host)
                 spec["sources"]![componentId]!["host"] = host;
+
+            // Part 3: the parsing's start pattern, which the agent renders as Vector's multiline on this source, so the
+            // lines of one record (a stack trace) are one event. A source without one composes as before.
+            if (module.Parsing is { StartPattern: { Length: > 0 } startPattern })
+                spec["sources"]![componentId]!["startPattern"] = startPattern;
 
             if (module.Parsing is not { Vrl: { } vrl } || string.IsNullOrWhiteSpace(vrl))
                 return (stampId, null);

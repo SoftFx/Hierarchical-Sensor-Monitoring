@@ -13,6 +13,14 @@
 #                   structured host configuration and validated before it is moved in (Vector does
 #                   not start while an invalid file is there, ADR-0026 point 15); no environment
 #                   interpolation (point 16). Vector reads it and cannot change it.
+#   local           /var/lib/hsm-vector/local/   a Vector configuration the host's administrator writes
+#                   by hand (#2118 part 8; root:hsm-vector 0750, set by postinst on every configure,
+#                   made by the helper when missing, never written or deleted in by them). Vector's
+#                   second --config-dir: it reads it with config/ and reloads on a change in either.
+#                   The helper refuses it while anyone but root could write it and validates it with
+#                   its own files; while it is refused or a file there does not validate (Vector
+#                   would not start with it), the helper changes nothing and reports it in
+#                   Configuration.
 #   data            /var/lib/hsm-vector/data/    Vector's own (StateDirectory= below, hsm-vector 0700):
 #                   read positions and the container buffer, kept across Vector and agent upgrades,
 #                   removed only by purge (point 18)
@@ -62,7 +70,7 @@ ConditionPathExists=/var/lib/hsm-vector/config/00-base.json
 [Service]
 Type=exec
 # --threads 2 (point 18): Vector's memory follows the CPUs it sees (505 MiB idle on 24, 152 on 2).
-ExecStart=/usr/lib/hsm-linux-probe/vector/vector --config-dir /var/lib/hsm-vector/config --watch-config --threads 2
+ExecStart=/usr/lib/hsm-linux-probe/vector/vector --config-dir /var/lib/hsm-vector/config --config-dir /var/lib/hsm-vector/local --watch-config --threads 2
 # --watch-config does not see a rotated secrets file (the configuration files are unchanged): the
 # helper sends SIGHUP after it writes new write logins (point 16), with
 # `systemctl kill --kill-whom=main --signal=SIGHUP` (no ExecReload=: /bin/kill is not essential).
@@ -95,10 +103,10 @@ TemporaryFileSystem=/:ro
 BindReadOnlyPaths=/usr -/lib -/lib64 -/bin -/sbin
 # CA certificates (not /etc/ssl: /etc/ssl/private stays out), name resolution, time zone, users.
 BindReadOnlyPaths=-/etc/ssl/certs -/etc/resolv.conf -/etc/nsswitch.conf -/etc/hosts -/etc/localtime -/etc/ld.so.cache -/etc/passwd -/etc/group
-# Its configuration, and its logins and the helper's metrics socket (read-only; both folders are
-# root:hsm-vector 0750), and its own data folder, the one place it writes. Not the rest of the
-# helper's state (staging, applied.json, deleting.json).
-BindReadOnlyPaths=/var/lib/hsm-vector/config /var/lib/hsm-vector/shared
+# Its configuration (HSM's and the local one), and its logins and the helper's metrics socket
+# (read-only; the folders are root:hsm-vector 0750), and its own data folder, the one place it
+# writes. Not the rest of the helper's state (staging, applied.json, deleting.json).
+BindReadOnlyPaths=/var/lib/hsm-vector/config /var/lib/hsm-vector/local /var/lib/hsm-vector/shared
 BindPaths=/var/lib/hsm-vector/data
 # Only its own processes in its /proc (systemd 257): it can reach no other process's
 # /proc/<pid>/root, not even one of its own uid.

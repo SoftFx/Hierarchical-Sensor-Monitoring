@@ -74,7 +74,8 @@
                         </div>
                         <p class="text-muted small mt-2 mb-0">
                             Save sends the configuration to the product's hosts. A host reads a folder only when its administrator allowed it on the
-                            host (readRoots of the host's policy file); until then the row says "Not allowed on this host". Only .log and .csv files are read.
+                            host (readRoots of the host's policy file); until then the row says "Not allowed on this host" and names the one command
+                            the host's administrator runs on that host to allow it. Only .log and .csv files are read.
                         </p>
                     </div>
                 </div>
@@ -127,7 +128,7 @@
                         <div id="plKindParsingFields">
                             <label for="plKindParsingName" class="form-label small mb-0">Parsing name</label>
                             <input id="plKindParsingName" class="form-control form-control-sm mb-2" autocomplete="off" />
-                            <label for="plKindStart" class="form-label small mb-0">A record starts with (kept for multi-line records; not used yet)</label>
+                            <label for="plKindStart" class="form-label small mb-0">A record starts with (a regex: a line that matches starts a record, the lines up to the next match, a stack trace, join it; empty: each line is a record)</label>
                             <input id="plKindStart" class="form-control form-control-sm font-monospace mb-2" placeholder="^\d{4}-\d{2}-\d{2} " autocomplete="off" />
                             <label for="plKindVrl" class="form-label small mb-0">VRL</label>
                             <textarea id="plKindVrl" class="form-control form-control-sm font-monospace mb-2" rows="10" spellcheck="false"></textarea>
