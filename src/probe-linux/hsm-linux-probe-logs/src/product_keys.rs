@@ -3,8 +3,13 @@
 //! The host's administrator lists the access keys of the other products the agent may serve, one
 //! key per line, in a file beside the agent's own access key and protected like it:
 //!
-//! * Linux: `/etc/hsm-linux-probe/product-keys` ([`LINUX_FILE`]), root's, `0400`, handed to the
-//!   probe by systemd's `LoadCredential=` as the credential [`CREDENTIAL`], as the access key is;
+//! * Linux: `/etc/credstore/hsm-linux-probe.product-keys` ([`LINUX_FILE`]), root's, `0400`, in
+//!   systemd's credential store (root's, `0700`), handed to the probe by its unit's
+//!   `LoadCredential=` as the credential [`CREDENTIAL`], as the access key is. The unit names it
+//!   by its store name ([`LINUX_STORE_NAME`]), not by a path: for that form a missing file is not
+//!   fatal, so a host without keys, or whose file was removed, starts the probe as before (a
+//!   missing absolute path would stop the unit from starting). The probe reads the copy systemd
+//!   made when it started: a change is seen after a restart, which the host command makes;
 //! * Windows: `%ProgramData%\HSM Agent\product-keys.txt` ([`WINDOWS_FILE_NAME`]), beside
 //!   `config.json`, in the folder only SYSTEM and the Administrators may open.
 //!
@@ -32,14 +37,18 @@ pub const MAX_BYTES: usize = 16 * 1024;
 pub const PATH: &str = "/api/agent/key";
 /// The longest answer of the check read.
 pub const MAX_ANSWER_BYTES: usize = 16 * 1024;
+/// systemd's credential store, which `LoadCredential=` searches for a credential named by its
+/// store name.
+pub const LINUX_STORE: &str = "/etc/credstore";
+/// The file's name in it: `LoadCredential=product-keys:hsm-linux-probe.product-keys` in the
+/// probe's unit (`packaging/hsm-linux-probe.service`).
+pub const LINUX_STORE_NAME: &str = "hsm-linux-probe.product-keys";
 /// The file on a Linux host.
-pub const LINUX_FILE: &str = "/etc/hsm-linux-probe/product-keys";
+pub const LINUX_FILE: &str = "/etc/credstore/hsm-linux-probe.product-keys";
 /// The Linux agent's own access key, which the file must not hold.
 pub const LINUX_ACCESS_KEY: &str = "/etc/hsm-linux-probe/access-key";
 /// The `LoadCredential=` name the probe's unit gives the file.
 pub const CREDENTIAL: &str = "product-keys";
-/// The drop-in of the probe's unit that loads it.
-pub const LINUX_DROP_IN: &str = "hsm-linux-probe.service.d/product-keys.conf";
 /// The file's name on a Windows host, in `%ProgramData%\HSM Agent`.
 pub const WINDOWS_FILE_NAME: &str = "product-keys.txt";
 /// How often the keys are checked again when nothing changed.
@@ -88,13 +97,16 @@ impl Drop for Key {
 /// Overwrite a string's bytes and clear it (best effort, as the probe's access key).
 pub fn wipe(value: &mut String) {
     // SAFETY: zeros are valid UTF-8, and the buffer is cleared right after.
-    unsafe {
-        let bytes = value.as_mut_vec();
-        for byte in bytes.iter_mut() {
-            std::ptr::write_volatile(byte, 0);
-        }
-        bytes.clear();
+    wipe_bytes(unsafe { value.as_mut_vec() });
+}
+
+/// Overwrite bytes that held keys (a file read whole), then clear them.
+pub fn wipe_bytes(bytes: &mut Vec<u8>) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: a valid, aligned byte of the vector.
+        unsafe { std::ptr::write_volatile(byte, 0) };
     }
+    bytes.clear();
 }
 
 /// What is wrong with the file (`line: None`) or with one of its lines.
@@ -387,18 +399,25 @@ pub enum Added {
 /// (`--add-product-key` on either agent). Refused, with a message that never holds the key: a key
 /// that is not one, the agent's own key (`own_key`), and a file that already has [`MAX_KEYS`].
 pub fn add_key(existing: &str, key: &str, own_key: Option<&str>) -> Result<Added, String> {
-    let key = key.trim().to_ascii_lowercase();
-    if !is_key(&key) {
+    // The lower-case copies are overwritten whatever the outcome.
+    let mut key = key.trim().to_ascii_lowercase();
+    let mut own = own_key.map(|own| own.trim().to_ascii_lowercase());
+    let added = add_lowered(existing, &key, own.as_deref());
+    wipe(&mut key);
+    if let Some(own) = own.as_mut() {
+        wipe(own);
+    }
+    added
+}
+
+fn add_lowered(existing: &str, key: &str, own_key: Option<&str>) -> Result<Added, String> {
+    if !is_key(key) {
         return Err(
             "what was given is not an access key (8-4-4-4-12 hexadecimal digits); nothing was changed"
                 .into(),
         );
     }
-    if own_key
-        .map(|own| own.trim().to_ascii_lowercase())
-        .as_deref()
-        == Some(key.as_str())
-    {
+    if own_key == Some(key) {
         return Err(
             "that is this agent's own access key: it serves its own product already; nothing was changed"
                 .into(),
@@ -413,12 +432,14 @@ pub fn add_key(existing: &str, key: &str, own_key: Option<&str>) -> Result<Added
             "the file already has {MAX_KEYS} keys, the most an agent serves; nothing was changed"
         ));
     }
-    let mut text = existing.to_string();
+    // Room for all of it at once: a growing string would leave the keys in the buffer it left.
+    let mut text = String::with_capacity(existing.len() + key.len() + 2);
+    text.push_str(existing);
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
     let line = text.split('\n').count();
-    text.push_str(&key);
+    text.push_str(key);
     text.push('\n');
     Ok(Added::Added { line, text })
 }
@@ -620,13 +641,17 @@ mod tests {
                 },
             ),
         ];
-        let report = report("/etc/hsm-linux-probe/product-keys", &parsed, &checks);
+        let report = report(
+            "/etc/credstore/hsm-linux-probe.product-keys",
+            &parsed,
+            &checks,
+        );
         assert_eq!(
             report.value,
             format!(
-                "serves also: Billing; a key in /etc/hsm-linux-probe/product-keys line 2: {NOT_A_KEY}; \
-                 a key in /etc/hsm-linux-probe/product-keys line 3: another key of 'Billing', as line 1; \
-                 a key in /etc/hsm-linux-probe/product-keys line 4: the key of 'Gateway' may not send logs: \
+                "serves also: Billing; a key in /etc/credstore/hsm-linux-probe.product-keys line 2: {NOT_A_KEY}; \
+                 a key in /etc/credstore/hsm-linux-probe.product-keys line 3: another key of 'Billing', as line 1; \
+                 a key in /etc/credstore/hsm-linux-probe.product-keys line 4: the key of 'Gateway' may not send logs: \
                  give it canSendLogs on the server"
             )
         );

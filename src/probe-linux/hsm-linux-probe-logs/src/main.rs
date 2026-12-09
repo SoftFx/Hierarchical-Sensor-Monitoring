@@ -10,7 +10,7 @@
 //!                      [--state-dir <path>] [--vector <path>] [--unit-folder <path>] [--once]
 //! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --write-unit-drop-ins
 //! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --allow-folder <folder>
-//! hsm-linux-probe-logs [--unit-folder <path>] --add-product-key   (the key on stdin)
+//! hsm-linux-probe-logs --add-product-key   (the key on stdin)
 //! hsm-linux-probe-logs [--policy <path>] --prepare-view read|delete
 //! hsm-linux-probe-logs --clear-view read|delete
 //! hsm-linux-probe-logs [--host-configuration <path>] [--policy <path>] [--state-dir <path>]
@@ -41,12 +41,12 @@
 //! `--add-product-key` (#2118 part 6a) lets this host's agent serve one more product: it reads
 //! the product's access key from stdin (a prompt that does not echo it when stdin is a terminal;
 //! never from the command line, which other users can see), adds it on a line of its own to
-//! `/etc/hsm-linux-probe/product-keys` (root's, `0400`, replaced atomically; the rest of the file
-//! is kept), writes the probe unit's drop-in `hsm-linux-probe.service.d/product-keys.conf` that
-//! hands the file to the probe as the credential `product-keys` (as its access key), and runs
-//! `systemctl daemon-reload` and `systemctl try-restart hsm-linux-probe`. A key already there
-//! changes nothing; what is not a key, the agent's own key and a 21st key are refused. Nothing it
-//! prints holds the key. It needs root.
+//! `/etc/credstore/hsm-linux-probe.product-keys` (root's, `0400`, replaced atomically; the rest of
+//! the file is kept; `/etc/credstore` is made root's `0700` when there is none), which the probe's
+//! unit hands to the probe as the credential `product-keys` (as its access key), and runs
+//! `systemctl try-restart hsm-linux-probe`: the probe reads the copy systemd makes at its start. A
+//! key already there changes nothing; what is not a key, the agent's own key and a 21st key are
+//! refused. Nothing it prints holds the key. It needs root.
 //!
 //! `--prepare-view` and `--clear-view` are the `ExecStart=` and `ExecStop=` of
 //! `hsm-vector-view.service` and `hsm-linux-probe-logs-view.service`, which each unit requires: the
@@ -414,17 +414,20 @@ mod linux {
         })
     }
 
-    /// The probe unit's drop-in that hands the keys file to the probe as the credential
-    /// `product-keys`, as its access key (`LoadCredential=`).
-    fn product_keys_drop_in() -> String {
-        format!(
-            "# Written by hsm-linux-probe-logs --add-product-key (#2118 part 6a): the access keys of the\n\
-             # other products this host's agent may serve, handed to the probe as its own key is.\n\
-             [Service]\n\
-             LoadCredential={}:{}\n",
-            product_keys::CREDENTIAL,
-            product_keys::LINUX_FILE
-        )
+    /// systemd's credential store, made root's `0700` when there is none. One that is there is left
+    /// as it is (systemd's, or the host's); a link or a file in its place is refused.
+    fn ensure_store(store: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::symlink_metadata(store) {
+            Ok(meta) if meta.file_type().is_dir() => Ok(()),
+            Ok(_) => Err(std::io::Error::other(
+                "it is not a folder (a link or a file)",
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new().mode(0o700).create(store)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The key from stdin: one line, at most 1 KiB, read without echo when stdin is a terminal.
@@ -492,13 +495,55 @@ mod linux {
         })
     }
 
-    /// `--add-product-key`: the key from stdin added to the keys file, the probe's drop-in written,
-    /// systemd told. Nothing it prints holds the key.
-    fn add_product_key(
+    /// The keys file as text, `""` when there is none. What was read is overwritten on every way
+    /// out but the text handed back, which the caller wipes.
+    fn read_keys_file(keys_file: &std::path::Path) -> Result<String, String> {
+        match std::fs::read(keys_file) {
+            Ok(bytes) => String::from_utf8(bytes).map_err(|error| {
+                product_keys::wipe_bytes(&mut error.into_bytes());
+                format!(
+                    "{} is not UTF-8 text; nothing was changed",
+                    keys_file.display()
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(error) => Err(format!(
+                "cannot read {}: {error}; nothing was changed",
+                keys_file.display()
+            )),
+        }
+    }
+
+    /// The keys file with `key` added: what to write (None: the key is there already), and the
+    /// line. Every text that held a key is overwritten here but the new file's, which the caller
+    /// wipes.
+    fn keys_file_with(
         keys_file: &std::path::Path,
-        own_key_file: &std::path::Path,
-        unit_folder: &std::path::Path,
-    ) -> ExitCode {
+        key: &mut String,
+        own: &mut String,
+    ) -> Result<(Option<String>, usize), String> {
+        let existing = read_keys_file(keys_file);
+        let added = existing
+            .as_ref()
+            .map_err(String::clone)
+            .and_then(|existing| {
+                product_keys::add_key(existing, key, Some(own.trim()))
+                    .map_err(|error| format!("{}: {error}", keys_file.display()))
+            });
+        if let Ok(mut existing) = existing {
+            product_keys::wipe(&mut existing);
+        }
+        product_keys::wipe(key);
+        product_keys::wipe(own);
+        match added? {
+            Added::Present { line } => Ok((None, line)),
+            Added::Added { line, text } => Ok((Some(text), line)),
+        }
+    }
+
+    /// `--add-product-key`: the key from stdin added to the keys file in systemd's credential
+    /// store, the probe restarted to read it. Nothing it prints holds the key.
+    fn add_product_key(keys_file: &std::path::Path, own_key_file: &std::path::Path) -> ExitCode {
         let fail = |message: String| {
             eprintln!("hsm-linux-probe-logs: {message}");
             ExitCode::FAILURE
@@ -506,7 +551,7 @@ mod linux {
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } != 0 {
             return fail(format!(
-                "--add-product-key changes {} and the probe's unit: run it as root (sudo hsm-linux-probe-logs --add-product-key)",
+                "--add-product-key changes {}: run it as root (sudo hsm-linux-probe-logs --add-product-key)",
                 keys_file.display()
             ));
         }
@@ -514,97 +559,49 @@ mod linux {
             Ok(key) => key,
             Err(error) => return fail(format!("cannot read the key from stdin: {error}")),
         };
-        let existing = match std::fs::read(keys_file) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(_) => {
-                    product_keys::wipe(&mut key);
-                    return fail(format!(
-                        "{} is not UTF-8 text; nothing was changed",
-                        keys_file.display()
-                    ));
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => {
-                product_keys::wipe(&mut key);
-                return fail(format!(
-                    "cannot read {}: {error}; nothing was changed",
-                    keys_file.display()
-                ));
-            }
-        };
         let mut own = std::fs::read_to_string(own_key_file).unwrap_or_default();
-        let added = product_keys::add_key(&existing, &key, Some(own.trim()));
-        product_keys::wipe(&mut key);
-        product_keys::wipe(&mut own);
-        let mut changed = false;
-        match added {
-            Err(error) => return fail(format!("{}: {error}", keys_file.display())),
-            Ok(Added::Present { line }) => println!(
-                "the key is already on line {line} of {}",
-                keys_file.display()
-            ),
-            Ok(Added::Added { line, mut text }) => {
-                let written = write_keys_file(keys_file, &text);
-                product_keys::wipe(&mut text);
-                if let Err(error) = written {
-                    return fail(format!(
-                        "cannot write {}: {error}; nothing was changed",
-                        keys_file.display()
-                    ));
-                }
-                println!(
-                    "added the key on line {line} of {} (root's, mode 0400)",
-                    keys_file.display()
-                );
-                changed = true;
-            }
-        }
-        let drop_in = unit_folder.join(product_keys::LINUX_DROP_IN);
-        let wanted = product_keys_drop_in();
-        if std::fs::read_to_string(&drop_in).ok().as_deref() != Some(wanted.as_str()) {
-            if let Some(parent) = drop_in.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(error) = write_atomic(&drop_in, &wanted) {
-                return fail(format!(
-                    "cannot write {}: {error}; the key is in {} but the probe does not see it",
-                    drop_in.display(),
-                    keys_file.display()
-                ));
-            }
+        let (text, line) = match keys_file_with(keys_file, &mut key, &mut own) {
+            Ok(edit) => edit,
+            Err(error) => return fail(error),
+        };
+        let Some(mut text) = text else {
             println!(
-                "wrote {} (the probe reads the keys as its credential {})",
-                drop_in.display(),
-                product_keys::CREDENTIAL
+                "the key is already on line {line} of {}; nothing to do",
+                keys_file.display()
             );
-            changed = true;
-        }
-        if !changed {
-            println!("nothing to do");
             return ExitCode::SUCCESS;
+        };
+        let written = keys_file
+            .parent()
+            .map_or(Ok(()), ensure_store)
+            .and_then(|()| write_keys_file(keys_file, &text));
+        product_keys::wipe(&mut text);
+        if let Err(error) = written {
+            return fail(format!(
+                "cannot write {}: {error}; nothing was changed",
+                keys_file.display()
+            ));
         }
-        for command in [&["daemon-reload"][..], &["try-restart", "hsm-linux-probe"]] {
-            let shown = format!("systemctl {}", command.join(" "));
-            let outcome = match std::process::Command::new("systemctl")
-                .args(command)
-                .status()
-            {
-                Ok(status) if status.success() => Ok(()),
-                Ok(status) => Err(format!("{shown} failed ({status})")),
-                Err(error) => Err(format!("cannot run {shown}: {error}")),
-            };
-            match outcome {
-                Ok(()) => println!("ran {shown}"),
-                Err(error) => {
-                    return fail(format!(
-                        "{error}: the key is in the file; run `systemctl daemon-reload` and \
-                         `systemctl try-restart hsm-linux-probe` for the probe to read it"
-                    ))
-                }
-            }
+        println!(
+            "added the key on line {line} of {} (root's, mode 0400)",
+            keys_file.display()
+        );
+        // The probe reads the copy systemd makes when it starts (LoadCredential=): a restart.
+        let shown = "systemctl try-restart hsm-linux-probe";
+        let restarted = match std::process::Command::new("systemctl")
+            .args(["try-restart", "hsm-linux-probe"])
+            .status()
+        {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("{shown} failed ({status})")),
+            Err(error) => Err(format!("cannot run {shown}: {error}")),
+        };
+        if let Err(error) = restarted {
+            return fail(format!(
+                "{error}: the key is in the file; restart the probe for it to read it"
+            ));
         }
+        println!("ran {shown}");
         println!(
             "the probe checks the keys against the server now (with productLogs on): see \
              Product logs/Other products"
@@ -676,7 +673,6 @@ mod linux {
             return add_product_key(
                 std::path::Path::new(product_keys::LINUX_FILE),
                 std::path::Path::new(product_keys::LINUX_ACCESS_KEY),
-                &args.unit_folder,
             );
         }
         if args.write_unit_drop_ins {
@@ -941,8 +937,90 @@ mod linux {
             assert!(error.to_string().contains("not a regular file"), "{error}");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\n");
             assert!(!dir.join("linked.add-product-key.tmp").exists());
-            assert!(product_keys_drop_in()
-                .contains("LoadCredential=product-keys:/etc/hsm-linux-probe/product-keys\n"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// The probe's unit loads the keys by their name in systemd's credential store, never by
+        /// a path: for that form a missing file is not fatal, so removing the file never stops
+        /// the probe from starting (a missing absolute path would).
+        #[test]
+        fn the_unit_loads_the_keys_by_store_name_so_a_missing_file_is_not_fatal() {
+            let unit = include_str!("../../packaging/hsm-linux-probe.service");
+            let wanted = format!(
+                "\nLoadCredential={}:{}\n",
+                product_keys::CREDENTIAL,
+                product_keys::LINUX_STORE_NAME
+            );
+            assert!(unit.contains(&wanted), "{wanted}");
+            let lines: Vec<&str> = unit
+                .lines()
+                .filter(|line| line.starts_with("LoadCredential=product-keys"))
+                .collect();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(!lines[0].contains(":/"), "no absolute path: {}", lines[0]);
+            assert_eq!(
+                std::path::Path::new(product_keys::LINUX_STORE)
+                    .join(product_keys::LINUX_STORE_NAME),
+                std::path::Path::new(product_keys::LINUX_FILE)
+            );
+        }
+
+        #[test]
+        fn the_store_is_made_0700_or_left_as_it_is_and_a_link_is_refused() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("hsm-logs-store-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = dir.join("credstore");
+            ensure_store(&store).unwrap();
+            let mode = std::fs::metadata(&store).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode & 0o077, 0, "nobody but root: {mode:o}");
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o750)).unwrap();
+            ensure_store(&store).unwrap();
+            let kept = std::fs::metadata(&store).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(kept, 0o750, "one that is there is left as it is");
+            let link = dir.join("linked");
+            std::os::unix::fs::symlink(&store, &link).unwrap();
+            assert!(ensure_store(&link).is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Every text that held a key is overwritten, whatever the outcome; no message holds one.
+        #[test]
+        fn the_keys_read_and_given_are_wiped_on_every_way_out() {
+            const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+            const B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+            const OWN: &str = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+            let dir = std::env::temp_dir().join(format!("hsm-logs-wipe-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("keys");
+
+            let run = |key: &str| {
+                let (mut key, mut own) = (key.to_string(), OWN.to_string());
+                let outcome = keys_file_with(&file, &mut key, &mut own);
+                assert!(
+                    key.is_empty() && own.is_empty(),
+                    "the key and the own key are wiped"
+                );
+                outcome
+            };
+
+            // No file: added on line 1.
+            let (text, line) = run(B).unwrap();
+            assert_eq!((text.as_deref(), line), (Some(&*format!("{B}\n")), 1));
+            std::fs::write(&file, format!("{A}\n")).unwrap();
+            assert_eq!(run(A).unwrap(), (None, 1), "there already");
+            for refused in [OWN, "not a key"] {
+                let error = run(refused).unwrap_err();
+                assert!(
+                    !error.contains(&A[..8]) && !error.contains(&OWN[..8]),
+                    "{error}"
+                );
+            }
+            std::fs::write(&file, b"\xff\xfe not text").unwrap();
+            let error = run(B).unwrap_err();
+            assert!(error.contains("not UTF-8"), "{error}");
             let _ = std::fs::remove_dir_all(&dir);
         }
 

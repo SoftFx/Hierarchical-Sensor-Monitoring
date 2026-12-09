@@ -1,12 +1,16 @@
 //! The keys of other products on this host (#2118 part 6a): `<module>/Product logs/Other products`.
 //!
 //! The host's administrator lists the access keys of the other products this agent may serve in
-//! `/etc/hsm-linux-probe/product-keys` (root's, `0400`; `hsm-linux-probe-logs --add-product-key`
-//! writes it), and the unit's drop-in `hsm-linux-probe.service.d/product-keys.conf` hands it to the
-//! probe as the credential `product-keys`, exactly as the access key: the probe reads it from
-//! `$CREDENTIALS_DIRECTORY`, nobody else on the host can. A copy readable beyond its owner is
-//! refused (no key is read), where the access key only warns: this file is new and has no
-//! installed base to keep running.
+//! `/etc/credstore/hsm-linux-probe.product-keys` (root's, `0400`, in systemd's credential store;
+//! `hsm-linux-probe-logs --add-product-key` writes it), and the probe's unit
+//! (`LoadCredential=product-keys:hsm-linux-probe.product-keys`) hands it to the probe as the
+//! credential `product-keys`, as it hands the access key: the probe reads it from
+//! `$CREDENTIALS_DIRECTORY`, nobody else on the host can. The unit names it by its store name, so a
+//! host without the file starts the probe as before. The copy is made when the probe starts: a
+//! change, the file's removal included, is seen after a restart (the host command restarts the
+//! probe; after an edit by hand, `systemctl restart hsm-linux-probe`). A copy readable beyond its
+//! owner is refused (no key is read), where the access key only warns: this file is new and has
+//! no installed base to keep running.
 //!
 //! The source checks every key against the server (`GET /api/agent/key` with that key as `Key`,
 //! through a collector made for the check with the probe's own address and TLS settings and never
@@ -88,7 +92,8 @@ impl<C: KeyCheck> Checker<C> {
                  (hsm-linux-probe-logs --add-product-key writes it so)",
             )));
         }
-        let mut bytes = Vec::new();
+        // Room for the most read at once: a growing buffer would leave keys where it was.
+        let mut bytes = Vec::with_capacity(MAX_BYTES + 1);
         Some(
             file.take(MAX_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
@@ -107,7 +112,7 @@ impl<C: KeyCheck> Checker<C> {
         bytes.hash(&mut hasher);
         let digest = hasher.finish();
         let mut bytes = bytes;
-        bytes.iter_mut().for_each(|b| *b = 0);
+        product_keys::wipe_bytes(&mut bytes);
         Some(digest)
     }
 
@@ -120,7 +125,7 @@ impl<C: KeyCheck> Checker<C> {
                     .as_deref()
                     .and_then(|path| Secret::read_from_file(path).ok());
                 let parsed = parse_bytes(&bytes, own.as_ref().map(Secret::expose));
-                bytes.iter_mut().for_each(|b| *b = 0);
+                product_keys::wipe_bytes(&mut bytes);
                 parsed
             }
             Err(problem) => Parsed {
@@ -406,8 +411,8 @@ mod tests {
         let report = checker(&dir.0, check.clone()).run().unwrap();
         assert_eq!(*check.asked.lock().unwrap(), [A, B]);
         assert!(report.value.starts_with(
-            "serves also: Billing; a key in /etc/hsm-linux-probe/product-keys line 2: the server refuses this key: AccessKey <key> is blocked.; \
-             a key in /etc/hsm-linux-probe/product-keys line 3: this agent's own access key"
+            "serves also: Billing; a key in /etc/credstore/hsm-linux-probe.product-keys line 2: the server refuses this key: AccessKey <key> is blocked.; \
+             a key in /etc/credstore/hsm-linux-probe.product-keys line 3: this agent's own access key"
         ), "{}", report.value);
         assert!(report.error);
         assert_no_key(&report.value);
@@ -423,7 +428,7 @@ mod tests {
         assert!(report.error);
         assert!(
             report.value.starts_with(
-                "serves no other product; /etc/hsm-linux-probe/product-keys is readable beyond its owner"
+                "serves no other product; /etc/credstore/hsm-linux-probe.product-keys is readable beyond its owner"
             ),
             "{}",
             report.value
@@ -439,7 +444,7 @@ mod tests {
         assert!(report.retry_soon);
         assert_eq!(
             report.value,
-            "serves no other product; a key in /etc/hsm-linux-probe/product-keys line 1: not checked: GET /api/agent/key failed for <key>"
+            "serves no other product; a key in /etc/credstore/hsm-linux-probe.product-keys line 1: not checked: GET /api/agent/key failed for <key>"
         );
     }
 
