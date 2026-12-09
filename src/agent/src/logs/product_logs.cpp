@@ -783,6 +783,30 @@ namespace hsm::agent::logs
             Pass(now);
         if (table_ && !status_.empty() && (!last_post_ || now - *last_post_ >= static_cast<std::uint64_t>(table_->period_secs) * 1000))
             Post(now);
+        if (deps_.other_products)
+        {
+            // The keys of other products (#2118 part 6a): its own failures are its own to log.
+            try
+            {
+                if (auto reading = deps_.other_products(now))
+                    other_products_ = std::move(reading);
+            }
+            catch (const std::exception& e)
+            {
+                Report("keys", std::string("the keys of other products are not checked: ") + e.what());
+            }
+            if (other_products_ && sink_)
+            {
+                const PostResult result = sink_->Post({ *other_products_ });
+                if (!result.failed.empty())
+                    Report("keys", "Other products is not posted: " + result.Text());
+                else
+                {
+                    Recovered("keys");
+                    other_products_.reset();
+                }
+            }
+        }
     }
 
     void ProductLogsWorker::Pass(std::uint64_t now)

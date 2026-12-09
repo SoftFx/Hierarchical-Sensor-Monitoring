@@ -36,6 +36,9 @@
 //! * [`log_configuration`] — no sensor of its own: with `productLogs` on, it fetches the host
 //!   configuration the server names in its `log-configuration` directive and hands it to that
 //!   helper; what fails shows in `Product logs/Configuration`.
+//! * [`product_keys`] — `<module>/Product logs/Other products` (#2118 part 6a): with `productLogs`
+//!   on, the keys of other products the host's administrator gave the probe, each checked against
+//!   the server.
 //!
 //! # Failure isolation (root rules #6 and #8)
 //!
@@ -50,6 +53,7 @@ pub mod docker;
 pub mod host;
 pub mod log_configuration;
 pub mod network;
+pub mod product_keys;
 pub mod product_logs;
 pub mod top_cpu;
 pub mod top_disk_io;

@@ -1100,6 +1100,21 @@ defence is its input.
   and the agent's own folders (`/etc/hsm-linux-probe`, `/var/lib/hsm-linux-probe`,
   `/var/lib/hsm-vector` and the folders above them). It needs root and says so without it. A product
   page's row "Not allowed on this host" names this command with the row's folder.
+
+- **Keys of other products** (#2118 part 6a, 0.18.12): the host's administrator lists the access keys
+  of other products this agent may serve (the server can never add one). `sudo hsm-linux-probe-logs
+  --add-product-key` reads one key from stdin (without echo on a terminal; never from the command line,
+  which every process sees and shells keep), adds it on a line of its own to
+  `/etc/hsm-linux-probe/product-keys` (root, 0400, replaced through a temporary file; never written
+  through a link), writes the drop-in `hsm-linux-probe.service.d/product-keys.conf`
+  (`LoadCredential=product-keys:/etc/hsm-linux-probe/product-keys`: the access key's way to the
+  unprivileged probe), and runs `systemctl daemon-reload` and `systemctl try-restart hsm-linux-probe`.
+  A key already there changes nothing; the probe's own key and anything that is not a key are
+  refused. While product logs are on, the probe checks each key (`GET /api/agent/key` with that key)
+  at start, hourly, 5 minutes after a check that got no answer and when the file changes, and posts
+  `Product logs/Other products`: `serves also: A, B`, then each problem by line number. A copy of
+  the file readable beyond its owner is refused. No key is logged, printed or posted. To remove a key,
+  delete its line (as root). Nothing is read for those products yet (parts 6b, 6c).
 - **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
   a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in
   [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md)), and the log

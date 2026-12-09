@@ -141,6 +141,10 @@ namespace hsm::agent::logs
     /// TLS settings, request timeout, key and extra headers), at most `kMaxBytes`; `cancel` (may be
     /// empty) ends a transfer within about a second.
     Answer FetchThroughCollector(hsm_collector_t* collector, const std::function<bool()>& cancel);
+    /// One GET of `path` through `collector`, at most `max_bytes` (the fetch above, and the key check of
+    /// product_keys.hpp).
+    Answer GetThroughCollector(hsm_collector_t* collector, const char* path, std::size_t max_bytes,
+                               const std::function<bool()>& cancel);
 
     // --- The library (hsm_agent_logs.h), without exceptions -----------------------------------------
 
@@ -318,6 +322,9 @@ namespace hsm::agent::logs
         std::function<std::int64_t()> wall_ms;
         /// Whatever the callbacks' context needs alive (the SCM, its context).
         std::shared_ptr<void> keep_alive;
+        /// The keys of other products (#2118 part 6a, product_keys.hpp): one step per worker step once the
+        /// library is open; the reading it returns is posted (empty: no check).
+        std::function<std::optional<Reading>(std::uint64_t now_ms)> other_products;
     };
 
     class ProductLogsWorker
@@ -379,6 +386,8 @@ namespace hsm::agent::logs
         std::uint64_t status_at_ = 0;
         PostBaselines baselines_;
         std::string last_problems_;
+        /// The `Other products` reading not posted yet (no sink yet, or its post failed: tried again).
+        std::optional<Reading> other_products_;
         /// The last reason logged per kind of failure.
         std::map<std::string, std::string> failures_;
 
@@ -390,6 +399,9 @@ namespace hsm::agent::logs
 
     /// The agent's worker over `collector` (fetch and sensors) and the real HsmVector, or nullptr when
     /// product logs are off: then nothing of this runs. `agent_exe` locates `<agent dir>\vector`.
+    /// `key_check`: the agent's collector options, for the check of the keys of other products in
+    /// `ProductKeysFile()` (#2118 part 6a, product_keys.hpp); nullptr: no check.
     std::unique_ptr<ProductLogsWorker> MakeAgentProductLogs(bool enabled, hsm_collector_t* collector,
-                                                            const std::filesystem::path& agent_exe, LogFn log);
+                                                            const std::filesystem::path& agent_exe, LogFn log,
+                                                            const hsm::collector::CollectorOptions* key_check = nullptr);
 } // namespace hsm::agent::logs

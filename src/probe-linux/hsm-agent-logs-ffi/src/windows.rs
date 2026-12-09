@@ -8,6 +8,7 @@ use std::time::{Instant, SystemTime};
 use hsm_linux_probe_logs::host_config::HostConfiguration;
 use hsm_linux_probe_logs::platform::Platform;
 use hsm_linux_probe_logs::policy::{allow_read_root, Allowed};
+use hsm_linux_probe_logs::product_keys;
 use hsm_linux_probe_logs::sensors::{
     self, source_path, Delivery, HandedOver, Readings, SensorStatus, Wanted, WINDOWS,
 };
@@ -410,6 +411,157 @@ pub unsafe extern "C" fn hsm_logs_allow_read_root(
     .unwrap_or(std::ptr::null_mut())
 }
 
+/// The bytes `bytes`..`bytes + length` (NULL with 0: none).
+///
+/// # Safety
+/// `bytes` is NULL or points at `length` readable bytes.
+unsafe fn bytes<'a>(bytes: *const c_char, length: usize) -> Result<&'a [u8], String> {
+    if bytes.is_null() {
+        return if length == 0 {
+            Ok(&[])
+        } else {
+            Err("the file's bytes are NULL".into())
+        };
+    }
+    Ok(std::slice::from_raw_parts(bytes as *const u8, length))
+}
+
+/// An optional UTF-8 argument (NULL: none).
+///
+/// # Safety
+/// `text` is NULL or a NUL-terminated string.
+unsafe fn optional<'a>(value: *const c_char, what: &str) -> Result<Option<&'a str>, String> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        text(value, what).map(Some)
+    }
+}
+
+/// # Safety
+/// `file_bytes` points at `file_length` bytes (NULL with 0: an empty file); `own_key` is NULL or a
+/// NUL-terminated string; `error` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn hsm_logs_product_keys_parse(
+    file_bytes: *const c_char,
+    file_length: usize,
+    own_key: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    guarded(error, || {
+        let parsed = product_keys::parse_bytes(
+            bytes(file_bytes, file_length)?,
+            optional(own_key, "own_key")?,
+        );
+        let keys: Vec<Value> = parsed
+            .keys
+            .iter()
+            .map(|key| json!({"line": key.line(), "key": key.expose()}))
+            .collect();
+        Ok(into_c(json!({ "keys": keys }).to_string()))
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// One answer of the key check, as the agent hands it over.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyAnswerJson {
+    line: usize,
+    #[serde(default)]
+    status: Option<u16>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct KeysReportJson {
+    file: String,
+    #[serde(default)]
+    file_problem: Option<String>,
+    #[serde(default)]
+    answers: Vec<KeyAnswerJson>,
+}
+
+/// # Safety
+/// `report_json` is a NUL-terminated string; `file_bytes` points at `file_length` bytes (NULL with
+/// 0: an empty file); `own_key` is NULL or a NUL-terminated string; `error` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn hsm_logs_product_keys_report(
+    report_json: *const c_char,
+    file_bytes: *const c_char,
+    file_length: usize,
+    own_key: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    guarded(error, || {
+        let input: KeysReportJson = serde_json::from_str(text(report_json, "report_json")?)
+            .map_err(|e| format!("report_json: {e}"))?;
+        let parsed = match &input.file_problem {
+            Some(problem) => product_keys::Parsed {
+                keys: Vec::new(),
+                problems: vec![product_keys::Problem::file(problem.clone())],
+            },
+            None => product_keys::parse_bytes(
+                bytes(file_bytes, file_length)?,
+                optional(own_key, "own_key")?,
+            ),
+        };
+        let mut checks = Vec::new();
+        for key in &parsed.keys {
+            let answer: product_keys::Answer =
+                match input.answers.iter().find(|a| a.line == key.line()) {
+                    Some(KeyAnswerJson {
+                        status: Some(status),
+                        body,
+                        ..
+                    }) => Ok((*status, body.clone().unwrap_or_default().into_bytes())),
+                    Some(KeyAnswerJson {
+                        error: Some(error), ..
+                    }) => Err(error.clone()),
+                    _ => Err("no answer was handed over".into()),
+                };
+            checks.push((key.line(), product_keys::check_of(&answer, key.expose())));
+        }
+        let report = product_keys::report(&input.file, &parsed, &checks);
+        Ok(into_c(
+            json!({"value": report.value, "error": report.error, "retrySoon": report.retry_soon})
+                .to_string(),
+        ))
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `file_bytes` points at `file_length` bytes (NULL with 0: no file yet); `key` is a NUL-terminated
+/// string; `own_key` is NULL or a NUL-terminated string; `error` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn hsm_logs_product_keys_add(
+    file_bytes: *const c_char,
+    file_length: usize,
+    key: *const c_char,
+    own_key: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    guarded(error, || {
+        let existing = std::str::from_utf8(bytes(file_bytes, file_length)?)
+            .map_err(|_| "the file is not UTF-8 text; nothing was changed".to_string())?;
+        let added =
+            product_keys::add_key(existing, text(key, "key")?, optional(own_key, "own_key")?)?;
+        let answer = match added {
+            product_keys::Added::Added { line, text } => {
+                json!({"added": true, "line": line, "text": text})
+            }
+            product_keys::Added::Present { line } => json!({"added": false, "line": line}),
+        };
+        Ok(into_c(answer.to_string()))
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
 /// # Safety
 /// `error` is NULL or writable.
 #[no_mangle]
@@ -423,7 +575,13 @@ pub unsafe extern "C" fn hsm_logs_sensor_table(error: *mut *mut c_char) -> *mut 
 #[no_mangle]
 pub unsafe extern "C" fn hsm_logs_free(text: *mut c_char) {
     if !text.is_null() {
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(CString::from_raw(text))));
+        // Overwritten before it is freed: some answers hold a product's access key (#2118 part 6a).
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let mut bytes = CString::from_raw(text).into_bytes();
+            for byte in bytes.iter_mut() {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }));
     }
 }
 
@@ -993,6 +1151,95 @@ mod tests {
         assert!(error.contains("not an absolute folder"), "{error}");
         let error = call(r#"{"journaldUnits": []}"#, r"D:\Logs").unwrap_err();
         assert!(error.contains("fix the file first"), "{error}");
+    }
+
+    /// The keys of other products (#2118 part 6a) over the C ABI: parsed, reported and added by the
+    /// shared code, and no message names a key.
+    #[test]
+    fn product_keys_are_parsed_reported_and_added_without_a_key_in_any_message() {
+        const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        const OWN: &str = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+        let file = format!("{A}\nnot a key\n{OWN}\n");
+        let own = CString::new(OWN).unwrap();
+        let mut error: *mut c_char = std::ptr::null_mut();
+
+        // SAFETY: the bytes of `file`, NUL-terminated strings, a writable error.
+        let parsed = unsafe {
+            hsm_logs_product_keys_parse(
+                file.as_ptr() as *const c_char,
+                file.len(),
+                own.as_ptr(),
+                &mut error,
+            )
+        };
+        assert!(error.is_null());
+        let parsed: Value = serde_json::from_str(&take(parsed)).unwrap();
+        assert_eq!(parsed, json!({"keys": [{"line": 1, "key": A}]}));
+
+        let input = CString::new(
+            json!({"file": r"C:\ProgramData\HSM Agent\product-keys.txt",
+                   "answers": [{"line": 1, "status": 403, "body": format!("AccessKey {A} is blocked.")}]})
+            .to_string(),
+        )
+        .unwrap();
+        // SAFETY: as above.
+        let report = unsafe {
+            hsm_logs_product_keys_report(
+                input.as_ptr(),
+                file.as_ptr() as *const c_char,
+                file.len(),
+                own.as_ptr(),
+                &mut error,
+            )
+        };
+        assert!(error.is_null());
+        let report: Value = serde_json::from_str(&take(report)).unwrap();
+        let value = report["value"].as_str().unwrap();
+        assert!(
+            value.starts_with(
+                r"serves no other product; a key in C:\ProgramData\HSM Agent\product-keys.txt line 1: the server refuses this key: AccessKey <key> is blocked."
+            ),
+            "{value}"
+        );
+        assert!(value.contains("line 2: not an access key"), "{value}");
+        assert!(
+            value.contains("line 3: this agent's own access key"),
+            "{value}"
+        );
+        assert_eq!(report["error"], true);
+        assert!(
+            !value.contains(&A[..8]) && !value.contains(&OWN[..8]),
+            "{value}"
+        );
+
+        let key = CString::new("7C9E6679-7425-40DE-944B-E07FC1F90AE7").unwrap();
+        // SAFETY: as above.
+        let added = unsafe {
+            hsm_logs_product_keys_add(
+                file.as_ptr() as *const c_char,
+                file.len(),
+                key.as_ptr(),
+                own.as_ptr(),
+                &mut error,
+            )
+        };
+        let added: Value = serde_json::from_str(&take(added)).unwrap();
+        assert_eq!(added["added"], true);
+        assert_eq!(added["line"], 4);
+        assert_eq!(
+            added["text"],
+            format!("{file}7c9e6679-7425-40de-944b-e07fc1f90ae7\n")
+        );
+        // SAFETY: as above.
+        let refused = unsafe {
+            hsm_logs_product_keys_add(std::ptr::null(), 0, own.as_ptr(), own.as_ptr(), &mut error)
+        };
+        assert!(refused.is_null());
+        let message = take(error);
+        assert!(
+            message.contains("own access key") && !message.contains(&OWN[..8]),
+            "{message}"
+        );
     }
 
     #[test]

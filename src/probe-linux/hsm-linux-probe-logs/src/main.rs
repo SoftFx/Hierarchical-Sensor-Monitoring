@@ -10,6 +10,7 @@
 //!                      [--state-dir <path>] [--vector <path>] [--unit-folder <path>] [--once]
 //! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --write-unit-drop-ins
 //! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --allow-folder <folder>
+//! hsm-linux-probe-logs [--unit-folder <path>] --add-product-key   (the key on stdin)
 //! hsm-linux-probe-logs [--policy <path>] --prepare-view read|delete
 //! hsm-linux-probe-logs --clear-view read|delete
 //! hsm-linux-probe-logs [--host-configuration <path>] [--policy <path>] [--state-dir <path>]
@@ -36,6 +37,16 @@
 //! `CAP_DAC_READ_SEARCH`, and what it reads is cut down to the roots its unit binds. A folder that
 //! does not exist, or that another user could replace (the view would leave it out), is refused.
 //! It needs root.
+//!
+//! `--add-product-key` (#2118 part 6a) lets this host's agent serve one more product: it reads
+//! the product's access key from stdin (a prompt that does not echo it when stdin is a terminal;
+//! never from the command line, which other users can see), adds it on a line of its own to
+//! `/etc/hsm-linux-probe/product-keys` (root's, `0400`, replaced atomically; the rest of the file
+//! is kept), writes the probe unit's drop-in `hsm-linux-probe.service.d/product-keys.conf` that
+//! hands the file to the probe as the credential `product-keys` (as its access key), and runs
+//! `systemctl daemon-reload` and `systemctl try-restart hsm-linux-probe`. A key already there
+//! changes nothing; what is not a key, the agent's own key and a 21st key are refused. Nothing it
+//! prints holds the key. It needs root.
 //!
 //! `--prepare-view` and `--clear-view` are the `ExecStart=` and `ExecStop=` of
 //! `hsm-vector-view.service` and `hsm-linux-probe-logs-view.service`, which each unit requires: the
@@ -71,6 +82,7 @@ mod linux {
     use hsm_linux_probe_logs::metrics::SocketMetrics;
     use hsm_linux_probe_logs::platform::Platform;
     use hsm_linux_probe_logs::policy::{self, Allowed, Policy, ViewKind};
+    use hsm_linux_probe_logs::product_keys::{self, Added};
     use hsm_linux_probe_logs::service::Systemd;
     use hsm_linux_probe_logs::status::{write_atomic, Status, DEFAULT_PATH};
     use hsm_linux_probe_logs::view;
@@ -109,6 +121,7 @@ mod linux {
         clear_view: Option<ViewKind>,
         explain: bool,
         allow_folder: Option<String>,
+        add_product_key: bool,
     }
 
     fn parse_args() -> Result<Args, String> {
@@ -130,6 +143,7 @@ mod linux {
             clear_view: None,
             explain: false,
             allow_folder: None,
+            add_product_key: false,
         };
         let mut list = list.into_iter();
         while let Some(arg) = list.next() {
@@ -153,6 +167,7 @@ mod linux {
                 "--policy" => args.policy = value(&arg)?.into(),
                 "--write-unit-drop-ins" => args.write_unit_drop_ins = true,
                 "--allow-folder" => args.allow_folder = Some(value(&arg)?),
+                "--add-product-key" => args.add_product_key = true,
                 "--once" => args.once = true,
                 "--explain" => args.explain = true,
                 "--version" => {
@@ -169,6 +184,7 @@ mod linux {
             ("--prepare-view", args.prepare_view.is_some()),
             ("--clear-view", args.clear_view.is_some()),
             ("--allow-folder", args.allow_folder.is_some()),
+            ("--add-product-key", args.add_product_key),
         ];
         if args.explain {
             if let Some((other, _)) = others.iter().find(|(_, set)| *set) {
@@ -180,6 +196,11 @@ mod linux {
         if args.allow_folder.is_some() {
             if let Some((other, _)) = others[..3].iter().find(|(_, set)| *set) {
                 return Err(format!("--allow-folder cannot be combined with {other}"));
+            }
+        }
+        if args.add_product_key {
+            if let Some((other, _)) = others[..4].iter().find(|(_, set)| *set) {
+                return Err(format!("--add-product-key cannot be combined with {other}"));
             }
         }
         Ok(args)
@@ -393,6 +414,204 @@ mod linux {
         })
     }
 
+    /// The probe unit's drop-in that hands the keys file to the probe as the credential
+    /// `product-keys`, as its access key (`LoadCredential=`).
+    fn product_keys_drop_in() -> String {
+        format!(
+            "# Written by hsm-linux-probe-logs --add-product-key (#2118 part 6a): the access keys of the\n\
+             # other products this host's agent may serve, handed to the probe as its own key is.\n\
+             [Service]\n\
+             LoadCredential={}:{}\n",
+            product_keys::CREDENTIAL,
+            product_keys::LINUX_FILE
+        )
+    }
+
+    /// The key from stdin: one line, at most 1 KiB, read without echo when stdin is a terminal.
+    fn read_key_from_stdin() -> std::io::Result<String> {
+        use std::io::{BufRead, Read};
+        // SAFETY: isatty has no preconditions.
+        let terminal = unsafe { libc::isatty(0) } == 1;
+        let mut saved: Option<libc::termios> = None;
+        if terminal {
+            eprint!("The access key of the other product (not shown): ");
+            // SAFETY: tcgetattr fills the zeroed termios it is given; tcsetattr reads it.
+            unsafe {
+                let mut mode: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(0, &mut mode) == 0 {
+                    saved = Some(mode);
+                    mode.c_lflag &= !libc::ECHO;
+                    libc::tcsetattr(0, libc::TCSANOW, &mode);
+                }
+            }
+        }
+        let mut line = String::new();
+        let read = std::io::stdin().lock().take(1024).read_line(&mut line);
+        if let Some(mode) = saved {
+            // SAFETY: the termios read above, put back.
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, &mode) };
+            eprintln!();
+        }
+        read.map(|_| line)
+    }
+
+    /// The keys file replaced atomically: the caller's (root's), mode 0400 from its creation, never
+    /// through a link. What is in place must be a regular file.
+    fn write_keys_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(std::io::Error::other(
+                    "it is not a regular file (a link or a folder)",
+                ))
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".add-product-key.tmp");
+        let temp = path.with_file_name(name);
+        let _ = std::fs::remove_file(&temp);
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp)
+            .and_then(|mut file| {
+                // The umask may only narrow 0400; set it anyway, before the text.
+                file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&temp, path));
+        written.inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+        })
+    }
+
+    /// `--add-product-key`: the key from stdin added to the keys file, the probe's drop-in written,
+    /// systemd told. Nothing it prints holds the key.
+    fn add_product_key(
+        keys_file: &std::path::Path,
+        own_key_file: &std::path::Path,
+        unit_folder: &std::path::Path,
+    ) -> ExitCode {
+        let fail = |message: String| {
+            eprintln!("hsm-linux-probe-logs: {message}");
+            ExitCode::FAILURE
+        };
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return fail(format!(
+                "--add-product-key changes {} and the probe's unit: run it as root (sudo hsm-linux-probe-logs --add-product-key)",
+                keys_file.display()
+            ));
+        }
+        let mut key = match read_key_from_stdin() {
+            Ok(key) => key,
+            Err(error) => return fail(format!("cannot read the key from stdin: {error}")),
+        };
+        let existing = match std::fs::read(keys_file) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(_) => {
+                    product_keys::wipe(&mut key);
+                    return fail(format!(
+                        "{} is not UTF-8 text; nothing was changed",
+                        keys_file.display()
+                    ));
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                product_keys::wipe(&mut key);
+                return fail(format!(
+                    "cannot read {}: {error}; nothing was changed",
+                    keys_file.display()
+                ));
+            }
+        };
+        let mut own = std::fs::read_to_string(own_key_file).unwrap_or_default();
+        let added = product_keys::add_key(&existing, &key, Some(own.trim()));
+        product_keys::wipe(&mut key);
+        product_keys::wipe(&mut own);
+        let mut changed = false;
+        match added {
+            Err(error) => return fail(format!("{}: {error}", keys_file.display())),
+            Ok(Added::Present { line }) => println!(
+                "the key is already on line {line} of {}",
+                keys_file.display()
+            ),
+            Ok(Added::Added { line, mut text }) => {
+                let written = write_keys_file(keys_file, &text);
+                product_keys::wipe(&mut text);
+                if let Err(error) = written {
+                    return fail(format!(
+                        "cannot write {}: {error}; nothing was changed",
+                        keys_file.display()
+                    ));
+                }
+                println!(
+                    "added the key on line {line} of {} (root's, mode 0400)",
+                    keys_file.display()
+                );
+                changed = true;
+            }
+        }
+        let drop_in = unit_folder.join(product_keys::LINUX_DROP_IN);
+        let wanted = product_keys_drop_in();
+        if std::fs::read_to_string(&drop_in).ok().as_deref() != Some(wanted.as_str()) {
+            if let Some(parent) = drop_in.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(error) = write_atomic(&drop_in, &wanted) {
+                return fail(format!(
+                    "cannot write {}: {error}; the key is in {} but the probe does not see it",
+                    drop_in.display(),
+                    keys_file.display()
+                ));
+            }
+            println!(
+                "wrote {} (the probe reads the keys as its credential {})",
+                drop_in.display(),
+                product_keys::CREDENTIAL
+            );
+            changed = true;
+        }
+        if !changed {
+            println!("nothing to do");
+            return ExitCode::SUCCESS;
+        }
+        for command in [&["daemon-reload"][..], &["try-restart", "hsm-linux-probe"]] {
+            let shown = format!("systemctl {}", command.join(" "));
+            let outcome = match std::process::Command::new("systemctl")
+                .args(command)
+                .status()
+            {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(format!("{shown} failed ({status})")),
+                Err(error) => Err(format!("cannot run {shown}: {error}")),
+            };
+            match outcome {
+                Ok(()) => println!("ran {shown}"),
+                Err(error) => {
+                    return fail(format!(
+                        "{error}: the key is in the file; run `systemctl daemon-reload` and \
+                         `systemctl try-restart hsm-linux-probe` for the probe to read it"
+                    ))
+                }
+            }
+        }
+        println!(
+            "the probe checks the keys against the server now (with productLogs on): see \
+             Product logs/Other products"
+        );
+        ExitCode::SUCCESS
+    }
+
     /// `--prepare-view`: the binds of the policy's roots for one unit, before it starts. A root
     /// left out is reported and the unit starts without it; only a view folder that cannot be
     /// made fails (the unit then does not start).
@@ -452,6 +671,13 @@ mod linux {
         }
         if let Some(folder) = &args.allow_folder {
             return allow_folder(&args.policy, &args.unit_folder, folder);
+        }
+        if args.add_product_key {
+            return add_product_key(
+                std::path::Path::new(product_keys::LINUX_FILE),
+                std::path::Path::new(product_keys::LINUX_ACCESS_KEY),
+                &args.unit_folder,
+            );
         }
         if args.write_unit_drop_ins {
             return write_unit_drop_ins(&args.policy, &args.unit_folder);
@@ -666,6 +892,22 @@ mod linux {
                     "{error}"
                 );
             }
+            // --add-product-key takes no value (the key comes on stdin) and no other mode.
+            assert!(parse(&["--add-product-key"]).unwrap().add_product_key);
+            for other in [
+                &["--write-unit-drop-ins"][..],
+                &["--prepare-view", "read"],
+                &["--clear-view", "delete"],
+                &["--allow-folder", "/srv/logs"],
+            ] {
+                let error = parse(&[&["--add-product-key"][..], other].concat())
+                    .err()
+                    .unwrap_or_default();
+                assert!(
+                    error.contains("--add-product-key cannot be combined with"),
+                    "{error}"
+                );
+            }
             // The other modes alone parse as before.
             assert!(parse(&["--clear-view", "read"])
                 .unwrap()
@@ -680,6 +922,30 @@ mod linux {
 
         // --allow-folder replaces the policy keeping the file's mode and owner: a 0600 policy does not
         // become world-readable; a new one is 0644; a link in its place is refused and left alone.
+        #[test]
+        fn the_keys_file_is_written_0400_and_never_through_a_link() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("hsm-logs-keys-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("product-keys");
+            write_keys_file(&file, "a\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_keys_file(&file, "a\nb\n").unwrap();
+            let meta = std::fs::metadata(&file).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o400);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\n");
+            let link = dir.join("linked");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            let error = write_keys_file(&link, "c\n").unwrap_err();
+            assert!(error.to_string().contains("not a regular file"), "{error}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\n");
+            assert!(!dir.join("linked.add-product-key.tmp").exists());
+            assert!(product_keys_drop_in()
+                .contains("LoadCredential=product-keys:/etc/hsm-linux-probe/product-keys\n"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         #[test]
         fn the_replaced_policy_keeps_its_mode_and_owner() {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};

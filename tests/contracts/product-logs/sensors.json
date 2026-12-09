@@ -89,6 +89,13 @@
       "name": "Configuration",
       "path": "Product logs/Configuration",
       "type": "string"
+    },
+    {
+      "aggregateData": true,
+      "description": "The other products this agent may serve: the products whose access keys the host's administrator added beside the agent's own key (`--add-product-key`), each checked against the server at start, every hour and when the file changes. `serves also: <product>, ...`, then `a key in <file> line N: <problem>` for a line that is not a key, a key the server refuses or one without canSendLogs (Error). No key is ever shown. No value while the host has no such file.",
+      "name": "Other products",
+      "path": "Product logs/Other products",
+      "type": "string"
     }
   ],
   "source": {

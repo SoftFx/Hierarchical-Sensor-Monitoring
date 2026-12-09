@@ -1,0 +1,468 @@
+//! The keys of other products on this host (#2118 part 6a): `<module>/Product logs/Other products`.
+//!
+//! The host's administrator lists the access keys of the other products this agent may serve in
+//! `/etc/hsm-linux-probe/product-keys` (root's, `0400`; `hsm-linux-probe-logs --add-product-key`
+//! writes it), and the unit's drop-in `hsm-linux-probe.service.d/product-keys.conf` hands it to the
+//! probe as the credential `product-keys`, exactly as the access key: the probe reads it from
+//! `$CREDENTIALS_DIRECTORY`, nobody else on the host can. A copy readable beyond its owner is
+//! refused (no key is read), where the access key only warns: this file is new and has no
+//! installed base to keep running.
+//!
+//! The source checks every key against the server (`GET /api/agent/key` with that key as `Key`,
+//! through a collector made for the check with the probe's own address and TLS settings and never
+//! started) right after the probe starts, every hour, after 5 minutes when a check got no answer,
+//! and when the file changes; and posts what the shared crate makes of it
+//! (`hsm_linux_probe_logs::product_keys::report`). No file: no value. Nothing ships for those
+//! products yet (#2118 parts 6b, 6c). No key is ever logged or posted.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use hsm_collector::{Collector, CollectorOptions, SensorOptions, SensorStatus, StringSensor};
+use hsm_linux_probe_logs::product_keys::{
+    self, check_of, parse_bytes, Answer, Parsed, Problem, Report, CHECK_PERIOD_SECS, CREDENTIAL,
+    LINUX_FILE, MAX_ANSWER_BYTES, MAX_BYTES, PATH, RETRY_SECS,
+};
+use hsm_linux_probe_logs::sensors::{path, OTHER_PRODUCTS, OTHER_PRODUCTS_DESCRIPTION};
+
+use super::Source;
+use crate::config::ProductLogsConfig;
+use crate::logging::Logger;
+use crate::secret::{self, Secret};
+
+/// How often the source looks at the file (a check runs only when one is due).
+const PERIOD: Duration = Duration::from_secs(60);
+
+/// One GET of the check with `key` as the access key.
+pub trait KeyCheck: Send {
+    fn get(&self, key: &str) -> Answer;
+}
+
+/// The real check: a collector with the probe's options and `key`, never started, one GET.
+pub struct CollectorKeyCheck {
+    /// The probe's options; its `access_key` is replaced for each check.
+    pub template: CollectorOptions,
+    pub should_cancel: fn() -> bool,
+}
+
+impl KeyCheck for CollectorKeyCheck {
+    fn get(&self, key: &str) -> Answer {
+        let mut options = self.template.clone();
+        options.access_key = key.to_string();
+        let collector = Collector::new(&options);
+        // The collector copied the key; wipe this copy now.
+        secret::wipe(&mut options.access_key);
+        let collector = collector.map_err(|error| error.to_string())?;
+        collector
+            .server_get(PATH, MAX_ANSWER_BYTES, &self.should_cancel)
+            .map(|answer| (answer.status, answer.body))
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// What the source reads and how it checks, apart from the collector it posts through.
+pub struct Checker<C> {
+    /// The probe's copy of the file (the credential).
+    pub file: PathBuf,
+    /// The file as the report names it: where the administrator edits it.
+    pub shown: String,
+    /// The probe's own access key, which the file must not hold.
+    pub own_key_file: Option<PathBuf>,
+    pub check: C,
+}
+
+impl<C: KeyCheck> Checker<C> {
+    /// The file's bytes, `None` when there is none, or the problem that stops it being read.
+    fn read(&self) -> Option<Result<Vec<u8>, Problem>> {
+        let file = match std::fs::File::open(&self.file) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => return Some(Err(Problem::file(format!("cannot be read: {error}")))),
+        };
+        if secret::is_readable_beyond_owner(&self.file) == Some(true) {
+            return Some(Err(Problem::file(
+                "is readable beyond its owner: no key is read; it must be root's with mode 0400 \
+                 (hsm-linux-probe-logs --add-product-key writes it so)",
+            )));
+        }
+        let mut bytes = Vec::new();
+        Some(
+            file.take(MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes)
+                .map_err(|error| Problem::file(format!("cannot be read: {error}"))),
+        )
+    }
+
+    /// A digest of what the file holds now (`None`: no file), to see it change.
+    pub fn digest(&self) -> Option<u64> {
+        let bytes = match self.read()? {
+            Ok(bytes) => bytes,
+            Err(problem) => problem.text.into_bytes(),
+        };
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let digest = hasher.finish();
+        let mut bytes = bytes;
+        bytes.iter_mut().for_each(|b| *b = 0);
+        Some(digest)
+    }
+
+    /// Read, check every key, report. `None`: there is no file.
+    pub fn run(&self) -> Option<Report> {
+        let parsed = match self.read()? {
+            Ok(mut bytes) => {
+                let own = self
+                    .own_key_file
+                    .as_deref()
+                    .and_then(|path| Secret::read_from_file(path).ok());
+                let parsed = parse_bytes(&bytes, own.as_ref().map(Secret::expose));
+                bytes.iter_mut().for_each(|b| *b = 0);
+                parsed
+            }
+            Err(problem) => Parsed {
+                keys: Vec::new(),
+                problems: vec![problem],
+            },
+        };
+        let checks: Vec<_> = parsed
+            .keys
+            .iter()
+            .map(|key| {
+                (
+                    key.line(),
+                    check_of(&self.check.get(key.expose()), key.expose()),
+                )
+            })
+            .collect();
+        Some(product_keys::report(&self.shown, &parsed, &checks))
+    }
+}
+
+/// The source: [`Checker`] on its schedule, posted on `Product logs/Other products`.
+pub struct ProductKeys<'c, C> {
+    collector: &'c Collector,
+    checker: Checker<C>,
+    sensor: Option<StringSensor<'c>>,
+    /// The digest of the file the last check read, and when the next is due.
+    checked: Option<Option<u64>>,
+    next: Option<Instant>,
+    /// The last report logged, so a repeat is not logged again.
+    logged: Option<Report>,
+}
+
+/// With `productLogs.enabled`: the source over the credential `product-keys` of the unit (no
+/// `$CREDENTIALS_DIRECTORY`, as in a run outside systemd: none).
+pub fn register<'c>(
+    collector: &'c Collector,
+    config: &ProductLogsConfig,
+    template: CollectorOptions,
+    own_key_file: Option<PathBuf>,
+    logger: &Logger,
+) -> Option<Box<dyn Source + 'c>> {
+    if !config.enabled {
+        return None;
+    }
+    let directory = std::env::var_os("CREDENTIALS_DIRECTORY").filter(|dir| !dir.is_empty())?;
+    let file = Path::new(&directory).join(CREDENTIAL);
+    logger.info(format!(
+        "product logs: the keys of other products are read from {LINUX_FILE} (the credential \
+         {CREDENTIAL}) and checked every {} min",
+        CHECK_PERIOD_SECS / 60
+    ));
+    Some(Box::new(ProductKeys {
+        collector,
+        checker: Checker {
+            file,
+            shown: LINUX_FILE.to_string(),
+            own_key_file,
+            check: CollectorKeyCheck {
+                template,
+                should_cancel: crate::shutdown::is_requested,
+            },
+        },
+        sensor: None,
+        checked: None,
+        next: None,
+        logged: None,
+    }))
+}
+
+/// A check is due at the first sample, when the file changed since the last one (`checked`: the
+/// digest it read), and when `next` has come.
+fn due(
+    checked: Option<Option<u64>>,
+    next: Option<Instant>,
+    now: Instant,
+    digest: Option<u64>,
+) -> bool {
+    checked != Some(digest) || next.is_none_or(|next| now >= next)
+}
+
+impl<'c, C: KeyCheck> ProductKeys<'c, C> {
+    fn post(&mut self, report: &Report, logger: &Logger) {
+        if self.sensor.is_none() {
+            let options = SensorOptions::default()
+                .with_aggregate_data(true)
+                .with_description(OTHER_PRODUCTS_DESCRIPTION);
+            match self
+                .collector
+                .string_sensor(&path(OTHER_PRODUCTS), &options)
+            {
+                Ok(sensor) => self.sensor = Some(sensor),
+                Err(error) => {
+                    logger.error(format!("product logs: {OTHER_PRODUCTS}: {error}"));
+                    return;
+                }
+            }
+        }
+        let status = if report.error {
+            SensorStatus::Error
+        } else {
+            SensorStatus::Ok
+        };
+        if let Some(sensor) = &self.sensor {
+            if let Err(error) = sensor.add_with(&report.value, status, None) {
+                logger.error(format!("product logs: {OTHER_PRODUCTS}: {error}"));
+            }
+        }
+    }
+}
+
+impl<C: KeyCheck> Source for ProductKeys<'_, C> {
+    fn name(&self) -> &'static str {
+        "product keys"
+    }
+
+    fn period(&self) -> Duration {
+        PERIOD
+    }
+
+    fn sample(&mut self, logger: &Logger) {
+        let now = Instant::now();
+        let digest = self.checker.digest();
+        if !due(self.checked, self.next, now, digest) {
+            return;
+        }
+        let report = self.checker.run();
+        self.checked = Some(digest);
+        let wait = match &report {
+            Some(report) if report.retry_soon => RETRY_SECS,
+            _ => CHECK_PERIOD_SECS,
+        };
+        self.next = Some(now + Duration::from_secs(wait));
+        // The file gone after a value was posted: say so rather than leave the last value standing.
+        let report = report.or_else(|| {
+            self.sensor.is_some().then(|| Report {
+                value: "serves no other product".into(),
+                error: false,
+                retry_soon: false,
+            })
+        });
+        let Some(report) = report else {
+            return;
+        };
+        self.post(&report, logger);
+        if self.logged.as_ref() != Some(&report) {
+            let line = format!("product logs: {OTHER_PRODUCTS}: {}", report.value);
+            if report.error {
+                logger.warn(line);
+            } else {
+                logger.info(line);
+            }
+            self.logged = Some(report);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    const B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+    const OWN: &str = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+
+    /// Answers per key, and the keys asked for.
+    #[derive(Clone, Default)]
+    struct Scripted {
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl KeyCheck for Scripted {
+        fn get(&self, key: &str) -> Answer {
+            self.asked.lock().unwrap().push(key.to_string());
+            match key {
+                A => Ok((200, br#"{"product":"Billing","canSendLogs":true}"#.to_vec())),
+                B => Ok((403, format!("\"AccessKey {key} is blocked.\"").into_bytes())),
+                _ => Err(format!("GET {PATH} failed for {key}")),
+            }
+        }
+    }
+
+    /// The real check sends the other product's key, not the probe's, to the key check.
+    #[test]
+    fn the_collector_check_sends_the_other_key_to_the_key_check() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&buffer[..n]),
+                }
+            }
+            let body = r#"{"product":"Billing","canSendLogs":true}"#;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes());
+            String::from_utf8_lossy(&raw).to_string()
+        });
+        let mut template = CollectorOptions::new(OWN, "http://127.0.0.1", port);
+        template.allow_plaintext_transport = true;
+        template.request_timeout = Some(Duration::from_secs(10));
+        let check = CollectorKeyCheck {
+            template,
+            should_cancel: || false,
+        };
+        let answer = check.get(A).unwrap();
+        let head = server.join().unwrap();
+        assert_eq!(answer.0, 200);
+        assert!(head.starts_with(&format!("GET {PATH} ")), "{head}");
+        assert!(head.lines().any(|l| l == format!("Key: {A}")), "{head}");
+        assert!(!head.contains(OWN), "{head}");
+    }
+
+    struct Dir(PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn dir(name: &str) -> Dir {
+        let dir =
+            std::env::temp_dir().join(format!("hsm-probe-keys-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+
+    fn write(path: &Path, text: &str, mode: u32) {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn checker(dir: &Path, check: Scripted) -> Checker<Scripted> {
+        Checker {
+            file: dir.join(CREDENTIAL),
+            shown: LINUX_FILE.into(),
+            own_key_file: Some(dir.join("access-key")),
+            check,
+        }
+    }
+
+    fn assert_no_key(text: &str) {
+        for key in [A, B, OWN] {
+            assert!(
+                !text.to_ascii_lowercase().contains(&key[..8]),
+                "a key in: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_file_no_value() {
+        let dir = dir("none");
+        assert!(checker(&dir.0, Scripted::default()).run().is_none());
+        assert!(checker(&dir.0, Scripted::default()).digest().is_none());
+    }
+
+    #[test]
+    fn every_key_is_checked_and_reported_by_line_without_the_key() {
+        let dir = dir("report");
+        write(&dir.0.join("access-key"), &format!("{OWN}\n"), 0o400);
+        write(
+            &dir.0.join(CREDENTIAL),
+            &format!("{A}\n{B}\n{OWN}\nnot a key\n"),
+            0o400,
+        );
+        let check = Scripted::default();
+        let report = checker(&dir.0, check.clone()).run().unwrap();
+        assert_eq!(*check.asked.lock().unwrap(), [A, B]);
+        assert!(report.value.starts_with(
+            "serves also: Billing; a key in /etc/hsm-linux-probe/product-keys line 2: the server refuses this key: AccessKey <key> is blocked.; \
+             a key in /etc/hsm-linux-probe/product-keys line 3: this agent's own access key"
+        ), "{}", report.value);
+        assert!(report.error);
+        assert_no_key(&report.value);
+    }
+
+    #[test]
+    fn a_file_readable_beyond_its_owner_is_refused_and_no_key_is_sent() {
+        let dir = dir("open");
+        write(&dir.0.join(CREDENTIAL), &format!("{A}\n"), 0o644);
+        let check = Scripted::default();
+        let report = checker(&dir.0, check.clone()).run().unwrap();
+        assert!(check.asked.lock().unwrap().is_empty());
+        assert!(report.error);
+        assert!(
+            report.value.starts_with(
+                "serves no other product; /etc/hsm-linux-probe/product-keys is readable beyond its owner"
+            ),
+            "{}",
+            report.value
+        );
+    }
+
+    #[test]
+    fn a_check_without_an_answer_is_retried_soon_and_logged_without_the_key() {
+        let dir = dir("away");
+        let unknown = "11111111-2222-3333-4444-555555555555";
+        write(&dir.0.join(CREDENTIAL), &format!("{unknown}\n"), 0o400);
+        let report = checker(&dir.0, Scripted::default()).run().unwrap();
+        assert!(report.retry_soon);
+        assert_eq!(
+            report.value,
+            "serves no other product; a key in /etc/hsm-linux-probe/product-keys line 1: not checked: GET /api/agent/key failed for <key>"
+        );
+    }
+
+    #[test]
+    fn a_check_is_due_at_start_when_the_file_changes_and_when_its_time_comes() {
+        let dir = dir("due");
+        write(&dir.0.join(CREDENTIAL), &format!("{A}\n"), 0o400);
+        let checker = checker(&dir.0, Scripted::default());
+        let digest = checker.digest();
+        let now = Instant::now();
+        assert!(due(None, None, now, digest));
+        let next = Some(now + Duration::from_secs(CHECK_PERIOD_SECS));
+        assert!(!due(Some(digest), next, now, digest));
+        assert!(due(
+            Some(digest),
+            next,
+            now + Duration::from_secs(CHECK_PERIOD_SECS),
+            digest
+        ));
+        write(&dir.0.join(CREDENTIAL), &format!("{A}\n{B}\n"), 0o400);
+        assert!(due(Some(digest), next, now, checker.digest()));
+        // The file removed: due once more (and then no value).
+        std::fs::remove_file(dir.0.join(CREDENTIAL)).unwrap();
+        assert!(due(Some(digest), next, now, checker.digest()));
+    }
+}

@@ -14,6 +14,7 @@
 //! | `Product logs/Undelivered files deleted` | Int · count per minute; Error with the last file, its size, age and why in the comment when above 0 | value > 0 → notification, hourly |
 //! | `Product logs/Not read` | Int · count; status Ok, the sources and containers named in the comment | value > 0 → warning notification, hourly |
 //! | `Product logs/Configuration` | String | — |
+//! | `Product logs/Other products` | String: the products the host's keys of other products name, then each key's problem (#2118 part 6a, `crate::product_keys`); Error when a key has one | — |
 //! | `Product logs/Sources/<source>` | String: `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted`, `not applied`, `error`; the detail in the comment | — |
 //!
 //! "Undelivered" counts complete lines Vector has not read yet: its read position of a file moves
@@ -77,6 +78,9 @@ pub const DISCARDED_EVENTS: &str = "Discarded events";
 pub const UNDELIVERED_FILES_DELETED: &str = "Undelivered files deleted";
 pub const NOT_READ: &str = "Not read";
 pub const CONFIGURATION: &str = "Configuration";
+/// The keys of other products on the host (#2118 part 6a): posted by the agent from its own check
+/// (`crate::product_keys`), not from the helper's status.
+pub const OTHER_PRODUCTS: &str = "Other products";
 /// The folder of the per-source sensors.
 pub const SOURCES: &str = "Sources";
 
@@ -151,6 +155,13 @@ pub const CONFIGURATION_DESCRIPTION: &str =
     "The host configuration the server sent for this host's Vector: its \
      version, and whether all of it is in effect (Error: a part was refused \
      or Vector did not take it; the last good configuration keeps running).";
+pub const OTHER_PRODUCTS_DESCRIPTION: &str =
+    "The other products this agent may serve: the products whose access keys the host's \
+     administrator added beside the agent's own key (`--add-product-key`), each checked against \
+     the server at start, every hour and when the file changes. `serves also: <product>, ...`, \
+     then `a key in <file> line N: <problem>` for a line that is not a key, a key the server \
+     refuses or one without canSendLogs (Error). No key is ever shown. No value while the host \
+     has no such file.";
 pub const SOURCE_DESCRIPTION: &str =
     "The state of this log source on the host: `ok`; `repeated first line` \
      (files start with the same line, Vector reads one of them); `deletion \
@@ -222,7 +233,9 @@ pub fn table(names: &HostNames) -> Value {
                        "target": NOT_READ_ALERT_TARGET, "template": NOT_READ_ALERT_TEMPLATE,
                        "repeat": "hourly", "icon": "warning", "destination": "fromParent"}},
             {"name": CONFIGURATION, "path": path(CONFIGURATION), "type": "string",
-             "aggregateData": true, "description": CONFIGURATION_DESCRIPTION}
+             "aggregateData": true, "description": CONFIGURATION_DESCRIPTION},
+            {"name": OTHER_PRODUCTS, "path": path(OTHER_PRODUCTS), "type": "string",
+             "aggregateData": true, "description": OTHER_PRODUCTS_DESCRIPTION}
         ],
         "source": {"folder": path(SOURCES), "type": "string", "aggregateData": true,
                    "description": SOURCE_DESCRIPTION,

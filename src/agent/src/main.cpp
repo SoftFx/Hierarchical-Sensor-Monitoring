@@ -23,6 +23,9 @@
 //                           allow the agent's Vector to read <folder> (#2118 part 7, requires elevation):
 //                           adds it to readRoots of %ProgramData%\HSM\logs-policy.json and grants
 //                           NT SERVICE\HsmVector read of it, in one action
+//   --add-product-key       add the access key of another product this agent may serve (#2118 part 6a,
+//                           requires elevation) to %ProgramData%\HSM Agent\product-keys.txt; the key is
+//                           read from stdin (typed without echo on a console), never from the command line
 //
 // One mode per command: two different mode flags are refused (exit 1). The last one used to win,
 // which let a mistyped --check-update --update update where an inventory was meant (#2033).
@@ -42,6 +45,7 @@ namespace hsm { namespace agent { const char* BuildTimestamp(); } }
 #include "agent/file_logger.hpp"
 #include "agent/logging.hpp"
 #include "agent/paths.hpp"
+#include "agent/product_keys.hpp"
 #include "agent/service_install.hpp"
 #include "agent/vector_service.hpp"
 #include "agent/vector_state_acl.hpp"
@@ -99,6 +103,9 @@ namespace
                      "  --allow-logs-folder <folder>  allow the agent's Vector to read <folder> (product logs;\n"
                      "                 requires elevation): adds it to readRoots of the host's policy file and\n"
                      "                 grants NT SERVICE\\HsmVector read of it\n"
+                     "  --add-product-key  add the access key of another product this agent may serve\n"
+                     "                 (requires elevation) to %ProgramData%\\HSM Agent\\product-keys.txt;\n"
+                     "                 the key is read from stdin, never from the command line\n"
                      "  --version      print version and exit\n";
     }
 
@@ -165,6 +172,98 @@ namespace
         return 0;
     }
 
+    // The key of --add-product-key: one line of stdin, typed without echo on a console. Never argv: a
+    // command line is seen by every process on the host and kept in shell histories.
+    bool ReadKeyFromStdin(std::string& key)
+    {
+        HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD mode = 0;
+        const bool console = in != nullptr && in != INVALID_HANDLE_VALUE && GetConsoleMode(in, &mode) != 0;
+        if (console)
+        {
+            std::cerr << "Access key of the other product (not shown): " << std::flush;
+            SetConsoleMode(in, mode & ~static_cast<DWORD>(ENABLE_ECHO_INPUT));
+        }
+        const bool read = static_cast<bool>(std::getline(std::cin, key));
+        if (console)
+        {
+            SetConsoleMode(in, mode);
+            std::cerr << '\n';
+        }
+        if (!read)
+            return false;
+        while (!key.empty() && (key.back() == '\r' || key.back() == ' ' || key.back() == '\t'))
+            key.pop_back();
+        const auto first = key.find_first_not_of(" \t");
+        key.erase(0, first == std::string::npos ? key.size() : first);
+        return true;
+    }
+
+    // --add-product-key (#2118 part 6a): the host's administrator adds the key of another product.
+    int RunAddProductKey(const std::wstring& config_path)
+    {
+        using namespace hsm::agent;
+        if (!IsElevated())
+        {
+            std::cerr << "hsm-agent: --add-product-key writes %ProgramData%\\HSM Agent\\product-keys.txt, which only "
+                         "the Administrators may open: run it from an elevated prompt (Run as administrator); "
+                         "nothing was changed\n";
+            return 1;
+        }
+        // The file is protected by its folder: the folder's DACL is applied first, and a folder whose DACL
+        // cannot be applied gets no key.
+        std::vector<std::string> acl_errors;
+        EnsureDirectories(&acl_errors);
+        if (!acl_errors.empty())
+        {
+            for (const auto& acl_error : acl_errors)
+                std::cerr << "hsm-agent: " << acl_error << '\n';
+            std::cerr << "hsm-agent: the agent's folder is not protected; nothing was changed\n";
+            return 1;
+        }
+        // The agent's own key, which the file must not hold. Without a config the key is still added.
+        std::string own_key;
+        bool product_logs_on = false;
+        {
+            std::string text;
+            AgentConfig config;
+            std::string error;
+            if (ReadTextFileWide(config_path, text) && ParseAgentConfig(text, config, error))
+            {
+                own_key = config.access_key;
+                product_logs_on = config.product_logs_enabled;
+                logs::WipeSecret(config.access_key);
+            }
+            else
+                std::wcerr << L"hsm-agent: warning: cannot read " << config_path
+                           << L"; the key is not compared with the agent's own\n";
+            logs::WipeSecret(text);
+        }
+        std::string key;
+        if (!ReadKeyFromStdin(key) || key.empty())
+        {
+            logs::WipeSecret(own_key);
+            std::cerr << "hsm-agent: no key was given on stdin; nothing was changed\n";
+            return 1;
+        }
+        std::vector<std::string> out;
+        std::string error;
+        const bool ok = logs::AddProductKeyToFile(logs::ProductKeysFile(), key, own_key, out, error);
+        logs::WipeSecret(key);
+        logs::WipeSecret(own_key);
+        for (const auto& line : out)
+            std::cout << "hsm-agent: " << line << '\n';
+        if (!ok)
+        {
+            std::cerr << "hsm-agent: " << error << '\n';
+            return 1;
+        }
+        if (!product_logs_on)
+            std::cout << "hsm-agent: productLogs.enabled is false in the config: the keys are checked once product "
+                         "logs are on\n";
+        return 0;
+    }
+
     int RunConsole(const std::wstring& config_path)
     {
         using namespace hsm::agent;
@@ -210,7 +309,7 @@ namespace
     bool IsModeFlag(const std::wstring& arg)
     {
         return arg == L"--install" || arg == L"--uninstall" || arg == L"--console" || arg == L"--service" || arg == L"--update" ||
-               arg == L"--check-update" || arg == L"--restart-service";
+               arg == L"--check-update" || arg == L"--restart-service" || arg == L"--add-product-key";
     }
 } // namespace
 
@@ -333,6 +432,8 @@ int wmain(int argc, wchar_t** argv)
     }
     if (mode == L"--allow-logs-folder")
         return RunAllowLogsFolder(allow_folder);
+    if (mode == L"--add-product-key")
+        return RunAddProductKey(config_path);
     if (mode == L"--update")
         return RunUpdate(config_path, allow_downgrade, allow_untrusted);
     if (mode == L"--check-update")

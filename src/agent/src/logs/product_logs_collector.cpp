@@ -2,6 +2,7 @@
 // real HsmVector (see product_logs.hpp).
 
 #include "agent/paths.hpp"
+#include "agent/product_keys.hpp"
 #include "agent/product_logs.hpp"
 #include "agent/vector_logs_host.hpp"
 #include "agent/vector_service.hpp"
@@ -233,6 +234,12 @@ namespace hsm::agent::logs
 
     Answer FetchThroughCollector(hsm_collector_t* collector, const std::function<bool()>& cancel)
     {
+        return GetThroughCollector(collector, kPath, kMaxBytes, cancel);
+    }
+
+    Answer GetThroughCollector(hsm_collector_t* collector, const char* path, std::size_t max_bytes,
+                               const std::function<bool()>& cancel)
+    {
         struct Context
         {
             Answer answer;
@@ -256,30 +263,32 @@ namespace hsm::agent::logs
                 return true;
             }
         };
-        const hsm_result_t result = hsm_collector_server_get(collector, kPath, kMaxBytes, on_response, should_cancel, &context);
+        const hsm_result_t result = hsm_collector_server_get(collector, path, max_bytes, on_response, should_cancel, &context);
         if (result != HSM_RESULT_OK)
         {
             Answer failed;
             failed.error = CollectorError(collector, result);
             if (result == HSM_RESULT_LIMIT_EXCEEDED)
-                failed.error += " (the limit is " + std::to_string(kMaxBytes) + " bytes)";
+                failed.error += " (the limit is " + std::to_string(max_bytes) + " bytes)";
             return failed;
         }
         return context.answer;
     }
 
     static std::unique_ptr<ProductLogsWorker> MakeEnabledProductLogs(hsm_collector_t* collector,
-                                                                     const fs::path& agent_exe, const LogFn& log);
+                                                                     const fs::path& agent_exe, const LogFn& log,
+                                                                     const hc::CollectorOptions* key_check);
 
     std::unique_ptr<ProductLogsWorker> MakeAgentProductLogs(bool enabled, hsm_collector_t* collector,
-                                                            const fs::path& agent_exe, LogFn log)
+                                                            const fs::path& agent_exe, LogFn log,
+                                                            const hc::CollectorOptions* key_check)
     {
         if (!enabled)
             return nullptr;
         // Rule 6: a failure to set product logs up is logged and leaves them off; the agent runs on.
         try
         {
-            return MakeEnabledProductLogs(collector, agent_exe, log);
+            return MakeEnabledProductLogs(collector, agent_exe, log, key_check);
         }
         catch (const std::exception& e)
         {
@@ -295,7 +304,8 @@ namespace hsm::agent::logs
     }
 
     static std::unique_ptr<ProductLogsWorker> MakeEnabledProductLogs(hsm_collector_t* collector,
-                                                                     const fs::path& agent_exe, const LogFn& log)
+                                                                     const fs::path& agent_exe, const LogFn& log,
+                                                                     const hc::CollectorOptions* key_check)
     {
         namespace vec = hsm::agent::vector;
         struct Keep
@@ -327,6 +337,14 @@ namespace hsm::agent::logs
         deps.make_sink = [collector, log](const SensorTable& table) { return MakeCollectorSink(collector, table, log); };
         deps.log = log;
         deps.keep_alive = keep;
+        if (key_check != nullptr)
+        {
+            // The keys of other products (#2118 part 6a): each checked through a collector of its own.
+            auto keys = std::make_shared<ProductKeys>(
+                ProductKeysFile(), key_check->access_key,
+                MakeCollectorKeyCheck(*key_check, [self] { return *self != nullptr && (*self)->StopRequested(); }), log);
+            deps.other_products = [keys](std::uint64_t now_ms) { return keys->Step(now_ms); };
+        }
         auto worker = std::make_unique<ProductLogsWorker>(std::move(deps));
         *self = worker.get();
         return worker;
