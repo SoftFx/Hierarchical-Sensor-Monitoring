@@ -142,6 +142,27 @@ namespace HSMServer.Controllers
             _service.SetProductModules(productId, request, User).ToActionResult();
 
         /// <summary>
+        /// Removes a row of the product's module table that a module's collector reported (#2118): the module's row from
+        /// that host, or with no host its row for every host (a host that is gone or renamed). Nothing removes such a row
+        /// on its own; if the module reports its folder again, the row comes back. Pass expectedRevision (of the product's
+        /// log model, from GET) to refuse a change made over a newer one (409). A row that does not exist is a 404 whose
+        /// message names it. Administrators only.
+        /// </summary>
+        [HttpDelete("products/{productId:guid}/logs/modules/reported")]
+        [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public IActionResult RemoveReportedProductLogModule(Guid productId, [FromQuery] string module, [FromQuery] string host = null,
+            [FromQuery] long? expectedRevision = null) =>
+            _service.RemoveReportedModuleFolder(productId, new RemoveReportedModuleFolderRequestDto { Module = module, Host = host, ExpectedRevision = expectedRevision }, User)
+                .ToActionResultNamingTheMissingPart();
+
+        /// <summary>
         /// The transforms of the host Vector configuration the product's rules make (masking first, then parsing, then
         /// the class routes), with their revision. Administrators only.
         /// </summary>

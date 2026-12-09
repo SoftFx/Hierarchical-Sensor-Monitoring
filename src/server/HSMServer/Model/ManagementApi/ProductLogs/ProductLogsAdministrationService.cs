@@ -137,6 +137,16 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 ToWrite(_model.SetModuleFolders(productId, ProductLogsDtoMapper.ToModel(request?.Modules), initiator, request?.ExpectedRevision), ProductLogsDtoMapper.ToDto));
 
         /// <summary>
+        /// Removes a row a module's collector reported (#2118): the module's row from that host, or with no host its row for
+        /// every host. The row comes back if the module reports its folder again. A row that does not exist is a not-found
+        /// whose message names it.
+        /// </summary>
+        public PolicyWriteResult<ProductLogsDto> RemoveReportedModuleFolder(Guid productId, RemoveReportedModuleFolderRequestDto request, ClaimsPrincipal caller,
+            IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+                ToWrite(_model.RemoveReportedModuleFolder(productId, request?.Module, request?.Host, initiator, request?.ExpectedRevision), ProductLogsDtoMapper.ToDto));
+
+        /// <summary>
         /// The product's logs page (#2118): each row of its module table with the state of its module, from the kinds the
         /// product's type names for it, the host configuration composed for the folder's platform and what the hosts report.
         /// </summary>
@@ -1150,7 +1160,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         private static PolicyWriteResult<TDto> Fail<TDto, T>(ProductLogsResult<T> result) =>
             result.Outcome switch
             {
-                ProductLogsOutcome.NotFound => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.NotFound),
+                ProductLogsOutcome.NotFound => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.NotFound, message: result.Message),
                 ProductLogsOutcome.Invalid => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.Invalid, result.Errors),
                 _ => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.Conflict, message: result.Message),
             };

@@ -4,7 +4,8 @@ import { login } from '../login.ts';
 import { type Locator, type Page } from '@playwright/test';
 
 // #2118: the two simple tabs draw the rest of the first version as placeholders. Each is disabled, carries the class
-// pl-not-yet, aria-disabled="true", a title and a visible mark, and a click on it sends nothing to the server.
+// pl-not-yet, aria-disabled="true", a title and a visible mark, and a click on it sends nothing to the server. Remove on
+// a row a module reported is no placeholder any more: it works (reported_rows.spec.ts); only the example row's stays one.
 test.describe.configure({ mode: 'serial' });
 
 test.describe('Product logs page: placeholders of the first version', () => {
@@ -94,6 +95,8 @@ test.describe('Product logs page: placeholders of the first version', () => {
     await expect(adminRow.locator('button.pl-not-yet', { hasText: 'Open logs' })).toBeDisabled();
 
     // No module reported its folder here: the example row shows one set by the application, with Remove and Open logs.
+    // Its Remove is a placeholder because the example is not stored; a reported row's Remove is not one.
+    await expect(page.locator('#plModRows tr[data-pl-reported]')).toHaveCount(0);
     const sample = page.locator('#plModRows tr.pl-not-yet');
     await expect(sample).toHaveCount(1);
     await expect(sample).toContainText('Application');

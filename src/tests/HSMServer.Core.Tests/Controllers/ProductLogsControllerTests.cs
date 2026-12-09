@@ -251,6 +251,34 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Contains("sources[1].kind", ErrorOf(pairs[3].Page).Details.Keys);
         }
 
+        // #2118: the page's Remove on a reported row answers what REST answers, the not-found naming the row included.
+        [Fact]
+        public async Task RemovingAReportedRow_AnswersAsRest_AndTheJournalNamesTheWebUser()
+        {
+            var (product, type) = await WorldAsync();
+            Assert.True(_model.SetTypeModules(type, [new LogTypeModule { Name = "Api", Kinds = [new LogTypeKind { Name = "info", Mask = "*.log" }] }], [], null,
+                InitiatorInfo.AsUser("setup")).Success);
+            Assert.True(_model.SetProductType(product.Id, type, InitiatorInfo.AsUser("setup")).Success);
+            Assert.Null(_model.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", InitiatorInfo.AsCollector("api-key", false)));
+            var revision = _model.GetProduct(product.Id).Value.Model.Revision;
+
+            var page = Controller(_admin).RemoveReportedModuleFolder(product.Id, new RemoveReportedModuleFolderRequestDto { Module = "Api", Host = "host-b" });
+            var rest = Rest().RemoveReportedProductLogModule(product.Id, "Api", "host-b");
+            Assert.Equal((404, 404), (StatusOf(page), StatusOf(rest)));
+            Assert.Equal(ErrorOf(rest).Message, ErrorOf(page).Message);
+            Assert.Contains("from host 'host-b'", ErrorOf(page).Message);
+
+            Assert.Equal(409, StatusOf(Controller(_admin).RemoveReportedModuleFolder(product.Id,
+                new RemoveReportedModuleFolderRequestDto { Module = "Api", Host = "host-a", ExpectedRevision = revision - 1 })));
+
+            _records.Clear();
+            var removed = Controller(_admin).RemoveReportedModuleFolder(product.Id,
+                new RemoveReportedModuleFolderRequestDto { Module = "Api", Host = "host-a", ExpectedRevision = revision });
+            Assert.Equal(200, StatusOf(removed));
+            Assert.Empty(_model.GetProduct(product.Id).Value.Model.ModuleFolders);
+            Assert.Equal(InitiatorInfo.AsUser("web-admin").ToString(), Assert.Single(_records).Initiator);
+        }
+
         [Fact]
         public async Task AStaleSourcesDraft_IsThe409OfRest_AndChangesNothing()
         {
@@ -691,6 +719,7 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.ProductQueryLinks), false, c => c.ProductQueryLinks(product)),
             new(nameof(ProductLogsController.ProductModules), false, c => c.ProductModules(product)),
             new(nameof(ProductLogsController.SetProductModules), true, c => c.SetProductModules(product, new SetProductLogModulesRequestDto { Modules = [] })),
+            new(nameof(ProductLogsController.RemoveReportedModuleFolder), true, c => c.RemoveReportedModuleFolder(product, new RemoveReportedModuleFolderRequestDto { Module = "Api", Host = "host-a" })),
             new(nameof(ProductLogsController.SetProductTypeModules), true, c => c.SetProductTypeModules(type, new SetLogProductTypeModulesRequestDto { Modules = [], Parsings = [] })),
             new(nameof(ProductLogsController.HostRules), false, c => c.HostRules(product)),
             new(nameof(ProductLogsController.Deletions), false, c => c.Deletions(CancellationToken.None).GetAwaiter().GetResult()),
@@ -749,6 +778,9 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.True(_model.AddLogName(deleted.Id, $"gone_{Guid.NewGuid():N}", null, InitiatorInfo.AsUser("setup")).Success);
             await _valuesCache.RemoveProductAsync(deleted.Id, InitiatorInfo.AsUser("setup"));
             _deletedProductId = deleted.Id;
+
+            // A row the product's module reported from a host (#2118), for the page's Remove.
+            Assert.Null(_model.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", InitiatorInfo.AsCollector("api-key", false)));
 
             _records.Clear();
 

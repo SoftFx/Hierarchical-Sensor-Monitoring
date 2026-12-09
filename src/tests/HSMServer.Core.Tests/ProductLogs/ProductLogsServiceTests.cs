@@ -1578,6 +1578,138 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Contains("module sources", service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector));
         }
 
+        // === Removing a reported row by hand (#2118; owner decision 2026-12-09: no expiry, the row comes back with a report) ===
+
+        private async Task<(ProductLogsService Service, ProductModel Product, InitiatorInfo Collector)> ProductWithApiModuleAsync()
+        {
+            var service = CreateService();
+            var type = CreateType(service, Unique("type")).Name;
+            SetTree(service, type, ModuleOf("Api", 1));
+            var product = await AddProductAsync();
+            Assert.True(service.SetProductType(product.Id, type, Admin).Success);
+
+            return (service, product, InitiatorInfo.AsCollector("api-key", false));
+        }
+
+        [Fact]
+        public async Task ARemovedReportedRow_LeavesTheComposition_IsJournaled_AndTheProductsRevisionMoves()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector));
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-b", "Api", "/var/log/api", collector));
+            Assert.True(service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }], Admin).Success);
+            Assert.Equal(["module:Api@host-a/k0", "module:Api@host-b/k0"], ModuleSourceIds(service, product.Id));
+
+            var revision = service.GetProduct(product.Id).Value.Model.Revision;
+            var changed = new List<Guid>();
+            service.SourcesChanged += changed.Add;
+            _records.Clear();
+
+            // The host is compared as a report compares it: in any case.
+            var removed = service.RemoveReportedModuleFolder(product.Id, "Api", "HOST-A", Admin, revision);
+            Assert.True(removed.Success, removed.Message);
+
+            var model = service.GetProduct(product.Id).Value.Model;
+            Assert.Equal([("Worker", null), ("Api", "host-b")], model.ModuleFolders.Select(r => (r.Module, r.Host)));
+            Assert.Equal(["module:Api@host-b/k0"], ModuleSourceIds(service, product.Id));
+            Assert.Equal(revision + 1, model.Revision);
+            Assert.Equal([product.Id], changed);
+
+            var record = Assert.Single(_records);
+            Assert.Equal(("Reported module folder", "Api on host-a: /var/log/api", "", Admin.ToString(), product.Id.ToString()),
+                (record.PropertyName, record.OldValue, record.NewValue, record.Initiator, record.ProductId));
+            Assert.Equal(JournalKinds.ProductLogs, record.Kind);
+
+            // Stored: a service started again reads the same.
+            Assert.Equal(model.ModuleFolders, CreateService().GetProduct(product.Id).Value.Model.ModuleFolders);
+        }
+
+        [Fact]
+        public async Task ARemovedReportedRow_ComesBackWithTheModulesNextReport()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector));
+            Assert.Null(service.ReportModuleFolder(product.Id, null, "Worker", "/var/log/worker", collector));
+
+            Assert.True(service.RemoveReportedModuleFolder(product.Id, "Api", "host-a", Admin).Success);
+            Assert.True(service.RemoveReportedModuleFolder(product.Id, "Worker", null, Admin).Success);
+            Assert.Empty(service.GetProduct(product.Id).Value.Model.ModuleFolders);
+            Assert.Empty(ModuleSourceIds(service, product.Id));
+
+            // Nothing remembers the removal: the next report is taken as a first one.
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector));
+            Assert.Null(service.ReportModuleFolder(product.Id, null, "Worker", "/var/log/worker", collector));
+
+            Assert.Equal([("Api", "host-a"), ("Worker", null)], service.GetProduct(product.Id).Value.Model.ModuleFolders.Select(r => (r.Module, r.Host)));
+            Assert.Equal(["module:Api@host-a/k0"], ModuleSourceIds(service, product.Id));
+            Assert.Contains(_records, r => r.PropertyName == "Reported module folder" && r.OldValue == "" && r.NewValue == "Api on host-a: /var/log/api");
+        }
+
+        // The set-aside rule (part 4) is computed from the rows that remain: the row for every host is read again once the
+        // module's last per-host row is removed, and stays set aside while another one is left.
+        [Fact]
+        public async Task RemovingTheLastPerHostRow_PutsTheRowForEveryHostBackIntoEffect()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+            Assert.Null(service.ReportModuleFolder(product.Id, null, "Api", "/srv/api", collector));
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector));
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-b", "Api", "/var/log/api", collector));
+
+            Assert.True(service.RemoveReportedModuleFolder(product.Id, "Api", "host-a", Admin).Success);
+            Assert.Equal(["module:Api@host-b/k0"], ModuleSourceIds(service, product.Id));
+            var model = service.GetProduct(product.Id).Value.Model;
+            Assert.True(ProductLogsService.IsSetAsideForHosts(model, model.ModuleFolders.Single(r => r.Host is null)));
+
+            Assert.True(service.RemoveReportedModuleFolder(product.Id, "Api", "host-b", Admin).Success);
+            model = service.GetProduct(product.Id).Value.Model;
+            var everyHost = Assert.Single(model.ModuleFolders);
+            Assert.False(ProductLogsService.IsSetAsideForHosts(model, everyHost));
+            Assert.Equal(["module:Api/k0"], ModuleSourceIds(service, product.Id));
+            Assert.Equal("/srv/api", service.GetProduct(product.Id).Value.EffectiveSources.Single(s => s.ModuleFolder is not null).Source.Path);
+
+            // And the other way round: removing the row for every host leaves the per-host rows as they were.
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-c", "Api", "/var/log/api", collector));
+            Assert.True(service.RemoveReportedModuleFolder(product.Id, "Api", "", Admin).Success);
+            Assert.Equal(["module:Api@host-c/k0"], ModuleSourceIds(service, product.Id));
+        }
+
+        [Fact]
+        public async Task RemovingARowThatIsNotThere_IsANotFoundNamingIt_AndNothingChanges()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector));
+            Assert.True(service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Worker", Folder = "/var/log/worker" }], Admin).Success);
+            var before = service.GetProduct(product.Id).Value.Model;
+            _records.Clear();
+
+            // Another host, the row for every host (none was reported), another module, and an administrator's row: none is
+            // a reported row.
+            var otherHost = service.RemoveReportedModuleFolder(product.Id, "Api", "host-b", Admin);
+            Assert.Equal(ProductLogsOutcome.NotFound, otherHost.Outcome);
+            Assert.Equal($"Product '{product.DisplayName}' has no folder reported by module 'Api' from host 'host-b'.", otherHost.Message);
+
+            var everyHost = service.RemoveReportedModuleFolder(product.Id, "Api", null, Admin);
+            Assert.Equal(ProductLogsOutcome.NotFound, everyHost.Outcome);
+            Assert.Contains("for every host", everyHost.Message);
+
+            Assert.Equal(ProductLogsOutcome.NotFound, service.RemoveReportedModuleFolder(product.Id, "api", "host-a", Admin).Outcome);
+            Assert.Equal(ProductLogsOutcome.NotFound, service.RemoveReportedModuleFolder(product.Id, "Worker", null, Admin).Outcome);
+
+            // An unknown product is the plain not-found; no module is refused; a stale revision is the 409 of every write.
+            var unknown = service.RemoveReportedModuleFolder(Guid.NewGuid(), "Api", "host-a", Admin);
+            Assert.Equal(ProductLogsOutcome.NotFound, unknown.Outcome);
+            Assert.Null(unknown.Message);
+            Assert.Equal(ProductLogsOutcome.Invalid, service.RemoveReportedModuleFolder(product.Id, "", "host-a", Admin).Outcome);
+            Assert.Equal(ProductLogsOutcome.Invalid, service.RemoveReportedModuleFolder(product.Id, null, "host-a", Admin).Outcome);
+
+            var stale = service.RemoveReportedModuleFolder(product.Id, "Api", "host-a", Admin, before.Revision - 1);
+            Assert.Equal(ProductLogsOutcome.Conflict, stale.Outcome);
+            Assert.Contains("changed meanwhile", stale.Message);
+
+            Assert.Equal(before, service.GetProduct(product.Id).Value.Model);
+            Assert.Empty(_records);
+        }
+
         // An administrator's write is never refused because of what collectors reported (#2118, part 4): it counts the
         // administrator's rows alone, and the composition cuts the total at the cap, the reported rows past it shown not sent.
         [Fact]
