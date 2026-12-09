@@ -160,9 +160,9 @@ namespace HSMServer.Notifications
         }
 
         // A test message answers its outcome (#1826): ONE attempt, no retry loop — a broken
-        // binding must report fast, not page for minutes like the delivery path. Its two
-        // refusals are two texts (#2100): one for both sent a caller to the web page's
-        // Restart for a bot that was up and merely switched off.
+        // binding must report fast, not page for minutes like the delivery path. Two states
+        // refuse it, each with its own text (#2100): one text for both sent a caller to the
+        // web page's Restart for a bot that was up and merely switched off.
         internal async Task<ChatDeliveryResult> SendTestWithResultAsync(Chat chat)
         {
             if (chat.TelegramChatId is null)
@@ -447,7 +447,9 @@ namespace HSMServer.Notifications
         // makes the source it is cancelled through before it reads its token, so the stop
         // either cancels that source — and the start's GetMe with it — or comes before it, and
         // the start then reads the token as it is stored by then. A start in flight therefore
-        // never comes up on the token a save has just cleared.
+        // never comes up on the token a save has just cleared — by its order of execution: the
+        // fields here are plain, as everywhere in this class, and nothing in the memory model
+        // underwrites that order.
         internal async Task<string> StopBotAsync()
         {
             await _tokenSource.CancelAsync();

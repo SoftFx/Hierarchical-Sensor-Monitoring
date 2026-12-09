@@ -93,6 +93,19 @@ namespace HSMServer.Core.Tests.Notifications
                 .ReturnsAsync([]);
         }
 
+        // A GetMe that never answers on its own: it tells `asked` it was reached, then waits to
+        // be cancelled.
+        private static void HoldGetMe(Mock<ITelegramBotClient> client, Action asked = null)
+        {
+            client.Setup(c => c.SendRequest<User>(It.IsAny<IRequest<User>>(), It.IsAny<CancellationToken>()))
+                .Returns(async (IRequest<User> _, CancellationToken cancellation) =>
+                {
+                    asked?.Invoke();
+                    await Task.Delay(Timeout.Infinite, cancellation);
+                    return new User { Username = "hsm_alerts_bot" };
+                });
+        }
+
         private TelegramBot CreateBot(TelegramConfig config, Func<string, ITelegramBotClient> factory) =>
             new(_chats.Object, _folders.Object, config, factory);
 
@@ -484,13 +497,7 @@ namespace HSMServer.Core.Tests.Notifications
             var client = new Mock<ITelegramBotClient>();
             var owned = client.As<IDisposable>();
             AnswerTheStart(client);
-            client.Setup(c => c.SendRequest<User>(It.IsAny<IRequest<User>>(), It.IsAny<CancellationToken>()))
-                .Returns(async (IRequest<User> _, CancellationToken cancellation) =>
-                {
-                    asking.TrySetResult();
-                    await Task.Delay(Timeout.Infinite, cancellation);
-                    return new User { Username = "hsm_alerts_bot" };
-                });
+            HoldGetMe(client, () => asking.TrySetResult());
             var config = ConfigWith(Token);
             await using var bot = CreateBot(config, client.Object);
 
@@ -524,13 +531,7 @@ namespace HSMServer.Core.Tests.Notifications
             var client = new Mock<ITelegramBotClient>();
             var owned = client.As<IDisposable>();
             AnswerTheStart(client);
-            client.Setup(c => c.SendRequest<User>(It.IsAny<IRequest<User>>(), It.IsAny<CancellationToken>()))
-                .Returns(async (IRequest<User> _, CancellationToken cancellation) =>
-                {
-                    await Task.Delay(Timeout.Infinite, cancellation);
-                    return new User { Username = "hsm_alerts_bot" };
-                });
-
+            HoldGetMe(client);
             var config = ConfigWith(Token);
             await using var bot = CreateBot(config, _ =>
             {
