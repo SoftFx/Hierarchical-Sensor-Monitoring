@@ -1614,55 +1614,86 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(revision, service.GetProduct(product.Id).Value.Model.Revision);
         }
 
+        private static LogDeclaredKind[] DeclaredKindsOf(int count, string vrl = null) =>
+            [.. Enumerable.Range(0, count).Select(i => new LogDeclaredKind { Name = $"k{i}", Mask = $"*.{i}.log", Vrl = vrl })];
+
+        // No cap on declared kinds refuses the folder (bot review of #2139): part 4's delivery never stops for a 5a feature.
         [Fact]
-        public async Task DeclaredKinds_AreCappedPerModuleAndPerProduct_AndAReportPastACapIsRefusedWhole()
+        public async Task PastThePerReportCap_TheFolderIsTaken_AndTheRowKeepsTheKindsItHad()
         {
             var (service, product, collector) = await ProductWithApiModuleAsync();
+            var tooMany = DeclaredKindsOf(ProductLogsValidator.MaxKindsPerModule + 1);
 
-            static LogDeclaredKind[] Kinds(int count, string vrl = null) =>
-                [.. Enumerable.Range(0, count).Select(i => new LogDeclaredKind { Name = $"k{i}", Mask = $"*.{i}.log", Vrl = vrl })];
+            // A new row: its folder is taken, with no kinds, and the answer says why.
+            var answer = service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, tooMany);
+            Assert.Equal($"The log folder is taken; its {ProductLogsValidator.MaxKindsPerModule + 1} declared kinds are not stored and the row has none: " +
+                         $"the report declares {ProductLogsValidator.MaxKindsPerModule + 1} kinds, at most {ProductLogsValidator.MaxKindsPerModule} for a module.", answer);
+            var row = Assert.Single(service.GetProduct(product.Id).Value.Model.ModuleFolders);
+            Assert.Equal(("/var/log/api", 0), (row.Folder, row.DeclaredKinds.Count));
+            Assert.Equal(["module:Api@host-a/k0"], ModuleSourceIds(service, product.Id));
 
-            // Per module: at most MaxKindsPerModule in a report.
-            var tooMany = service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, Kinds(ProductLogsValidator.MaxKindsPerModule + 1));
-            Assert.Contains($"declares {ProductLogsValidator.MaxKindsPerModule + 1} kinds, at most {ProductLogsValidator.MaxKindsPerModule}", tooMany);
-            Assert.Empty(service.GetProduct(product.Id).Value.Model.ModuleFolders);
+            // A row with kinds: its new folder is taken, and it keeps the kinds it had.
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, [EventKind]));
+            answer = service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api-2", collector, tooMany);
+            Assert.Contains("are not stored and the row keeps the 1 it had", answer);
+            row = Assert.Single(service.GetProduct(product.Id).Value.Model.ModuleFolders);
+            Assert.Equal("/var/log/api-2", row.Folder);
+            Assert.Equal([EventKind], row.DeclaredKinds);
+        }
 
-            // Per product: at most MaxDeclaredKinds over all reported rows.
-            var hosts = ProductLogsValidator.MaxDeclaredKinds / ProductLogsValidator.MaxKindsPerModule;
+        // Many hosts report one module with the same kinds: past the product's cap every folder is still taken, and the later
+        // rows carry no kinds, the answer saying the cap is reached.
+        [Fact]
+        public async Task PastTheProductsCap_EveryHostsFolderIsTaken_AndTheLaterRowsCarryNoKinds()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+            var kinds = DeclaredKindsOf(10);
+            var fitting = ProductLogsValidator.MaxDeclaredKinds / kinds.Length;
 
-            for (var i = 0; i < hosts; i++)
-                Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector, Kinds(ProductLogsValidator.MaxKindsPerModule)));
+            for (var i = 0; i < fitting; i++)
+                Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector, kinds));
 
-            var overProduct = service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector, Kinds(1));
-            Assert.Contains($"{ProductLogsValidator.MaxDeclaredKinds + 1} declared kinds, at most {ProductLogsValidator.MaxDeclaredKinds}", overProduct);
-            Assert.Equal(hosts, service.GetProduct(product.Id).Value.Model.ModuleFolders.Count);
+            for (var i = fitting; i < fitting + 10; i++)
+            {
+                var answer = service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector, kinds);
+                Assert.Equal($"The log folder is taken; its 10 declared kinds are not stored and the row has none: the product's declared-kind cap is reached: " +
+                             $"its reported rows would hold {ProductLogsValidator.MaxDeclaredKinds + 10} declared kinds, at most {ProductLogsValidator.MaxDeclaredKinds}.", answer);
+            }
 
-            // A report that declares nothing is still taken, and a host's next report that adds nothing is too.
-            Assert.Null(service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector));
-            Assert.Null(service.ReportModuleFolder(product.Id, "host-0", "Api", "/var/log/api-2", collector, Kinds(ProductLogsValidator.MaxKindsPerModule)));
+            var rows = service.GetProduct(product.Id).Value.Model.ModuleFolders;
+            Assert.Equal(fitting + 10, rows.Count);
+            Assert.All(rows.Take(fitting), r => Assert.Equal(kinds, r.DeclaredKinds));
+            Assert.All(rows.Skip(fitting), r => Assert.Empty(r.DeclaredKinds));
+            Assert.Equal(ProductLogsValidator.MaxDeclaredKinds, rows.Sum(r => r.DeclaredKinds.Count));
+            // Every host's folder is read (part 4), whatever its kinds.
+            Assert.Equal(fitting + 10, ModuleSourceIds(service, product.Id).Count);
 
-            // The row stays as it was when its report is refused: host-0 declared 50 kinds; 51 is refused whole.
-            service.ReportModuleFolder(product.Id, "host-0", "Api", "/var/log/api-3", collector, Kinds(ProductLogsValidator.MaxKindsPerModule + 1));
-            var host0 = service.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => r.Host == "host-0");
-            Assert.Equal(("/var/log/api-2", ProductLogsValidator.MaxKindsPerModule), (host0.Folder, host0.DeclaredKinds.Count));
+            // The same report again writes nothing; a host that had kinds keeps them when it reports them again.
+            var revision = service.GetProduct(product.Id).Value.Model.Revision;
+            Assert.NotNull(service.ReportModuleFolder(product.Id, $"host-{fitting}", "Api", "/var/log/api", collector, kinds));
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-0", "Api", "/var/log/api", collector, kinds));
+            Assert.Equal(revision, service.GetProduct(product.Id).Value.Model.Revision);
+
+            // Once a host's row is removed, another host's kinds fit again.
+            Assert.True(service.RemoveReportedModuleFolder(product.Id, "Api", "host-0", Admin).Success);
+            Assert.Null(service.ReportModuleFolder(product.Id, $"host-{fitting}", "Api", "/var/log/api", collector, kinds));
+            Assert.Equal(kinds, service.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => r.Host == $"host-{fitting}").DeclaredKinds);
         }
 
         [Fact]
-        public async Task DeclaredKinds_AreCappedInBytesPerProduct()
+        public async Task PastTheProductsByteCap_TheFolderIsTaken_WithoutTheKinds()
         {
             var (service, product, collector) = await ProductWithApiModuleAsync();
             var vrl = "# " + new string('x', 63_998);
 
-            static LogDeclaredKind[] Kinds(int count, string vrl) =>
-                [.. Enumerable.Range(0, count).Select(i => new LogDeclaredKind { Name = $"k{i}", Mask = $"*.{i}.log", Vrl = vrl })];
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, DeclaredKindsOf(10, vrl)));
 
-            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, Kinds(10, vrl)));
+            var answer = service.ReportModuleFolder(product.Id, "host-b", "Api", "/var/log/api", collector, DeclaredKindsOf(7, vrl));
+            Assert.StartsWith("The log folder is taken; its 7 declared kinds are not stored and the row has none: the product's declared-kind cap is reached: ", answer);
+            Assert.Contains($"at most {ProductLogsValidator.MaxDeclaredKindBytes}", answer);
+            Assert.Equal([10, 0], service.GetProduct(product.Id).Value.Model.ModuleFolders.Select(r => r.DeclaredKinds.Count));
 
-            var refused = service.ReportModuleFolder(product.Id, "host-b", "Api", "/var/log/api", collector, Kinds(7, vrl));
-            Assert.Contains($"at most {ProductLogsValidator.MaxDeclaredKindBytes}", refused);
-            Assert.Single(service.GetProduct(product.Id).Value.Model.ModuleFolders);
-
-            Assert.Null(service.ReportModuleFolder(product.Id, "host-b", "Api", "/var/log/api", collector, Kinds(6, vrl)));
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-b", "Api", "/var/log/api", collector, DeclaredKindsOf(6, vrl)));
             Assert.Equal(16, service.GetProduct(product.Id).Value.Model.ModuleFolders.Sum(r => r.DeclaredKinds.Count));
         }
 

@@ -1015,7 +1015,10 @@ namespace HSMServer.Core.ProductLogs
         // The kinds a module declares with one report are at most MaxKindsPerModule, the kinds of a module of a type's tree.
         // The kinds the collectors' rows of one product hold are at most MaxDeclaredKinds, and their text (names, masks,
         // start patterns and VRL, in UTF-8) at most MaxDeclaredKindBytes: the product's row is written whole on every change,
-        // and a VRL alone may take 64 KiB. A report past one of them is refused whole, and the row stays as it was.
+        // and a VRL alone may take 64 KiB. The byte cap is approximate: it counts the UTF-8 of the texts, while the row is
+        // stored as JSON, whose escapes (a quote, a backslash, a non-ASCII character as \uXXXX) and member names take more.
+        // A report past one of them keeps its folder: its kinds are left out and the row keeps the kinds it had
+        // (ProductLogsService.ReportModuleFolder). No cap on declared kinds refuses the folder.
         public const int MaxDeclaredKinds = 500;
         public const int MaxDeclaredKindBytes = 1024 * 1024;
 
@@ -1083,7 +1086,7 @@ namespace HSMServer.Core.ProductLogs
             return taken;
         }
 
-        /// <summary>The size <see cref="MaxDeclaredKindBytes"/> counts: the UTF-8 bytes of a declared kind's texts.</summary>
+        /// <summary>The size <see cref="MaxDeclaredKindBytes"/> counts: the UTF-8 bytes of a declared kind's texts, not its stored JSON (approximate).</summary>
         public static long DeclaredKindBytes(LogDeclaredKind kind) =>
             kind is null ? 0 : (long)Encoding.UTF8.GetByteCount(kind.Name ?? "") + Encoding.UTF8.GetByteCount(kind.Mask ?? "") +
                                Encoding.UTF8.GetByteCount(kind.StartPattern ?? "") + Encoding.UTF8.GetByteCount(kind.Vrl ?? "");
