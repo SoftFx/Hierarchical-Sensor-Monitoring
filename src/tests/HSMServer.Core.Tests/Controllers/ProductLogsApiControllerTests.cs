@@ -760,6 +760,56 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(declared, _model.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => r.Host == "host-a").DeclaredKinds);
         }
 
+        // #2118 part 5e: the type's switched-off kinds are read and written with its tree, over REST and MCP alike; a write
+        // that leaves them out keeps them; the module table marks a declared kind switched off and does not read it.
+        [Fact]
+        public async Task SwitchedOffKinds_AreReadAndWrittenWithTheTree_OverRestAndMcp()
+        {
+            var product = await ProductWithReportedRowsAsync();
+            var type = _model.GetProduct(product.Id).Value.Model.ProductType;
+            Assert.Null(_model.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", InitiatorInfo.AsCollector("api-key", false),
+                [new LogDeclaredKind { Name = "counters", Mask = "*.csv" }, new LogDeclaredKind { Name = "info", Mask = "declared *.log" }]));
+            var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
+            var tree = new[] { new LogTypeModuleDto { Name = "Api", Kinds = [new LogTypeKindDto { Name = "info", Mask = "*.log" }] } };
+
+            var revision = Assert.IsType<LogProductTypeDto>(BodyOf(Controller().GetLogProductType(type))).Revision;
+            var set = Controller().SetLogProductTypeModules(type, new SetLogProductTypeModulesRequestDto
+            {
+                Modules = tree,
+                Parsings = [],
+                SwitchedOffKinds = [new LogSwitchedOffKindDto { Module = "Api", Kind = "counters" }, new LogSwitchedOffKindDto { Module = "Api", Kind = "info" }],
+                ExpectedRevision = revision,
+            });
+            Assert.Equal(200, StatusOf(set));
+
+            var expected = new[] { ("Api", "counters"), ("Api", "info") };
+            Assert.Equal(expected, Assert.IsType<LogProductTypeDto>(BodyOf(set)).SwitchedOffKinds.Select(k => (k.Module, k.Kind)));
+            Assert.Equal(expected, Assert.IsType<LogProductTypeDto>(BodyOf(Controller().GetLogProductType(type))).SwitchedOffKinds.Select(k => (k.Module, k.Kind)));
+            Assert.Equal(expected, tools.GetLogProductType(type).SwitchedOffKinds.Select(k => (k.Module, k.Kind)));
+
+            // Over MCP: left out, kept; an empty list switches every one on; a bad name is the field-keyed error.
+            revision = tools.SetLogProductTypeModules(type, tree, [], revision + 1).Revision;
+            Assert.Equal(expected, tools.GetLogProductType(type).SwitchedOffKinds.Select(k => (k.Module, k.Kind)));
+            Assert.Throws<McpException>(() => tools.SetLogProductTypeModules(type, tree, [], revision, [new LogSwitchedOffKindDto { Module = "Api", Kind = "bad kind" }]));
+            Assert.Equal(422, StatusOf(Controller().SetLogProductTypeModules(type, new SetLogProductTypeModulesRequestDto
+            {
+                Modules = tree,
+                SwitchedOffKinds = [new LogSwitchedOffKindDto { Module = "Api", Kind = "bad kind" }],
+            })));
+
+            // The table read: "counters" is switched off and not read; "info" is overridden (the type's kind wins), never both.
+            foreach (var read in new[] { Assert.IsType<ProductModuleLogsDto>(BodyOf(Controller().GetProductLogModules(product.Id))), tools.GetProductLogModules(product.Id) })
+            {
+                var hostRow = read.Modules.Single(m => m.Host == "host-a");
+                Assert.Equal([("counters", false, true), ("info", true, false)], hostRow.DeclaredKinds.Select(k => (k.Name, k.OverriddenByType, k.SwitchedOffByType)));
+                Assert.Equal([("info", "type")], hostRow.Kinds.Select(k => (k.Kind, k.Origin)));
+            }
+
+            Assert.Empty(tools.SetLogProductTypeModules(type, tree, [], revision, []).SwitchedOffKinds);
+            Assert.Equal([("info", "type"), ("counters", "application")],
+                tools.GetProductLogModules(product.Id).Modules.Single(m => m.Host == "host-a").Kinds.Select(k => (k.Kind, k.Origin)));
+        }
+
         // The 409 of the type's rules written over a newer revision, the envelope the other whole-list writes answer too.
         private (string Error, bool Meanwhile) StaleRulesError(string type)
         {

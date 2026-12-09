@@ -205,9 +205,24 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public IReadOnlyList<LogParsingDto> Parsings { get; init; }
 
+        // The kinds the modules declare that are switched off on the type (#2118 part 5e): read on no product of the type.
+        public IReadOnlyList<LogSwitchedOffKindDto> SwitchedOffKinds { get; init; }
+
         public long Revision { get; init; }
 
         public IReadOnlyList<Guid> ProductIds { get; init; }
+    }
+
+
+    /// <summary>
+    /// A kind the modules declare, switched off on a product type (#2118 part 5e): the module and the kind name. A kind of
+    /// the type's own tree of that module and name is not affected (it wins over the declared one anyway).
+    /// </summary>
+    public sealed record LogSwitchedOffKindDto
+    {
+        public string Module { get; init; }
+
+        public string Kind { get; init; }
     }
 
 
@@ -249,6 +264,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public IReadOnlyList<LogTypeModuleDto> Modules { get; init; }
 
         public IReadOnlyList<LogParsingDto> Parsings { get; init; }
+
+        // The declared kinds switched off on the type (#2118 part 5e), replaced as a whole; null (or left out) keeps them as
+        // they are, an empty list switches every one on again.
+        public IReadOnlyList<LogSwitchedOffKindDto> SwitchedOffKinds { get; init; }
 
         // The revision of the type the change was made against; a newer stored one answers 409. Null: no check.
         public long? ExpectedRevision { get; init; }
@@ -338,7 +357,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // The kinds the module declared through its collector with this row's latest report (#2118 part 5a); empty on an
         // administrator's row. Read from part 5c: each one the type does not override is also in Kinds (origin
-        // "application"), with its source and state; one the type overrides is marked OverriddenByType and is not read.
+        // "application"), with its source and state; one the type overrides is marked OverriddenByType and is not read, one
+        // the type switched off (part 5e) is marked SwitchedOffByType and is not read either.
         public IReadOnlyList<DeclaredLogKindDto> DeclaredKinds { get; init; }
     }
 
@@ -360,6 +380,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // The product's type has a kind of the same name in the module (#2118 part 5c): the type's kind is read instead.
         public bool OverriddenByType { get; init; }
+
+        // The product's type switched this kind off (#2118 part 5e): it is read on no product of the type. Never with
+        // OverriddenByType: where the type has a kind of the name, that kind wins anyway.
+        public bool SwitchedOffByType { get; init; }
     }
 
 

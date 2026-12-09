@@ -1088,14 +1088,18 @@ namespace HSMServer.Core.ProductLogs
         /// parsing's VRL is checked as the agents check VRL (the deny-list, at most 64 KiB, no <c>SECRET[</c>). Pass
         /// expectedRevision (of the type) to refuse a change made over a newer one. The products of the type with module
         /// rows get a new host configuration; the others' do not change.
+        /// <paramref name="switchedOffKinds"/> (#2118 part 5e) are the declared kinds switched off on the type, written in the
+        /// same row, revision and journal as the tree; null keeps the type's list as it is (a caller that predates it), an
+        /// empty list switches every one on again.
         /// </summary>
         public ProductLogsResult<LogProductType> SetTypeModules(string name, IReadOnlyList<LogTypeModule> modules, IReadOnlyList<LogParsing> parsings,
-            long? expectedRevision, InitiatorInfo initiator)
+            long? expectedRevision, InitiatorInfo initiator, IReadOnlyList<LogSwitchedOffKind> switchedOffKinds = null)
         {
             var errors = new ProductLogsValidator.Errors();
             modules = [.. (modules ?? []).Select(m => m is null ? null : m with { Kinds = m.Kinds ?? [] })];
             parsings ??= [];
             ProductLogsValidator.CheckTypeModules(modules, parsings, errors);
+            ProductLogsValidator.CheckSwitchedOffKinds(switchedOffKinds, errors);
 
             if (errors.Any)
                 return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
@@ -1114,11 +1118,20 @@ namespace HSMServer.Core.ProductLogs
 
                 // Each parsing is a program of its own on the hosts (a remap in the file of each kind that chose it), checked
                 // above as the agents check it; the type's shared pipeline does not change with the tree.
-                var next = current with { Modules = modules, Parsings = parsings, Revision = current.Revision + 1 };
+                var next = current with
+                {
+                    Modules = modules,
+                    Parsings = parsings,
+                    SwitchedOffKinds = switchedOffKinds ?? current.SwitchedOffKinds,
+                    Revision = current.Revision + 1,
+                };
 
                 var changes = new List<JournalAppender.Change>();
                 AddRuleChange(changes, "Modules and kinds", current.Modules, next.Modules);
                 AddRuleChange(changes, "Parsings", current.Parsings, next.Parsings);
+
+                if (!current.SwitchedOffKinds.SequenceEqual(next.SwitchedOffKinds))
+                    changes.Add(new("Switched-off kinds", DescribeSwitchedOff(current.SwitchedOffKinds), DescribeSwitchedOff(next.SwitchedOffKinds)));
 
                 if (changes.Count == 0)
                     return ProductLogsResult<LogProductType>.Ok(current);
@@ -1701,8 +1714,10 @@ namespace HSMServer.Core.ProductLogs
                 if (!model.HasLogs)
                     return ProductLogsResult<Host.HostLogInput>.Ok(null);
 
-                // The type's sources the product switched off: still the product's, so the agents keep their read positions (#2102).
-                var switchedOff = type is null ? [] : type.Sources.Where(s => model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => s.Id).ToList();
+                // The type's sources the product switched off (#2102) and the sources of the declared kinds the type switched
+                // off (#2118 part 5e): still the product's, so the agents keep their read positions.
+                var switchedOff = type is null ? [] : type.Sources.Where(s => model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => s.Id)
+                    .Concat(SwitchedOffDeclaredSourceIds(model, type)).ToList();
 
                 return ProductLogsResult<Host.HostLogInput>.Ok(new Host.HostLogInput(product.Id, product.DisplayName, model.ProductType, TenantOf(product),
                     EffectiveSources(model), new LogRuleSet(_globalMasking, type is null ? [] : [type]), switchedOff));
@@ -2223,8 +2238,9 @@ namespace HSMServer.Core.ProductLogs
         /// The kinds <paramref name="row"/> is read through (#2118): the kinds of its module in <paramref name="type"/>'s
         /// tree, then, on a reported row, the kinds its module declared (part 5c) that the tree has no kind of that name for
         /// in the module (names compared ordinally): a type's kind of the same module and kind name wins over the declared
-        /// one (the implicit override). An administrator's row has no declared kinds, so it reads the type's kinds only.
-        /// Whether the row is read at all (an administrator's row of its module, the set-aside rule) is not decided here.
+        /// one (the implicit override). A declared kind the type switched off (part 5e) is not read either. An
+        /// administrator's row has no declared kinds, so it reads the type's kinds only. Whether the row is read at all (an
+        /// administrator's row of its module, the set-aside rule) is not decided here.
         /// </summary>
         public static IReadOnlyList<ModuleRowKind> KindsOfRow(ProductLogs model, LogProductType type, LogModuleFolder row)
         {
@@ -2240,10 +2256,33 @@ namespace HSMServer.Core.ProductLogs
                 return kinds;
 
             foreach (var declared in row.DeclaredKinds ?? [])
-                if (!IsDeclaredKindOverridden(type, row.Module, declared.Name))
+                if (!IsDeclaredKindOverridden(type, row.Module, declared.Name) && !IsDeclaredKindSwitchedOff(type, row.Module, declared.Name))
                     kinds.Add(new ModuleRowKind(declared.Name, declared.Mask, DeclaredParsing(declared), true));
 
             return kinds;
+        }
+
+        /// <summary>
+        /// Whether a kind a module declared is switched off on the type (#2118, part 5e): the type lists the module and kind
+        /// name among its switched-off kinds (names compared ordinally) and has no kind of that name in the module. Such a
+        /// kind is read on no product of the type. Where the type has a kind of that name, the type's kind wins anyway
+        /// (<see cref="IsDeclaredKindOverridden"/>): switching off never affects the type's own kinds.
+        /// </summary>
+        public static bool IsDeclaredKindSwitchedOff(LogProductType type, string module, string kind) =>
+            type?.SwitchedOffKinds.Any(k => k.Module == module && k.Kind == kind) == true && !IsDeclaredKindOverridden(type, module, kind);
+
+        // The ids of the sources of the declared kinds the type switched off (#2118, part 5e), on the rows that would read
+        // them otherwise: still the product's, so the agents keep their read positions and a kind switched on again goes on
+        // where it was. At most MaxDeclaredKinds per product, well under the configuration's MaxKnownSources.
+        private static IEnumerable<string> SwitchedOffDeclaredSourceIds(ProductLogs model, LogProductType type)
+        {
+            if (type is null || type.SwitchedOffKinds.Count == 0 || !ReadsModules(model, type))
+                yield break;
+
+            foreach (var row in model.ModuleFolders.Where(r => r.IsReported && !IsOverridden(model, r) && !IsSetAsideForHosts(model, r)))
+                foreach (var declared in row.DeclaredKinds ?? [])
+                    if (IsDeclaredKindSwitchedOff(type, row.Module, declared.Name))
+                        yield return LogSource.ModuleSourceId(row.Module, declared.Name, row.Host);
         }
 
         /// <summary>
@@ -2300,6 +2339,9 @@ namespace HSMServer.Core.ProductLogs
         }
 
         private static string Describe(string name, LogTenant? tenant) => tenant is { } t ? $"{name} (tenant {t})" : name;
+
+        // The switched-off kinds of a type as the journal names them: "<module>/<kind>", in their order.
+        private static string DescribeSwitchedOff(IReadOnlyList<LogSwitchedOffKind> kinds) => string.Join(", ", kinds.Select(k => $"{k.Module}/{k.Kind}"));
 
         private static Guid TypeEntityId(string name)
         {

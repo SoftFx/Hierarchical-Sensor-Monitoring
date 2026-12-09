@@ -98,6 +98,15 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
     }
 
 
+    /// <summary>A declared kind switched off on a product type (#2118 part 5e): the module and the kind name.</summary>
+    public sealed class LogSwitchedOffKindEntity
+    {
+        public string Module { get; set; }
+
+        public string Kind { get; set; }
+    }
+
+
     /// <summary>A parsing of a product type (#2118): its name, the start of a record and VRL.</summary>
     public sealed class LogParsingEntity
     {
@@ -198,6 +207,10 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         public List<LogTypeModuleEntity> Modules { get; set; }
 
         public List<LogParsingEntity> Parsings { get; set; }
+
+        // The declared kinds switched off on the type (#2118 part 5e); null when there are none, so a row without them is
+        // stored as before and a row stored before reads as one without them.
+        public List<LogSwitchedOffKindEntity> SwitchedOffKinds { get; set; }
 
         public long Revision { get; set; }
 

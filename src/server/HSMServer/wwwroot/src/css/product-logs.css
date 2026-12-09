@@ -82,3 +82,8 @@
     background-color: var(--bs-tertiary-bg);
     padding: 0.25rem;
 }
+
+/* A declared kind switched off on the type (#2118 part 5e): greyed, its Switch on kept clear. */
+#productLogsPage .pl-switched-off > :not(.pl-kind-actions) {
+    opacity: 0.55;
+}

@@ -88,8 +88,16 @@ export interface ProductType {
     defaultClass?: string | null;
     modules?: TypeModule[];
     parsings?: Parsing[];
+    // The kinds the modules declare that are switched off on the type (#2118 part 5e): read on no product of the type.
+    switchedOffKinds?: SwitchedOffKind[];
     revision: number;
     productIds: string[];
+}
+
+// A declared kind switched off on a type (LogSwitchedOffKindDto, #2118 part 5e).
+export interface SwitchedOffKind {
+    module: string;
+    kind: string;
 }
 
 // The simple path (#2118): a type's tree module -> kind -> parsing, and a product's module table with its states.
@@ -146,7 +154,7 @@ export interface ModuleLog {
     detail: string | null;
     kinds: ModuleKindState[];
     // The kinds the module declared through its collector with this reported row (#2118 part 5a), read from part 5c: each
-    // one the type does not override is also in kinds, with origin 'application'.
+    // one the type does not override or switch off is also in kinds, with origin 'application'.
     declaredKinds?: DeclaredKind[] | null;
 }
 
@@ -158,6 +166,8 @@ export interface DeclaredKind {
     vrl: string | null;
     // The type has a kind of the same name in the module: that kind is read instead (part 5c).
     overriddenByType?: boolean;
+    // The type switched this kind off: it is read on no product of the type (part 5e).
+    switchedOffByType?: boolean;
 }
 
 export interface ProductModuleLogs {

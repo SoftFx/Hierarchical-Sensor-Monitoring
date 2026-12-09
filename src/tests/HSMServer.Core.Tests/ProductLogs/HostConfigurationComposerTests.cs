@@ -647,7 +647,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                 new() { Id = "Audit:Journal", Kind = LogSourceKind.Journal, Units = ["gateway-audit.service"], Module = "audit", LogKind = "journal" },
                 new() { Id = "win-folder", Kind = LogSourceKind.Folder, Path = "C:\\Logs\\Gateway", Include = ["*.log"], Module = "api", LogKind = "win" },
             };
-            var input = Input(own: own) with { SwitchedOffTypeSourceIds = ["type-off"] };
+            var input = Input(own: own) with { SwitchedOffSourceIds = ["type-off"] };
 
             // A retention under a day skips the file sources (a server-side reason that may pass).
             var composition = Compose(input, store: Store(shortRetention: TimeSpan.FromHours(12)));
@@ -671,7 +671,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [Fact]
         public void KnownSources_GoToAnAgentThatTakesThem_AndNotToAnOlderOne()
         {
-            var configuration = Compose(Input() with { SwitchedOffTypeSourceIds = ["type-off"] }).Configuration;
+            var configuration = Compose(Input() with { SwitchedOffSourceIds = ["type-off"] }).Configuration;
 
             var with = JsonNode.Parse(configuration.ToJson(knownSources: true))!.AsObject();
             var without = JsonNode.Parse(configuration.ToJson(knownSources: false))!.AsObject();
@@ -695,7 +695,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         public void TheVersion_CoversTheKnownSources()
         {
             var plain = Compose(Input()).Configuration;
-            var switchedOff = Compose(Input() with { SwitchedOffTypeSourceIds = ["type-off"] }).Configuration;
+            var switchedOff = Compose(Input() with { SwitchedOffSourceIds = ["type-off"] }).Configuration;
 
             Assert.Equal(plain.Files.Select(f => f.Version), switchedOff.Files.Select(f => f.Version));
             Assert.NotEqual(plain.VersionFor(knownSources: true), switchedOff.VersionFor(knownSources: true));

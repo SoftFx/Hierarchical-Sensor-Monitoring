@@ -194,6 +194,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                             StartPattern = k.StartPattern,
                             Vrl = k.Vrl,
                             OverriddenByType = ProductLogsService.IsDeclaredKindOverridden(type, s.Row.Module, k.Name),
+                            SwitchedOffByType = ProductLogsService.IsDeclaredKindSwitchedOff(type, s.Row.Module, k.Name),
                         })],
                     })],
                 });
@@ -722,12 +723,15 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 return ToWrite(_model.SetTypeRules(name, rules, request.ExpectedRevision, initiator), TypeDto);
             });
 
-        /// <summary>Replaces the tree of a type (#2118): modules, their kinds and the parsings the kinds choose.</summary>
+        /// <summary>
+        /// Replaces the tree of a type (#2118): modules, their kinds and the parsings the kinds choose, and, when the request
+        /// carries them, the declared kinds switched off on the type (part 5e; left out: kept as they are).
+        /// </summary>
         public PolicyWriteResult<LogProductTypeDto> SetProductTypeModules(string name, SetLogProductTypeModulesRequestDto request, ClaimsPrincipal caller,
             IProductLogsAccess access = null) =>
             Write(caller, access, initiator =>
                 ToWrite(_model.SetTypeModules(name, ProductLogsDtoMapper.ToModel(request?.Modules), ProductLogsDtoMapper.ToModel(request?.Parsings),
-                    request?.ExpectedRevision, initiator), TypeDto));
+                    request?.ExpectedRevision, initiator, ProductLogsDtoMapper.ToModel(request?.SwitchedOffKinds)), TypeDto));
 
 
         // === The rules preview (#2043, D1 and D2) ===

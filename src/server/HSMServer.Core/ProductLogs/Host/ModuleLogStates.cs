@@ -45,8 +45,8 @@ namespace HSMServer.Core.ProductLogs.Host
 
     /// <summary>
     /// What the product's logs page shows per module (#2118), from what exists already: the kinds a row is read through (the
-    /// type's kinds of the module and, on a reported row, the kinds its module declared that the type does not override,
-    /// <see cref="ProductLogsService.KindsOfRow"/>), the sources the server composed for the platform of the module's folder (a drive-letter or <c>\\</c> folder is read by
+    /// type's kinds of the module and, on a reported row, the kinds its module declared that the type does not override or
+    /// switch off, <see cref="ProductLogsService.KindsOfRow"/>), the sources the server composed for the platform of the module's folder (a drive-letter or <c>\\</c> folder is read by
     /// Windows agents, any other by Linux agents) and the state each host reports per source (<c>Product logs/Sources/&lt;id&gt;</c>).
     /// A pure function.
     /// </summary>
@@ -106,14 +106,7 @@ namespace HSMServer.Core.ProductLogs.Host
             {
                 var kinds = ProductLogsService.KindsOfRow(model, type, row);
 
-                if (kinds.Count == 0)
-                {
-                    result.Add(new ModuleFolderState(row, ModuleLogState.NoKinds, row.IsReported
-                        ? "The product type names no kind of this module and the module declared none: it is not read."
-                        : "The product type names no kind of this module: it is not read.", []));
-                    continue;
-                }
-
+                // Whether a collector's row is read at all comes first: an overridden or set-aside row is not read, whatever its kinds.
                 // A collector's row set aside by an administrator's row of its module (part 4): that row's folder is read,
                 // through the type's kinds only (the kinds this row declared are not read either, part 5c).
                 if (ProductLogsService.IsOverridden(model, row))
@@ -128,6 +121,16 @@ namespace HSMServer.Core.ProductLogs.Host
                 {
                     result.Add(new ModuleFolderState(row, ModuleLogState.NotSent,
                         "Set aside: this module reports per host, so each host reads the folder it reported.", []));
+                    continue;
+                }
+
+                if (kinds.Count == 0)
+                {
+                    result.Add(new ModuleFolderState(row, ModuleLogState.NoKinds, !row.IsReported
+                        ? "The product type names no kind of this module: it is not read."
+                        : (row.DeclaredKinds ?? []).Count > 0
+                            ? "The product type names no kind of this module and switched off the kinds the module declared: it is not read."
+                            : "The product type names no kind of this module and the module declared none: it is not read.", []));
                     continue;
                 }
 

@@ -467,7 +467,9 @@ namespace HSMServer.Controllers
         /// Replaces the tree of a product type (#2118): modules, each with its kinds (a name, the value of the field kind; a
         /// file mask under the module's folder naming .log or .csv files; the parsing it chose by name), and the parsings (a
         /// name, the start of a record, VRL). The VRL is checked against the agents' deny-list; whether it compiles is
-        /// checked by each host. Pass expectedRevision (of the type) to refuse a change made over a newer one (409).
+        /// checked by each host. switchedOffKinds (#2118 part 5e): the kinds the modules declare that are read on no product
+        /// of the type, each a module and a kind name; left out, the type keeps the ones it has; an empty list switches every
+        /// one on again. Pass expectedRevision (of the type) to refuse a change made over a newer one (409).
         /// Administrators only.
         /// </summary>
         [HttpPut("logProductTypes/{name}/modules")]

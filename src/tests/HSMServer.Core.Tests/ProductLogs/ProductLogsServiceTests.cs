@@ -885,7 +885,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var input = service.GetHostInput(a.Id);
 
             Assert.True(input.Success, input.Message);
-            Assert.Equal(["sys-events"], input.Value.SwitchedOffTypeSourceIds);
+            Assert.Equal(["sys-events"], input.Value.SwitchedOffSourceIds);
             Assert.DoesNotContain(input.Value.Sources, s => s.Source.Id == "sys-events");
         }
 
@@ -1891,6 +1891,170 @@ namespace HSMServer.Core.Tests.ProductLogs
                 Assert.Equal(before[id].Order(), ModuleSourceIds(service, id).Order());
                 Assert.Equal(["edited *.csv"], SourceOfKind(service, id, "counters").Source.Include);
             }
+        }
+
+        // === Switch off a declared kind on the type (#2118, part 5e) ===
+
+        private static LogSwitchedOffKind Off(string module, string kind) => new() { Module = module, Kind = kind };
+
+        // The tree as it is, with these declared kinds switched off: what the page's Save sends.
+        private static ProductLogsResult<LogProductType> SwitchOff(ProductLogsService service, string type, params LogSwitchedOffKind[] kinds)
+        {
+            var current = service.GetProductType(type).Value;
+            return service.SetTypeModules(type, current.Modules, current.Parsings, current.Revision, Admin, kinds);
+        }
+
+        // Switch off on "Logs of a type" stops reading a declared kind on every product of the type, per host and for every
+        // host; the module's declaration stays stored. The agents keep the source's read positions (it is a known source),
+        // and Switch on brings it back under the same id and components, so a host goes on where it was.
+        [Fact]
+        public async Task ADeclaredKindSwitchedOff_IsReadOnNoProductOfTheType_AndSwitchedOnComesBackUnderTheSameId()
+        {
+            var (service, a, collector) = await ProductWithApiModuleAsync();
+            var type = service.GetProduct(a.Id).Value.Model.ProductType;
+            var b = await AddProductAsync();
+            Assert.True(service.SetProductType(b.Id, type, Admin).Success);
+
+            Assert.Null(service.ReportModuleFolder(a.Id, "host-a", "Api", "/var/log/api", collector, [EventKind, CountersKind]));
+            Assert.Null(service.ReportModuleFolder(b.Id, null, "Api", "/srv/api", collector, [CountersKind]));
+
+            string ComponentOf(HostComposition composition, string id) => composition.Sources.Single(s => s.SourceId == id).ComponentId;
+            HostComposition Compose(Guid id) => HostConfigurationComposerTests.Compose(service.GetHostInput(id).Value);
+
+            var before = Compose(a.Id);
+            var component = ComponentOf(before, "module:Api@host-a/counters");
+            Assert.Equal("module:Api/counters", Compose(b.Id).Sources.Single(s => s.ModuleFolder && s.SourceId.EndsWith("/counters")).SourceId);
+
+            var off = SwitchOff(service, type, Off("Api", "counters"));
+            Assert.True(off.Success, off.Message);
+
+            Assert.Equal(["module:Api@host-a/k0", "module:Api@host-a/event"], ModuleSourceIds(service, a.Id));
+            Assert.Equal(["module:Api/k0"], ModuleSourceIds(service, b.Id));
+            Assert.Contains(CountersKind, service.GetProduct(a.Id).Value.Model.ModuleFolders.Single().DeclaredKinds);
+
+            // Not composed, still known: the agents keep its read positions.
+            Assert.Equal(["module:Api@host-a/counters"], service.GetHostInput(a.Id).Value.SwitchedOffSourceIds);
+            Assert.Equal(["module:Api/counters"], service.GetHostInput(b.Id).Value.SwitchedOffSourceIds);
+            var switchedOff = Compose(a.Id);
+            Assert.True(switchedOff.Outcome == HostCompositionOutcome.Composed, switchedOff.Reason);
+            Assert.DoesNotContain(switchedOff.Sources, s => s.SourceId == "module:Api@host-a/counters");
+            Assert.Contains(component, switchedOff.Configuration.KnownSources);
+            Assert.DoesNotContain(component, before.Configuration.KnownSources);
+
+            // Switch on: the same source, components and file as before.
+            var on = SwitchOff(service, type);
+            Assert.True(on.Success, on.Message);
+            Assert.Equal(["module:Api@host-a/k0", "module:Api@host-a/event", "module:Api@host-a/counters"], ModuleSourceIds(service, a.Id));
+            Assert.Empty(service.GetHostInput(a.Id).Value.SwitchedOffSourceIds);
+            var after = Compose(a.Id);
+            Assert.Equal(component, ComponentOf(after, "module:Api@host-a/counters"));
+            Assert.Equal(before.Configuration.Files.Select(f => (f.Name, f.Version)), after.Configuration.Files.Select(f => (f.Name, f.Version)));
+            Assert.Equal(before.Configuration.Version, after.Configuration.Version);
+        }
+
+        // The list is written with the tree: the same row, one revision and the journal of the type; the same list again
+        // writes nothing; a write that leaves it out (null, a caller that predates it) keeps it; a service started again
+        // reads it.
+        [Fact]
+        public async Task SwitchedOffKinds_AreWrittenWithTheTree_Journaled_KeptByAWriteWithoutThem_AndStored()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+            var type = service.GetProduct(product.Id).Value.Model.ProductType;
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, [EventKind, CountersKind]));
+            var revision = service.GetProductType(type).Value.Revision;
+            _records.Clear();
+
+            // A pair for a kind no product declares now is kept: the module may declare it later.
+            Assert.True(SwitchOff(service, type, Off("Api", "counters"), Off("Billing", "audit")).Success);
+            var stored = service.GetProductType(type).Value;
+            Assert.Equal([Off("Api", "counters"), Off("Billing", "audit")], stored.SwitchedOffKinds);
+            Assert.Equal(revision + 1, stored.Revision);
+            var record = Assert.Single(_records);
+            Assert.Equal(("Switched-off kinds", "", "Api/counters, Billing/audit"), (record.PropertyName, record.OldValue, record.NewValue));
+            Assert.Equal($"product type {type}", record.Path);
+
+            // The same list again: nothing written.
+            Assert.True(SwitchOff(service, type, Off("Api", "counters"), Off("Billing", "audit")).Success);
+            Assert.Equal(revision + 1, service.GetProductType(type).Value.Revision);
+            Assert.Single(_records);
+
+            // A tree write without the list keeps it.
+            SetTree(service, type, ModuleOf("Api", 2));
+            Assert.Equal([Off("Api", "counters"), Off("Billing", "audit")], service.GetProductType(type).Value.SwitchedOffKinds);
+            Assert.DoesNotContain(_records, r => r.PropertyName == "Switched-off kinds" && r.NewValue != "Api/counters, Billing/audit");
+
+            // Stored: a service started again reads the same, and does not read the switched-off kind.
+            var again = CreateService();
+            Assert.Equal([Off("Api", "counters"), Off("Billing", "audit")], again.GetProductType(type).Value.SwitchedOffKinds);
+            Assert.DoesNotContain("module:Api@host-a/counters", ModuleSourceIds(again, product.Id));
+
+            // Switched on: journaled from the old list to the new.
+            _records.Clear();
+            Assert.True(SwitchOff(service, type, Off("Billing", "audit")).Success);
+            Assert.Equal(("Api/counters, Billing/audit", "Billing/audit"), (Assert.Single(_records).OldValue, _records.Single().NewValue));
+            Assert.Contains("module:Api@host-a/counters", ModuleSourceIds(service, product.Id));
+        }
+
+        // Switching off never affects the type's own kinds: a pair named like a kind of the tree changes nothing (the type's
+        // kind wins over the declared one anyway); deleting the type's kind is how that kind stops.
+        [Fact]
+        public async Task SwitchingOff_NeverAffectsTheTypesOwnKind()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+            var type = service.GetProduct(product.Id).Value.Model.ProductType;
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, [new LogDeclaredKind { Name = "k0", Mask = "declared *.log" }]));
+
+            Assert.True(SwitchOff(service, type, Off("Api", "k0")).Success);
+
+            var k0 = service.GetProduct(product.Id).Value.EffectiveSources.Single(s => s.Source.Id == "module:Api@host-a/k0");
+            Assert.Equal(["*.0.log"], k0.Source.Include);
+            Assert.False(k0.ModuleFolder.Declared);
+            Assert.Empty(service.GetHostInput(product.Id).Value.SwitchedOffSourceIds);
+            Assert.False(ProductLogsService.IsDeclaredKindSwitchedOff(service.GetProductType(type).Value, "Api", "k0"));
+
+            // The type's kind deleted: now the pair switches the declared kind off, and nothing of that name is read.
+            var current = service.GetProductType(type).Value;
+            Assert.True(service.SetTypeModules(type, [new LogTypeModule { Name = "Api" }], current.Parsings, current.Revision, Admin).Success);
+            Assert.Empty(ModuleSourceIds(service, product.Id));
+            Assert.Equal(["module:Api@host-a/k0"], service.GetHostInput(product.Id).Value.SwitchedOffSourceIds);
+        }
+
+        // The list is checked as the tree is: at most MaxSwitchedOffKinds pairs, names as a module's and a kind's, none twice.
+        [Fact]
+        public void SwitchedOffKinds_AreCapped_AndTheirNamesChecked()
+        {
+            var service = CreateService();
+            var type = CreateType(service, Unique("type")).Name;
+
+            var tooMany = Enumerable.Range(0, ProductLogsValidator.MaxSwitchedOffKinds + 1).Select(i => Off("Api", $"k{i}")).ToArray();
+            var refused = SwitchOff(service, type, tooMany);
+            Assert.Equal(ProductLogsOutcome.Invalid, refused.Outcome);
+            Assert.Equal([$"At most {ProductLogsValidator.MaxSwitchedOffKinds} switched-off kinds."], refused.Errors["switchedOffKinds"]);
+            Assert.True(SwitchOff(service, type, tooMany[..ProductLogsValidator.MaxSwitchedOffKinds]).Success);
+
+            var bad = SwitchOff(service, type, Off("Api", "ok"), Off("-api", "k"), Off("Api", "bad kind"), null, Off(null, "k"), Off("Api", "ok"));
+            Assert.Equal(ProductLogsOutcome.Invalid, bad.Outcome);
+            Assert.Equal(["switchedOffKinds[1].module", "switchedOffKinds[2].kind", "switchedOffKinds[3]", "switchedOffKinds[4].module", "switchedOffKinds[5]"],
+                bad.Errors.Keys.Order(StringComparer.Ordinal));
+            Assert.Equal(ProductLogsValidator.MaxSwitchedOffKinds, service.GetProductType(type).Value.SwitchedOffKinds.Count);
+        }
+
+        // A type stored before part 5e has no SwitchedOffKinds field: it reads with an empty list, and a type without
+        // switched-off kinds is stored as before (no field).
+        [Fact]
+        public void AStoredTypeWithoutTheSwitchedOffKindsField_ReadsWithAnEmptyList()
+        {
+            var name = Unique("type").ToLowerInvariant();
+            var json = $"{{\"Name\":\"{name}\",\"Modules\":[{{\"Name\":\"Api\",\"Kinds\":[{{\"Name\":\"info\",\"Mask\":\"*.log\"}}]}}],\"Revision\":4}}";
+            _databaseCoreManager.DatabaseCore.PutLogProductType(JsonSerializer.Deserialize<LogProductTypeEntity>(json));
+
+            var type = CreateService().GetProductType(name).Value;
+            Assert.Equal(("Api", 4L), (type.Modules.Single().Name, type.Revision));
+            Assert.Empty(type.SwitchedOffKinds);
+
+            Assert.Null(ProductLogsEntityMapper.ToEntity(type).SwitchedOffKinds);
+            Assert.Equal([("Api", "counters")], ProductLogsEntityMapper.ToEntity(type with { SwitchedOffKinds = [Off("Api", "counters")] })
+                .SwitchedOffKinds.Select(k => (k.Module, k.Kind)));
         }
 
         // === The cap of a product's module sources (#2118, part 4): one per effective row and kind, at most MaxKinds ===
