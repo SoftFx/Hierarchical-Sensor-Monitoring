@@ -17,7 +17,7 @@ extern "C"
    returns the packed value at runtime; HSM_COLLECTOR_VERSION_STRING is the "MAJOR.MINOR.PATCH" form
    reported as the ".module/Collector version" sensor. */
 #define HSM_COLLECTOR_VERSION_MAJOR 0
-#define HSM_COLLECTOR_VERSION_MINOR 18
+#define HSM_COLLECTOR_VERSION_MINOR 19
 #define HSM_COLLECTOR_VERSION_PATCH 0
 #define HSM_COLLECTOR_VERSION \
     ((HSM_COLLECTOR_VERSION_MAJOR * 10000) + (HSM_COLLECTOR_VERSION_MINOR * 100) + HSM_COLLECTOR_VERSION_PATCH)
@@ -781,8 +781,48 @@ hsm_result_t hsm_collector_get_registration_json(
    throws across the boundary. */
 hsm_result_t hsm_collector_report_log_folder(hsm_collector_t* collector, const char* folder);
 
+/* A kind of logs the module declares in its folder (#2118, since 0.19.0): the shape of a kind of a
+   product type's tree on the server, with its parsing inline. All strings are UTF-8, read during the
+   call only (copied); the caller keeps ownership.
+   - name: required (not NULL, not whitespace-only); the value of the field `kind` of its lines.
+   - mask: required (not NULL, not whitespace-only); the files it reads, relative to the folder.
+   - start_pattern: optional, NULL for none; the regular expression a record starts with.
+   - vrl: optional, NULL for none; VRL run on the kind's lines.
+   Nothing is normalized: "" is sent as "", NULL as null. The server checks the rest (characters,
+   lengths, the caps) and refuses a bad kind alone. Elements of an array: no struct_size. */
+typedef struct hsm_log_kind_t
+{
+    const char* name;
+    const char* mask;
+    const char* start_pattern;
+    const char* vrl;
+} hsm_log_kind_t;
+
+/* hsm_collector_report_log_folder with the kinds the module declares (#2118, since 0.19.0): the
+   module's whole declaration, sent in the same LogFolder command as the folder ("Kinds", in the
+   order of the array) and replacing the one reported before. `kinds` may be NULL only when
+   kind_count is 0; a kind_count of 0 declares none, exactly as hsm_collector_report_log_folder (which
+   also declares none): the command then has no "Kinds" member. The last call accepted wins, folder
+   and kinds together, so a call without kinds takes back the kinds declared before; every Start and
+   every retry sends the kinds kept with the folder. The kinds are copied during the call; the
+   collector keeps the last declaration only, so its memory is that of one declaration however often
+   it is called.
+   - HSM_RESULT_INVALID_ARGUMENT: as hsm_collector_report_log_folder, or `kinds` NULL with a
+     kind_count above 0, or a kind whose name or mask is NULL or whitespace-only.
+   - HSM_RESULT_INVALID_STATE: as hsm_collector_report_log_folder.
+   A refusal is logged through the error channel and keeps the folder and kinds reported before. The
+   server's answer refusing some kinds (the folder taken) is logged as an error and not retried. The
+   wire is byte-identical to the managed collector's ReportLogFolder(folder, kinds). Callable from any
+   thread; never throws across the boundary. */
+hsm_result_t hsm_collector_report_log_folder_with_kinds(
+    hsm_collector_t* collector,
+    const char* folder,
+    const hsm_log_kind_t* kinds,
+    size_t kind_count);
+
 /* The recorded log folder reports, in the canonical text of the conformance corpus
-   ({"Command":"LogFolder","Path":..,"ComputerName":..|null,"Module":..,"Folder":..}): one per Start
+   ({"Command":"LogFolder","Path":..,"ComputerName":..|null,"Module":..,"Folder":..}, then
+   ,"Kinds":[{"Name":..,"Mask":..,"StartPattern":..|null,"Vrl":..|null},..] when it declares kinds): one per Start
    with a folder and one per call accepted while starting or running, recorded when the report is due
    to be sent (on any transport). The count is of every report recorded; the collector keeps the text
    of the last two only, so the memory stays bounded however often it reports or starts: an older

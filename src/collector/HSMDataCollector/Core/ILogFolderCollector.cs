@@ -1,4 +1,6 @@
+using HSMSensorDataObjects.SensorRequests;
 using System;
+using System.Collections.Generic;
 
 namespace HSMDataCollector.Core
 {
@@ -37,6 +39,31 @@ namespace HSMDataCollector.Core
         /// <param name="folder">An absolute folder of this computer, as the module writes its logs into it
         /// (<c>D:\Logs\Api</c>, <c>/var/log/api</c>). The server refuses a folder that is not absolute or not printable ASCII.</param>
         bool ReportLogFolder(string folder);
+
+        /// <summary>
+        /// Reports the log folder as <see cref="ReportLogFolder(string)"/> does, together with the kinds of logs the module
+        /// declares in it (#2118 part 5b): the module's whole declaration, sent in the same report, which replaces the one
+        /// it reported before. Without kinds (null or empty) the call declares none, as <see cref="ReportLogFolder(string)"/>
+        /// does, and the report carries none; the last call wins, so it also takes back the kinds declared before.
+        /// <para>
+        /// The kinds are copied at the call, in their order: changing the objects afterwards changes nothing sent. Only an
+        /// obviously broken kind is refused here: a null kind, or a kind whose name or mask is null or blank. The whole call
+        /// is then refused (false, the reason in the collector's errors), and the folder and kinds reported before are kept.
+        /// Everything else is the server's to check (the name's characters, the mask, the start pattern, the VRL, the caps):
+        /// it takes the folder and the kinds that pass, refuses each bad kind alone and says so in its answer, which the
+        /// collector logs. Nothing is normalized: an empty <see cref="LogKindDeclaration.StartPattern"/> or
+        /// <see cref="LogKindDeclaration.Vrl"/> is sent empty, a null one as null (none).
+        /// </para>
+        /// <para>
+        /// The server stores and shows the declared kinds; it reads the module's files through them from the version that
+        /// composes them. A server before HSMSensorDataObjects 3.5.0 ignores them and takes the folder. Never throws (an
+        /// enumeration of <paramref name="kinds"/> that throws refuses the call). May be called from any thread, in any state
+        /// of the collector.
+        /// </para>
+        /// </summary>
+        /// <param name="folder">As for <see cref="ReportLogFolder(string)"/>.</param>
+        /// <param name="kinds">The kinds the module declares, in the order to send them; null or empty for none.</param>
+        bool ReportLogFolder(string folder, IEnumerable<LogKindDeclaration> kinds);
     }
 
 
@@ -44,7 +71,7 @@ namespace HSMDataCollector.Core
     {
         /// <summary>
         /// Reports the module's log folder on a collector that has the <see cref="ILogFolderCollector"/> capability (every
-        /// <see cref="DataCollector"/>). See <see cref="ILogFolderCollector.ReportLogFolder"/>.
+        /// <see cref="DataCollector"/>). See <see cref="ILogFolderCollector.ReportLogFolder(string)"/>.
         /// </summary>
         /// <exception cref="NotSupportedException"><paramref name="collector"/> is another implementation of <see cref="IDataCollector"/>.</exception>
         public static bool ReportLogFolder(this IDataCollector collector, string folder)
@@ -54,6 +81,23 @@ namespace HSMDataCollector.Core
 
             if (collector is ILogFolderCollector logs)
                 return logs.ReportLogFolder(folder);
+
+            throw new NotSupportedException($"{collector.GetType().FullName} does not implement {nameof(ILogFolderCollector)}: log folder reports need the DataCollector of this package.");
+        }
+
+        /// <summary>
+        /// Reports the module's log folder and the kinds it declares on a collector that has the
+        /// <see cref="ILogFolderCollector"/> capability (every <see cref="DataCollector"/>). See
+        /// <see cref="ILogFolderCollector.ReportLogFolder(string, IEnumerable{LogKindDeclaration})"/>.
+        /// </summary>
+        /// <exception cref="NotSupportedException"><paramref name="collector"/> is another implementation of <see cref="IDataCollector"/>.</exception>
+        public static bool ReportLogFolder(this IDataCollector collector, string folder, IEnumerable<LogKindDeclaration> kinds)
+        {
+            if (collector == null)
+                throw new ArgumentNullException(nameof(collector));
+
+            if (collector is ILogFolderCollector logs)
+                return logs.ReportLogFolder(folder, kinds);
 
             throw new NotSupportedException($"{collector.GetType().FullName} does not implement {nameof(ILogFolderCollector)}: log folder reports need the DataCollector of this package.");
         }

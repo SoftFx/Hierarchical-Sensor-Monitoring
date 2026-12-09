@@ -10,7 +10,7 @@
   Called by .github/workflows/hsm-wrapper-release.yml on a `wrapper-v*` tag push (cuts a GitHub
   Release) or a manual dispatch (uploads the zip as a workflow artifact). Run it locally the same way:
 
-    pwsh src/wrapper/packaging/pack.ps1 -BuildDir build/wrapper -Version 2.2.0
+    pwsh src/wrapper/packaging/pack.ps1 -BuildDir build/wrapper -Version 2.3.0
 
   Expects the wrapper to have been CMake-built for BOTH configs first, with a vcpkg checkout at the
   builtin-baseline of src/wrapper/vcpkg.json (see packaging/README.md, "Building the bundle locally"):
@@ -193,6 +193,12 @@ its logs to, so the server can read them; false when the folder or the module is
 `Start` (and at once while running) in a request of its own; the report names no host (the wrapper has no
 computer name), so the server reads the folder on every host of the product. A server older than log
 folder reports refuses it with 400: logged, nothing else is lost.
+
+**The kinds a module declares (2.3.0).** `proxy.ReportLogFolder(folder, kinds)` also sends the kinds of logs
+the module writes there (`hsm_wrapper::LogKind`: `name`, `mask`, and `start_pattern`, `vrl` empty for none),
+in the same report; the last call wins, and an empty vector declares none. False for a kind without a name or
+mask. The server refuses a bad kind alone (logged) and reads the folder through the kinds from the version
+that composes them.
 
 **Table sensors** come through `proxy.Native()`: `#include <hsm_collector/tables.hpp>` and call
 `proxy.Native().CreateTableSensor(path, options)`. They need the session and a server with the table

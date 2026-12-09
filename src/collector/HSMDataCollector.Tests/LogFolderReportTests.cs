@@ -109,6 +109,110 @@ namespace HSMDataCollector.Tests
         public void Another_implementation_of_the_interface_is_told_it_cannot_report()
         {
             Assert.Throws<ArgumentNullException>(() => LogFolderExtensions.ReportLogFolder(null, "/var/log/api"));
+            Assert.Throws<ArgumentNullException>(() => LogFolderExtensions.ReportLogFolder(null, "/var/log/api", new List<LogKindDeclaration>()));
+        }
+
+        // #2118 part 5b: the kinds are the caller's at the call; a later change of the caller's objects or list sends nothing new.
+        [Fact]
+        public async Task Declared_kinds_are_copied_at_the_call_and_travel_with_the_folder_alone()
+        {
+            var sender = new OldServerSender { RefuseReports = false };
+            var kind = new LogKindDeclaration { Name = "event", Mask = "*.log", StartPattern = @"^\d", Vrl = null };
+            var kinds = new List<LogKindDeclaration> { kind };
+
+            using (var collector = CreateCollector(sender))
+            {
+                IDataCollector asInterface = collector;
+                Assert.True(asInterface.ReportLogFolder("/var/log/api", kinds));
+
+                kind.Name = "changed";
+                kind.Vrl = ".x = 1";
+                kinds.Add(new LogKindDeclaration { Name = "added", Mask = "*.csv" });
+
+                await collector.Start();
+
+                Assert.True(await sender.WaitAsync(() => sender.AcceptedReports >= 1, Timeout), sender.Describe());
+
+                await collector.Stop();
+            }
+
+            Assert.True(sender.EveryReportAlone, sender.Describe());
+
+            var report = Assert.Single(sender.Reports);
+            var sent = Assert.Single(report.Kinds);
+            Assert.Equal("event", sent.Name);
+            Assert.Equal("*.log", sent.Mask);
+            Assert.Equal(@"^\d", sent.StartPattern);
+            Assert.Null(sent.Vrl);
+            Assert.NotSame(kind, sent);
+        }
+
+        [Fact]
+        public async Task A_broken_kind_refuses_the_call_and_keeps_the_folder_and_kinds_before()
+        {
+            var sender = new OldServerSender { RefuseReports = false };
+            var logger = new RecordingLogger();
+
+            using (var collector = CreateCollector(sender))
+            {
+                collector.AddCustomLogger(logger);
+
+                Assert.True(collector.ReportLogFolder("/var/log/api", new[] { new LogKindDeclaration { Name = "event", Mask = "*.log" } }));
+
+                Assert.False(collector.ReportLogFolder("/var/log/other", new LogKindDeclaration[] { null }));
+                Assert.False(collector.ReportLogFolder("/var/log/other", new[] { new LogKindDeclaration { Name = null, Mask = "*.log" } }));
+                Assert.False(collector.ReportLogFolder("/var/log/other", new[] { new LogKindDeclaration { Name = "event", Mask = " " } }));
+                Assert.False(collector.ReportLogFolder("/var/log/other", Throwing()));
+
+                await collector.Start();
+
+                Assert.True(await sender.WaitAsync(() => sender.AcceptedReports >= 1, Timeout), sender.Describe());
+
+                await collector.Stop();
+            }
+
+            var report = Assert.Single(sender.Reports);
+            Assert.Equal("/var/log/api", report.Folder);
+            Assert.Equal("event", Assert.Single(report.Kinds).Name);
+
+            Assert.Contains(logger.Errors, e => e.Contains("The log folder was not reported") && e.Contains("the declared kind 0 is null"));
+            Assert.Contains(logger.Errors, e => e.Contains("the declared kind 0 has no name"));
+            Assert.Contains(logger.Errors, e => e.Contains("the declared kind 0 (event) has no mask"));
+            Assert.Contains(logger.Errors, e => e.Contains("could not report the log folder"));
+
+            IEnumerable<LogKindDeclaration> Throwing()
+            {
+                yield return new LogKindDeclaration { Name = "event", Mask = "*.log" };
+                throw new InvalidOperationException("the caller's enumeration failed");
+            }
+        }
+
+        [Fact]
+        public async Task No_kinds_or_an_empty_list_declares_none_and_takes_back_the_kinds_before()
+        {
+            var sender = new OldServerSender { RefuseReports = false };
+
+            using (var collector = CreateCollector(sender))
+            {
+                await collector.Start();
+
+                Assert.True(collector.ReportLogFolder("/var/log/api", new[] { new LogKindDeclaration { Name = "event", Mask = "*.log" } }));
+                Assert.True(await sender.WaitAsync(() => sender.AcceptedReports >= 1, Timeout), sender.Describe());
+
+                Assert.True(collector.ReportLogFolder("/var/log/api", new List<LogKindDeclaration>()));
+                Assert.True(await sender.WaitAsync(() => sender.AcceptedReports >= 2, Timeout), sender.Describe());
+
+                Assert.True(collector.ReportLogFolder("/var/log/api", null));
+                Assert.True(await sender.WaitAsync(() => sender.AcceptedReports >= 3, Timeout), sender.Describe());
+
+                await collector.Stop();
+            }
+
+            var reports = sender.Reports;
+            Assert.Equal(3, reports.Count);
+            Assert.NotNull(reports[0].Kinds);
+            Assert.Null(reports[1].Kinds);
+            Assert.Null(reports[2].Kinds);
         }
 
 
@@ -156,6 +260,15 @@ namespace HSMDataCollector.Tests
                 {
                     lock (_lock)
                         return _packages.Count(p => p.Accepted && p.Commands.Any(c => c is LogFolderRequest));
+                }
+            }
+
+            internal List<LogFolderRequest> Reports
+            {
+                get
+                {
+                    lock (_lock)
+                        return _packages.Where(p => p.Accepted).SelectMany(p => p.Commands.OfType<LogFolderRequest>()).ToList();
                 }
             }
 
