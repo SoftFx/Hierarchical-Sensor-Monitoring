@@ -1,3 +1,11 @@
+# HSM DataCollector 5.0.1-preview
+
+Prerelease for testing. New since 5.0.0: fixes of the stop drain only; no API, wire or default-sensor changes.
+
+## Fixed
+* A stop no longer sends a value twice when a superseded large-file send gives its routed value back: the give-back waits until the value loops are over, a routed value that began during the stop's wait is dropped instead of given back, and a large file's owner is told only after its upload stops being current — so a `Stop()` that races a finished upload closes the file connection with 1000 instead of aborting it (#2013).
+* A queue loop that runs past its stop bound no longer skips the drain: what was queued for the stop, registrations included, is drained once the straggler loop ends (#2131), and the drain budget now starts when the routed values are back (#2128).
+
 # HSM DataCollector 5.0.0
 
 Stable release: the code of 5.0.0-preview, unchanged. The first stable version since 3.5.0; it brings the previews 3.10.0, 4.0.0, 4.1.0, 4.2.0 and 5.0.0, described below.
