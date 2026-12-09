@@ -69,7 +69,7 @@
     background-color: var(--bs-info-bg-subtle);
 }
 
-/* The kinds a module declared through its collector on its reported row (#2118 part 5a): shown, not read yet. */
+/* The kinds a module declared through its collector on its reported row (#2118 part 5a), read from part 5c. */
 #productLogsPage .pl-declared-kinds {
     border-left: 2px dashed var(--bs-border-color);
     padding-left: 0.5rem;

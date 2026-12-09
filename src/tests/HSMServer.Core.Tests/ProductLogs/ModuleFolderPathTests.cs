@@ -688,38 +688,239 @@ namespace HSMServer.Core.Tests.ProductLogs
             }
         }
 
-        // #2118 part 5a: the kinds a module declared are stored and shown only. The composer reads the type's kinds alone: a
-        // declared kind of a module the type has kinds for, of a module it has none for, or of the same name as a type's kind
-        // changes no source and no byte of the configuration.
-        [Fact]
-        public void DeclaredKinds_AreNotComposed_TheConfigurationIsByteForByteTheSame()
+        // === Declared kinds are read (part 5c) ===
+
+        internal const string DeclaredVrl = ".declared_by = \"application\"";
+
+        internal static readonly LogDeclaredKind CountersKind = new() { Name = "counters", Mask = "counters-*.csv", StartPattern = @"^\d{4}-", Vrl = DeclaredVrl };
+
+        internal static readonly LogDeclaredKind EventKind = new() { Name = "event", Mask = "event *.log" };
+
+        internal static LogModuleFolder Declaring(LogModuleFolder row, params LogDeclaredKind[] kinds) => row with { DeclaredKinds = kinds };
+
+        private static JsonObject Source(HostComposition composition, string sourceId, out HostSourceEntry entry)
         {
-            LogDeclaredKind[] declared =
-            [
-                new() { Name = "counters", Mask = "*.csv", StartPattern = @"^\d", Vrl = ".declared = true" },
-                new() { Name = "info", Mask = "other *.log" },
-            ];
+            var found = composition.Sources.Single(s => s.SourceId == sourceId);
+            entry = found;
+            return HostConfigurationComposerTests.FileSpec(composition, found.FileName)["sources"]![found.ComponentId]!.AsObject();
+        }
 
-            var plain = ProductWith() with { ModuleFolders = [Reported("Api", "/var/log/api", "host-a"), Reported("Worker", "/var/log/worker", null)] };
-            var withKinds = plain with { ModuleFolders = [.. plain.ModuleFolders.Select(r => r with { DeclaredKinds = declared })] };
+        // A reported row's declared kinds are composed exactly as a type's kinds are, the parsing coming from the
+        // declaration: the mask under the row's folder, the start pattern as the source's multiline, the VRL as a program of
+        // its own in the kind's file; per host for a host's row, for every host for a row without one.
+        [Fact]
+        public void ADeclaredKind_IsComposedAsATypesKind_WithItsMaskStartPatternAndVrl_PerHostAndForEveryHost()
+        {
+            var type = TypeWithTree();
+            var product = ProductWith() with
+            {
+                ModuleFolders = [Declaring(Reported("Api", "/var/log/api", "Host-A"), CountersKind, EventKind), Declaring(Reported("Worker", "/srv/worker", null), EventKind)],
+            };
 
-            Assert.Equal(ProductLogsService.ModuleSources(plain, TypeWithTree()).Select(s => (s.Source.Id, s.Source.LogKind, string.Join("|", s.Source.Include))),
-                ProductLogsService.ModuleSources(withKinds, TypeWithTree()).Select(s => (s.Source.Id, s.Source.LogKind, string.Join("|", s.Source.Include))));
-            Assert.Equal(["module:Api@host-a/info", "module:Api@host-a/errors"], ProductLogsService.ModuleSources(withKinds, TypeWithTree()).Select(s => s.Source.Id));
+            var sources = ProductLogsService.ModuleSources(product, type).ToList();
+            Assert.Equal(["module:Api@host-a/info", "module:Api@host-a/errors", "module:Api@host-a/counters", "module:Api@host-a/event", "module:Worker/event"],
+                sources.Select(s => s.Source.Id));
+            Assert.Equal(["Host-A", "Host-A", "Host-A", "Host-A", null], sources.Select(s => s.ModuleFolder.Host));
+            Assert.All(sources, s => Assert.Equal(LogSourceOrigin.Collector, s.Source.Origin));
+            Assert.Equal(["counters-*.csv"], sources[2].Source.Include);
 
-            var before = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), plain));
-            var after = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), withKinds));
+            var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
 
-            Assert.True(after.Outcome == HostCompositionOutcome.Composed, after.Reason);
-            Assert.Equal(before.Configuration.Files.Select(f => (f.Name, f.Version, f.Spec.ToJsonString())),
-                after.Configuration.Files.Select(f => (f.Name, f.Version, f.Spec.ToJsonString())));
-            Assert.DoesNotContain("counters", string.Concat(after.Configuration.Files.Select(f => f.Spec.ToJsonString())));
-            Assert.DoesNotContain(".declared", string.Concat(after.Configuration.Files.Select(f => f.Spec.ToJsonString())));
+            var counters = Source(composition, "module:Api@host-a/counters", out var countersEntry);
+            Assert.True(countersEntry.Included && countersEntry.ModuleFolder, countersEntry.Skipped);
+            Assert.Equal(["/var/log/api/counters-*.csv"], counters["include"]!.AsArray().Select(n => (string)n));
+            Assert.Equal(@"^\d{4}-", (string)counters["startPattern"]);
+            Assert.Equal("Host-A", (string)counters["host"]);
+            Assert.True((bool)counters["logFilesOnly"]!);
 
-            // Nor does the state of a row change: a module the type has no kind for stays "no kinds" whatever it declared.
-            var states = ModuleLogStates.Of(withKinds, TypeWithTree(), null);
-            Assert.Equal(ModuleLogStates.Of(plain, TypeWithTree(), null).Select(s => (s.State, s.Detail, s.Kinds.Count)), states.Select(s => (s.State, s.Detail, s.Kinds.Count)));
-            Assert.Equal(ModuleLogState.NoKinds, states.Single(s => s.Row.Module == "Worker").State);
+            var key = countersEntry.ComponentId["src-".Length..];
+            Assert.Equal(DeclaredVrl, (string)Transforms(composition, countersEntry.FileName)[$"p-{key}-parse"]!["source"]);
+            Assert.Contains(".module = \"Api\"", (string)Transforms(composition, countersEntry.FileName)[$"p-{key}-out"]!["source"]);
+            Assert.Contains($"p-{key}-out", MaskInputs(composition));
+
+            // A declared kind without a parsing is a plain source, for every host when its row names none.
+            var worker = Source(composition, "module:Worker/event", out var workerEntry);
+            Assert.False(worker.ContainsKey("host"));
+            Assert.Null(worker["startPattern"]);
+            Assert.Equal(["/srv/worker/event *.log"], worker["include"]!.AsArray().Select(n => (string)n));
+            Assert.Single(Transforms(composition, workerEntry.FileName));
+
+            // A Windows host's row is composed for Windows agents the same way.
+            var windowsProduct = ProductWith() with { ModuleFolders = [Declaring(Reported("Api", @"D:\Logs\Api", "WIN-01"), CountersKind)] };
+            var windows = HostConfigurationComposerWindowsTests.Compose(InputWith(type, windowsProduct));
+            Assert.True(windows.Outcome == HostCompositionOutcome.Composed, windows.Reason);
+            Assert.Null(HostConfigurationSchema.Check(windows.Configuration, HostPlatform.Windows));
+            var windowsCounters = Source(windows, "module:Api@win-01/counters", out _);
+            Assert.Equal((@"D:\Logs\Api", "WIN-01", @"^\d{4}-"), ((string)windowsCounters["root"], (string)windowsCounters["host"], (string)windowsCounters["startPattern"]));
+        }
+
+        // The implicit override: a type's kind with the same module and kind name wins over the declared one, whose mask,
+        // start pattern and VRL are not read. The source keeps the one id, so the hosts keep their read positions when a type
+        // takes over a kind its module declared.
+        [Fact]
+        public void ATypesKindOfTheSameName_WinsOverTheDeclaredOne()
+        {
+            var type = TypeWithTree();
+            var declaredInfo = new LogDeclaredKind { Name = "info", Mask = "declared *.log", StartPattern = "^#", Vrl = ".from_declaration = true" };
+            var product = ProductWith() with { ModuleFolders = [Declaring(Reported("Api", "/var/log/api", "host-a"), declaredInfo, EventKind)] };
+
+            var sources = ProductLogsService.ModuleSources(product, type).ToList();
+            Assert.Equal(["module:Api@host-a/info", "module:Api@host-a/errors", "module:Api@host-a/event"], sources.Select(s => s.Source.Id));
+            Assert.Equal(["* Info.log"], sources[0].Source.Include);
+            Assert.Equal("api-json", sources[0].ModuleFolder.Parsing.Name);
+
+            var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            var all = string.Concat(composition.Configuration.Files.Select(f => f.Spec.ToJsonString()));
+            Assert.DoesNotContain("from_declaration", all);
+            Assert.DoesNotContain("declared *.log", all);
+
+            // Without the type's kind of that name, the declared one is read under the same id.
+            var withoutInfo = type with { Modules = [new LogTypeModule { Name = "Api", Kinds = [type.Modules[0].Kinds[1]] }] };
+            var declared = ProductLogsService.ModuleSources(product, withoutInfo).Single(s => s.Source.LogKind == "info");
+            Assert.Equal(("module:Api@host-a/info", "declared *.log"), (declared.Source.Id, declared.Source.Include.Single()));
+        }
+
+        // The set-aside rule of part 4 covers a row's declared kinds: a module that reports per host is read through its
+        // hosts' rows, with their kinds; the declared kinds of its row for every host are not read.
+        [Fact]
+        public void TheSetAsideRowForEveryHost_IsNotReadWithItsDeclaredKinds()
+        {
+            var type = TypeWithTree();
+            var product = ProductWith() with
+            {
+                ModuleFolders = [Declaring(Reported("Api", "/srv/api", null), CountersKind), Declaring(Reported("Api", "/var/log/api", "host-a"), EventKind)],
+            };
+
+            Assert.Equal(["module:Api@host-a/info", "module:Api@host-a/errors", "module:Api@host-a/event"],
+                ProductLogsService.ModuleSources(product, type).Select(s => s.Source.Id));
+
+            // Alone, the row for every host is read with its kinds on every host.
+            Assert.Equal(["module:Api/info", "module:Api/errors", "module:Api/counters"],
+                ProductLogsService.ModuleSources(product with { ModuleFolders = [product.ModuleFolders[0]] }, type).Select(s => s.Source.Id));
+        }
+
+        // An administrator's row of a module overrides its reported rows, declared kinds included: it reads the type's kinds
+        // of the module only, as before part 5c. A module only its application declares kinds for is then not read.
+        [Fact]
+        public void AnAdministratorsRow_ReadsTheTypesKindsOnly_NotTheDeclaredKindsOfTheRowsItOverrides()
+        {
+            var type = TypeWithTree();
+            var product = ProductWith(("Api", "/opt/api"), ("Worker", "/opt/worker"));
+            product = product with
+            {
+                ModuleFolders =
+                [
+                    .. product.ModuleFolders,
+                    Declaring(Reported("Api", "/var/log/api", "host-a"), CountersKind),
+                    Declaring(Reported("Worker", "/var/log/worker", null), EventKind),
+                ],
+            };
+
+            var sources = ProductLogsService.ModuleSources(product, type).ToList();
+            Assert.Equal(["module:Api/info", "module:Api/errors"], sources.Select(s => s.Source.Id));
+            Assert.All(sources, s => Assert.Equal("/opt/api", s.Source.Path));
+        }
+
+        // A product without a type reads its modules' declared kinds: nothing overrides them. A product whose type cannot be
+        // read reads nothing of the module path (the composition is refused for its rules anyway).
+        [Fact]
+        public void DeclaredKinds_OfAProductWithoutAType_AreRead()
+        {
+            var product = new LogModel { ModuleFolders = [Declaring(Reported("Api", "/var/log/api", "host-a"), CountersKind)] };
+
+            Assert.Equal(["module:Api@host-a/counters"], ProductLogsService.ModuleSources(product, null).Select(s => s.Source.Id));
+            Assert.Empty(ProductLogsService.ModuleSources(product with { ProductType = "gone" }, null));
+
+            var input = HostConfigurationComposerTests.UntypedInput();
+            var composition = HostConfigurationComposerTests.Compose(input with { Sources = [.. input.Sources, .. ProductLogsService.ModuleSources(product, null)] });
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.True(composition.Sources.Single(s => s.SourceId == "module:Api@host-a/counters").Included);
+        }
+
+        // Declared sources count toward the cap of module sources; past it the composition cuts them in the table's order and
+        // the page shows the rows cut as not sent, from the same enumeration.
+        [Fact]
+        public void DeclaredSources_CountTowardTheCap_AndTheRowsCutAreNotSent()
+        {
+            var type = TypeWithTree();
+            var rows = Enumerable.Range(0, 30).Select(i => Declaring(Reported("Api", "/var/log/api", $"host-{i:D2}"), CountersKind, EventKind)).ToList();
+            var product = ProductWith() with { ModuleFolders = rows };
+
+            var sources = ProductLogsService.ModuleSources(product, type).ToList();
+            Assert.Equal(ProductLogsValidator.MaxKinds, sources.Count);
+            Assert.Equal(Enumerable.Range(0, 25).Select(i => $"host-{i:D2}"), sources.Select(s => s.ModuleFolder.Host).Distinct());
+            Assert.Equal(20, ProductLogsService.ModuleSourcesOverCap(product, type).Count);
+            Assert.Contains("module:Api@host-25/counters", ProductLogsService.ModuleSourcesOverCap(product, type));
+
+            var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+
+            var states = ModuleLogStates.Of(product, type, States(composition));
+            Assert.All(states.Skip(25), s => Assert.Equal(ModuleLogState.NotSent, s.State));
+            Assert.All(states.Skip(25), s => Assert.Contains($"more than {ProductLogsValidator.MaxKinds} module sources", s.Detail));
+        }
+
+        // The id of a declared source is the module and kind (and the host of a host's row), as a type kind's: the same
+        // declaration composes the same files, byte for byte, report after report.
+        [Fact]
+        public void ADeclaredSourcesId_FollowsItsModuleKindAndHost_AndTheSameDeclarationComposesTheSameFiles()
+        {
+            var type = TypeWithTree();
+            LogModel Product() => ProductWith() with { ModuleFolders = [Declaring(Reported("Api", "/var/log/api", "host-a"), CountersKind, EventKind)] };
+
+            Assert.Equal(LogSource.ModuleSourceId("Api", "counters", "host-a"), ProductLogsService.ModuleSources(Product(), type).Single(s => s.Source.LogKind == "counters").Source.Id);
+
+            var first = HostConfigurationComposerTests.Compose(InputWith(type, Product()));
+            var second = HostConfigurationComposerTests.Compose(InputWith(type, Product()));
+            Assert.Equal(first.Configuration.Files.Select(f => (f.Name, f.Version)), second.Configuration.Files.Select(f => (f.Name, f.Version)));
+
+            // A kind renamed by its module is another source: its host reads its files from the start, as for a type's kind.
+            var renamed = Product() with { ModuleFolders = [Declaring(Reported("Api", "/var/log/api", "host-a"), CountersKind with { Name = "metrics" }, EventKind)] };
+            Assert.Contains("module:Api@host-a/metrics", ProductLogsService.ModuleSources(renamed, type).Select(s => s.Source.Id));
+        }
+
+
+        // A declared kind has a state of its own, from what the hosts report for its source; the row's state is the worst of
+        // its kinds'. A module the type has no kind for is read through what it declared, so it is no longer "no kinds".
+        [Fact]
+        public void TheStateOfADeclaredKind_FollowsItsSource_AndTheRowsIsTheWorstOfItsKinds()
+        {
+            var type = TypeWithTree();
+            var product = ProductWith() with
+            {
+                ModuleFolders =
+                [
+                    Declaring(Reported("Api", "/var/log/api", "host-a"), CountersKind, new LogDeclaredKind { Name = "info", Mask = "declared *.log" }),
+                    Declaring(Reported("Worker", "/var/log/worker", null), EventKind),
+                    Reported("Other", "/var/log/other", null),
+                ],
+            };
+            var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            string Component(string id) => composition.Sources.Single(s => s.SourceId == id).ComponentId;
+
+            var states = ModuleLogStates.Of(product, type, States(composition,
+                ("host-a", Component("module:Api@host-a/info"), "ok", null),
+                ("host-a", Component("module:Api@host-a/errors"), "ok", null),
+                ("host-a", Component("module:Api@host-a/counters"), "not applied", "'/var/log/api' is not under readRoots of /etc/hsm/policy.json")));
+
+            var api = states[0];
+            Assert.Equal([("info", false, ModuleLogState.Read), ("errors", false, ModuleLogState.Read), ("counters", true, ModuleLogState.NotAllowed)],
+                api.Kinds.Select(k => (k.Kind, k.Declared, k.State)));
+            Assert.Equal(ModuleLogState.NotAllowed, api.State);
+            Assert.Contains("counters", api.Kinds[2].Detail);
+            Assert.Equal(api.Detail, api.Kinds[2].Detail);
+
+            Assert.Equal(ModuleLogState.Waiting, states[1].State);
+            Assert.Equal(("event", true, ModuleLogState.Waiting), (states[1].Kinds.Single().Kind, states[1].Kinds.Single().Declared, states[1].Kinds.Single().State));
+
+            Assert.Equal(ModuleLogState.NoKinds, states[2].State);
+            Assert.Contains("declared none", states[2].Detail);
+
+            Assert.True(ProductLogsService.IsDeclaredKindOverridden(type, "Api", "info"));
+            Assert.False(ProductLogsService.IsDeclaredKindOverridden(type, "Api", "counters"));
+            Assert.False(ProductLogsService.IsDeclaredKindOverridden(null, "Api", "info"));
         }
 
 

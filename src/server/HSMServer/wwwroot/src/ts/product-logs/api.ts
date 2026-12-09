@@ -130,6 +130,11 @@ export interface ModuleKindState {
     componentId: string | null;
     skipped: string | null;
     hosts: ModuleKindHost[];
+    // 'type': a kind of the type's tree; 'application': a kind the module declared through its collector (#2118 part 5c).
+    origin?: string | null;
+    // The kind's own state (the row's state values) and detail.
+    state?: string | null;
+    detail?: string | null;
 }
 
 export interface ModuleLog {
@@ -140,7 +145,8 @@ export interface ModuleLog {
     state: string;
     detail: string | null;
     kinds: ModuleKindState[];
-    // The kinds the module declared through its collector with this reported row (#2118 part 5a): shown, not read yet.
+    // The kinds the module declared through its collector with this reported row (#2118 part 5a), read from part 5c: each
+    // one the type does not override is also in kinds, with origin 'application'.
     declaredKinds?: DeclaredKind[] | null;
 }
 
@@ -150,6 +156,8 @@ export interface DeclaredKind {
     mask: string;
     startPattern: string | null;
     vrl: string | null;
+    // The type has a kind of the same name in the module: that kind is read instead (part 5c).
+    overriddenByType?: boolean;
 }
 
 export interface ProductModuleLogs {

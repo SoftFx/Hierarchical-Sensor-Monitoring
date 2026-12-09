@@ -428,6 +428,8 @@ namespace HSMServer.Core.ProductLogs.Host
         // pipeline takes the source's lines from, or the reason the source is skipped. A folder a collector reported from
         // one host (part 4) names that host: every other host leaves the file out, as if it had not been sent
         // (host_config::for_host); an agent before 0.18.9 (Linux) or 0.9.9 (Windows) refuses the field, with this file only.
+        // A kind the module declared (part 5c) is composed the same way, its parsing being the declaration's start pattern
+        // and VRL.
         private static (string Output, string Skipped) AddModuleFolder(HostLogInput input, ModuleFolderSource module, JsonObject spec, string key,
             string componentId, string stampId)
         {
@@ -452,7 +454,9 @@ namespace HSMServer.Core.ProductLogs.Host
             }
             catch (ArgumentException ex)
             {
-                return (null, $"The parsing '{module.Parsing.Name}' cannot be generated: {ex.Message}");
+                return (null, module.Declared
+                    ? $"The VRL module '{module.Module}' declared for its kind '{module.Kind}' cannot be generated: {ex.Message}"
+                    : $"The parsing '{module.Parsing.Name}' cannot be generated: {ex.Message}");
             }
 
             var transforms = spec["transforms"]!.AsObject();

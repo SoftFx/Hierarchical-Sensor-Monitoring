@@ -179,8 +179,9 @@ namespace HSMServer.Core.ProductLogs
         // row and on a collector's row for every host.
         public string Host { get; init; }
 
-        // The kinds the module declared with its report (#2118 part 5a), those the server took; empty on an administrator's
-        // row. Stored and shown only: nothing composes them into a host configuration yet (part 5c).
+        // The kinds the module declared with its latest report (#2118 part 5a), those the server took; empty on an
+        // administrator's row and after a report past a cap. Read from part 5c, each as a kind of the type's tree is, unless
+        // the type has a kind of the same name in the module (ProductLogsService.KindsOfRow).
         public IReadOnlyList<LogDeclaredKind> DeclaredKinds { get; init; } = [];
 
         public bool IsReported => Origin == LogSourceOrigin.Collector;

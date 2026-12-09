@@ -2,14 +2,17 @@
 // - "Logs of a product": the product's module table (Module | Log folder | Set by | State), the folder each module writes
 //   its logs to, entered by an administrator (one folder on every host) or reported by the module through its collector
 //   (#2118 part 4: per host, shown read-only and never sent by Save; an administrator's row of a module wins on every host;
-//   part 5a: with the kinds its application declared, shown read-only and marked not read yet);
+//   part 5a: with the kinds its application declared, shown read-only; part 5c: read, each with its state, or marked
+//   overridden where the type has a kind of the same name in the module);
 // - "Logs of a type": the type's tree module -> kind, and the kind editor (name, file mask, parsing with its start pattern
-//   and VRL). A parsing is shared by the kinds that choose it; "New parsing" gives the kind its own copy.
+//   and VRL). A parsing is shared by the kinds that choose it; "New parsing" gives the kind its own copy. The kinds the
+//   applications of the type's products declare are shown read-only with the origin "application" (part 5c); a kind set
+//   here of the same module and name wins over them.
 // Each Save writes the whole table or tree with the revision it was read at; a concurrent change is refused (409).
 // Both tabs also draw the rest of the first version as placeholders (placeholders.ts): disabled, marked, doing nothing.
 // A row a module reported is not part of the draft: its Remove asks, then removes it on the server at once.
 
-import { DeclaredKind, failed, get, ModuleFolder, ModuleLog, PageData, Parsing, post, ProductLogs, ProductModuleLogs, ProductType, TypeKind, TypeModule } from './api';
+import { failed, get, ModuleFolder, ModuleKindHost, ModuleKindState, ModuleLog, PageData, Parsing, post, ProductLogs, ProductModuleLogs, ProductType, TypeKind, TypeModule } from './api';
 import { reportFailure, showSummary } from './errors';
 import { button, byId, cell, clear, el, noteRow, setText, show, whileSaving } from './dom';
 import { NotInTheFirstVersion, notYet, notYetButton, notYetMark, originMark } from './placeholders';
@@ -96,18 +99,29 @@ function removeSamplePlaceholder(): HTMLButtonElement {
 
 const ReportedRowComesBack = 'If the module reports its folder again, the row comes back.';
 
-const DeclaredKindsNotRead = 'Not read yet: the kinds an application declares are read in a later version, so no line comes from them.';
+const TypeKindWins = 'A kind of the product type with the same module and kind name wins over the one the application declares.';
+
+const OverriddenByType = "overridden by the type's kind";
+
+// "Overridden by the type's kind": a declared kind the type's tree has a kind of the same name for, in the same module.
+function overriddenMark(text: string = OverriddenByType): HTMLElement {
+    return el('span', { className: 'badge bg-light text-dark border pl-declared-overridden', text,
+        attrs: { title: `${TypeKindWins} The type's kind is read instead (its mask and parsing).` } });
+}
 
 // The kinds a module declared through its collector with its reported row (#2118 part 5a), read-only: each name and mask,
-// its start pattern and VRL behind an expander. Marked plainly as not read: they are stored and shown, and no host reads
-// them until a later version (part 5c) composes them.
-function declaredKinds(kinds: DeclaredKind[]): HTMLElement {
+// its start pattern and VRL behind an expander. Read from part 5c: each shows its own state (from the row's kinds), or
+// the mark that the type's kind of that name wins. A row that is not read (an administrator's row of the module, the
+// set-aside rule) says why in its own state.
+function declaredKinds(row: ModuleLog): HTMLElement {
     const list = el('ul', { className: 'list-unstyled mb-0 ms-2' });
 
-    for (const kind of kinds) {
+    for (const kind of row.declaredKinds ?? []) {
+        const read = row.kinds.find(k => k.origin === 'application' && k.kind === kind.name);
         const item = el('li', { attrs: { 'data-pl-declared-kind': kind.name } },
             el('span', { className: 'fw-medium', text: kind.name }), ' ',
-            el('code', { className: 'small', text: kind.mask }));
+            el('code', { className: 'small', text: kind.mask }), ' ',
+            kind.overriddenByType ? overriddenMark() : read?.state ? stateBadge(read.state, read.detail) : null);
 
         if (kind.startPattern || kind.vrl) {
             const details = el('details', { className: 'ms-2' }, el('summary', { className: 'small text-muted', text: 'Parsing' }));
@@ -124,15 +138,14 @@ function declaredKinds(kinds: DeclaredKind[]): HTMLElement {
         list.appendChild(item);
     }
 
-    return el('div', { className: 'small mt-1 pl-declared-kinds', attrs: { 'data-pl-declared-kinds': '', title: DeclaredKindsNotRead } },
-        el('div', { className: 'text-muted' }, 'Kinds declared by the application ', notYetMark('not read yet')),
-        list,
-        el('div', { className: 'text-muted fst-italic', text: DeclaredKindsNotRead }));
+    return el('div', { className: 'small mt-1 pl-declared-kinds', attrs: { 'data-pl-declared-kinds': '', title: TypeKindWins } },
+        el('div', { className: 'text-muted', text: 'Kinds declared by the application' }),
+        list);
 }
 
 function sampleReportedRow(): HTMLTableRowElement {
     const willDo = 'An example: a module whose application reports its folder and declares its kinds through its collector. '
-        + 'Kinds declared by the application are shown on its row and not read yet.';
+        + 'Kinds declared by the application are shown on its row and read.';
 
     return notYet('tr', willDo, 'pl-not-yet-row',
         el('td', {},
@@ -149,21 +162,50 @@ function countersPlaceholder(): HTMLElement {
         'lines today \u2014 \u00b7 unparsed lines \u2014 ', notYetMark());
 }
 
-// The parts of the type's tree that come later: an application's module and kinds with Override and Switch off, the
-// modules only a product has, and Windows events (deferred by the owner past the first version).
+// What an application's kind on the type's tree will offer (#2118 parts 5d and 5e): drawn disabled, they do nothing.
+function applicationKindActions(): HTMLElement {
+    return el('div', { className: 'd-flex flex-wrap gap-2 my-1' },
+        notYetButton('Override', 'Will copy the kind the application declares into the type, to edit it here.', 'btn btn-link btn-sm p-0'),
+        notYetButton('Switch off', 'Will stop reading this kind on the products of the type.', 'btn btn-link btn-sm p-0'));
+}
+
+// A kind the applications of the type's products declare for one module (#2118 part 5c), as the type tab gathers it: its
+// masks (one per distinct declaration), where it was declared (product and host), and its state on the product chosen in
+// "State of".
+interface DeclaredOnType {
+    name: string;
+    masks: Set<string>;
+    where: Set<string>;
+    // What the hosts report for the kind, over every row of the product chosen in "State of" (null: none chosen).
+    hosts: ModuleKindHost[] | null;
+}
+
+function hostsOk(state: { hosts: ModuleKindHost[] } | null | undefined): string {
+    return state ? `${state.hosts.filter(h => h.state === 'ok').length}/${state.hosts.length} hosts ok` : '';
+}
+
+const MaxWhere = 5;
+
+// A kind an application declares, on the type's tree: read-only, with the origin "application". Where the tree has a kind
+// of the same name in the module, it is marked overridden (the kind set here wins) and offers nothing.
+function applicationKindItem(kind: DeclaredOnType, overridden: boolean): HTMLElement {
+    const where = [...kind.where];
+    const shown = where.slice(0, MaxWhere).join(', ') + (where.length > MaxWhere ? ` and ${where.length - MaxWhere} more` : '');
+    const hosts = overridden || !kind.hosts ? '' : hostsOk({ hosts: kind.hosts });
+
+    return el('li', { className: 'mb-1', attrs: { 'data-pl-application-kind': kind.name } },
+        el('span', { text: kind.name }), originMark('application'),
+        el('span', { className: 'text-muted ms-2', text: [...kind.masks].join(', ') }),
+        overridden ? el('span', { className: 'ms-2' }, overriddenMark('overridden: set here wins')) : null,
+        hosts ? el('span', { className: 'text-muted ms-2', text: hosts }) : null,
+        el('div', { className: 'small text-muted', text: `declared by ${shown}` }),
+        overridden ? null : applicationKindActions(),
+        overridden ? null : countersPlaceholder());
+}
+
+// The parts of the type's tree that come later: the modules only a product has, and Windows events (deferred by the owner
+// past the first version).
 function typePlaceholders(): HTMLElement {
-    const applicationKind = (name: string) => el('li', { className: 'mb-1' },
-        el('span', { text: name }), originMark('application'),
-        el('div', { className: 'd-flex flex-wrap gap-2 my-1' },
-            notYetButton('Override', 'Will copy the kind the application declares into the type, to edit it here.', 'btn btn-link btn-sm p-0'),
-            notYetButton('Switch off', 'Will stop reading this kind on the products of the type.', 'btn btn-link btn-sm p-0')),
-        countersPlaceholder());
-
-    const exampleModule = notYet('li', 'An example: a module whose application declares its kinds through its collector. '
-        + 'Its kinds are shown read-only; Override copies one into the type.', 'mb-1 pl-not-yet-node',
-        el('span', { className: 'fw-medium', text: 'Api' }), originMark('application'), ' ', notYetMark('example'), ' ', notYetMark(),
-        el('ul', { className: 'list-unstyled ms-3 mb-1' }, applicationKind('event'), applicationKind('counters')));
-
     const windowsEvents = notYet('li', 'Will read the Windows event log of the hosts. The owner deferred it past the first version.', 'mb-1 pl-not-yet-node',
         el('span', { className: 'fw-medium', text: 'Windows events' }), ' ', notYetMark(NotInTheFirstVersion),
         el('ul', { className: 'list-unstyled ms-3 mb-1' }, el('li', {}, el('span', { text: 'system' }), ' ', notYetMark('example'))));
@@ -176,7 +218,7 @@ function typePlaceholders(): HTMLElement {
                 el('span', { className: 'ms-2', text: 'entered on the product, not in this tree' }))));
 
     return el('div', { attrs: { id: 'plKindNotYet' } },
-        el('ul', { className: 'list-unstyled small mb-1' }, exampleModule, windowsEvents),
+        el('ul', { className: 'list-unstyled small mb-1' }, windowsEvents),
         onlyOnAProduct);
 }
 
@@ -271,7 +313,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         // Read-only: a reported row changes with the module's next report. Remove takes it away on the server at once.
         for (const row of reported)
             rowsBody.appendChild(el('tr', { attrs: { 'data-pl-reported': '' } },
-                el('td', {}, row.module, row.declaredKinds?.length ? declaredKinds(row.declaredKinds) : null),
+                el('td', {}, row.module, row.declaredKinds?.length ? declaredKinds(row) : null),
                 cell(row.folder, 'font-monospace'),
                 cell(originName(row.origin, row.host)),
                 stateCell(row),
@@ -394,6 +436,9 @@ function initTypeTab(data: PageData): () => Promise<void> {
     let parsings: Parsing[] = [];
     let selected: { module: number; kind: number } | null = null;
     let states: Map<string, ModuleLog> = new Map();
+    // The kinds the applications declare, per module and kind name (#2118 part 5c): of the product chosen in "State of",
+    // or of every product of the type.
+    let declared: Map<string, Map<string, DeclaredOnType>> = new Map();
     let filled = false;
 
     // Drawn once: they do not depend on the type.
@@ -440,8 +485,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
             module.kinds.forEach((kind, k) => {
                 const active = selected?.module === m && selected?.kind === k;
-                const kindState = state?.kinds.find(s => s.kind === kind.name);
-                const hosts = kindState ? kindState.hosts.filter(h => h.state === 'ok').length + '/' + kindState.hosts.length + ' hosts ok' : '';
+                const kindState = state?.kinds.find(s => s.kind === kind.name && s.origin !== 'application');
+                const hosts = hostsOk(kindState);
 
                 kinds.appendChild(el('li', { className: 'mb-1' },
                     button(kind.name || '(unnamed)', `btn btn-link btn-sm p-0 ${active ? 'fw-bold' : ''}`, () => { selected = { module: m, kind: k }; renderAll(); }),
@@ -450,6 +495,10 @@ function initTypeTab(data: PageData): () => Promise<void> {
                     hosts ? el('span', { className: 'text-muted ms-2', text: hosts }) : null,
                     countersPlaceholder()));
             });
+
+            // The kinds the applications declare for this module; one of the name of a kind set here is overridden by it.
+            for (const kind of declared.get(module.name)?.values() ?? [])
+                kinds.appendChild(applicationKindItem(kind, module.kinds.some(k => k.name === kind.name)));
 
             modulesList.appendChild(el('li', { className: 'mb-1' },
                 el('span', { className: 'fw-medium', text: module.name }),
@@ -469,6 +518,20 @@ function initTypeTab(data: PageData): () => Promise<void> {
                 }),
                 kinds));
         });
+
+        // A module only the applications declare kinds for: read-only, with the origin "application".
+        for (const [name, moduleKinds] of declared) {
+            if (modules.some(m => m.name === name))
+                continue;
+
+            const kinds = el('ul', { className: 'list-unstyled ms-3 mb-1' });
+
+            for (const kind of moduleKinds.values())
+                kinds.appendChild(applicationKindItem(kind, false));
+
+            modulesList.appendChild(el('li', { className: 'mb-1', attrs: { 'data-pl-application-module': name } },
+                el('span', { className: 'fw-medium', text: name }), originMark('application'), kinds));
+        }
     }
 
     function renderEditor(): void {
@@ -649,20 +712,46 @@ function initTypeTab(data: PageData): () => Promise<void> {
         renderAll();
     }
 
+    // The states of the product chosen in "State of", and the kinds the applications declare: of that product, or, with
+    // none chosen, of every product of the type (#2118 part 5c).
     async function loadStates(): Promise<void> {
         const productId = stateOf.value;
+        const typeName = type?.name;
+        const products = productId ? [productId] : type?.productIds ?? [];
         states = new Map();
+        declared = new Map();
 
-        if (productId) {
-            const result = await get<ProductModuleLogs>('ProductModules', { productId });
+        const results = await Promise.all(products.map(id => get<ProductModuleLogs>('ProductModules', { productId: id })));
 
-            if (productId !== stateOf.value)
-                return;
+        if (productId !== stateOf.value || typeName !== type?.name)
+            return;
 
-            if (!failed(result))
-                for (const module of result.data.modules)
-                    if (!states.has(module.module))
-                        states.set(module.module, module);
+        for (const result of results) {
+            if (failed(result))
+                continue;
+
+            for (const module of result.data.modules) {
+                if (productId && !states.has(module.module))
+                    states.set(module.module, module);
+
+                if (module.origin !== 'collector')
+                    continue;
+
+                const where = module.host ? `${result.data.productName} (${module.host})` : result.data.productName;
+
+                for (const kind of module.declaredKinds ?? []) {
+                    if (!declared.has(module.module))
+                        declared.set(module.module, new Map());
+
+                    const byName = declared.get(module.module)!;
+                    const entry = byName.get(kind.name) ?? { name: kind.name, masks: new Set<string>(), where: new Set<string>(), hosts: productId ? [] : null };
+                    entry.masks.add(kind.mask);
+                    entry.where.add(where);
+                    // Each host's row reads its own sources: the kind's hosts are those of all the rows that read it.
+                    entry.hosts?.push(...(module.kinds.find(k => k.origin === 'application' && k.kind === kind.name)?.hosts ?? []));
+                    byName.set(kind.name, entry);
+                }
+            }
         }
 
         renderTree();

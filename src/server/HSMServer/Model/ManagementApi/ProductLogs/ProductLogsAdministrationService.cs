@@ -183,6 +183,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                             ComponentId = k.ComponentId,
                             Skipped = k.Skipped,
                             Hosts = [.. k.Hosts.Select(h => new ProductModuleKindHostDto { Host = h.Host, State = h.State, Detail = h.Detail })],
+                            Origin = k.Declared ? "application" : "type",
+                            State = ProductLogsDtoMapper.ModuleStateName(k.State),
+                            Detail = k.Detail,
                         })],
                         DeclaredKinds = [.. s.Row.DeclaredKinds.Select(k => new DeclaredLogKindDto
                         {
@@ -190,6 +193,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                             Mask = k.Mask,
                             StartPattern = k.StartPattern,
                             Vrl = k.Vrl,
+                            OverriddenByType = ProductLogsService.IsDeclaredKindOverridden(type, s.Row.Module, k.Name),
                         })],
                     })],
                 });
