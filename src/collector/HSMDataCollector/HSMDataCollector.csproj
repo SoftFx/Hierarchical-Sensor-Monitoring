@@ -54,9 +54,11 @@
   </ItemGroup>
   <ItemGroup>
     <!-- The dependencies of the bundled HSMTableBlocks.dll: zstd (MIT, a managed port, no native
-         binaries) and CRC-32 (MIT, Microsoft). The versions are those HSMTableBlocks builds with. -->
+         binaries), CRC-32 (MIT, Microsoft) and ColPack (Apache-2.0, the column types and the null map
+         bit order, ADR-0027). The versions are those HSMTableBlocks builds with. -->
     <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
     <PackageReference Include="System.IO.Hashing" Version="8.0.0" />
+    <PackageReference Include="ColPack" Version="0.1.0" />
   </ItemGroup>
   <PropertyGroup>
     <TargetsForTfmSpecificBuildOutput>$(TargetsForTfmSpecificBuildOutput);IncludeSensorDataObjectsInPackage</TargetsForTfmSpecificBuildOutput>

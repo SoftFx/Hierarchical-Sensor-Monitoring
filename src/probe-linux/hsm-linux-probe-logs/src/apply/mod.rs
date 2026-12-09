@@ -1041,7 +1041,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                     self.service.reload()?;
                 }
                 // (why it failed, whether Vector is down and needs a restart after the rollback)
-                let failure = match self.confirm_reload(before) {
+                let failure = match self.confirm_reload(before, &candidate) {
                     Reload::Confirmed => None,
                     // Vector keeps running what it had: put the files back to match it.
                     Reload::Refused(reason) => Some((reason, false)),
@@ -1084,7 +1084,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                         } else if secrets_written {
                             self.service.reload()?;
                         }
-                        mark_rolled_back(report, &current, &candidate, &reason);
+                        mark_rolled_back(report, &current, &candidate, &applied, &reason);
                         VectorOutcome::RolledBack { reason }
                     }
                 }
@@ -1179,14 +1179,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         }
         report.vector = if trusted && held.stopped_for_policy && !held.current.is_empty() {
             // What Vector would load at a start: the live base, the files left, the folder.
-            let config = self.layout.config_dir();
-            let mut files = vec![config.join(BASE_FILE)];
-            files.extend(held.current.keys().map(|name| config.join(name)));
-            if self
-                .validator
-                .validate(&files, &[self.layout.local_dir()])
-                .is_ok()
-            {
+            if self.live_set_loads(held.current) {
                 self.metrics.forget();
                 self.service.enable_and_start()?;
                 match self.wait_up() {
@@ -1328,18 +1321,37 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         ))
     }
 
-    /// Wait for the reload: `reloaded_total` up (or a Vector that restarted meanwhile) confirms
-    /// it, a reload error refuses it, nothing within the timeout leaves it unconfirmed. Without a
-    /// reading from before the change there is nothing to compare with: unconfirmed.
-    fn confirm_reload(&mut self, before: Option<VectorMetrics>) -> Reload {
-        let Some(before) = before else {
+    /// Wait for the reload of `candidate`, the set now in the configuration folder:
+    /// `reloaded_total` up (or a Vector that restarted meanwhile) confirms it, a reload error
+    /// refuses it, nothing within the timeout leaves it unconfirmed. Without a reading from before
+    /// the change there is nothing to compare with: unconfirmed.
+    ///
+    /// Vector's own folder watch reloads too, on any change in `config` or `local`, and its count
+    /// reaches the helper up to a sample later: a refusal counted after `before` may be of what was
+    /// on disk before this change (an administrator's broken file in `local`, fixed since; CI run
+    /// 48289393927). So a refusal only of a configuration that did not load, while what is on disk
+    /// now loads (`vector validate` of the live files with `local`), is not this change's: the wait
+    /// goes on for the reload of the change. A refusal of another kind (a component that did not
+    /// build, which validate does not see) or one whose set does not load refuses it.
+    fn confirm_reload(
+        &mut self,
+        before: Option<VectorMetrics>,
+        candidate: &BTreeMap<String, String>,
+    ) -> Reload {
+        let Some(mut before) = before else {
             return Reload::Unconfirmed("no metrics before the change".into());
         };
         let deadline = Instant::now() + self.timeouts.reload;
         while Instant::now() < deadline {
             if let Ok(now) = self.metrics.scrape() {
                 if now.reload_errors_total > before.reload_errors_total {
-                    return Reload::Refused("Vector refused the reload".into());
+                    let refused = now.reload_errors_total - before.reload_errors_total;
+                    let not_loaded = now.config_load_errors_total - before.config_load_errors_total;
+                    if refused > not_loaded || !self.live_set_loads(candidate) {
+                        return Reload::Refused("Vector refused the reload".into());
+                    }
+                    before.reload_errors_total = now.reload_errors_total;
+                    before.config_load_errors_total = now.config_load_errors_total;
                 }
                 if now.reloaded_total > before.reloaded_total {
                     return Reload::Confirmed;
@@ -1356,6 +1368,17 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             "the reload was not confirmed within {} s",
             self.timeouts.reload.as_secs()
         ))
+    }
+
+    /// Whether what Vector loads now validates: the live base, the files of `set` in the
+    /// configuration folder and the `local` folder, with the logins in effect.
+    fn live_set_loads(&mut self, set: &BTreeMap<String, String>) -> bool {
+        let config = self.layout.config_dir();
+        let mut files = vec![config.join(BASE_FILE)];
+        files.extend(set.keys().map(|name| config.join(name)));
+        self.validator
+            .validate(&files, &[self.layout.local_dir()])
+            .is_ok()
     }
 }
 
@@ -1386,12 +1409,17 @@ struct Reached {
     secrets_ok: bool,
 }
 
+/// The outcome of each changed file after a rollback to `current`: a change applied is refused and
+/// a removal refused, each naming the version of `applied` (the state before this apply) that is
+/// in effect again.
 fn mark_rolled_back(
     report: &mut ApplyReport,
     current: &BTreeMap<String, String>,
     candidate: &BTreeMap<String, String>,
+    applied: &AppliedState,
     reason: &str,
 ) {
+    let version_of = |name: &str| applied.files.get(name).cloned().unwrap_or_default();
     for (name, outcome) in report.files.iter_mut() {
         let changed = current.get(name) != candidate.get(name);
         if !changed {
@@ -1401,10 +1429,10 @@ fn mark_rolled_back(
             FileOutcome::Applied { version } => FileOutcome::Refused {
                 version: version.clone(),
                 reason: format!("Vector did not run with it: {reason}"),
-                kept: current.get(name).map(|_| String::new()),
+                kept: current.get(name).map(|_| version_of(name)),
             },
             FileOutcome::Removed => FileOutcome::RemovalRefused {
-                version: String::new(),
+                version: version_of(name),
                 reason: format!("Vector did not run without it: {reason}"),
             },
             other => other.clone(),

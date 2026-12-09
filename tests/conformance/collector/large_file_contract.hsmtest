@@ -69,6 +69,7 @@
 # expect_file_pieces|n0,n1,...                      the piece number of every piece frame received, in order
 # expect_file_discards|count|timeout_s              `discard` requests the server took
 # expect_file_connections_at_least|count|timeout_s
+# expect_file_close_code|code|timeout_s             the last close frame a file connection of the collector sent carries this code
 # expect_refused_file_upgrades_at_least|count|timeout_s
 
 # --- begin, pieces, end ---
@@ -308,6 +309,19 @@ a_server_without_file_connections_keeps_the_file|file_server_accept_upgrades
 a_server_without_file_connections_keeps_the_file|session_server_drop_sessions
 a_server_without_file_connections_keeps_the_file|expect_large_file_result|a.dmp|stored|30
 
+# A host that stops the collector as soon as a hand-over is stored stops a collector whose upload is over: the file
+# connection is closed with 1000, not cut. The result is given only once the upload can no longer be cut. This case pins
+# the portable behaviour; it has no seam to hold the race open, so the deterministic guards are the drivers' own tests
+# (managed: LargeFileLifecycleTests.A_stop_on_*).
+a_stop_on_a_stored_result_closes_the_file_connection_with_1000|create_collector_on_session|100|50|10000
+a_stop_on_a_stored_result_closes_the_file_connection_with_1000|file_server_accept_upgrades
+a_stop_on_a_stored_result_closes_the_file_connection_with_1000|start
+a_stop_on_a_stored_result_closes_the_file_connection_with_1000|large_file_create|a.dmp|140000|36
+a_stop_on_a_stored_result_closes_the_file_connection_with_1000|large_file_send|dumps|a.dmp|delete
+a_stop_on_a_stored_result_closes_the_file_connection_with_1000|expect_large_file_result|a.dmp|stored|30
+a_stop_on_a_stored_result_closes_the_file_connection_with_1000|stop
+a_stop_on_a_stored_result_closes_the_file_connection_with_1000|expect_file_close_code|1000|5
+
 the_http_transport_has_no_large_files|create_collector_on_http
 the_http_transport_has_no_large_files|large_file_create|a.dmp|10|20
 the_http_transport_has_no_large_files|large_file_send|dumps|a.dmp|delete
@@ -415,6 +429,29 @@ a_routed_value_that_has_not_begun_at_a_stop_goes_in_the_stop_drain|expect_sessio
 a_routed_value_that_has_not_begun_at_a_stop_goes_in_the_stop_drain|expect_session_accepted_contains|list|97,97,97,97,97,97,97,97|0
 a_routed_value_that_has_not_begun_at_a_stop_goes_in_the_stop_drain|expect_file_begins|report.txt|0|0
 a_routed_value_that_has_not_begun_at_a_stop_goes_in_the_stop_drain|expect_routed_file_values_waiting|0|0
+
+# #2013: the stop gives that value back only once the loops that send values are over (managed: the file queue's loop;
+# native: the worker), so the drain is its only sender. Given back while they still ran, a loop would take it and send it;
+# the stop's cancellation would cut that send after the server had stored the frame, and the drain would send it again.
+# The stop is held right before it stops those loops, until a list frame with the value reached the server or for 1 s;
+# the server leaves that frame without an ack, so the cancellation always finds its send in flight. The one list frame
+# is the drain's, and it is answered.
+
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|session_server_hello|65536|30
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|create_collector_on_session|50|20|5000
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|file_server_accept_upgrades
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|session_server_ack|commands|500
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|create_file_sensor|contract/session/big-file|report|txt
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|start
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|expect_session_requests_containing_at_least|commands|contract/session/big-file"|1|15
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|add_file_value|0|repeat:a:20000|Warning|big
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|expect_routed_file_values_waiting|1|10
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|session_server_stay_silent_on_list|97,97,97,97,97,97,97,97|1
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|stop_waits_before_value_loops_for_list|97,97,97,97,97,97,97,97|1000
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|stop
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|expect_session_requests_containing|list|97,97,97,97,97,97,97,97|1|5
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|expect_session_accepted_contains|list|97,97,97,97,97,97,97,97|0
+a_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only|expect_routed_file_values_waiting|0|0
 # --- the access key can no longer send ---
 
 a_1008_is_final_until_the_next_start|create_collector_on_session|100|50|10000

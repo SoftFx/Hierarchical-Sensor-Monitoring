@@ -60,13 +60,6 @@ namespace hsm::agent
         // module-sensor product version
         std::string product_version = "1.0.0.0";
 
-        // update.* — agent self-update channel (epic #1174). The agent polls
-        // GET <server>/api/agent/version and self-updates when a newer build is available AND the
-        // server's global AutoUpdateEnabled flag is true. Set enabled=false in config to opt this
-        // machine out even when the server permits updates.
-        bool update_enabled = true;
-        int update_check_period_hours = 24; ///< poll interval; must be >= 1
-
         // productLogs.* — product logs (#2040, part W2 step 5). Off by default (owner decision
         // 2026-12-05). On: the agent fetches its host log configuration from the server on the
         // `log-configuration` directive, applies it to its Vector (HsmVector), deletes delivered files

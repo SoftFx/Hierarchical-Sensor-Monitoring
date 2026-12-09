@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using HSMDataCollector.Client;
 using HSMDataCollector.Client.Session;
@@ -354,6 +355,30 @@ namespace HSMDataCollector.Core
         internal Task TickTablesAsync() => _dataProcessor.Tables?.TickAsync() ?? Task.CompletedTask;
 
         internal Tables.TablePipeline TablePipeline => _dataProcessor.Tables;
+
+        /// <summary>For tests (#2013): awaited by a stop with a drain right before the loops of the value queues are stopped.</summary>
+        internal Func<Task> BeforeQueueLoopsStopForTests
+        {
+            set => _dataProcessor.BeforeQueueLoopsStopForTests = value;
+        }
+
+        /// <summary>
+        /// For tests (#2128): makes the budget of the stop drain from the budget the stop would have, so that a test holds
+        /// it (the drain sends all it holds) or spends it before the drain begins.
+        /// </summary>
+        internal Func<TimeSpan, CancellationTokenSource> StopDrainBudgetForTests
+        {
+            set => _dataProcessor.StopDrainBudget = value;
+        }
+
+        /// <summary>
+        /// For tests (#2128): makes the bound a stop waits for each queue's loop from the bound of the stop's mode, so that a
+        /// test waits for the loops however long a starved machine takes to end them.
+        /// </summary>
+        internal Func<TimeSpan, TimeSpan> QueueLoopStopWaitForTests
+        {
+            set => _dataProcessor.QueueLoopStopWait = value;
+        }
 
         public Task<ConnectionResult> TestConnection() => _dataSender.TestConnectionAsync().AsTask();
 

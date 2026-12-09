@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using ColPack.Batches;
 using HSMCommon.Model;
 using HSMDatabase.AccessManager.TableBatches;
 using HSMDatabase.LevelDB.TableBatches;

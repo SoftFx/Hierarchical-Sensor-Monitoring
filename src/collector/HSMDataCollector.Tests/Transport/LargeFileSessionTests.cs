@@ -6,6 +6,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using HSMDataCollector.Client.Session;
 using HSMDataCollector.Core;
 using HSMDataCollector.LargeFiles;
@@ -159,9 +160,9 @@ namespace HSMDataCollector.Tests.Transport
             }
         }
 
-        private sealed class LongStopWait : LargeFileTimings
+        private sealed class EndlessStopWait : LargeFileTimings
         {
-            internal override TimeSpan StopWait => TimeSpan.FromSeconds(10);
+            internal override TimeSpan StopWait => TimeSpan.FromMinutes(10);
         }
 
         // A late ack under load is not read as no ack (which would send the frame again, at-least-once, #1925): these tests
@@ -283,6 +284,9 @@ namespace HSMDataCollector.Tests.Transport
             }
         }
 
+        // The drain of a Dispose has one budget for every queue, 1 s by the clock, and waits for each queue's loop 1 s at most.
+        // A starved machine could spend either before the drain reached the file queue (#2128): the test holds both, so the
+        // drain sends what it holds. The other order, a budget spent before the file queue's drain, is the next test.
         [Fact]
         public void A_disposed_collector_with_a_watch_sends_a_routed_value_that_has_not_begun_and_a_small_one_in_the_drain()
         {
@@ -290,11 +294,15 @@ namespace HSMDataCollector.Tests.Transport
             {
                 var options = Unhurried(OptionsFor(server));
 
-                // The uploader's thread does not end at a stop while it has a watch: a stop that waited for it would wait its
-                // whole bound, here widened past the dispose's drain budget (1 s).
-                options.LargeFileTimings = new LongStopWait();
+                // The uploader's thread does not end at a stop while it has a watch: a stop that waited for it before it gave
+                // the routed value back would wait its whole bound, here far beyond the bound of the Dispose below.
+                options.LargeFileTimings = new EndlessStopWait();
 
                 var collector = new DataCollector(options);
+                var disposedInTime = false;
+
+                collector.StopDrainBudgetForTests = _ => new CancellationTokenSource();
+                collector.QueueLoopStopWaitForTests = _ => System.Threading.Timeout.InfiniteTimeSpan;
 
                 try
                 {
@@ -322,12 +330,210 @@ namespace HSMDataCollector.Tests.Transport
                 }
                 finally
                 {
-                    // A terminal dispose drains within a second: the routed value given back must be in the file queue by then.
+                    // The bound is the test's: the stop gives the routed value back without waiting for the uploader's thread.
+                    disposedInTime = Task.Run(() => collector.Dispose()).Wait(Patience);
+                }
+
+                // The small value is sent by the file queue's loop, which it reaches before the Dispose, or by the drain. A send
+                // of that loop the stop cancels after the server stored the frame is sent again by the drain (at-least-once,
+                // #1659 A6): it may be in two frames.
+                Assert.True(disposedInTime);
+                Assert.Equal(1, ListFramesWithTheValue(server));
+                Assert.Contains(server.Accepted, r => r.Op == "list" && r.Body.Contains("\"Value\":[115,109,97,108,108]"));
+                Assert.Equal(0, server.Files.BeginCount("report.txt"));
+            }
+        }
+
+        // The other order (#2128): the budget of the stop is spent before the drain reaches the file queue. The routed value
+        // given back is not sent: it is discarded with the rest of the file queue, and the line of the stop counts it (no
+        // silent loss).
+        [Fact]
+        public void A_routed_value_given_back_at_a_dispose_whose_drain_budget_is_spent_is_discarded_and_counted()
+        {
+            using (var server = new ScriptedSessionServer { MaxFrameBytes = 65536 })
+            {
+                var collector = new DataCollector(Unhurried(OptionsFor(server)));
+                var log = new RecordedLog();
+
+                var disposedInTime = false;
+
+                collector.AddCustomLogger(log);
+                collector.QueueLoopStopWaitForTests = _ => System.Threading.Timeout.InfiniteTimeSpan;
+                collector.StopDrainBudgetForTests = _ =>
+                {
+                    var spent = new CancellationTokenSource();
+
+                    spent.Cancel();
+                    return spent;
+                };
+
+                try
+                {
+                    server.AcceptFileUpgrades();
+
+                    // Every registration faults: the routed value waits for its acknowledgement and never begins.
+                    server.AckWith("commands", 500);
+
+                    var file = collector.CreateFileSensor("session/quarter", "report");
+
+                    collector.Start().Wait();
+                    Assert.True(SpinWait.SpinUntil(() => server.Requests.Any(r => r.Op == "commands" && r.Body.Contains("session/quarter")), Patience));
+
+                    file.AddValue(new string('a', 20000));
+                    Assert.True(SpinWait.SpinUntil(() => collector.LargeFileService != null && collector.LargeFileService.RoutedCount == 1, Patience));
+                }
+                finally
+                {
+                    disposedInTime = Task.Run(() => collector.Dispose()).Wait(Patience);
+                }
+
+                Assert.True(disposedInTime);
+                Assert.Equal(0, ListFramesWithTheValue(server));
+                Assert.Equal(0, server.Files.BeginCount("report.txt"));
+                Assert.Equal(0, collector.LargeFileService.RoutedCount);
+                Assert.Contains("File queue discarded 1 item(s) during collector shutdown.", log.Infos);
+            }
+        }
+
+        // The drain's budget starts only once the routed values are back in the file queue (#2128), as in the native
+        // collector, whose drain window opens after it gave them back: the wait for the upload in progress, cut, is not
+        // the drain's. On a starved machine that wait took seconds and spent a Dispose's whole budget. The test holds the
+        // end of an upload the stop finds in progress and lets it go when the budget is asked for, or a second after the
+        // stop came to its queue loops, whichever is first; a budget asked for while the routed value was still held is
+        // the old order. The second only lets the new order go on; it decides nothing the assertions read. The budget and
+        // the waits for the queue loops are held, so the drain sends what it holds.
+        [Fact]
+        public void A_stop_starts_its_drain_budget_only_once_the_routed_values_are_back()
+        {
+            var timings = new HeldUploadEnd();
+
+            using (var server = new ScriptedSessionServer { MaxFrameBytes = 65536 })
+            {
+                var options = Unhurried(OptionsFor(server));
+
+                options.LargeFileTimings = timings;
+
+                var collector = new DataCollector(options);
+                var routedWhenTheBudgetStarts = -1;
+                var disposedInTime = false;
+
+                collector.QueueLoopStopWaitForTests = _ => System.Threading.Timeout.InfiniteTimeSpan;
+
+                collector.StopDrainBudgetForTests = _ =>
+                {
+                    routedWhenTheBudgetStarts = collector.LargeFileService.RoutedCount;
+                    timings.Release();
+                    return new CancellationTokenSource();
+                };
+
+                collector.BeforeQueueLoopsStopForTests = () =>
+                {
+                    _ = Task.Delay(TimeSpan.FromSeconds(1)).ContinueWith(_ => timings.Release(), TaskScheduler.Default);
+                    return Task.CompletedTask;
+                };
+
+                try
+                {
+                    server.AcceptFileUpgrades();
+
+                    // Every registration faults: the routed value waits for its acknowledgement and never begins. Its
+                    // uploader looks at it again every second, an upload that ends at once.
+                    server.AckWith("commands", 500);
+
+                    var file = collector.CreateFileSensor("session/quarter", "report");
+
+                    collector.Start().Wait();
+                    Assert.True(SpinWait.SpinUntil(() => server.Requests.Any(r => r.Op == "commands" && r.Body.Contains("session/quarter")), Patience));
+
+                    file.AddValue(new string('a', 20000));
+                    Assert.True(SpinWait.SpinUntil(() => collector.LargeFileService != null && collector.LargeFileService.RoutedCount == 1, Patience));
+
+                    timings.HoldNext();
+                    Assert.True(timings.Held.Wait(Patience));
+                }
+                finally
+                {
+                    disposedInTime = Task.Run(() => collector.Dispose()).Wait(Patience);
+                    timings.Release();
+                }
+
+                Assert.True(disposedInTime);
+                Assert.Equal(0, routedWhenTheBudgetStarts);
+                Assert.Equal(1, ListFramesWithTheValue(server));
+                Assert.Equal(0, server.Files.BeginCount("report.txt"));
+            }
+        }
+
+        // An upload whose end the test holds: the next one to end after HoldNext waits there until Release.
+        private sealed class HeldUploadEnd : LargeFileTimings
+        {
+            private readonly ManualResetEventSlim _release = new ManualResetEventSlim(false);
+            private int _armed;
+
+            internal ManualResetEventSlim Held { get; } = new ManualResetEventSlim(false);
+
+            // The stop waits for the held upload as long as the test holds it.
+            internal override TimeSpan StopWait => TimeSpan.FromMinutes(10);
+
+            internal void HoldNext() => Volatile.Write(ref _armed, 1);
+
+            internal void Release() => _release.Set();
+
+            internal override void UploadEnding()
+            {
+                if (Interlocked.Exchange(ref _armed, 0) != 1)
+                    return;
+
+                Held.Set();
+                _release.Wait();
+            }
+        }
+
+        // #2013: the routed value a stop gives back is sent by the stop drain only. Were it given back while the file queue's
+        // loop still runs, that loop would take it and send it, the stop would cancel that send after the server had stored
+        // the frame, and the drain would send the value again. The stop is held right before the queue loops are stopped:
+        // until the value was given back and the loop's frame reached the server, or, when the value is not given back
+        // then (it waits for the loop's stop), for a while. The server stores that frame and holds its ack, so the stop's
+        // cancellation always finds the send in flight.
+        [Fact]
+        public void A_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only_and_never_by_the_live_file_loop()
+        {
+            using (var server = new ScriptedSessionServer { MaxFrameBytes = 65536 })
+            {
+                var collector = new DataCollector(Unhurried(OptionsFor(server)));
+
+                try
+                {
+                    server.AcceptFileUpgrades();
+
+                    // Every registration faults: the routed value waits for its acknowledgement and never begins.
+                    server.AckWith("commands", 500);
+
+                    var file = collector.CreateFileSensor("session/quarter", "report");
+
+                    collector.Start().Wait();
+                    Assert.True(SpinWait.SpinUntil(() => server.Requests.Any(r => r.Op == "commands" && r.Body.Contains("session/quarter")), Patience));
+
+                    file.AddValue(new string('a', 20000));
+                    Assert.True(SpinWait.SpinUntil(() => collector.LargeFileService != null && collector.LargeFileService.RoutedCount == 1, Patience));
+
+                    server.HoldAcksOfListFramesCarrying("session/quarter", 1);
+
+                    collector.BeforeQueueLoopsStopForTests = () => Task.Run(() =>
+                    {
+                        if (SpinWait.SpinUntil(() => collector.LargeFileService.RoutedCount == 0, TimeSpan.FromSeconds(2)))
+                            SpinWait.SpinUntil(() => server.HeldAcks == 1, Patience);
+
+                        // The drain's frame is answered at once.
+                        server.HoldAcksOfListFramesCarrying("session/quarter", 0);
+                    });
+                }
+                finally
+                {
                     collector.Dispose();
                 }
 
                 Assert.Equal(1, ListFramesWithTheValue(server));
-                Assert.Contains(server.Accepted, r => r.Op == "list" && r.Body.Contains("\"Value\":[115,109,97,108,108]"));
                 Assert.Equal(0, server.Files.BeginCount("report.txt"));
             }
         }
@@ -355,7 +561,7 @@ namespace HSMDataCollector.Tests.Transport
         public void A_value_given_back_to_a_stopped_file_queue_is_said_and_counted_at_dispose()
         {
             var options = new CollectorOptions { AccessKey = "k", ServerAddress = "https://localhost", Port = 44399, Transport = CollectorTransport.Http };
-            var errors = new ErrorLog();
+            var errors = new RecordedLog();
             var collector = new DataCollector(options);
 
             collector.AddCustomLogger(errors);
@@ -369,9 +575,19 @@ namespace HSMDataCollector.Tests.Transport
             Assert.Single(errors.Errors, e => e.Contains("1 file value(s) were dropped") && e.Contains("disposed"));
         }
 
-        private sealed class ErrorLog : HSMDataCollector.Logging.ICollectorLogger
+        private sealed class RecordedLog : HSMDataCollector.Logging.ICollectorLogger
         {
+            private readonly System.Collections.Generic.List<string> _infos = new System.Collections.Generic.List<string>();
             private readonly System.Collections.Generic.List<string> _errors = new System.Collections.Generic.List<string>();
+
+            internal string[] Infos
+            {
+                get
+                {
+                    lock (_infos)
+                        return _infos.ToArray();
+                }
+            }
 
             internal string[] Errors
             {
@@ -384,7 +600,11 @@ namespace HSMDataCollector.Tests.Transport
 
             public void Debug(string message) { }
 
-            public void Info(string message) { }
+            public void Info(string message)
+            {
+                lock (_infos)
+                    _infos.Add(message);
+            }
 
             public void Error(string message)
             {

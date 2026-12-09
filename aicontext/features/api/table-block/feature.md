@@ -1,6 +1,6 @@
 # Feature: Table block format
 
-> Owner: api | Last reviewed: 2026-11-24 | Canonical: yes
+> Owner: api | Last reviewed: 2026-12-05 | Canonical: yes
 > Scope: the byte format of a table block (ADR-0021, points 2, 3 and 5; step 1 of epic #1842, #1843), its limits, its error codes, its versioning rule, the table schema and its id (#1844), null cells and their maps (#1859), and the library `HSMTableBlocks` that writes and reads it.
 
 ---
@@ -46,7 +46,7 @@ This document is the format specification: it is meant to be precise enough to w
 | `TableBlockWriter(int compressionLevel = 3, TableBlockLimits limits = null)` | `src/api/HSMTableBlocks/TableBlockWriter.cs` | `IDisposable` (holds a zstd context). Level within ZstdSharp's min..max (−131072..22). |
 | `BeginTable(ReadOnlySpan<byte> tableId, uint schemaId, int rowCount)` then `AddTimeColumn(ReadOnlySpan<long>)`, `AddInt64Column(ReadOnlySpan<long>)`, `AddDoubleColumn(ReadOnlySpan<double>)` | same | The first column must be time. Values are copied at once; the caller's arrays can be reused. Input outside the rules or the limits throws `ArgumentException` (or `InvalidOperationException` for a call out of order); after any exception call `Reset()`. |
 | `AddTimeColumn(ReadOnlySpan<long> ticks, ReadOnlySpan<byte> nulls)`, `AddInt64Column(ReadOnlySpan<long>, ReadOnlySpan<byte> nulls)`, `AddDoubleColumn(ReadOnlySpan<double>, ReadOnlySpan<byte> nulls)` | same | A column with nulls. `nulls` is empty (no nulls: exactly the overload without it) or a map of `TableNullMap.ByteLength(rowCount)` bytes in the bit order of `TableNullMap`, padding bits zero (`ArgumentException` otherwise). Values of null rows are ignored and written as 0; a null time is not range-checked. A map with no row set writes no map, for every column the first included. The map is checked by the same rules for every overload; `AddTimeColumn` for the first column throws `InvalidOperationException` only for a map that marks a row (the time is never null). Nothing is allocated per call once the writer's buffers have grown (pinned on net8.0). |
-| `TableNullMap.ByteLength(rows)`, `IsNull(map, row)`, `SetNull(map, row)` | `src/api/HSMTableBlocks/TableNullMap.cs` | The bit order of a null map, in one place. |
+| `TableNullMap.ByteLength(rows)`, `IsNull(map, row)`, `SetNull(map, row)` | ColPack package, `ColPack.Batches` (ADR-0027) | The bit order of a null map, in one place: the same for blocks and for the batches the server stores. |
 | `byte[] ToArray()`, `Reset()`, `TableCount`, `RowCount`, `DecompressedLength` | same | `ToArray` throws `ArgumentException` when two tables share an identifier. `DecompressedLength` lets the caller split before a limit is reached. |
 | `TableBlockReader.ReadHeader(ReadOnlySpan<byte>, TableBlockLimits = null) -> TableBlockHeader` | `src/api/HSMTableBlocks/TableBlockReader.cs` | Verifies the header, checksum, limits and frame shape; no decompression. |
 | `TableBlockReader.Read(ReadOnlySpan<byte>, TableBlockLimits = null) -> TableBlock` | same | Header and every `BlockTable` in directory order. |
@@ -56,7 +56,7 @@ This document is the format specification: it is meant to be precise enough to w
 | `TableSchema(IEnumerable<TableSchemaColumn>, TableBlockLimits = null)`: `Id`, `Columns`, `ColumnTypes`, `CanonicalBytes`, `HasColumnTypes(types)`, `SameAs(other)`; `TableSchemaColumn(name, type)` | `src/api/HSMTableBlocks/TableSchema.cs` | The schema of a table sensor and its id (section "Table schema"). Throws `ArgumentException` for a schema outside the rules. |
 | `TableBlockLimits(maxDecompressedBytes, maxTables, maxRows, maxColumnsPerTable, maxTableIdLength)` | `src/api/HSMTableBlocks/TableBlockLimits.cs` | All optional; `TableBlockLimits.Default`. |
 | `TableBlockFormatException.Error : TableBlockError` | `src/api/HSMTableBlocks/TableBlockFormatException.cs` | Derives from `IOException`. |
-| `TableColumnType { Time = 1, Int64 = 2, Double = 3 }` | `src/api/HSMTableBlocks/TableColumnType.cs` | The numbers are format constants. |
+| `TableColumnType { Time = 1, Int64 = 2, Double = 3 }` | ColPack package, `ColPack.Batches` (ADR-0027) | The numbers are format constants. ColPack's enum also has `String = 4` (its batch format 2); the block format does not: the writer has no string column, and `TableSchema` and the reader refuse type 4 as an unknown type (`TableBlockFormat.IsKnownType`). |
 
 ## Byte Layout (format version 1)
 
@@ -239,7 +239,6 @@ Without the null (row 1 holding a value), the same tables are 76 bytes: `0x03` i
 | `src/api/HSMTableBlocks/TableBlockWriter.cs` | Builds a block from tables |
 | `src/api/HSMTableBlocks/TableBlockReader.cs` | Verifies and decodes a block; single-table read |
 | `src/api/HSMTableBlocks/TableBlockLimits.cs` | Limits and their defaults |
-| `src/api/HSMTableBlocks/TableNullMap.cs` | The bit order of a null map |
 | `src/api/HSMTableBlocks/TableBlockFormatException.cs` | The exception and its codes |
 | `src/api/HSMTableBlocks/TableSchema.cs` | The table schema, its rules and its id |
 | `src/tests/HSMTableBlocks.Tests/` | Round trips, golden blocks, malformed input, fuzz, benchmark |
@@ -258,7 +257,7 @@ Not operator-visible.
 
 ## Dependencies
 
-- Depends on: `ZstdSharp.Port` 0.8.8 (zstd, the version the sealed history uses), `System.IO.Hashing` 8.0.0 (CRC-32). Both bring `System.Memory` to netstandard2.0. CRC-32 and not the CRC-32C of the sealed chunks: CRC-32C is only in `System.IO.Hashing` 11.0.0, whose build warns "doesn't support net6.0/net8.0" in every net8.0–net9.0 project that consumes the collector package; 8.0.0 builds without a warning on net472 and net8.0.
+- Depends on: `ZstdSharp.Port` 0.8.8 (zstd, the version the sealed history uses), `System.IO.Hashing` 8.0.0 (CRC-32), `ColPack` 0.1.0 (Apache-2.0: `TableColumnType`, `TableNullMap`, and `ZstdFrame`, which checks that the payload is exactly one frame and decompresses it into the declared length while the reader keeps its own refusals, ADR-0027; its only dependency is the same zstd port). `ZstdSharp.Port` brings `System.Memory` to netstandard2.0. The collector package bundles `HSMTableBlocks.dll` and lists these three packages as its own dependencies. CRC-32 and not the CRC-32C of the sealed chunks: CRC-32C is only in `System.IO.Hashing` 11.0.0, whose build warns "doesn't support net6.0/net8.0" in every net8.0–net9.0 project that consumes the collector package; 8.0.0 builds without a warning on net472 and net8.0.
 - Used by: the server (`TableSchema`, #1844); the server's block store and read path, the collectors and the client library in the later steps of #1842.
 
 ## Tests

@@ -85,16 +85,14 @@ namespace HSMDataCollector.IntegrationTests.Fixtures
                 .WithName($"hsm-test-{Guid.NewGuid():N}")
                 .Build();
 
-            _hsmContainer = new ContainerBuilder()
-                .WithImage(testImage)
+            _hsmContainer = new ContainerBuilder(testImage)
                 .WithPortBinding(AppPort, true)
                 .WithNetwork(_network)
                 .WithNetworkAliases("hsm-server")
-                .WithWaitStrategy(Wait.ForUnixContainer().UntilPortIsAvailable(AppPort))
+                .WithWaitStrategy(Wait.ForUnixContainer().UntilInternalTcpPortIsAvailable(AppPort))
                 .Build();
 
-            _toxiproxyContainer = new ContainerBuilder()
-                .WithImage(ToxiproxyImage)
+            _toxiproxyContainer = new ContainerBuilder(ToxiproxyImage)
                 .WithPortBinding(ToxiproxyApiPort, true)
                 .WithPortBinding(AppPort, true)
                 .WithNetwork(_network)

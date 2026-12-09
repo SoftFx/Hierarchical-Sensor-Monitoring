@@ -89,6 +89,12 @@ namespace HSMDataCollector.LargeFiles
             internal int NotHeld;
             internal int EndFaults;
 
+            // What the owner is told once the upload is no longer the current one (RunOne): a Stop the caller makes on
+            // hearing it does not cut a finished upload's connection.
+            internal LargeFileResult Result;
+            internal bool Stored;
+            internal int NotSent;
+
             internal LargeFileWatch Watch => Work.Watch;
             internal bool IsHanded => Work.Handed != null;
             internal Routed Routed => Work.Routed;
@@ -169,6 +175,9 @@ namespace HSMDataCollector.LargeFiles
                 }
                 finally
                 {
+                    try { _timings.UploadEnding(); }
+                    catch (Exception) { }
+
                     lock (_gate)
                     {
                         _currentCut = null;
@@ -181,6 +190,17 @@ namespace HSMDataCollector.LargeFiles
 
                     if (job.IsHanded)
                         job.StateLock?.Dispose();
+
+                    // Told only now: a caller that stops the collector on hearing it finds no upload to cut, and the file
+                    // connection is closed politely.
+                    if (job.Result != null)
+                        job.Work.Handed.Complete(job.Result);
+
+                    if (job.Stored)
+                        job.Watch.CountStored();
+
+                    for (var i = 0; i < job.NotSent; i++)
+                        job.Watch?.CountNotSent();
                 }
             }
         }
@@ -1257,7 +1277,7 @@ namespace HSMDataCollector.LargeFiles
                 Settle(job, new LargeFileResult(LargeFileOutcome.Stored, note, time, deleted));
             else
             {
-                job.Watch.CountStored();
+                job.Stored = true;
 
                 if (!deleted)
                     job.Work.Observation.KnownEntryConfirmed = true;
@@ -1270,10 +1290,13 @@ namespace HSMDataCollector.LargeFiles
                 return _handed.Contains(item);
         }
 
+        // The hand-over leaves the queue now; its result is given when the upload is no longer the current one (RunOne).
         private void Settle(Job job, LargeFileResult result)
         {
             Remove(job.Work.Handed);
-            job.Work.Handed.Complete(result);
+
+            if (job.Result == null)
+                job.Result = result;
         }
 
         private void Final(Job job, string reason)
@@ -1328,7 +1351,7 @@ namespace HSMDataCollector.LargeFiles
 
             if (count)
             {
-                job.Watch?.CountNotSent();
+                job.NotSent++;
                 CountNotSent();
             }
 
@@ -1345,7 +1368,7 @@ namespace HSMDataCollector.LargeFiles
             if (tries != InUseReportAfter)
                 return;
 
-            job.Watch?.CountNotSent();
+            job.NotSent++;
             CountNotSent();
             Report($"The large file {job.Path} is held open by another program and has not been sent after {tries} tries; it is taken when it is released.");
         }

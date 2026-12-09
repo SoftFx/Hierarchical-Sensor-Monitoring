@@ -24,9 +24,10 @@ namespace HSMServer.Controllers
     /// generates + serves the zip — it is not an installer; the client install is the C++ exe's own
     /// <c>--install</c> (no .NET/MSI on the client).
     ///
-    /// Epic #1174 adds two unauthenticated / key-authenticated endpoints for the agent self-update
-    /// channel: <c>GET /api/agent/version</c> (version manifest) and <c>GET /api/agent/exe</c>
-    /// (binary download, Key-header auth).
+    /// The agent's manual update (#2026) reads two endpoints served here: <c>GET /api/agent/version</c>
+    /// (version manifest, no authentication) and <c>GET /api/agent/exe</c> (binary download,
+    /// Key-header auth). An administrator runs <c>hsm-agent.exe --update</c> on the machine; the
+    /// server only serves the binary and never pushes an update to an agent.
     /// </summary>
     [Authorize]
     [Route("api/[controller]")]
@@ -174,9 +175,10 @@ namespace HSMServer.Controllers
 
 
         /// <summary>
-        /// Agent self-update manifest (epic #1174). Returns the version, SHA-256, and whether the
-        /// server permits auto-updates. No authentication — version info is not sensitive and agents
-        /// need to poll this before they have a user context. Returns 503 when no exe is staged.
+        /// Version manifest of the staged agent: its version and SHA-256, read by
+        /// <c>hsm-agent.exe --check-update</c> and <c>--update</c> (#2026). No authentication — version
+        /// info is not sensitive, and the binary itself asks for a key. Returns 503 when no exe is
+        /// staged.
         /// </summary>
         [HttpGet("version")]
         [AllowAnonymous]
@@ -204,16 +206,17 @@ namespace HSMServer.Controllers
             {
                 version,
                 sha256,
-                updateEnabled = _config.Agent.AutoUpdateEnabled,
             });
         }
 
 
         /// <summary>
-        /// Serve the staged agent binary for self-update (epic #1174). Requires a valid product access
-        /// key in the <c>Key</c> request header — the agent sends the same key it uses for sensor data.
-        /// Sets <c>X-Agent-Sha256</c> on the response so the caller can verify integrity without a
-        /// second round-trip.
+        /// Serve the staged agent binary for a manual <c>hsm-agent.exe --update</c> (#2026). Requires a
+        /// valid product access key in the <c>Key</c> request header — the agent sends the same key it
+        /// uses for sensor data.
+        /// <c>X-Agent-Sha256</c> on the response is informational: a hash read off the response that
+        /// carries the binary proves nothing about it, so <c>--update</c> verifies the download against
+        /// the manifest's <c>sha256</c> (<see cref="GetVersion"/>) alone.
         /// </summary>
         [HttpGet("exe")]
         [AllowAnonymous]

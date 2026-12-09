@@ -1,6 +1,6 @@
 using System;
+using ColPack.Batches;
 using HSMDataCollector.PublicInterface;
-using HSMTableBlocks;
 
 namespace HSMDataCollector.Tables
 {

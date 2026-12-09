@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using ColPack.Batches;
 using HSMCommon.Model;
 using HSMDatabase.AccessManager.TableBatches;
 using HSMDatabase.LevelDB.TableBatches;
@@ -294,12 +295,12 @@ namespace HSMServer.Core.Tests.TableSensors
                     _now = new DateTime(hour, DateTimeKind.Utc);
                     var times = Enumerable.Range(0, 100).Select(i => hour + i * 36 * TimeSpan.TicksPerSecond).ToArray();
                     var bid = times.Select(_ => Math.Round(1 + random.NextDouble(), 4)).ToArray();
-                    var rBatch = TableBatchCodec.Encode(new TableBatch(Schema.Id, [TableBatchColumn.Time(times), TableBatchColumn.Double(bid), TableBatchColumn.Double(bid)]));
+                    var rBatch = HsmTableBatchCodec.Encode(new TableBatch(Schema.Id, [TableBatchColumn.Time(times), TableBatchColumn.Double(bid), TableBatchColumn.Double(bid)]));
                     var lTimes = Enumerable.Range(0, 10).Select(i => hour + i * 360 * TimeSpan.TicksPerSecond).ToList();
                     if (wide)
                         lTimes.Insert(0, hour - 4 * Week);
                     var lBid = lTimes.Select(_ => 1.0).ToArray();
-                    var lBatch = TableBatchCodec.Encode(new TableBatch(Schema.Id, [TableBatchColumn.Time(lTimes.ToArray()), TableBatchColumn.Double(lBid), TableBatchColumn.Double(lBid)]));
+                    var lBatch = HsmTableBatchCodec.Encode(new TableBatch(Schema.Id, [TableBatchColumn.Time(lTimes.ToArray()), TableBatchColumn.Double(lBid), TableBatchColumn.Double(lBid)]));
 
                     store.WriteHour(product, Commit(hour, h + 1), [
                         new TableBatchHourPart(1, [new TableBatchToWrite(l, lTimes[0], lTimes[^1], lTimes.Count, lBatch)]),
@@ -500,11 +501,11 @@ namespace HSMServer.Core.Tests.TableSensors
                     ask[i] = Math.Round((price + spread) * tick, decimals);
                 }
 
-                int count = (n + TableBatchCodec.MaxRows - 1) / TableBatchCodec.MaxRows, size = n / count, larger = n % count, start = 0;
+                int count = (n + HsmTableBatchCodec.MaxRows - 1) / HsmTableBatchCodec.MaxRows, size = n / count, larger = n % count, start = 0;
                 for (int c = 0; c < count; c++)
                 {
                     int m = size + (c < larger ? 1 : 0);
-                    var bytes = TableBatchCodec.Encode(new TableBatch(Schema.Id, [TableBatchColumn.Time(time[start..(start + m)]),
+                    var bytes = HsmTableBatchCodec.Encode(new TableBatch(Schema.Id, [TableBatchColumn.Time(time[start..(start + m)]),
                         TableBatchColumn.Double(bid[start..(start + m)]), TableBatchColumn.Double(ask[start..(start + m)])]));
                     result.Add(new FeedBatch(t, time[start], time[start + m - 1], m, bytes));
                     start += m;

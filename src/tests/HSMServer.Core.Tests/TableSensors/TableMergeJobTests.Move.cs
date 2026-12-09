@@ -4,12 +4,13 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using ColPack.Batches;
 using HSMDatabase.AccessManager.TableBatches;
 using HSMDatabase.LevelDB.TableBatches;
+using HSMDatabase.SealedHistory;
 using HSMServer.Core.Cache.UpdateEntities;
 using HSMServer.Core.Model;
 using HSMServer.Core.TableSensors;
-using HSMTableBlocks;
 using Xunit;
 
 namespace HSMServer.Core.Tests.TableSensors
@@ -106,10 +107,10 @@ namespace HSMServer.Core.Tests.TableSensors
             // with a time in both, so equal times are ordered by the batches' ranks.
             long h1 = Hour0.AddHours(1).Ticks;
             TableBatchToWrite Batch(BaseSensorModel sensor, params (long Time, double Bid, long Size)[] rows) =>
-                new(sensor.Id, rows.Min(x => x.Time), rows.Max(x => x.Time), rows.Length, HSMDatabase.SealedHistory.TableBatchCodec.Encode(new HSMDatabase.SealedHistory.TableBatch(Quotes.Id, [
-                    HSMDatabase.SealedHistory.TableBatchColumn.Time(rows.Select(x => x.Time).ToArray()),
-                    new HSMDatabase.SealedHistory.TableBatchColumn(TableColumnType.Double, null, rows.Select(x => x.Bid).ToArray(), null),
-                    new HSMDatabase.SealedHistory.TableBatchColumn(TableColumnType.Int64, rows.Select(x => x.Size).ToArray(), null, null)])));
+                new(sensor.Id, rows.Min(x => x.Time), rows.Max(x => x.Time), rows.Length, HsmTableBatchCodec.Encode(new TableBatch(Quotes.Id, [
+                    TableBatchColumn.Time(rows.Select(x => x.Time).ToArray()),
+                    new TableBatchColumn(TableColumnType.Double, null, rows.Select(x => x.Bid).ToArray(), null),
+                    new TableBatchColumn(TableColumnType.Int64, rows.Select(x => x.Size).ToArray(), null, null)])));
 
             _now = Hour0.AddHours(2).AddMinutes(3);
             _server.Batches.WriteHour(_product, new TableBatchHourCommit

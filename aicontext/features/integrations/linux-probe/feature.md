@@ -655,7 +655,19 @@ Modules:
   `vector_reloaded_total` vs `vector_component_errors_total{error_code=config_load|reload}`; changed
   logins alone → SIGHUP (`systemctl kill --kill-whom=main --signal=SIGHUP`). Unconfirmed in 30 s → restart (a sink in retry never
   finishes reloading, direct.md Q1); refused or not back after a restart → the last good set is put
-  back. `applied.json` records what is in effect; an incomplete apply is retried every 5 min.
+  back, and each file rolled back reports the version kept (the one in effect before; before 0.18.10
+  the report said an empty one, while `applied.json` kept the right one). Vector's own folder watch
+  reloads too, on any change in `config` or `local`, and a count reaches the helper up to one sample
+  (2 s) later, so a refusal counted during the wait may be of what was on disk before the change (an
+  administrator's broken `local` file, fixed since). Since 0.18.10 a refusal that is only of a
+  configuration that did not load (`error_code=config_load`) while the files on disk now validate
+  with `local` is not taken for the change's: the wait goes on for its reload. A refusal of another
+  kind (a component that did not build, which `validate` does not see) or of a set that does not
+  load still rolls back. A pass that changes nothing touches nothing Vector watches: the helper sets
+  the group and mode of its folders only when they differ (before 0.18.10 every pass did, and the
+  `chmod` of `config` made Vector reload; with a broken `local` file that reload was refused, and the
+  next apply took the refusal for its own, CI run 48289393927).
+  `applied.json` records what is in effect; an incomplete apply is retried every 5 min.
   **Read positions of a source that is gone** (#2102, since 0.18.3; `apply::remove_stale_checkpoints`):
   after an apply that Vector runs (started, reloaded, restarted, stopped or unchanged; never after
   a rollback or a failure), every folder `data/src-<id>` whose source is neither in effect, nor in the

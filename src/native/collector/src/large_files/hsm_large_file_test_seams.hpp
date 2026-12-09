@@ -33,4 +33,6 @@ namespace hsm::collector::large_files::test
     std::uint64_t RouteCopies(hsm_collector_t* collector);
     /// Routed sends waiting for the file connection (LargeFiles::RoutedWaitingForTests); 0 without large files.
     std::size_t RoutedWaiting(hsm_collector_t* collector);
+    /// Called by the next stops right before they join the worker, while it still sends (#2013); empty clears it.
+    void BeforeWorkerStop(hsm_collector_t* collector, std::function<void()> hook);
 } // namespace hsm::collector::large_files::test

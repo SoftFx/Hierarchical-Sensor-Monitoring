@@ -90,9 +90,9 @@ namespace HSMServer.Core.ProductLogs.Host
     /// rotated write login, read from its file, reaches the agents).
     ///
     /// Delivery uses the existing server-to-agent channel: the directive <c>log-configuration:&lt;version&gt;</c> (pushed
-    /// over the collector session and sent on every HTTP data answer, like <c>update-available</c>) tells a directive-aware
+    /// over the collector session and sent on every HTTP data answer, like <c>sensor-enable</c> / <c>sensor-disable</c>) tells a directive-aware
     /// agent which version is current; the agent fetches it with its access key from <c>GET /api/agent/log-configuration</c>,
-    /// as it fetches a staged binary from <c>/api/agent/exe</c>. Only a key with <see cref="KeyPermissions.CanSendLogs"/>
+    /// as <c>--update</c> fetches a staged binary from <c>/api/agent/exe</c>. Only a key with <see cref="KeyPermissions.CanSendLogs"/>
     /// gets a version or the configuration; the write logins travel only in that answer. <c>log-configuration:none</c>
     /// tells an agent that it has nothing to ship (no permission, or the product's logs are not in use); no directive at
     /// all (the store is off, or the configuration is refused) leaves the agent with what it has.
