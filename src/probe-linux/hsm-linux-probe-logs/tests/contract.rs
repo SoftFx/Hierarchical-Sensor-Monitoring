@@ -8,6 +8,11 @@
 //! A Windows agent's golden (#2040, part W2), `host-configuration.windows.json`, goes through the
 //! same steps with the Windows path flavor (`HSM_WINDOWS_HOST_CONFIGURATION_CONTRACT` names
 //! another copy): the Linux CI checks it too.
+//!
+//! The same product's configuration as an agent of another product runs it beside its own (#2118
+//! part 6b, `?as=additional`), `host-configuration.additional.json`, goes through the same steps,
+//! alone and in one configuration with the own golden: every name of it is tagged with the
+//! product, so the two share no file, component or secret.
 
 #![cfg(feature = "helper")]
 
@@ -61,6 +66,11 @@ fn unfiltered_containers(spec: &Value) -> bool {
 /// #2102: the golden is the answer to an agent that takes `knownSources`. The standard product has
 /// sources of the other platform, so the list is not empty, and no source the files run is in it.
 fn known_sources_are_the_sources_not_run(configuration: &HostConfiguration) {
+    known_sources_not_run(configuration, "src-");
+}
+
+/// As [`known_sources_are_the_sources_not_run`], every known source starting with `prefix`.
+fn known_sources_not_run(configuration: &HostConfiguration, prefix: &str) {
     let known = configuration
         .known_sources
         .as_ref()
@@ -79,7 +89,7 @@ fn known_sources_are_the_sources_not_run(configuration: &HostConfiguration) {
         .collect();
     assert!(!run.is_empty());
     for id in known {
-        assert!(id.starts_with("src-"), "{id}");
+        assert!(id.starts_with(prefix), "{id}");
         assert!(!run.contains(id.as_str()), "{id} is run and known");
     }
 }
@@ -92,7 +102,111 @@ fn the_servers_host_configuration_is_what_the_helper_takes() {
     configuration.check().expect("the envelope checks");
     assert!(!configuration.files.is_empty());
     known_sources_are_the_sources_not_run(&configuration);
+    the_helper_takes(&configuration);
+}
 
+/// The tag of the standard product's additional answer: `p` and the first 8 hex digits of its id.
+const STANDARD_TAG: &str = "p2038a1d4";
+
+/// #2118 part 6b: the standard product's additional answer is taken as the own one is, every name
+/// of it tagged.
+#[test]
+fn the_servers_additional_host_configuration_is_what_the_helper_takes() {
+    let (path, text) = golden_file(
+        "HSM_ADDITIONAL_HOST_CONFIGURATION_CONTRACT",
+        "host-configuration.additional.json",
+    );
+    eprintln!("golden file: {}", path.display());
+    let configuration = HostConfiguration::parse(&text).expect("the envelope parses");
+    configuration.check().expect("the envelope checks");
+    assert!(!configuration.files.is_empty());
+    known_sources_not_run(&configuration, &format!("{STANDARD_TAG}-src-"));
+    let tagged = format!("{STANDARD_TAG}-");
+    for file in &configuration.files {
+        assert!(file.name.starts_with(&tagged), "{}", file.name);
+        for id in component_ids(&file.spec) {
+            assert!(id.starts_with(&tagged), "{}: {id}", file.name);
+        }
+    }
+    for key in configuration.secrets.0.keys() {
+        assert!(key.starts_with(&format!("{STANDARD_TAG}.")), "{key}");
+    }
+    the_helper_takes(&configuration);
+}
+
+/// #2118 part 6b: the own golden and the additional one in one configuration, as an agent that
+/// runs another product beside its own holds them: no file, component id, known source or secret
+/// is given twice, and the helper takes the whole set as it takes each.
+#[test]
+fn the_own_and_the_additional_host_configurations_are_taken_together() {
+    let own = HostConfiguration::parse(&golden().1).expect("the own golden parses");
+    let additional = HostConfiguration::parse(
+        &golden_file(
+            "HSM_ADDITIONAL_HOST_CONFIGURATION_CONTRACT",
+            "host-configuration.additional.json",
+        )
+        .1,
+    )
+    .expect("the additional golden parses");
+
+    let ids = |configuration: &HostConfiguration| -> BTreeSet<String> {
+        configuration
+            .files
+            .iter()
+            .flat_map(|file| component_ids(&file.spec))
+            .collect()
+    };
+    assert!(ids(&own).is_disjoint(&ids(&additional)));
+    let secrets = |configuration: &HostConfiguration| -> BTreeSet<String> {
+        configuration.secrets.0.keys().cloned().collect()
+    };
+    assert!(secrets(&own).is_disjoint(&secrets(&additional)));
+    let known = |configuration: &HostConfiguration| configuration.known_sources.clone().unwrap();
+    assert!(known(&own).is_disjoint(&known(&additional)));
+
+    let mut together = own.clone();
+    together.files.extend(additional.files.iter().cloned());
+    together.secrets.0.extend(
+        additional
+            .secrets
+            .0
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
+    together.known_sources = Some(known(&own).union(&known(&additional)).cloned().collect());
+    together
+        .check()
+        .expect("one configuration: no file is given twice");
+    let all: Vec<String> = together
+        .files
+        .iter()
+        .flat_map(|file| component_ids(&file.spec))
+        .collect();
+    assert_eq!(
+        all.len(),
+        all.iter().collect::<BTreeSet<_>>().len(),
+        "no component id is given twice"
+    );
+    the_helper_takes(&together);
+}
+
+/// Every component id of a spec.
+fn component_ids(spec: &Value) -> Vec<String> {
+    ["sources", "transforms", "sinks"]
+        .into_iter()
+        .flat_map(|section| {
+            spec[section]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// A Linux configuration through the helper's schema, policy, pruning and topology.
+fn the_helper_takes(configuration: &HostConfiguration) {
     // Every file is inside the schema, whatever the policy.
     for file in &configuration.files {
         FileSpec::parse(&file.spec).unwrap_or_else(|error| panic!("{}: {error}", file.name));

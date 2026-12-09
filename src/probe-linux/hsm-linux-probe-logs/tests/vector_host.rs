@@ -1057,25 +1057,64 @@ fn a_source_vector_refuses_leaves_the_shared_pipeline_running() {
 #[test]
 #[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
 fn the_servers_host_configuration_validates_in_vector() {
-    let path = std::env::var_os("HSM_HOST_CONFIGURATION_CONTRACT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../tests/contracts/product-logs/host-configuration.json")
-        });
-    let Ok(text) = fs::read_to_string(&path) else {
-        eprintln!(
-            "SKIPPED: no golden host configuration at {}",
-            path.display()
-        );
-        return;
-    };
-    let configuration = HostConfiguration::parse(&text).unwrap();
-    let host = Host::new("golden", Duration::from_secs(5));
+    validate_goldens(
+        "golden",
+        &[("HSM_HOST_CONFIGURATION_CONTRACT", "host-configuration.json")],
+    );
+}
+
+/// #2118 part 6b: the golden of the standard product and its additional answer (every name tagged
+/// with the product, as an agent of another product runs it) in one Vector: the set Vector takes
+/// when one agent runs two products.
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+fn the_servers_own_and_additional_host_configurations_validate_together_in_vector() {
+    validate_goldens(
+        "golden-together",
+        &[
+            ("HSM_HOST_CONFIGURATION_CONTRACT", "host-configuration.json"),
+            (
+                "HSM_ADDITIONAL_HOST_CONFIGURATION_CONTRACT",
+                "host-configuration.additional.json",
+            ),
+        ],
+    );
+}
+
+/// The golden host configurations named (an environment variable naming another copy, the file
+/// name under `tests/contracts/product-logs`), rendered by the helper into one folder with one
+/// secrets file, through `vector validate`; without a file the test says so and passes.
+fn validate_goldens(name: &str, goldens: &[(&str, &str)]) {
+    let mut configuration = HostConfiguration::default();
+    for (variable, file) in goldens {
+        let path = std::env::var_os(variable)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../tests/contracts/product-logs")
+                    .join(file)
+            });
+        let Ok(text) = fs::read_to_string(&path) else {
+            eprintln!(
+                "SKIPPED: no golden host configuration at {}",
+                path.display()
+            );
+            return;
+        };
+        let golden = HostConfiguration::parse(&text).unwrap();
+        configuration.files.extend(golden.files);
+        configuration.secrets.0.extend(golden.secrets.0);
+    }
+    configuration
+        .check()
+        .expect("the goldens together are one configuration");
+    let host = Host::new(name, Duration::from_secs(5));
     let policy = Policy {
         sink_hosts: vec!["logs.example.com".into()],
         read_roots: vec!["/var/log/hsm".into(), "/var/log/gateway".into()],
         journald_units: vec!["*.service".into()],
+        // The prefix the server's composer uses for the gateway's containers.
+        containers: vec!["gateway-".into()],
         ..host.policy.clone()
     };
     let dir = host.dir.join("golden");

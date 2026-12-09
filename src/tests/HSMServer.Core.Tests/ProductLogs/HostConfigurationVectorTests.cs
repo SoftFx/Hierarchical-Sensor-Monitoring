@@ -33,19 +33,58 @@ namespace HSMServer.Core.Tests.ProductLogs
             Validate(composition.Configuration);
         }
 
-        private static void Validate(HostConfiguration configuration)
+        // #2118 part 6b, one agent and many products: product A's own configuration and product B's additional one, with
+        // the same sources (the standard product's and a module's folder with a parsing of its own), in one config folder
+        // and one secrets file. Vector takes the whole set. The control: B's own configuration beside A's, its files only
+        // renamed so they do not overwrite A's, is refused, every component being there twice; the tags are what make the
+        // set load.
+        [VectorFact]
+        public void TheOwnConfigurationOfOneProduct_AndTheAdditionalOneOfAnother_ValidateInOneVector()
         {
-            Run(folder =>
-            {
-                var names = configuration.Files.Select(f => f.Name).ToList();
+            var input = HostConfigurationAdditionalTests.ModuleInput(HostPlatform.Linux);
+            var a = HostConfigurationAdditionalTests.Compose(input, naming: HostNaming.Own);
+            var b = HostConfigurationAdditionalTests.Compose(HostConfigurationAdditionalTests.ProductBInput(input));
 
-                foreach (var file in configuration.Files)
-                    File.WriteAllText(Path.Combine(folder, file.Name), Render(file.Spec).ToJsonString());
+            Assert.True(a.Outcome == HostCompositionOutcome.Composed, a.Reason);
+            Assert.True(b.Outcome == HostCompositionOutcome.Composed, b.Reason);
+            Assert.Contains(b.Sources, s => s.ModuleFolder && s.Included);
 
-                File.WriteAllText(Path.Combine(folder, HostConfigurationSchema.BaseFile), Base().ToJsonString());
+            var together = Together(a.Configuration, b.Configuration.Files, b.Configuration.Secrets);
+            Assert.Null(HostConfigurationSchema.Check(together));
 
-                return $"validate --no-environment {string.Join(" ", new[] { HostConfigurationSchema.BaseFile }.Concat(names).Select(n => "/w/" + n))}";
-            }, configuration);
+            Validate(together);
+
+            var bOwn = HostConfigurationAdditionalTests.Compose(HostConfigurationAdditionalTests.ProductBInput(input), naming: HostNaming.Own).Configuration;
+            var clash = Together(a.Configuration, [.. bOwn.Files.Select(f => f with { Name = "b-" + f.Name })], bOwn.Secrets);
+
+            var (exit, output) = Execute(folder => Prepare(folder, clash), clash);
+
+            Assert.True(exit != 0, output);
+            Assert.Contains("duplicate source id found: src-root", output);
+        }
+
+        // One configuration of both products' files and secrets.
+        private static HostConfiguration Together(HostConfiguration a, System.Collections.Generic.IReadOnlyList<HostConfigurationFile> files,
+            System.Collections.Generic.IReadOnlyDictionary<string, string> secrets) => new()
+        {
+            Version = "together",
+            Files = [.. a.Files, .. files],
+            Secrets = a.Secrets.Concat(secrets).GroupBy(p => p.Key).ToDictionary(g => g.Key, g => g.First().Value),
+        };
+
+        private static void Validate(HostConfiguration configuration) => Run(folder => Prepare(folder, configuration), configuration);
+
+        // The rendered files and the base file in the folder; the arguments of `vector validate` on them.
+        private static string Prepare(string folder, HostConfiguration configuration)
+        {
+            var names = configuration.Files.Select(f => f.Name).ToList();
+
+            foreach (var file in configuration.Files)
+                File.WriteAllText(Path.Combine(folder, file.Name), Render(file.Spec).ToJsonString());
+
+            File.WriteAllText(Path.Combine(folder, HostConfigurationSchema.BaseFile), Base().ToJsonString());
+
+            return $"validate --no-environment {string.Join(" ", new[] { HostConfigurationSchema.BaseFile }.Concat(names).Select(n => "/w/" + n))}";
         }
 
         // A store with its own name field and stream fields: both cuts keep the stream fields, and the name moves after them.
