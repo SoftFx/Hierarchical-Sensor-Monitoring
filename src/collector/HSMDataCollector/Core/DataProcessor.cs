@@ -300,6 +300,13 @@ namespace HSMDataCollector.Core
                 // registrations once and drains the values whatever that post returned. Most
                 // values of a stop belong to sensors the server has known for long, and the
                 // attempt runs inside the same budget, so it cannot make the stop longer.
+                //
+                // A loop the stop gave up (it did not end within the stop's bound: on a busy host its continuation can
+                // wait longer than that for a thread) is drained all the same once it has ended, if that is within the
+                // budget (#2131). The native collector joins its worker before its drain, whatever that takes.
+                if (!commandStopped)
+                    commandStopped = await LoopEndedWithinAsync(_commandQueue.LoopEnded, _commandQueue.QueueName, budget).ConfigureAwait(false);
+
                 if (commandStopped)
                     await FlushAndLogAsync(_commandQueue, drainBudget.Token, failures, drainEnded: false).ConfigureAwait(false);
 
@@ -313,8 +320,16 @@ namespace HSMDataCollector.Core
                 // discarded and counted. The rule is the queues', so it holds for any sender.
                 var valuesFailed = false;
 
+                if (!priorityStopped)
+                    priorityStopped = await LoopEndedWithinAsync(_priorityQueue.LoopEnded, _priorityQueue.QueueName, budget).ConfigureAwait(false);
+
                 if (priorityStopped)
                     valuesFailed = await FlushAndLogAsync(_priorityQueue, drainBudget.Token, failures, valuesFailed).ConfigureAwait(false);
+
+                // Not after a failed value send: the data queue would only be cleared, and waiting for its loop would
+                // cost the stop the budget a failed send gives back (#1747).
+                if (!dataStopped && !valuesFailed)
+                    dataStopped = await LoopEndedWithinAsync(_dataQueue.LoopEnded, _dataQueue.QueueName, budget).ConfigureAwait(false);
 
                 if (dataStopped)
                     valuesFailed = await FlushAndLogAsync(_dataQueue, drainBudget.Token, failures, valuesFailed).ConfigureAwait(false);
@@ -405,6 +420,28 @@ namespace HSMDataCollector.Core
             return drainEnded;
         }
 
+        // Whether the loop of a queue the stop gave up has ended within the drain's budget (#2131). The file queue is not
+        // waited for: the large files' stop gave its routed values back when the stop gave its loop up (#2013), and a
+        // loop still running may take one of them.
+        // A spent budget keeps the queue out of the drain even when the loop has ended by now: the drain would send none of
+        // it and only clear it, where a queue left out keeps its items for the next Start.
+        private async Task<bool> LoopEndedWithinAsync(Task loopEnded, string queueName, CancellationToken budget)
+        {
+            if (budget.IsCancellationRequested)
+                return false;
+
+            if (!loopEnded.IsCompleted)
+            {
+                var spent = Task.Delay(Timeout.Infinite, budget);
+
+                if (await Task.WhenAny(loopEnded, spent).ConfigureAwait(false) != loopEnded)
+                    return false;
+            }
+
+            _logger.Info($"{queueName} queue processor stopped after the stop had given it up; its queue is drained within the stop budget.");
+            return true;
+        }
+
         private TimeSpan GetFlushTimeout(ShutdownMode mode) =>
             mode == ShutdownMode.TerminalDispose ? mode.StopWaitTimeout(_stopFlushTimeout) : _stopFlushTimeout;
 
@@ -439,6 +476,12 @@ namespace HSMDataCollector.Core
                 EmitOverflowDrops(_fileQueue.QueueName, lost);
             }
 
+            // What the other queues still hold was left by a stop that gave their loop up and did not see it end within its
+            // budget, or by a collector that was never started: lost with them, said with its count (#2131).
+            LogLeftAtDispose(_commandQueue);
+            LogLeftAtDispose(_priorityQueue);
+            LogLeftAtDispose(_dataQueue);
+
             Tables?.Dispose();
             _messageDeduplicator?.Dispose();
             SensorStorage?.Dispose();
@@ -446,6 +489,19 @@ namespace HSMDataCollector.Core
             _priorityQueue?.Dispose();
             _fileQueue?.Dispose();
             _commandQueue?.Dispose();
+        }
+
+        private void LogLeftAtDispose(IQueueProcessor queue)
+        {
+            if (queue == null)
+                return;
+
+            var left = 0;
+
+            try { left = queue.ClearQueue(); }
+            catch (Exception) { }
+
+            LogDiscardedItems(left, queue.QueueName);
         }
 
         public void AddData(ISensor sender, SensorValueBase data)
