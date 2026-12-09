@@ -666,6 +666,19 @@ namespace HSMDataCollector.SyncQueue.SpecificQueue
         /// </summary>
         internal Func<TimeSpan, TimeSpan> LoopStopWait { get; set; } = wait => wait;
 
+        /// <summary>
+        /// The end of this queue's loop (#2131): completes when the loop is over, and is complete when no loop runs. A stop
+        /// that gave the loop up (<see cref="StopAsync"/> returned false) waits on it for what is left of its drain budget.
+        /// </summary>
+        internal Task LoopEnded
+        {
+            get
+            {
+                lock (_lifecycleLock)
+                    return _task ?? Task.CompletedTask;
+            }
+        }
+
         // The send of the drain that is in flight; null outside a drain. Written by FlushAsync,
         // read by the dispatch it starts.
         private DrainSend _drainSend;

@@ -271,6 +271,12 @@ Not expressible, and pinned per language instead:
   case would have to hold the end of an upload across the stop and tell a budget spent from one
   not yet started, which is a duration. Pinned in `LargeFileSessionTests` (managed), which holds
   the upload's end and reads the routed values at the moment the budget is made.
+- **A queue loop the stop gave up by its bound (#2131).** The managed stop waits for each loop with
+  a bound and, for the command, priority and data queues, drains a loop it gave up once that loop
+  has ended within the budget; the native stop joins its worker without a bound, so its
+  registrations are always drained. Whether a loop misses its bound is the thread pool's timing,
+  which a case cannot set. Pinned in `StopDrainFailedSendTests` (managed), which holds the command
+  loop past its bound.
 
 ### Collector session (the transport)
 
