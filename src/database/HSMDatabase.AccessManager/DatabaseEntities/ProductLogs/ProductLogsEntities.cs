@@ -58,6 +58,23 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         // The host a collector reported the folder from (#2118, part 4); null on an administrator's row and on a collector's
         // row for every host. Added to the row: a server before it ignores the field.
         public string Host { get; set; }
+
+        // The kinds the module declared with its report (#2118 part 5a); null when it declared none, so a row without them
+        // is stored as before. A server before it ignores the field and drops it at its next write of the row.
+        public List<LogDeclaredKindEntity> Kinds { get; set; }
+    }
+
+
+    /// <summary>A kind a module declared through its collector (#2118 part 5a): the kind with its parsing inline.</summary>
+    public sealed class LogDeclaredKindEntity
+    {
+        public string Name { get; set; }
+
+        public string Mask { get; set; }
+
+        public string StartPattern { get; set; }
+
+        public string Vrl { get; set; }
     }
 
 

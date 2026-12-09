@@ -185,7 +185,8 @@ namespace HSMServer.SensorApi
 
         // A module's log folder (#2118, part 4), for the product of the key that sent it, from the
         // host the collector names (its computer name; none: every host of the product). A refusal
-        // is the returned error, a fault of the server (the write failed) leaves as an exception.
+        // is the returned error, and so are the declared kinds left out of a report that was taken
+        // (part 5a); a fault of the server (the write failed) leaves as an exception.
         // The report changes what the product's agents read, so it takes the permission a
         // registration of a new sensor takes: a key that may only read (or only send values) is refused.
         private string ReportLogFolder(PublicApiRequestInfo info, LogFolderRequest report)
@@ -199,8 +200,17 @@ namespace HSMServer.SensorApi
             if (!info.Key.IsValid(HSMServer.Core.Model.KeyPermissions.CanAddSensors, out var keyProblem))
                 return $"The log folder report is refused: {keyProblem}";
 
+            // The kinds the module declared (part 5a): checked and stored with its row, shown, not read yet.
+            var kinds = report.Kinds?.Select(k => k is null ? null : new HSMServer.Core.ProductLogs.LogDeclaredKind
+            {
+                Name = k.Name,
+                Mask = k.Mask,
+                StartPattern = k.StartPattern,
+                Vrl = k.Vrl,
+            }).ToList();
+
             return _moduleFolders.ReportModuleFolder(info.Product.Id, report.ComputerName, report.Module, report.Folder,
-                HSMServer.Core.TableOfChanges.InitiatorInfo.AsCollector(info.Key.DisplayName, false));
+                HSMServer.Core.TableOfChanges.InitiatorInfo.AsCollector(info.Key.DisplayName, false), kinds);
         }
 
         public async Task<TaskResult> AddOrUpdateSensorAsync(PublicApiRequestInfo info, AddOrUpdateSensorRequest request,

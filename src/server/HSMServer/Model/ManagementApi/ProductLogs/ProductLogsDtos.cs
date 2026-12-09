@@ -335,6 +335,28 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public string Detail { get; init; }
 
         public IReadOnlyList<ProductModuleKindDto> Kinds { get; init; }
+
+        // The kinds the module declared through its collector with this row's report (#2118 part 5a); empty on an
+        // administrator's row. Answered only: stored and shown, not read yet (they are read from part 5c), so no host reads
+        // a line of them and they make no source and no state.
+        public IReadOnlyList<DeclaredLogKindDto> DeclaredKinds { get; init; }
+    }
+
+
+    /// <summary>A kind a module declared through its collector (#2118 part 5a): the shape of a type's kind with its parsing inline.</summary>
+    public sealed record DeclaredLogKindDto
+    {
+        // The value of the field kind of its lines.
+        public string Name { get; init; }
+
+        // The files it names under the module's folder.
+        public string Mask { get; init; }
+
+        // The regular expression a record starts with; null: each line is a record.
+        public string StartPattern { get; init; }
+
+        // Its VRL; null: none.
+        public string Vrl { get; init; }
     }
 
 

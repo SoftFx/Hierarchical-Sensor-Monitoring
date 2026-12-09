@@ -88,6 +88,33 @@ namespace HSMServer.Core.Tests.SensorApi
             Assert.Empty(_logs.GetProduct(TestProductsManager.ProductId).Value.Model.ModuleFolders);
         }
 
+        // #2118 part 5a: the kinds a module declares travel in the report (Kinds), are stored with its row, and a bad one is
+        // named in the per-path answer of a 200 while the folder and the other kinds are taken.
+        [Fact]
+        public async Task AReportsDeclaredKinds_AreTakenWithItsRow_AndABadOneIsThePerPathAnswer_OverBothTransports()
+        {
+            await using var host = await SensorApiTestHost.StartAsync(_valuesCache, new CollectorSessionsConfig(), moduleFolders: _logs);
+            using var socket = await OpenSessionAsync(host);
+
+            const string kinds = "[{\"Name\":\"event\",\"Mask\":\"*.log\",\"StartPattern\":\"^\\\\d{4}-\",\"Vrl\":\".kind = \\\"event\\\"\"}," +
+                                 "{\"Name\":\"text\",\"Mask\":\"*.txt\",\"StartPattern\":null,\"Vrl\":null}]";
+
+            var http = await PostAsync(host, "commands", $"[{Report("http-host", "Api", "/var/log/api", kinds: kinds)}]");
+            var ack = await SendAsync(socket, 1, "commands", $"[{Report("session-host", "Api", "/var/log/api", kinds: "[{\"Name\":\"event\",\"Mask\":\"*.log\"}]")}]");
+
+            Assert.Equal(HttpStatusCode.OK, http.Status);
+            var answer = (string)JsonNode.Parse(http.Body)["http-host/Api"];
+            Assert.StartsWith("The log folder is taken; 1 of its 2 declared kinds are refused", answer);
+            Assert.Contains("kinds[1].mask", answer);
+            Assert.Equal(200, (int)ack["status"]);
+            Assert.Null(ack["body"]["session-host/Api"]);
+
+            var rows = _logs.GetProduct(TestProductsManager.ProductId).Value.Model.ModuleFolders;
+            Assert.Equal([new LogDeclaredKind { Name = "event", Mask = "*.log", StartPattern = @"^\d{4}-", Vrl = ".kind = \"event\"" }],
+                rows.Single(r => r.Host == "http-host").DeclaredKinds);
+            Assert.Equal([new LogDeclaredKind { Name = "event", Mask = "*.log" }], rows.Single(r => r.Host == "session-host").DeclaredKinds);
+        }
+
         [Fact]
         public async Task WithoutTheProductLogs_TheReportIsACommandTheServerDoesNotTake()
         {
@@ -141,9 +168,11 @@ namespace HSMServer.Core.Tests.SensorApi
             _valuesCache.AddAccessKey(new AccessKeyModel(EntitiesFactory.BuildAccessKeyEntity(productId: TestProductsManager.TestProduct.Id, permissions: permissions))).Id;
 
         // The managed collector's bytes (WireFormatGoldenLockTests.Log_folder_report_matches_the_native_golden_bytes).
-        private static string Report(string computer, string module, string folder, string path = null) =>
-            $"{{\"Type\":1,\"ComputerName\":{(computer is null ? "null" : $"\"{computer}\"")},\"Module\":\"{module}\",\"Folder\":\"{folder}\",\"Key\":null," +
-            $"\"Path\":\"{path ?? (computer is null ? module : $"{computer}/{module}")}\"}}";
+        // With kinds (#2118 part 5a), the member goes after Folder, as the DTO declares it.
+        private static string Report(string computer, string module, string folder, string path = null, string kinds = null) =>
+            $"{{\"Type\":1,\"ComputerName\":{(computer is null ? "null" : $"\"{computer}\"")},\"Module\":\"{module}\",\"Folder\":\"{folder}\"," +
+            (kinds is null ? "" : $"\"Kinds\":{kinds},") +
+            $"\"Key\":null,\"Path\":\"{path ?? (computer is null ? module : $"{computer}/{module}")}\"}}";
 
         private static string Registration(string path) => $"{{\"Type\":0,\"Path\":\"{path}\",\"SensorType\":1}}";
 

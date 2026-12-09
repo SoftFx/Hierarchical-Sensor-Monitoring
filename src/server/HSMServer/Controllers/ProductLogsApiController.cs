@@ -113,7 +113,7 @@ namespace HSMServer.Controllers
 
         /// <summary>
         /// The product's module table (#2118) with the state of each module: its kinds in the product's type, what the server
-        /// composed for the folder's platform and what each host reports. Administrators only.
+        /// composed for the folder's platform and what each host reports, and the kinds a module declared on its reported row (read-only, not read yet). Administrators only.
         /// </summary>
         [HttpGet("products/{productId:guid}/logs/modules")]
         [ProducesResponseType(typeof(ProductModuleLogsDto), StatusCodes.Status200OK)]

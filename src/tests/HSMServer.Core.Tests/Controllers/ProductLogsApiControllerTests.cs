@@ -723,6 +723,33 @@ namespace HSMServer.Core.Tests.Controllers
                 Assert.Throws<McpException>(() => tools.RemoveReportedProductLogModule(product.Id, "Api")).Message);
         }
 
+        // #2118 part 5a: the read of the module table answers each reported row's declared kinds, over REST and MCP alike;
+        // nothing writes them (a table sent back keeps the reported rows as they are).
+        [Fact]
+        public async Task TheModuleTableRead_AnswersTheDeclaredKindsOfAReportedRow_OverRestAndMcp()
+        {
+            var product = await ProductWithReportedRowsAsync();
+            LogDeclaredKind[] declared = [new() { Name = "event", Mask = "*.log", StartPattern = @"^\d", Vrl = ".x = 1" }, new() { Name = "counters", Mask = "*.csv" }];
+            Assert.Null(_model.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", InitiatorInfo.AsCollector("api-key", false), declared));
+
+            var rest = Assert.IsType<ProductModuleLogsDto>(BodyOf(Controller().GetProductLogModules(product.Id)));
+            var mcp = new ProductLogsMcpTools(Service(), HttpOf(_caller)).GetProductLogModules(product.Id);
+
+            foreach (var read in new[] { rest, mcp })
+            {
+                var hostRow = read.Modules.Single(m => m.Host == "host-a");
+                Assert.Equal([("event", "*.log", @"^\d", ".x = 1"), ("counters", "*.csv", null, null)],
+                    hostRow.DeclaredKinds.Select(k => (k.Name, k.Mask, k.StartPattern, k.Vrl)));
+                Assert.Empty(read.Modules.Single(m => m.Origin == "collector" && m.Host is null).DeclaredKinds);
+            }
+
+            // The table read and sent back (with the reported rows marked collector) leaves the declared kinds as they are.
+            var revision = _model.GetProduct(product.Id).Value.Model.Revision;
+            var table = Assert.IsType<ProductLogsDto>(BodyOf(Controller().GetProductLogs(product.Id))).ModuleFolders;
+            Assert.Equal(200, StatusOf(Controller().SetProductLogModules(product.Id, new SetProductLogModulesRequestDto { Modules = table, ExpectedRevision = revision })));
+            Assert.Equal(declared, _model.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => r.Host == "host-a").DeclaredKinds);
+        }
+
         // The 409 of the type's rules written over a newer revision, the envelope the other whole-list writes answer too.
         private (string Error, bool Meanwhile) StaleRulesError(string type)
         {

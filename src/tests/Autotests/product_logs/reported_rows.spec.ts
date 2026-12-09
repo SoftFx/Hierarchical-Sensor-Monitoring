@@ -28,13 +28,13 @@ test.describe('Product logs page: removing a reported row', () => {
     return response.json();
   }
 
-  // What a collector with this computer name sends at its start.
-  async function report(): Promise<void> {
+  // What a collector with this computer name sends at its start; with kinds, the kinds its module declares (#2118 part 5a).
+  async function report(kinds?: unknown[]): Promise<void> {
     const api = await playwrightRequest.newContext({ baseURL, ignoreHTTPSErrors: true });
     try {
       const response = await api.post('/api/Sensors/commands', {
         headers: { Key: key, ClientName: 'autotest-client' },
-        data: [{ Type: 1, ComputerName: host, Module: 'Api', Folder: folder, Path: `${host}/Api` }],
+        data: [{ Type: 1, ComputerName: host, Module: 'Api', Folder: folder, ...(kinds ? { Kinds: kinds } : {}), Path: `${host}/Api` }],
       });
       expect(response.status(), await response.text()).toBe(200);
       expect(await response.json()).toEqual({});
@@ -149,5 +149,48 @@ test.describe('Product logs page: removing a reported row', () => {
 
     await expect(reportedRow(page)).toHaveCount(1);
     await expect(reportedRow(page)).toContainText(folder);
+  });
+
+  // #2118 part 5a: the kinds a module declares are shown on its reported row, read-only, and marked plainly as not read.
+  test('The kinds the module declares are shown on its row, read-only and marked not read yet', async ({ adminPage: page }) => {
+    await report([
+      { Name: 'event', Mask: '*.log', StartPattern: '^\\d{4}-', Vrl: '.kind = "event"' },
+      { Name: 'counters', Mask: '*.csv' },
+    ]);
+    await openTab(page);
+
+    const row = reportedRow(page);
+    await expect(row).toHaveCount(1);
+
+    const declared = row.locator('[data-pl-declared-kinds]');
+    await expect(declared).toBeVisible();
+    await expect(declared).toContainText('Kinds declared by the application');
+    await expect(declared.locator('.pl-not-yet-mark')).toHaveText('not read yet');
+    await expect(declared).toContainText('Not read yet: the kinds an application declares are read in a later version, so no line comes from them.');
+
+    await expect(declared.locator('[data-pl-declared-kind]')).toHaveCount(2);
+    const event = declared.locator('[data-pl-declared-kind="event"]');
+    await expect(event).toContainText('*.log');
+    await expect(declared.locator('[data-pl-declared-kind="counters"]')).toContainText('*.csv');
+
+    // The parsing is behind an expander: closed at first, it shows the start pattern and the VRL when opened.
+    await expect(event.locator('pre')).toBeHidden();
+    await event.locator('summary').click();
+    await expect(event).toContainText('^\\d{4}-');
+    await expect(event.locator('pre')).toHaveText('.kind = "event"');
+    await expect(declared.locator('[data-pl-declared-kind="counters"] details')).toHaveCount(0);
+
+    // Read-only: nothing on the row edits them, and the table is not dirty.
+    await expect(declared.locator('input, textarea, select')).toHaveCount(0);
+    await expect(page.locator('#plModDirty')).toBeHidden();
+
+    // The read answers them too; a report without kinds leaves the row none.
+    const modules = await (await page.request.get(`/ProductLogs/ProductModules?productId=${productId}`)).json();
+    expect(modules.modules[0].declaredKinds.map((k: { name: string }) => k.name)).toEqual(['event', 'counters']);
+
+    await report();
+    await openTab(page);
+    await expect(reportedRow(page)).toHaveCount(1);
+    await expect(reportedRow(page).locator('[data-pl-declared-kinds]')).toHaveCount(0);
   });
 });

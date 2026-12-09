@@ -184,6 +184,13 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                             Skipped = k.Skipped,
                             Hosts = [.. k.Hosts.Select(h => new ProductModuleKindHostDto { Host = h.Host, State = h.State, Detail = h.Detail })],
                         })],
+                        DeclaredKinds = [.. s.Row.DeclaredKinds.Select(k => new DeclaredLogKindDto
+                        {
+                            Name = k.Name,
+                            Mask = k.Mask,
+                            StartPattern = k.StartPattern,
+                            Vrl = k.Vrl,
+                        })],
                     })],
                 });
             });

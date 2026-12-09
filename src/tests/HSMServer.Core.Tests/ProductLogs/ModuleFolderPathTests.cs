@@ -688,6 +688,40 @@ namespace HSMServer.Core.Tests.ProductLogs
             }
         }
 
+        // #2118 part 5a: the kinds a module declared are stored and shown only. The composer reads the type's kinds alone: a
+        // declared kind of a module the type has kinds for, of a module it has none for, or of the same name as a type's kind
+        // changes no source and no byte of the configuration.
+        [Fact]
+        public void DeclaredKinds_AreNotComposed_TheConfigurationIsByteForByteTheSame()
+        {
+            LogDeclaredKind[] declared =
+            [
+                new() { Name = "counters", Mask = "*.csv", StartPattern = @"^\d", Vrl = ".declared = true" },
+                new() { Name = "info", Mask = "other *.log" },
+            ];
+
+            var plain = ProductWith() with { ModuleFolders = [Reported("Api", "/var/log/api", "host-a"), Reported("Worker", "/var/log/worker", null)] };
+            var withKinds = plain with { ModuleFolders = [.. plain.ModuleFolders.Select(r => r with { DeclaredKinds = declared })] };
+
+            Assert.Equal(ProductLogsService.ModuleSources(plain, TypeWithTree()).Select(s => (s.Source.Id, s.Source.LogKind, string.Join("|", s.Source.Include))),
+                ProductLogsService.ModuleSources(withKinds, TypeWithTree()).Select(s => (s.Source.Id, s.Source.LogKind, string.Join("|", s.Source.Include))));
+            Assert.Equal(["module:Api@host-a/info", "module:Api@host-a/errors"], ProductLogsService.ModuleSources(withKinds, TypeWithTree()).Select(s => s.Source.Id));
+
+            var before = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), plain));
+            var after = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), withKinds));
+
+            Assert.True(after.Outcome == HostCompositionOutcome.Composed, after.Reason);
+            Assert.Equal(before.Configuration.Files.Select(f => (f.Name, f.Version, f.Spec.ToJsonString())),
+                after.Configuration.Files.Select(f => (f.Name, f.Version, f.Spec.ToJsonString())));
+            Assert.DoesNotContain("counters", string.Concat(after.Configuration.Files.Select(f => f.Spec.ToJsonString())));
+            Assert.DoesNotContain(".declared", string.Concat(after.Configuration.Files.Select(f => f.Spec.ToJsonString())));
+
+            // Nor does the state of a row change: a module the type has no kind for stays "no kinds" whatever it declared.
+            var states = ModuleLogStates.Of(withKinds, TypeWithTree(), null);
+            Assert.Equal(ModuleLogStates.Of(plain, TypeWithTree(), null).Select(s => (s.State, s.Detail, s.Kinds.Count)), states.Select(s => (s.State, s.Detail, s.Kinds.Count)));
+            Assert.Equal(ModuleLogState.NoKinds, states.Single(s => s.Row.Module == "Worker").State);
+        }
+
 
         // === The state of a row ===
 
