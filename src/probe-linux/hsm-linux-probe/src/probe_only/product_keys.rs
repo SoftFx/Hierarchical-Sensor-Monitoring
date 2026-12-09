@@ -373,6 +373,8 @@ mod tests {
     }
 
     fn write(path: &Path, text: &str, mode: u32) {
+        // A 0400 file cannot be written again by its non-root owner (CI runs unprivileged): replace it.
+        let _ = std::fs::remove_file(path);
         std::fs::write(path, text).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
