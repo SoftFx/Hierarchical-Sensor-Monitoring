@@ -264,6 +264,25 @@ pub fn redact(text: &str, key: &str) -> String {
     out
 }
 
+/// `text` with every spelling of each of `keys` replaced. Everything the server says (a product's
+/// name, a refusal, a transfer error) reaches a log, a sensor or the status only through this,
+/// with every key the agent holds ([`keys_of`]): an answer for one key may carry another one, or
+/// the agent's own (#2118 part 6c).
+pub fn redact_all(text: &str, keys: &[&str]) -> String {
+    let mut out = text.to_string();
+    for key in keys {
+        let mut previous = std::mem::take(&mut out);
+        out = redact(&previous, key);
+        wipe(&mut previous);
+    }
+    out
+}
+
+/// Every key the agent holds: those of `parsed` and its own.
+pub fn keys_of<'a>(parsed: &'a Parsed, own: Option<&'a str>) -> Vec<&'a str> {
+    parsed.keys.iter().map(Key::expose).chain(own).collect()
+}
+
 /// Control characters become spaces, the ends are trimmed, and at most `max` characters are kept.
 fn clean(text: &str, max: usize) -> String {
     let text: String = text
@@ -280,12 +299,13 @@ fn clean(text: &str, max: usize) -> String {
     }
 }
 
-/// What `answer` says of the key `key` (used only to take it out of what is quoted).
-pub fn check_of(answer: &Answer, key: &str) -> Check {
+/// What `answer` says of a key; `keys`: every key the agent holds ([`keys_of`]), taken out of
+/// what is quoted.
+pub fn check_of(answer: &Answer, keys: &[&str]) -> Check {
     match answer {
         Err(error) => Check::NotChecked(format!(
             "not checked: {}",
-            clean(&redact(error, key), MAX_DETAIL_CHARS)
+            clean(&redact_all(error, keys), MAX_DETAIL_CHARS)
         )),
         Ok((200, body)) => {
             let parsed: Option<(String, bool)> = serde_json::from_slice::<Value>(body)
@@ -297,7 +317,7 @@ pub fn check_of(answer: &Answer, key: &str) -> Check {
                 });
             match parsed {
                 Some((product, can_send_logs)) if !product.trim().is_empty() => Check::Serves {
-                    product: clean(&redact(&product, key), MAX_PRODUCT_CHARS),
+                    product: clean(&redact_all(&product, keys), MAX_PRODUCT_CHARS),
                     can_send_logs,
                 },
                 _ => {
@@ -313,7 +333,7 @@ pub fn check_of(answer: &Answer, key: &str) -> Check {
                 Ok(Value::String(inner)) => inner,
                 _ => text.into_owned(),
             };
-            let why = clean(&redact(&text, key), MAX_DETAIL_CHARS);
+            let why = clean(&redact_all(&text, keys), MAX_DETAIL_CHARS);
             Check::Refused(if why.is_empty() {
                 "the server refuses this key".into()
             } else {
@@ -606,7 +626,7 @@ mod tests {
         assert_eq!(
             check_of(
                 &answer(200, r#"{"product":"Billing","canSendLogs":true}"#),
-                A
+                &[A]
             ),
             Check::Serves {
                 product: "Billing".into(),
@@ -616,7 +636,7 @@ mod tests {
         assert_eq!(
             check_of(
                 &answer(200, r#"{"product":"Billing","canSendLogs":false}"#),
-                A
+                &[A]
             ),
             Check::Serves {
                 product: "Billing".into(),
@@ -625,16 +645,16 @@ mod tests {
         );
         let echoed = format!("\"AccessKey {} is blocked.\"", A.to_uppercase());
         let checks = [
-            check_of(&answer(200, "not json"), A),
-            check_of(&answer(200, r#"{"product":"","canSendLogs":true}"#), A),
-            check_of(&answer(401, "A valid product access key is required"), A),
-            check_of(&answer(403, &echoed), A),
-            check_of(&answer(403, ""), A),
-            check_of(&answer(404, ""), A),
-            check_of(&answer(503, ""), A),
+            check_of(&answer(200, "not json"), &[A]),
+            check_of(&answer(200, r#"{"product":"","canSendLogs":true}"#), &[A]),
+            check_of(&answer(401, "A valid product access key is required"), &[A]),
+            check_of(&answer(403, &echoed), &[A]),
+            check_of(&answer(403, ""), &[A]),
+            check_of(&answer(404, ""), &[A]),
+            check_of(&answer(503, ""), &[A]),
             check_of(
                 &Err(format!("GET /api/agent/key failed: {}", A.replace('-', ""))),
-                A,
+                &[A],
             ),
         ];
         assert_eq!(
@@ -758,7 +778,7 @@ mod tests {
             "f",
             &parsed,
             &[
-                (1, check_of(&Err("timeout".into()), A)),
+                (1, check_of(&Err("timeout".into()), &[A])),
                 (
                     2,
                     Check::Refused("the server does not know this key".into()),
@@ -897,6 +917,41 @@ mod tests {
             MAX_VALUE_CHARS + 1,
             "cut, with the ellipsis"
         );
+    }
+
+    /// Codex's finding on part 6c: an answer for one key that carries another key of the file, or
+    /// the agent's own, quotes none of them.
+    #[test]
+    fn an_answer_for_one_key_quotes_no_key_the_agent_holds() {
+        let parsed = parse(&format!("{A}\n{B}\n"), None);
+        let keys = keys_of(&parsed, Some(OWN));
+        assert_eq!(keys, [A, B, OWN]);
+        let named = format!(
+            r#"{{"product":"Billing {B} {}","canSendLogs":true}}"#,
+            OWN.to_uppercase()
+        );
+        let refused = format!("\"AccessKey {A} is blocked; see {}\"", B.replace('-', ""));
+        let checks = [
+            check_of(&answer(200, &named), &keys),
+            check_of(&answer(403, &refused), &keys),
+            check_of(&Err(format!("failed for {OWN} and {B}")), &keys),
+        ];
+        let text = format!("{checks:?}");
+        assert_no_key(&text);
+        assert_eq!(
+            checks[0],
+            Check::Serves {
+                product: "Billing <key> <key>".into(),
+                can_send_logs: true
+            }
+        );
+        let report = report(
+            "f",
+            &parsed,
+            &[(1, checks[0].clone()), (2, checks[1].clone())],
+        );
+        assert_no_key(&report.value);
+        assert_eq!(redact_all("no key here", &keys), "no key here");
     }
 
     #[test]

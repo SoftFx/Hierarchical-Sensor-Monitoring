@@ -287,7 +287,7 @@ pub fn parse(text: &str) -> Result<Handover, String> {
 #[cfg(unix)]
 pub fn read_from(path: &std::path::Path, owners: &[u32]) -> Result<Option<Handover>, String> {
     use std::os::unix::fs::MetadataExt;
-    let (metadata, text) = match crate::policy::read_regular(path, crate::host_config::MAX_BYTES) {
+    let (metadata, text) = match crate::policy::read_regular(path, MAX_HANDOVER_BYTES as u64) {
         Ok(read) => read,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
@@ -407,10 +407,17 @@ impl Served {
     }
 }
 
+/// What [`render`] writes before the entries and after them.
+const RENDERED_HEAD: &str = "{\"products\":[";
+const RENDERED_TAIL: &str = "]}\n";
+
+/// The bytes [`render`] adds around the entries.
+pub const RENDERED_ENVELOPE_BYTES: usize = RENDERED_HEAD.len() + RENDERED_TAIL.len();
+
 /// The handover's text for `products` (tag, product name, the configuration's JSON text as the
 /// server sent it and the probe checked it).
 pub fn render<'a>(products: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) -> String {
-    let mut text = String::from("{\"products\":[");
+    let mut text = String::from(RENDERED_HEAD);
     for (index, (tag, product, configuration)) in products.into_iter().enumerate() {
         if index > 0 {
             text.push(',');
@@ -423,8 +430,23 @@ pub fn render<'a>(products: impl IntoIterator<Item = (&'a str, &'a str, &'a str)
         text.push_str(configuration.trim());
         text.push('}');
     }
-    text.push_str("]}\n");
+    text.push_str(RENDERED_TAIL);
     text
+}
+
+/// What one entry adds to [`render`]'s text, the comma before it included (one byte more than
+/// the first entry adds): its names as JSON writes them, escapes and all, so a probe that keeps
+/// [`RENDERED_ENVELOPE_BYTES`] plus these within [`MAX_HANDOVER_BYTES`] writes a file the helper
+/// reads (#2118 part 6c).
+pub fn rendered_entry_len(tag: &str, product: &str, configuration: &str) -> usize {
+    let json = |text: &str| Value::String(text.to_string()).to_string().len();
+    ",{\"tag\":".len()
+        + json(tag)
+        + ",\"product\":".len()
+        + json(product)
+        + ",\"configuration\":".len()
+        + configuration.trim().len()
+        + "}".len()
 }
 
 /// The entries of a handover the probe wrote before (tag, product, configuration text), to start
@@ -588,6 +610,27 @@ mod tests {
             assert!(error.contains(what), "{what}: {error}");
         }
         assert_eq!(tag_of(&HostConfiguration::default()), Ok(None));
+    }
+
+    /// The probe's budget counts what the file will hold: escaped names included.
+    #[test]
+    fn the_rendered_length_of_entries_is_what_render_writes() {
+        let a = serde_json::to_string(&tagged("p0000000a", "va", "app")).unwrap();
+        let b = serde_json::to_string(&tagged("p0000000b", "vb", "web")).unwrap();
+        let products = [
+            ("p0000000a", "Bill\"ing\\ \u{1}é", a.as_str()),
+            ("p0000000b", "\"\"\"\"", b.as_str()),
+        ];
+        let entries: usize = products
+            .iter()
+            .map(|(tag, product, text)| rendered_entry_len(tag, product, text))
+            .sum();
+        assert_eq!(
+            RENDERED_ENVELOPE_BYTES + entries,
+            render(products).len() + 1,
+            "the first entry has no comma"
+        );
+        assert_eq!(render([]).len(), RENDERED_ENVELOPE_BYTES);
     }
 
     fn entry(tag: &str, product: &str, configuration: &HostConfiguration) -> String {

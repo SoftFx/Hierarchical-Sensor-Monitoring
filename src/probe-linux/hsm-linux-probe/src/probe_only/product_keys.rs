@@ -32,9 +32,9 @@ use std::time::{Duration, Instant};
 
 use hsm_collector::{Collector, CollectorOptions, SensorOptions, SensorStatus, StringSensor};
 use hsm_linux_probe_logs::product_keys::{
-    self, check_of, complete, parse_bytes, served_lines, with_products, Answer, Parsed, Problem,
-    Report, CHECK_PERIOD_SECS, CREDENTIAL, LINUX_FILE, MAX_ANSWER_BYTES, MAX_BYTES, PATH,
-    RETRY_SECS,
+    self, check_of, complete, keys_of, parse_bytes, served_lines, with_products, Answer, Key,
+    Parsed, Problem, Report, CHECK_PERIOD_SECS, CREDENTIAL, LINUX_FILE, MAX_ANSWER_BYTES,
+    MAX_BYTES, PATH, RETRY_SECS,
 };
 use hsm_linux_probe_logs::status::Status;
 
@@ -138,12 +138,13 @@ impl<C: KeyCheck> Checker<C> {
     /// Read, check every key and report, with the keys of the products served (#2118 part 6c).
     /// `None`: there is no file.
     pub fn check(&self) -> Option<Checked> {
-        let parsed = match self.read()? {
+        let bytes = self.read()?;
+        let own = self
+            .own_key_file
+            .as_deref()
+            .and_then(|path| Secret::read_from_file(path).ok());
+        let parsed = match bytes {
             Ok(mut bytes) => {
-                let own = self
-                    .own_key_file
-                    .as_deref()
-                    .and_then(|path| Secret::read_from_file(path).ok());
                 let parsed = parse_bytes(&bytes, own.as_ref().map(Secret::expose));
                 product_keys::wipe_bytes(&mut bytes);
                 parsed
@@ -153,33 +154,34 @@ impl<C: KeyCheck> Checker<C> {
                 problems: vec![problem],
             },
         };
-        let checks: Vec<_> = parsed
-            .keys
-            .iter()
-            .map(|key| {
-                (
-                    key.line(),
-                    check_of(&self.check.get(key.expose()), key.expose()),
-                )
-            })
-            .collect();
+        // What the server says of one key is quoted without any key the probe holds.
+        let checks: Vec<_> = {
+            let keys = keys_of(&parsed, own.as_ref().map(Secret::expose));
+            parsed
+                .keys
+                .iter()
+                .map(|key| (key.line(), check_of(&self.check.get(key.expose()), &keys)))
+                .collect()
+        };
         let report = product_keys::report(&self.shown, &parsed, &checks);
         let complete = complete(&parsed, &checks);
         let lines = served_lines(&checks);
-        let served = parsed
-            .keys
-            .into_iter()
-            .filter_map(|key| {
-                let product = lines
-                    .iter()
-                    .find(|(line, _)| *line == key.line())
-                    .map(|(_, product)| product.clone())?;
-                Some(ServedKey { key, product })
-            })
-            .collect();
+        let mut served = Vec::new();
+        let mut others = Vec::new();
+        for key in parsed.keys {
+            match lines.iter().find(|(line, _)| *line == key.line()) {
+                Some((_, product)) => served.push(ServedKey {
+                    key,
+                    product: product.clone(),
+                }),
+                None => others.push(key),
+            }
+        }
         Some(Checked {
             report,
             served,
+            others,
+            own,
             complete,
         })
     }
@@ -190,6 +192,10 @@ impl<C: KeyCheck> Checker<C> {
 pub struct Checked {
     pub report: Report,
     pub served: Vec<ServedKey>,
+    /// The other keys of the file and the probe's own: what the server says of a product is
+    /// quoted without them too.
+    pub others: Vec<Key>,
+    pub own: Option<Secret>,
     pub complete: bool,
 }
 
@@ -206,6 +212,9 @@ pub struct ProductKeys<'c, C, F> {
     report: Option<Report>,
     /// The keys of the products served, from the last check, and whether it was final.
     served: Vec<ServedKey>,
+    /// The other keys the probe holds, from the last check: kept out of what is reported.
+    others: Vec<Key>,
+    own: Option<Secret>,
     complete: bool,
     shipper: Shipper<F>,
     /// The helper's status, where it reports what it applied of each product.
@@ -260,6 +269,8 @@ pub fn register<'c>(
         next: None,
         report: None,
         served: Vec::new(),
+        others: Vec::new(),
+        own: None,
         complete: false,
         shipper,
         status_path: status_path.to_path_buf(),
@@ -342,19 +353,31 @@ impl<C: KeyCheck, F: ConfigurationFetch> Source for ProductKeys<'_, C, F> {
                 Some(checked) => {
                     self.report = Some(checked.report);
                     self.served = checked.served;
+                    self.others = checked.others;
+                    self.own = checked.own;
                     self.complete = checked.complete;
                 }
                 // No file: no key, and that is final.
                 None => {
                     self.report = None;
                     self.served = Vec::new();
+                    self.others = Vec::new();
+                    self.own = None;
                     self.complete = true;
                 }
             }
         }
         // The products served (#2118 part 6c): right after a check, then every minute or so.
         if check_due || self.shipper.due(now) {
-            self.shipper.round(&self.served, self.complete, now, logger);
+            let keys: Vec<&str> = self
+                .served
+                .iter()
+                .map(|served| served.key.expose())
+                .chain(self.others.iter().map(Key::expose))
+                .chain(self.own.as_ref().map(Secret::expose))
+                .collect();
+            self.shipper
+                .round(&self.served, &keys, self.complete, now, logger);
         }
         let status = std::fs::read_to_string(&self.status_path)
             .ok()

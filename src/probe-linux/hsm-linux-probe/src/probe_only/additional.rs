@@ -25,7 +25,9 @@
 //!   effect for the product stays, and it is asked again at the next round.
 //!
 //! No key is ever logged or posted: what comes back from the server or the transfer goes through
-//! `product_keys::redact` first. The handover holds the products' write logins, as the own one,
+//! `product_keys::redact_all` first, with every key the probe holds (the file's and its own: an
+//! answer for one key may carry another). The handover is kept within
+//! [`additional::MAX_HANDOVER_BYTES`] as the answers come: one that would pass it is not kept. The handover holds the products' write logins, as the own one,
 //! and is written the same way (`0600`, atomically, no link followed).
 
 use std::collections::BTreeMap;
@@ -34,10 +36,11 @@ use std::time::{Duration, Instant};
 
 use hsm_collector::{Collector, CollectorOptions};
 use hsm_linux_probe_logs::additional::{
-    self, FILE_NAME, MAX_HANDOVER_BYTES, PATH, POLL_JITTER_SECS, POLL_SECS,
+    self, rendered_entry_len, FILE_NAME, MAX_HANDOVER_BYTES, PATH, POLL_JITTER_SECS, POLL_SECS,
+    RENDERED_ENVELOPE_BYTES,
 };
 use hsm_linux_probe_logs::host_config::HostConfiguration;
-use hsm_linux_probe_logs::product_keys::{redact, Answer, Key};
+use hsm_linux_probe_logs::product_keys::{redact_all, Answer, Key};
 use hsm_linux_probe_logs::status::Status;
 
 use super::log_configuration::{self, write_handover_as};
@@ -108,6 +111,31 @@ struct Entry {
     version: String,
     /// The configuration's JSON as the server sent it and the probe checked it.
     text: String,
+    /// What it adds to the handover ([`rendered_entry_len`]).
+    size: usize,
+}
+
+impl Entry {
+    fn new(tag: &str, product: String, version: String, text: String) -> Self {
+        let size = rendered_entry_len(tag, &product, &text);
+        Self {
+            product,
+            version,
+            text,
+            size,
+        }
+    }
+}
+
+/// Whether `entries` without `leaving` and with `adding` bytes more stay within
+/// [`MAX_HANDOVER_BYTES`] once rendered.
+fn fits(entries: &BTreeMap<String, Entry>, leaving: &[&str], adding: usize) -> bool {
+    let kept: usize = entries
+        .iter()
+        .filter(|(tag, _)| !leaving.contains(&tag.as_str()))
+        .map(|(_, entry)| entry.size)
+        .sum();
+    RENDERED_ENVELOPE_BYTES + kept + adding <= MAX_HANDOVER_BYTES
 }
 
 /// What a 404 leaves of a product: no file (the helper removes them), no known sources (its read
@@ -145,14 +173,8 @@ impl<F: ConfigurationFetch> Shipper<F> {
             .into_iter()
             .filter_map(|(tag, product, text)| {
                 let version = HostConfiguration::parse(&text).ok()?.version;
-                Some((
-                    tag,
-                    Entry {
-                        product,
-                        version,
-                        text,
-                    },
-                ))
+                let entry = Entry::new(&tag, product, version, text);
+                Some((tag, entry))
             })
             .collect();
         Self {
@@ -179,10 +201,17 @@ impl<F: ConfigurationFetch> Shipper<F> {
         Duration::from_secs(self.seed % (POLL_JITTER_SECS + 1))
     }
 
-    /// One round: fetch every product of `served`, then hand over what changed. `complete`: the
-    /// last key check said something final of every key of the file, so an entry no served
-    /// product claims goes.
-    pub fn round(&mut self, served: &[ServedKey], complete: bool, now: Instant, logger: &Logger) {
+    /// One round: fetch every product of `served`, then hand over what changed. `keys`: every key
+    /// the probe holds, kept out of whatever is reported. `complete`: the last key check said
+    /// something final of every key of the file, so an entry no served product claims goes.
+    pub fn round(
+        &mut self,
+        served: &[ServedKey],
+        keys: &[&str],
+        complete: bool,
+        now: Instant,
+        logger: &Logger,
+    ) {
         self.next = Some(now + Duration::from_secs(POLL_SECS) + self.jitter());
         let mut entries = self.entries.clone();
         let mut claimed: Vec<String> = Vec::new();
@@ -200,27 +229,48 @@ impl<F: ConfigurationFetch> Shipper<F> {
             let outcome = match answer {
                 Ok((200, body)) => match accept(&body) {
                     Ok(Some((tag, configuration, text))) => {
+                        let version = configuration.version.clone();
+                        drop(configuration);
+                        let unchanged = previous.as_deref() == Some(tag.as_str())
+                            && entries.get(&tag).is_some_and(|e| e.version == version);
+                        let size = rendered_entry_len(&tag, &served.product, &text);
+                        let leaving: Vec<&str> = [Some(tag.as_str()), previous.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .collect();
                         if claimed.contains(&tag) {
+                            claimed.extend(previous);
                             Fetched::Failed(format!(
                                 "its configuration carries the tag {tag} of another product served"
+                            ))
+                        } else if !unchanged && !fits(&entries, &leaving, size) {
+                            // Not kept: what is in effect for it stays, within the limit.
+                            claimed.extend(previous);
+                            Fetched::Failed(format!(
+                                "the configurations of the products served together would be \
+                                 larger than {MAX_HANDOVER_BYTES} bytes; this one is {} bytes",
+                                text.len()
                             ))
                         } else {
                             if let Some(previous) = previous.filter(|p| *p != tag) {
                                 entries.remove(&previous);
                             }
-                            let version = configuration.version.clone();
-                            let unchanged = entries.get(&tag).is_some_and(|e| e.version == version);
-                            if !unchanged {
-                                entries.insert(
-                                    tag.clone(),
-                                    Entry {
-                                        product: served.product.clone(),
-                                        version: version.clone(),
-                                        text,
-                                    },
-                                );
-                            } else if let Some(entry) = entries.get_mut(&tag) {
-                                entry.product.clone_from(&served.product);
+                            if unchanged {
+                                if let Some(entry) = entries.get_mut(&tag) {
+                                    if entry.product != served.product {
+                                        let text = std::mem::take(&mut entry.text);
+                                        *entry = Entry::new(
+                                            &tag,
+                                            served.product.clone(),
+                                            entry.version.clone(),
+                                            text,
+                                        );
+                                    }
+                                }
+                            } else {
+                                let entry =
+                                    Entry::new(&tag, served.product.clone(), version.clone(), text);
+                                entries.insert(tag.clone(), entry);
                             }
                             claimed.push(tag);
                             Fetched::Handed(version)
@@ -229,13 +279,16 @@ impl<F: ConfigurationFetch> Shipper<F> {
                     Ok(None) => self.nothing(&mut entries, &mut claimed, previous, served),
                     Err(reason) => {
                         claimed.extend(previous);
-                        Fetched::Failed(format!("the server's answer is refused: {reason}"))
+                        Fetched::Failed(format!(
+                            "the server's answer is refused: {}",
+                            redact_all(&reason, keys)
+                        ))
                     }
                 },
                 Ok((404, _)) => self.nothing(&mut entries, &mut claimed, previous, served),
                 Ok((status @ (401 | 403), body)) => {
                     dropped.extend(previous);
-                    let why = reason_of(&body, served.key.expose());
+                    let why = reason_of(&body, keys);
                     Fetched::Refused(if why.is_empty() {
                         format!("the server refuses the key ({status})")
                     } else {
@@ -244,7 +297,7 @@ impl<F: ConfigurationFetch> Shipper<F> {
                 }
                 Ok((status, body)) => {
                     claimed.extend(previous);
-                    let why = reason_of(&body, served.key.expose());
+                    let why = reason_of(&body, keys);
                     Fetched::Failed(if why.is_empty() {
                         format!("the server answered {status}")
                     } else {
@@ -253,7 +306,7 @@ impl<F: ConfigurationFetch> Shipper<F> {
                 }
                 Err(error) => {
                     claimed.extend(previous);
-                    Fetched::Failed(redact(&error, served.key.expose()))
+                    Fetched::Failed(redact_all(&error, keys))
                 }
             };
             fetched.insert(served.product.clone(), outcome);
@@ -261,7 +314,6 @@ impl<F: ConfigurationFetch> Shipper<F> {
         // An entry no product claims: its key is gone from the file, refused, or may not send
         // logs. It goes only when the check said so of every key.
         entries.retain(|tag, _| !dropped.contains(tag) && (claimed.contains(tag) || !complete));
-        self.fit(&mut entries, &mut fetched);
         self.fetched = fetched;
         if entries != self.entries || self.problem.is_some() {
             match self.write(&entries) {
@@ -310,50 +362,17 @@ impl<F: ConfigurationFetch> Shipper<F> {
         served: &ServedKey,
     ) -> Fetched {
         if let Some(tag) = previous {
-            let text = nothing_to_send();
-            let entry = Entry {
-                product: served.product.clone(),
-                version: hsm_linux_probe_logs::sensors::NOTHING.to_string(),
-                text,
-            };
+            // Smaller than any configuration that names something: it always fits.
+            let entry = Entry::new(
+                &tag,
+                served.product.clone(),
+                hsm_linux_probe_logs::sensors::NOTHING.to_string(),
+                nothing_to_send(),
+            );
             entries.insert(tag.clone(), entry);
             claimed.push(tag);
         }
         Fetched::NothingToSend
-    }
-
-    /// Keep the handover within [`MAX_HANDOVER_BYTES`]: a product whose new configuration would
-    /// pass it keeps what it had (or is left out), with why.
-    fn fit(&self, entries: &mut BTreeMap<String, Entry>, fetched: &mut BTreeMap<String, Fetched>) {
-        let size = |entries: &BTreeMap<String, Entry>| -> usize {
-            entries
-                .values()
-                .map(|e| e.text.len() + e.product.len() + 64)
-                .sum()
-        };
-        let changed: Vec<String> = entries
-            .iter()
-            .filter(|(tag, entry)| self.entries.get(*tag) != Some(*entry))
-            .map(|(tag, _)| tag.clone())
-            .collect();
-        for tag in changed.into_iter().rev() {
-            if size(entries) <= MAX_HANDOVER_BYTES {
-                break;
-            }
-            let Some(entry) = entries.remove(&tag) else {
-                continue;
-            };
-            if let Some(old) = self.entries.get(&tag) {
-                entries.insert(tag.clone(), old.clone());
-            }
-            fetched.insert(
-                entry.product.clone(),
-                Fetched::Failed(format!(
-                    "the configurations of the products served together would be larger than \
-                     {MAX_HANDOVER_BYTES} bytes"
-                )),
-            );
-        }
     }
 
     /// Write the handover, or remove it when no product is left.
@@ -429,14 +448,14 @@ fn accept(body: &[u8]) -> Result<Option<(String, HostConfiguration, String)>, St
     )
 }
 
-/// A refusal's text, without the key, one short line.
-fn reason_of(body: &[u8], key: &str) -> String {
+/// A refusal's text, without any key the probe holds, one short line.
+fn reason_of(body: &[u8], keys: &[&str]) -> String {
     let text = String::from_utf8_lossy(body);
     let text = match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(serde_json::Value::String(inner)) => inner,
         _ => text.into_owned(),
     };
-    let text: String = redact(&text, key)
+    let text: String = redact_all(&text, keys)
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
@@ -459,6 +478,9 @@ mod tests {
 
     const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
     const B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+    const OWN: &str = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+    /// Every key the probe holds in these tests.
+    const KEYS: [&str; 3] = [A, B, OWN];
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -554,7 +576,8 @@ mod tests {
 
         fn round(&mut self, secs: u64, served: &[ServedKey], complete: bool) {
             let now = self.start + Duration::from_secs(secs);
-            self.shipper.round(served, complete, now, &self.logger);
+            self.shipper
+                .round(served, &KEYS, complete, now, &self.logger);
         }
 
         fn handover(&self) -> Option<additional::Handover> {
@@ -762,6 +785,164 @@ mod tests {
         assert!(states[1].1.contains("would be larger than"), "{states:?}");
     }
 
+    /// An answer made `bytes` long once rendered for `product` (padding before `files`).
+    fn sized(tag: &str, version: &str, product: &str, bytes: usize) -> Answer {
+        let text = tagged(tag, version);
+        let base = rendered_entry_len(tag, product, &text);
+        let pad = " ".repeat(bytes - base);
+        Ok((
+            200,
+            text.replacen("\"files\"", &format!("{pad}\"files\""), 1)
+                .into_bytes(),
+        ))
+    }
+
+    /// Codex's finding on part 6c: the limit is kept as the answers come, so an answer that would
+    /// pass it is not kept (what is in effect for its product stays), and a later one that fits
+    /// still is; the file written is within the limit.
+    #[test]
+    fn the_limit_stops_keeping_answers_as_they_come() {
+        let mut world = World::new();
+        let third = MAX_HANDOVER_BYTES / 3;
+        world
+            .fetch
+            .answer(A, sized("p0000000a", "va1", "Billing", 2 * third));
+        world
+            .fetch
+            .answer(B, sized("p0000000b", "vb1", "Gateway", 2 * third));
+        let c = "2c1d7e4a-9b3f-4e8d-a1c2-5f6e7d8c9b0a";
+        world
+            .fetch
+            .answer(c, sized("p0000000c", "vc1", "Shop", third / 2));
+        let served = served(&[(A, "Billing"), (B, "Gateway"), (c, "Shop")]);
+        world.round(0, &served, true);
+        assert_eq!(
+            world.versions(),
+            [
+                entry("p0000000a", "Billing", "va1"),
+                entry("p0000000c", "Shop", "vc1")
+            ]
+        );
+        assert!(
+            world
+                .shipper
+                .entries
+                .values()
+                .map(|e| e.size)
+                .sum::<usize>()
+                <= MAX_HANDOVER_BYTES
+        );
+        let file = world.dir.join("product-logs").join(FILE_NAME);
+        assert!(std::fs::metadata(&file).unwrap().len() as usize <= MAX_HANDOVER_BYTES);
+        let states = world.shipper.states(&served, None);
+        assert!(
+            states[1].1.starts_with("not fetched: the configurations of the products served together would be larger than"),
+            "{states:?}"
+        );
+        assert!(states[1].2);
+
+        // Billing grows past what is left: its version in effect stays, and so does Shop.
+        world.fetch.answer(
+            A,
+            sized("p0000000a", "va2", "Billing", 2 * third + third / 2 + 1024),
+        );
+        world.round(100, &served, true);
+        assert_eq!(
+            world.versions(),
+            [
+                entry("p0000000a", "Billing", "va1"),
+                entry("p0000000c", "Shop", "vc1")
+            ]
+        );
+    }
+
+    /// A product name JSON escapes (every `"` is two bytes in the file) counts as written: an
+    /// answer that fits only by its unescaped length is not kept.
+    #[test]
+    fn an_escaped_product_name_counts_as_the_file_holds_it() {
+        let mut world = World::new();
+        let name = "\"".repeat(4096);
+        let text = tagged("p0000000a", "va1");
+        // Within the limit by the name's own length, past it by its escaped one.
+        let unescaped =
+            RENDERED_ENVELOPE_BYTES + rendered_entry_len("p0000000a", "", &text) + name.len();
+        let pad = " ".repeat(MAX_HANDOVER_BYTES - unescaped);
+        world.fetch.answer(
+            A,
+            Ok((
+                200,
+                text.replacen("\"files\"", &format!("{pad}\"files\""), 1)
+                    .into_bytes(),
+            )),
+        );
+        let quoted = served(&[(A, name.as_str())]);
+        world.round(0, &quoted, true);
+        assert!(world.versions().is_empty());
+        let states = world.shipper.states(&quoted, None);
+        assert!(states[0].1.contains("would be larger than"), "{states:?}");
+
+        // The same answer with a plain name of that length fits.
+        let mut world = World::new();
+        let plain = "b".repeat(4096);
+        world.fetch.answer(
+            A,
+            Ok((
+                200,
+                tagged("p0000000a", "va1")
+                    .replacen("\"files\"", &format!("{pad}\"files\""), 1)
+                    .into_bytes(),
+            )),
+        );
+        world.round(0, &served(&[(A, plain.as_str())]), true);
+        assert_eq!(world.versions().len(), 1);
+        let file = world.dir.join("product-logs").join(FILE_NAME);
+        assert!(std::fs::metadata(&file).unwrap().len() as usize <= MAX_HANDOVER_BYTES);
+    }
+
+    /// Codex's finding on part 6c: the server's answer for one key, or the transfer's error, may
+    /// carry another key of the file or the probe's own: none of them is reported.
+    #[test]
+    fn what_the_server_says_quotes_no_key_the_probe_holds() {
+        let mut world = World::new();
+        world.fetch.answer(
+            A,
+            Ok((
+                403,
+                format!(
+                    "\"AccessKey {A} is blocked; {B} and {}\"",
+                    OWN.to_uppercase()
+                )
+                .into_bytes(),
+            )),
+        );
+        world.fetch.answer(
+            B,
+            Ok((
+                503,
+                format!("refused for {}", A.replace('-', "")).into_bytes(),
+            )),
+        );
+        let served = served(&[(A, "Billing"), (B, "Gateway")]);
+        world.round(0, &served, true);
+        let mut world_errors = World::new();
+        world_errors
+            .fetch
+            .answer(A, Err(format!("GET failed: {B} {OWN}")));
+        world_errors
+            .fetch
+            .answer(B, Ok((200, format!("not json {OWN}").into_bytes())));
+        world_errors.round(0, &served, true);
+        let states = format!(
+            "{:?} {:?}",
+            world.shipper.states(&served, None),
+            world_errors.shipper.states(&served, None)
+        );
+        for key in KEYS {
+            assert!(!states.to_ascii_lowercase().contains(&key[..8]), "{states}");
+        }
+        assert!(states.contains("<key>"), "{states}");
+    }
+
     #[test]
     fn the_state_names_what_the_helper_applied() {
         let mut world = World::new();
@@ -807,7 +988,6 @@ mod tests {
     #[test]
     fn two_keys_fetch_two_configurations_from_the_server_and_both_are_handed_over() {
         use std::io::{Read as _, Write as _};
-        const OWN: &str = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -858,7 +1038,7 @@ mod tests {
         let mut shipper = Shipper::new(dir.join("product-logs"), fetch, 7);
         let logger = Logger::new(Level::Error, None);
         let served = served(&[(A, "Billing"), (B, "Gateway")]);
-        shipper.round(&served, true, Instant::now(), &logger);
+        shipper.round(&served, &KEYS, true, Instant::now(), &logger);
         let heads = server.join().unwrap();
         for head in &heads {
             assert!(head.starts_with(&format!("GET {PATH} ")), "{head}");
