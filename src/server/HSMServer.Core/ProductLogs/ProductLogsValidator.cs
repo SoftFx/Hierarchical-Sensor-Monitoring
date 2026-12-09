@@ -1010,6 +1010,47 @@ namespace HSMServer.Core.ProductLogs
             }
         }
 
+        // === Declared kinds switched off on a type (#2118, part 5e) ===
+
+        // The pairs a type keeps: as many as the kinds of its tree. A pair for a kind no product declares now is kept.
+        public const int MaxSwitchedOffKinds = MaxKinds;
+
+        /// <summary>
+        /// The declared kinds switched off on a type (#2118, part 5e): at most <see cref="MaxSwitchedOffKinds"/> pairs, each a
+        /// module and a kind named as a module and a kind of the tree are, none listed twice. Keys
+        /// <c>switchedOffKinds[i].module</c> and <c>switchedOffKinds[i].kind</c>.
+        /// </summary>
+        public static void CheckSwitchedOffKinds(IReadOnlyList<LogSwitchedOffKind> kinds, Errors errors)
+        {
+            kinds ??= [];
+
+            if (kinds.Count > MaxSwitchedOffKinds)
+            {
+                errors.Add("switchedOffKinds", $"At most {MaxSwitchedOffKinds} switched-off kinds.");
+                return;
+            }
+
+            var pairs = new HashSet<(string, string)>();
+
+            for (var i = 0; i < kinds.Count; i++)
+            {
+                var key = $"switchedOffKinds[{i}]";
+                var kind = kinds[i];
+
+                if (kind is null)
+                {
+                    errors.Add(key, "A switched-off kind must not be null.");
+                    continue;
+                }
+
+                CheckModuleName(kind.Module, $"{key}.module", errors, required: true);
+                CheckModuleName(kind.Kind, $"{key}.kind", errors, required: true);
+
+                if (kind.Module is not null && kind.Kind is not null && !pairs.Add((kind.Module, kind.Kind)))
+                    errors.Add(key, $"The kind '{kind.Kind}' of the module '{kind.Module}' is listed twice.");
+            }
+        }
+
         // === Declared kinds (#2118, part 5a) ===
 
         // The kinds a module declares with one report are at most MaxKindsPerModule, the kinds of a module of a type's tree.

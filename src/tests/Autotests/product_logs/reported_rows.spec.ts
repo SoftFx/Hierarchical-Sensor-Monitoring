@@ -197,8 +197,8 @@ test.describe('Product logs page: removing a reported row', () => {
     expect(modules.modules[0].kinds.map((k: { kind: string; origin: string }) => [k.kind, k.origin])).toEqual([['event', 'type'], ['counters', 'application']]);
 
     // On the type's tab, the declared kinds show with the origin "application", grouped under their module: "counters"
-    // read-only with its Override (working since part 5d) and the disabled Switch off, "event" overridden by the kind set
-    // here, its Override disabled.
+    // read-only with its Override (working since part 5d) and Switch off (working since part 5e), "event" overridden by the
+    // kind set here, its Override and Switch off disabled, each saying why.
     await page.goto('/ProductLogs?tab=kinds');
     await page.locator('#plKindTypeSelect').selectOption(typeName);
     await expect(page.locator('#plKindTree')).toBeVisible();
@@ -209,11 +209,14 @@ test.describe('Product logs page: removing a reported row', () => {
     await expect(counters).toContainText(`declared by ${productName} (${host})`);
     await expect(counters.locator('button[data-pl-override]')).toBeEnabled();
     await expect(counters.locator('button.pl-not-yet', { hasText: 'Override' })).toHaveCount(0);
-    await expect(counters.locator('button.pl-not-yet', { hasText: 'Switch off' })).toBeDisabled();
+    await expect(counters.locator('button[data-pl-switch-off]')).toBeEnabled();
+    await expect(counters.locator('button.pl-not-yet', { hasText: 'Switch off' })).toHaveCount(0);
     const eventHere = api.locator('[data-pl-application-kind="event"]');
     await expect(eventHere.locator('.pl-declared-overridden')).toHaveText('overridden: set here wins');
     await expect(eventHere.locator('button[data-pl-override]')).toBeDisabled();
     await expect(eventHere.locator('button[data-pl-override]')).toHaveAttribute('title', /has a kind of this name in the module already/);
+    await expect(eventHere.locator('button[data-pl-switch-off]')).toBeDisabled();
+    await expect(eventHere.locator('button[data-pl-switch-off]')).toHaveAttribute('title', /switching the declared one off changes nothing/);
     await expect(page.locator('#plKindDirty')).toBeHidden();
 
     // With the product chosen in "State of", the same kinds, with their hosts' state.
@@ -294,5 +297,93 @@ test.describe('Product logs page: removing a reported row', () => {
     await openTab(page);
     const apiRow = page.locator('#plModRows tr[data-pl-reported]').filter({ hasText: folder }).filter({ hasNotText: `${folder}-billing` });
     await expect(apiRow.locator('[data-pl-declared-kind="counters"] .pl-declared-overridden')).toHaveText("overridden by the type's kind");
+  });
+
+  // #2118 part 5e: Switch off on a declared kind puts it on the type's draft list of switched-off kinds; Save writes it with
+  // the tree, and the kind is then read on no product of the type: the product's tab says "switched off on the type". The
+  // type tab shows it greyed with Switch on, which reads it again after Save. A pair no product declares now is listed apart.
+  test('Switch off a declared kind, Save, see it switched off on the product, then Switch on', async ({ adminPage: page }) => {
+    await report([{ Name: 'event', Mask: '*.log' }, { Name: 'metrics', Mask: 'metrics*.csv' }]);
+
+    await page.goto('/ProductLogs?tab=kinds');
+    await page.locator('#plKindTypeSelect').selectOption(typeName);
+    await expect(page.locator('#plKindTree')).toBeVisible();
+
+    const moduleHere = (name: string) => page.locator(`#plKindModules > li:has(> span.fw-medium:text-is("${name}"))`);
+    const metrics = () => moduleHere('Api').locator('[data-pl-application-kind="metrics"]');
+    await expect(metrics().locator('button[data-pl-switch-off]')).toBeEnabled();
+    // "event" has a kind set here: Switch off would change nothing, so it is disabled and says why.
+    await expect(moduleHere('Api').locator('[data-pl-application-kind="event"] button[data-pl-switch-off]')).toBeDisabled();
+
+    // Switch off changes the draft only: nothing is sent until Save.
+    const sent: string[] = [];
+    const listener = (request: { url(): string }) => { if (request.url().includes('/ProductLogs/SetProductTypeModules')) sent.push(request.url()); };
+    page.on('request', listener);
+    await metrics().locator('button[data-pl-switch-off]').click();
+    await expect(page.locator('#plKindDirty')).toBeVisible();
+    await expect(metrics()).toHaveClass(/pl-switched-off/);
+    await expect(metrics().locator('.pl-declared-switched-off')).toHaveText('switched off');
+    await expect(metrics().locator('button[data-pl-override]')).toHaveCount(0);
+    await expect(metrics().locator('button[data-pl-switch-on]')).toBeEnabled();
+    await page.waitForTimeout(300);
+    page.off('request', listener);
+    expect(sent).toEqual([]);
+
+    const saved = page.waitForRequest(r => r.url().includes('/ProductLogs/SetProductTypeModules'));
+    const answered = page.waitForResponse(r => r.url().includes('/ProductLogs/SetProductTypeModules'));
+    await page.locator('#plKindSave').click();
+    expect((await saved).postDataJSON().switchedOffKinds).toEqual([{ module: 'Api', kind: 'metrics' }]);
+    expect((await answered).status()).toBe(200);
+    await expect(page.locator('#plKindDirty')).toBeHidden();
+    // Read again after Save: still shown, switched off, with Switch on.
+    await expect(metrics().locator('.pl-declared-switched-off')).toHaveText('switched off');
+    await expect(metrics().locator('button[data-pl-switch-on]')).toBeEnabled();
+
+    // On the product's tab: the declared kind is switched off on the type and not read.
+    await openTab(page);
+    const apiRow = page.locator('#plModRows tr[data-pl-reported]').filter({ hasText: folder }).filter({ hasNotText: `${folder}-billing` });
+    await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .pl-declared-switched-off')).toHaveText('switched off on the type');
+    await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .badge:not(.pl-declared-switched-off)')).toHaveCount(0);
+    let modules = await (await page.request.get(`/ProductLogs/ProductModules?productId=${productId}`)).json();
+    let api = modules.modules.find((m: { module: string }) => m.module === 'Api');
+    expect(api.declaredKinds.map((k: { name: string; switchedOffByType: boolean }) => [k.name, k.switchedOffByType])).toEqual([['event', false], ['metrics', true]]);
+    expect(api.kinds.map((k: { kind: string }) => k.kind)).not.toContain('metrics');
+
+    // A pair for a kind no product declares now is kept and listed apart, with its own Switch on.
+    const type = await (await page.request.get(`/ProductLogs/ProductType?name=${encodeURIComponent(typeName)}`)).json();
+    await write(page, 'SetProductTypeModules', `name=${encodeURIComponent(typeName)}`, {
+      modules: type.modules,
+      parsings: type.parsings,
+      switchedOffKinds: [...type.switchedOffKinds, { module: 'Api', kind: 'gone' }],
+      expectedRevision: type.revision,
+    });
+
+    await page.goto('/ProductLogs?tab=kinds');
+    await page.locator('#plKindTypeSelect').selectOption(typeName);
+    await expect(page.locator('#plKindTree')).toBeVisible();
+    const others = page.locator('#plKindModules [data-pl-switched-off-others]');
+    await expect(others.locator('[data-pl-switched-off-kind]')).toHaveCount(1);
+    await expect(others.locator('[data-pl-switched-off-kind="Api/gone"]')).toContainText('switched off');
+
+    // Switch on both, Save: the kind is read again.
+    await metrics().locator('button[data-pl-switch-on]').click();
+    await others.locator('[data-pl-switched-off-kind="Api/gone"] button[data-pl-switch-on]').click();
+    await expect(metrics()).not.toHaveClass(/pl-switched-off/);
+    await expect(metrics().locator('button[data-pl-switch-off]')).toBeEnabled();
+    await expect(page.locator('#plKindModules [data-pl-switched-off-others]')).toHaveCount(0);
+
+    const switchedOn = page.waitForRequest(r => r.url().includes('/ProductLogs/SetProductTypeModules'));
+    await page.locator('#plKindSave').click();
+    expect((await switchedOn).postDataJSON().switchedOffKinds).toEqual([]);
+    await expect(page.locator('#plKindDirty')).toBeHidden();
+
+    modules = await (await page.request.get(`/ProductLogs/ProductModules?productId=${productId}`)).json();
+    api = modules.modules.find((m: { module: string }) => m.module === 'Api');
+    expect(api.declaredKinds.map((k: { name: string; switchedOffByType: boolean }) => [k.name, k.switchedOffByType])).toEqual([['event', false], ['metrics', false]]);
+    expect(api.kinds.find((k: { kind: string }) => k.kind === 'metrics').origin).toBe('application');
+
+    await openTab(page);
+    await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .pl-declared-switched-off')).toHaveCount(0);
+    await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .badge')).toHaveCount(1);
   });
 });

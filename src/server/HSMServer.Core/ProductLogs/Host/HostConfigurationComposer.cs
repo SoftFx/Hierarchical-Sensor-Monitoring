@@ -13,11 +13,12 @@ namespace HSMServer.Core.ProductLogs.Host
 {
     /// <summary>
     /// Everything one product's host configuration is composed from, read under the log model's lock.
-    /// <see cref="SwitchedOffTypeSourceIds"/> are the sources of the product type the product switched off: not in
-    /// <see cref="Sources"/>, still the product's, so the agents keep their read positions (#2102).
+    /// <see cref="SwitchedOffSourceIds"/> are the sources switched off: those of the product type the product switched off
+    /// (#2102) and those of the declared kinds the product type switched off (#2118 part 5e). Not in <see cref="Sources"/>,
+    /// still the product's, so the agents keep their read positions.
     /// </summary>
     public sealed record HostLogInput(Guid ProductId, string ProductName, string ProductType, LogTenant Tenant,
-        IReadOnlyList<EffectiveLogSource> Sources, LogRuleSet Rules, IReadOnlyList<string> SwitchedOffTypeSourceIds = null);
+        IReadOnlyList<EffectiveLogSource> Sources, LogRuleSet Rules, IReadOnlyList<string> SwitchedOffSourceIds = null);
 
 
     /// <summary>
@@ -205,7 +206,7 @@ namespace HSMServer.Core.ProductLogs.Host
             foreach (var effective in input.Sources.Where(e => !e.Source.Enabled))
                 known.Add($"src-{KeyOf(effective.Source.Id, keys)}");
 
-            foreach (var id in input.SwitchedOffTypeSourceIds ?? [])
+            foreach (var id in input.SwitchedOffSourceIds ?? [])
                 known.Add($"src-{KeyOf(id, keys)}");
 
             JsonObject pipeline;

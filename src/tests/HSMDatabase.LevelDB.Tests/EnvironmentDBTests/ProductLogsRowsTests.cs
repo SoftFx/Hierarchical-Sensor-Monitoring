@@ -108,6 +108,8 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
                 Name = "billing",
                 Modules = [new LogTypeModuleEntity { Name = "Api", Kinds = [new LogTypeKindEntity { Name = "info", Mask = "* Info.log", Parsing = "p" }] }],
                 Parsings = [new LogParsingEntity { Name = "p", StartPattern = @"^\d", Vrl = ".a = 1" }],
+                // The declared kinds switched off on the type (#2118, part 5e).
+                SwitchedOffKinds = [new LogSwitchedOffKindEntity { Module = "Api", Kind = "counters" }],
             });
 
             var folders = Assert.Single(_worker.ReadAllProductLogs().Rows).ModuleFolders;
@@ -122,12 +124,14 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
             var type = Assert.Single(_worker.ReadAllLogProductTypes().Rows);
             Assert.Equal(("info", "* Info.log", "p"), (type.Modules[0].Kinds[0].Name, type.Modules[0].Kinds[0].Mask, type.Modules[0].Kinds[0].Parsing));
             Assert.Equal((@"^\d", ".a = 1"), (type.Parsings[0].StartPattern, type.Parsings[0].Vrl));
+            Assert.Equal(("Api", "counters"), (type.SwitchedOffKinds.Single().Module, type.SwitchedOffKinds.Single().Kind));
 
             // A row an older server wrote has none.
             _adapter.Put(Encoding.UTF8.GetBytes("LogProductType_older"), Encoding.UTF8.GetBytes("""{"Name":"older"}"""));
             var older = _worker.ReadAllLogProductTypes().Rows.Single(t => t.Name == "older");
             Assert.Null(older.Modules);
             Assert.Null(older.Parsings);
+            Assert.Null(older.SwitchedOffKinds);
         }
 
         [Fact]

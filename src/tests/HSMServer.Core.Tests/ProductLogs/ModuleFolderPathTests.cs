@@ -987,6 +987,83 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.False(ProductLogsService.IsDeclaredKindOverridden(null, "Api", "info"));
         }
 
+        // === Declared kinds switched off on the type (part 5e) ===
+
+        internal static LogProductType SwitchingOff(LogProductType type, params (string Module, string Kind)[] kinds) =>
+            type with { SwitchedOffKinds = [.. kinds.Select(k => new LogSwitchedOffKind { Module = k.Module, Kind = k.Kind })] };
+
+        // A declared kind the type switched off is composed for no product of the type, on a host's row and on a row for
+        // every host alike; the module's other declared kinds and the type's kinds are read as before. A pair for a kind no
+        // row declares changes nothing.
+        [Fact]
+        public void ADeclaredKindSwitchedOffOnTheType_IsNotComposed_PerHostAndForEveryHost()
+        {
+            var type = TypeWithTree();
+            var product = ProductWith() with
+            {
+                ModuleFolders = [Declaring(Reported("Api", "/var/log/api", "Host-A"), CountersKind, EventKind), Declaring(Reported("Worker", "/srv/worker", null), CountersKind, EventKind)],
+            };
+            var off = SwitchingOff(type, ("Api", "counters"), ("Worker", "counters"), ("Billing", "audit"));
+
+            Assert.Equal(["module:Api@host-a/info", "module:Api@host-a/errors", "module:Api@host-a/event", "module:Worker/event"],
+                ProductLogsService.ModuleSources(product, off).Select(s => s.Source.Id));
+            Assert.True(ProductLogsService.IsDeclaredKindSwitchedOff(off, "Api", "counters"));
+            Assert.False(ProductLogsService.IsDeclaredKindSwitchedOff(off, "Api", "event"));
+            Assert.False(ProductLogsService.IsDeclaredKindSwitchedOff(type, "Api", "counters"));
+            Assert.False(ProductLogsService.IsDeclaredKindSwitchedOff(null, "Api", "counters"));
+
+            // Names are compared ordinally: another case is another kind.
+            Assert.Contains("module:Api@host-a/counters", ProductLogsService.ModuleSources(product, SwitchingOff(type, ("Api", "Counters"))).Select(s => s.Source.Id));
+
+            var composition = HostConfigurationComposerTests.Compose(InputWith(off, product));
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            var all = string.Concat(composition.Configuration.Files.Select(f => f.Spec.ToJsonString()));
+            Assert.DoesNotContain("counters-*.csv", all);
+            Assert.DoesNotContain(DeclaredVrl, all);
+
+            // Switched on again: the same sources and files as before it was switched off.
+            var before = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            var after = HostConfigurationComposerTests.Compose(InputWith(SwitchingOff(type), product));
+            Assert.Equal(before.Configuration.Files.Select(f => (f.Name, f.Version)), after.Configuration.Files.Select(f => (f.Name, f.Version)));
+        }
+
+        // Switching off never affects a kind of the type's own tree: where the tree has a kind of the module and name, it
+        // wins over the declared one anyway, and the pair changes nothing.
+        [Fact]
+        public void SwitchingOff_NeverAffectsAKindOfTheTypesTree()
+        {
+            var type = SwitchingOff(TypeWithTree(), ("Api", "info"), ("Api", "errors"));
+            var declaredInfo = new LogDeclaredKind { Name = "info", Mask = "declared *.log" };
+            var reported = ProductWith() with { ModuleFolders = [Declaring(Reported("Api", "/var/log/api", "host-a"), declaredInfo)] };
+            var administrators = ProductWith(("Api", "/opt/api"));
+
+            Assert.Equal(["module:Api@host-a/info", "module:Api@host-a/errors"], ProductLogsService.ModuleSources(reported, type).Select(s => s.Source.Id));
+            Assert.Equal("* Info.log", ProductLogsService.ModuleSources(reported, type).First().Source.Include.Single());
+            Assert.Equal(["module:Api/info", "module:Api/errors"], ProductLogsService.ModuleSources(administrators, type).Select(s => s.Source.Id));
+            Assert.False(ProductLogsService.IsDeclaredKindSwitchedOff(type, "Api", "info"));
+            Assert.True(ProductLogsService.IsDeclaredKindOverridden(type, "Api", "info"));
+        }
+
+        // The state: a switched-off declared kind is not among the row's kinds (its state is said by the declared kind's
+        // mark, "switched off on the type"); a row whose kinds are all switched off is not read, and says so.
+        [Fact]
+        public void TheStateOfARow_LeavesOutItsSwitchedOffKinds_AndARowWithAllSwitchedOffSaysSo()
+        {
+            var type = SwitchingOff(TypeWithTree() with { Modules = [] }, ("Api", "counters"), ("Worker", "event"));
+            var product = ProductWith() with
+            {
+                ModuleFolders = [Declaring(Reported("Api", "/var/log/api", "host-a"), CountersKind, EventKind), Declaring(Reported("Worker", "/var/log/worker", null), EventKind)],
+            };
+            var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
+
+            var states = ModuleLogStates.Of(product, type, States(composition));
+
+            Assert.Equal(["event"], states[0].Kinds.Select(k => k.Kind));
+            Assert.Equal(ModuleLogState.Waiting, states[0].State);
+            Assert.Equal(ModuleLogState.NoKinds, states[1].State);
+            Assert.Equal("The product type names no kind of this module and switched off the kinds the module declared: it is not read.", states[1].Detail);
+        }
+
 
         // === The state of a row ===
 

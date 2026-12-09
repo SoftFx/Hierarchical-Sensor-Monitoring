@@ -3,16 +3,19 @@
 //   its logs to, entered by an administrator (one folder on every host) or reported by the module through its collector
 //   (#2118 part 4: per host, shown read-only and never sent by Save; an administrator's row of a module wins on every host;
 //   part 5a: with the kinds its application declared, shown read-only; part 5c: read, each with its state, or marked
-//   overridden where the type has a kind of the same name in the module);
+//   overridden where the type has a kind of the same name in the module; part 5e: or marked switched off on the type);
 // - "Logs of a type": the type's tree module -> kind, and the kind editor (name, file mask, parsing with its start pattern
 //   and VRL). A parsing is shared by the kinds that choose it; "New parsing" gives the kind its own copy. The kinds the
 //   applications of the type's products declare are shown read-only with the origin "application" (part 5c); a kind set
-//   here of the same module and name wins over them. Override (part 5d) copies a declared kind into the draft as such a kind.
-// Each Save writes the whole table or tree with the revision it was read at; a concurrent change is refused (409).
+//   here of the same module and name wins over them. Override (part 5d) copies a declared kind into the draft as such a kind;
+//   Switch off (part 5e) puts it on the draft's list of switched-off kinds, read on no product of the type, and Switch on
+//   takes it off again.
+// Each Save writes the whole table or tree (with the type's switched-off kinds) with the revision it was read at; a
+// concurrent change is refused (409).
 // Both tabs also draw the rest of the first version as placeholders (placeholders.ts): disabled, marked, doing nothing.
 // A row a module reported is not part of the draft: its Remove asks, then removes it on the server at once.
 
-import { DeclaredKind, failed, get, ModuleFolder, ModuleKindHost, ModuleKindState, ModuleLog, PageData, Parsing, post, ProductLogs, ProductModuleLogs, ProductType, TypeKind, TypeModule } from './api';
+import { DeclaredKind, failed, get, ModuleFolder, ModuleKindHost, ModuleKindState, ModuleLog, PageData, Parsing, post, ProductLogs, ProductModuleLogs, ProductType, SwitchedOffKind, TypeKind, TypeModule } from './api';
 import { reportFailure, showSummary } from './errors';
 import { button, byId, cell, clear, el, noteRow, setText, show, whileSaving } from './dom';
 import { NotInTheFirstVersion, notYet, notYetButton, notYetMark, originMark } from './placeholders';
@@ -109,10 +112,18 @@ function overriddenMark(text: string = OverriddenByType): HTMLElement {
         attrs: { title: `${TypeKindWins} The type's kind is read instead (its mask and parsing).` } });
 }
 
+const SwitchedOffOnType = 'switched off on the type';
+
+// "Switched off": a declared kind the type switched off (#2118 part 5e), read on no product of the type.
+function switchedOffMark(text: string = SwitchedOffOnType): HTMLElement {
+    return el('span', { className: 'badge bg-light text-muted border pl-declared-switched-off', text,
+        attrs: { title: 'The product type switched this kind off: it is read on no product of the type. Switch it on on "Logs of a type".' } });
+}
+
 // The kinds a module declared through its collector with its reported row (#2118 part 5a), read-only: each name and mask,
 // its start pattern and VRL behind an expander. Read from part 5c: each shows its own state (from the row's kinds), or
-// the mark that the type's kind of that name wins. A row that is not read (an administrator's row of the module, the
-// set-aside rule) says why in its own state.
+// the mark that the type's kind of that name wins, or (part 5e) that the type switched it off. A row that is not read (an
+// administrator's row of the module, the set-aside rule) says why in its own state.
 function declaredKinds(row: ModuleLog): HTMLElement {
     const list = el('ul', { className: 'list-unstyled mb-0 ms-2' });
 
@@ -121,7 +132,9 @@ function declaredKinds(row: ModuleLog): HTMLElement {
         const item = el('li', { attrs: { 'data-pl-declared-kind': kind.name } },
             el('span', { className: 'fw-medium', text: kind.name }), ' ',
             el('code', { className: 'small', text: kind.mask }), ' ',
-            kind.overriddenByType ? overriddenMark() : read?.state ? stateBadge(read.state, read.detail) : null);
+            kind.overriddenByType ? overriddenMark()
+                : kind.switchedOffByType ? switchedOffMark()
+                    : read?.state ? stateBadge(read.state, read.detail) : null);
 
         if (kind.startPattern || kind.vrl) {
             const details = el('details', { className: 'ms-2' }, el('summary', { className: 'small text-muted', text: 'Parsing' }));
@@ -163,21 +176,42 @@ function countersPlaceholder(): HTMLElement {
 }
 
 // What an application's kind on the type's tree offers (#2118): Override (part 5d) copies it into the type's draft as a
-// kind set here; Switch off (part 5e) is drawn disabled and does nothing yet. A kind the tree already has a kind of the
-// same name for is overridden: its Override is disabled and says why.
+// kind set here; Switch off (part 5e) puts it on the draft's list of switched-off kinds. A kind the tree already has a
+// kind of the same name for is overridden: its Override and Switch off are disabled and say why. A switched-off kind
+// offers Switch on only.
 const OverrideTitle = "Adds this kind to the type's tree as a kind set here, with the mask, start pattern and VRL the application "
     + 'declares, to edit here. After Save it wins over the declared kind on every product of the type.';
 
 const AlreadyOverridden = "The type's tree has a kind of this name in the module already: it wins over the declared kind.";
 
-function applicationKindActions(overridden: boolean, onOverride: () => void): HTMLElement {
+const SwitchOffTitle = 'Stops reading this kind on every product of the type, after Save. The application still declares it; Switch on reads it again '
+    + 'where it stopped.';
+
+const SwitchOffChangesNothing = "The type's tree has a kind of this name in the module: that kind is read instead of the declared one, so switching "
+    + 'the declared one off changes nothing. To stop reading it, remove the kind from the tree.';
+
+const SwitchOnTitle = 'Reads this kind again on the products of the type, after Save, where the hosts stopped.';
+
+function switchOnButton(onSwitchOn: () => void): HTMLButtonElement {
+    const switchOn = button('Switch on', 'btn btn-link btn-sm p-0', onSwitchOn, SwitchOnTitle);
+    switchOn.setAttribute('data-pl-switch-on', '');
+
+    return switchOn;
+}
+
+function applicationKindActions(overridden: boolean, switchedOff: boolean, onOverride: () => void, onSwitch: () => void): HTMLElement {
+    if (switchedOff)
+        return el('div', { className: 'd-flex flex-wrap gap-2 my-1 pl-kind-actions' }, switchOnButton(onSwitch));
+
     const override = button('Override', 'btn btn-link btn-sm p-0', onOverride, overridden ? AlreadyOverridden : OverrideTitle);
     override.setAttribute('data-pl-override', '');
     override.disabled = overridden;
 
-    return el('div', { className: 'd-flex flex-wrap gap-2 my-1' },
-        override,
-        overridden ? null : notYetButton('Switch off', 'Will stop reading this kind on the products of the type.', 'btn btn-link btn-sm p-0'));
+    const switchOff = button('Switch off', 'btn btn-link btn-sm p-0', onSwitch, overridden ? SwitchOffChangesNothing : SwitchOffTitle);
+    switchOff.setAttribute('data-pl-switch-off', '');
+    switchOff.disabled = overridden;
+
+    return el('div', { className: 'd-flex flex-wrap gap-2 my-1 pl-kind-actions' }, override, switchOff);
 }
 
 // A kind the applications of the type's products declare for one module (#2118 part 5c), as the type tab gathers it: its
@@ -205,26 +239,29 @@ const MaxWhere = 5;
 const MaxMadeParsingName = 56;
 
 // A kind an application declares, on the type's tree: read-only, with the origin "application". Where the tree has a kind
-// of the same name in the module, it is marked overridden (the kind set here wins) and its Override is disabled.
-function applicationKindItem(kind: DeclaredOnType, overridden: boolean, onOverride: () => void): HTMLElement {
+// of the same name in the module, it is marked overridden (the kind set here wins) and its Override and Switch off are
+// disabled. A kind switched off on the type (in the draft) is greyed, marked "switched off", and offers Switch on.
+function applicationKindItem(kind: DeclaredOnType, overridden: boolean, switchedOff: boolean, onOverride: () => void, onSwitch: () => void): HTMLElement {
+    const off = switchedOff && !overridden;
     const where = [...kind.where];
     const shown = where.slice(0, MaxWhere).join(', ') + (where.length > MaxWhere ? ` and ${where.length - MaxWhere} more` : '');
-    const hosts = overridden || !kind.hosts ? '' : hostsOk({ hosts: kind.hosts });
+    const hosts = overridden || off || !kind.hosts ? '' : hostsOk({ hosts: kind.hosts });
     // Declared differently on several rows: Override copies the first, to be edited here.
-    const differs = !overridden && kind.declarations.size > 1
+    const differs = !overridden && !off && kind.declarations.size > 1
         ? el('div', { className: 'small text-muted', attrs: { 'data-pl-override-first': '' },
             text: `declared in ${kind.declarations.size} ways: Override copies the first (mask ${kind.first.mask})` })
         : null;
 
-    return el('li', { className: 'mb-1', attrs: { 'data-pl-application-kind': kind.name } },
+    return el('li', { className: `mb-1${off ? ' pl-switched-off' : ''}`, attrs: { 'data-pl-application-kind': kind.name } },
         el('span', { text: kind.name }), originMark('application'),
         el('span', { className: 'text-muted ms-2', text: [...kind.masks].join(', ') }),
         overridden ? el('span', { className: 'ms-2' }, overriddenMark('overridden: set here wins')) : null,
+        off ? el('span', { className: 'ms-2' }, switchedOffMark('switched off')) : null,
         hosts ? el('span', { className: 'text-muted ms-2', text: hosts }) : null,
         el('div', { className: 'small text-muted', text: `declared by ${shown}` }),
         differs,
-        applicationKindActions(overridden, onOverride),
-        overridden ? null : countersPlaceholder());
+        applicationKindActions(overridden, off, onOverride, onSwitch),
+        overridden || off ? null : countersPlaceholder());
 }
 
 // The parts of the type's tree that come later: the modules only a product has, and Windows events (deferred by the owner
@@ -463,6 +500,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
     // The kinds the applications declare, per module and kind name (#2118 part 5c): of the product chosen in "State of",
     // or of every product of the type.
     let declared: Map<string, Map<string, DeclaredOnType>> = new Map();
+    // The declared kinds switched off on the type (#2118 part 5e), in the draft: Save writes them with the tree.
+    let switchedOff: SwitchedOffKind[] = [];
     let filled = false;
 
     // Drawn once: they do not depend on the type.
@@ -522,7 +561,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
             // The kinds the applications declare for this module; one of the name of a kind set here is overridden by it.
             for (const kind of declared.get(module.name)?.values() ?? [])
-                kinds.appendChild(applicationKindItem(kind, module.kinds.some(k => k.name === kind.name), () => override(module.name, kind)));
+                kinds.appendChild(applicationKindItem(kind, module.kinds.some(k => k.name === kind.name), isSwitchedOff(module.name, kind.name),
+                    () => override(module.name, kind), () => toggleSwitchedOff(module.name, kind.name)));
 
             modulesList.appendChild(el('li', { className: 'mb-1' },
                 el('span', { className: 'fw-medium', text: module.name }),
@@ -551,11 +591,45 @@ function initTypeTab(data: PageData): () => Promise<void> {
             const kinds = el('ul', { className: 'list-unstyled ms-3 mb-1' });
 
             for (const kind of moduleKinds.values())
-                kinds.appendChild(applicationKindItem(kind, false, () => override(name, kind)));
+                kinds.appendChild(applicationKindItem(kind, false, isSwitchedOff(name, kind.name), () => override(name, kind), () => toggleSwitchedOff(name, kind.name)));
 
             modulesList.appendChild(el('li', { className: 'mb-1', attrs: { 'data-pl-application-module': name } },
                 el('span', { className: 'fw-medium', text: name }), originMark('application'), kinds));
         }
+
+        // The switched-off kinds not drawn above: no product shown declares them now (the module may declare them later), or
+        // the tree has a kind of the name, which wins anyway. Each can be switched on again.
+        const others = switchedOff.filter(k => !shownSwitchedOff(k));
+
+        if (others.length > 0)
+            modulesList.appendChild(el('li', { className: 'mt-2', attrs: { 'data-pl-switched-off-others': '' } },
+                el('div', { className: 'small text-muted', text: 'Also switched off (no product shown declares them now, or a kind set here of the name wins):' }),
+                el('ul', { className: 'list-unstyled ms-3 mb-1' },
+                    ...others.map(k => el('li', { className: 'pl-switched-off', attrs: { 'data-pl-switched-off-kind': `${k.module}/${k.kind}` } },
+                        el('span', { text: `${k.module} / ${k.kind}` }), ' ', switchedOffMark('switched off'),
+                        modules.some(m => m.name === k.module && m.kinds.some(x => x.name === k.kind))
+                            ? el('span', { className: 'small text-muted ms-2', text: 'a kind set here of this name is read' })
+                            : null,
+                        el('div', { className: 'pl-kind-actions' }, switchOnButton(() => toggleSwitchedOff(k.module, k.kind))))))));
+    }
+
+    function isSwitchedOff(moduleName: string, kindName: string): boolean {
+        return switchedOff.some(k => k.module === moduleName && k.kind === kindName);
+    }
+
+    // Whether a switched-off kind is drawn as a declared kind above: declared by a product shown and not overridden.
+    function shownSwitchedOff(kind: SwitchedOffKind): boolean {
+        return !!declared.get(kind.module)?.has(kind.kind)
+            && !modules.some(m => m.name === kind.module && m.kinds.some(k => k.name === kind.kind));
+    }
+
+    // Switch off and Switch on (#2118 part 5e) change the draft only; Save writes the list with the tree.
+    function toggleSwitchedOff(moduleName: string, kindName: string): void {
+        switchedOff = isSwitchedOff(moduleName, kindName)
+            ? switchedOff.filter(k => k.module !== moduleName || k.kind !== kindName)
+            : [...switchedOff, { module: moduleName, kind: kindName }];
+        markDirty(true);
+        renderTree();
     }
 
     // Override (#2118 part 5d): the declared kind becomes a kind set here of the same module and name, in the draft, with
@@ -740,7 +814,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         renderAll();
     });
 
-    // The whole tree with the parsings some kind chose; a parsing no kind chooses is dropped.
+    // The whole tree with the parsings some kind chose (a parsing no kind chooses is dropped) and the switched-off kinds.
     byId('plKindSave').addEventListener('click', () => void whileSaving([tree, editor, saveBar], async () => {
         if (!type)
             return;
@@ -749,6 +823,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         const body = {
             modules: modules.map(m => ({ name: m.name, kinds: m.kinds.map(k => ({ name: k.name.trim(), mask: k.mask.trim(), parsing: k.parsing })) })),
             parsings: parsings.filter(p => used.has(p.name)),
+            switchedOffKinds: switchedOff,
             expectedRevision: type.revision,
         };
         const result = await post<ProductType>('SetProductTypeModules', { name: type.name }, body);
@@ -765,6 +840,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         type = next;
         modules = (next.modules ?? []).map(m => ({ name: m.name, kinds: m.kinds.map(k => ({ ...k })) }));
         parsings = (next.parsings ?? []).map(p => ({ ...p }));
+        switchedOff = (next.switchedOffKinds ?? []).map(k => ({ ...k }));
         selected = null;
         show(summary, false);
         markDirty(false);
@@ -808,10 +884,14 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
                 const where = module.host ? `${result.data.productName} (${module.host})` : result.data.productName;
 
+                // A row an administrator's row overrides, or one set aside for the module's per-host rows, is not sent and
+                // has no kinds in its state; a row whose declared kinds are all switched off (part 5e) has none either, and
+                // is "no kinds".
+                const rowRead = module.kinds.length > 0 || module.state === 'noKinds';
+
                 for (const kind of module.declaredKinds ?? []) {
-                    // Only what the server reads: a row an administrator's row overrides, or one set aside for the module's
-                    // per-host rows, has no kinds in its state, and its declared kinds are not read.
-                    if (!module.kinds.some(k => k.kind === kind.name))
+                    // Only what the server reads, or would read but for the type's Switch off (part 5e).
+                    if (!module.kinds.some(k => k.kind === kind.name) && !(kind.switchedOffByType && rowRead))
                         continue;
 
                     if (!declared.has(module.module))
@@ -842,6 +922,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
             type = null;
             modules = [];
             parsings = [];
+            switchedOff = [];
             selected = null;
             renderAll();
             return;

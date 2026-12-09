@@ -6,8 +6,8 @@ import { type Locator, type Page } from '@playwright/test';
 // #2118: the two simple tabs draw the rest of the first version as placeholders. Each is disabled, carries the class
 // pl-not-yet, aria-disabled="true", a title and a visible mark, and a click on it sends nothing to the server. Remove on
 // a row a module reported is no placeholder any more: it works (reported_rows.spec.ts); only the example row's stays one.
-// Override on a kind an application declares is no placeholder either since part 5d (reported_rows.spec.ts); its Switch off
-// stays one until part 5e.
+// Override on a kind an application declares is no placeholder either since part 5d, nor its Switch off since part 5e
+// (reported_rows.spec.ts).
 test.describe.configure({ mode: 'serial' });
 
 test.describe('Product logs page: placeholders of the first version', () => {
@@ -138,8 +138,9 @@ test.describe('Product logs page: placeholders of the first version', () => {
     await worker.getByRole('button', { name: 'event', exact: true }).click();
     await expect(page.locator('#plKindCounters .pl-not-yet-counters')).toBeVisible();
 
-    // Override is not drawn as a placeholder anywhere on the tab (part 5d).
+    // Override (part 5d) and Switch off (part 5e) are not drawn as placeholders anywhere on the tab.
     await expect(page.locator('#pl-pane-kinds [data-pl-not-yet]', { hasText: 'Override' })).toHaveCount(0);
+    await expect(page.locator('#pl-pane-kinds [data-pl-not-yet]', { hasText: 'Switch off' })).toHaveCount(0);
 
     await expectInert(page, page.locator('#pl-pane-kinds [data-pl-not-yet]:visible'));
     await expect(page.locator('#plKindDirty')).toBeHidden();

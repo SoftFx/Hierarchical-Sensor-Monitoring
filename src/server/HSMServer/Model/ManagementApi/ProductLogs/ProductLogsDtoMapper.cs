@@ -137,6 +137,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 Kinds = [.. m.Kinds.Select(k => new LogTypeKindDto { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
             })],
             Parsings = [.. type.Parsings.Select(p => new LogParsingDto { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
+            SwitchedOffKinds = [.. type.SwitchedOffKinds.Select(k => new LogSwitchedOffKindDto { Module = k.Module, Kind = k.Kind })],
             Revision = type.Revision,
             ProductIds = products,
         };
@@ -176,6 +177,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public static IReadOnlyList<LogParsing> ToModel(IReadOnlyList<LogParsingDto> parsings) =>
             [.. (parsings ?? []).Select(p => p is null ? null : new LogParsing { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })];
+
+        // Null stays null: the type keeps the declared kinds it switched off (#2118 part 5e) when a request leaves them out.
+        public static IReadOnlyList<LogSwitchedOffKind> ToModel(IReadOnlyList<LogSwitchedOffKindDto> kinds) =>
+            kinds is null ? null : [.. kinds.Select(k => k is null ? null : new LogSwitchedOffKind { Module = k.Module, Kind = k.Kind })];
 
         public static LogParsingRuleDto ToDto(LogParsingRule rule) => new()
         {

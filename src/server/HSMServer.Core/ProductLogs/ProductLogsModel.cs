@@ -244,6 +244,20 @@ namespace HSMServer.Core.ProductLogs
     }
 
 
+    /// <summary>
+    /// A kind the modules declare, switched off on a product type (#2118 part 5e): the module and the kind name (names
+    /// compared ordinally). The declared kind of that module and name is read on no product of the type. A pair may name a
+    /// kind no product declares now: it is kept, for a module that declares it later. A kind of the type's own tree of that
+    /// module and name is not affected: it wins over the declared one anyway (part 5c).
+    /// </summary>
+    public sealed record LogSwitchedOffKind
+    {
+        public string Module { get; init; }
+
+        public string Kind { get; init; }
+    }
+
+
     /// <summary>A module of a product type's tree (#2118): its kinds. A module with no kind is shown and not read.</summary>
     public sealed record LogTypeModule
     {
@@ -410,6 +424,9 @@ namespace HSMServer.Core.ProductLogs
         public IReadOnlyList<LogTypeModule> Modules { get; init; } = [];
 
         public IReadOnlyList<LogParsing> Parsings { get; init; } = [];
+
+        // The declared kinds switched off on the type (#2118 part 5e), written with the tree.
+        public IReadOnlyList<LogSwitchedOffKind> SwitchedOffKinds { get; init; } = [];
 
         public long Revision { get; init; }
     }
