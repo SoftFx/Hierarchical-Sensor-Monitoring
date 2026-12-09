@@ -201,6 +201,10 @@ function initProductTab(data: PageData): () => Promise<void> {
                 return;
             }
 
+            // Another product was opened meanwhile: its table is on the page now, and this product's draft is gone with it.
+            if (productId !== id)
+                return;
+
             await open(id, keepDraft ? result.data.revision : undefined);
         });
     }
@@ -265,8 +269,12 @@ function initProductTab(data: PageData): () => Promise<void> {
         if (failed(result)) {
             reportFailure(pane, result, summary);
             answer = null;
-            rows = [];
             reported = [];
+
+            // The removal went through, only the re-read failed: the unsaved rows stay; reopening the product reads it again.
+            if (keepDraftAt === undefined)
+                rows = [];
+
             render();
             return;
         }
