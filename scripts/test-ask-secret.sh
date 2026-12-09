@@ -557,7 +557,10 @@ confirm_that 'a shell runs the command as it is printed' "$([ "$again_code" -eq 
 # it was resolved. A run that only prints the command makes nothing.
 relative_folder="$root/relative"
 mkdir -p "$relative_folder"
-relative_file="$relative_folder/typed/hsm-auth.header"
+# As the helper names it: against the PWD of that folder. The shell writes a path its own way.
+# Where TMPDIR ends in a slash (macOS), the name mktemp answers holds two in a row, and the PWD
+# one: the expected file is taken from the folder, not spelled out from the name of the root.
+relative_file="$(cd "$relative_folder" && pwd)/typed/hsm-auth.header"
 test_folder="$PWD"
 cd "$relative_folder"
 run_without_input token --server "$hsm" --out-file typed/hsm-auth.header

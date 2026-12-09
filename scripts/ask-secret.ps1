@@ -122,21 +122,27 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
+# Before PSModulePath is set below: -Help asks nothing of the modules, and leaves the session it
+# runs in untouched.
+if ($Help) {
+    Get-Help -Full $PSCommandPath | Out-Host
+    exit 0
+}
+
+# PSModulePath is set below for the run of the helper alone and given back in the finally block:
+# run in the session of a user (.\ask-secret.ps1), the helper leaves the session as it found it.
+$modulePathBefore = $env:PSModulePath
 if ($PSVersionTable.PSVersion.Major -lt 6) {
     # Started through a shell that began in PowerShell 7, PSModulePath names the modules of
     # PowerShell 7: Windows PowerShell would load those, and Get-Acl and Set-Acl would fail on
     # the file that is saved. What Windows PowerShell starts with by itself is set here, before
-    # any cmdlet of a module is called.
+    # any cmdlet of a module is called, for the run of the helper alone: a session keeps its own,
+    # the modules of its current user and the ones it added itself.
     $modulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
     if (-not $modulePath) {
         $modulePath = "$env:ProgramFiles\WindowsPowerShell\Modules;$env:SystemRoot\system32\WindowsPowerShell\v1.0\Modules"
     }
     $env:PSModulePath = (@($modulePath, [Environment]::GetEnvironmentVariable('PSModulePath', 'User')) | Where-Object { $_ }) -join ';'
-}
-
-if ($Help) {
-    Get-Help -Full $PSCommandPath | Out-Host
-    exit 0
 }
 
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
@@ -513,7 +519,8 @@ function Get-RoadProblem([string] $Failure, [string] $Authority, [string] $SkipO
 function Get-HttpAnswer([string] $Url, [string] $Token, [bool] $ReadBody) {
     # One GET. The token travels in the Authorization header and in no command line, and is not
     # sent after a redirect. Answers the status code and, when asked, the body; when the road
-    # itself fails, a status of 0 and what went wrong on it.
+    # itself fails, a status of 0 and what went wrong on it. Where a redirect points to is not
+    # answered: it is what the server says, and ask-secret.sh passes none of it on either.
     $handler = $null
     $client = $null
     $request = $null
@@ -541,10 +548,9 @@ function Get-HttpAnswer([string] $Url, [string] $Token, [bool] $ReadBody) {
         if ($ReadBody) {
             $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         }
-        $redirect = if ($response.Headers.Location) { [string] $response.Headers.Location } else { $null }
-        return [pscustomobject]@{ Status = [int] $response.StatusCode; Body = $body; Redirect = $redirect; Failure = $null }
+        return [pscustomobject]@{ Status = [int] $response.StatusCode; Body = $body; Failure = $null }
     } catch {
-        return [pscustomobject]@{ Status = 0; Body = $null; Redirect = $null; Failure = (Get-FailureKind $_.Exception) }
+        return [pscustomobject]@{ Status = 0; Body = $null; Failure = (Get-FailureKind $_.Exception) }
     } finally {
         if ($null -ne $response) { $response.Dispose() }
         if ($null -ne $request) { $request.Dispose() }
@@ -597,7 +603,7 @@ function Test-PersonalToken([string] $Value) {
         $code = $rejected
         $problem = 'The server knows the token but lets it not use the management API (HTTP 403).'
     } elseif ($answer.Status -ge 300 -and $answer.Status -lt 400) {
-        $problem = "Could not check the token: $authority sends elsewhere (HTTP $($answer.Status), to $($answer.Redirect)), and the token is not sent after a redirect. Give the address it points to."
+        $problem = "Could not check the token: $authority sends elsewhere (HTTP $($answer.Status)), and the token is not sent after a redirect. Give the address it points to."
     } elseif ($answer.Status -eq 404) {
         $problem = "Could not check the token: there is no $checkUrl (HTTP 404). Is that the address of the HSM server?"
     }
@@ -684,9 +690,11 @@ function Quote-Argument([string] $Argument) {
 function Get-OwnArguments {
     # The arguments of another run of this helper: the same ones, without those that say how it was
     # run (they are decided anew). The program itself is not among them: Start-Process takes it
-    # apart, and given twice it is taken for a command to run. -OutFile goes as it was resolved:
-    # the command is run from a folder of the user's own, and the agent waits for the file where
-    # this run resolved it.
+    # apart, and given twice it is taken for a command to run. -OutFile and -Server go as they were
+    # taken here, not as they were given. The command is run from a folder of the user's own, and
+    # the agent waits for the file where this run resolved it. And what was given as an address can
+    # hold what [Uri] drops: a backslash, which under Windows ends the quotes around the argument
+    # and takes the ones that follow with it.
     $parts = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote-Argument $PSCommandPath))
     foreach ($parameter in $boundParameters.Keys) {
         if ($runParameters -contains $parameter) {
@@ -697,6 +705,8 @@ function Get-OwnArguments {
         if ($value -isnot [Management.Automation.SwitchParameter]) {
             if ($parameter -eq 'OutFile') {
                 $value = $target
+            } elseif ($parameter -eq 'Server' -and $serverRoot) {
+                $value = $serverRoot
             }
             $parts += Quote-Argument ([string] $value)
         }
@@ -843,6 +853,9 @@ try {
 
     $checkUrl = $null
     $authority = $null
+    # Set for kind token alone: -Server given empty is bound for a bot token too, and goes into
+    # another command as it was given, empty.
+    $serverRoot = $null
     if ($Kind -eq 'token') {
         $serverRoot = Get-AddressRoot $Server '-Server'
         $checkUrl = "$serverRoot/api/v1/products"
@@ -1007,6 +1020,8 @@ try {
     if ($PSVersionTable.PSVersion.Major -lt 6) {
         [Net.ServicePointManager]::SecurityProtocol = $protocolsBefore
         [Net.ServicePointManager]::ServerCertificateValidationCallback = $certificateCallbackBefore
+        # And the PSModulePath the helper replaced: a session it ran in gets its own back.
+        $env:PSModulePath = $modulePathBefore
     }
     # -Pause here, where every way out comes through, a failure too: a window closes when the
     # script ends, with what it said. Only where somebody can press Enter: with the input of this

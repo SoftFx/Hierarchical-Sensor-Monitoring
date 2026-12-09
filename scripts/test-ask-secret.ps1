@@ -31,6 +31,8 @@ Set-StrictMode -Version 2.0
 
 $helper = Join-Path $PSScriptRoot 'ask-secret.ps1'
 $powerShell = if ($PowerShell) { (Get-Command $PowerShell).Source } else { (Get-Process -Id $PID).Path }
+# Windows PowerShell, whoever runs this test: the PowerShell that sets PSModulePath.
+$windowsPowerShell = (Get-Command powershell.exe).Source
 
 $failures = [System.Collections.Generic.List[string]]::new()
 $checks = 0
@@ -395,6 +397,18 @@ try {
     }
     Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
 
+    # Run in a session (.\ask-secret.ps1), the helper leaves the PSModulePath of that session as
+    # it was: the one it sets under Windows PowerShell is for its own run alone. The helper is
+    # called in the session of a launcher here, not started as a process of its own, and under
+    # Windows PowerShell whoever runs this test: there the path is set, and there it is to come
+    # back.
+    $inSession = Join-Path $root 'in-session.ps1'
+    $ownModules = "$root\modules-of-nobody;"
+    [IO.File]::WriteAllText($inSession, "`$before = '$ownModules' + `$env:PSModulePath`r`n`$env:PSModulePath = `$before`r`n& `"$helper`" -Kind token -Server `"$hsm`" -OutFile `"$file`" -StdIn`r`nWrite-Output ('after: ' + (`$env:PSModulePath -eq `$before))`r`n")
+    $run = Invoke-Process $windowsPowerShell "-NoProfile -ExecutionPolicy Bypass -File `"$inSession`"" $goodToken @{}
+    Confirm-That 'run in a session of Windows PowerShell, the helper saves the token and gives the PSModulePath of the session back' ($run.Out.Contains("Saved $file") -and $run.Out -like '*after: True*' -and -not $run.Out.Contains(('b' * 43))) "exit $($run.Code): $($run.Out) $($run.Err)"
+    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+
     Clear-Requests
     $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') " `t "
     Confirm-That 'spaces alone are nothing entered, as in ask-secret.sh: exit 2, and nothing was sent' ($run.Code -eq 2 -and $run.Out -like '*Nothing was entered.*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
@@ -433,7 +447,9 @@ try {
 
     Clear-Requests
     $run = Invoke-WithSecret @('-Kind', 'token', '-Server', "$hsm/elsewhere", '-OutFile', $file, '-StdIn') $goodToken
-    Confirm-That 'a redirect: exit 4, and where it points' ($run.Code -eq 4 -and $run.Out -like '*sends elsewhere*to /api/v1/products*') "exit $($run.Code): $($run.Out)"
+    # What a redirect points to is the server's to say, and is passed on to nobody: ask-secret.sh
+    # says the same, and no more.
+    Confirm-That 'a redirect: exit 4, and that the token stays here' ($run.Code -eq 4 -and $run.Out -like '*sends elsewhere (HTTP 302), and the token is not sent after a redirect*' -and $run.Out -notlike '*(HTTP 302, to *') "exit $($run.Code): $($run.Out)"
     $requests = Get-Requests
     Confirm-That 'the token was not sent after the redirect: one request, to the address given' ($requests.Count -eq 1 -and $requests[0] -eq "GET /elsewhere/api/v1/products [Bearer $goodToken]") "the requests are: $($requests -join '; ')"
     Confirm-NothingSaved $file
@@ -672,6 +688,18 @@ try {
     $printed = (@($run.Out -split "`r?`n" | Where-Object { $_ })[-1]).TrimStart()
     $again = Invoke-CommandLine ($printed + ' -DryRun') $root
     Confirm-That 'cmd runs the command as it is printed, from another folder: the same file' ($again.Code -eq 0 -and $again.Out.Contains("Save to:     $relativeFile")) "exit $($again.Code): $($again.Out) $($again.Err)"
+
+    # The address goes into the command as it was taken, not as it was given. [Uri] reads a
+    # backslash in the path as a slash, and under Windows a backslash before the closing quote
+    # ends the quotes around an argument of a command line: given raw, it took the arguments that
+    # followed, and with them the pause of the helper in the window.
+    Clear-Requests
+    $run = Invoke-Helper @('-Kind', 'token', '-Server', "$hsm/x\", '-OutFile', $dryFile, '-NoWindow') $null
+    Confirm-That 'an address with a backslash in its path, no terminal: exit 6, and the command names the address as it was taken' ($run.Code -eq 6 -and $run.Out.Contains("-Server `"$hsm/x`" -OutFile `"$dryFile`"") -and -not $run.Out.Contains("$hsm/x\")) "exit $($run.Code): $($run.Out)"
+    Confirm-That 'nothing was asked or sent' ((Get-Requests).Count -eq 0) "the requests are: $(Get-Requests)"
+    $printed = (@($run.Out -split "`r?`n" | Where-Object { $_ })[-1]).TrimStart()
+    $again = Invoke-CommandLine ($printed + ' -DryRun') $root
+    Confirm-That 'cmd runs the command as it is printed: nothing after -Server is swallowed' ($again.Code -eq 0 -and $again.Out.Contains("Check with:  GET $hsm/x/api/v1/products") -and $again.Out.Contains("Save to:     $dryFile")) "exit $($again.Code): $($again.Out) $($again.Err)"
 
     # --- What the window's helper says ------------------------------------------------------------------------------
 

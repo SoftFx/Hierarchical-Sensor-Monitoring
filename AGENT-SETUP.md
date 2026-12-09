@@ -128,9 +128,15 @@ it.
 Download the helper for the machine your commands run on:
 
 ```bash
-curl -fsS -o ask-secret.ps1 https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/scripts/ask-secret.ps1   # Windows
+curl.exe -fsS -o ask-secret.ps1 https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/scripts/ask-secret.ps1   # Windows
 curl -fsS -o ask-secret.sh https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/scripts/ask-secret.sh  # macOS, Linux
 ```
+
+The Windows line names `curl.exe`: that is curl in every shell there, where `curl` alone is
+`Invoke-WebRequest` in Windows PowerShell. The command blocks of this file are for bash. The
+JSON body of step 10 is read another way by `cmd`, and loses its quotes in Windows PowerShell
+and in PowerShell 7 before 7.3: run step 10 in Git Bash, or have the **USER** switch the bot on
+in the web UI (**Enable messages**) and send the file alone, with `curl.exe`.
 
 Run it, and tell the user what it asks for and where the token comes from (step 5):
 
@@ -291,6 +297,8 @@ Check for every source: its sensors appear, and the history grows.
    curl -s -o /dev/null -w "%{http_code}\n" -X PATCH https://<HSM_DOMAIN>/api/v1/telegram-bot -H @<AUTH_HEADER> -H "Content-Type: application/json" -d '{"isEnabled": true}'
    curl -s -w "\n%{http_code}\n" -X PATCH https://<HSM_DOMAIN>/api/v1/telegram-bot -H @<AUTH_HEADER> -H "Content-Type: application/json" -d @<BOT_FILE>
    ```
+
+   These calls are for bash (step 6 says what `cmd` and PowerShell do to them).
 
    The first call is what **Enable messages** does on the web page: a new server keeps the bot
    switched off, and a token alone does not switch it on. Expected: `200` from the first. Of the
