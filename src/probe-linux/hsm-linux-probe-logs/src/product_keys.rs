@@ -399,6 +399,45 @@ pub fn report(file: &str, parsed: &Parsed, checks: &[(usize, Check)]) -> Report 
     }
 }
 
+/// Whether a check reached the server and said something final of every key of `parsed`, and
+/// the file could be read: only then may a product no key serves any more be dropped (#2118
+/// part 6c). A key not checked (no answer) may still be one of them.
+pub fn complete(parsed: &Parsed, checks: &[(usize, Check)]) -> bool {
+    parsed.problems.iter().all(|problem| problem.line.is_some())
+        && !checks
+            .iter()
+            .any(|(_, check)| matches!(check, Check::NotChecked(_)))
+}
+
+/// The lines of `parsed` whose keys the agent serves, as [`report`] names them in `serves also`:
+/// a key of a product that may send logs, the first of each product.
+pub fn served_lines(checks: &[(usize, Check)]) -> Vec<(usize, String)> {
+    let mut served: Vec<(usize, String)> = Vec::new();
+    for (line, check) in checks {
+        if let Check::Serves {
+            product,
+            can_send_logs: true,
+        } = check
+        {
+            if !served.iter().any(|(_, name)| name == product) {
+                served.push((*line, product.clone()));
+            }
+        }
+    }
+    served
+}
+
+/// `report` with what the agent ships of each product it serves (#2118 part 6c): `; <product>:
+/// <state>` each, the state `applied <version>` or why not (`error`: Error).
+pub fn with_products(mut report: Report, states: &[(String, String, bool)]) -> Report {
+    for (product, state, error) in states {
+        report.value.push_str(&format!("; {product}: {state}"));
+        report.error |= *error;
+    }
+    report.value = clean(&report.value, MAX_VALUE_CHARS);
+    report
+}
+
 /// What [`add_key`] makes of the file.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Added {
@@ -794,6 +833,70 @@ mod tests {
             assert!(message.ends_with("nothing was changed"), "{message}");
             assert_no_key(message);
         }
+    }
+
+    #[test]
+    fn the_products_shipped_are_the_first_key_of_each_that_may_send_logs() {
+        let serves = |product: &str, can_send_logs| Check::Serves {
+            product: product.into(),
+            can_send_logs,
+        };
+        let checks = [
+            (1, serves("Billing", true)),
+            (2, serves("Gateway", false)),
+            (3, Check::Refused("403".into())),
+            (4, serves("Billing", true)),
+            (5, serves("Archive", true)),
+        ];
+        assert_eq!(
+            served_lines(&checks),
+            [(1, "Billing".to_string()), (5, "Archive".to_string())]
+        );
+
+        // Only an answer of every key, and a file read whole, may drop a product.
+        let parsed = parse(&format!("{A}\n{B}\n"), None);
+        assert!(complete(&parsed, &checks));
+        let away = [(1, Check::NotChecked("no answer".into()))];
+        assert!(!complete(&parsed, &away));
+        let mut unreadable = parse("", None);
+        unreadable.problems.push(Problem::file("not UTF-8 text"));
+        assert!(!complete(&unreadable, &[]));
+        let mut bad_line = parse("", None);
+        bad_line.problems.push(Problem::at(2, "not a key"));
+        assert!(complete(&bad_line, &[]));
+    }
+
+    #[test]
+    fn the_report_names_what_is_shipped_of_each_product() {
+        let base = Report {
+            value: "serves also: Billing, Gateway".into(),
+            error: false,
+            retry_soon: false,
+        };
+        let shipped = with_products(
+            base.clone(),
+            &[
+                ("Billing".into(), "applied v7".into(), false),
+                (
+                    "Gateway".into(),
+                    "not fetched: no answer; v2 stays in effect".into(),
+                    true,
+                ),
+            ],
+        );
+        assert_eq!(
+            shipped.value,
+            "serves also: Billing, Gateway; Billing: applied v7; \
+             Gateway: not fetched: no answer; v2 stays in effect"
+        );
+        assert!(shipped.error);
+        assert_eq!(with_products(base.clone(), &[]), base);
+        let long = with_products(base, &[("Billing".into(), "x".repeat(10_000), false)]);
+        assert_eq!(
+            long.value.chars().count(),
+            MAX_VALUE_CHARS + 1,
+            "cut, with the ellipsis"
+        );
     }
 
     #[test]

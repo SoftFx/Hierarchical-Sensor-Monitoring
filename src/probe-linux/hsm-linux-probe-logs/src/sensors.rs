@@ -521,9 +521,12 @@ impl Readings {
                 .and(status.local.as_ref())
                 .map(LocalStatus::line),
             configuration,
+            // An additional product's sources (#2118 part 6c, `<tag>-src-*`) are not the own
+            // product's: its state is on `Other products`.
             sources: status
                 .sources
                 .iter()
+                .filter(|(id, _)| crate::additional::tag_of_name(id).is_none())
                 .filter_map(|(id, source)| {
                     source.state.map(|state| {
                         (

@@ -79,7 +79,8 @@ pub fn run(config: &Config, logger: Arc<Logger>) -> Result<(), Box<dyn std::erro
         delivery,
         &logger,
     ));
-    // The keys of other products (#2118 part 6a): each checked with the probe's own options.
+    // The keys of other products (#2118 part 6a): each checked with the probe's own options; the
+    // products they serve fetched with each one's key and shipped (part 6c).
     probe_only_sources.extend(probe_only::product_keys::register(
         &collector,
         &config.product_logs,
@@ -89,6 +90,7 @@ pub fn run(config: &Config, logger: Arc<Logger>) -> Result<(), Box<dyn std::erro
             std::env::var_os("CREDENTIALS_DIRECTORY").as_deref(),
         )
         .ok(),
+        std::path::Path::new(probe_only::product_logs::STATUS),
         &logger,
     ));
 

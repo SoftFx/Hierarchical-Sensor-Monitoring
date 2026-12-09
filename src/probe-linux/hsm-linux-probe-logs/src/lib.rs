@@ -35,6 +35,9 @@
 //!   metrics over a unix socket only Vector's user may connect to;
 //! * [`product_keys`] — the keys of other products the host's administrator lets the agent
 //!   serve (#2118 part 6a): their file, its check against the server and its report;
+//! * [`additional`] — the configurations of those other products, fetched with each product's
+//!   key and shipped beside the own one (#2118 part 6c): their handover, their tag rule, their
+//!   merge and what their read positions follow;
 //! * [`status`] — what the helper reports to the probe, which posts it as sensors;
 //! * [`sensors`] — those sensors: their table (paths, types, units, alert) and what one status
 //!   means for them, the same for every agent that runs the bundled Vector;
@@ -43,8 +46,9 @@
 //!   log changes (#2101);
 //! * `helper` — one pass of the helper (`src/main.rs` runs it every 30 s).
 //!
-//! The probe itself uses only [`status`], [`sensors`] and [`product_keys`] and builds this crate without the `helper` feature.
+//! The probe itself uses only [`status`], [`sensors`], [`product_keys`] and [`additional`] and builds this crate without the `helper` feature.
 
+pub mod additional;
 pub mod checkpoints;
 pub mod fingerprint;
 pub mod host_config;

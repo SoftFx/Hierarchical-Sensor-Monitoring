@@ -1729,3 +1729,174 @@ fn a_container_whose_log_docker_cannot_read_is_held_and_vector_stops_asking() {
     assert_eq!(guard.exclude_in(&sent, now_ms + 1), sent);
     drop(receiver);
 }
+
+/// #2118 part 6c, "Seen when": two products on one host ship through its one Vector. The own
+/// configuration and another product's tagged one (part 6b's names, its logins under its tag in
+/// the one secrets file) are applied together; each product's lines reach its own store with its
+/// own `product`, none crosses over; the other product removed, its files and logins go, its read
+/// positions too, and the own product ships on.
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+fn two_products_ship_through_one_vector_each_line_under_its_own_product() {
+    use hsm_linux_probe_logs::additional::{self, Product, Served};
+
+    let mut host = Host::new("products", Duration::from_secs(30));
+    fs::create_dir_all(host.logs.join("billing")).unwrap();
+    let own_store = host.dir.join("own-store.jsonl");
+    let billing_store = host.dir.join("billing-store.jsonl");
+    let own_receiver = Receiver::start_to_file(&host.dir.join("r1"), &own_store);
+    let billing_receiver = Receiver::start_to_file(&host.dir.join("r2"), &billing_store);
+    let spec = |prefix: &str, secret: &str, folder: &str, product: &str, uri: &str| {
+        json!({
+            "sources": {format!("{prefix}src-app"): {
+                "type": "file",
+                "include": [host.logs.join(folder).join("*.log")],
+                "maxLineBytes": LIMIT,
+                "retentionSecs": 30 * DAY.as_secs(),
+                "globMinimumCooldownMs": 200
+            }},
+            "transforms": {format!("{prefix}stamp-app"): {
+                "type": "remap",
+                "inputs": [format!("{prefix}src-app")],
+                "source": format!(".product = \"{product}\"")
+            }},
+            "sinks": {format!("{prefix}store-short"): {
+                "type": "http",
+                "inputs": [format!("{prefix}stamp-app")],
+                "uri": uri,
+                "auth": {
+                    "strategy": "basic",
+                    "user": format!("SECRET[store.{secret}short_user]"),
+                    "password": format!("SECRET[store.{secret}short_password]")
+                },
+                "headers": {"AccountID": "0"}
+            }}
+        })
+    };
+    let own = host.configuration(
+        "own-1",
+        vec![(
+            "source-app.json",
+            spec("", "", "app", "own", &own_receiver.uri()),
+        )],
+    );
+    let billing = HostConfiguration {
+        version: "billing-1".into(),
+        files: vec![ConfigFile {
+            name: "p0000000a-source-app.json".into(),
+            version: "billing-1".into(),
+            spec: spec(
+                "p0000000a-",
+                "p0000000a.",
+                "billing",
+                "billing",
+                &billing_receiver.uri(),
+            ),
+        }],
+        secrets: Secrets(BTreeMap::from([
+            ("p0000000a.short_user".into(), "billing-writer".into()),
+            (
+                "p0000000a.short_password".into(),
+                "not-a-real-password-either".into(),
+            ),
+        ])),
+        known_sources: Some(Default::default()),
+    };
+    assert_eq!(
+        additional::tag_of(&billing).unwrap().as_deref(),
+        Some("p0000000a")
+    );
+    let product = Product {
+        tag: "p0000000a".into(),
+        product: "Billing".into(),
+        configuration: billing,
+    };
+    let (merged, refused) = additional::merge(&own, &[&product]);
+    assert!(refused.is_empty(), "{refused:?}");
+    let served = Served::of(&additional::Handover {
+        products: vec![product.clone()],
+        refused: Vec::new(),
+    });
+    let policy = host.policy.clone();
+    let report = host.applier.apply_with(&merged, &served, &policy);
+    assert_eq!(report.vector, VectorOutcome::Started, "{}", host.log());
+    assert!(report.complete(), "{report:#?}");
+    assert!(report.part(None).complete() && report.part(Some("p0000000a")).complete());
+
+    let write = |folder: &str, name: &str, line: &str| {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(host.logs.join(folder).join(name))
+            .unwrap();
+        std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+    };
+    let received = |path: &Path| -> Vec<Value> {
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    };
+    write("app", "a.log", "own line one");
+    write("billing", "b.log", "billing line one");
+    wait_for(
+        "both products' lines",
+        Duration::from_secs(60),
+        &host,
+        || received(&own_store).len() == 1 && received(&billing_store).len() == 1,
+    );
+    let own_lines = received(&own_store);
+    let billing_lines = received(&billing_store);
+    assert_eq!(own_lines[0]["product"], "own", "{own_lines:?}");
+    assert_eq!(own_lines[0]["message"], "own line one");
+    assert_eq!(billing_lines[0]["product"], "billing", "{billing_lines:?}");
+    assert_eq!(billing_lines[0]["message"], "billing line one");
+    let data = host.applier.layout.data_dir();
+    wait_for(
+        "the products' read positions",
+        Duration::from_secs(30),
+        &host,
+        || data.join("src-app").exists() && data.join("p0000000a-src-app").exists(),
+    );
+
+    // The other product's key removed: its files and logins go, then its read positions; the
+    // own product ships on.
+    let gone = Served::of(&additional::Handover::default());
+    let report = host.applier.apply_with(&own, &gone, &policy);
+    assert_eq!(report.vector, VectorOutcome::Reloaded, "{}", host.log());
+    assert!(report.complete(), "{report:#?}");
+    assert!(!host
+        .applier
+        .layout
+        .config_dir()
+        .join("p0000000a-source-app.json")
+        .exists());
+    let secrets = fs::read_to_string(host.applier.layout.secrets_file()).unwrap();
+    assert!(!secrets.contains("p0000000a."), "its logins go");
+    let mut report = report;
+    wait_for(
+        "its read positions to go",
+        Duration::from_secs(30),
+        &host,
+        || {
+            host.applier.sweep_checkpoints(&own, &mut report);
+            !data.join("p0000000a-src-app").exists()
+        },
+    );
+    assert!(data.join("src-app").exists(), "the own read positions stay");
+    write("app", "a.log", "own line two");
+    write("billing", "b.log", "billing line two");
+    wait_for(
+        "the own product's next line",
+        Duration::from_secs(60),
+        &host,
+        || received(&own_store).len() == 2,
+    );
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        received(&billing_store).len(),
+        1,
+        "nothing ships for Billing"
+    );
+}

@@ -56,6 +56,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::additional::{self, Served};
 use crate::host_config::{HostConfiguration, Secrets, BASE_FILE};
 use crate::metrics::{MetricsSource, VectorMetrics};
 use crate::platform::PathFlavor;
@@ -327,6 +328,10 @@ pub struct ApplyReport {
     /// be listed): a pass that finds it otherwise applies again.
     #[serde(skip)]
     pub local_listing: Option<Result<local::Snapshot, String>>,
+    /// The additional products the apply was made for (#2118 part 6c): what the sweep of every
+    /// later pass keeps of their read positions.
+    #[serde(skip)]
+    pub additional: Served,
 }
 
 impl ApplyReport {
@@ -349,6 +354,40 @@ impl ApplyReport {
     /// again ([`Applier::sweep_checkpoints`]).
     pub fn retry_wanted(&self) -> bool {
         !self.complete()
+    }
+
+    /// The part of the report about one product (#2118 part 6c): its files, sources and pruning
+    /// notes, with what is shared (Vector, the logins, the `local` folder). `tag: None` is the
+    /// agent's own product, whose names carry no tag; `Some(tag)` an additional product's.
+    pub fn part(&self, tag: Option<&str>) -> ApplyReport {
+        let ours = |name: &str| additional::tag_of_name(name) == tag;
+        ApplyReport {
+            files: self
+                .files
+                .iter()
+                .filter(|(name, _)| ours(name))
+                .map(|(name, outcome)| (name.clone(), outcome.clone()))
+                .collect(),
+            sources: self
+                .sources
+                .iter()
+                .filter(|(_, file)| ours(file))
+                .map(|(id, file)| (id.clone(), file.clone()))
+                .collect(),
+            pruned: self
+                .pruned
+                .iter()
+                .filter(|(name, _)| ours(name))
+                .map(|(name, notes)| (name.clone(), notes.clone()))
+                .collect(),
+            checkpoints_removed: self
+                .checkpoints_removed
+                .iter()
+                .filter(|name| ours(name))
+                .cloned()
+                .collect(),
+            ..self.clone()
+        }
     }
 
     /// Everything sent is in effect.
@@ -751,7 +790,21 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
     }
 
     /// Apply `desired` within `policy`. Never panics on bad input; every refusal is in the report.
+    /// No additional product is known: the read positions of an additional product's source are
+    /// left as they are ([`Applier::apply_with`]).
     pub fn apply(&mut self, desired: &HostConfiguration, policy: &Policy) -> ApplyReport {
+        self.apply_with(desired, &Served::default(), policy)
+    }
+
+    /// [`Applier::apply`] of `desired`, the own configuration with the additional products'
+    /// files and secrets beside it ([`additional::merge`]), for the additional products `served`
+    /// (#2118 part 6c): the read positions of a source of a product served no more go too.
+    pub fn apply_with(
+        &mut self,
+        desired: &HostConfiguration,
+        served: &Served,
+        policy: &Policy,
+    ) -> ApplyReport {
         let mut report = ApplyReport {
             version: desired.version.clone(),
             files: BTreeMap::new(),
@@ -763,6 +816,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             checkpoint_problems: Vec::new(),
             local: None,
             local_listing: None,
+            additional: served.clone(),
         };
         if let Err(reason) = desired.check() {
             report.vector = VectorOutcome::Failed { reason };
@@ -1229,7 +1283,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
     }
 
     /// Remove the read positions of a source neither in `in_effect` (the files Vector runs), nor
-    /// sent, nor known to the server.
+    /// sent, nor known to the server: an own source's when the own configuration names its known
+    /// sources, an additional product's as [`Served::may_sweep`] says (#2118 part 6c).
     fn sweep<'a>(
         &self,
         desired: &HostConfiguration,
@@ -1239,9 +1294,20 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         let mut keep: BTreeSet<String> = report.sources.keys().cloned().collect();
         keep.extend(source_ids(in_effect));
         keep.extend(desired.known_sources.iter().flatten().cloned());
-        remove_stale_checkpoints(&self.layout.data_dir(), &keep, |path| {
-            fs::remove_dir_all(path)
-        })
+        keep.extend(report.additional.known_sources().cloned());
+        let own = desired.known_sources.is_some();
+        remove_checkpoints(
+            &self.layout.data_dir(),
+            |name| {
+                !keep.contains(name)
+                    && if additional::tag_of_name(name).is_some() {
+                        report.additional.may_sweep(name)
+                    } else {
+                        own && name.starts_with(SOURCE_PREFIX)
+                    }
+            },
+            |path| fs::remove_dir_all(path),
+        )
     }
 
     /// Replace Vector's files `from` with `to`, and the base file with `base` when given, as one
@@ -1448,8 +1514,11 @@ fn mark_rolled_back(
 /// them for when it is back. A server that names no known sources (older than 0.18.3's, or the
 /// probe's own `none`) cannot say which are gone: nothing goes. After a rollback or a failure
 /// Vector runs the old set: nothing goes either.
+///
+/// An additional product's read positions (#2118 part 6c) follow [`Served`]: they may go after any
+/// such apply while the additional products are known, whatever the own configuration names.
 fn sweep_due(desired: &HostConfiguration, report: &ApplyReport) -> bool {
-    desired.known_sources.is_some()
+    (desired.known_sources.is_some() || report.additional.tags.is_some())
         && matches!(
             report.vector,
             VectorOutcome::Unchanged
@@ -1471,8 +1540,9 @@ fn removal_notes(names: &[String]) -> Vec<String> {
 }
 
 /// The prefix of the server's source ids (`src-<key>`): the only folders of the data directory
-/// [`remove_stale_checkpoints`] considers.
-pub const SOURCE_PREFIX: &str = "src-";
+/// [`remove_stale_checkpoints`] considers. An additional product's source is `<tag>-src-<key>`
+/// (#2118 part 6c, [`additional::tag_of_source_folder`]).
+pub const SOURCE_PREFIX: &str = additional::SOURCE_PREFIX;
 
 /// The cursor a `journald` source keeps in its data subdirectory (Vector 0.63,
 /// `src/sources/journald.rs`).
@@ -1503,6 +1573,21 @@ fn source_ids<'a>(texts: impl IntoIterator<Item = &'a String>) -> BTreeSet<Strin
 pub fn remove_stale_checkpoints(
     data_dir: &Path,
     keep: &BTreeSet<String>,
+    remove: impl FnMut(&Path) -> std::io::Result<()>,
+) -> (Vec<String>, Vec<String>) {
+    remove_checkpoints(
+        data_dir,
+        |name| name.starts_with(SOURCE_PREFIX) && !keep.contains(name),
+        remove,
+    )
+}
+
+/// [`remove_stale_checkpoints`] of every folder `may_go` names (own `src-*` folders and an
+/// additional product's `<tag>-src-*` ones, #2118 part 6c), with the same safeguards: real
+/// folders only, never one holding a journal cursor, nothing else of the data directory.
+pub fn remove_checkpoints(
+    data_dir: &Path,
+    may_go: impl Fn(&str) -> bool,
     mut remove: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> (Vec<String>, Vec<String>) {
     let mut removed = Vec::new();
@@ -1531,7 +1616,9 @@ pub fn remove_stale_checkpoints(
     names.sort();
     for name in names {
         let Some(name) = name.to_str() else { continue };
-        if !name.starts_with(SOURCE_PREFIX) || keep.contains(name) {
+        let source_folder =
+            name.starts_with(SOURCE_PREFIX) || additional::tag_of_source_folder(name).is_some();
+        if !source_folder || !may_go(name) {
             continue;
         }
         let path = data_dir.join(name);
@@ -1676,6 +1763,7 @@ mod tests {
             checkpoint_problems: problems,
             local: None,
             local_listing: None,
+            additional: Served::default(),
         };
         assert!(report.complete(), "a cleanup problem is no failed apply");
         assert!(

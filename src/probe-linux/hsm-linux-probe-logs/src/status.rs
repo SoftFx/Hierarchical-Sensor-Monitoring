@@ -85,6 +85,38 @@ pub struct ConfigurationStatus {
     pub problem: Option<String>,
 }
 
+/// What became of one additional product's configuration (#2118 part 6c): the one the probe
+/// handed over for it, and whether all of it is in effect beside the own product's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdditionalStatus {
+    /// The product's name, as the key check reported it.
+    pub product: String,
+    /// The version handed over; `None` when its entry could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// All of it is in effect.
+    pub complete: bool,
+    /// Why not, or what Vector did with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+impl AdditionalStatus {
+    /// `applied <version>`, or `<version> not fully applied: <why>`, as the `Other products`
+    /// sensor names it after the product.
+    pub fn line(&self) -> String {
+        let version = self.version.as_deref().unwrap_or("?");
+        match (&self.problem, self.complete) {
+            (None, true) => format!("applied {version}"),
+            (problem, _) => format!(
+                "{version} not fully applied: {}",
+                problem.as_deref().unwrap_or("see the helper's journal")
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LagStatus {
@@ -227,6 +259,14 @@ pub struct Status {
     /// `None` when it was read, or there is none yet. The probe shows it in `Configuration`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover: Option<String>,
+    /// The additional products the probe handed over (#2118 part 6c), by tag; empty when it
+    /// serves none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub additional: BTreeMap<String, AdditionalStatus>,
+    /// Why the additional products' handover could not be read this pass: what was in effect
+    /// for them stays. `None` when it was read, or there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_handover: Option<String>,
     /// What Vector does not read now (#2101), one entry per source or container; empty when it
     /// reads everything it was given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

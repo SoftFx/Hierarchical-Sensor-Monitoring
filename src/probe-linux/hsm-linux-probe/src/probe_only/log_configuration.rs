@@ -503,8 +503,14 @@ fn read_handed_over(path: &Path) -> Option<String> {
 /// put there is followed or reused), mode `0600` (the helper refuses group or other bits; the
 /// file holds the log store's logins), synced, renamed over the file, and the folder synced. The
 /// folder is made `0700` when missing and must be a folder of this user, not a link.
-#[cfg(unix)]
 pub fn write_handover(dir: &Path, text: &str) -> io::Result<()> {
+    write_handover_as(dir, FILE_NAME, text)
+}
+
+/// [`write_handover`] of the file `name` in `dir` (the additional products' handover, #2118
+/// part 6c, is `hsm_linux_probe_logs::additional::FILE_NAME`).
+#[cfg(unix)]
+pub fn write_handover_as(dir: &Path, name: &str, text: &str) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
     match fs::symlink_metadata(dir) {
@@ -523,8 +529,8 @@ pub fn write_handover(dir: &Path, text: &str) -> io::Result<()> {
         }
         Err(error) => return Err(error),
     }
-    let target = dir.join(FILE_NAME);
-    let temp = dir.join(format!(".{FILE_NAME}.tmp"));
+    let target = dir.join(name);
+    let temp = dir.join(format!(".{name}.tmp"));
     // A temp file left by a write that did not finish.
     match fs::remove_file(&temp) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
@@ -550,7 +556,7 @@ pub fn write_handover(dir: &Path, text: &str) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-pub fn write_handover(_dir: &Path, _text: &str) -> io::Result<()> {
+pub fn write_handover_as(_dir: &Path, _name: &str, _text: &str) -> io::Result<()> {
     Err(io::Error::other("the handover is written on Linux only"))
 }
 

@@ -1121,8 +1121,21 @@ defence is its input.
   refused. While product logs are on, the probe checks each key (`GET /api/agent/key` with that key)
   at start, hourly and 5 minutes after a check that got no answer, and posts `Product logs/Other
   products`: `serves also: A, B`, then each problem by line number. A copy of the file readable beyond
-  its owner is refused. No key is logged, printed or posted. Nothing is read for those products yet
-  (parts 6b, 6c).
+  its owner is refused. No key is logged, printed or posted.
+
+- **Other products shipped** (#2118 part 6c, 0.18.13): for each key the check found with
+  `canSendLogs` the probe fetches that product's configuration
+  (`GET /api/agent/log-configuration?platform=linux&as=additional` with that key, never its own) right
+  after each check and every 60 s plus up to 15 s of jitter, and writes them for the helper to
+  `/var/lib/hsm-linux-probe/product-logs/additional-configurations.json` (0600, products' names and
+  configurations, no key; rewritten only when a version changes). The helper applies them with its own
+  configuration into the one Vector: every name carries the product's tag (part 6b, an entry that does
+  not is refused alone), each product's logins go into the one secrets file under its tag, and a
+  product Vector will not run with is left out and tried again later, never taking the own product
+  down. A fetch without an answer keeps what is in effect; 404 empties the product (read positions
+  kept); 401 or 403, or the key removed from the file (seen at the next check that answered for every
+  key), removes the product, its logins and its read positions. `Product logs/Other products` then
+  says `; <product>: applied <version>` or why not for each product.
 - **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
   a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in
   [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md)), and the log
