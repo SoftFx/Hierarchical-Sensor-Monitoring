@@ -200,6 +200,58 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Null(answer.Configuration);
         }
 
+        // === The check of a key for another product (#2118 part 6a) ===
+
+        [Fact]
+        public async Task AKeyCheck_NamesTheProduct_AndWhetherTheKeyMaySendLogs()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var logKey = AddKey(a, LogKey);
+            var plainKey = AddKey(a, AccessKeyModel.FullPermissions);
+
+            var withLogs = hosts.CheckKey(logKey.Id.ToString());
+            var without = hosts.CheckKey(plainKey.Id.ToString());
+
+            Assert.Equal((ProductKeyCheckStatus.Ok, a.DisplayName, true), (withLogs.Status, withLogs.Product, withLogs.CanSendLogs));
+            Assert.Equal((ProductKeyCheckStatus.Ok, a.DisplayName, false), (without.Status, without.Product, without.CanSendLogs));
+            // A check is not a delivery.
+            Assert.Empty(hosts.GetStates(a.Id).Deliveries);
+        }
+
+        [Fact]
+        public async Task AKeyCheck_OfABlockedOrExpiredKey_IsForbidden_AndNamesNoProduct()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var blocked = AddKey(a, LogKey, KeyState.Blocked);
+            var expired = AddKey(a, LogKey, expiration: DateTime.UtcNow.AddDays(-1));
+
+            foreach (var key in new[] { blocked, expired })
+            {
+                var check = hosts.CheckKey(key.Id.ToString());
+
+                Assert.Equal(ProductKeyCheckStatus.Forbidden, check.Status);
+                Assert.Null(check.Product);
+                Assert.False(string.IsNullOrEmpty(check.Message));
+                Assert.DoesNotContain(key.Id.ToString(), check.Message, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("not-a-key")]
+        [InlineData("6f0f8c34-3f5e-4bcb-9a52-6d1d00002038")]
+        public void AKeyCheck_OfAnUnknownKey_IsUnauthorized(string header)
+        {
+            var (_, hosts) = CreateServices();
+
+            var check = hosts.CheckKey(header);
+
+            Assert.Equal(ProductKeyCheckStatus.Unauthorized, check.Status);
+            Assert.Null(check.Product);
+        }
+
         [Fact]
         public async Task TheAccessKey_NeverAppearsInTheConfiguration()
         {
@@ -843,9 +895,9 @@ namespace HSMServer.Core.Tests.ProductLogs
             return _valuesCache.GetProduct(product.Id);
         }
 
-        private AccessKeyModel AddKey(ProductModel product, KeyPermissions permissions, KeyState state = KeyState.Active)
+        private AccessKeyModel AddKey(ProductModel product, KeyPermissions permissions, KeyState state = KeyState.Active, DateTime? expiration = null)
         {
-            var key = new AccessKeyModel(Guid.NewGuid(), product.Id) { ExpirationTime = DateTime.MaxValue }
+            var key = new AccessKeyModel(Guid.NewGuid(), product.Id) { ExpirationTime = expiration ?? DateTime.MaxValue }
                 .Update(new AccessKeyUpdate(Guid.Empty, state) { Permissions = permissions, DisplayName = Unique("key") });
 
             Assert.NotNull(_valuesCache.AddAccessKey(key));
