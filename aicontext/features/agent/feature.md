@@ -1065,6 +1065,13 @@ the real `vector.exe`, `tests/windows_vector.rs` `vector_validates_only_this_hos
 agent lanes) and `this_host_reads_only_its_own_folder_end_to_end` (delivery to a receiver; needs
 `--features insecure-test-sinks`, run by hand).
 
+0.9.10 (CI run 48289393927, the shared crate): a refusal Vector counts while the agent waits for its
+reload, only of a configuration that did not load (`error_code=config_load`) while the files on disk
+now validate with `local`, is no longer taken for the change's (Vector's own folder watch may have
+reloaded an earlier state of `local`); the wait goes on for the reload of the change. A file rolled
+back reports the version kept (the one in effect before), not an empty one. The rules are the Linux
+agent's 0.18.10: `linux-probe/feature.md` → the reload confirmation. No C++ change.
+
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 
 The agent's lanes (`agent-windows-build.yml` per PR, `agent-release.yml` before a release) run on

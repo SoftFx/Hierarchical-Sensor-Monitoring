@@ -32,6 +32,9 @@ enum Reload {
     Refuse,
     /// Never finishes reloading (a sink in retry).
     Hang,
+    /// First counts a refusal of the configuration on disk from before the change (Vector's own
+    /// watch reloading an earlier state of the `local` folder), then the reload of the change.
+    StaleRefusalThenConfirm,
 }
 
 #[derive(Debug)]
@@ -44,6 +47,8 @@ struct World {
     scrapes: usize,
     reloaded: f64,
     errors: f64,
+    /// Of `errors`, the refusals of a configuration that did not load.
+    config_load_errors: f64,
     calls: Vec<&'static str>,
     /// The sources' read errors Vector reports (#2101); `None` while that reading is unavailable
     /// (its metrics connection closed after the scrape).
@@ -76,6 +81,7 @@ impl VectorService for FakeService {
         world.active = !world.dead_after_restart;
         world.reloaded = 0.0;
         world.errors = 0.0;
+        world.config_load_errors = 0.0;
         // The second restart (the rollback) brings it back.
         world.dead_after_restart = false;
         Ok(())
@@ -100,11 +106,19 @@ impl MetricsSource for FakeMetrics {
                 Reload::Confirm => world.reloaded += 1.0,
                 Reload::Refuse => world.errors += 1.0,
                 Reload::Hang => {}
+                Reload::StaleRefusalThenConfirm => {
+                    world.errors += 1.0;
+                    world.config_load_errors += 1.0;
+                }
             }
+        }
+        if world.scrapes == 3 && world.reload == Reload::StaleRefusalThenConfirm {
+            world.reloaded += 1.0;
         }
         Ok(VectorMetrics {
             reloaded_total: world.reloaded,
             reload_errors_total: world.errors,
+            config_load_errors_total: world.config_load_errors,
             errors_total: world.errors,
             discarded_events_total: 0.0,
             uptime_seconds: None,
@@ -236,6 +250,7 @@ fn new_world() -> Shared {
         scrapes: 0,
         reloaded: 0.0,
         errors: 0.0,
+        config_load_errors: 0.0,
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
     }))
@@ -996,6 +1011,49 @@ fn a_reload_vector_refuses_puts_the_last_good_files_back() {
         AppliedState::read(&host.applier.layout.applied_file()).files["app.json"],
         "r1"
     );
+}
+
+/// A refusal Vector counts after the change was taken but of the configuration as it was before
+/// (its own folder watch reloading an earlier state of `local`, CI run 48289393927) is not the
+/// change's: what is on disk validates, so the apply waits for the reload of the change.
+#[test]
+fn a_refusal_of_what_was_on_disk_before_the_change_is_not_taken_for_its_own() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    host.world.borrow_mut().reload = Reload::StaleRefusalThenConfirm;
+    let changed = app_with("/var/log/hsm/app/*.out");
+    let report = host.apply(&configuration(
+        "v2",
+        vec![file("app.json", "r2", changed.clone())],
+    ));
+    assert_eq!(report.vector, VectorOutcome::Reloaded, "{report:#?}");
+    assert_eq!(
+        report.files["app.json"],
+        FileOutcome::Applied {
+            version: "r2".into()
+        }
+    );
+    assert_eq!(host.config("app.json"), Some(rendered(&changed)));
+}
+
+/// A change Vector did refuse is rolled back, and the report names the version kept: the one in
+/// effect before, not an empty one (CI run 48289393927 showed `kept: Some("")`).
+#[test]
+fn a_rolled_back_change_reports_the_version_kept() {
+    let mut host = Host::new();
+    host.apply(&configuration("v1", vec![file("app.json", "r1", app())]));
+    host.world.borrow_mut().reload = Reload::Refuse;
+    let report = host.apply(&configuration(
+        "v2",
+        vec![file("app.json", "r2", app_with("/var/log/hsm/app/*.out"))],
+    ));
+    match &report.files["app.json"] {
+        FileOutcome::Refused { version, kept, .. } => {
+            assert_eq!(version, "r2");
+            assert_eq!(kept.as_deref(), Some("r1"), "{report:#?}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -2017,6 +2075,7 @@ fn every_helper_pass_sweeps_the_read_positions_of_sources_that_are_gone() {
         scrapes: 0,
         reloaded: 0.0,
         errors: 0.0,
+        config_load_errors: 0.0,
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
     }));
@@ -2176,6 +2235,7 @@ fn a_handover_the_helper_cannot_take_is_named_in_its_status() {
         scrapes: 0,
         reloaded: 0.0,
         errors: 0.0,
+        config_load_errors: 0.0,
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
     }));
@@ -2276,6 +2336,7 @@ fn not_read_helper(name: &str) -> (PathBuf, Shared, NotReadHelper) {
         scrapes: 0,
         reloaded: 0.0,
         errors: 0.0,
+        config_load_errors: 0.0,
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
     }));

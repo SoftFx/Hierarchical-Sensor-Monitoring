@@ -140,15 +140,26 @@ pub fn base_file(layout: &Layout, secrets_file: &Path) -> String {
 }
 
 /// A folder only its owner (root) writes: 0700, or 0750 with Vector's group reading it.
+/// Created when missing, and its group and mode set only when they differ: a `chown` or `chmod`
+/// of `config` is a change Vector's folder watch reloads on, even when it changes nothing, and a
+/// pass that changes nothing must not make Vector reload (with a broken `local` file it refused,
+/// and a later apply took that refusal for its own, CI run 48289393927).
 fn own_dir(path: &Path, group: Option<u32>) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
     fs::create_dir_all(path).map_err(|error| io_error("create", path, error))?;
+    let meta = fs::metadata(path).map_err(|error| io_error("stat", path, error))?;
     if let Some(group) = group {
-        std::os::unix::fs::chown(path, None, Some(group))
-            .map_err(|error| io_error("chown", path, error))?;
+        if meta.gid() != group {
+            std::os::unix::fs::chown(path, None, Some(group))
+                .map_err(|error| io_error("chown", path, error))?;
+        }
     }
     let mode = if group.is_some() { 0o750 } else { 0o700 };
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|error| io_error("chmod", path, error))
+    if meta.mode() & 0o7777 != mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|error| io_error("chmod", path, error))?;
+    }
+    Ok(())
 }
 
 /// Vector's data directory: Vector's own (its unit's `StateDirectory=` makes it so); created here
