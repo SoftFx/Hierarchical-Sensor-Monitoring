@@ -500,16 +500,16 @@ pub unsafe extern "C" fn hsm_logs_product_keys_report(
     guarded(error, || {
         let input: KeysReportJson = serde_json::from_str(text(report_json, "report_json")?)
             .map_err(|e| format!("report_json: {e}"))?;
+        let own_key = optional(own_key, "own_key")?;
         let parsed = match &input.file_problem {
             Some(problem) => product_keys::Parsed {
                 keys: Vec::new(),
                 problems: vec![product_keys::Problem::file(problem.clone())],
             },
-            None => product_keys::parse_bytes(
-                bytes(file_bytes, file_length)?,
-                optional(own_key, "own_key")?,
-            ),
+            None => product_keys::parse_bytes(bytes(file_bytes, file_length)?, own_key),
         };
+        // What the server says is quoted without any key the agent holds (#2118 part 6c).
+        let keys = product_keys::keys_of(&parsed, own_key);
         let mut checks = Vec::new();
         for key in &parsed.keys {
             let answer: product_keys::Answer =
@@ -524,7 +524,7 @@ pub unsafe extern "C" fn hsm_logs_product_keys_report(
                     }) => Err(error.clone()),
                     _ => Err("no answer was handed over".into()),
                 };
-            checks.push((key.line(), product_keys::check_of(&answer, key.expose())));
+            checks.push((key.line(), product_keys::check_of(&answer, &keys)));
         }
         let report = product_keys::report(&input.file, &parsed, &checks);
         Ok(into_c(
@@ -1154,12 +1154,14 @@ mod tests {
     }
 
     /// The keys of other products (#2118 part 6a) over the C ABI: parsed, reported and added by the
-    /// shared code, and no message names a key.
+    /// shared code, and no message names a key: not even another key of the file, or the agent's
+    /// own, that the server's answer for one key carries (#2118 part 6c).
     #[test]
     fn product_keys_are_parsed_reported_and_added_without_a_key_in_any_message() {
         const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        const B: &str = "2c1d7e4a-9b3f-4e8d-a1c2-5f6e7d8c9b0a";
         const OWN: &str = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
-        let file = format!("{A}\nnot a key\n{OWN}\n");
+        let file = format!("{A}\n{B}\nnot a key\n{OWN}\n");
         let own = CString::new(OWN).unwrap();
         let mut error: *mut c_char = std::ptr::null_mut();
 
@@ -1174,11 +1176,18 @@ mod tests {
         };
         assert!(error.is_null());
         let parsed: Value = serde_json::from_str(&take(parsed)).unwrap();
-        assert_eq!(parsed, json!({"keys": [{"line": 1, "key": A}]}));
+        assert_eq!(
+            parsed,
+            json!({"keys": [{"line": 1, "key": A}, {"line": 2, "key": B}]})
+        );
 
         let input = CString::new(
             json!({"file": r"C:\ProgramData\HSM Agent\product-keys.txt",
-                   "answers": [{"line": 1, "status": 403, "body": format!("AccessKey {A} is blocked.")}]})
+                   "answers": [
+                       {"line": 1, "status": 403, "body": format!("AccessKey {A} is blocked.")},
+                       {"line": 2, "status": 200,
+                        "body": json!({"product": format!("Gateway {A} {OWN}"), "canSendLogs": true}).to_string()}
+                   ]})
             .to_string(),
         )
         .unwrap();
@@ -1197,18 +1206,18 @@ mod tests {
         let value = report["value"].as_str().unwrap();
         assert!(
             value.starts_with(
-                r"serves no other product; a key in C:\ProgramData\HSM Agent\product-keys.txt line 1: the server refuses this key: AccessKey <key> is blocked."
+                r"serves also: Gateway <key> <key>; a key in C:\ProgramData\HSM Agent\product-keys.txt line 1: the server refuses this key: AccessKey <key> is blocked."
             ),
             "{value}"
         );
-        assert!(value.contains("line 2: not an access key"), "{value}");
+        assert!(value.contains("line 3: not an access key"), "{value}");
         assert!(
-            value.contains("line 3: this agent's own access key"),
+            value.contains("line 4: this agent's own access key"),
             "{value}"
         );
         assert_eq!(report["error"], true);
         assert!(
-            !value.contains(&A[..8]) && !value.contains(&OWN[..8]),
+            !value.contains(&A[..8]) && !value.contains(&B[..8]) && !value.contains(&OWN[..8]),
             "{value}"
         );
 
@@ -1225,7 +1234,7 @@ mod tests {
         };
         let added: Value = serde_json::from_str(&take(added)).unwrap();
         assert_eq!(added["added"], true);
-        assert_eq!(added["line"], 4);
+        assert_eq!(added["line"], 5);
         assert_eq!(
             added["text"],
             format!("{file}7c9e6679-7425-40de-944b-e07fc1f90ae7\n")

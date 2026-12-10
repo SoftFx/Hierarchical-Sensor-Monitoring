@@ -16,8 +16,13 @@
 //! through a collector made for the check with the probe's own address and TLS settings and never
 //! started) right after the probe starts, every hour, after 5 minutes when a check got no answer,
 //! and when the file changes; and posts what the shared crate makes of it
-//! (`hsm_linux_probe_logs::product_keys::report`). No file: no value. Nothing ships for those
-//! products yet (#2118 parts 6b, 6c). No key is ever logged or posted.
+//! (`hsm_linux_probe_logs::product_keys::report`). No file: no value. No key is ever logged or
+//! posted.
+//!
+//! The products whose keys may send logs are shipped (#2118 part 6c, `additional`): after every
+//! check and every minute or so, each one's configuration is fetched with its key and handed to
+//! the helper beside the own one; the sensor then says, after the check's report, what became of
+//! each (`; <product>: applied <version>`, or why not, from the helper's status).
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -27,9 +32,13 @@ use std::time::{Duration, Instant};
 
 use hsm_collector::{Collector, CollectorOptions, SensorOptions, SensorStatus, StringSensor};
 use hsm_linux_probe_logs::product_keys::{
-    self, check_of, parse_bytes, Answer, Parsed, Problem, Report, CHECK_PERIOD_SECS, CREDENTIAL,
-    LINUX_FILE, MAX_ANSWER_BYTES, MAX_BYTES, PATH, RETRY_SECS,
+    self, check_of, complete, keys_of, parse_bytes, served_lines, with_products, Answer, Key,
+    Parsed, Problem, Report, CHECK_PERIOD_SECS, CREDENTIAL, LINUX_FILE, MAX_ANSWER_BYTES,
+    MAX_BYTES, PATH, RETRY_SECS,
 };
+use hsm_linux_probe_logs::status::Status;
+
+use super::additional::{CollectorConfigurationFetch, ConfigurationFetch, ServedKey, Shipper};
 use hsm_linux_probe_logs::sensors::{path, OTHER_PRODUCTS, OTHER_PRODUCTS_DESCRIPTION};
 
 use super::Source;
@@ -120,14 +129,22 @@ impl<C: KeyCheck> Checker<C> {
         Some(digest)
     }
 
-    /// Read, check every key, report. `None`: there is no file.
+    /// Read, check every key, report. `None`: there is no file. (The tests read the report alone.)
+    #[cfg(test)]
     pub fn run(&self) -> Option<Report> {
-        let parsed = match self.read()? {
+        self.check().map(|checked| checked.report)
+    }
+
+    /// Read, check every key and report, with the keys of the products served (#2118 part 6c).
+    /// `None`: there is no file.
+    pub fn check(&self) -> Option<Checked> {
+        let bytes = self.read()?;
+        let own = self
+            .own_key_file
+            .as_deref()
+            .and_then(|path| Secret::read_from_file(path).ok());
+        let parsed = match bytes {
             Ok(mut bytes) => {
-                let own = self
-                    .own_key_file
-                    .as_deref()
-                    .and_then(|path| Secret::read_from_file(path).ok());
                 let parsed = parse_bytes(&bytes, own.as_ref().map(Secret::expose));
                 product_keys::wipe_bytes(&mut bytes);
                 parsed
@@ -137,28 +154,73 @@ impl<C: KeyCheck> Checker<C> {
                 problems: vec![problem],
             },
         };
-        let checks: Vec<_> = parsed
-            .keys
-            .iter()
-            .map(|key| {
-                (
-                    key.line(),
-                    check_of(&self.check.get(key.expose()), key.expose()),
-                )
-            })
-            .collect();
-        Some(product_keys::report(&self.shown, &parsed, &checks))
+        // What the server says of one key is quoted without any key the probe holds.
+        let checks: Vec<_> = {
+            let keys = keys_of(&parsed, own.as_ref().map(Secret::expose));
+            parsed
+                .keys
+                .iter()
+                .map(|key| (key.line(), check_of(&self.check.get(key.expose()), &keys)))
+                .collect()
+        };
+        let report = product_keys::report(&self.shown, &parsed, &checks);
+        let complete = complete(&parsed, &checks);
+        let lines = served_lines(&checks);
+        let mut served = Vec::new();
+        let mut others = Vec::new();
+        for key in parsed.keys {
+            match lines.iter().find(|(line, _)| *line == key.line()) {
+                Some((_, product)) => served.push(ServedKey {
+                    key,
+                    product: product.clone(),
+                }),
+                None => others.push(key),
+            }
+        }
+        Some(Checked {
+            report,
+            served,
+            others,
+            own,
+            complete,
+        })
     }
 }
 
-/// The source: [`Checker`] on its schedule, posted on `Product logs/Other products`.
-pub struct ProductKeys<'c, C> {
+/// What a check found: the report, the keys of the products served (the first key of each
+/// product that may send logs), and whether it said something final of every key.
+pub struct Checked {
+    pub report: Report,
+    pub served: Vec<ServedKey>,
+    /// The other keys of the file and the probe's own: what the server says of a product is
+    /// quoted without them too.
+    pub others: Vec<Key>,
+    pub own: Option<Secret>,
+    pub complete: bool,
+}
+
+/// The source: [`Checker`] on its schedule, posted on `Product logs/Other products`, and the
+/// products it serves shipped ([`Shipper`]).
+pub struct ProductKeys<'c, C, F> {
     collector: &'c Collector,
     checker: Checker<C>,
     sensor: Option<StringSensor<'c>>,
     /// The digest of the file the last check read, and when the next is due.
     checked: Option<Option<u64>>,
     next: Option<Instant>,
+    /// The last check's report (`None`: no file).
+    report: Option<Report>,
+    /// The keys of the products served, from the last check, and whether it was final.
+    served: Vec<ServedKey>,
+    /// The other keys the probe holds, from the last check: kept out of what is reported.
+    others: Vec<Key>,
+    own: Option<Secret>,
+    complete: bool,
+    shipper: Shipper<F>,
+    /// The helper's status, where it reports what it applied of each product.
+    status_path: PathBuf,
+    /// The last value posted: an unchanged one is posted again only after a check.
+    posted: Option<Report>,
     /// The last report logged, so a repeat is not logged again.
     logged: Option<Report>,
 }
@@ -170,6 +232,7 @@ pub fn register<'c>(
     config: &ProductLogsConfig,
     template: CollectorOptions,
     own_key_file: Option<PathBuf>,
+    status_path: &Path,
     logger: &Logger,
 ) -> Option<Box<dyn Source + 'c>> {
     if !config.enabled {
@@ -182,6 +245,14 @@ pub fn register<'c>(
          {CREDENTIAL}) and checked every {} min",
         CHECK_PERIOD_SECS / 60
     ));
+    let shipper = Shipper::new(
+        super::log_configuration::handover_dir(std::env::var_os("STATE_DIRECTORY").as_deref()),
+        CollectorConfigurationFetch {
+            template: template.clone(),
+            should_cancel: crate::shutdown::is_requested,
+        },
+        jitter_seed(),
+    );
     Some(Box::new(ProductKeys {
         collector,
         checker: Checker {
@@ -196,8 +267,24 @@ pub fn register<'c>(
         sensor: None,
         checked: None,
         next: None,
+        report: None,
+        served: Vec::new(),
+        others: Vec::new(),
+        own: None,
+        complete: false,
+        shipper,
+        status_path: status_path.to_path_buf(),
+        posted: None,
         logged: None,
     }))
+}
+
+/// A seed for the rounds' jitter that differs between hosts and starts.
+fn jitter_seed() -> u64 {
+    let mut hasher = DefaultHasher::new();
+    std::process::id().hash(&mut hasher);
+    std::time::SystemTime::now().hash(&mut hasher);
+    hasher.finish()
 }
 
 /// A check is due at the first sample, when the file changed since the last one (`checked`: the
@@ -211,7 +298,7 @@ fn due(
     checked != Some(digest) || next.is_none_or(|next| now >= next)
 }
 
-impl<'c, C: KeyCheck> ProductKeys<'c, C> {
+impl<'c, C: KeyCheck, F: ConfigurationFetch> ProductKeys<'c, C, F> {
     fn post(&mut self, report: &Report, logger: &Logger) {
         if self.sensor.is_none() {
             let options = SensorOptions::default()
@@ -241,7 +328,7 @@ impl<'c, C: KeyCheck> ProductKeys<'c, C> {
     }
 }
 
-impl<C: KeyCheck> Source for ProductKeys<'_, C> {
+impl<C: KeyCheck, F: ConfigurationFetch> Source for ProductKeys<'_, C, F> {
     fn name(&self) -> &'static str {
         "product keys"
     }
@@ -253,18 +340,51 @@ impl<C: KeyCheck> Source for ProductKeys<'_, C> {
     fn sample(&mut self, logger: &Logger) {
         let now = Instant::now();
         let digest = self.checker.digest();
-        if !due(self.checked, self.next, now, digest) {
-            return;
+        let check_due = due(self.checked, self.next, now, digest);
+        if check_due {
+            let checked = self.checker.check();
+            self.checked = Some(digest);
+            let wait = match &checked {
+                Some(checked) if checked.report.retry_soon => RETRY_SECS,
+                _ => CHECK_PERIOD_SECS,
+            };
+            self.next = Some(now + Duration::from_secs(wait));
+            match checked {
+                Some(checked) => {
+                    self.report = Some(checked.report);
+                    self.served = checked.served;
+                    self.others = checked.others;
+                    self.own = checked.own;
+                    self.complete = checked.complete;
+                }
+                // No file: no key, and that is final.
+                None => {
+                    self.report = None;
+                    self.served = Vec::new();
+                    self.others = Vec::new();
+                    self.own = None;
+                    self.complete = true;
+                }
+            }
         }
-        let report = self.checker.run();
-        self.checked = Some(digest);
-        let wait = match &report {
-            Some(report) if report.retry_soon => RETRY_SECS,
-            _ => CHECK_PERIOD_SECS,
-        };
-        self.next = Some(now + Duration::from_secs(wait));
+        // The products served (#2118 part 6c): right after a check, then every minute or so.
+        if check_due || self.shipper.due(now) {
+            let keys: Vec<&str> = self
+                .served
+                .iter()
+                .map(|served| served.key.expose())
+                .chain(self.others.iter().map(Key::expose))
+                .chain(self.own.as_ref().map(Secret::expose))
+                .collect();
+            self.shipper
+                .round(&self.served, &keys, self.complete, now, logger);
+        }
+        let status = std::fs::read_to_string(&self.status_path)
+            .ok()
+            .and_then(|text| Status::parse(&text).ok());
+        let states = self.shipper.states(&self.served, status.as_ref());
         // The file gone after a value was posted: say so rather than leave the last value standing.
-        let report = report.or_else(|| {
+        let report = self.report.clone().or_else(|| {
             self.sensor.is_some().then(|| Report {
                 value: "serves no other product".into(),
                 error: false,
@@ -274,7 +394,12 @@ impl<C: KeyCheck> Source for ProductKeys<'_, C> {
         let Some(report) = report else {
             return;
         };
+        let report = with_products(report, &states);
+        if !check_due && self.posted.as_ref() == Some(&report) {
+            return;
+        }
         self.post(&report, logger);
+        self.posted = Some(report.clone());
         if self.logged.as_ref() != Some(&report) {
             let line = format!("product logs: {OTHER_PRODUCTS}: {}", report.value);
             if report.error {

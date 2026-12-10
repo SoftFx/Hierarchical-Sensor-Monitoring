@@ -53,6 +53,27 @@ struct World {
     /// The sources' read errors Vector reports (#2101); `None` while that reading is unavailable
     /// (its metrics connection closed after the scrape).
     read_errors: Option<ReadErrors>,
+    /// Instead of `reload`: Vector watches this config folder and refuses every state of it in
+    /// which a file holds the marker, and loads every other (the folder's state last seen).
+    breaker: Option<(PathBuf, &'static str, u64)>,
+}
+
+/// The state of a config folder (names and contents), and whether a file holds `marker`.
+fn folder_state(dir: &Path, marker: &str) -> (u64, bool) {
+    use std::hash::{Hash, Hasher};
+    let mut names: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+        .unwrap_or_default();
+    names.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut broken = false;
+    for name in names {
+        let text = fs::read_to_string(&name).unwrap_or_default();
+        broken |= text.contains(marker);
+        name.hash(&mut hasher);
+        text.hash(&mut hasher);
+    }
+    (hasher.finish(), broken)
 }
 
 type Shared = Rc<RefCell<World>>;
@@ -101,7 +122,17 @@ impl MetricsSource for FakeMetrics {
             return Err("connection refused".into());
         }
         world.scrapes += 1;
-        if world.scrapes == 2 {
+        if let Some((dir, marker, seen)) = world.breaker.clone() {
+            let (state, broken) = folder_state(&dir, marker);
+            if state != seen {
+                world.breaker = Some((dir, marker, state));
+                if broken {
+                    world.errors += 1.0;
+                } else {
+                    world.reloaded += 1.0;
+                }
+            }
+        } else if world.scrapes == 2 {
             match world.reload {
                 Reload::Confirm => world.reloaded += 1.0,
                 Reload::Refuse => world.errors += 1.0,
@@ -253,6 +284,7 @@ fn new_world() -> Shared {
         config_load_errors: 0.0,
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
+        breaker: None,
     }))
 }
 
@@ -2078,6 +2110,7 @@ fn every_helper_pass_sweeps_the_read_positions_of_sources_that_are_gone() {
         config_load_errors: 0.0,
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
+        breaker: None,
     }));
     let applier = fake_applier(
         &dir,
@@ -2238,6 +2271,7 @@ fn a_handover_the_helper_cannot_take_is_named_in_its_status() {
         config_load_errors: 0.0,
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
+        breaker: None,
     }));
     let applier = fake_applier(
         &dir,
@@ -2339,6 +2373,7 @@ fn not_read_helper(name: &str) -> (PathBuf, Shared, NotReadHelper) {
         config_load_errors: 0.0,
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
+        breaker: None,
     }));
     let applier = fake_applier(
         &dir,
@@ -2736,4 +2771,810 @@ fn a_helper_applies_only_the_folders_marked_for_its_host() {
     assert_eq!(in_effect(), ["00-base.json", "c.json", "pipeline.json"]);
     assert_eq!(mask_inputs(), json!(["stamp-c"]));
     fs::remove_dir_all(&dir).unwrap();
+}
+
+// #2118 part 6c: other products shipped beside the own one.
+
+/// A source of the additional product `tag`, as its tagged answer names it (part 6b).
+fn tagged_source(tag: &str, name: &str, vrl: &str) -> Value {
+    json!({
+        "sources": {format!("{tag}-src-{name}"): {
+            "type": "file", "include": [format!("/var/log/hsm/{tag}-{name}/*.log")],
+            "maxLineBytes": 4096, "retentionSecs": 86400
+        }},
+        "transforms": {format!("{tag}-stamp-{name}"): {
+            "type": "remap", "inputs": [format!("{tag}-src-{name}")], "source": vrl
+        }}
+    })
+}
+
+/// The additional answer of the product `tag`: one file per source, its logins, and the known
+/// sources it names (`None`: none).
+fn tagged_product(
+    tag: &str,
+    version: &str,
+    sources: &[(&str, &str)],
+    known: Option<&[&str]>,
+) -> HostConfiguration {
+    HostConfiguration {
+        version: version.into(),
+        files: sources
+            .iter()
+            .map(|(name, vrl)| {
+                file(
+                    &format!("{tag}-source-{name}.json"),
+                    "r1",
+                    tagged_source(tag, name, vrl),
+                )
+            })
+            .collect(),
+        secrets: Secrets(BTreeMap::from([
+            (format!("{tag}.short_user"), format!("{tag}-writer")),
+            (format!("{tag}.short_password"), "pw-not-real-either".into()),
+        ])),
+        known_sources: known.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
+    }
+}
+
+fn served(products: &[(&str, Option<&[&str]>)]) -> hsm_linux_probe_logs::additional::Served {
+    hsm_linux_probe_logs::additional::Served {
+        tags: Some(
+            products
+                .iter()
+                .map(|(tag, known)| {
+                    (
+                        tag.to_string(),
+                        known.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
+                    )
+                })
+                .collect(),
+        ),
+    }
+}
+
+impl Host {
+    /// Apply the own configuration with `products` beside it, for the products `served`.
+    fn apply_products(
+        &mut self,
+        own: &HostConfiguration,
+        products: &[&HostConfiguration],
+        served: &hsm_linux_probe_logs::additional::Served,
+    ) -> hsm_linux_probe_logs::apply::ApplyReport {
+        let products: Vec<hsm_linux_probe_logs::additional::Product> = products
+            .iter()
+            .map(|configuration| hsm_linux_probe_logs::additional::Product {
+                tag: configuration.files[0].name[..9].to_string(),
+                product: "P".into(),
+                configuration: (*configuration).clone(),
+            })
+            .collect();
+        let refs: Vec<_> = products.iter().collect();
+        let (merged, refused) = hsm_linux_probe_logs::additional::merge(own, &refs);
+        assert!(refused.is_empty(), "{refused:?}");
+        {
+            let mut world = self.world.borrow_mut();
+            world.scrapes = 0;
+            world.calls.clear();
+        }
+        let policy = self.policy.clone();
+        self.applier.apply_with(&merged, served, &policy)
+    }
+}
+
+/// Codex's finding on part 6b: the sweep knew only `src-*`. An additional product's removed
+/// source loses its read positions like an own one, a product served no more loses all of its,
+/// one whose configuration names no known sources keeps them, and the own product's are kept
+/// exactly as before. While the products are not known, no tagged folder is touched.
+#[test]
+fn an_additional_products_read_positions_follow_its_product_and_the_own_ones_stay() {
+    let mut host = Host::new();
+    let own = configuration("v1", two_sources());
+    let a1 = tagged_product(
+        "p0000000a",
+        "a1",
+        &[("x", ".x = 1"), ("y", ".y = 1")],
+        Some(&[]),
+    );
+    let report = host.apply_products(&own, &[&a1], &served(&[("p0000000a", Some(&[]))]));
+    assert!(report.complete(), "{report:#?}");
+    checkpoints(
+        &host,
+        &[
+            "src-a",
+            "src-b",
+            "p0000000a-src-x",
+            "p0000000a-src-y",
+            "p0000000b-src-z",
+            "p0000000c-src-w",
+        ],
+    );
+    fs::create_dir_all(host.applier.layout.data_dir().join("p0000000a-buffer")).unwrap();
+
+    // A's source y is removed; B is served no more; C names no known sources.
+    let a2 = tagged_product("p0000000a", "a2", &[("x", ".x = 1")], Some(&[]));
+    let report = host.apply_products(
+        &own,
+        &[&a2],
+        &served(&[("p0000000a", Some(&[])), ("p0000000c", None)]),
+    );
+    assert_eq!(report.vector, VectorOutcome::Reloaded, "{report:#?}");
+    assert_eq!(
+        report.checkpoints_removed,
+        vec!["p0000000a-src-y".to_string(), "p0000000b-src-z".to_string()]
+    );
+    assert_eq!(
+        data_names(&host),
+        vec![
+            "p0000000a-buffer",
+            "p0000000a-src-x",
+            "p0000000c-src-w",
+            "src-a",
+            "src-b"
+        ]
+    );
+    // The own product's part of the report knows nothing of A, and A's nothing of the own.
+    assert!(report
+        .part(None)
+        .files
+        .keys()
+        .all(|n| !n.starts_with('p') || n == "pipeline.json"));
+    assert_eq!(
+        report.part(Some("p0000000a")).checkpoints_removed,
+        vec!["p0000000a-src-y".to_string()]
+    );
+
+    // The products are not known (a handover the helper could not read): nothing tagged goes,
+    // and the own rule is as before.
+    checkpoints(&host, &["p0000000b-src-z"]);
+    let mut report = host.apply_products(&own, &[&a2], &Default::default());
+    assert!(report.checkpoints_removed.is_empty(), "{report:#?}");
+    assert!(host.applier.sweep_checkpoints(&own, &mut report).is_empty());
+
+    // A's key is removed: every folder of A goes, the own ones stay.
+    let report = host.apply_products(&own, &[], &served(&[]));
+    assert_eq!(
+        report.checkpoints_removed,
+        vec![
+            "p0000000a-src-x".to_string(),
+            "p0000000b-src-z".to_string(),
+            "p0000000c-src-w".to_string()
+        ]
+    );
+    assert_eq!(
+        data_names(&host),
+        vec!["p0000000a-buffer", "src-a", "src-b"]
+    );
+
+    // An own configuration that names no known sources keeps the own folders, and an additional
+    // product's still follow it.
+    checkpoints(&host, &["src-gone", "p0000000d-src-v"]);
+    let unknown_own = HostConfiguration {
+        known_sources: None,
+        ..own.clone()
+    };
+    let report = host.apply_products(&unknown_own, &[], &served(&[]));
+    assert_eq!(
+        report.checkpoints_removed,
+        vec!["p0000000d-src-v".to_string()]
+    );
+    assert!(data_names(&host).contains(&"src-gone".to_string()));
+}
+
+/// The products' logins share the one secrets file, each under its own tag; a product removed
+/// takes its logins and files with it, and the own ones stay.
+#[test]
+fn the_products_logins_share_one_secrets_file_and_go_with_their_product() {
+    let mut host = Host::new();
+    let own = configuration("v1", two_sources());
+    let a = tagged_product("p0000000a", "a1", &[("x", ".x = 1")], Some(&[]));
+    let b = tagged_product("p0000000b", "b1", &[("y", ".y = 1")], Some(&[]));
+    let both = served(&[("p0000000a", Some(&[])), ("p0000000b", Some(&[]))]);
+    let report = host.apply_products(&own, &[&a, &b], &both);
+    assert!(report.complete(), "{report:#?}");
+    let keys = |host: &Host| -> Vec<String> {
+        let text = fs::read_to_string(host.applier.layout.secrets_file()).unwrap();
+        serde_json::from_str::<BTreeMap<String, String>>(&text)
+            .unwrap()
+            .into_keys()
+            .collect()
+    };
+    assert_eq!(
+        keys(&host),
+        [
+            "p0000000a.short_password",
+            "p0000000a.short_user",
+            "p0000000b.short_password",
+            "p0000000b.short_user",
+            "short_password",
+            "short_user"
+        ]
+    );
+    assert!(host.config("p0000000a-source-x.json").is_some());
+    assert!(host.config("p0000000b-source-y.json").is_some());
+
+    let report = host.apply_products(&own, &[&a], &served(&[("p0000000a", Some(&[]))]));
+    assert!(report.complete(), "{report:#?}");
+    assert_eq!(
+        keys(&host),
+        [
+            "p0000000a.short_password",
+            "p0000000a.short_user",
+            "short_password",
+            "short_user"
+        ]
+    );
+    assert!(host.config("p0000000b-source-y.json").is_none());
+    assert_eq!(
+        report.files.get("p0000000b-source-y.json"),
+        Some(&FileOutcome::Removed)
+    );
+    assert!(host.config("a.json").is_some() && host.config("pipeline.json").is_some());
+}
+
+/// A helper with the own handover and the additional products' beside it, the policy's defaults
+/// (no sink), and a Vector that confirms every reload.
+struct ProductsHelper {
+    dir: PathBuf,
+    world: Shared,
+    helper: hsm_linux_probe_logs::helper::Helper<FakeValidator, FakeService, FakeMetrics>,
+}
+
+impl ProductsHelper {
+    fn new() -> ProductsHelper {
+        use hsm_linux_probe_logs::deletion::Deleter;
+        use hsm_linux_probe_logs::helper::{Helper, Settings};
+        let dir = scratch_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let me = fs::metadata(&dir).unwrap().uid();
+        let world = new_world();
+        let applier = fake_applier(
+            &dir,
+            &world,
+            &Rc::new(RefCell::new(0)),
+            &Rc::new(RefCell::new(Vec::new())),
+            None,
+        );
+        let settings = Settings {
+            host_configuration: dir.join("host-configuration.json"),
+            policy: dir.join("no-policy.json"),
+            owners: vec![me],
+            unit_folder: None,
+            deletion_period: Duration::from_secs(300),
+            retry_period: Duration::from_secs(3600),
+        };
+        let deleter = Deleter::new(
+            Policy::default(),
+            dir.join("logs"),
+            dir.join("proc"),
+            dir.join("deleting.json"),
+        );
+        let mut helper = Helper::new(applier, deleter, settings);
+        helper.host_names = Some(vec!["web-1".into()]);
+        ProductsHelper { dir, world, helper }
+    }
+
+    /// From now on Vector refuses every state of its config folder with a file holding `marker`.
+    fn break_on(&self, marker: &'static str) {
+        let dir = self.helper.applier.layout.config_dir();
+        let (state, _) = folder_state(&dir, marker);
+        self.world.borrow_mut().breaker = Some((dir, marker, state));
+    }
+
+    /// The helper restarted (an upgrade): what it kept in memory is gone, the host's files stay.
+    fn restart(&mut self) {
+        use hsm_linux_probe_logs::deletion::Deleter;
+        use hsm_linux_probe_logs::helper::Helper;
+        let applier = fake_applier(
+            &self.dir,
+            &self.world,
+            &Rc::new(RefCell::new(0)),
+            &Rc::new(RefCell::new(Vec::new())),
+            None,
+        );
+        let deleter = Deleter::new(
+            Policy::default(),
+            self.dir.join("logs"),
+            self.dir.join("proc"),
+            self.dir.join("deleting.json"),
+        );
+        let settings = self.helper.settings.clone();
+        self.helper = Helper::new(applier, deleter, settings);
+        self.helper.host_names = Some(vec!["web-1".into()]);
+    }
+
+    fn hand_over_own(&self, configuration: &HostConfiguration) {
+        let path = self.dir.join("host-configuration.json");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, serde_json::to_string(configuration).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn hand_over(&self, products: &[(&str, &HostConfiguration)]) {
+        let path = self.dir.join(hsm_linux_probe_logs::additional::FILE_NAME);
+        let _ = fs::remove_file(&path);
+        if products.is_empty() {
+            return;
+        }
+        let texts: Vec<(String, String, String)> = products
+            .iter()
+            .map(|(name, configuration)| {
+                (
+                    configuration.files[0].name[..9].to_string(),
+                    name.to_string(),
+                    serde_json::to_string(configuration).unwrap(),
+                )
+            })
+            .collect();
+        let text = hsm_linux_probe_logs::additional::render(
+            texts
+                .iter()
+                .map(|(t, p, c)| (t.as_str(), p.as_str(), c.as_str())),
+        );
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn pass_at(&mut self, mono: std::time::Instant) -> hsm_linux_probe_logs::status::Status {
+        {
+            let mut world = self.world.borrow_mut();
+            world.scrapes = 0;
+            world.calls.clear();
+        }
+        let mut status = hsm_linux_probe_logs::status::Status::new(1, 2);
+        self.helper
+            .pass(std::time::SystemTime::now(), mono, &mut status, None);
+        status
+    }
+
+    fn pass(&mut self) -> hsm_linux_probe_logs::status::Status {
+        self.pass_at(std::time::Instant::now())
+    }
+
+    fn in_effect(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.helper.applier.layout.config_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for ProductsHelper {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The own product's sources without a sink (the policy's defaults allow none).
+fn own_without_sink(version: &str) -> HostConfiguration {
+    let mut shared = pipeline(&["stamp-a"]);
+    shared.as_object_mut().unwrap().remove("sinks");
+    configuration(
+        version,
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("pipeline.json", "r1", shared),
+        ],
+    )
+}
+
+/// "Seen when" of part 6c: two products on one host ship through its one agent. The own
+/// configuration and two additional ones are applied together; a file Vector refuses in one
+/// product is refused alone, and the own product and the other product are fully applied and
+/// report so; the products' sources are not the own product's sensors.
+#[test]
+fn two_products_ship_beside_the_own_one_and_a_refused_file_stays_with_its_product() {
+    let mut world = ProductsHelper::new();
+    let own = own_without_sink("v1");
+    let a = tagged_product("p0000000a", "a1", &[("x", ".x = 1")], Some(&[]));
+    let b = tagged_product("p0000000b", "b1", &[("y", "INVALID")], Some(&[]));
+    world.hand_over_own(&own);
+    world.hand_over(&[("Billing", &a), ("Gateway", &b)]);
+
+    let status = world.pass();
+    let configuration = status.configuration.clone().unwrap();
+    assert_eq!(configuration.version, "v1");
+    assert!(configuration.complete, "{status:#?}");
+    assert_eq!(configuration.problem, None, "{status:#?}");
+    let billing = &status.additional["p0000000a"];
+    assert_eq!(
+        (
+            billing.product.as_str(),
+            billing.version.as_deref(),
+            billing.complete
+        ),
+        ("Billing", Some("a1"), true),
+        "{status:#?}"
+    );
+    assert_eq!(billing.line(), "applied a1");
+    let gateway = &status.additional["p0000000b"];
+    assert!(!gateway.complete, "{status:#?}");
+    let line = gateway.line();
+    assert!(
+        line.starts_with("b1 not fully applied: p0000000b-source-y.json r1 refused"),
+        "{line}"
+    );
+    assert!(!line.contains("pw-not-real"), "{line}");
+    assert_eq!(
+        world.in_effect(),
+        [
+            "00-base.json",
+            "a.json",
+            "p0000000a-source-x.json",
+            "pipeline.json"
+        ]
+    );
+    // The products' sources are in the helper's status, but not among the own product's sensors.
+    assert!(
+        status.sources.contains_key("p0000000a-src-x"),
+        "{status:#?}"
+    );
+    let readings = hsm_linux_probe_logs::sensors::Readings::of(&status, None, None);
+    let ids: Vec<&str> = readings
+        .sources
+        .iter()
+        .map(|(id, _, _)| id.as_str())
+        .collect();
+    assert_eq!(ids, ["src-a"]);
+
+    // Gateway's key is removed: its entry goes, and so do its read positions; the rest stays.
+    let data = world.helper.applier.layout.data_dir();
+    for id in ["src-a", "p0000000a-src-x", "p0000000b-src-y"] {
+        fs::create_dir_all(data.join(id)).unwrap();
+        fs::write(data.join(id).join("checkpoints.json"), b"{}").unwrap();
+    }
+    world.hand_over(&[("Billing", &a)]);
+    let status = world.pass();
+    assert!(status.configuration.as_ref().unwrap().complete);
+    assert_eq!(status.additional.keys().collect::<Vec<_>>(), ["p0000000a"]);
+    assert!(!data.join("p0000000b-src-y").exists());
+    assert!(data.join("src-a").exists() && data.join("p0000000a-src-x").exists());
+
+    // No product left (the file removed): Billing goes too, the own product runs on.
+    world.hand_over(&[]);
+    let status = world.pass();
+    assert!(status.additional.is_empty());
+    assert_eq!(
+        world.in_effect(),
+        ["00-base.json", "a.json", "pipeline.json"]
+    );
+    assert!(!data.join("p0000000a-src-x").exists() && data.join("src-a").exists());
+    assert!(status.configuration.unwrap().complete);
+}
+
+/// A new product's configuration that Vector will not run with (its reload refused) is left out
+/// with why, and the own product goes on as applied; the product is tried again when it changes
+/// or the retry period has passed.
+#[test]
+fn a_product_vector_will_not_run_with_is_left_out_and_the_own_one_goes_on() {
+    let mut world = ProductsHelper::new();
+    let own = own_without_sink("v1");
+    world.hand_over_own(&own);
+    let status = world.pass();
+    assert!(status.configuration.unwrap().complete);
+
+    let a = tagged_product("p0000000a", "a1", &[("x", ".x = 1")], Some(&[]));
+    world.hand_over(&[("Billing", &a)]);
+    world.world.borrow_mut().reload = Reload::Refuse;
+    let start = std::time::Instant::now();
+    let status = world.pass_at(start);
+    let configuration = status.configuration.clone().unwrap();
+    assert!(
+        configuration.complete,
+        "the own product goes on: {status:#?}"
+    );
+    assert_eq!(configuration.problem, None, "{status:#?}");
+    let billing = &status.additional["p0000000a"];
+    assert!(!billing.complete);
+    assert!(
+        billing
+            .line()
+            .starts_with("a1 not fully applied: left out: Vector did not run with it"),
+        "{}",
+        billing.line()
+    );
+    assert_eq!(
+        world.in_effect(),
+        ["00-base.json", "a.json", "pipeline.json"]
+    );
+
+    // Not tried again pass after pass.
+    let status = world.pass_at(start + Duration::from_secs(30));
+    assert!(
+        world.world.borrow().calls.is_empty(),
+        "{:?}",
+        world.world.borrow().calls
+    );
+    assert!(!status.additional["p0000000a"].complete);
+
+    // After the retry period, with a Vector that takes it: applied.
+    world.world.borrow_mut().reload = Reload::Confirm;
+    let status = world.pass_at(start + Duration::from_secs(3601));
+    assert_eq!(
+        status.additional["p0000000a"].line(),
+        "applied a1",
+        "{status:#?}"
+    );
+    assert_eq!(
+        world.in_effect(),
+        [
+            "00-base.json",
+            "a.json",
+            "p0000000a-source-x.json",
+            "pipeline.json"
+        ]
+    );
+}
+
+/// A product's new configuration Vector will not run with is held, and its last good one stays
+/// in effect meanwhile (not removed), with both versions named.
+#[test]
+fn a_products_change_vector_will_not_run_with_keeps_its_last_good_one() {
+    let mut world = ProductsHelper::new();
+    world.hand_over_own(&own_without_sink("v1"));
+    let a1 = tagged_product("p0000000a", "a1", &[("x", ".x = 1")], Some(&[]));
+    world.hand_over(&[("Billing", &a1)]);
+    let start = std::time::Instant::now();
+    let status = world.pass_at(start);
+    assert_eq!(status.additional["p0000000a"].line(), "applied a1");
+
+    let a2 = tagged_product("p0000000a", "a2", &[("y", ".y = 1")], Some(&[]));
+    world.hand_over(&[("Billing", &a2)]);
+    world.world.borrow_mut().reload = Reload::Refuse;
+    let status = world.pass_at(start + Duration::from_secs(30));
+    assert!(
+        status.configuration.clone().unwrap().complete,
+        "{status:#?}"
+    );
+    let line = status.additional["p0000000a"].line();
+    assert!(
+        line.starts_with("a2 not fully applied: left out: Vector did not run with it")
+            && line.ends_with("; a1 stays in effect"),
+        "{line}"
+    );
+    assert_eq!(
+        world.in_effect(),
+        [
+            "00-base.json",
+            "a.json",
+            "p0000000a-source-x.json",
+            "pipeline.json"
+        ]
+    );
+
+    // The next pass keeps a1 and does not try a2 again.
+    let status = world.pass_at(start + Duration::from_secs(60));
+    assert!(
+        world.world.borrow().calls.is_empty(),
+        "{:?}",
+        world.world.borrow().calls
+    );
+    assert!(status.additional["p0000000a"]
+        .line()
+        .ends_with("; a1 stays in effect"));
+    assert!(world
+        .in_effect()
+        .contains(&"p0000000a-source-x.json".to_string()));
+}
+
+const BREAKS: &str = "BREAKS_VECTOR";
+
+/// The bot's finding on part 6c: when several products changed in one pass (every product after
+/// the helper starts) and Vector does not run with the set, only the products it refuses are
+/// held: each is added back alone, so a healthy product beside a broken one ships.
+#[test]
+fn of_two_new_products_only_the_one_vector_refuses_is_held() {
+    let mut world = ProductsHelper::new();
+    world.hand_over_own(&own_without_sink("v1"));
+    let start = std::time::Instant::now();
+    world.pass_at(start);
+    world.break_on(BREAKS);
+    let broken = tagged_product(
+        "p0000000a",
+        "a1",
+        &[("x", ".x = \"BREAKS_VECTOR\"")],
+        Some(&[]),
+    );
+    let healthy = tagged_product("p0000000b", "b1", &[("y", ".y = 1")], Some(&[]));
+    world.hand_over(&[("Billing", &broken), ("Gateway", &healthy)]);
+    let status = world.pass_at(start + Duration::from_secs(30));
+    assert!(
+        status.configuration.clone().unwrap().complete,
+        "{status:#?}"
+    );
+    assert_eq!(
+        status.additional["p0000000b"].line(),
+        "applied b1",
+        "{status:#?}"
+    );
+    let line = status.additional["p0000000a"].line();
+    assert!(
+        line.starts_with("a1 not fully applied: left out: Vector did not run with it"),
+        "{line}"
+    );
+    assert_eq!(
+        world.in_effect(),
+        [
+            "00-base.json",
+            "a.json",
+            "p0000000b-source-y.json",
+            "pipeline.json"
+        ]
+    );
+
+    // Its retry does not take the healthy one out: Billing is held again, Gateway runs on.
+    let status = world.pass_at(start + Duration::from_secs(30 + 3601));
+    assert_eq!(
+        status.additional["p0000000b"].line(),
+        "applied b1",
+        "{status:#?}"
+    );
+    assert!(!status.additional["p0000000a"].complete);
+    assert_eq!(
+        world.in_effect(),
+        [
+            "00-base.json",
+            "a.json",
+            "p0000000b-source-y.json",
+            "pipeline.json"
+        ]
+    );
+
+    // Fixed: both ship.
+    let fixed = tagged_product("p0000000a", "a2", &[("x", ".x = 1")], Some(&[]));
+    world.hand_over(&[("Billing", &fixed), ("Gateway", &healthy)]);
+    let status = world.pass_at(start + Duration::from_secs(30 + 3601 + 30));
+    assert_eq!(
+        status.additional["p0000000a"].line(),
+        "applied a2",
+        "{status:#?}"
+    );
+    assert_eq!(
+        status.additional["p0000000b"].line(),
+        "applied b1",
+        "{status:#?}"
+    );
+}
+
+/// After a helper restart every product counts as changed (what ran is known only in memory):
+/// one product that breaks the set still does not take the other out.
+#[test]
+fn after_a_restart_one_broken_product_does_not_take_the_others_out() {
+    let mut world = ProductsHelper::new();
+    world.hand_over_own(&own_without_sink("v1"));
+    let a1 = tagged_product("p0000000a", "a1", &[("x", ".x = 1")], Some(&[]));
+    let b1 = tagged_product("p0000000b", "b1", &[("y", ".y = 1")], Some(&[]));
+    world.hand_over(&[("Billing", &a1), ("Gateway", &b1)]);
+    let status = world.pass();
+    assert_eq!(status.additional["p0000000a"].line(), "applied a1");
+    assert_eq!(status.additional["p0000000b"].line(), "applied b1");
+
+    world.restart();
+    world.break_on(BREAKS);
+    let a2 = tagged_product(
+        "p0000000a",
+        "a2",
+        &[("x", ".x = \"BREAKS_VECTOR\"")],
+        Some(&[]),
+    );
+    world.hand_over(&[("Billing", &a2), ("Gateway", &b1)]);
+    let status = world.pass();
+    assert!(
+        status.configuration.clone().unwrap().complete,
+        "{status:#?}"
+    );
+    assert_eq!(
+        status.additional["p0000000b"].line(),
+        "applied b1",
+        "{status:#?}"
+    );
+    assert!(!status.additional["p0000000a"].complete, "{status:#?}");
+    assert!(world
+        .in_effect()
+        .contains(&"p0000000b-source-y.json".to_string()));
+    assert!(world.in_effect().contains(&"a.json".to_string()));
+}
+
+/// The bot's finding on part 6c: a missing own handover leaves the own files as they are (as
+/// before part 6c), and the additional products are still added and removed beside them.
+#[test]
+fn a_missing_own_handover_leaves_the_own_files_and_products_still_change() {
+    let mut world = ProductsHelper::new();
+    world.hand_over_own(&own_without_sink("v1"));
+    world.pass();
+    let own_files = ["00-base.json", "a.json", "pipeline.json"];
+    assert_eq!(world.in_effect(), own_files);
+
+    fs::remove_file(world.dir.join("host-configuration.json")).unwrap();
+    let status = world.pass();
+    assert_eq!(world.in_effect(), own_files);
+    assert!(
+        world.world.borrow().calls.is_empty(),
+        "{:?}",
+        world.world.borrow().calls
+    );
+    assert_eq!(status.configuration.unwrap().version, "v1");
+
+    let a = tagged_product("p0000000a", "a1", &[("x", ".x = 1")], Some(&[]));
+    world.hand_over(&[("Billing", &a)]);
+    let status = world.pass();
+    assert_eq!(
+        status.additional["p0000000a"].line(),
+        "applied a1",
+        "{status:#?}"
+    );
+    assert_eq!(
+        world.in_effect(),
+        [
+            "00-base.json",
+            "a.json",
+            "p0000000a-source-x.json",
+            "pipeline.json"
+        ]
+    );
+
+    world.hand_over(&[]);
+    world.pass();
+    assert_eq!(world.in_effect(), own_files);
+}
+
+/// A host that never shipped another product: a missing own handover changes nothing at all.
+#[test]
+fn a_missing_own_handover_on_a_host_without_products_changes_nothing() {
+    let mut world = ProductsHelper::new();
+    world.hand_over_own(&own_without_sink("v1"));
+    world.pass();
+    fs::remove_file(world.dir.join("host-configuration.json")).unwrap();
+    world.pass();
+    assert!(
+        world.world.borrow().calls.is_empty(),
+        "{:?}",
+        world.world.borrow().calls
+    );
+    assert_eq!(
+        world.in_effect(),
+        ["00-base.json", "a.json", "pipeline.json"]
+    );
+}
+
+/// A handover of the products the helper cannot take as a whole (readable by others) changes
+/// nothing for them and is named; one entry it cannot take is refused alone.
+#[test]
+fn a_products_handover_the_helper_cannot_read_keeps_what_is_in_effect() {
+    let mut world = ProductsHelper::new();
+    let own = own_without_sink("v1");
+    let a = tagged_product("p0000000a", "a1", &[("x", ".x = 1")], Some(&[]));
+    world.hand_over_own(&own);
+    world.hand_over(&[("Billing", &a)]);
+    world.pass();
+    let data = world.helper.applier.layout.data_dir();
+    fs::create_dir_all(data.join("p0000000a-src-x")).unwrap();
+
+    let path = world.dir.join(hsm_linux_probe_logs::additional::FILE_NAME);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let status = world.pass();
+    let problem = status.additional_handover.clone().unwrap();
+    assert!(problem.contains("readable by others"), "{problem}");
+    assert!(world
+        .in_effect()
+        .contains(&"p0000000a-source-x.json".to_string()));
+    assert!(data.join("p0000000a-src-x").exists());
+    assert!(status.configuration.unwrap().complete);
+
+    // An entry tagged with another product's tag is refused alone, and its product's read
+    // positions stay.
+    let mut wrong = tagged_product("p0000000b", "b1", &[("y", ".y = 1")], Some(&[]));
+    wrong.files[0].name = "p0000000c-source-y.json".into();
+    world.hand_over(&[("Billing", &a), ("Gateway", &wrong)]);
+    let status = world.pass();
+    assert!(status.additional_handover.is_none());
+    assert_eq!(status.additional["p0000000a"].line(), "applied a1");
+    let refused = &status.additional["p0000000c"];
+    assert!(
+        refused.problem.as_deref().unwrap().starts_with(
+            "refused: component 'p0000000b-src-y' does not carry the product's tag p0000000c"
+        ),
+        "{refused:?}"
+    );
 }

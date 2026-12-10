@@ -1090,6 +1090,11 @@ key and anything that is not a key are refused. No key is ever logged, printed o
 (`include/agent/product_keys.hpp`; the rules: `aicontext/features/server/product-logs/feature.md` →
 *The keys of other products on the host*).
 
+0.9.13 (#2118 part 6c): the shared helper library is the Linux agent's 0.18.13, which ships other
+products on Linux. On Windows nothing changes: the agent applies its own configuration through the
+same entry points, whose read-position sweep leaves every tagged folder (`<tag>-src-*`) untouched,
+and fetches no other product's configuration yet (part 6c-2).
+
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 
 The agent's lanes (`agent-windows-build.yml` per PR, `agent-release.yml` before a release) run on

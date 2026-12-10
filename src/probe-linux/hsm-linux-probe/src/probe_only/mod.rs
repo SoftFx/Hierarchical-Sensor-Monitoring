@@ -39,6 +39,9 @@
 //! * [`product_keys`] — `<module>/Product logs/Other products` (#2118 part 6a): with `productLogs`
 //!   on, the keys of other products the host's administrator gave the probe, each checked against
 //!   the server.
+//! * [`additional`] — no sensor of its own: the products those keys serve shipped beside the own
+//!   one (#2118 part 6c), each one's configuration fetched with its own key and handed to that
+//!   helper; [`product_keys`] runs it and says on `Other products` what became of each.
 //!
 //! # Failure isolation (root rules #6 and #8)
 //!
@@ -48,6 +51,7 @@
 //! * A failed read is never posted as a value (no 0 for "unknown"): the sample is skipped and the
 //!   failure is logged once, deduplicated by [`FailureLog`] until the source recovers.
 
+pub mod additional;
 pub mod disks;
 pub mod docker;
 pub mod host;
