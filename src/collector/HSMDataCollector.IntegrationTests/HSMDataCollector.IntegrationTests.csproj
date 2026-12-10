@@ -50,6 +50,9 @@
     <Compile Include="..\HSMDataCollector.Tests\ObsoleteInitializeLifecycleTests.cs" Link="Shared\ObsoleteInitializeLifecycleTests.cs" />
     <!-- A failed start and its rollback racing Stop and Dispose: one processor stop. -->
     <Compile Include="..\HSMDataCollector.Tests\FailedStartRollbackTests.cs" Link="Shared\FailedStartRollbackTests.cs" />
+    <!-- The PID-bound performance counter (#1102-E1, #2154): its binding, and a read that is in
+         flight while the sensor's stop disposes it, on two runtimes. The counters are fakes. -->
+    <Compile Include="..\HSMDataCollector.Tests\PerformanceCounterInstanceResolutionTests.cs" Link="Shared\PerformanceCounterInstanceResolutionTests.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -180,7 +180,8 @@ Fixed test-first on the cpp-port-spike branch (each item has a dedicated unit-te
   re-resolves instead of silently reporting another process's data. Name-only categories prefer an
   exact instance-name match over a substring match. Logic lives in
   `PerformanceCounterInstanceResolver` / `ProcessAwarePerformanceCounter` behind the
-  `IPerformanceCounterSource` seam (`PerformanceCounterInstanceResolutionTests`).
+  `IPerformanceCounterSource` seam (`PerformanceCounterInstanceResolutionTests`, both TFMs). The
+  binding rules as they stand are under [Platform metric sources](#platform-metric-sources).
 - **B1, scheduler worker backstop**: `CollectorScheduler.Loop` restarts the worker with a 1 s backoff
   on unexpected exceptions instead of dying silently; cancellation/dispose races exit normally.
 - **B2, bounded OS calls**: `PerformanceCounterCategory.GetInstanceNames()` and
@@ -223,6 +224,13 @@ Disk free-space read failures are sensor errors, not lifecycle failures. The reg
 ### Platform metric sources
 
 The Windows-only `System.Diagnostics.PerformanceCounter` API is isolated behind `IPerformanceCounterFactory` / `IPerformanceCounter`. `WindowsSensorBase` (CPU/RAM/disk bars) and `BaseSocketsSensor` (TCP connection counts) depend on the factory via an `internal virtual PerformanceCounterFactory` seam that defaults to `WindowsPerformanceCounterFactory` (the only place real `PerformanceCounter`/`PerformanceCounterCategory` calls live). Tests substitute a fake factory, so these sensors are now unit-testable on any OS.
+
+For a counter of the collector's own process in a per-process category ("Process", ".NET CLR Memory") the factory returns a PID-bound counter (#1102-E1): `ProcessAwarePerformanceCounter` binds to the instance whose PID counter reads the current process id and re-validates that on every read, so an instance-index reshuffle re-resolves instead of reporting another process's data. Two rules hold that read safe:
+
+- **A binding is one pair.** The PID counter and the value counter of one instance are stored together and released together (#2154). A rebind that finds the instance but cannot create its value counter — the performance data is rebuilt while a process starts or stops — is no binding: the read fails with a descriptive `InvalidOperationException`, and the next read binds again. Such a rebind used to leave the released PID counter behind as the binding; a released `PerformanceCounter` still answers `NextValue()`, so every later read found the binding "still ours" and threw a `NullReferenceException` on a value counter that never existed.
+- **A read keeps to the pair it took.** `WindowsSensorBase.StopAsync()` releases the counter before it stops the collect loop, so a collect can be inside a read when the counters are released. The read takes both counters from the fields once and goes on with them, and reports nothing.
+
+Tests: `PerformanceCounterInstanceResolutionTests` (both TFMs), and the stop-during-a-collect case at the sensor in `PerformanceCounterIsolationTests`.
 
 Linux default sensors read metrics from the kernel directly — no external process spawning:
 - `UnixTotalCpu` → `/proc/stat` (busy % from the idle/total delta across collect ticks, via `ProcStatCpuUsage`).

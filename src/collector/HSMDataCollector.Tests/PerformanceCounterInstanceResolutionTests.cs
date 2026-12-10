@@ -1,6 +1,12 @@
+#if NET5_0_OR_GREATER
+#nullable disable
+#endif
+
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using HSMDataCollector.DefaultSensors;
 using HSMDataCollector.DefaultSensors.Windows;
 using Xunit;
@@ -219,6 +225,69 @@ namespace HSMDataCollector.Tests
             }
         }
 
+        /// <summary>
+        /// #2154: a rebind that found our instance but could not create its value counter (the
+        /// performance data is being rebuilt while a process starts or stops) used to leave the PID
+        /// counter behind as if bound. A released counter still answers, so the next read found the
+        /// binding "still ours" and dereferenced a value counter that never was.
+        /// </summary>
+        [Fact]
+        public void Read_recovers_after_a_rebind_failed_to_create_the_value_counter()
+        {
+            var source = new FakeCounterSource(OwnPid)
+                .WithInstance("App", pid: OwnPid, value: 42.0);
+
+            using (var counter = CreateProcessAwareCounter(source, "App"))
+            {
+                Assert.Equal(42.0, counter.NextValue());
+
+                // A second "App" starts: ours is renamed to "App#1", the name "App" is the newcomer's.
+                source.Reset()
+                    .WithInstance("App", pid: 999, value: 13.0)
+                    .WithInstance("App#1", pid: OwnPid, value: 77.0);
+
+                source.CannotCreateValueCounter = true;
+
+                Assert.Throws<InvalidOperationException>(() => counter.NextValue());
+
+                // The failed candidate is not half bound.
+                Assert.Equal(0, source.LiveCounters);
+
+                source.CannotCreateValueCounter = false;
+
+                Assert.Equal(77.0, counter.NextValue());
+            }
+        }
+
+        /// <summary>
+        /// #2154: the sensor's stop disposes its counter before it stops the collect loop, so a read
+        /// can be in flight when the counters are released. It goes on with the counters it has
+        /// validated: it must not find the value counter gone after its PID check.
+        /// </summary>
+        [Fact]
+        public void Read_in_flight_when_the_sensor_stops_returns_the_value_of_the_pair_it_validated()
+        {
+            var source = new FakeCounterSource(OwnPid)
+                .WithInstance("App", pid: OwnPid, value: 42.0);
+
+            var counter = CreateProcessAwareCounter(source, "App");
+
+            using (var pidReadEntered = new ManualResetEventSlim(false))
+            using (var releasePidRead = new ManualResetEventSlim(false))
+            {
+                source.HoldPidReads(pidReadEntered, releasePidRead);
+
+                var read = Task.Run(() => counter.NextValue());
+
+                Assert.True(pidReadEntered.Wait(TimeSpan.FromSeconds(10)), "The read never reached its PID check.");
+
+                counter.Dispose();
+                releasePidRead.Set();
+
+                Assert.Equal(42.0, read.Result);
+            }
+        }
+
         [Fact]
         public void Disposing_the_counter_disposes_underlying_counters()
         {
@@ -236,10 +305,15 @@ namespace HSMDataCollector.Tests
             ProcessAwarePerformanceCounter.TryCreate(source, Category, ValueCounter, PidCounter, filter, OwnPid);
 
 
-        private sealed class FakeCounterSource : IPerformanceCounterSource
+        // Shared with PerformanceCounterIsolationTests, which stops a sensor on one of these counters.
+        internal sealed class FakeCounterSource : IPerformanceCounterSource
         {
             private readonly Dictionary<string, (int Pid, double Value)> _instances = new Dictionary<string, (int, double)>(StringComparer.Ordinal);
             private int _liveCounters;
+
+            // Set up by HoldPidReads: a PID read reports itself and waits to be released.
+            private ManualResetEventSlim _pidReadEntered;
+            private ManualResetEventSlim _releasePidRead;
 
             internal FakeCounterSource(int ownPid)
             {
@@ -247,6 +321,9 @@ namespace HSMDataCollector.Tests
             }
 
             internal int LiveCounters => _liveCounters;
+
+            /// <summary>What the OS does to a counter creation while the performance data is rebuilt.</summary>
+            internal bool CannotCreateValueCounter { get; set; }
 
             internal FakeCounterSource WithInstance(string name, int pid, double value)
             {
@@ -260,10 +337,27 @@ namespace HSMDataCollector.Tests
                 return this;
             }
 
+            /// <summary>
+            /// From now on every PID read signals <paramref name="entered"/> and waits for
+            /// <paramref name="release"/>: the stand-in for an OS read that is still running when
+            /// the sensor's stop disposes the counter.
+            /// </summary>
+            internal FakeCounterSource HoldPidReads(ManualResetEventSlim entered, ManualResetEventSlim release)
+            {
+                _pidReadEntered = entered;
+                _releasePidRead = release;
+                return this;
+            }
+
             public string[] GetInstanceNames(string category) => _instances.Keys.OrderBy(n => n, StringComparer.Ordinal).ToArray();
 
-            public IPerformanceCounter Create(string category, string counter, string instance) =>
-                new FakeCounter(this, counter, instance);
+            public IPerformanceCounter Create(string category, string counter, string instance)
+            {
+                if (counter == ValueCounter && CannotCreateValueCounter)
+                    throw new InvalidOperationException($"Counter '{counter}' cannot be created while the performance data is rebuilt.");
+
+                return new FakeCounter(this, counter, instance);
+            }
 
 
             private sealed class FakeCounter : IPerformanceCounter
@@ -283,6 +377,14 @@ namespace HSMDataCollector.Tests
 
                 public double NextValue()
                 {
+                    // No disposed check: like the real PerformanceCounter on both runtimes, a released
+                    // counter still answers (#2154 depends on it).
+                    if (_counter == PidCounter && _source._releasePidRead != null)
+                    {
+                        _source._pidReadEntered.Set();
+                        _source._releasePidRead.Wait();
+                    }
+
                     if (!_source._instances.TryGetValue(_instance, out var data))
                         throw new InvalidOperationException($"Instance '{_instance}' does not exist (the real PerformanceCounter throws once the instance disappears).");
 
