@@ -230,7 +230,7 @@ For a counter of the collector's own process in a per-process category ("Process
 - **A binding is one pair.** The PID counter and the value counter of one instance are stored together and released together (#2154). A rebind that finds the instance but cannot create its value counter — the performance data is rebuilt while a process starts or stops — is no binding: the read fails with a descriptive `InvalidOperationException`, and the next read binds again. Such a rebind used to leave the released PID counter behind as the binding; a released `PerformanceCounter` still answers `NextValue()`, so every later read found the binding "still ours" and threw a `NullReferenceException` on a value counter that never existed.
 - **A read keeps to the pair it took.** `WindowsSensorBase.StopAsync()` releases the counter before it stops the collect loop, so a collect can be inside a read when the counters are released. The read takes both counters from the fields once and goes on with them, and reports nothing.
 
-Tests: `PerformanceCounterInstanceResolutionTests` (both TFMs), and the stop-during-a-collect case at the sensor in `PerformanceCounterIsolationTests`.
+Tests on both TFMs: `PerformanceCounterInstanceResolutionTests`, and the stop-during-a-collect case at the sensor in `PerformanceCounterIsolationTests`.
 
 Linux default sensors read metrics from the kernel directly — no external process spawning:
 - `UnixTotalCpu` → `/proc/stat` (busy % from the idle/total delta across collect ticks, via `ProcStatCpuUsage`).
