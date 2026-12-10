@@ -70,7 +70,8 @@ namespace HSMServer.Model.LargeFiles
             "The stored dump passwords of this product cannot be read, so a new password is not saved over them. " +
             "An administrator must look at the configuration database.";
 
-        internal static readonly string TooLongMessage = $"The password is too long: at most {DumpPasswordRules.MaxLength} characters.";
+        internal static readonly string TooLongMessage =
+            $"The password is too long: at most {DumpPasswordRules.MaxLength} characters, the longest password 7-Zip opens an encrypted zip with.";
 
         private readonly ITreeValuesCache _cache;
         private readonly IDumpPasswordService _passwords;

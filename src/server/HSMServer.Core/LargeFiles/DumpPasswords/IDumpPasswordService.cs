@@ -56,7 +56,12 @@ namespace HSMServer.Core.LargeFiles.DumpPasswords
 
         public const int MinTypedLength = 16;
 
-        public const int MaxLength = 256;
+        /// <summary>
+        /// The longest password a person may type: 7-Zip opens a WinZip AES zip only under a password of at most 99
+        /// characters (it answers "Wrong password" from 100 on, #2135). Checked when a new password is set, never against
+        /// stored versions: a longer password saved before keeps working for its archives and is still shown.
+        /// </summary>
+        public const int MaxLength = 99;
 
         /// <summary>Letters and digits only: nothing an archiver encodes differently, nothing hard to type.</summary>
         public const string GeneratedAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";

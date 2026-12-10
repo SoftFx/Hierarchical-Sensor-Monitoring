@@ -99,7 +99,7 @@ The dump password belongs to a product (a root product; its nested nodes use it)
 
 **Who.** A **Manager of the product** and an **admin** set it and see it, in the product's settings page (which only they open), section **Dump password**; the section says "Set" or "Not set". Everyone else learns that a password is missing from the notice on the **Files** tab. No API, MCP tool, journal record or log line carries the password itself.
 
-**Setting it.** Click **Generate** (24 letters and digits, made by the server), copy it, click **Save**. Or type one: at least 16 and at most 256 printable ASCII characters. A password can be replaced, not removed. The page answers, for example, "Saved: dump password version 1. The kept secure archives of the product are re-encrypted with it in the background."
+**Setting it.** Click **Generate** (24 letters and digits, made by the server), copy it, click **Save**. Or type one: at least 16 and at most 99 printable ASCII characters (99 is the longest password 7-Zip opens an encrypted zip with). A password can be replaced, not removed. The page answers, for example, "Saved: dump password version 1. The kept secure archives of the product are re-encrypted with it in the background."
 
 **Hand it out** to the people who open the dumps, the way you hand out other secrets. HSM does not send it anywhere.
 
