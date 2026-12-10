@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using HSMDataCollector.Exceptions;
 
 
@@ -22,12 +23,17 @@ namespace HSMDataCollector.Core
     /// The decision "send now or keep" and the take of the kept errors at Running are made under one lock, and the
     /// Running status is set before that take: an error that saw the collector not accepting data is either taken by
     /// that delivery or seen by a later one, never both and never neither.
+    ///
+    /// An error sent because the collector took values can still be refused: a Stop may end between the check and the
+    /// send. The send says so (the queue's refusal), and the error is then kept like one reported while stopped. If a
+    /// delivery ran meanwhile (the collector was started again), the store it took is gone, so the error is sent again
+    /// instead of kept; that happens only once per full Stop and Start, never in a busy loop.
     /// </remarks>
     internal sealed class PendingCollectorErrors : IDisposable
     {
         private readonly object _lock = new object();
         private readonly Func<bool> _canAcceptData;
-        private readonly Func<Action<string>> _sink;
+        private readonly Func<Func<string, bool>> _sink;
         private readonly int _maxMessages;
 
         // The kept messages by text, and their order of arrival (the oldest is the first to be dropped).
@@ -37,11 +43,21 @@ namespace HSMDataCollector.Core
         private long _droppedMessages;
         private bool _disposed;
 
+        // Incremented by every delivery, under _lock: tells a send refused by a stopped collector whether a delivery
+        // took the store since its check.
+        private long _deliveries;
+
+        private long _keptReports;
+        private long _sentReports;
+
 
         /// <param name="canAcceptData">Whether the collector takes sensor values now.</param>
-        /// <param name="sink">The send of the <c>Collector errors</c> sensor, or null while the host has not added it.</param>
+        /// <param name="sink">
+        /// The send of the <c>Collector errors</c> sensor, or null while the host has not added it. The send returns
+        /// true when the value was refused because the collector or its queue no longer takes values.
+        /// </param>
         /// <param name="maxMessages">The most distinct messages kept.</param>
-        internal PendingCollectorErrors(Func<bool> canAcceptData, Func<Action<string>> sink, int maxMessages)
+        internal PendingCollectorErrors(Func<bool> canAcceptData, Func<Func<string, bool>> sink, int maxMessages)
         {
             _canAcceptData = canAcceptData ?? throw new ArgumentNullException(nameof(canAcceptData));
             _sink = sink ?? throw new ArgumentNullException(nameof(sink));
@@ -59,6 +75,17 @@ namespace HSMDataCollector.Core
             }
         }
 
+        /// <summary>For tests: reports kept for a later delivery, and reports sent at once (the two paths).</summary>
+        internal long KeptReports => Interlocked.Read(ref _keptReports);
+
+        internal long SentReports => Interlocked.Read(ref _sentReports);
+
+        /// <summary>
+        /// For tests: called by <see cref="Report"/> after its check found the collector taking values and before the
+        /// send, outside the lock, so a test can end a Stop exactly there.
+        /// </summary>
+        internal Action BetweenCheckAndSendForTests { get; set; }
+
         /// <summary>
         /// An error the deduplicator let through, standing for <paramref name="count"/> reports of
         /// <paramref name="message"/>. Sent now when the collector takes values, kept otherwise. Never throws.
@@ -68,20 +95,59 @@ namespace HSMDataCollector.Core
             if (message == null)
                 return;
 
-            lock (_lock)
+            count = Math.Max(count, 1);
+
+            var text = MessageDeduplicator.BuildMessage(message, count);
+
+            while (true)
             {
-                if (_disposed)
+                long deliveries;
+
+                lock (_lock)
+                {
+                    if (_disposed)
+                        return;
+
+                    if (!_canAcceptData())
+                    {
+                        Keep(message, count);
+                        Interlocked.Increment(ref _keptReports);
+                        return;
+                    }
+
+                    deliveries = _deliveries;
+                }
+
+                try { BetweenCheckAndSendForTests?.Invoke(); }
+                catch (Exception) { }
+
+                // Outside the lock: the send runs sensor code, whose exception handler reaches the host.
+                var sink = _sink();
+
+                if (sink == null)
                     return;
 
-                if (!_canAcceptData())
+                if (!Send(sink, text))
                 {
-                    Keep(message, Math.Max(count, 1));
+                    Interlocked.Increment(ref _sentReports);
                     return;
                 }
-            }
 
-            // Outside the lock: the send runs sensor code, whose exception handler reaches the host.
-            Send(_sink(), MessageDeduplicator.BuildMessage(message, count));
+                // Refused: a Stop ended after the check above. Kept for the next Running, unless a delivery ran since
+                // (the collector runs again): then the send is tried again.
+                lock (_lock)
+                {
+                    if (_disposed)
+                        return;
+
+                    if (_deliveries == deliveries)
+                    {
+                        Keep(message, count);
+                        Interlocked.Increment(ref _keptReports);
+                        return;
+                    }
+                }
+            }
         }
 
         /// <summary>
@@ -95,7 +161,12 @@ namespace HSMDataCollector.Core
 
             lock (_lock)
             {
-                if (_disposed || (_counts.Count == 0 && _droppedMessages == 0))
+                if (_disposed)
+                    return;
+
+                _deliveries++;
+
+                if (_counts.Count == 0 && _droppedMessages == 0)
                     return;
 
                 messages = new List<string>(_order.Count);
@@ -159,15 +230,17 @@ namespace HSMDataCollector.Core
             _droppedMessages = 0;
         }
 
-        private static void Send(Action<string> sink, string message)
+        // True when the collector refused the value because it no longer takes values.
+        private static bool Send(Func<string, bool> sink, string message)
         {
             try
             {
-                sink?.Invoke(message);
+                return sink != null && sink(message);
             }
             catch (Exception)
             {
                 // The error is in the log already; a failing send must not reach the reporter (rule 6).
+                return false;
             }
         }
     }

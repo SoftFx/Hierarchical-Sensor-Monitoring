@@ -121,12 +121,13 @@ namespace HSMDataCollector.Core
 
         private readonly PendingCollectorErrors _pendingErrors;
 
-        // The send of the Collector errors sensor, or null while the host has not added it.
-        private Action<string> CollectorErrorsSink()
+        // The send of the Collector errors sensor, or null while the host has not added it. It returns true when a
+        // stopped collector refused the value.
+        private Func<string, bool> CollectorErrorsSink()
         {
             var sensor = DefaultSensors?.CollectorErrors;
 
-            return sensor == null ? null : new Action<string>(sensor.SendCollectorError);
+            return sensor == null ? null : new Func<string, bool>(sensor.SendCollectorErrorRefusedByStoppedCollector);
         }
 
         /// <summary>For tests (#1772): the errors kept until the collector runs.</summary>
@@ -535,6 +536,30 @@ namespace HSMDataCollector.Core
         public void AddData(ISensor sender, IEnumerable<SensorValueBase> items)
         {
             HandleEnqueueResult(sender, EnqueueGated(_dataQueue, items), _dataQueue.QueueName);
+        }
+
+        /// <summary>
+        /// A value of a sensor into the data or the priority queue, with the outcome: what <see cref="AddData(ISensor, SensorValueBase)"/>
+        /// and <see cref="AddPriorityData(ISensor, SensorValueBase)"/> do, for a caller that must know a refusal (#1772).
+        /// </summary>
+        internal EnqueueResult AddValue(ISensor sender, SensorValueBase data, bool priority)
+        {
+            EnqueueResult result;
+            string queueName;
+
+            if (priority)
+            {
+                result = EnqueueGated(_priorityQueue, data);
+                queueName = _priorityQueue.QueueName;
+            }
+            else
+            {
+                result = EnqueueGated(_dataQueue, data);
+                queueName = _dataQueue.QueueName;
+            }
+
+            HandleEnqueueResult(sender, result, queueName);
+            return result;
         }
 
         public void AddPriorityData(ISensor sender, SensorValueBase data)

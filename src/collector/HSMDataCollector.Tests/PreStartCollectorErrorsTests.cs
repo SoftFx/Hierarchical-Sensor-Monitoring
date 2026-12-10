@@ -231,52 +231,136 @@ namespace HSMDataCollector.Tests
         public async Task Errors_reported_from_many_threads_across_Start_arrive_once_each()
         {
             const int threads = 8;
-            const int perThread = 50;
+            const int capPerThread = 2000;
 
-            for (var round = 0; round < 10; round++)
+            for (var round = 0; round < 5; round++)
             {
                 var sender = new ErrorRecordingSender();
+                var reported = new int[threads];
+                long kept, sent;
 
-                using (var collector = CreateCollector(sender))
+                using (var collector = CreateCollector(sender, o => o.MaxDeduplicatedMessages = threads * capPerThread))
                 {
                     AddCollectorErrors(collector);
 
                     var storage = Storage(collector);
+                    var pending = Processor(collector).PendingErrors;
+                    var done = 0;
 
-                    using (var gate = new Barrier(threads + 1))
+                    // Each reporter reports until told to stop: before Start, while it is held in Starting, across
+                    // the switch to Running, and after it.
+                    var reporters = Enumerable.Range(0, threads).Select(t => Task.Run(() =>
                     {
-                        var reporters = Enumerable.Range(0, threads).Select(t => Task.Run(() =>
+                        for (var i = 0; i < capPerThread && Volatile.Read(ref done) == 0; i++)
                         {
-                            gate.SignalAndWait();
+                            storage.ReportError($"race {t}/{i}");
+                            reported[t] = i + 1;
+                            Thread.Sleep(1);
+                        }
+                    })).ToArray();
 
-                            for (var i = 0; i < perThread; i++)
-                                storage.ReportError($"race {t}/{i}");
-                        })).ToArray();
+                    // Some reports are kept: the collector is stopped.
+                    Assert.True(await WaitUntilAsync(() => pending.KeptReports >= threads), $"Round {round}: no report was kept before Start.");
 
-                        var start = Task.Run(async () =>
-                        {
-                            gate.SignalAndWait();
-                            await collector.Start();
-                        });
+                    // The start is held in Starting (its custom starting task), where reports are sent at once.
+                    var hold = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var start = collector.Start(hold.Task);
 
-                        await Task.WhenAll(reporters);
-                        await start;
-                    }
+                    Assert.Equal(CollectorStatus.Starting, collector.Status);
+
+                    var sentWhileStarting = pending.SentReports;
+
+                    Assert.True(await WaitUntilAsync(() => pending.SentReports >= sentWhileStarting + threads), $"Round {round}: no report was sent while starting.");
+
+                    // The switch to Running and the delivery of the kept reports race the reporters.
+                    hold.SetResult(true);
+                    await start;
 
                     Assert.Equal(CollectorStatus.Running, collector.Status);
+
+                    var sentAtRunning = pending.SentReports;
+
+                    Assert.True(await WaitUntilAsync(() => pending.SentReports >= sentAtRunning + threads), $"Round {round}: no report was sent while running.");
+
+                    Volatile.Write(ref done, 1);
+                    await Task.WhenAll(reporters);
+
+                    kept = pending.KeptReports;
+                    sent = pending.SentReports;
 
                     // The stop drains the data queue: every value accepted until then is sent.
                     await collector.Stop();
                 }
 
+                var total = reported.Sum();
                 var raced = sender.Errors.Where(v => v.StartsWith("race ")).ToList();
 
-                Assert.True(threads * perThread == raced.Count,
-                            $"Round {round}: {raced.Count} values for {threads * perThread} errors.");
-                Assert.Equal(threads * perThread, raced.Distinct().Count());
+                Assert.True(kept > 0 && sent > 0, $"Round {round}: kept {kept}, sent {sent}: both paths must be taken.");
+                Assert.True(kept + sent >= total, $"Round {round}: kept {kept} + sent {sent} for {total} reports.");
+                Assert.True(total == raced.Count, $"Round {round}: {raced.Count} values for {total} errors.");
+                Assert.Equal(total, raced.Distinct().Count());
             }
         }
 
+        [Fact]
+        public async Task Error_refused_because_a_Stop_ended_between_check_and_send_is_kept_for_the_next_Start()
+        {
+            var sender = new ErrorRecordingSender();
+
+            using (var collector = CreateCollector(sender))
+            using (var reached = new ManualResetEventSlim())
+            using (var release = new ManualResetEventSlim())
+            {
+                AddCollectorErrors(collector);
+
+                await collector.Start();
+
+                var pending = Processor(collector).PendingErrors;
+
+                // The report finds the collector running, then waits right before its send.
+                pending.BetweenCheckAndSendForTests = () => { reached.Set(); release.Wait(Timeout); };
+
+                var report = Task.Run(() => Storage(collector).ReportError("raced with a stop"));
+
+                Assert.True(reached.Wait(Timeout), "The report never reached its send.");
+
+                pending.BetweenCheckAndSendForTests = null;
+
+                // The whole stop runs there: the send that follows finds the collector stopped.
+                await collector.Stop();
+
+                release.Set();
+                await report;
+
+                Assert.Equal(1, pending.Count);
+                Assert.DoesNotContain(sender.Errors, v => v.Contains("raced with a stop"));
+
+                await collector.Start();
+
+                Assert.True(await sender.WaitForAsync(v => v.Contains("raced with a stop"), Timeout),
+                            "The error refused by the stopped collector never reached Collector errors.");
+
+                await collector.Stop();
+            }
+
+            Assert.Single(sender.Errors, v => v.Contains("raced with a stop"));
+        }
+
+
+        private static async Task<bool> WaitUntilAsync(Func<bool> condition)
+        {
+            var deadline = DateTime.UtcNow + Timeout;
+
+            while (DateTime.UtcNow < deadline)
+            {
+                if (condition())
+                    return true;
+
+                await Task.Delay(5).ConfigureAwait(false);
+            }
+
+            return condition();
+        }
 
         // The collection the processor reads its Collector errors sensor from is the one of the OS it runs on.
         private static void AddCollectorErrors(DataCollector collector)
