@@ -1110,6 +1110,29 @@ namespace HSMServer.Core.Cache
             return target.Root.Id == productId ? AliasResolution.Local : AliasResolution.Forwarded;
         }
 
+        // The sensor a large-file begin names (#2110): the real path first, then an alias of a moved sensor,
+        // resolved by ResolveAlias as an ordinary value's add resolves it (a stale entry is dropped, a hit
+        // refreshes the alias's expiry). A moved sensor of another type than `type` is returned without a hit
+        // and without displacing the alias: a begin creates no sensor in its place, so the caller refuses it,
+        // as it refuses a real path of another type.
+        internal bool TryGetSensorOrAliasTarget(Guid productId, string path, SensorType type, out BaseSensorModel sensor, out bool throughAlias)
+        {
+            throughAlias = false;
+
+            if (TryGetSensorFromCache(productId, path, out sensor))
+                return true;
+
+            if (TryPeekAlias(productId, path, out sensor) && sensor.Type != type)
+            {
+                throughAlias = true;
+                return true;
+            }
+
+            throughAlias = ResolveAlias(productId, path, type, out sensor) != AliasResolution.None;
+
+            return throughAlias;
+        }
+
         // The sensor a path is an alias of, for a caller that only asks: no hit is stamped
         // and a stale entry stays for ResolveAlias to clean up.
         private bool TryPeekAlias(Guid productId, string path, out BaseSensorModel sensor)

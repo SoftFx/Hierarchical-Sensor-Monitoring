@@ -191,7 +191,9 @@ namespace HSMServer.Core.LargeFiles
             if (!TryResolveSensor(request.ProductId, request.SensorPath, out var sensor, out var error))
                 return Task.FromResult(new LargeFileBeginResult(LargeFileBeginOutcome.SensorRefused, default, Guid.Empty, 0, 0, 0, null, error));
 
-            var key = new LargeFileUploadKey(request.ProductId, sensor.Id, request.Name, request.Size, request.SourceModifiedUtc, request.SourceIdentity, request.Secure);
+            // The product the sensor lives in, which is the access key's product unless the path is an alias of a sensor
+            // moved to another product (#2110): the record, its archive and its value belong to the sensor's product.
+            var key = new LargeFileUploadKey(sensor.Root.Id, sensor.Id, request.Name, request.Size, request.SourceModifiedUtc, request.SourceIdentity, request.Secure);
             var comment = request.Comment is null ? null : Services.HtmlSanitizerService.SanitizeText(request.Comment);
 
             return Task.FromResult(Store.Begin(key, ExtensionOf(request.Name), request.PieceSize, request.MaxPieceSize, request.ClientName, request.RemoteAddress, request.Status, comment));
@@ -598,22 +600,25 @@ namespace HSMServer.Core.LargeFiles
                 return false;
 
             // The normalized path a registration stored, byte for byte (as for table blocks): nothing is stored under a
-            // path no read would find.
-            if (string.IsNullOrEmpty(path) || !_cache.TryGetSensorFromCache(productId, path, out sensor))
+            // path no read would find. An old path of a moved or renamed sensor (its alias) leads to that sensor, as it
+            // does for an ordinary value (#2110).
+            if (string.IsNullOrEmpty(path) || !_cache.TryGetSensorOrAliasTarget(productId, path, SensorType.File, out sensor, out var throughAlias))
             {
                 error = $"No sensor is registered at '{path}' in product {productId}.";
                 return false;
             }
 
+            var named = throughAlias ? $"'{path}' (moved to '{sensor.FullPath}')" : $"'{path}'";
+
             if (sensor is not FileSensorModel)
             {
-                error = $"The sensor at '{path}' is a {sensor.Type} sensor, not a File sensor.";
+                error = $"The sensor at {named} is a {sensor.Type} sensor, not a File sensor.";
                 return false;
             }
 
             if (sensor.State == SensorState.Blocked)
             {
-                error = $"The sensor at '{path}' is blocked.";
+                error = $"The sensor at {named} is blocked.";
                 return false;
             }
 
