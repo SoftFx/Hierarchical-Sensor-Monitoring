@@ -1,3 +1,10 @@
+# HSM DataCollector 5.0.2-preview
+
+Prerelease for testing. New since 5.0.1-preview: bug fixes only; no API or wire changes.
+
+## Fixed
+* `Process time in GC` gets values on the .NET 8 build: the collector's listener now asks the runtime for a counter interval (the sensor's bar tick period, at least 1 second), without which the runtime publishes no counters to it. The listener is also released when the sensor is disposed without a `Stop()` (#2020).
+
 # HSM DataCollector 5.0.1-preview
 
 Prerelease for testing. New since 5.0.0: fixes of the stop drain only; no API, wire or default-sensor changes.
