@@ -23,7 +23,7 @@ Per-process (`.module/Process <name>/...`; double bars, 1 s collect / 10 s bars 
 | `AddProcessMemory` | Process memory MB | `Process \ Working set` → MB |
 | `AddProcessThreadCount` | Process thread count | `Process \ Thread Count` |
 | `AddProcessThreadPoolThreadCount` | ThreadPool threads | .NET ThreadPool API (cross-platform impl) |
-| `AddProcessTimeInGC` | % time in GC | perf counter (net472) / `System.Runtime` EventListener (net8.0) |
+| `AddProcessTimeInGC` | % time in GC | net472: perf counter `.NET CLR Memory \ % Time in GC` (instance = current process), read every `BarTickPeriod`. net8.0: the `time-in-gc` EventCounter of the `System.Runtime` source through the sensor's own `ProcessEventListener`, which enables the source with `EventCounterIntervalSec` = `BarTickPeriod` in seconds (minimum 1 s); the runtime publishes counters only to a listener that asks for an interval, so without it the sensor got no values (#2020). `time-in-gc` is a polling counter: each payload's `Mean` is "% time in GC since the last GC" at the poll, one bar sample per tick, as on net472. Another listener asking for a shorter interval makes the runtime publish more often, which only adds samples of the same quantity. The listener is disposed on Stop and on sensor Dispose |
 
 System (`.computer/System/...`):
 
