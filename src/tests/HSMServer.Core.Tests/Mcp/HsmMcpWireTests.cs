@@ -121,7 +121,6 @@ namespace HSMServer.Core.Tests.Mcp
             "list_log_names",
             "list_log_product_types",
             "list_store_log_names",
-            "preview_log_product_type_rules",
             "release_orphaned_log_names",
             "remove_product_log_name",
             "set_folder_log_tenant",
@@ -577,7 +576,7 @@ namespace HSMServer.Core.Tests.Mcp
 
 
         /// <summary>
-        /// The SDK writes a whole JSON-RPC message (a tool's arguments: a rules preview's lines, #2043) through its
+        /// The SDK writes a whole JSON-RPC message (a tool's arguments, #2043) through its
         /// "...Sensitive" log variants when its logger is enabled at Trace. The server sets the minimum level to Trace for every
         /// category, so AddHsmMcpServer keeps the SDK's categories at Information: nothing it logs holds an argument.
         /// </summary>
@@ -590,7 +589,7 @@ namespace HSMServer.Core.Tests.Mcp
         [InlineData(true)]
         public async Task Wire_NoLogOfTheSdk_HoldsAToolsArguments_UnderTheServersTraceLevel(bool configurationAsksForTrace)
         {
-            const string Marker = "line-7f1e2d9c-never-logged";
+            const string Marker = "argument-7f1e2d9c-never-logged";
             var logs = new CapturingLoggerProvider();
 
             using var host = BuildHost(logs, configurationAsksForTrace);
@@ -598,14 +597,10 @@ namespace HSMServer.Core.Tests.Mcp
 
             await using (var client = await ConnectAsync(host))
             {
-                await client.CallToolAsync("preview_log_product_type_rules", new Dictionary<string, object>
-                {
-                    ["name"] = "no-such-type",
-                    ["lines"] = new[] { new Dictionary<string, object> { ["message"] = Marker, ["module"] = "app", ["kind"] = "main" } },
-                });
+                await client.CallToolAsync("get_log_product_type", new Dictionary<string, object> { ["name"] = Marker });
             }
 
-            // The capture works (the pipeline logs at Trace), and nothing it took holds the line.
+            // The capture works (the pipeline logs at Trace), and nothing it took holds the argument.
             Assert.Contains(logs.Lines, l => l.Category.StartsWith("Microsoft.AspNetCore", StringComparison.Ordinal));
             Assert.DoesNotContain(logs.Lines, l => l.Text.Contains(Marker, StringComparison.Ordinal));
             Assert.DoesNotContain(logs.Lines, l => l.Category.StartsWith(HsmMcpServiceCollectionExtensions.McpLogCategory, StringComparison.Ordinal)
@@ -829,7 +824,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(86, tools.Count);
+                Assert.Equal(85, tools.Count);
 
                 foreach (var tool in tools)
                 {

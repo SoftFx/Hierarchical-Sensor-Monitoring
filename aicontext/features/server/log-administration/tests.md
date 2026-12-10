@@ -1,8 +1,8 @@
 # Tests: product logs administration page
 
-> Owner: server | Last reviewed: 2026-12-06 | Canonical: yes
+> Owner: server | Last reviewed: 2026-12-10 | Canonical: yes
 
-The page of #2043 (step 8.3: the shell, Products and Names; step 8.4: the Product types tab; step 8.5: the rules preview; step 8.6: the Store and Hosts tabs; step 8.7: the Deletion tab) and the seams of step 8.1. The seams' own matrix is in `feature.md` (Tests); this file covers the page.
+The page of #2043 (step 8.3: the shell, Products and Names; step 8.4: the Product types tab; step 8.6: the Store and Hosts tabs; step 8.7: the Deletion tab) and the seams of step 8.1. The seams' own matrix is in `feature.md` (Tests); this file covers the page.
 
 ## Controller (`Controllers/ProductLogsControllerTests.cs`)
 
@@ -24,78 +24,9 @@ Over the real log model, cache and configuration database, with a cookie `User` 
   - **Deep link:** `Index("types", null, type, "SENSORS")` opens the type and the `sensors` section, also in the JSON block; a type name in another case selects nothing and an unknown section opens `rules`.
   - **Fail-first:** without `[ValidateAntiForgeryToken]` on `SetProductTypeRules`, without `[HttpGet]` on `Store`, without the cookie seam on `SetProductTypeQueries`, with the catalog's absolute vmui address as `path`, or with `?type=` taken unchecked, these tests fail.
 
-## The rules preview (step 8.5)
+## The MCP SDK's logs
 
-`Controllers/ProductLogsApiControllerTests.Preview.cs` runs over the real log model. It uses a value `hunter2-…` that must not appear wherever the tests look for it.
-
-- **Who and how.**
-  - Both controllers carry `[ResponseCache(NoStore = true, Location = None)]`, and the preview actions do not override it.
-  - A caller who is not an administrator (token or cookie) gets 403, the MCP tool refuses the same token with an error, and nothing is journaled.
-  - The page action is a POST with `[ValidateAntiForgeryToken]` (pinned with every page write by `ProductLogsControllerTests.EveryActionThatIsNotAGet_ValidatesTheAntiforgeryToken`), and both preview actions are in the page's and the service's operations tables, whose tests refuse a viewer every action.
-  - The action is in both authorization tables, the page's operations table and the service's seam table. It is a read: a read-only administrator token previews, and the preview's record is the only journal record a read makes.
-- **Journaled as a read.** One record, `Rules preview` = `2 line(s) pasted`. It names the initiator and holds no line.
-- **404 and 400.** An unknown type is 404. A draft that a save refuses is 400 with the save's keys.
-- **Limits.**
-  - 50 lines pass; 51 are refused under `lines`.
-  - A message of exactly 32 KB passes. One that is one byte over in UTF-8, with as many characters, is refused under `lines[0].message`.
-  - These are refused too: a module over 1024 characters, a line without a message, a null line, no lines, and lines sent with `fromStore`.
-  - No error holds the line, and a refused preview journals nothing.
-- **Never the line as sent.**
-  - The rules run in this order: the type's saved masking (although the draft drops it), then the draft's own masking, then the draft's parsing on the masked text. The result is `user=bob password=*** token=[draft]`, with fields `user` and `pw = ***`. The fired rules are `masking/type`, `masking/draft` and `parsing/draft`, and the serialized answer holds no secret.
-  - A credential no rule masks is redacted (`redactions: 1`).
-  - A pattern .NET cannot read (`(?x)`) is one `ruleProblems` entry with kind, scope and id. The line names the failed rule; the request is not a 500.
-- **The body bound.** Both preview actions carry `BoundedBody(MaxPreviewBodyBytes)`, and the bound is 14,717,440. The largest request the limits admit (50 lines whose message, module and kind are all control characters, each written as six bytes) fits the bound without the draft's share and is previewed. The filter answers 413 `payload_too_large` for 1001 bytes against 1000, with a Content-Length and chunked, and never calls the action; at 1000 bytes it calls it with the same body. **Fail-first:** a filter that only calls the action, and the page action without the attribute, fail all three.
-- **The deadline.** A deadline already spent answers no line, `notPreviewed: 2` and `deadlinePassed: true`; one in time answers both lines and `deadlinePassed: false`.
-- **Nothing is logged.** An NLog capture of every logger at Trace (message and exception) sees no line in any of these cases:
-  - a masking rule fails every line closed;
-  - a step and a parser fail;
-  - one class of the store answers a line and the other fails with a message quoting it. The status is `partial`, with the failure listed as `long (0:0): InvalidResponse`.
-
-  The wire shapes' `ToString` never prints a line.
-- **From the store.**
-  - One query per class of the products' tenant. Each query:
-    - takes its target (and so the read login) from the options;
-    - asks for `maxRows` 50;
-    - has `Start`/`End` set to the 24 hours before the clock, and the 5 s timeout;
-    - has `| limit 50 |` in the query;
-    - has the type's product in the scope and not another product.
-  - The answer holds the newest 50 lines of both classes, newest first and masked.
-  - Two lines over 32 KB are left out and counted.
-  - It is journaled as `50 line(s) from the store`.
-  - A type without products reads nothing (`noNames`).
-  - A store that never answers is cut at the reader's deadline (`unavailable`, each class `deadline`).
-  - With 2000 long names (more than 16 chunks in each of two classes), the reader sends exactly 16 queries and reports one failure, `2 class(es) not read in full (at most 16 queries per preview)`. **Fail-first:** before the fix it built every chunk first and reported 94 entries, one per chunk left.
-  - Without a store the status is `off`.
-- **Fail-first.** These tests fail with any of these changes:
-  - the reader logs the store's message;
-  - the answer echoes the line;
-  - 100 rows are asked for;
-  - the draft's masking replaces the saved one;
-  - the byte limit is removed.
-
-`Mcp/HsmMcpWireTests.Wire_NoLogOfTheSdk_HoldsAToolsArguments_UnderTheServersTraceLevel` sends a real tools/call of `preview_log_product_type_rules` with a marker line through the in-memory host at Trace. No captured log holds the marker, and no `ModelContextProtocol` log is below Information. A second case adds configuration that asks for `ModelContextProtocol.Server.McpServer` at Trace (for every provider and for the capturing one) and a code filter at Trace: the same holds. **Fail-first:** without the floor in `AddHsmMcpServer`, the SDK's Trace log of the received message holds the line; with a logging filter in its place (the first fix), the configuration case holds it.
-
-`ProductLogs/LogRulePreviewBudgetTests.cs` covers the engine's time:
-- 20 steps whose pattern runs past a 1 ms limit on an 8 MB line: three timeouts are noted, then the line is shown as its masking failed with the rest of its rules not run.
-- 400 steps that each scan the 8 MB line, with a 50 ms budget: the budget stops the line between its steps (`OperationCanceledException`).
-- A budget already spent previews nothing.
-
-**Fail-first:** with the engine as before (a budget it ignores), all three fail: 18 timeouts noted, and the 400 steps ran for 13 s without stopping.
-
-`ProductLogs/RustRegexTests.cs` covers:
-
-- the translations: `(?P<`, `$` to `\z`, `(?m)`, POSIX classes, `\pL`, `\x{..}`, `(?-u:\d)`;
-- the refusals: `(?x)`, `(?U)`, `\Z`, `\<`, set operations, `(?-u:.)`, `(?-u:\D)`, duplicate names, astral code points;
-- a replacement reads `${name}`, Rust's group numbers, `$$` and a missing group as Rust does.
-
-`ProductLogs/LogRulePreviewParityTests.cs` needs `HSM_VECTOR_TESTS=1` and runs Vector 0.63 in Docker. It has 54 cases. The preview and `vector test` (on the generated configuration) each run every line, and the whole events are compared. The cases are:
-
-- text rules: masking by regex, JSON keys and FIX tags, every parser, set, rename, convert, drop, class routes, failure paths, and a CRLF line;
-- timestamps: 14 formats and failures;
-- replacements: named, numbered, case-insensitive, empty matches;
-- JSON-key masking: 16 cases, nested and escaped JSON.
-
-The credentials redaction, the one intended difference, has its own test: the preview redacts the value and Vector keeps it.
+`Mcp/HsmMcpWireTests.Wire_NoLogOfTheSdk_HoldsAToolsArguments_UnderTheServersTraceLevel` sends a real tools/call of `get_log_product_type` with a marker as its argument through the in-memory host at Trace. No captured log holds the marker, and no `ModelContextProtocol` log is below Information. A second case adds configuration that asks for `ModelContextProtocol.Server.McpServer` at Trace (for every provider and for the capturing one) and a code filter at Trace: the same holds. **Fail-first:** without the floor in `AddHsmMcpServer`, the SDK's Trace log of the received message holds the argument.
 
 ## The Store and Hosts tabs (step 8.6)
 
@@ -128,17 +59,6 @@ Against a local server with no log store: the store's and the hosts' answers are
 - **Store.** The classes show retention, max disk, the disk sample and the oldest day kept. No `Volumes` request is made until **Load volumes**; then the rows show, a store name `<img src=x onerror=alert(1)>…` as text (no `img` element, no alert), its product a link, and the window sent is the one chosen.
 - **Hosts.** `?tab=hosts&platform=linux&state=behind` opens the tab with those filters and sends them (offset 0); a host and its problem with markup show as text, and a source it reports in error as `src-containers: error — <detail>` (#2101); Next asks for offset 100; changing a filter starts at offset 0 again and moves the address.
 - **The server itself.** Without a store the Store tab and Load volumes say the store is not configured; `AllHosts?limit=501` and `Volumes?window=2h` are 400 under their keys; the Hosts tab says no host matches and the Products tab's own hosts table stays empty.
-
-## Playwright: `product_logs/rules_preview.spec.ts`
-
-The spec is serial; it creates one type and deletes it at the end.
-
-- **A draft over pasted lines.** An unsaved draft rule `user=(?P<user>[a-z]+)` is previewed over two pasted lines and gives two results. The summary says approximation.
-  - The first line's fields hold `"user": "bob"`; its credential is redacted and is not on the page.
-  - The second line, `<img src=x onerror=alert(1)>user=eve-…`, shows its message as typed, with no `img` element and no alert.
-  - Nothing is saved: the draft is still dirty at the same revision.
-- **The lock.** With the request held (`page.route`), the rules pane is `aria-busy`, and Preview, the lines, Save and Add rule are disabled. Released, the result is shown and they are enabled.
-- **The limits.** 51 lines are refused on the page without a request. A line over 32 KB is the server's error naming `lines[0].message`.
 
 ## Deletion by filter (step 8.7)
 

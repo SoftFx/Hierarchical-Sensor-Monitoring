@@ -615,6 +615,34 @@ namespace HSMServer.Core.Tests.Model.ManagementApi
         }
 
         [Fact]
+        public void ListRecords_RecordOfTheRemovedRulesPreview_IsListedAndReadAsStored()
+        {
+            // The product-logs rules preview (#2043, step 8.5) left the server (#2034), and the
+            // records it journaled did not: the same row as it wrote lists and opens as before.
+            var typeId = Guid.NewGuid();
+
+            _journalService.AddRecord(new JournalRecordModel(typeId, InitiatorInfo.AsUser("preview-admin"))
+            {
+                Enviroment = "Product logs",
+                Kind = JournalKinds.ProductLogs,
+                Path = "product type tts",
+                PropertyName = "Rules preview",
+                OldValue = "",
+                NewValue = "50 line(s) from the store",
+            });
+
+            var listed = _journal.ListRecords(TokenUser,
+                new JournalFilter { Kind = JournalKinds.ProductLogs, EntityId = typeId, FromUtc = DateTime.UtcNow.AddMinutes(-5) }).Value;
+
+            var record = Assert.Single(listed);
+
+            Assert.Equal("Rules preview", record.Property);
+            Assert.Equal("50 line(s) from the store", record.NewValue);
+            Assert.False(record.Rollbackable);
+            Assert.Equal(record.Id, _journal.GetRecord(record.Id, TokenUser).Value.Record.Id);
+        }
+
+        [Fact]
         public async Task Rollback_ByRecord_NonAdminTokenOwner_IsForbidden()
         {
             // #1588 breaking change: Manager tokens can no longer roll back —

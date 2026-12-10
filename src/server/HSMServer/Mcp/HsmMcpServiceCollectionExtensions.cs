@@ -20,7 +20,7 @@ namespace HSMServer.Mcp
             // INLINE within its POST — see the stateless pin below.
             services.AddHttpContextAccessor();
 
-            // The SDK writes whole JSON-RPC messages (tool arguments and results: a rules preview's lines among them, #2043)
+            // The SDK writes whole JSON-RPC messages (tool arguments and results, #2043)
             // through its "...Sensitive" log variants whenever its logger is enabled at Trace. Its loggers are floored at
             // Information, below the filters, so no configuration turns them back on (McpLogFloor).
             services.AddMcpLogFloor(McpLogCategory);

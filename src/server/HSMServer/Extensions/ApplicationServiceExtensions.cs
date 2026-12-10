@@ -88,9 +88,6 @@ namespace HSMServer.ServiceExtensions
                     // The store's check of a type's log-based sensors before they are saved (#2041); none without a store.
                     .AddSingleton(provider => new HSMServer.Core.LogSensors.LogSensorDryRun(
                         provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetService<HSMServer.Core.LogStore.ILogStoreClient>()))
-                    // The recent lines a rules preview reads from the store (#2043, D1); off without a store.
-                    .AddSingleton(provider => new HSMServer.Core.ProductLogs.Preview.LogPreviewStoreReader(
-                        provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetService<HSMServer.Core.LogStore.ILogStoreClient>()))
                     // The Store tab's disk samples, lines per day and volumes (#2043, step 8.6); off without a store.
                     .AddSingleton(provider => new HSMServer.Core.LogStore.LogStoreUsage(
                         provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetService<HSMServer.Core.LogStore.ILogStoreClient>()))

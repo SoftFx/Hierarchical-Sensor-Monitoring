@@ -7,7 +7,7 @@ namespace HSMServer.Mcp
 {
     /// <summary>
     /// The MCP SDK's logs never go below Information (#2043). The SDK writes whole JSON-RPC messages (tool arguments and
-    /// results: a rules preview's lines among them) through its "...Sensitive" log variants whenever its logger is enabled
+    /// results) through its "...Sensitive" log variants whenever its logger is enabled
     /// at Trace. A logging filter would not hold: a more specific category or a provider's own level in configuration
     /// (appsettings.json, an environment variable) overrides it. So the application's <see cref="ILoggerFactory"/> is
     /// wrapped: a logger of an SDK category answers that it is not enabled below Information and drops what is written

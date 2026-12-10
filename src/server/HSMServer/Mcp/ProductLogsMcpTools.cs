@@ -272,32 +272,6 @@ namespace HSMServer.Mcp
                 ExpectedRevision = expectedRevision,
             }, User));
 
-        [McpServerTool(Name = "preview_log_product_type_rules", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("Previews a product type's rules: what a host would make of lines with them. Pass a draft (parsingRules, maskingRules, classRoutes, defaultClass as in set_log_product_type_rules; none of them previews the saved rules) and either lines (at most 50: message at most 32 KB, module, kind) or fromStore true for the most recent lines (at most 50, of the last 24 hours) of the type's products. The masking in force always runs first, the draft's masking rules after it. Per line: the masked message (never the line as sent), the fields the rules produced, the rules that fired, ruleFailed, maskingFailed, dropped and the storage class. Computed by the server, not by Vector: engine 'dotnet', approximate true; a rule it cannot evaluate as Vector would is in ruleProblems. Nothing is stored or logged; the preview is journaled without its lines." + Admin)]
-        public async Task<LogRulesPreviewDto> PreviewLogProductTypeRules(
-            [Description("Product type name.")] string name,
-            [Description("The lines to preview (or fromStore).")] LogPreviewLineRequestDto[] lines = null,
-            [Description("Preview the type's most recent lines in the store instead of lines.")] bool fromStore = false,
-            [Description("Draft parsing rules.")] LogParsingRuleDto[] parsingRules = null,
-            [Description("Draft masking rules of this type (they run after the masking in force).")] LogMaskingRuleDto[] maskingRules = null,
-            [Description("Draft class routes.")] LogClassRouteDto[] classRoutes = null,
-            [Description("Draft default storage class.")] string defaultClass = null,
-            CancellationToken token = default)
-        {
-            var draft = parsingRules is null && maskingRules is null && classRoutes is null && defaultClass is null
-                ? null
-                : new SetLogProductTypeRulesRequestDto
-                {
-                    ParsingRules = parsingRules,
-                    MaskingRules = maskingRules,
-                    ClassRoutes = classRoutes,
-                    DefaultClass = defaultClass,
-                };
-
-            return McpToolErrors.Unwrap(await _service.PreviewProductTypeRulesAsync(name,
-                new PreviewLogProductTypeRulesRequestDto { Rules = draft, Lines = lines, FromStore = fromStore }, User, token));
-        }
-
         [McpServerTool(Name = "get_log_product_type_sensors", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
         [Description("Gets the log-based sensors of a product type with their revision (see set_log_product_type_sensors)." + Admin)]
         public LogTypeSensorsDto GetLogProductTypeSensors([Description("Product type name.")] string name) =>
