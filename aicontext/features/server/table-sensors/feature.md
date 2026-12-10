@@ -69,6 +69,7 @@ The table identifier inside a block is the sensor's path as the collector regist
 | The operator's value or status edit | `TreeValuesCache.UpdateSensorValueAsync` (and its queue handler); `HomeController.UpdateSensorStatus` | error / 400; the edit modal hides its value block |
 | A data or TTL policy, aggregation of values | `TreeValuesCache.UpdateSensorAsync` and `TryUpdateSensor` (`RefuseForTableSensor`), `TableSensorPolicyCollection.TryUpdate` | error naming the sensor |
 | A policy through the management API or MCP | `PolicyAdministrationService.ResolveWritableSensor` | 422 `Invalid`, key `sensor` |
+| The sensor form's policy lists (`HomeController.UpdateSensorInfo`) | `PolicyAdministrationService.WriteSensorListsAsync` | both lists empty (what the form of a table sensor submits): nothing written, the save goes on to the settings (#2155); a list with a policy in it: refused as above |
 | An alert template | `AlertTemplateModel.IsMatch` (no template, any-type included, matches a table sensor); the template apply's sensor scan; `AlertTemplateAdministrationService` (sensor type 11 refused); `AlertTemplatesController.AlertTemplate`; the template form's type list | no match / 400 / model error |
 | The alert editor | `HomeController.AddDataPolicy`, `AddAlertCondition`, `GetOperation`; `_MetaInfo.cshtml` hides the alerts block | 400 |
 | A history clear of the sensor | `TreeValuesCache.ClearSensorHistoryAsync` | error "clearing its history is not supported" |
@@ -143,6 +144,7 @@ The schema is part of the sensor's row in the environment database (`SensorEntit
 
 - The sensor page of a table sensor shows its schema (columns, types, schema id) instead of the history, graph and table tabs (`_Sensor.cshtml`, `_SensorTableSchema.cshtml`); `SensorNodeViewModel.IsChartSupported` and `IsTableFormatSupported` are false, `IsTableSensor` true; `history.js` treats type 11 like File (no history request). Under the schema the page shows the rows: chart, notes and download (`_SensorTableChart.cshtml`, #1847; `aicontext/features/server/table-sensors-ui/feature.md`, "The page").
 - Hidden for a table sensor: the alerts block, the "Aggregate values" switch, the value block of the status edit.
+- The edit form's Save writes the settings a table sensor takes (description, "Keep sensor history") (#2155; before it, the save was refused for the empty policy lists and the view threw). A save the server refuses, for any sensor type, answers the form rebuilt from the live sensor with the reason above the fields (`#metaInfo_saveError`, `HomeController.SensorInfoSaveFailed`), and the form stays in edit mode.
 - The alert template form does not offer the type.
 
 ## Dependencies

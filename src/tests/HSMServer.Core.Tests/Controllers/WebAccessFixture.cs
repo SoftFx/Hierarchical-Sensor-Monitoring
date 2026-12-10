@@ -310,11 +310,32 @@ namespace HSMServer.Core.Tests.Controllers
             return sensor;
         }
 
-        private BaseSensorModel AddSensor(ProductModel product, string name, SensorType type)
+        // A table sensor of the own product (#2155): one time column, no values.
+        public BaseSensorModel AddOwnTableSensor(string name)
         {
-            var sensor = Infrastructure.SensorModelFactory.Build(
-                EntitiesFactory.BuildSensorEntity(name: name, type: (byte)type) with { Id = Guid.NewGuid().ToString() });
+            var schema = new HSMTableBlocks.TableSchema([new HSMTableBlocks.TableSchemaColumn("time", ColPack.Batches.TableColumnType.Time)]);
+            var entity = EntitiesFactory.BuildSensorEntity(name: name, type: (byte)SensorType.Table) with
+            {
+                Id = Guid.NewGuid().ToString(),
+                Table = new TableSensorEntity
+                {
+                    SchemaId = schema.Id,
+                    Columns = schema.Columns.Select(c => new TableColumnEntity { Name = c.Name, Type = (byte)c.Type }).ToList(),
+                },
+            };
 
+            var sensor = AddSensor(Own, new TableSensorModel(entity));
+            Cache.Raise(c => c.ChangeSensorEvent += null, sensor, ActionType.Add);
+
+            return sensor;
+        }
+
+        private BaseSensorModel AddSensor(ProductModel product, string name, SensorType type) =>
+            AddSensor(product, Infrastructure.SensorModelFactory.Build(
+                EntitiesFactory.BuildSensorEntity(name: name, type: (byte)type) with { Id = Guid.NewGuid().ToString() }));
+
+        private BaseSensorModel AddSensor(ProductModel product, BaseSensorModel sensor)
+        {
             product.AddSensor(sensor);
             Cache.Setup(c => c.GetSensor(sensor.Id)).Returns(sensor);
 
