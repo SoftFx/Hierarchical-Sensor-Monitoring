@@ -7177,9 +7177,10 @@ namespace
             log_folder_stopping_.store(false, std::memory_order_release);
 
             // #1432: the cancel is scoped to the joins above, so re-arm the transport as soon as the
-            // worker and the report's thread are gone. A sticky cancel flag made everything sent afterwards fail before it
-            // left the process — the stop drain (partial bars, last values, the ".module/Version"
-            // Stop: post) and, on a restart, the registration batch Start POSTs before StartWorker.
+            // worker and the report's thread are gone. A sticky cancel flag made everything sent
+            // afterwards fail before it left the process — the stop drain (partial bars, last values, the
+            // ".module/Version" Stop: post) and, on a restart, the registration batch Start POSTs before
+            // StartWorker.
             // Nothing else can be mid-request here: the samplers that register at runtime are
             // stopped before StopWorker, and Stop/Dispose are serialized by op_mutex_, so the only
             // transport user left is the stop drain on this thread.
@@ -7258,9 +7259,7 @@ namespace
             // A sensor created (or given an alert) since the worker's last cycle is registered
             // before the drain sends its values; inside the drain window, so it is bounded too.
             if (send_wire_)
-            {
                 FlushRuntimeRegistrations();
-            }
 #endif
 
             size_t dropped = 0;

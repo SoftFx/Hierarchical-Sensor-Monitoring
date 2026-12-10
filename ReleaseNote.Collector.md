@@ -1,3 +1,14 @@
+# HSM DataCollector 5.3.0-preview
+
+Prerelease for testing. New since 5.0.1-preview: a module reports its log folder; a collector that does not call it sends the same bytes as before.
+
+## New
+* **`ReportLogFolder(folder)`** and **`ReportLogFolder(folder, kinds)`** on `DataCollector` (and the interface `ILogFolderCollector`): the module (`CollectorOptions.Module`, required) tells the server where it keeps its logs and, optionally, which kinds of files are there (`LogKindDeclaration`: `Name`, `Mask`, `StartPattern`, `Vrl`). The collector reads no log file. Every `Start` sends the last folder again; a call while it runs is sent at once. It returns false, and logs why, without a module, folder, kind name or mask.
+* Nothing waits for the report: it goes in a request of its own, apart from the registrations and the values. After no answer or a 5xx it is sent again in 15 s, then twice as long each time, up to 30 min; a 4xx is final. Each status is logged once.
+
+## Server
+* No released server stores the folder yet (up to 3.46.0): the report is refused and logged as an error, and nothing else is lost. Servers before 3.43.0 answer 500, so there the report is repeated, at most every 30 min once the pauses have grown.
+
 # HSM DataCollector 5.0.1-preview
 
 Prerelease for testing. New since 5.0.0: fixes of the stop drain only; no API, wire or default-sensor changes.
