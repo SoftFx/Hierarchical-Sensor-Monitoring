@@ -53,6 +53,27 @@ struct World {
     /// The sources' read errors Vector reports (#2101); `None` while that reading is unavailable
     /// (its metrics connection closed after the scrape).
     read_errors: Option<ReadErrors>,
+    /// Instead of `reload`: Vector watches this config folder and refuses every state of it in
+    /// which a file holds the marker, and loads every other (the folder's state last seen).
+    breaker: Option<(PathBuf, &'static str, u64)>,
+}
+
+/// The state of a config folder (names and contents), and whether a file holds `marker`.
+fn folder_state(dir: &Path, marker: &str) -> (u64, bool) {
+    use std::hash::{Hash, Hasher};
+    let mut names: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+        .unwrap_or_default();
+    names.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut broken = false;
+    for name in names {
+        let text = fs::read_to_string(&name).unwrap_or_default();
+        broken |= text.contains(marker);
+        name.hash(&mut hasher);
+        text.hash(&mut hasher);
+    }
+    (hasher.finish(), broken)
 }
 
 type Shared = Rc<RefCell<World>>;
@@ -101,7 +122,17 @@ impl MetricsSource for FakeMetrics {
             return Err("connection refused".into());
         }
         world.scrapes += 1;
-        if world.scrapes == 2 {
+        if let Some((dir, marker, seen)) = world.breaker.clone() {
+            let (state, broken) = folder_state(&dir, marker);
+            if state != seen {
+                world.breaker = Some((dir, marker, state));
+                if broken {
+                    world.errors += 1.0;
+                } else {
+                    world.reloaded += 1.0;
+                }
+            }
+        } else if world.scrapes == 2 {
             match world.reload {
                 Reload::Confirm => world.reloaded += 1.0,
                 Reload::Refuse => world.errors += 1.0,
@@ -253,6 +284,7 @@ fn new_world() -> Shared {
         config_load_errors: 0.0,
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
+        breaker: None,
     }))
 }
 
@@ -2078,6 +2110,7 @@ fn every_helper_pass_sweeps_the_read_positions_of_sources_that_are_gone() {
         config_load_errors: 0.0,
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
+        breaker: None,
     }));
     let applier = fake_applier(
         &dir,
@@ -2238,6 +2271,7 @@ fn a_handover_the_helper_cannot_take_is_named_in_its_status() {
         config_load_errors: 0.0,
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
+        breaker: None,
     }));
     let applier = fake_applier(
         &dir,
@@ -2339,6 +2373,7 @@ fn not_read_helper(name: &str) -> (PathBuf, Shared, NotReadHelper) {
         config_load_errors: 0.0,
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
+        breaker: None,
     }));
     let applier = fake_applier(
         &dir,
@@ -3018,6 +3053,35 @@ impl ProductsHelper {
         ProductsHelper { dir, world, helper }
     }
 
+    /// From now on Vector refuses every state of its config folder with a file holding `marker`.
+    fn break_on(&self, marker: &'static str) {
+        let dir = self.helper.applier.layout.config_dir();
+        let (state, _) = folder_state(&dir, marker);
+        self.world.borrow_mut().breaker = Some((dir, marker, state));
+    }
+
+    /// The helper restarted (an upgrade): what it kept in memory is gone, the host's files stay.
+    fn restart(&mut self) {
+        use hsm_linux_probe_logs::deletion::Deleter;
+        use hsm_linux_probe_logs::helper::Helper;
+        let applier = fake_applier(
+            &self.dir,
+            &self.world,
+            &Rc::new(RefCell::new(0)),
+            &Rc::new(RefCell::new(Vec::new())),
+            None,
+        );
+        let deleter = Deleter::new(
+            Policy::default(),
+            self.dir.join("logs"),
+            self.dir.join("proc"),
+            self.dir.join("deleting.json"),
+        );
+        let settings = self.helper.settings.clone();
+        self.helper = Helper::new(applier, deleter, settings);
+        self.helper.host_names = Some(vec!["web-1".into()]);
+    }
+
     fn hand_over_own(&self, configuration: &HostConfiguration) {
         let path = self.dir.join("host-configuration.json");
         let _ = fs::remove_file(&path);
@@ -3292,6 +3356,186 @@ fn a_products_change_vector_will_not_run_with_keeps_its_last_good_one() {
     assert!(world
         .in_effect()
         .contains(&"p0000000a-source-x.json".to_string()));
+}
+
+const BREAKS: &str = "BREAKS_VECTOR";
+
+/// The bot's finding on part 6c: when several products changed in one pass (every product after
+/// the helper starts) and Vector does not run with the set, only the products it refuses are
+/// held: each is added back alone, so a healthy product beside a broken one ships.
+#[test]
+fn of_two_new_products_only_the_one_vector_refuses_is_held() {
+    let mut world = ProductsHelper::new();
+    world.hand_over_own(&own_without_sink("v1"));
+    let start = std::time::Instant::now();
+    world.pass_at(start);
+    world.break_on(BREAKS);
+    let broken = tagged_product(
+        "p0000000a",
+        "a1",
+        &[("x", ".x = \"BREAKS_VECTOR\"")],
+        Some(&[]),
+    );
+    let healthy = tagged_product("p0000000b", "b1", &[("y", ".y = 1")], Some(&[]));
+    world.hand_over(&[("Billing", &broken), ("Gateway", &healthy)]);
+    let status = world.pass_at(start + Duration::from_secs(30));
+    assert!(
+        status.configuration.clone().unwrap().complete,
+        "{status:#?}"
+    );
+    assert_eq!(
+        status.additional["p0000000b"].line(),
+        "applied b1",
+        "{status:#?}"
+    );
+    let line = status.additional["p0000000a"].line();
+    assert!(
+        line.starts_with("a1 not fully applied: left out: Vector did not run with it"),
+        "{line}"
+    );
+    assert_eq!(
+        world.in_effect(),
+        [
+            "00-base.json",
+            "a.json",
+            "p0000000b-source-y.json",
+            "pipeline.json"
+        ]
+    );
+
+    // Its retry does not take the healthy one out: Billing is held again, Gateway runs on.
+    let status = world.pass_at(start + Duration::from_secs(30 + 3601));
+    assert_eq!(
+        status.additional["p0000000b"].line(),
+        "applied b1",
+        "{status:#?}"
+    );
+    assert!(!status.additional["p0000000a"].complete);
+    assert_eq!(
+        world.in_effect(),
+        [
+            "00-base.json",
+            "a.json",
+            "p0000000b-source-y.json",
+            "pipeline.json"
+        ]
+    );
+
+    // Fixed: both ship.
+    let fixed = tagged_product("p0000000a", "a2", &[("x", ".x = 1")], Some(&[]));
+    world.hand_over(&[("Billing", &fixed), ("Gateway", &healthy)]);
+    let status = world.pass_at(start + Duration::from_secs(30 + 3601 + 30));
+    assert_eq!(
+        status.additional["p0000000a"].line(),
+        "applied a2",
+        "{status:#?}"
+    );
+    assert_eq!(
+        status.additional["p0000000b"].line(),
+        "applied b1",
+        "{status:#?}"
+    );
+}
+
+/// After a helper restart every product counts as changed (what ran is known only in memory):
+/// one product that breaks the set still does not take the other out.
+#[test]
+fn after_a_restart_one_broken_product_does_not_take_the_others_out() {
+    let mut world = ProductsHelper::new();
+    world.hand_over_own(&own_without_sink("v1"));
+    let a1 = tagged_product("p0000000a", "a1", &[("x", ".x = 1")], Some(&[]));
+    let b1 = tagged_product("p0000000b", "b1", &[("y", ".y = 1")], Some(&[]));
+    world.hand_over(&[("Billing", &a1), ("Gateway", &b1)]);
+    let status = world.pass();
+    assert_eq!(status.additional["p0000000a"].line(), "applied a1");
+    assert_eq!(status.additional["p0000000b"].line(), "applied b1");
+
+    world.restart();
+    world.break_on(BREAKS);
+    let a2 = tagged_product(
+        "p0000000a",
+        "a2",
+        &[("x", ".x = \"BREAKS_VECTOR\"")],
+        Some(&[]),
+    );
+    world.hand_over(&[("Billing", &a2), ("Gateway", &b1)]);
+    let status = world.pass();
+    assert!(
+        status.configuration.clone().unwrap().complete,
+        "{status:#?}"
+    );
+    assert_eq!(
+        status.additional["p0000000b"].line(),
+        "applied b1",
+        "{status:#?}"
+    );
+    assert!(!status.additional["p0000000a"].complete, "{status:#?}");
+    assert!(world
+        .in_effect()
+        .contains(&"p0000000b-source-y.json".to_string()));
+    assert!(world.in_effect().contains(&"a.json".to_string()));
+}
+
+/// The bot's finding on part 6c: a missing own handover leaves the own files as they are (as
+/// before part 6c), and the additional products are still added and removed beside them.
+#[test]
+fn a_missing_own_handover_leaves_the_own_files_and_products_still_change() {
+    let mut world = ProductsHelper::new();
+    world.hand_over_own(&own_without_sink("v1"));
+    world.pass();
+    let own_files = ["00-base.json", "a.json", "pipeline.json"];
+    assert_eq!(world.in_effect(), own_files);
+
+    fs::remove_file(world.dir.join("host-configuration.json")).unwrap();
+    let status = world.pass();
+    assert_eq!(world.in_effect(), own_files);
+    assert!(
+        world.world.borrow().calls.is_empty(),
+        "{:?}",
+        world.world.borrow().calls
+    );
+    assert_eq!(status.configuration.unwrap().version, "v1");
+
+    let a = tagged_product("p0000000a", "a1", &[("x", ".x = 1")], Some(&[]));
+    world.hand_over(&[("Billing", &a)]);
+    let status = world.pass();
+    assert_eq!(
+        status.additional["p0000000a"].line(),
+        "applied a1",
+        "{status:#?}"
+    );
+    assert_eq!(
+        world.in_effect(),
+        [
+            "00-base.json",
+            "a.json",
+            "p0000000a-source-x.json",
+            "pipeline.json"
+        ]
+    );
+
+    world.hand_over(&[]);
+    world.pass();
+    assert_eq!(world.in_effect(), own_files);
+}
+
+/// A host that never shipped another product: a missing own handover changes nothing at all.
+#[test]
+fn a_missing_own_handover_on_a_host_without_products_changes_nothing() {
+    let mut world = ProductsHelper::new();
+    world.hand_over_own(&own_without_sink("v1"));
+    world.pass();
+    fs::remove_file(world.dir.join("host-configuration.json")).unwrap();
+    world.pass();
+    assert!(
+        world.world.borrow().calls.is_empty(),
+        "{:?}",
+        world.world.borrow().calls
+    );
+    assert_eq!(
+        world.in_effect(),
+        ["00-base.json", "a.json", "pipeline.json"]
+    );
 }
 
 /// A handover of the products the helper cannot take as a whole (readable by others) changes
