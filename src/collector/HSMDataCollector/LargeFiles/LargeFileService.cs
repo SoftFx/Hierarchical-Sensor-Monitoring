@@ -523,10 +523,12 @@ namespace HSMDataCollector.LargeFiles
             if (_disposed || (_thread != null && _thread.IsAlive))
                 return;
 
+            // Made at normal priority and lowered by the thread itself (as the native collector does): Thread.Start waits for
+            // the new thread to run, and a thread made below normal may not run for seconds on a saturated CPU, while the
+            // caller (the file queue's loop, routing a value) holds _gate (#2023).
             var thread = new Thread(ThreadMain)
             {
                 IsBackground = true,
-                Priority = ThreadPriority.BelowNormal,
                 Name = "HSM large files",
             };
 
@@ -545,6 +547,9 @@ namespace HSMDataCollector.LargeFiles
 
         private void ThreadMain()
         {
+            try { Thread.CurrentThread.Priority = _timings.UploaderPriority; }
+            catch (Exception) { }
+
             var idleSince = _timings.Now;
 
             try
