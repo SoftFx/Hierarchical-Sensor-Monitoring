@@ -71,6 +71,14 @@ namespace HSMServer.ServerConfiguration
         // Values of the section that could not be converted (Bind); each one switches SSO off.
         private readonly List<string> _bindErrors = new();
 
+        private readonly List<string> _rejectedKeys = new();
+
+        // Keys of the section whose value Bind rejected (#1873). The startup resave keeps them
+        // as the operator wrote them: written back as the default, the next start would find
+        // a valid section and turn SSO on with values the operator never chose.
+        [JsonIgnore]
+        public IReadOnlyList<string> RejectedKeys => _rejectedKeys;
+
         [JsonIgnore]
         public IReadOnlyList<string> ScopeList =>
             (Scopes ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -78,8 +86,9 @@ namespace HSMServer.ServerConfiguration
 
         // Binds the section key by key instead of with Get<OidcConfig>(), which throws on the
         // first value it cannot convert ("SessionLifetime": "12h", "Enabled": "yes") and
-        // would stop the server at startup. A bad value keeps its default, is reported by
-        // Validate and switches SSO off; the valid ones survive the resave.
+        // would stop the server at startup. A bad value keeps its default in memory, is
+        // reported by Validate and switches SSO off; the resave keeps the operator's text of
+        // it (RejectedKeys), so SSO stays off until it is fixed. The valid ones are resaved.
         public static OidcConfig Bind(IConfigurationSection section)
         {
             var config = new OidcConfig();
@@ -96,8 +105,11 @@ namespace HSMServer.ServerConfiguration
                     // An array or object where a scalar belongs ("Scopes": ["openid", ...]):
                     // reported instead of silently replaced by the default on the resave.
                     if (section.GetSection(property.Name).GetChildren().Any())
+                    {
                         config._bindErrors.Add($"{SectionName}.{property.Name} must be a single value, not a list or an object " +
-                                               $"(e.g. {property.GetValue(config) ?? "text"}); the default is used.");
+                                               $"(e.g. {property.GetValue(config) ?? "text"}); SSO stays off until it is fixed.");
+                        config._rejectedKeys.Add(property.Name);
+                    }
                     continue;
                 }
 
@@ -108,7 +120,8 @@ namespace HSMServer.ServerConfiguration
                 catch (InvalidOperationException)
                 {
                     config._bindErrors.Add($"{SectionName}.{property.Name} = '{value}' is not a valid {property.PropertyType.Name} " +
-                                           $"(e.g. {property.GetValue(config) ?? "text"}); the default is used.");
+                                           $"(e.g. {property.GetValue(config) ?? "text"}); SSO stays off until it is fixed.");
+                    config._rejectedKeys.Add(property.Name);
                 }
             }
 

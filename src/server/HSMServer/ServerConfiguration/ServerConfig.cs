@@ -6,8 +6,10 @@ using NLog;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace HSMServer.ServerConfiguration
@@ -19,7 +21,7 @@ namespace HSMServer.ServerConfiguration
             WriteIndented = true,
         };
 
-        private readonly string _settingsPath = Path.Combine(ConfigPath, ConfigName);
+        private readonly string _settingsPath;
 
         private static readonly Logger _logger = LogManager.GetCurrentClassLogger();
 
@@ -132,8 +134,15 @@ namespace HSMServer.ServerConfiguration
 
 
         public ServerConfig(IConfigurationRoot configuration)
+            : this(configuration, Path.Combine(ConfigPath, ConfigName), new ConfigurationBuilder().AddEnvironmentVariables().Build())
+        {
+        }
+
+        // Tests pass a settings file in a temp directory and their own environment values.
+        internal ServerConfig(IConfigurationRoot configuration, string settingsPath, IConfiguration environment)
         {
             _configuration = configuration;
+            _settingsPath = settingsPath;
 
             ServerCertificate = Register<ServerCertificateConfig>(nameof(ServerCertificate));
             BackupDatabase = Register<BackupDatabaseConfig>(nameof(BackupDatabase));
@@ -151,12 +160,12 @@ namespace HSMServer.ServerConfiguration
             Oidc = OidcConfig.Bind(configuration.GetSection(OidcConfig.SectionName));
 
             // Deployment-owned, environment only (#1427): a copy in the settings file is ignored.
-            Kestrel.TrustedProxies = KestrelConfig.ReadTrustedProxies(new ConfigurationBuilder().AddEnvironmentVariables().Build());
+            Kestrel.TrustedProxies = KestrelConfig.ReadTrustedProxies(environment);
             TrustedProxiesIgnoredInSettingsFile = KestrelConfig.FindTrustedProxiesInSettingsFile(configuration);
             LegacyKestrelPortKeysIgnored = KestrelConfig.FindLegacyPortKeysInSettingsFile(configuration);
 
             // The OIDC client secret is environment only (#1782), like TrustedProxies.
-            Oidc.ClientSecret = OidcConfig.ReadClientSecret(new ConfigurationBuilder().AddEnvironmentVariables().Build());
+            Oidc.ClientSecret = OidcConfig.ReadClientSecret(environment);
             OidcClientSecretIgnoredInSettingsFile = OidcConfig.HasClientSecretInSettingsFile(configuration);
 
             var apiTokensSection = configuration.GetSection(nameof(ApiTokens));
@@ -274,8 +283,82 @@ namespace HSMServer.ServerConfiguration
             lock (_resaveLock)
             {
                 SyncApiTokensKillSwitchFromFile();
-                File.WriteAllText(_settingsPath, JsonSerializer.Serialize(this, _options));
+
+                var settings = JsonSerializer.SerializeToNode(this, _options).AsObject();
+
+                if (!TryKeepRejectedValuesAsWritten(settings))
+                    return;
+
+                File.WriteAllText(_settingsPath, settings.ToJsonString(_options));
             }
+        }
+
+        // Keys whose value the lenient binder rejected and replaced by the default in memory
+        // (#1873). Only the Oidc section binds leniently; every other section fails startup
+        // on a value it cannot convert, before any resave.
+        private IEnumerable<(string Section, string Key)> RejectedSettingKeys() =>
+            Oidc.RejectedKeys.Select(key => (OidcConfig.SectionName, key));
+
+        // A rejected key is written back exactly as the settings file holds it, under the
+        // operator's spelling, or left out when the file does not hold it (the value came from
+        // the environment, which the file would otherwise override). Writing the in-memory
+        // default instead would make the next start accept it: for Oidc that turns SSO on with
+        // values the operator never chose. Returns false when the file cannot be read: then
+        // nothing is written, as any write would lose the operator's text.
+        private bool TryKeepRejectedValuesAsWritten(JsonObject settings)
+        {
+            var rejected = RejectedSettingKeys().ToList();
+
+            if (rejected.Count == 0)
+                return true;
+
+            JsonObject file = null;
+
+            try
+            {
+                if (File.Exists(_settingsPath))
+                    file = JsonNode.Parse(File.ReadAllText(_settingsPath), documentOptions: _settingsReadOptions) as JsonObject;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException)
+            {
+                _logger.Error($"{ConfigName} is not saved: it could not be read to keep the rejected values of " +
+                              $"{string.Join(", ", rejected.Select(r => $"{r.Section}.{r.Key}"))} as written: {ex.Message}");
+                return false;
+            }
+
+            foreach (var (sectionName, key) in rejected)
+            {
+                if (settings[sectionName] is not JsonObject section)
+                    continue;
+
+                section.Remove(key);
+
+                if (TryGetNodeIgnoreCase(file, sectionName, out _, out var fileSection)
+                    && TryGetNodeIgnoreCase(fileSection as JsonObject, key, out var writtenName, out var written))
+                    section[writtenName] = written?.DeepClone();
+            }
+
+            return true;
+        }
+
+        // Case-insensitive like the configuration provider; the last case variant wins, as in
+        // TryGetPropertyIgnoreCase.
+        private static bool TryGetNodeIgnoreCase(JsonObject node, string name, out string foundName, out JsonNode value)
+        {
+            foundName = null;
+            value = null;
+
+            if (node is null)
+                return false;
+
+            foreach (var property in node)
+                if (string.Equals(property.Key, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    foundName = property.Key;
+                    value = property.Value;
+                }
+
+            return foundName is not null;
         }
 
 
