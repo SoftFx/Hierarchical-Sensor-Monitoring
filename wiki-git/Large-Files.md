@@ -110,7 +110,7 @@ The dump password belongs to a product (a root product; its nested nodes use it)
 - The secure zips the server keeps are re-encrypted with the new password in the background, one at a time. Meanwhile a file shows `ready (being re-encrypted under the new password)` and stays downloadable under the old password.
 - A re-encrypted file gets a new zip, so a download link to the old zip stops working (it answers "not found"): take the link from the page again.
 - **A copy downloaded earlier is not changed**: it still opens with the password it was made with. The download names that version (`X-Hsm-Password-Version`).
-- The settings page lists the kept versions to a Manager and an admin: version, set at, set by, and the state (`current`; `replaced, archives are being re-encrypted`; `replaced, kept until <date>`). **Show** shows their values. A replaced version is kept for 30 days (by default, `LargeFileArchives.PasswordRetentionDays`) after the last zip under it was re-encrypted, so a copy downloaded under it can still be opened.
+- The settings page lists the kept versions to a Manager and an admin: version, set at, set by, and the state (`current`; `replaced, archives are being re-encrypted`; `replaced, kept until <date>`). **Show** shows their values; the button then reads **Hide**, which takes them off the page. A replaced version is kept for 30 days (by default, `LargeFileArchives.PasswordRetentionDays`) after the last zip under it was re-encrypted, so a copy downloaded under it can still be opened.
 - Ordinary (not secure) files are not touched by a password change.
 
 ---

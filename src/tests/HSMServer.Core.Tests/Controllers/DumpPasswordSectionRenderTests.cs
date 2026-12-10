@@ -108,6 +108,24 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
 
+        // #2029: Show toggles to Hide, and Hide clears the values without asking the server again. Only the script's text is
+        // checked here: no test of this project runs the page's JavaScript.
+        [Fact]
+        public async Task The_show_button_toggles_to_hide_and_hide_clears_without_a_request()
+        {
+            var html = await RenderAsync();
+
+            var script = html[html.IndexOf("const showButton", StringComparison.Ordinal)..];
+            var hideBranch = script[script.IndexOf("if (showButton.dataset.shown === 'true')", StringComparison.Ordinal)..];
+            hideBranch = hideBranch[..hideBranch.IndexOf("return;", StringComparison.Ordinal)];
+
+            Assert.Contains("Hide'", script);
+            Assert.Contains("showButton.dataset.shown = 'true'", script);
+            Assert.Contains("target.replaceChildren()", script[..script.IndexOf("if (showButton.dataset.shown === 'true')", StringComparison.Ordinal)]);
+            Assert.DoesNotContain("post(", hideBranch);
+        }
+
+
         private async Task<string> RenderAsync()
         {
             _holder.Model = _root.Id;
