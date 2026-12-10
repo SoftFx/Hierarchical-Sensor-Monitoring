@@ -191,14 +191,13 @@ little: the collector uses at most 8 MiB of a frame, about 2 MiB of file in the 
 **The module's log folder (2.2.0).** `proxy.ReportLogFolder(folder)` names the folder the module writes
 its logs to, so the server can read them; false when the folder or the module is empty. Sent by every
 `Start` (and at once while running) in a request of its own; the report names no host (the wrapper has no
-computer name), so the server reads the folder on every host of the product. A server older than log
-folder reports refuses it with 400: logged, nothing else is lost.
+computer name), so the server reads the folder on every host of the product. Needs an HSMServer later
+than 3.46.0; an older one refuses the report: logged, nothing else is lost.
 
 **The kinds a module declares (2.3.0).** `proxy.ReportLogFolder(folder, kinds)` also sends the kinds of logs
 the module writes there (`hsm_wrapper::LogKind`: `name`, `mask`, and `start_pattern`, `vrl` empty for none),
 in the same report; the last call wins, and an empty vector declares none. False for a kind without a name or
-mask. The server refuses a bad kind alone (logged) and reads the folder through the kinds from the version
-that composes them.
+mask. The server refuses a bad kind alone (logged) and reads the folder through the kinds.
 
 **Table sensors** come through `proxy.Native()`: `#include <hsm_collector/tables.hpp>` and call
 `proxy.Native().CreateTableSensor(path, options)`. They need the session and a server with the table

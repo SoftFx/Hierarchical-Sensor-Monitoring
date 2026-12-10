@@ -23,6 +23,8 @@ docs, PR descriptions, review comments, and user-facing documentation.
 | Product | Server-side logical group of sensors, usually identified by an access key. | Keep distinct from product/application code naming. |
 | Node | Hierarchical folder in the sensor tree. | Path example: `Computer/Module/SensorPath`. |
 | Module | Logical group under a collector/client that owns sensors. | Do not confuse with .NET project/module. |
+| Module log folder | The folder a module writes its logs to on one computer, reported through its collector (`ReportLogFolder`, #2118) so the HSM server can read it. | The last folder reported wins. A collector without a computer name reports it for every host of the product. The server side comes later than the collector API. |
+| Declared kind | A kind of logs a module declares with its log folder report (#2118): a name, a file mask relative to the folder, and optionally the pattern a record starts with and VRL to run on its lines (`LogKindDeclaration`, `hsm_log_kind_t`). | A report carries the module's whole declaration: one without kinds takes back the kinds declared before. |
 | Environment | Server-side scope/grouping used to organize monitored systems. | Confirm exact behavior in server docs before changing. |
 | Dashboard | Operator-facing view for monitoring selected HSM data. | Use for UI dashboards, not arbitrary charts. |
 

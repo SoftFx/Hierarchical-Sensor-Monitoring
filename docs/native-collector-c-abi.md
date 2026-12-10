@@ -608,7 +608,8 @@ hsm_large_file_watch_release(w);                             /* stops watching *
 
 `hsm_collector_report_log_folder(collector, folder)` names the folder the collector's module (the `module`
 option) writes its logs to. The server keeps it per product (the access key's), host (the `computer_name`
-option) and module, and reads the folder through the kinds the product's type names for the module.
+option) and module, and reads the folder through the kinds the product's type names for the module. The
+server side (#2118) comes in a release later than HSMServer 3.46.0; an older server refuses the report.
 
 - **Refusals.** `HSM_RESULT_INVALID_ARGUMENT` for a NULL collector and a NULL or whitespace-only folder;
   `HSM_RESULT_INVALID_STATE` when the collector has no module (empty or whitespace-only) or is disposed.
@@ -624,11 +625,11 @@ option) and module, and reads the folder through the kinds the product's type na
   "Key":null,"Path":"host-a/Api"}`, `ComputerName` null when the collector has none and `Path` the module's
   node (computer and module joined as sensor paths join them). Strings escape as the rest of the wire
   (System.Text.Json's default encoder). **Always in a request of its own**: a server that predates the
-  command refuses the whole body with 400, and a 4xx on a commands request is final, so registrations in
-  the same body would be lost.
-- **Failures.** No session, no answer or a 5xx: posted again on the next send cycle; only the latest folder
-  waits (no queue). A 4xx: final, logged as an error naming the status and saying a server that predates log
-  folder reports does not take them. A 200 whose per-path errors name the node: logged as an error, not
+  command refuses the whole body, and the refusal is final, so registrations in the same body would be lost.
+- **Failures.** No session, no answer or a 5xx other than 500: posted again on the next send cycle; only the
+  latest folder waits (no queue). A 4xx or a 500: final, logged as an error naming the status and saying a
+  server that predates log folder reports does not take them (HSMServer answers 400 to a command it does not
+  know from 3.43.0 on and 500 before it, so a 500 retried would come back every cycle for good). A 200 whose per-path errors name the node: logged as an error, not
   posted again. In each final case the next Start (or report) sends it again.
 - **Recording.** Each report is recorded in the canonical text of the conformance corpus
   (`{"Command":"LogFolder","Path":..,"ComputerName":..|null,"Module":..,"Folder":..}`) when it is due to be

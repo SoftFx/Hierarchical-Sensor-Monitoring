@@ -161,8 +161,8 @@ namespace hsm_wrapper
 		// ".module/Collector errors"; the folder reported before is kept). The last folder accepted is sent
 		// by every Start, and on the next send cycle when the collector is running. The wrapper has no
 		// computer name option, so its reports name no host: the server reads the folder on every host of
-		// the product. A server older than log folder reports refuses it (logged, nothing else is lost).
-		// Callable from any thread; never throws.
+		// the product. Needs an HSM server later than 3.46.0; an older one refuses the report (logged,
+		// nothing else is lost). Callable from any thread; never throws.
 		bool ReportLogFolder(const std::string& folder);
 
 		// The folder with the kinds of logs the module declares in it (since 2.3.0, #2118): the module's
@@ -171,9 +171,8 @@ namespace hsm_wrapper
 		// together, and every Start sends them again. Also false (logged, the folder and kinds reported
 		// before are kept) for a kind whose name or mask is empty or whitespace. An empty start_pattern or
 		// vrl is sent as none (null). The server checks the rest and refuses a bad kind alone, which is
-		// logged; it stores and shows the kinds, and reads the folder through them from the version that
-		// composes them. A server before declared kinds ignores them and takes the folder. Callable from
-		// any thread; never throws.
+		// logged; it stores and shows the kinds, and reads the folder through them. Callable from any
+		// thread; never throws.
 		bool ReportLogFolder(const std::string& folder, const std::vector<LogKind>& kinds);
 
 		void InitializeSystemMonitoring(bool is_cpu = true, bool is_free_ram = true, bool is_time_in_gc = true);

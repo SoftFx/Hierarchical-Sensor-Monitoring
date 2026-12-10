@@ -30,8 +30,7 @@ namespace HSMSensorDataObjects.SensorRequests
         /// <summary>
         /// The kinds the module declares for its logs (#2118 part 5, HSMSensorDataObjects 3.5.0): the module's whole
         /// declaration, which replaces the one it reported before. Null (and never empty) when it declares none: the
-        /// collectors then omit the member from the wire, so a report without kinds is byte-identical to the one of a
-        /// collector before it. A server before 3.5.0 ignores the member.
+        /// collectors then omit the member from the wire.
         /// </summary>
         public List<LogKindDeclaration> Kinds { get; set; }
     }
