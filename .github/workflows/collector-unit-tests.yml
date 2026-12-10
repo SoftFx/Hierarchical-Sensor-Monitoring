@@ -70,6 +70,13 @@ jobs:
           --logger "trx;LogFileName=collector-tests.trx"
           --results-directory ${{ runner.temp }}/test-results
 
+      # Package consumption (#2019): packs the collector and builds consumer projects per target
+      # framework against it; .NET 6/7 projects must fail with HSMDC0001, net8.0/net472 must build.
+      - name: Check package consumers per target framework
+        if: steps.changes.outputs.run == 'true'
+        shell: pwsh
+        run: ./scripts/test-collector-package-consumers.ps1 -WorkDir "${{ runner.temp }}/package-consumers"
+
       # Parity-gate diagnostics (#1101): keep the test result log on failure so a red
       # CollectorConformanceTests run (the .NET half of the shared corpus) is inspectable
       # without re-running locally.

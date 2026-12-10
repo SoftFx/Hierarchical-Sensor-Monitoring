@@ -10,7 +10,7 @@ HSMDataCollector is a .NET NuGet package for sending sensor data from your appli
 dotnet add package HSMDataCollector
 ```
 
-Requires .NET 8 or later, or .NET Framework 4.7.2 or later. Versions before 5.0.0 also run on .NET 6 and 7.
+Requires .NET 8 or later, or .NET Framework 4.7.2 or later. Apps on .NET 6 and 7 stay on 4.x or earlier: since 5.0.1 the package refuses them at build time (error HSMDC0001) instead of giving them the .NET Framework build, which builds there but sends nothing.
 
 ---
 
