@@ -196,3 +196,7 @@ if ($failures) {
     exit 1
 }
 Write-Host 'All package consumers behaved as expected.'
+
+# The last case is a build that has to fail, so $LASTEXITCODE is 1 here, and a pwsh step in GitHub Actions ends
+# with it unless the script exits by itself.
+exit 0
