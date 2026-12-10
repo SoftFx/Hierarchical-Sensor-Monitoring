@@ -189,6 +189,56 @@ registration_refused_with_4xx_is_final|expect_session_requests_containing|comman
 registration_refused_with_4xx_is_final|stop
 registration_refused_with_4xx_is_final|expect_no_http_requests
 
+# A module's log folder report (#2118; verb report_log_folder, log_folder_contract.hsmtest) a server does not take is
+# sent once, and the registrations around it go through. Two answers say so: 400, and 500, which is what a server
+# before 3.43.0 answers to a command it does not know. The later registrations are the clock, as above: two, since
+# a collector may post the due registrations of a cycle before the report that would have come back with them.
+log_folder_report_refused_with_400_is_final|create_collector_on_session|50|20|5000
+log_folder_report_refused_with_400_is_final|create_int_sensor|contract/session/log-folder-first
+log_folder_report_refused_with_400_is_final|start
+log_folder_report_refused_with_400_is_final|expect_session_accepted_contains|commands|contract/session/log-folder-first"|15
+log_folder_report_refused_with_400_is_final|session_server_ack|commands|400
+log_folder_report_refused_with_400_is_final|report_log_folder|/var/log/api
+log_folder_report_refused_with_400_is_final|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|15
+log_folder_report_refused_with_400_is_final|session_server_ack|commands|200
+log_folder_report_refused_with_400_is_final|create_int_sensor|contract/session/log-folder-later
+log_folder_report_refused_with_400_is_final|expect_session_accepted_contains|commands|contract/session/log-folder-later"|15
+log_folder_report_refused_with_400_is_final|create_int_sensor|contract/session/log-folder-last
+log_folder_report_refused_with_400_is_final|expect_session_accepted_contains|commands|contract/session/log-folder-last"|15
+log_folder_report_refused_with_400_is_final|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|0
+log_folder_report_refused_with_400_is_final|expect_session_count|1|5
+log_folder_report_refused_with_400_is_final|stop
+log_folder_report_refused_with_400_is_final|expect_no_http_requests
+
+log_folder_report_answered_500_is_final|create_collector_on_session|50|20|5000
+log_folder_report_answered_500_is_final|create_int_sensor|contract/session/log-folder-first
+log_folder_report_answered_500_is_final|start
+log_folder_report_answered_500_is_final|expect_session_accepted_contains|commands|contract/session/log-folder-first"|15
+log_folder_report_answered_500_is_final|session_server_ack|commands|500
+log_folder_report_answered_500_is_final|report_log_folder|/var/log/api
+log_folder_report_answered_500_is_final|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|15
+log_folder_report_answered_500_is_final|session_server_ack|commands|200
+log_folder_report_answered_500_is_final|create_int_sensor|contract/session/log-folder-later
+log_folder_report_answered_500_is_final|expect_session_accepted_contains|commands|contract/session/log-folder-later"|15
+log_folder_report_answered_500_is_final|create_int_sensor|contract/session/log-folder-last
+log_folder_report_answered_500_is_final|expect_session_accepted_contains|commands|contract/session/log-folder-last"|15
+log_folder_report_answered_500_is_final|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|0
+log_folder_report_answered_500_is_final|expect_session_count|1|5
+log_folder_report_answered_500_is_final|stop
+log_folder_report_answered_500_is_final|expect_no_http_requests
+
+# Any other 5xx brings the report back until the server takes it (a proxy whose server is away answers so over HTTP).
+log_folder_report_answered_503_is_sent_again|create_collector_on_session|50|20|5000
+log_folder_report_answered_503_is_sent_again|start
+log_folder_report_answered_503_is_sent_again|expect_session_count|1|15
+log_folder_report_answered_503_is_sent_again|session_server_ack|commands|503
+log_folder_report_answered_503_is_sent_again|report_log_folder|/var/log/api
+log_folder_report_answered_503_is_sent_again|expect_session_requests_containing_at_least|commands|"Folder":"/var/log/api"|2|20
+log_folder_report_answered_503_is_sent_again|session_server_ack|commands|200
+log_folder_report_answered_503_is_sent_again|expect_session_accepted_contains|commands|"Folder":"/var/log/api"|15
+log_folder_report_answered_503_is_sent_again|stop
+log_folder_report_answered_503_is_sent_again|expect_no_http_requests
+
 # A value batch answered 4xx goes back to the queue and is sent again, as over HTTP.
 value_batch_refused_with_4xx_is_sent_again|create_collector_on_session|50|20|5000
 value_batch_refused_with_4xx_is_sent_again|create_int_sensor|contract/session/again

@@ -10994,13 +10994,14 @@ namespace
         Require(hsm_collector_log_folder_report_count(collector.value) == 2, "both reports are recorded");
     }
 
-    // A server that predates the command answers 400: final (posted once, logged as an error naming
-    // the status), and the registrations, which went in their own request, are not touched. A 200
-    // whose per-path errors name the module's node is logged too, and not retried either.
-    void NativeHttpLogFolderRefusalIsFinalAndLogged()
+    // A server that predates the command answers 400, or 500 before HSMServer 3.43.0: final (posted
+    // once, logged as an error naming the status), and the registrations, which went in their own
+    // request, are not touched. A 200 whose per-path errors name the module's node is logged too, and
+    // not retried either.
+    void NativeHttpLogFolderRefusalIsFinalAndLogged(int refusal)
     {
         hsm::test::HttpRecordingServer server;
-        server.AnswerBodyContaining("\"Type\":1", 400, -1);
+        server.AnswerBodyContaining("\"Type\":1", refusal, -1);
         LockedLogs sink;
         CollectorHandle collector = CreateCollector(LogFolderOptions(server.Port()));
         CaptureLockedLogs(collector.value, sink);
@@ -11010,19 +11011,20 @@ namespace
 
         Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
         Require(WaitForRequestWith(server, "/api/sensors/commands", { "\"Type\":1" }) >= 0, "the folder is posted");
-        // Ten more cycles: a 400 is not posted again.
+        // Ten more cycles: a refused report is not posted again.
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         SensorHandle runtime = CreateIntSensor(collector.value, "folder/runtime");
         Require(WaitForRequestWith(server, "/api/sensors/commands", { "\"Path\":\"host-a/Api/folder/runtime\"" }) >= 0,
                 "registrations keep going");
         Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
 
-        Require(LogFolderPosts(server) == 1, "a log folder answered 400 is posted once");
+        Require(LogFolderPosts(server) == 1, ("a log folder answered " + std::to_string(refusal) + " is posted once").c_str());
         for (const auto& request : server.Requests())
             if (request.path == "/api/sensors/commands" && request.body.find("\"Type\":0") != std::string::npos)
                 Require(request.status == 200, "the registrations are answered on their own");
-        Require(LogsContain(sink, HSM_LOG_LEVEL_ERROR, { "log folder report of host-a/Api", "HTTP 400", "predates log folder reports" }),
-                "the 400 is logged as an error naming the status");
+        const std::string status = "HTTP " + std::to_string(refusal);
+        Require(LogsContain(sink, HSM_LOG_LEVEL_ERROR, { "log folder report of host-a/Api", status, "predates log folder reports" }),
+                "the refusal is logged as an error naming the status");
 
         // A 200 that refuses the node by path.
         server.AnswerBodyContaining("\"Type\":1", 200, -1, "{\"host-a/Api\":\"the product has no such module\"}");
@@ -11035,8 +11037,8 @@ namespace
                 "the per-path refusal is logged");
     }
 
-    // No answer or a 5xx is retried on the next cycle until the server takes it; the registrations
-    // are posted once.
+    // No answer or a 5xx other than 500 is retried on the next cycle until the server takes it; the
+    // registrations are posted once.
     void NativeHttpLogFolderIsRetriedAfter5xx()
     {
         hsm::test::HttpRecordingServer server;
@@ -13085,7 +13087,8 @@ namespace
             { "native_http_restart_registration_is_retried_after_5xx", [](const std::string&) { NativeHttpRestartRegistrationIsRetriedAfter5xx(); } },
             { "native_http_recovery_log_credits_only_retried_registrations", [](const std::string&) { NativeHttpRecoveryLogCreditsOnlyRetriedRegistrations(); } },
             { "native_http_log_folder_report_goes_alone_after_registrations", [](const std::string&) { NativeHttpLogFolderReportGoesAloneAfterRegistrations(); } },
-            { "native_http_log_folder_refusal_is_final_and_logged", [](const std::string&) { NativeHttpLogFolderRefusalIsFinalAndLogged(); } },
+            { "native_http_log_folder_refusal_is_final_and_logged", [](const std::string&) { NativeHttpLogFolderRefusalIsFinalAndLogged(400); } },
+            { "native_http_log_folder_500_is_final_and_logged", [](const std::string&) { NativeHttpLogFolderRefusalIsFinalAndLogged(500); } },
             { "native_http_log_folder_is_retried_after_5xx", [](const std::string&) { NativeHttpLogFolderIsRetriedAfter5xx(); } },
             { "native_http_log_folder_kinds_travel_with_the_folder_and_survive_a_retry",
               [](const std::string&) { NativeHttpLogFolderKindsTravelWithTheFolderAndSurviveARetry(); } },

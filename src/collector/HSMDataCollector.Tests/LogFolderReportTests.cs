@@ -17,17 +17,23 @@ namespace HSMDataCollector.Tests
 {
     /// <summary>
     /// #2118 part 4: a module's log folder report travels in a command package of its own, so a server that does not
-    /// know the command (it refuses the whole request with 400, which is final for the command queue) loses the report
-    /// only, never a registration sent around it. The portable behavior is log_folder_contract.hsmtest.
+    /// know the command (it refuses the whole request, which is final for a report) loses the report only, never a
+    /// registration sent around it. The portable behavior is log_folder_contract.hsmtest, and the report cases of
+    /// session_transport_contract.hsmtest for what each answer means.
     /// </summary>
     public sealed class LogFolderReportTests
     {
         private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
 
-        [Fact]
-        public async Task An_older_server_refuses_the_report_alone_and_keeps_the_registrations()
+        // 400 is what HSMServer answers to a command it does not know from 3.43.0 on, 500 what it answered before. Treated
+        // as any 5xx, the report of the second case came back every cycle and, held ahead of the queue, kept "logs/after"
+        // and "logs/later" from ever being registered.
+        [Theory]
+        [InlineData(HttpStatusCode.BadRequest)]
+        [InlineData(HttpStatusCode.InternalServerError)]
+        public async Task An_older_server_refuses_the_report_alone_and_keeps_the_registrations(HttpStatusCode refusal)
         {
-            var sender = new OldServerSender();
+            var sender = new OldServerSender { Refusal = refusal };
             var logger = new RecordingLogger();
 
             using (var collector = CreateCollector(sender))
@@ -54,7 +60,28 @@ namespace HSMDataCollector.Tests
 
             var reports = logger.Errors.Where(e => e.Contains("log folder report")).ToList();
             Assert.True(reports.Count == 1, "Expected one report of the refusal, got: " + string.Join(" | ", logger.Errors));
-            Assert.Contains("400", reports[0]);
+            Assert.Contains($"status {(int)refusal}; not sent again", reports[0]);
+        }
+
+        // Any other 5xx is not the server's word on the report (a proxy whose server is away): it is sent until it is taken.
+        [Fact]
+        public async Task A_report_answered_503_is_sent_again_until_the_server_takes_it()
+        {
+            var sender = new OldServerSender { Refusal = HttpStatusCode.ServiceUnavailable, ReportsRefused = 2 };
+
+            using (var collector = CreateCollector(sender))
+            {
+                Assert.True(collector.ReportLogFolder("/var/log/api"));
+
+                await collector.Start();
+
+                Assert.True(await sender.WaitAsync(() => sender.AcceptedReports >= 1, Timeout), sender.Describe());
+
+                await collector.Stop();
+            }
+
+            Assert.Equal(3, sender.ReportPackages);
+            Assert.Equal(1, sender.AcceptedReports);
         }
 
         [Fact]
@@ -233,7 +260,7 @@ namespace HSMDataCollector.Tests
             });
 
 
-        /// <summary>A server before log folder reports: any command package that holds one is answered 400 as a whole.</summary>
+        /// <summary>A server before log folder reports: any command package that holds one is refused as a whole.</summary>
         private sealed class OldServerSender : IDataSender
         {
             private readonly object _lock = new object();
@@ -244,6 +271,11 @@ namespace HSMDataCollector.Tests
             internal int UnansweredSends { get; set; }
 
             internal bool RefuseReports { get; set; } = true;
+
+            internal HttpStatusCode Refusal { get; set; } = HttpStatusCode.BadRequest;
+
+            // How many packages with a report are refused before one is taken.
+            internal int ReportsRefused { get; set; } = int.MaxValue;
 
             internal int ReportPackages
             {
@@ -324,12 +356,19 @@ namespace HSMDataCollector.Tests
                     return new ValueTask<PackageSendingInfo>(new PackageSendingInfo(list.Length, null, "No connection could be made"));
                 }
 
-                var refused = RefuseReports && list.Any(c => c is LogFolderRequest);
+                bool refused;
 
                 lock (_lock)
-                    _packages.Add((list, !refused));
+                {
+                    refused = RefuseReports && ReportsRefused > 0 && list.Any(c => c is LogFolderRequest);
 
-                return Answer(refused ? HttpStatusCode.BadRequest : HttpStatusCode.OK);
+                    if (refused)
+                        ReportsRefused--;
+
+                    _packages.Add((list, !refused));
+                }
+
+                return Answer(refused ? Refusal : HttpStatusCode.OK);
             }
 
             public ValueTask<PackageSendingInfo> SendDataAsync(IEnumerable<SensorValueBase> items, CancellationToken token) => Answer(HttpStatusCode.OK);

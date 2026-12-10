@@ -775,10 +775,10 @@ hsm_result_t hsm_collector_get_registration_json(
    (after the Start's sensor registrations); a call while the collector is starting or running is also
    sent on the next send cycle; a call while it is stopped is sent by the next Start. On the wire it is
    a LogFolder command (/api/sensors/commands, or the session's `commands` frame), always in a request
-   of its own: a server that predates the command refuses it with 400, which is final and logged as an
-   error, and nothing else is lost with it. No answer or a 5xx is retried on the next send cycle
-   (only the latest folder waits). Callable from any thread, concurrently with Start and Stop; never
-   throws across the boundary. */
+   of its own: a server that predates the command refuses it (400, or 500 before HSMServer 3.43.0),
+   which is final and logged as an error, and nothing else is lost with it. No answer or a 5xx other
+   than 500 is retried on the next send cycle (only the latest folder waits). Callable from any
+   thread, concurrently with Start and Stop; never throws across the boundary. */
 hsm_result_t hsm_collector_report_log_folder(hsm_collector_t* collector, const char* folder);
 
 /* A kind of logs the module declares in its folder (#2118, since 0.19.0): the shape of a kind of a

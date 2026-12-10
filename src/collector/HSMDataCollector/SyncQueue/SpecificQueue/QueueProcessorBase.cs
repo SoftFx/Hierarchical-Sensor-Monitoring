@@ -811,7 +811,7 @@ namespace HSMDataCollector.SyncQueue.SpecificQueue
                 // A refusal (4xx) on a queue whose items never succeed on repeat is final: the
                 // package is reported once and leaves the queue (#1659 A2). Everything else,
                 // a missing answer and a 5xx included, goes back for the next cycle.
-                if (RejectionIsFinal && sendingInfo.IsRejected)
+                if (IsFinalRefusal(package, sendingInfo))
                 {
                     ReportRejectedPackage(DescribeItems(package), sendingInfo);
                     return;
@@ -854,6 +854,14 @@ namespace HSMDataCollector.SyncQueue.SpecificQueue
         /// failed send, as it does in the native collector. The command queue turns it on.
         /// </summary>
         protected virtual bool RejectionIsFinal => false;
+
+        /// <summary>
+        /// True when the answer to a failed package is the last word on it: the package is reported once and leaves the
+        /// queue. A 4xx on a queue with <see cref="RejectionIsFinal"/>; a queue may add an answer that is final for a
+        /// kind of item.
+        /// </summary>
+        protected virtual bool IsFinalRefusal(DataPackage<T> package, PackageSendingInfo sendingInfo) =>
+            RejectionIsFinal && sendingInfo.IsRejected;
 
         /// <summary>
         /// What a rejected package held, for its report: the count by default; a queue whose

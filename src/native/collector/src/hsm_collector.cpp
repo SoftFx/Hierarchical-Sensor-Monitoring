@@ -3201,12 +3201,14 @@ namespace
         }
 
         // POST the module's log folder (#2118 part 4) as a LogFolder command, ALWAYS in a request of its
-        // own: a server that predates the command refuses the whole body with 400 (its deserializer
-        // throws on the unknown Type), and a 4xx on a commands request is final, so registrations in the
-        // same body would be lost on such a server. Failure handling as for registrations: no session,
-        // no answer or a 5xx is retried on the worker's next cycle; a 4xx is final; a 200 whose per-path
-        // errors name the module's node is a refusal of the server, logged (also when it took the folder
-        // and refused some declared kinds: its answer says which, and nothing is retried).
+        // own: a server that predates the command refuses the whole body (its deserializer throws on the
+        // unknown Type), and a refusal of a commands request is final, so registrations in the same body
+        // would be lost on such a server. That refusal is a 400 from HSMServer 3.43.0 on and a 500 before
+        // it, so for a report a 500 is as final as a 4xx: retried, it would come back every cycle for
+        // good. The rest as for registrations: no session, no answer or another 5xx (a proxy whose server
+        // is away) is retried on the worker's next cycle; a 200 whose per-path errors name the module's
+        // node is a refusal of the server, logged (also when it took the folder and refused some declared
+        // kinds: its answer says which, and nothing is retried).
         RegistrationPost PostLogFolderWire(const std::string& folder, const std::vector<LogKindDeclaration>& kinds)
         {
             const std::string node = LogFolderNodePath(computer_name_, module_);
@@ -3242,7 +3244,7 @@ namespace
                 const std::string reason = response.status_code > 0
                                                ? "HTTP " + std::to_string(response.status_code)
                                                : (response.error.empty() ? "no response" : response.error);
-                const bool retry = response.status_code <= 0 || response.status_code >= 500;
+                const bool retry = response.status_code <= 0 || response.status_code > 500;
                 if (!retry)
                 {
                     LogError("The server refused the log folder report of " + node + ": " + reason +

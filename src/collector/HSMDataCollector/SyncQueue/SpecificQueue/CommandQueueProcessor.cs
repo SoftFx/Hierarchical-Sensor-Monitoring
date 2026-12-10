@@ -30,9 +30,25 @@ namespace HSMDataCollector.SyncQueue.SpecificQueue
         protected override bool KeepsOrderOfIssue => true;
 
         // A log folder report (#2118) goes in a request of its own: a server before it cannot read the command and refuses
-        // the whole request with 400, which is final here, so registrations sent with it would be lost. Alone, only the
-        // report is refused, and that is reported.
+        // the whole request, which is final here, so registrations sent with it would be lost. Alone, only the report is
+        // refused, and that is reported.
         protected override bool TravelsAlone(CommandRequestBase item) => item is LogFolderRequest;
+
+        // The refusal of a server that does not know the report is a 400 from HSMServer 3.43.0 on and a 500 before it, so
+        // for a report a 500 is as final as a 4xx. Sent again, the report would come back every cycle for good and, held
+        // ahead of the queue, keep every later registration from the server. No answer and the other 5xx (a proxy whose
+        // server is away) still bring it back.
+        protected override bool IsFinalRefusal(DataPackage<CommandRequestBase> package, PackageSendingInfo sendingInfo) =>
+            base.IsFinalRefusal(package, sendingInfo) || (sendingInfo.StatusCode == 500 && HoldsLogFolderReport(package));
+
+        // A report is always the only command of its package (TravelsAlone).
+        private static bool HoldsLogFolderReport(DataPackage<CommandRequestBase> package)
+        {
+            foreach (var command in package)
+                return command is LogFolderRequest;
+
+            return false;
+        }
 
         // A lone registration is named by its path, a batch by its size, as the native collector
         // names a failed registration post.
