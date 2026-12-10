@@ -154,7 +154,7 @@ namespace HSMServer.Model.LargeFiles
                     "The password may contain only printable ASCII characters: Latin letters, digits, punctuation and spaces."),
                 DumpPasswordSetOutcome.Blank => DumpPasswordPageResult<int>.Fail(DumpPasswordPageOutcome.Invalid,
                     "The password is blank: a typed password needs at least one character that is not a space."),
-                DumpPasswordSetOutcome.TooLong =>DumpPasswordPageResult<int>.Fail(DumpPasswordPageOutcome.Invalid, TooLongMessage),
+                DumpPasswordSetOutcome.TooLong => DumpPasswordPageResult<int>.Fail(DumpPasswordPageOutcome.Invalid, TooLongMessage),
                 DumpPasswordSetOutcome.StoredRowUnreadable => DumpPasswordPageResult<int>.Fail(DumpPasswordPageOutcome.Invalid, UnreadableMessage),
                 // ProductUnknown (removed meanwhile) and NotRootProduct (cannot happen: the root id is passed) answer 404.
                 _ => DumpPasswordPageResult<int>.Fail(DumpPasswordPageOutcome.NotFound),
