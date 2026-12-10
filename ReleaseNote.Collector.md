@@ -1,6 +1,9 @@
 # HSM DataCollector 5.0.1-preview
 
-Prerelease for testing. New since 5.0.0: fixes of the stop drain only; no API, wire or default-sensor changes.
+Prerelease for testing. New since 5.0.0: fixes of the stop drain, and a build error for apps on .NET 6 and 7; no API, wire or default-sensor changes.
+
+## Supported frameworks
+* .NET 8 and later, and .NET Framework 4.7.2 and later. **Apps on .NET 6 and 7 stay on 4.x or earlier.** Such an app no longer builds against 5.x: it fails with error `HSMDC0001`, which says so. Before, NuGet gave it the .NET Framework build with warning NU1701 only; the app built and ran, and every command and value failed to send (`FileLoadException` for `System.Text.Json` 8.0.0.5), so nothing reached the server (#2019). A multi-targeting project fails only for its .NET 6/7 frameworks. A .NET Standard 2.0 library still builds (with NU1701, as before): the app that hosts it decides which build of the collector runs.
 
 ## Fixed
 * A stop no longer sends a value twice when a superseded large-file send gives its routed value back: the give-back waits until the value loops are over, a routed value that began during the stop's wait is dropped instead of given back, and a large file's owner is told only after its upload stops being current — so a `Stop()` that races a finished upload closes the file connection with 1000 instead of aborting it (#2013).
@@ -12,7 +15,7 @@ Stable release: the code of 5.0.0-preview, unchanged. The first stable version s
 
 ## Before upgrading from 3.5.0
 * **The collector session is the default transport** (4.0.0): one WebSocket on 443, no fallback to HTTP. Needs **HSMServer 3.43.0** or later and a proxy that passes WebSockets; otherwise set `CollectorOptions.Transport = Http`.
-* **`net8.0` and `net472` builds** (5.0.0): the `net6.0` build is gone; apps on .NET 6 or 7 move to .NET 8 or stay on 3.5.0.
+* **`net8.0` and `net472` builds** (5.0.0): the `net6.0` build is gone; apps on .NET 6 or 7 move to .NET 8 or stay on 3.5.0 (or a 4.x preview). 5.0.0 does not refuse them at build time; it hands them the .NET Framework build, which sends nothing there (#2019, refused with an error since 5.0.1-preview).
 * `Service alive` registers a 5-minute inactivity alert (3.10.0): expect real alerts for collectors that are off.
 * New dependency **`ColPack`** 0.1.0 (Apache-2.0, pure managed), besides `ZstdSharp.Port` and `System.IO.Hashing` (4.1.0).
 
