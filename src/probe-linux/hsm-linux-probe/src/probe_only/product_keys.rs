@@ -38,7 +38,9 @@ use hsm_linux_probe_logs::product_keys::{
 };
 use hsm_linux_probe_logs::status::Status;
 
-use super::additional::{CollectorConfigurationFetch, ConfigurationFetch, ServedKey, Shipper};
+use super::additional::{
+    log_into, CollectorConfigurationFetch, ConfigurationFetch, ServedKey, Shipper,
+};
 use hsm_linux_probe_logs::sensors::{path, OTHER_PRODUCTS, OTHER_PRODUCTS_DESCRIPTION};
 
 use super::Source;
@@ -252,6 +254,7 @@ pub fn register<'c>(
             should_cancel: crate::shutdown::is_requested,
         },
         jitter_seed(),
+        super::log_configuration::write_handover_as,
     );
     Some(Box::new(ProductKeys {
         collector,
@@ -376,13 +379,18 @@ impl<C: KeyCheck, F: ConfigurationFetch> Source for ProductKeys<'_, C, F> {
                 .chain(self.others.iter().map(Key::expose))
                 .chain(self.own.as_ref().map(Secret::expose))
                 .collect();
-            self.shipper
-                .round(&self.served, &keys, self.complete, now, logger);
+            self.shipper.round(
+                &self.served,
+                &keys,
+                self.complete,
+                now,
+                &mut log_into(logger),
+            );
         }
         let status = std::fs::read_to_string(&self.status_path)
             .ok()
             .and_then(|text| Status::parse(&text).ok());
-        let states = self.shipper.states(&self.served, status.as_ref());
+        let states = self.shipper.states(status.as_ref());
         // The file gone after a value was posted: say so rather than leave the last value standing.
         let report = self.report.clone().or_else(|| {
             self.sensor.is_some().then(|| Report {

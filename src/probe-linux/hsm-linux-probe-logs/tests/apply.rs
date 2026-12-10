@@ -228,6 +228,27 @@ impl Validator for FakeValidator {
                 }
             }
         }
+        // Like Vector: what only one component may have (a Windows event log channel, a port),
+        // named here `CLAIMS_<what>`, claimed by two is refused.
+        let mut claimed: Vec<String> = Vec::new();
+        for file in &files[1..] {
+            let text = fs::read_to_string(file).unwrap();
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("CLAIMS_") {
+                let what = rest[start + 7..]
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap()
+                    .to_string();
+                if claimed.contains(&what) {
+                    return Err(format!(
+                        "Resource `{what}` is claimed by multiple components"
+                    ));
+                }
+                claimed.push(what);
+                rest = &rest[start + 7..];
+            }
+        }
         for file in &files[1..] {
             let text = fs::read_to_string(file).unwrap();
             let leak = secrets.values().cloned().collect::<Vec<_>>().join(",");
@@ -3157,6 +3178,40 @@ fn own_without_sink(version: &str) -> HostConfiguration {
             file("pipeline.json", "r1", shared),
         ],
     )
+}
+
+/// Two configurations that claim what Vector lets only one component have (on Windows an event
+/// log channel, #2118 part 6c-2), new together (the agent's start): the own configuration keeps
+/// it and the other product's file is refused, never the other way round.
+#[test]
+fn a_product_claiming_what_the_own_configuration_reads_is_refused_not_the_own_one() {
+    let mut world = ProductsHelper::new();
+    let mut own = own_without_sink("v1");
+    own.files[0] = file("a.json", "r1", source("a", ".a = \"CLAIMS_channel\""));
+    let a = tagged_product(
+        "p0000000a",
+        "a1",
+        &[("x", ".x = \"CLAIMS_channel\"")],
+        Some(&[]),
+    );
+    world.hand_over_own(&own);
+    world.hand_over(&[("Billing", &a)]);
+    let status = world.pass();
+    assert!(
+        status.configuration.as_ref().unwrap().complete,
+        "{status:#?}"
+    );
+    let billing = &status.additional["p0000000a"];
+    assert!(!billing.complete, "{status:#?}");
+    assert!(
+        billing.line().contains("claimed by multiple components"),
+        "{}",
+        billing.line()
+    );
+    assert_eq!(
+        world.in_effect(),
+        ["00-base.json", "a.json", "pipeline.json"]
+    );
 }
 
 /// "Seen when" of part 6c: two products on one host ship through its one agent. The own

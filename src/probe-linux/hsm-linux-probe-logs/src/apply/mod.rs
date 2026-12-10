@@ -677,7 +677,13 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 .collect();
             loop {
                 let mut progress = false;
-                for name in pending.clone() {
+                // The own files first, then each other product's (#2118 part 6c-2): when two
+                // claim what Vector lets only one component have (a Windows event log channel),
+                // the own configuration keeps it and the other product is refused, never the
+                // other way round.
+                let mut order: Vec<String> = pending.iter().cloned().collect();
+                order.sort_by_key(|name| additional::tag_of_name(name).is_some());
+                for name in order {
                     let new = rendered
                         .get(&name)
                         .and_then(|text| text.as_ref().ok())

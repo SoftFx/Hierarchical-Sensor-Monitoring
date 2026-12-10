@@ -137,8 +137,12 @@ char* hsm_logs_allow_read_root(const char* policy_text, const char* program_data
  * hsm_logs_product_keys_report: report_json is
  *   {"file": "<the file as the sensor names it>", "fileProblem": "why it was not read" (optional),
  *    "answers": [{"line": N, "status": S, "body": "..."} | {"line": N, "error": "no answer: why"}]}
+ * ("bodyHex": "<hexadecimal digits>" in place of body for an answer that is not UTF-8)
  * with one answer per key of the parse (GET /api/agent/key with that key as Key). Returns
- * {"value": "<the Other products sensor's value>", "error": true|false, "retrySoon": true|false}.
+ * {"value": "<the Other products sensor's value>", "error": true|false, "retrySoon": true|false,
+ *  "served": [{"line": N, "product": "<name>"}], "complete": true|false}: served are the keys of
+ * the products whose logs the agent ships (the first key of each product that may send logs,
+ * #2118 part 6c-2), complete whether the check said something final of every key of the file.
  *
  * hsm_logs_product_keys_add: the file with key added on a line of its own (`hsm-agent
  * --add-product-key`): {"added": true, "line": N, "text": "<the new file>"}, or, when the key is
@@ -152,6 +156,47 @@ char* hsm_logs_product_keys_report(const char* report_json, const char* file_byt
                                    const char* own_key, char** error);
 char* hsm_logs_product_keys_add(const char* file_bytes, size_t file_length, const char* key, const char* own_key,
                                 char** error);
+
+/*
+ * The other products' configurations (#2118 part 6c-2): the Linux agent's rounds
+ * (hsm_linux_probe_logs::shipper, the same rules), fetched by the agent with each product's own key
+ * (GET /api/agent/log-configuration?platform=windows&as=additional) and handed to hsm_logs_pass in
+ * the file additional-configurations.json beside its own handover. The agent's fetch thread calls
+ * due and round; its worker calls report. The handle serializes them (a round holds it only while
+ * it judges the answers and writes the file, never during a GET), so the two threads may call at
+ * once.
+ *
+ * hsm_logs_shipper_open: handover_dir (UTF-8) is the folder of the own handover; a file there from
+ * before a restart is what is in effect until the first round says otherwise. NULL with *error set
+ * on a failure.
+ *
+ * hsm_logs_shipper_due: 1 when a round is due (every 60 s plus up to 15 s of jitter; the first at
+ * once), 0 when not or for NULL. The agent also runs one right after every key check.
+ *
+ * hsm_logs_shipper_round: round_json is
+ *   {"served": [{"line": N, "product": "<name>"}], "complete": true|false,
+ *    "answers": [{"line": N, "status": S, "body": "..."} | {"line": N, "error": "no answer: why"}]}
+ * ("bodyHex": "<hexadecimal digits>" in place of body for an answer that is not UTF-8)
+ * with served and complete as hsm_logs_product_keys_report returned them for the file
+ * file_bytes/file_length (the keys are read from it by line, never from the JSON) and one answer
+ * per served line. Writes or removes the file and returns {"handed": true|false, "log":
+ * [{"level": "info"|"warn", "text": "..."}]}: handed when the file changed (the worker then runs a
+ * pass), log what the agent's log keeps. No text names a key.
+ *
+ * hsm_logs_shipper_report: report_json is what hsm_logs_product_keys_report returned (value and
+ * error are read), status_json the last pass's status (NULL: none yet). Returns {"value": "...",
+ * "error": true|false}: the report with "; <product>: <state>" for each product of the last round.
+ *
+ * hsm_logs_shipper_close: frees the handle (NULL is ignored); neither thread may use it afterwards.
+ */
+typedef struct hsm_logs_shipper_t hsm_logs_shipper_t;
+hsm_logs_shipper_t* hsm_logs_shipper_open(const char* handover_dir, char** error);
+int32_t hsm_logs_shipper_due(hsm_logs_shipper_t* shipper);
+char* hsm_logs_shipper_round(hsm_logs_shipper_t* shipper, const char* round_json, const char* file_bytes,
+                             size_t file_length, const char* own_key, char** error);
+char* hsm_logs_shipper_report(hsm_logs_shipper_t* shipper, const char* report_json, const char* status_json,
+                              char** error);
+void hsm_logs_shipper_close(hsm_logs_shipper_t* shipper);
 
 /* The sensor table (the golden tests/contracts/product-logs/sensors.json), JSON. */
 char* hsm_logs_sensor_table(char** error);

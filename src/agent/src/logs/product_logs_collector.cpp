@@ -1,6 +1,7 @@
 // Product logs on the Windows agent (#2040, part W2 step 5): the parts over the collector and the
 // real HsmVector (see product_logs.hpp).
 
+#include "agent/other_products.hpp"
 #include "agent/paths.hpp"
 #include "agent/product_keys.hpp"
 #include "agent/product_logs.hpp"
@@ -339,11 +340,12 @@ namespace hsm::agent::logs
         deps.keep_alive = keep;
         if (key_check != nullptr)
         {
-            // The keys of other products (#2118 part 6a): each checked through a collector of its own.
-            auto keys = std::make_shared<ProductKeys>(
-                ProductKeysFile(), key_check->access_key,
-                MakeCollectorKeyCheck(*key_check, [self] { return *self != nullptr && (*self)->StopRequested(); }), log);
-            deps.other_products = [keys](std::uint64_t now_ms) { return keys->Step(now_ms); };
+            // The keys of other products (#2118 part 6a), each checked through a collector of its own, and the
+            // products they serve shipped (part 6c-2), each fetched with its own key on a thread of its own.
+            deps.other_products = std::make_shared<OtherProducts>(
+                ProductKeysFile(), layout.HandoverFile().parent_path(), key_check->access_key,
+                MakeCollectorKeyCheck(*key_check, [self] { return *self != nullptr && (*self)->StopRequested(); }),
+                MakeCollectorConfigurationFetch(*key_check), log);
         }
         auto worker = std::make_unique<ProductLogsWorker>(std::move(deps));
         *self = worker.get();

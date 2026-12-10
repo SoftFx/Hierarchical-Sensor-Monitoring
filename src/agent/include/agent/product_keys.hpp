@@ -14,7 +14,8 @@
 /// start, every hour, after 5 minutes when a check got no answer, and when the file changes, and posts
 /// `Product logs/Other products`: `serves also: <product>, ...`, then `a key in <file> line N: <problem>`. The
 /// parsing, the judgement of the answers and the text are the shared Rust code's (`hsm_logs_product_keys_*`),
-/// the Linux agent's too. No key is ever logged or posted. Nothing ships for those products yet (parts 6b, 6c).
+/// the Linux agent's too. No key is ever logged or posted. The products the keys serve are shipped by
+/// other_products.hpp (#2118 part 6c-2), which also posts the value with each product's state.
 
 #include "agent/product_logs.hpp"
 
@@ -23,6 +24,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace hsm::agent::logs
@@ -64,12 +66,24 @@ namespace hsm::agent::logs
         Answer answer;
     };
 
-    /// The value of `Product logs/Other products`.
+    /// The value of `Product logs/Other products`, and what the check found to ship.
     struct ProductKeysReport
     {
         std::string value;
         bool error = false;
         bool retry_soon = false;
+        /// The products whose logs the agent ships (#2118 part 6c-2), by the line of their key: the first key
+        /// of each product that may send logs.
+        std::vector<std::pair<int, std::string>> served;
+        /// The check said something final of every key of the file: a product no key serves any more goes.
+        bool complete = false;
+        /// There is no file: no value is posted unless one was before.
+        bool no_file = false;
+
+        bool operator==(const ProductKeysReport& other) const
+        {
+            return value == other.value && error == other.error;
+        }
     };
 
     // --- The library (hsm_agent_logs.h), without exceptions ---------------------------------------------
@@ -104,6 +118,8 @@ namespace hsm::agent::logs
     // --- The check -----------------------------------------------------------------------------------------
 
     using KeyGetFn = std::function<Answer(const std::string& key)>;
+    /// A round of checks ended: the file as read (empty: none, or not read) and its report.
+    using CheckedFn = std::function<void(const std::string& bytes, const ProductKeysReport& report)>;
 
     /// The real check: a collector with `options` (the agent's: address, port, TLS) and `key`, never started,
     /// one GET of `kProductKeysPath`. `cancel` (may be empty) ends a transfer within about a second.
@@ -115,7 +131,9 @@ namespace hsm::agent::logs
     class ProductKeys
     {
     public:
-        ProductKeys(std::filesystem::path file, std::string own_key, KeyGetFn get, LogFn log);
+        /// `checked` (may be empty) is called at the end of every round of checks, on this thread, before the
+        /// file's bytes are wiped (the other products' shipping, other_products.hpp).
+        ProductKeys(std::filesystem::path file, std::string own_key, KeyGetFn get, LogFn log, CheckedFn checked = {});
         ~ProductKeys();
         ProductKeys(const ProductKeys&) = delete;
         ProductKeys& operator=(const ProductKeys&) = delete;
@@ -132,6 +150,7 @@ namespace hsm::agent::logs
         std::string own_key_;
         KeyGetFn get_;
         LogFn log_;
+        CheckedFn checked_fn_;
 
         std::optional<std::uint64_t> next_look_;
         std::optional<std::uint64_t> next_check_;
@@ -147,7 +166,5 @@ namespace hsm::agent::logs
         std::vector<KeyLine> keys_;
         std::size_t next_key_ = 0;
         std::vector<KeyAnswer> answers_;
-
-        std::string logged_;
     };
 } // namespace hsm::agent::logs

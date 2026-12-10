@@ -14,18 +14,20 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use hsm_linux_probe_logs::additional;
 use hsm_linux_probe_logs::apply::{
     Applier, FileOutcome, StateFs, Timeouts, Validator, VectorOutcome,
 };
+use hsm_linux_probe_logs::configure::{InEffect, Inputs};
 use hsm_linux_probe_logs::host_config::HostConfiguration;
 use hsm_linux_probe_logs::metrics::{MetricsSource, VectorMetrics};
 use hsm_linux_probe_logs::platform::Platform;
 use hsm_linux_probe_logs::policy::Policy;
 use hsm_linux_probe_logs::schema;
 use hsm_linux_probe_logs::service::VectorService;
-use hsm_linux_probe_logs::status::LocalStatus;
+use hsm_linux_probe_logs::status::{LocalStatus, Status};
 use hsm_linux_probe_logs::win::validate::WinValidate;
 use hsm_linux_probe_logs::win::writes::WinState;
 
@@ -109,6 +111,11 @@ fn protect(dir: &Path) {
 
 /// The server's Windows golden and a policy that allows what it reads (as in tests/contract.rs).
 fn golden() -> (HostConfiguration, Policy) {
+    golden_with(&[])
+}
+
+/// [`golden`], with the policy allowing `channels` too.
+fn golden_with(more_channels: &[&str]) -> (HostConfiguration, Policy) {
     let golden = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../tests/contracts/product-logs/host-configuration.windows.json");
     let configuration =
@@ -116,7 +123,7 @@ fn golden() -> (HostConfiguration, Policy) {
     let platform = Platform::windows(r"C:\ProgramData").unwrap();
 
     let mut read_roots = BTreeSet::from([platform.conventional_root.display().to_string()]);
-    let mut channels = BTreeSet::new();
+    let mut channels: BTreeSet<String> = more_channels.iter().map(|c| c.to_string()).collect();
     for file in &configuration.files {
         for source in file.spec["sources"]
             .as_object()
@@ -552,6 +559,231 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
         FileOutcome::Applied {
             version: "changed".into()
         }
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `configuration` as the server sends it for another product (#2118 part 6c): every file,
+/// component, input, login and known source under `tag`.
+fn tagged(configuration: &HostConfiguration, tag: &str) -> HostConfiguration {
+    let mut value = serde_json::to_value(configuration).unwrap();
+    let prefix = |name: &str| format!("{tag}-{name}");
+    value["version"] = format!("{tag}-{}", configuration.version).into();
+    for file in value["files"].as_array_mut().unwrap() {
+        file["name"] = prefix(file["name"].as_str().unwrap()).into();
+        let spec = file["spec"].as_object_mut().unwrap();
+        for section in ["sources", "transforms", "sinks"] {
+            let Some(components) = spec.get_mut(section).and_then(|s| s.as_object_mut()) else {
+                continue;
+            };
+            let renamed: serde_json::Map<String, serde_json::Value> = std::mem::take(components)
+                .into_iter()
+                .map(|(id, mut component)| {
+                    if let Some(inputs) = component.get_mut("inputs").and_then(|i| i.as_array_mut())
+                    {
+                        for input in inputs {
+                            *input = prefix(input.as_str().unwrap()).into();
+                        }
+                    }
+                    (prefix(&id), component)
+                })
+                .collect();
+            *components = renamed;
+        }
+        let text = file["spec"]
+            .to_string()
+            .replace("SECRET[store.", &format!("SECRET[store.{tag}."));
+        file["spec"] = serde_json::from_str(&text).unwrap();
+    }
+    let secrets = std::mem::take(value["secrets"].as_object_mut().unwrap());
+    value["secrets"] = secrets
+        .into_iter()
+        .map(|(name, secret)| (format!("{tag}.{name}"), secret))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    if let Some(known) = value["knownSources"].as_array_mut() {
+        for source in known {
+            *source = prefix(source.as_str().unwrap()).into();
+        }
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+/// `configuration`'s Event Log source reading `channels` instead.
+fn reading_channels(configuration: &mut HostConfiguration, channels: &[&str]) {
+    let file = configuration
+        .files
+        .iter_mut()
+        .find(|file| file.name.ends_with("source-events.json"))
+        .expect("the golden reads the Event Log");
+    for source in file.spec["sources"].as_object_mut().unwrap().values_mut() {
+        source["channels"] = serde_json::json!(channels);
+    }
+    file.version = format!("{}-{}", file.version, channels.join("-"));
+    configuration.version = format!("{}-{}", configuration.version, channels.join("-"));
+}
+
+/// #2118 part 6c-2 on Windows, against the real Vector: two other products beside the own
+/// configuration, all three applied in one set; a product whose new configuration Vector refuses
+/// (it claims an Event Log channel the own configuration reads: Vector lets one component have
+/// it) is refused alone (its last good one stays, the own one and the other product are
+/// untouched); a product no longer handed over goes.
+#[test]
+#[ignore = "needs vector.exe in HSM_VECTOR_BIN"]
+fn vector_for_windows_runs_other_products_beside_the_own_one() {
+    let (own, policy) = golden_with(&["Setup", "Security"]);
+    let mut a = tagged(&own, "p0000000a");
+    reading_channels(&mut a, &["Setup"]);
+    let mut b = tagged(&own, "p0000000b");
+    reading_channels(&mut b, &["Security"]);
+    let dir = scratch("additional");
+    let state = WinState {
+        state_dir: dir.join("vector"),
+    };
+    let mut applier = Applier {
+        layout: state.clone(),
+        validator: WinValidate::new(vector()),
+        service: Service(false),
+        metrics: Metrics,
+        timeouts: Timeouts {
+            reload: Duration::from_secs(1),
+            start: Duration::from_secs(1),
+            poll: Duration::from_millis(100),
+        },
+    };
+    let mut in_effect = InEffect::default();
+    let step = |in_effect: &mut InEffect,
+                applier: &mut Applier<WinValidate, Service, Metrics, WinState>,
+                products: &[(&str, &str, &HostConfiguration)]| {
+        let texts: Vec<(String, String, String)> = products
+            .iter()
+            .map(|(tag, product, configuration)| {
+                (
+                    tag.to_string(),
+                    product.to_string(),
+                    serde_json::to_string(configuration).unwrap(),
+                )
+            })
+            .collect();
+        let handover = additional::parse(&additional::render(
+            texts
+                .iter()
+                .map(|(t, p, c)| (t.as_str(), p.as_str(), c.as_str())),
+        ))
+        .unwrap();
+        let mut status = Status::new(0, 0);
+        let mut notes = Vec::new();
+        in_effect.step(
+            applier,
+            Inputs {
+                policy: Some(&policy),
+                own: Ok(Some(own.clone())),
+                additional: Ok(Some(handover)),
+                retry_period: Duration::from_secs(300),
+                mono: Instant::now(),
+            },
+            &|configuration| configuration.clone(),
+            &mut status,
+            &mut notes,
+        );
+        status
+    };
+    let in_config = |state: &WinState, prefix: &str| -> usize {
+        std::fs::read_dir(state.config_dir())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(prefix)
+            })
+            .count()
+    };
+
+    let status = step(
+        &mut in_effect,
+        &mut applier,
+        &[("p0000000a", "Billing", &a), ("p0000000b", "Gateway", &b)],
+    );
+    assert!(
+        status.configuration.as_ref().unwrap().complete,
+        "{status:#?}"
+    );
+    for tag in ["p0000000a", "p0000000b"] {
+        assert!(status.additional[tag].complete, "{tag}: {status:#?}");
+        assert_eq!(in_config(&state, tag), own.files.len(), "{tag}");
+    }
+    assert!(applier.service.0, "Vector runs the three");
+
+    // Gateway's next configuration reads the own configuration's channel: Vector refuses it, and
+    // Gateway alone.
+    let mut b2 = tagged(&own, "p0000000b");
+    reading_channels(&mut b2, &["Application"]);
+    let status = step(
+        &mut in_effect,
+        &mut applier,
+        &[("p0000000a", "Billing", &a), ("p0000000b", "Gateway", &b2)],
+    );
+    eprintln!("{status:#?}");
+    assert!(
+        status.configuration.as_ref().unwrap().complete,
+        "{status:#?}"
+    );
+    assert!(status.additional["p0000000a"].complete, "{status:#?}");
+    let gateway = &status.additional["p0000000b"];
+    assert!(!gateway.complete, "{status:#?}");
+    assert!(
+        gateway
+            .problem
+            .as_deref()
+            .unwrap_or_default()
+            .contains("claimed by multiple components"),
+        "Vector's reason: {status:#?}"
+    );
+    assert_eq!(
+        in_config(&state, "p0000000b"),
+        own.files.len(),
+        "its last good configuration stays"
+    );
+
+    // Gateway is served no more: its files go, the own ones and Billing's stay.
+    let status = step(
+        &mut in_effect,
+        &mut applier,
+        &[("p0000000a", "Billing", &a)],
+    );
+    assert!(
+        status.configuration.as_ref().unwrap().complete,
+        "{status:#?}"
+    );
+    assert!(status.additional["p0000000a"].complete, "{status:#?}");
+    assert!(!status.additional.contains_key("p0000000b"));
+    assert_eq!(in_config(&state, "p0000000b"), 0);
+    assert_eq!(in_config(&state, "p0000000a"), own.files.len());
+
+    // Everything new at once (the agent's start on a fresh host): the own configuration keeps the
+    // channel, the other product is refused.
+    let fresh = WinState {
+        state_dir: dir.join("fresh"),
+    };
+    applier.layout = fresh.clone();
+    let mut in_effect = InEffect::default();
+    let status = step(
+        &mut in_effect,
+        &mut applier,
+        &[("p0000000b", "Gateway", &b2)],
+    );
+    assert!(
+        status.configuration.as_ref().unwrap().complete,
+        "{status:#?}"
+    );
+    assert!(!status.additional["p0000000b"].complete, "{status:#?}");
+    assert_eq!(
+        in_config(&fresh, "source-events.json"),
+        1,
+        "the own Event Log source runs"
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }

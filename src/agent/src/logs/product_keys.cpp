@@ -175,8 +175,12 @@ namespace hsm::agent::logs
             return std::nullopt;
         try
         {
-            return ProductKeysReport{ report.at("value").get<std::string>(), report.at("error").get<bool>(),
-                                      report.at("retrySoon").get<bool>() };
+            ProductKeysReport out{ report.at("value").get<std::string>(), report.at("error").get<bool>(),
+                                   report.at("retrySoon").get<bool>() };
+            for (const auto& served : report.at("served"))
+                out.served.emplace_back(served.at("line").get<int>(), served.at("product").get<std::string>());
+            out.complete = report.at("complete").get<bool>();
+            return out;
         }
         catch (const std::exception& e)
         {
@@ -302,9 +306,9 @@ namespace hsm::agent::logs
 
     // --- The worker's part -------------------------------------------------------------------------------
 
-    ProductKeys::ProductKeys(fs::path file, std::string own_key, KeyGetFn get, LogFn log)
+    ProductKeys::ProductKeys(fs::path file, std::string own_key, KeyGetFn get, LogFn log, CheckedFn checked)
         : file_(std::move(file)), shown_(file_.u8string()), own_key_(std::move(own_key)), get_(std::move(get)),
-          log_(std::move(log))
+          log_(std::move(log)), checked_fn_(std::move(checked))
     {
     }
 
@@ -368,6 +372,15 @@ namespace hsm::agent::logs
             ran_ = true;
             checked_ = std::nullopt;
             next_check_ = now_ms + kProductKeysCheckMs;
+            if (checked_fn_)
+            {
+                // No key, and that is final: every other product goes.
+                ProductKeysReport none;
+                none.value = "serves no other product";
+                none.complete = true;
+                none.no_file = true;
+                checked_fn_(std::string(), none);
+            }
             if (!posted_)
                 return std::nullopt;
             Reading reading;
@@ -406,6 +419,8 @@ namespace hsm::agent::logs
         in_round_ = false;
         std::string error;
         const auto report = ReportProductKeys(shown_, bytes_, own_key_, file_problem_, answers_, error);
+        if (report && checked_fn_)
+            checked_fn_(bytes_, *report);
         WipeSecret(bytes_);
         keys_.clear();
         answers_.clear();
@@ -416,10 +431,7 @@ namespace hsm::agent::logs
                 log_(hc::LogLevel::Error, "product logs: the keys of other products are not reported: " + error);
             return std::nullopt;
         }
-        if (log_ && report->value != logged_)
-            log_(report->error ? hc::LogLevel::Error : hc::LogLevel::Info,
-                 std::string("product logs: ") + "Other products: " + report->value);
-        logged_ = report->value;
+        // The value, with each product's state, is logged where it is posted (other_products.hpp).
         posted_ = true;
         Reading reading;
         reading.path = kOtherProductsPath;

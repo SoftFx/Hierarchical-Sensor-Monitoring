@@ -5,8 +5,10 @@
 //!
 //! 0. the host's policy ([`crate::win::policy_file`]); without a good one nothing is applied and
 //!    nothing deleted;
-//! 1. the host configuration, applied by the portable `Applier` when it changed (or, not fully
-//!    applied, every retry period);
+//! 1. the host configuration, with the other products' configurations beside it (#2118 part 6c-2,
+//!    `additional-configurations.json` beside the own handover), applied by the portable `Applier`
+//!    through the step the Linux helper runs too ([`crate::configure`]) when it changed (or, not
+//!    fully applied, every retry period);
 //! 2. the survey of the files the sources in effect follow, and their lag;
 //! 3. the deletion rule when due ([`crate::win::deletion`]);
 //! 4. Vector's state and counters;
@@ -24,19 +26,21 @@ use serde::Deserialize;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
-use crate::apply::{policies_for, Applier, ApplyReport, StateFs, Timeouts};
+use crate::additional::{self, Handover};
+use crate::apply::{policies_for, Applier, StateFs, Timeouts};
+use crate::configure::{InEffect, Inputs};
 use crate::files::Survey;
 use crate::host_config::{this_host_names, HostConfiguration, SourcePolicy, BASE_FILE, MAX_BYTES};
 use crate::metrics::MetricsSource;
 use crate::platform::{PathFlavor, Platform};
 use crate::policy::Policy;
 use crate::report::{
-    mark_not_read, pass_problems, problem_of, source_states, Counter, DeletionTotals, LagTracker,
-    NotReadJudge, ReadErrorTracker,
+    mark_not_read, pass_problems, source_states, Counter, DeletionTotals, LagTracker, NotReadJudge,
+    ReadErrorTracker,
 };
 use crate::rule::PassReport;
 use crate::service::VectorService;
-use crate::status::{ConfigurationStatus, Status, VectorStatus};
+use crate::status::{Status, VectorStatus};
 use crate::topology::FileSource;
 use crate::win::deletion::WinDeleter;
 use crate::win::handles::Facts;
@@ -87,7 +91,9 @@ pub struct WindowsAgent<V = WinValidate, S = ScmService, M = FileMetrics> {
     errors: Counter,
     discarded: Counter,
     deleted: DeletionTotals,
-    applied: Option<(HostConfiguration, Policy, ApplyReport, Instant)>,
+    /// The configuration in effect (the own one with the other products' beside it) and what is
+    /// known of each product (#2118 part 6c-2).
+    pub in_effect: InEffect,
     deletion: Option<(PassReport, Instant)>,
     /// The sources' read errors since the last pass (#2101).
     read_errors: ReadErrorTracker,
@@ -156,7 +162,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             errors: Counter::default(),
             discarded: Counter::default(),
             deleted: DeletionTotals::default(),
-            applied: None,
+            in_effect: InEffect::default(),
             deletion: None,
             read_errors: ReadErrorTracker::default(),
             not_read: NotReadJudge::default(),
@@ -164,7 +170,8 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
         })
     }
 
-    /// One pass (see the module). `handover`: the host configuration the agent wrote.
+    /// One pass (see the module). `handover`: the host configuration the agent wrote; the other
+    /// products' configurations are in [`additional::FILE_NAME`] beside it.
     pub fn pass(
         &mut self,
         handover: &Path,
@@ -184,65 +191,36 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             }
         };
 
-        // 1. The configuration.
-        let mut applied_now = false;
-        if let Some(policy) = &policy {
-            match read_handover(handover) {
-                Ok(Some(configuration)) => {
-                    // The sources marked for another host are left out before anything else sees
-                    // the configuration (#2118, part 4): apply, deletion, the status and the
-                    // readings all see the same set. A host whose names cannot be read has none,
-                    // so every marked source is left out (`HostConfiguration::for_host`).
-                    let names = self.host_names.clone().unwrap_or_else(this_host_names);
-                    let configuration = configuration.for_host(&names);
-                    let due = match &self.applied {
-                        None => true,
-                        Some((last, last_policy, report, at)) => {
-                            *last != configuration
-                                || last_policy != policy
-                                || (report.retry_wanted()
-                                    && mono.saturating_duration_since(*at) >= self.retry_period)
-                                // The `local` folder changed (#2118 part 8): judged again.
-                                || report.local_changed(&self.applier.layout.local_dir())
-                        }
-                    };
-                    if due {
-                        let report = self.applier.apply(&configuration, policy);
-                        // The agent logs each read-position folder removed (#2102).
-                        status.notes = report.checkpoint_notes();
-                        self.applied = Some((configuration, policy.clone(), report, mono));
-                        applied_now = true;
-                    }
-                }
-                // No configuration yet: nothing is shipped; Vector is left as it is.
-                Ok(None) => {}
-                Err(error) => {
-                    status.handover = Some(error.clone());
-                    status.problems.push(error);
-                }
-            }
-        }
-        // A pass that did not apply sweeps again (#2102): Vector may write the checkpoints of a
-        // dropped source after the apply's sweep. Logged only when something is removed.
-        if let (false, Some(_), Some((configuration, _, report, _))) =
-            (applied_now, &policy, &mut self.applied)
-        {
-            status
-                .notes
-                .extend(self.applier.sweep_checkpoints(configuration, report));
-        }
-        if let Some((configuration, _, report, _)) = &self.applied {
-            status.configuration = Some(ConfigurationStatus {
-                version: configuration.version.clone(),
-                complete: report.complete(),
-                problem: problem_of(report),
-            });
-            status.local.clone_from(&report.local);
-            status
-                .problems
-                .extend(report.checkpoint_problems.iter().cloned());
-        }
+        // 1. The configuration: the own one and the other products' beside it (#2118 part 6c-2).
+        // The sources marked for another host are left out before anything else sees a
+        // configuration (#2118, part 4): apply, deletion, the status and the readings all see the
+        // same set. A host whose names cannot be read has none, so every marked source is left out
+        // (`HostConfiguration::for_host`). Read once, when there is something to apply.
+        let own = read_handover(handover);
+        let others = read_additional(&handover.with_file_name(additional::FILE_NAME));
+        let names = std::cell::OnceCell::new();
+        let host_names = &self.host_names;
+        let for_host = |c: &HostConfiguration| {
+            c.for_host(names.get_or_init(|| host_names.clone().unwrap_or_else(this_host_names)))
+        };
+        let mut notes = Vec::new();
+        self.in_effect.step(
+            &mut self.applier,
+            Inputs {
+                policy: policy.as_ref(),
+                own,
+                additional: others,
+                retry_period: self.retry_period,
+                mono,
+            },
+            &for_host,
+            &mut status,
+            &mut notes,
+        );
+        // The agent logs each read-position folder removed (#2102).
+        status.notes.extend(notes);
         let policies: Vec<SourcePolicy> = self
+            .in_effect
             .applied
             .as_ref()
             .map(|(configuration, _, _, _)| policies_for(configuration, PathFlavor::Windows))
@@ -252,7 +230,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
         let sources: Vec<FileSource> = match self.applier.topology_in_effect() {
             Ok(topology) => topology.file_sources(),
             Err(error) => {
-                if self.applied.is_some() {
+                if self.in_effect.applied.is_some() {
                     status
                         .problems
                         .push(format!("configuration in effect: {error}"));
@@ -308,7 +286,10 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
 
         // 5. Per source.
         status.sources = source_states(
-            self.applied.as_ref().map(|(_, _, report, _)| report),
+            self.in_effect
+                .applied
+                .as_ref()
+                .map(|(_, _, report, _)| report),
             &sources,
             &policies,
             &survey,
@@ -324,6 +305,26 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
 /// with one name, not a link, at most [`MAX_BYTES`]; it sits in the agent's own folder, which only
 /// SYSTEM and the administrators may write (step 4).
 pub fn read_handover(path: &Path) -> Result<Option<HostConfiguration>, String> {
+    match read_regular(path, MAX_BYTES)? {
+        Some(text) => HostConfiguration::parse(&text).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The other products' configurations the agent handed over beside its own (#2118 part 6c-2):
+/// `None` when there is none (no other product). Read as the own one is, at most
+/// [`additional::MAX_HANDOVER_BYTES`]; an entry the helper cannot take is refused alone
+/// ([`additional::parse`]).
+pub fn read_additional(path: &Path) -> Result<Option<Handover>, String> {
+    match read_regular(path, additional::MAX_HANDOVER_BYTES as u64)? {
+        Some(text) => additional::parse(&text).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The text of `path`: a regular file with one name, not a link, at most `max` bytes; `None`
+/// when there is none.
+fn read_regular(path: &Path, max: u64) -> Result<Option<String>, String> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -341,18 +342,40 @@ pub fn read_handover(path: &Path) -> Result<Option<HostConfiguration>, String> {
             path.display()
         ));
     }
-    if facts.size > MAX_BYTES {
-        return Err(format!(
-            "{} is larger than {MAX_BYTES} bytes",
-            path.display()
-        ));
+    if facts.size > max {
+        return Err(format!("{} is larger than {max} bytes", path.display()));
     }
     let mut text = String::new();
     (&file)
-        .take(MAX_BYTES)
+        .take(max)
         .read_to_string(&mut text)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    HostConfiguration::parse(&text).map(Some)
+    Ok(Some(text))
+}
+
+/// The other products' handover as the agent writes it (`hsm_logs_shipper_*`, #2118 part 6c-2):
+/// `dir` must be a folder that is not a link (the install, or the agent's preparation of the
+/// state directory, made it with its ACL: only SYSTEM and the administrators), and the file is
+/// replaced atomically ([`crate::win::writes::write_atomic`]): it holds the products' logins.
+pub fn write_handover(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let metadata = std::fs::symlink_metadata(dir).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "{} is missing (the install, or the agent while HsmVector is stopped, creates it):                  {error}",
+                dir.display()
+            ),
+        )
+    })?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a plain folder: not written",
+            dir.display()
+        )));
+    }
+    crate::win::writes::write_atomic(&dir.join(name), text.as_bytes())
 }
 
 #[cfg(test)]
@@ -563,6 +586,230 @@ mod tests {
         let status = agent.pass(&handover, SystemTime::now(), Instant::now(), 0);
         assert!(positions.exists(), "{status:#?}");
         assert!(status.notes.is_empty(), "{status:#?}");
+        drop(agent);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A `vector validate` that refuses a set with a file holding the field `bogus`, as Vector
+    /// refuses a field it does not know.
+    struct RefuseBogus;
+
+    impl Validator for RefuseBogus {
+        fn validate(&mut self, files: &[PathBuf], _dirs: &[PathBuf]) -> Result<(), String> {
+            let bogus = files.iter().any(|file| {
+                std::fs::read_to_string(file).is_ok_and(|text| text.contains("\"bogus\""))
+            });
+            if bogus {
+                Err("unknown field `bogus`".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// #2118 part 6c-2 on the Windows agent: the own configuration and two other products'
+    /// beside it in one config folder and one secrets file; a product `vector validate` refuses is
+    /// refused alone (the own one and the other product stay applied); a product no longer
+    /// handed over goes with its read positions, and the own ones stay.
+    #[test]
+    fn the_agent_ships_other_products_beside_its_own_and_one_refused_breaks_nothing() {
+        let dir = scratch("additional");
+        let program_data = dir.join("pd");
+        let logs = program_data.join("HSM").join("logs");
+        let layout = Layout {
+            program_data: program_data.display().to_string(),
+            state_dir: dir.join("vector"),
+            vector_bin: dir.join("vector.exe"),
+            policy_file: None,
+            deletion_period_secs: 300,
+            retry_period_secs: 300,
+            validate_timeout_secs: 30,
+        };
+        let state = WinState {
+            state_dir: layout.state_dir.clone(),
+        };
+        let running = Rc::new(Cell::new(false));
+        let mut agent = WindowsAgent::with(
+            &layout,
+            state.clone(),
+            RefuseBogus,
+            Service(Rc::clone(&running)),
+            Metrics(Rc::clone(&running), Cell::new(0.0)),
+        )
+        .unwrap();
+        agent.applier.timeouts.poll = Duration::from_millis(10);
+        agent.host_names = Some(vec!["WIN-A".into()]);
+
+        // Each product reads a folder of its own.
+        let source = |prefix: &str, name: &str| {
+            json!({
+                "sources": {format!("{prefix}src-{name}"): {
+                    "type": "file", "root": logs.join(format!("{prefix}{name}")).display().to_string(),
+                    "include": ["*.log"], "maxLineBytes": 4096, "retentionSecs": 86400,
+                    "logFilesOnly": true
+                }},
+                "transforms": {format!("{prefix}stamp-{name}"): {
+                    "type": "remap", "inputs": [format!("{prefix}src-{name}")], "source": "."
+                }}
+            })
+        };
+        let own = HostConfiguration {
+            version: "own-1".into(),
+            files: vec![ConfigFile {
+                name: "source-own.json".into(),
+                version: "r1".into(),
+                spec: source("", "own"),
+            }],
+            secrets: Secrets([("short_user".to_string(), "not-a-real-login".to_string())].into()),
+            known_sources: Some(BTreeSet::from(["src-own".to_string()])),
+        };
+        let tagged = |tag: &str, version: &str| HostConfiguration {
+            version: version.into(),
+            files: vec![ConfigFile {
+                name: format!("{tag}-source-app.json"),
+                version: "r1".into(),
+                spec: source(&format!("{tag}-"), "app"),
+            }],
+            secrets: Secrets(
+                [(format!("{tag}.short_user"), "not-a-real-login".to_string())].into(),
+            ),
+            known_sources: Some(BTreeSet::from([format!("{tag}-src-app")])),
+        };
+        let handover = dir.join("host-configuration.json");
+        std::fs::write(&handover, serde_json::to_string(&own).unwrap()).unwrap();
+        let others = handover.with_file_name(additional::FILE_NAME);
+        let hand_over = |products: &[(&str, &str, &HostConfiguration)]| {
+            let texts: Vec<(String, String, String)> = products
+                .iter()
+                .map(|(tag, product, configuration)| {
+                    (
+                        tag.to_string(),
+                        product.to_string(),
+                        serde_json::to_string(configuration).unwrap(),
+                    )
+                })
+                .collect();
+            let text = additional::render(
+                texts
+                    .iter()
+                    .map(|(t, p, c)| (t.as_str(), p.as_str(), c.as_str())),
+            );
+            std::fs::write(&others, text).unwrap();
+        };
+        let in_effect = || {
+            let mut names: Vec<String> = std::fs::read_dir(state.config_dir())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let secrets = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(state.secrets_file()).unwrap()).unwrap()
+        };
+
+        let a = tagged("p0000000a", "va1");
+        let b = tagged("p0000000b", "vb1");
+        hand_over(&[("p0000000a", "Billing", &a), ("p0000000b", "Gateway", &b)]);
+        let status = agent.pass(&handover, SystemTime::now(), Instant::now(), 0);
+        assert_eq!(
+            in_effect(),
+            [
+                "00-base.json",
+                "p0000000a-source-app.json",
+                "p0000000b-source-app.json",
+                "source-own.json"
+            ],
+            "{status:#?}"
+        );
+        assert_eq!(
+            secrets(),
+            json!({"short_user": "not-a-real-login", "p0000000a.short_user": "not-a-real-login", "p0000000b.short_user": "not-a-real-login"}),
+            "one secrets file, each product's logins under its tag"
+        );
+        let own_state = status.configuration.as_ref().unwrap();
+        assert_eq!(
+            (own_state.version.as_str(), own_state.complete),
+            ("own-1", true)
+        );
+        for (tag, version) in [("p0000000a", "va1"), ("p0000000b", "vb1")] {
+            let state = &status.additional[tag];
+            assert_eq!(state.version.as_deref(), Some(version), "{status:#?}");
+            assert!(state.complete, "{tag}: {status:#?}");
+        }
+        // Every source is surveyed; the readings keep the tagged ones out of the own per-source
+        // sensors (`sensors::readings`, as on Linux).
+        let surveyed: Vec<&str> = status.sources.keys().map(String::as_str).collect();
+        assert_eq!(
+            surveyed,
+            ["p0000000a-src-app", "p0000000b-src-app", "src-own"],
+            "{status:#?}"
+        );
+
+        // Gateway's next version is one Vector refuses: refused alone, the rest stays.
+        let mut b2 = tagged("p0000000b", "vb2");
+        b2.files[0].version = "r2".into();
+        b2.files[0].spec["sources"]["p0000000b-src-app"]["bogus"] = json!(true);
+        hand_over(&[("p0000000a", "Billing", &a), ("p0000000b", "Gateway", &b2)]);
+        let status = agent.pass(&handover, SystemTime::now(), Instant::now(), 0);
+        assert!(
+            status.configuration.as_ref().unwrap().complete,
+            "{status:#?}"
+        );
+        assert!(status.additional["p0000000a"].complete, "{status:#?}");
+        let gateway = &status.additional["p0000000b"];
+        assert!(!gateway.complete, "{status:#?}");
+        assert!(
+            gateway
+                .problem
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unknown field"),
+            "{status:#?}"
+        );
+        assert!(in_effect().contains(&"source-own.json".to_string()));
+        assert!(in_effect().contains(&"p0000000a-source-app.json".to_string()));
+
+        // Gateway is served no more: its files, logins and read positions go; the own and
+        // Billing's stay.
+        for folder in ["src-own", "p0000000a-src-app", "p0000000b-src-app"] {
+            let positions = state.data_dir().join(folder);
+            std::fs::create_dir_all(&positions).unwrap();
+            std::fs::write(positions.join("checkpoints.json"), b"{}").unwrap();
+        }
+        hand_over(&[("p0000000a", "Billing", &a)]);
+        let status = agent.pass(&handover, SystemTime::now(), Instant::now(), 0);
+        assert_eq!(
+            in_effect(),
+            [
+                "00-base.json",
+                "p0000000a-source-app.json",
+                "source-own.json"
+            ],
+            "{status:#?}"
+        );
+        assert_eq!(
+            secrets(),
+            json!({"short_user": "not-a-real-login", "p0000000a.short_user": "not-a-real-login"})
+        );
+        assert!(
+            !state.data_dir().join("p0000000b-src-app").exists(),
+            "{status:#?}"
+        );
+        assert!(state.data_dir().join("p0000000a-src-app").exists());
+        assert!(state.data_dir().join("src-own").exists());
+        assert!(!status.additional.contains_key("p0000000b"));
+
+        // No other product at all: Billing goes too, the own configuration stays.
+        std::fs::remove_file(&others).unwrap();
+        let status = agent.pass(&handover, SystemTime::now(), Instant::now(), 0);
+        assert_eq!(
+            in_effect(),
+            ["00-base.json", "source-own.json"],
+            "{status:#?}"
+        );
+        assert!(status.configuration.as_ref().unwrap().complete);
+        assert!(status.additional.is_empty());
         drop(agent);
         std::fs::remove_dir_all(&dir).unwrap();
     }

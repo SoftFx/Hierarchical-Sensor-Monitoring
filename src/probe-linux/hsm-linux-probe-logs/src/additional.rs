@@ -30,8 +30,10 @@ use crate::host_config::HostConfiguration;
 /// The handover file beside the own one (`host-configuration.json`), in the probe's
 /// `product-logs` folder.
 pub const FILE_NAME: &str = "additional-configurations.json";
-/// Where an additional product's configuration is fetched, with that product's key (part 6b).
+/// Where an additional product's configuration is fetched, with that product's key (part 6b): the
+/// Linux agent's, and the Windows agent's (part 6c-2, its C++ `kAdditionalPath`).
 pub const PATH: &str = "/api/agent/log-configuration?platform=linux&as=additional";
+pub const WINDOWS_PATH: &str = "/api/agent/log-configuration?platform=windows&as=additional";
 /// The most the probe hands over for all additional products together: the size of one own
 /// configuration it fetches (`log_configuration::MAX_BYTES`), so the probe's memory budget holds.
 pub const MAX_HANDOVER_BYTES: usize = 4 << 20;
@@ -361,8 +363,7 @@ pub fn merge(own: &HostConfiguration, products: &[&Product]) -> (HostConfigurati
 /// additional product's source (`<tag>-src-*`) follow its product: a product the agent still
 /// serves keeps them per its own `knownSources` (none named: none go), and the folders of a tag no
 /// product has any more go once Vector runs without them. `tags: None` (an agent with no handover
-/// it could read, or one that serves no other product: the Windows agent before part 6c-2) leaves
-/// every tagged folder as it is.
+/// it could read yet) leaves every tagged folder as it is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Served {
     /// Tag -> the product's `knownSources` (`None`: it names none).

@@ -304,6 +304,22 @@ namespace hsm::agent::logs
 
     // --- The worker -------------------------------------------------------------------------------------
 
+    /// The other products of this host (#2118 parts 6a and 6c-2: other_products.hpp), as the worker drives
+    /// them once the library is open.
+    class OtherProductsSource
+    {
+    public:
+        virtual ~OtherProductsSource() = default;
+        /// The worker's thread started, or is stopping (joined before the worker's handle is closed).
+        virtual void Start() {}
+        virtual void Stop() {}
+        /// One worker step: the `Other products` reading to post (nullopt: nothing new). `status`: the last
+        /// pass's ("" before one).
+        virtual std::optional<Reading> Step(std::uint64_t now_ms, const std::string& status) = 0;
+        /// True once after the other products' handover changed: the worker runs a pass at once.
+        virtual bool TakeHanded() { return false; }
+    };
+
     struct WorkerDeps
     {
         FetchFn fetch;
@@ -322,9 +338,9 @@ namespace hsm::agent::logs
         std::function<std::int64_t()> wall_ms;
         /// Whatever the callbacks' context needs alive (the SCM, its context).
         std::shared_ptr<void> keep_alive;
-        /// The keys of other products (#2118 part 6a, product_keys.hpp): one step per worker step once the
-        /// library is open; the reading it returns is posted (empty: no check).
-        std::function<std::optional<Reading>(std::uint64_t now_ms)> other_products;
+        /// The other products (#2118 parts 6a, 6c-2): one step per worker step once the library is open; the
+        /// reading it returns is posted (null: none).
+        std::shared_ptr<OtherProductsSource> other_products;
     };
 
     class ProductLogsWorker
