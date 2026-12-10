@@ -104,6 +104,24 @@ differ by exactly that one member (pinned by `WireFormatGoldenLockTests` ↔ `Na
 
 `previousPaths` is the one member **omitted when unused** instead of serialized as `null`: both collectors leave it out of the wire when the list is null/empty (managed: `JsonRequestConverter` drops a null `PreviousPaths`; native: `BuildPreviousPathsMember` renders nothing), so a registration without previous paths is byte-identical to the pre-#1724 wire. When present it sits right after `EnumOptions` (the DTO declaration order). An older server ignores the member (System.Text.Json skips unknown properties), so a new collector against an old server simply registers the new path.
 
+### A module's log folder (#2118, part 4)
+
+`LogFolderRequest` (`SensorRequests/LogFolder/`, `Command.LogFolder` = 1, HSMSensorDataObjects 3.4.0): `ComputerName` (the collector's computer name, `null` without one), `Module`, `Folder` (where the module writes its logs on that computer), `Path` (`computer/module`, the module alone without a computer name; the key of the per-path error). It goes on the commands route and the session's `commands` op, always as the only command of its request, since a server before 3.4.0 cannot read `Type` 1 and answers the whole request `400` (session: the malformed-body ack). A server that reads it answers a refusal as the per-path error of a `200`, like a refused registration, and a failed write `500`. The bytes both collectors send (`WireFormatGoldenLockTests.Log_folder_report_matches_the_native_golden_bytes`, native `NativeWireLogFolderJsonMatchesNetByteLayout`):
+
+```json
+{"Type":1,"ComputerName":"host-a","Module":"Api","Folder":"/var/log/api","Key":null,"Path":"host-a/Api"}
+```
+
+- **`Kinds` (#2118 part 5a, HSMSensorDataObjects 3.5.0) is omitted when unused**, like `previousPaths`: the kinds the module declares, a list of `LogKindDeclaration { Name, Mask, StartPattern, Vrl }` (the shape of a kind of a product type's tree with its parsing inline; `StartPattern` and `Vrl` optional). The managed collector's `JsonRequestConverter` drops a null member, so a report without kinds keeps the bytes above (the golden is unchanged). When present it sits right after `Folder` (the DTO declaration order), each kind's members in the order `Name`, `Mask`, `StartPattern`, `Vrl`, a missing start pattern or VRL as `null` and an empty one as `""` (no collector normalizes them). Both collectors send it from part 5b (managed 5.3.0 `ReportLogFolder(folder, kinds)`, native 0.19.0 `hsm_collector_report_log_folder_with_kinds`), byte for byte the same (`WireFormatGoldenLockTests.Log_folder_report_with_kinds_matches_the_native_golden_bytes`, native `NativeWireLogFolderJsonMatchesNetByteLayout`); the server reads those bytes back to the declared texts (`LogFolderReportRouteTests.TheCollectorsWireOfDeclaredKinds_*`):
+
+  ```json
+  {"Type":1,"ComputerName":"host-a","Module":"Api","Folder":"/var/log/api","Kinds":[{"Name":"event","Mask":"*.log","StartPattern":null,"Vrl":null}],"Key":null,"Path":"host-a/Api"}
+  ```
+
+  A collector keeps "no kinds" as null, never an empty list, so a report that declares none has no member. A server before 3.5.0 ignores the member. A server that reads it stores and shows the kinds and, from part 5c, reads them; a bad kind is left out alone and named in the per-path answer of the `200` while the folder and the other kinds are taken (`The log folder is taken; N of its M declared kinds are refused and not stored: kinds[i]...`); a report past a cap (more than 50 kinds, a product past 500 declared kinds or about 1 MiB of their text) has its folder taken and its kinds left out, the row's kinds cleared (part 5c; part 5a kept the ones it had), and the answer says so: no cap on declared kinds refuses the folder. From part 5c the same holds for a report whose kinds alone would take the product past 100 module sources.
+
+What the server does with it: `aicontext/features/server/product-logs/feature.md`, "A folder the module reports" and "Kinds the module declares".
+
 ### Table sensor registration (#1845)
 
 A table sensor (ADR-0021, `aicontext/features/server/table-sensors/feature.md`) is registered like any sensor, on `commands` (HTTP or the session's `commands` op) or `addOrUpdate`, with `SensorType` 11 and its schema in `TableColumns` (`List<TableColumnRequest>`, `TableColumnRequest { Name: string, Type: TableColumnType }`): the columns in order, the first of which is the time. The schema id is never sent: both sides compute it from the columns (`aicontext/features/api/table-block/feature.md`, "Table schema").

@@ -352,6 +352,22 @@ The verbs and the answers each `file_server_answer_*_next` takes are listed in t
 implement every verb (managed 4.2.0, #1888; native 0.16.0, #1887); the native driver runs the fixture in builds with
 large files.
 
+### Module log folder (#2118)
+
+A collector reports where its module writes its logs on this computer (managed `DataCollector.ReportLogFolder`, native
+`hsm_collector_report_log_folder`). The report is a command of its own (`Type` 1, `LogFolderRequest`), sent at every start
+and at once while the collector starts or runs, in a command package (a `POST /commands` body, a session `commands` frame)
+that holds nothing else. Corpus: `collector/log_folder_contract.hsmtest`.
+
+| Verb | Semantics |
+|---|---|
+| `report_log_folder\|folder` | reports the folder (a text token, see **Text tokens**); the call must be taken |
+| `expect_report_log_folder_refused\|folder` | the call is refused (returns false): no module, a blank folder. Nothing is kept or sent |
+| `expect_log_folder_report_count\|count[\|timeout_s]` | the log folder reports sent so far; with a timeout it polls until the count **equals**, without one it checks once. Each report travelled alone: a package that holds one and anything else fails the driver |
+| `expect_log_folder_report_contains\|index\|substring` | a NEGATIVE index counts back from the end (−1 = last); substring of the canonical text `{"Command":"LogFolder","Path":"...","ComputerName":"..."\|null,"Module":"...","Folder":"..."}` — `Path` is the collector's `computer/module` (the module alone without a computer name), strings JSON-escaped; a report that declares kinds (#2118 part 5b) has `,"Kinds":[{"Name":"...","Mask":"...","StartPattern":"..."\|null,"Vrl":"..."\|null},...]` after the folder, in the order of the call, and one without kinds no such member |
+| `report_log_folder_with_kinds\|folder[\|name\|mask\|start_pattern\|vrl]...` | reports the folder with the kinds the module declares (managed `ReportLogFolder(folder, kinds)`, native `hsm_collector_report_log_folder_with_kinds`): four text tokens per kind (`token:null` is a null start pattern or VRL), none for a call that declares no kind; the call must be taken |
+| `expect_report_log_folder_with_kinds_refused\|folder[\|name\|mask\|start_pattern\|vrl]...` | the same call is refused (returns false): a kind whose name or mask is null or blank, or part 4's refusals. The folder and kinds reported before are kept |
+
 ### Tooling
 
 | Verb | Semantics |

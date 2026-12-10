@@ -333,27 +333,66 @@ namespace HSMDataCollector.SyncQueue.SpecificQueue
 
             // What an earlier package could not deliver goes first (#1750); the channel fills
             // the room that is left.
-            TakeHeld(package);
+            if (TakeHeld(package))
+                return package;
 
             while (package.Count < _options.MaxValuesInPackage && TryDequeue(out QueueItem<T> item))
             {
-                if (Validate(item.Value))
-                    package.AddValue(item);
+                if (!Validate(item.Value))
+                    continue;
+
+                // An item that travels alone (TravelsAlone) ends the package: it is the whole of the next one.
+                if (TravelsAlone(item.Value))
+                {
+                    if (package.Count == 0)
+                        package.AddValue(item);
+                    else
+                        HoldItems(new[] { item });
+
+                    break;
+                }
+
+                package.AddValue(item);
             }
 
             return package;
         }
 
-        private void TakeHeld(DataPackage<T> package)
+        /// <summary>
+        /// True for an item that must reach the server in a package of its own (#2118: a log folder report, which a server
+        /// that does not know it refuses together with everything in the same request). Off by default; only a queue that
+        /// keeps the order of issue (<see cref="KeepsOrderOfIssue"/>) may turn it on, since such an item met behind others
+        /// is held ahead of the queue for the next package.
+        /// </summary>
+        protected virtual bool TravelsAlone(T item) => false;
+
+        // Takes the held items into the package. True when the package must go as it is: it took an item that travels
+        // alone, or stopped before one.
+        private bool TakeHeld(DataPackage<T> package)
         {
             if (Volatile.Read(ref _heldCount) == 0)
-                return;
+                return false;
 
             lock (_heldLock)
             {
                 // All of them as a rule: they came out of one package. The bound is for a host
                 // that lowered MaxValuesInPackage in between; the rest stays held, in order.
                 var take = Math.Min(_held.Count, _options.MaxValuesInPackage - package.Count);
+                var complete = false;
+
+                for (var index = 0; index < take; index++)
+                {
+                    if (TravelsAlone(_held[index].Value))
+                    {
+                        if (index == 0)
+                            take = 1;
+                        else
+                            take = index;
+
+                        complete = true;
+                        break;
+                    }
+                }
 
                 for (var index = 0; index < take; index++)
                     package.AddValue(_held[index]);
@@ -362,6 +401,8 @@ namespace HSMDataCollector.SyncQueue.SpecificQueue
                     _held.RemoveRange(0, take);
 
                 Volatile.Write(ref _heldCount, _held.Count);
+
+                return complete;
             }
         }
 

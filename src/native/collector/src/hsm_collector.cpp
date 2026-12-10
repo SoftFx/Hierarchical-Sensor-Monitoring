@@ -43,6 +43,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -57,6 +58,8 @@
 #include "hsm_http_transport.hpp"
 #include "hsm_session_transport.hpp"
 #include "hsm_ws_connection.hpp"
+// The answer to a log folder report (#2118 part 4) lists the commands the server refused by path.
+#include <nlohmann/json.hpp>
 #if defined(HSM_COLLECTOR_TABLES)
 #include "tables/hsm_session_table_channel.hpp" // the table connection of the session (#1848)
 #endif
@@ -2123,6 +2126,74 @@ namespace
         return result;
     }
 
+    // A module's log folder (#2118 part 4) is reported under the module's node: the computer and the
+    // module joined the way a sensor path joins them (empty parts skipped), e.g. "host-a/Api", or "Api"
+    // without a computer name.
+    std::string LogFolderNodePath(const std::string& computer_name, const std::string& module)
+    {
+        return JoinPathParts({ computer_name, module });
+    }
+
+    // A kind of logs the module declares with its folder (#2118 part 5b), copied from the caller's
+    // hsm_log_kind_t. A start pattern or VRL the caller gave as NULL is absent (null on the wire); ""
+    // stays "", as in the managed LogKindDeclaration.
+    struct LogKindDeclaration
+    {
+        std::string name;
+        std::string mask;
+        std::optional<std::string> start_pattern;
+        std::optional<std::string> vrl;
+    };
+
+    // The declared kinds of a log folder report, as the ",\"Kinds\":[...]" that follows the folder; ""
+    // when the module declares none (the managed JsonRequestConverter leaves a null Kinds out, and the
+    // collectors keep "no kinds" as null, never an empty list). `escape` is the wire's or the corpus'.
+    std::string BuildLogKindsMember(const std::vector<LogKindDeclaration>& kinds, std::string (*escape)(const std::string&))
+    {
+        if (kinds.empty())
+            return std::string();
+
+        const auto text_or_null = [escape](const std::optional<std::string>& text) {
+            return text.has_value() ? "\"" + escape(*text) + "\"" : std::string("null");
+        };
+
+        std::string member = ",\"Kinds\":[";
+        for (size_t i = 0; i < kinds.size(); ++i)
+        {
+            if (i != 0)
+                member += ",";
+            member += "{\"Name\":\"" + escape(kinds[i].name) + "\",\"Mask\":\"" + escape(kinds[i].mask) +
+                      "\",\"StartPattern\":" + text_or_null(kinds[i].start_pattern) + ",\"Vrl\":" + text_or_null(kinds[i].vrl) + "}";
+        }
+        return member + "]";
+    }
+
+    // Real wire JSON of LogFolderRequest (Command.LogFolder = "Type":1), byte-identical to net8
+    // System.Text.Json: the members of LogFolderRequest first (Kinds, LogKindDeclaration's Name, Mask,
+    // StartPattern, Vrl, after the folder and only when the module declares kinds), then BaseRequest's
+    // Key and Path. ComputerName is null when the collector has none; the folder and the kinds go as the
+    // caller gave them.
+    std::string BuildWireLogFolderJson(const std::string& computer_name, const std::string& module, const std::string& folder,
+                                       const std::vector<LogKindDeclaration>& kinds)
+    {
+        return std::string("{\"Type\":1,\"ComputerName\":") +
+               (computer_name.empty() ? std::string("null") : "\"" + EscapeJsonWire(computer_name) + "\"") +
+               ",\"Module\":\"" + EscapeJsonWire(module) +
+               "\",\"Folder\":\"" + EscapeJsonWire(folder) + "\"" + BuildLogKindsMember(kinds, &EscapeJsonWire) +
+               ",\"Key\":null,\"Path\":\"" + EscapeJsonWire(LogFolderNodePath(computer_name, module)) + "\"}";
+    }
+
+    // Canonical cross-language text of a log folder report (log_folder_contract.hsmtest): must stay
+    // byte-identical to the managed driver's text. Escaped with the corpus' EscapeJson.
+    std::string BuildLogFolderReportText(const std::string& computer_name, const std::string& module, const std::string& folder,
+                                         const std::vector<LogKindDeclaration>& kinds)
+    {
+        return "{\"Command\":\"LogFolder\",\"Path\":\"" + EscapeJson(LogFolderNodePath(computer_name, module)) +
+               "\",\"ComputerName\":" + (computer_name.empty() ? std::string("null") : "\"" + EscapeJson(computer_name) + "\"") +
+               ",\"Module\":\"" + EscapeJson(module) + "\",\"Folder\":\"" + EscapeJson(folder) + "\"" +
+               BuildLogKindsMember(kinds, &EscapeJson) + "}";
+    }
+
     struct SensorSnapshot
     {
         std::string path;
@@ -3128,7 +3199,219 @@ namespace
                 LogMessage(HSM_LOG_LEVEL_INFO,
                            "Registered " + std::to_string(due_retried) + " sensor(s) after an earlier failed attempt.");
         }
+
+        // POST the module's log folder (#2118 part 4) as a LogFolder command, ALWAYS in a request of its
+        // own: a server that predates the command refuses the whole body with 400 (its deserializer
+        // throws on the unknown Type), and a 4xx on a commands request is final, so registrations in the
+        // same body would be lost on such a server. Failure handling as for registrations: no session,
+        // no answer or a 5xx is retried on the worker's next cycle; a 4xx is final; a 200 whose per-path
+        // errors name the module's node is a refusal of the server, logged (also when it took the folder
+        // and refused some declared kinds: its answer says which, and nothing is retried).
+        RegistrationPost PostLogFolderWire(const std::string& folder, const std::vector<LogKindDeclaration>& kinds)
+        {
+            const std::string node = LogFolderNodePath(computer_name_, module_);
+            if (use_session_ && (!session_transport_ || !session_transport_->IsUp()))
+            {
+                LogMessage(HSM_LOG_LEVEL_DEBUG, "The log folder of " + node + " was not reported: no collector session; retrying on the next send cycle.");
+                return RegistrationPost::Retry;
+            }
+
+            const std::string body = "[" + BuildWireLogFolderJson(computer_name_, module_, folder, kinds) + "]";
+            const std::vector<hsm::http::HttpHeader> headers = {
+                { "Key", access_key_ },
+                { "ClientName", client_name_ },
+                { "Content-Type", "application/json" },
+            };
+
+            // Inside the stop drain the post gets only what is left of the stop budget, like a runtime
+            // registration flushed there.
+            int64_t timeout_ms = request_timeout_ms_;
+            if (stop_drain_active_)
+            {
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           stop_drain_deadline_ - std::chrono::steady_clock::now())
+                                           .count();
+                if (remaining <= 0)
+                    return RegistrationPost::Retry;
+                timeout_ms = (std::min<int64_t>)(timeout_ms, remaining);
+            }
+
+            const auto response = PostCommands(body, headers, timeout_ms);
+            if (!response.IsSuccess())
+            {
+                const std::string reason = response.status_code > 0
+                                               ? "HTTP " + std::to_string(response.status_code)
+                                               : (response.error.empty() ? "no response" : response.error);
+                const bool retry = response.status_code <= 0 || response.status_code >= 500;
+                if (!retry)
+                {
+                    LogError("The server refused the log folder report of " + node + ": " + reason +
+                             ". A server that predates log folder reports does not take them; the folder is sent again by the next Start or report.");
+                    return RegistrationPost::Rejected;
+                }
+                const std::string message = "Failed to report the log folder of " + node + ": " + reason + "; retrying on the next send cycle.";
+                // On a session "no ack" is the state of the session, which it reports itself.
+                if (use_session_ && !response.transport_ok)
+                    LogMessage(HSM_LOG_LEVEL_DEBUG, message);
+                else
+                    LogError(message);
+                return RegistrationPost::Retry;
+            }
+
+            // The answer lists the commands the server refused, by path (an empty object, or nothing, when
+            // it took them all).
+            if (!response.body.empty())
+            {
+                const auto refused = nlohmann::json::parse(response.body, nullptr, /*allow_exceptions=*/false);
+                if (refused.is_object())
+                {
+                    const auto entry = refused.find(node);
+                    if (entry != refused.end())
+                    {
+                        LogError("The server refused the log folder report of " + node + ": " +
+                                 (entry->is_string() ? entry->get<std::string>() : entry->dump()));
+                        return RegistrationPost::Rejected;
+                    }
+                }
+            }
+
+            LogMessage(HSM_LOG_LEVEL_INFO, "Reported the log folder of " + node + ": " + folder +
+                                               (kinds.empty() ? std::string() : " with " + std::to_string(kinds.size()) + " declared kind(s)"));
+            return RegistrationPost::Accepted;
+        }
+
+        // Post the log folder when one is due (Start, the worker's cycle, the stop drain). Only the latest
+        // folder and kinds are ever pending: a flag, not a queue, so an outage costs no memory however many
+        // reports come meanwhile; the post reads the folder and kinds that are current when it goes.
+        void FlushLogFolderReport()
+        {
+            std::string folder;
+            std::vector<LogKindDeclaration> kinds;
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                if (!log_folder_post_pending_)
+                    return;
+                log_folder_post_pending_ = false;
+                folder = log_folder_;
+                kinds = log_kinds_;
+            }
+            if (folder.empty())
+                return;
+            if (PostLogFolderWire(folder, kinds) == RegistrationPost::Retry)
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                log_folder_post_pending_ = true;
+            }
+        }
 #endif
+
+        // hsm_collector_report_log_folder (#2118 part 4). The last folder accepted is kept (under mutex_)
+        // and sent by every Start; a call while the collector is starting or running is also recorded at
+        // once and, on a live transport, posted on the worker's next cycle. A call while stopped (or
+        // stopping) only stores the folder. A refused call keeps the folder reported before, and every
+        // refusal is logged through the error channel (rule 8).
+        // hsm_collector_report_log_folder_with_kinds (#2118 part 5b) adds the kinds the module declares:
+        // copied here (outside the lock), kept with the folder and replaced with it, so the last call wins
+        // for both. No kinds (a count of 0) is "declares none", which takes back the kinds declared before.
+        hsm_result_t ReportLogFolder(const char* folder, const hsm_log_kind_t* kinds = nullptr, size_t kind_count = 0)
+        {
+            if (folder == nullptr || IsBlank(folder))
+                return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT, "the folder is empty");
+            // Blank counts as none: the node's path skips a blank part, so the report would name no module.
+            if (IsBlank(module_))
+                return RefuseLogFolder(HSM_RESULT_INVALID_STATE, "the collector has no module (set the module of the collector options)");
+            if (kinds == nullptr && kind_count != 0)
+                return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT, "the kinds are NULL with a count of " + std::to_string(kind_count));
+
+            // Only what would make an obviously broken request is refused here, in the managed collector's
+            // order and words; the server checks the rest and refuses a bad kind alone.
+            std::vector<LogKindDeclaration> copies;
+            copies.reserve(kind_count);
+            for (size_t i = 0; i < kind_count; ++i)
+            {
+                const hsm_log_kind_t& kind = kinds[i];
+                if (kind.name == nullptr || IsBlank(kind.name))
+                    return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT, "the declared kind " + std::to_string(i) + " has no name");
+                if (kind.mask == nullptr || IsBlank(kind.mask))
+                    return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT,
+                                           "the declared kind " + std::to_string(i) + " (" + kind.name + ") has no mask");
+
+                LogKindDeclaration copy;
+                copy.name = kind.name;
+                copy.mask = kind.mask;
+                if (kind.start_pattern != nullptr)
+                    copy.start_pattern = std::string(kind.start_pattern);
+                if (kind.vrl != nullptr)
+                    copy.vrl = std::string(kind.vrl);
+                copies.push_back(std::move(copy));
+            }
+
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                if (state_ != CollectorState::Disposed)
+                {
+                    log_folder_ = folder;
+                    log_kinds_ = std::move(copies);
+                    if (CanStartNewSensorsLocked())
+                    {
+                        RecordLogFolderReportLocked();
+#if defined(HSM_COLLECTOR_HTTP)
+                        if (send_wire_)
+                            log_folder_post_pending_ = true;
+#endif
+                    }
+                    ClearError();
+                    return HSM_RESULT_OK;
+                }
+            }
+            return RefuseLogFolder(HSM_RESULT_INVALID_STATE, "the collector is disposed");
+        }
+
+        // Caller holds no lock (LogError publishes on a sensor, which takes mutex_).
+        hsm_result_t RefuseLogFolder(hsm_result_t result, const std::string& reason)
+        {
+            const std::string message = "The log folder was not reported: " + reason + ".";
+            SetError(result, message);
+            LogError(message);
+            return result;
+        }
+
+        // Records the report of the current folder as due (caller holds mutex_): counted, and its text kept among
+        // the last kKeptLogFolderReports, so a collector that reports often or starts many times holds a bounded
+        // amount however long it runs.
+        void RecordLogFolderReportLocked()
+        {
+            log_folder_reports_.push_back(BuildLogFolderReportText(computer_name_, module_, log_folder_, log_kinds_));
+            ++log_folder_report_total_;
+            while (log_folder_reports_.size() > kKeptLogFolderReports)
+                log_folder_reports_.pop_front();
+        }
+
+        size_t LogFolderReportCount() const
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            return log_folder_report_total_;
+        }
+
+        hsm_result_t LogFolderReportJson(size_t index, const char** out_json) const
+        {
+            if (out_json == nullptr)
+                return HSM_RESULT_INVALID_ARGUMENT;
+
+            std::lock_guard<std::mutex> guard(mutex_);
+            const size_t first_kept = log_folder_report_total_ - log_folder_reports_.size();
+            if (index >= log_folder_report_total_ || index < first_kept)
+            {
+                *out_json = nullptr;
+                return SetError(HSM_RESULT_NOT_FOUND, index >= log_folder_report_total_
+                                                          ? "Log folder report was not found."
+                                                          : "Log folder report is no longer kept (only the last two are).");
+            }
+
+            *out_json = log_folder_reports_[index - first_kept].c_str();
+            ClearError();
+            return HSM_RESULT_OK;
+        }
 
         // Outgoing payload format selector. On the live HTTP path (send_wire_) values/bars serialize
         // to the .NET server WIRE format; otherwise the canonical/behavior-corpus format the
@@ -3439,6 +3722,16 @@ namespace
                 // Take the one-shot Start values queued during pre-Start registration; enqueued below
                 // once the dispatcher is up (the state is Starting now, so the data gate accepts them).
                 start_values.swap(deferred_start_values_);
+
+                // Every Start sends the module's log folder when one was reported (#2118 part 4): recorded
+                // now, posted below after the registration batch, in a request of its own.
+                if (!log_folder_.empty())
+                {
+                    RecordLogFolderReportLocked();
+#if defined(HSM_COLLECTOR_HTTP)
+                    log_folder_post_pending_ = send_wire_;
+#endif
+                }
             }
 
             NotifyLifecycle(CollectorState::Starting);
@@ -3488,7 +3781,11 @@ namespace
             StartSessionTransport();
 
             if (send_wire_)
+            {
                 PostRegistrationsOrRetry(sensors_snapshot, /*runtime=*/false);
+                // The log folder after the registrations, alone; a failure to retry goes to the worker.
+                FlushLogFolderReport();
+            }
 #endif
 
             StartWorker();
@@ -6793,6 +7090,7 @@ namespace
                 {
                     lock.unlock();
                     FlushRuntimeRegistrations();
+                    FlushLogFolderReport(); // a log folder reported since, in a request of its own
                     lock.lock();
                     if (worker_stop_)
                         break;
@@ -6839,7 +7137,12 @@ namespace
             // A sensor created (or given an alert) since the worker's last cycle is registered
             // before the drain sends its values; inside the drain window, so it is bounded too.
             if (send_wire_)
+            {
                 FlushRuntimeRegistrations();
+                // A log folder reported since the worker's last cycle goes too, bounded the same way; one
+                // the drain cannot deliver is sent again by the next Start.
+                FlushLogFolderReport();
+            }
 #endif
 
             size_t dropped = 0;
@@ -7390,6 +7693,21 @@ namespace
 #if defined(HSM_COLLECTOR_LARGE_FILES)
         bool data_folder_note_said_ = false;
 #endif
+        // The module's log folder (#2118 part 4), guarded by mutex_: the last folder accepted (empty: none);
+        // how many reports were recorded, and the texts of the last kKeptLogFolderReports (a deque: dropping
+        // the oldest leaves the pointers hsm_collector_get_log_folder_report_json handed out for the others
+        // valid); and whether the current folder is due for a post.
+        static constexpr size_t kKeptLogFolderReports = 2;
+        std::string log_folder_;
+        // The kinds declared with it (#2118 part 5b), in the order of the call; empty: none. Replaced with the
+        // folder, so only one declaration is ever held.
+        std::vector<LogKindDeclaration> log_kinds_;
+        size_t log_folder_report_total_ = 0;
+        std::deque<std::string> log_folder_reports_;
+#if defined(HSM_COLLECTOR_HTTP)
+        bool log_folder_post_pending_ = false;
+#endif
+
 #if defined(HSM_COLLECTOR_HTTP)
         std::unique_ptr<hsm::http::HttpTransport> http_transport_;
         // The collector session, when it is the transport (UseSessionTransport). Created by Start
@@ -8737,6 +9055,35 @@ extern "C" const char* hsm_collector_test_wire_registration_json(
     return buffer.c_str();
 }
 
+// The LogFolderRequest wire of a collector with this computer name (NULL or "" = none) and module (#2118 part 4).
+extern "C" const char* hsm_collector_test_wire_log_folder_json(const char* computer_name, const char* module, const char* folder)
+{
+    static thread_local std::string buffer;
+    buffer = BuildWireLogFolderJson(computer_name != nullptr ? computer_name : "", module != nullptr ? module : "", folder != nullptr ? folder : "", {});
+    return buffer.c_str();
+}
+
+// The same with declared kinds (#2118 part 5b): NULL name or mask as "", NULL start pattern or VRL as none.
+extern "C" const char* hsm_collector_test_wire_log_folder_kinds_json(
+    const char* computer_name, const char* module, const char* folder, const hsm_log_kind_t* kinds, size_t kind_count)
+{
+    static thread_local std::string buffer;
+    std::vector<LogKindDeclaration> declared;
+    for (size_t i = 0; kinds != nullptr && i < kind_count; ++i)
+    {
+        LogKindDeclaration kind;
+        kind.name = kinds[i].name != nullptr ? kinds[i].name : "";
+        kind.mask = kinds[i].mask != nullptr ? kinds[i].mask : "";
+        if (kinds[i].start_pattern != nullptr)
+            kind.start_pattern = std::string(kinds[i].start_pattern);
+        if (kinds[i].vrl != nullptr)
+            kind.vrl = std::string(kinds[i].vrl);
+        declared.push_back(std::move(kind));
+    }
+    buffer = BuildWireLogFolderJson(computer_name != nullptr ? computer_name : "", module != nullptr ? module : "", folder != nullptr ? folder : "", declared);
+    return buffer.c_str();
+}
+
 // Wire registration JSON for a default-sensor id at its PROTOTYPE path (no collector prefix), so a
 // golden test can compare it against the managed prototype's `Get(null)` -> ToApi -> HttpRequest
 // bytes. process_name/disk_letter substitute the volatile path segments (NULL => "process"/"C").
@@ -9084,6 +9431,55 @@ hsm_result_t hsm_collector_get_registration_json(const hsm_collector_t* collecto
         return HSM_RESULT_INVALID_ARGUMENT;
 
     return collector->impl->RegistrationJson(index, out_json);
+}
+
+hsm_result_t hsm_collector_report_log_folder(hsm_collector_t* collector, const char* folder)
+{
+    if (collector == nullptr)
+        return HSM_RESULT_INVALID_ARGUMENT;
+
+    try
+    {
+        return collector->impl->ReportLogFolder(folder);
+    }
+    catch (...)
+    {
+        return HSM_RESULT_INTERNAL_ERROR;
+    }
+}
+
+hsm_result_t hsm_collector_report_log_folder_with_kinds(hsm_collector_t* collector, const char* folder, const hsm_log_kind_t* kinds, size_t kind_count)
+{
+    if (collector == nullptr)
+        return HSM_RESULT_INVALID_ARGUMENT;
+
+    try
+    {
+        return collector->impl->ReportLogFolder(folder, kinds, kind_count);
+    }
+    catch (...)
+    {
+        return HSM_RESULT_INTERNAL_ERROR;
+    }
+}
+
+size_t hsm_collector_log_folder_report_count(const hsm_collector_t* collector)
+{
+    if (collector == nullptr)
+        return 0;
+
+    return collector->impl->LogFolderReportCount();
+}
+
+hsm_result_t hsm_collector_get_log_folder_report_json(const hsm_collector_t* collector, size_t index, const char** out_json)
+{
+    if (out_json != nullptr)
+        *out_json = nullptr;
+
+    if (collector == nullptr)
+        return HSM_RESULT_INVALID_ARGUMENT;
+
+    return collector->impl->LogFolderReportJson(index, out_json);
 }
 
 static hsm_result_t CreateBarSensor(

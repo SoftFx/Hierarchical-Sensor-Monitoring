@@ -13,10 +13,15 @@ cmake_minimum_required(VERSION 3.16)
 # nothing from a host that does not call DataCollectorProxy::UseHttpTransport), a breaking change.
 # 2.1.0: native collector 0.16.0 (large files, #1887): the .def exports its new functions, and a file
 # send above a quarter of the session frame limit travels on the file connection.
+# 2.2.0: native collector 0.18.0: DataCollectorProxy::ReportLogFolder (a module names its log folder to
+# the server, #2118), a new non-virtual member; the .def exports the new C functions.
+# 2.3.0: native collector 0.19.0: DataCollectorProxy::ReportLogFolder(folder, kinds) and the header-only
+# struct hsm_wrapper::LogKind (the kinds of logs a module declares, #2118), a new non-virtual overload;
+# the .def exports hsm_collector_report_log_folder_with_kinds.
 #
 # Dependencies come from vcpkg manifest mode (vcpkg.json next to this file, pinned by its
 # builtin-baseline): curl with WebSocket for the session, zstd and zlib for table sensors.
-project(HSMCppWrapper VERSION 2.1.0 LANGUAGES CXX)
+project(HSMCppWrapper VERSION 2.3.0 LANGUAGES CXX)
 
 if(NOT CMAKE_CXX_STANDARD)
     set(CMAKE_CXX_STANDARD 17)
@@ -188,7 +193,9 @@ if(HSMWRAPPER_BUILD_TESTS AND HSM_COLLECTOR_HTTP AND HSM_COLLECTOR_TABLES)
             wrapper_use_http_transport_is_kept_across_restarts
             wrapper_stop_async_from_a_callback_during_stop_finishes
             wrapper_table_sensor_delivers_on_the_default_transport
-            wrapper_table_sensor_is_unavailable_on_http)
+            wrapper_table_sensor_is_unavailable_on_http
+            wrapper_report_log_folder_reaches_the_server
+            wrapper_report_log_folder_with_kinds_reaches_the_server)
         add_test(NAME ${_case} COMMAND WrapperTransportTests ${_case})
         # A hang (a lifecycle deadlock) must fail the case, not stall the runner. A passing case takes
         # a second or two; the waits inside give up after 30 s.

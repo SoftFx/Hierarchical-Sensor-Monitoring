@@ -1,0 +1,164 @@
+# HSM collector conformance v1 — a module reports its log folder (#2118 part 4).
+# The report is a command of its own (wire "Type":1, LogFolderRequest), sent in a request of its own,
+# never in one with registrations: a server before it refuses the whole request with 400.
+# New verbs:
+# report_log_folder|folder                            the call is accepted (managed true, native HSM_RESULT_OK)
+# expect_report_log_folder_refused|folder             the call is refused locally (managed false, native not OK)
+# expect_log_folder_report_count|count[|timeout_s]    the log folder reports sent so far (polls with a timeout)
+# expect_log_folder_report_contains|index|substring   substring of a report's canonical text; a negative index counts from the end
+# Canonical text of a report:
+# {"Command":"LogFolder","Path":"<computer>/<module>","ComputerName":"<computer>"|null,"Module":"<module>","Folder":"<folder>"}
+# Contract notes:
+# - The module is the collector's own (CollectorOptions.Module); without one the call is refused and logged.
+# - A null or whitespace-only folder is refused; a refused call keeps the folder reported before.
+# - A folder reported while the collector is stopped is sent by the next Start; every Start sends it again.
+# - While the collector is starting or running every call is sent at once; the last folder reported wins.
+# - Without a computer name the report names no host (ComputerName null, Path is the module).
+
+reported_before_start_is_sent_by_start|create_collector_with_identity|host-a|Api
+reported_before_start_is_sent_by_start|report_log_folder|/var/log/api
+reported_before_start_is_sent_by_start|expect_log_folder_report_count|0
+reported_before_start_is_sent_by_start|start
+reported_before_start_is_sent_by_start|expect_log_folder_report_count|1|5
+reported_before_start_is_sent_by_start|stop
+reported_before_start_is_sent_by_start|expect_log_folder_report_count|1
+reported_before_start_is_sent_by_start|expect_log_folder_report_contains|0|{"Command":"LogFolder","Path":"host-a/Api","ComputerName":"host-a","Module":"Api","Folder":"/var/log/api"}
+
+every_start_sends_it_again|create_collector_with_identity|host-a|Api
+every_start_sends_it_again|report_log_folder|D:\Logs\Api
+every_start_sends_it_again|start
+every_start_sends_it_again|expect_log_folder_report_count|1|5
+every_start_sends_it_again|stop
+every_start_sends_it_again|start
+every_start_sends_it_again|expect_log_folder_report_count|2|5
+every_start_sends_it_again|stop
+every_start_sends_it_again|expect_log_folder_report_contains|-1|"Folder":"D:\\Logs\\Api"}
+
+reported_while_stopped_waits_for_the_next_start|create_collector_with_identity|host-a|Api
+reported_while_stopped_waits_for_the_next_start|start
+reported_while_stopped_waits_for_the_next_start|stop
+reported_while_stopped_waits_for_the_next_start|report_log_folder|/var/log/api
+reported_while_stopped_waits_for_the_next_start|expect_log_folder_report_count|0
+reported_while_stopped_waits_for_the_next_start|start
+reported_while_stopped_waits_for_the_next_start|expect_log_folder_report_count|1|5
+reported_while_stopped_waits_for_the_next_start|stop
+reported_while_stopped_waits_for_the_next_start|expect_log_folder_report_contains|0|"Folder":"/var/log/api"}
+
+reported_while_running_is_sent_at_once|create_collector_with_identity|host-a|Api
+reported_while_running_is_sent_at_once|start
+reported_while_running_is_sent_at_once|report_log_folder|/var/log/api
+reported_while_running_is_sent_at_once|expect_log_folder_report_count|1|5
+reported_while_running_is_sent_at_once|report_log_folder|/var/log/api-2
+reported_while_running_is_sent_at_once|expect_log_folder_report_count|2|5
+reported_while_running_is_sent_at_once|stop
+reported_while_running_is_sent_at_once|expect_log_folder_report_contains|-1|"Folder":"/var/log/api-2"}
+
+the_last_folder_reported_is_the_one_sent|create_collector_with_identity|host-a|Api
+the_last_folder_reported_is_the_one_sent|report_log_folder|/var/log/old
+the_last_folder_reported_is_the_one_sent|report_log_folder|/var/log/new
+the_last_folder_reported_is_the_one_sent|start
+the_last_folder_reported_is_the_one_sent|expect_log_folder_report_count|1|5
+the_last_folder_reported_is_the_one_sent|stop
+the_last_folder_reported_is_the_one_sent|expect_log_folder_report_count|1
+the_last_folder_reported_is_the_one_sent|expect_log_folder_report_contains|0|"Folder":"/var/log/new"}
+
+a_collector_without_a_computer_name_reports_no_host|create_collector_with_identity|token:null|Api
+a_collector_without_a_computer_name_reports_no_host|report_log_folder|/var/log/api
+a_collector_without_a_computer_name_reports_no_host|start
+a_collector_without_a_computer_name_reports_no_host|expect_log_folder_report_count|1|5
+a_collector_without_a_computer_name_reports_no_host|stop
+a_collector_without_a_computer_name_reports_no_host|expect_log_folder_report_contains|0|{"Command":"LogFolder","Path":"Api","ComputerName":null,"Module":"Api","Folder":"/var/log/api"}
+
+a_collector_without_a_module_cannot_report|create_collector_with_identity|host-a|token:null
+a_collector_without_a_module_cannot_report|expect_report_log_folder_refused|/var/log/api
+a_collector_without_a_module_cannot_report|start
+a_collector_without_a_module_cannot_report|expect_report_log_folder_refused|/var/log/api
+a_collector_without_a_module_cannot_report|stop
+a_collector_without_a_module_cannot_report|expect_log_folder_report_count|0
+
+a_blank_folder_is_refused_and_keeps_the_one_before|create_collector_with_identity|host-a|Api
+a_blank_folder_is_refused_and_keeps_the_one_before|report_log_folder|/var/log/api
+a_blank_folder_is_refused_and_keeps_the_one_before|expect_report_log_folder_refused|token:blank
+a_blank_folder_is_refused_and_keeps_the_one_before|expect_report_log_folder_refused|token:null
+a_blank_folder_is_refused_and_keeps_the_one_before|start
+a_blank_folder_is_refused_and_keeps_the_one_before|expect_log_folder_report_count|1|5
+a_blank_folder_is_refused_and_keeps_the_one_before|stop
+a_blank_folder_is_refused_and_keeps_the_one_before|expect_log_folder_report_count|1
+a_blank_folder_is_refused_and_keeps_the_one_before|expect_log_folder_report_contains|0|"Folder":"/var/log/api"}
+
+nothing_is_sent_when_no_folder_was_reported|create_collector_with_identity|host-a|Api
+nothing_is_sent_when_no_folder_was_reported|create_int_sensor|contract/log-folder/none
+nothing_is_sent_when_no_folder_was_reported|start
+nothing_is_sent_when_no_folder_was_reported|stop
+nothing_is_sent_when_no_folder_was_reported|expect_registration_count|1
+nothing_is_sent_when_no_folder_was_reported|expect_log_folder_report_count|0
+
+# The kinds a module declares with its folder (#2118 part 5b).
+# New verbs:
+# report_log_folder_with_kinds|folder[|name|mask|start_pattern|vrl]...                 the call is accepted; four text tokens per kind, none for no kind
+# expect_report_log_folder_with_kinds_refused|folder[|name|mask|start_pattern|vrl]...  the call is refused locally
+# Canonical text of a report with kinds: the folder's, then the kinds in the order of the call,
+# {"Command":"LogFolder",...,"Folder":"<folder>","Kinds":[{"Name":"<name>","Mask":"<mask>","StartPattern":"<pattern>"|null,"Vrl":"<vrl>"|null},...]}
+# A report without kinds (report_log_folder, or report_log_folder_with_kinds with none) has no Kinds member.
+# Contract notes:
+# - The kinds travel in the same report as the folder; the last call wins, folder and kinds together, so a call
+#   without kinds takes back the kinds declared before.
+# - A kind whose name or mask is null or blank refuses the whole call, which keeps the folder and kinds reported before.
+#   Nothing else is checked by the collector (the server is), and nothing is normalized: an empty start pattern
+#   is sent empty, a null one as null.
+# - Every Start sends the kinds again with the folder.
+
+kinds_reach_the_sender_with_their_fields_in_order|create_collector_with_identity|host-a|Api
+kinds_reach_the_sender_with_their_fields_in_order|report_log_folder_with_kinds|/var/log/api|event|*.log|token:null|token:null|counters|Core\*.csv|^\d{4}-|.kind = "c"|trace|trace\*.log||token:json-special
+kinds_reach_the_sender_with_their_fields_in_order|start
+kinds_reach_the_sender_with_their_fields_in_order|expect_log_folder_report_count|1|5
+kinds_reach_the_sender_with_their_fields_in_order|stop
+kinds_reach_the_sender_with_their_fields_in_order|expect_log_folder_report_count|1
+kinds_reach_the_sender_with_their_fields_in_order|expect_log_folder_report_contains|0|{"Command":"LogFolder","Path":"host-a/Api","ComputerName":"host-a","Module":"Api","Folder":"/var/log/api","Kinds":[{"Name":"event","Mask":"*.log","StartPattern":null,"Vrl":null},{"Name":"counters","Mask":"Core\\*.csv","StartPattern":"^\\d{4}-","Vrl":".kind = \"c\""},{"Name":"trace","Mask":"trace\\*.log","StartPattern":"","Vrl":"quote\"slash\\tab\tnewline\n"}]}
+
+the_last_kinds_reported_are_the_ones_sent|create_collector_with_identity|host-a|Api
+the_last_kinds_reported_are_the_ones_sent|report_log_folder_with_kinds|/var/log/api|old|*.log|token:null|token:null
+the_last_kinds_reported_are_the_ones_sent|report_log_folder_with_kinds|/var/log/api|new|*.csv|^\d|token:null|new-2|new\*.log|token:null|token:null
+the_last_kinds_reported_are_the_ones_sent|start
+the_last_kinds_reported_are_the_ones_sent|expect_log_folder_report_count|1|5
+the_last_kinds_reported_are_the_ones_sent|stop
+the_last_kinds_reported_are_the_ones_sent|expect_log_folder_report_count|1
+the_last_kinds_reported_are_the_ones_sent|expect_log_folder_report_contains|0|"Folder":"/var/log/api","Kinds":[{"Name":"new","Mask":"*.csv","StartPattern":"^\\d","Vrl":null},{"Name":"new-2","Mask":"new\\*.log","StartPattern":null,"Vrl":null}]}
+
+a_call_without_kinds_takes_them_back|create_collector_with_identity|host-a|Api
+a_call_without_kinds_takes_them_back|start
+a_call_without_kinds_takes_them_back|report_log_folder_with_kinds|/var/log/api|event|*.log|token:null|token:null
+a_call_without_kinds_takes_them_back|expect_log_folder_report_count|1|5
+a_call_without_kinds_takes_them_back|expect_log_folder_report_contains|0|"Folder":"/var/log/api","Kinds":[{"Name":"event","Mask":"*.log","StartPattern":null,"Vrl":null}]}
+a_call_without_kinds_takes_them_back|report_log_folder|/var/log/api
+a_call_without_kinds_takes_them_back|expect_log_folder_report_count|2|5
+a_call_without_kinds_takes_them_back|expect_log_folder_report_contains|-1|{"Command":"LogFolder","Path":"host-a/Api","ComputerName":"host-a","Module":"Api","Folder":"/var/log/api"}
+a_call_without_kinds_takes_them_back|report_log_folder_with_kinds|/var/log/api|event|*.log|token:null|token:null
+a_call_without_kinds_takes_them_back|expect_log_folder_report_count|3|5
+a_call_without_kinds_takes_them_back|report_log_folder_with_kinds|/var/log/api
+a_call_without_kinds_takes_them_back|expect_log_folder_report_count|4|5
+a_call_without_kinds_takes_them_back|stop
+a_call_without_kinds_takes_them_back|expect_log_folder_report_contains|-1|{"Command":"LogFolder","Path":"host-a/Api","ComputerName":"host-a","Module":"Api","Folder":"/var/log/api"}
+
+every_start_sends_the_kinds_again|create_collector_with_identity|token:null|Api
+every_start_sends_the_kinds_again|report_log_folder_with_kinds|D:\Logs\Api|event|*.log|token:null|token:null
+every_start_sends_the_kinds_again|start
+every_start_sends_the_kinds_again|expect_log_folder_report_count|1|5
+every_start_sends_the_kinds_again|stop
+every_start_sends_the_kinds_again|start
+every_start_sends_the_kinds_again|expect_log_folder_report_count|2|5
+every_start_sends_the_kinds_again|stop
+every_start_sends_the_kinds_again|expect_log_folder_report_contains|-1|{"Command":"LogFolder","Path":"Api","ComputerName":null,"Module":"Api","Folder":"D:\\Logs\\Api","Kinds":[{"Name":"event","Mask":"*.log","StartPattern":null,"Vrl":null}]}
+
+a_kind_without_a_name_or_mask_refuses_the_call|create_collector_with_identity|host-a|Api
+a_kind_without_a_name_or_mask_refuses_the_call|report_log_folder_with_kinds|/var/log/api|event|*.log|token:null|token:null
+a_kind_without_a_name_or_mask_refuses_the_call|expect_report_log_folder_with_kinds_refused|/var/log/other|good|*.log|token:null|token:null|token:null|*.log|token:null|token:null
+a_kind_without_a_name_or_mask_refuses_the_call|expect_report_log_folder_with_kinds_refused|/var/log/other|token:blank|*.log|token:null|token:null
+a_kind_without_a_name_or_mask_refuses_the_call|expect_report_log_folder_with_kinds_refused|/var/log/other|event|token:null|token:null|token:null
+a_kind_without_a_name_or_mask_refuses_the_call|expect_report_log_folder_with_kinds_refused|/var/log/other|event|token:blank|token:null|token:null
+a_kind_without_a_name_or_mask_refuses_the_call|expect_report_log_folder_with_kinds_refused|token:blank|event|*.log|token:null|token:null
+a_kind_without_a_name_or_mask_refuses_the_call|start
+a_kind_without_a_name_or_mask_refuses_the_call|expect_log_folder_report_count|1|5
+a_kind_without_a_name_or_mask_refuses_the_call|stop
+a_kind_without_a_name_or_mask_refuses_the_call|expect_log_folder_report_count|1
+a_kind_without_a_name_or_mask_refuses_the_call|expect_log_folder_report_contains|0|"Folder":"/var/log/api","Kinds":[{"Name":"event","Mask":"*.log","StartPattern":null,"Vrl":null}]}

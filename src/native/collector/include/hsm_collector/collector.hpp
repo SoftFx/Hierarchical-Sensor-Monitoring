@@ -20,6 +20,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -60,6 +61,18 @@ namespace hsm::collector
         // session (#1660 step 5). First arg: verb ("update-available", "sensor-disable", …).
         // Second arg: payload after the colon, or empty string when absent.
         std::function<void(const std::string&, const std::string&)> on_server_directive;
+    };
+
+    /// A kind of logs the module declares in its folder (since 0.19.0, #2118; C: hsm_log_kind_t).
+    /// `name` (the field `kind` of its lines) and `mask` (its files, relative to the folder) are
+    /// required; `start_pattern` (the regular expression a record starts with) and `vrl` (VRL run on
+    /// its lines) are optional: std::nullopt for none. Nothing is normalized: "" is sent as "".
+    struct LogKind
+    {
+        std::string name;
+        std::string mask;
+        std::optional<std::string> start_pattern;
+        std::optional<std::string> vrl;
     };
 
     /// Owning RAII handle to a native collector. Move-only. The destructor disposes and frees the
@@ -787,6 +800,45 @@ namespace hsm::collector
                 "Failed to enable service status monitoring.");
         }
 
+        // ---- The module's log folder (since 0.18.0, #2118) ------------------------------------
+
+        /// Names the folder this module (CollectorOptions::module) writes its logs to, so the server
+        /// can read them; the server keeps it per product, host (CollectorOptions::computer_name, none
+        /// when empty) and module. True when accepted. Refused (false, logged through the logger and
+        /// ".module/Collector errors", the folder reported before is kept) when the folder is empty or
+        /// whitespace, the collector has no module, or it is disposed. The last folder accepted is sent
+        /// by every Start, and at once (the next send cycle) when the collector is running. Callable
+        /// from any thread; never throws. See hsm_collector_report_log_folder.
+        bool ReportLogFolder(const std::string& folder) noexcept
+        {
+            return hsm_collector_report_log_folder(handle_, folder.c_str()) == HSM_RESULT_OK;
+        }
+
+        /// The folder with the kinds the module declares in it (since 0.19.0): the module's whole
+        /// declaration, sent in the same report and replacing the one reported before; an empty
+        /// `kinds` declares none (as ReportLogFolder(folder)). The last call accepted wins, folder and
+        /// kinds together. Also refused (false, logged, the folder and kinds reported before are kept)
+        /// for a kind whose name or mask is empty or whitespace; the server checks the rest and
+        /// refuses a bad kind alone. Callable from any thread; never throws (false when out of
+        /// memory). See hsm_collector_report_log_folder_with_kinds.
+        bool ReportLogFolder(const std::string& folder, const std::vector<LogKind>& kinds) noexcept
+        {
+            try
+            {
+                std::vector<hsm_log_kind_t> c_kinds;
+                c_kinds.reserve(kinds.size());
+                for (const auto& kind : kinds)
+                    c_kinds.push_back(hsm_log_kind_t{ kind.name.c_str(), kind.mask.c_str(),
+                                                      kind.start_pattern ? kind.start_pattern->c_str() : nullptr,
+                                                      kind.vrl ? kind.vrl->c_str() : nullptr });
+                return hsm_collector_report_log_folder_with_kinds(handle_, folder.c_str(), c_kinds.data(), c_kinds.size()) == HSM_RESULT_OK;
+            }
+            catch (...)
+            {
+                return false;
+            }
+        }
+
         // ---- Introspection ------------------------------------------------------------------
 
         std::size_t SentCount() const
@@ -810,6 +862,18 @@ namespace hsm::collector
         {
             const char* json = nullptr;
             Check(hsm_collector_get_registration_json(handle_, index, &json), "Registration payload not found.");
+            return json == nullptr ? std::string{} : std::string{ json };
+        }
+
+        std::size_t LogFolderReportCount() const
+        {
+            return hsm_collector_log_folder_report_count(handle_);
+        }
+
+        std::string LogFolderReportJson(std::size_t index) const
+        {
+            const char* json = nullptr;
+            Check(hsm_collector_get_log_folder_report_json(handle_, index, &json), "Log folder report not found.");
             return json == nullptr ? std::string{} : std::string{ json };
         }
 

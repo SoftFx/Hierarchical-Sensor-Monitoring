@@ -169,6 +169,69 @@ namespace HSMDataCollector.IntegrationTests
                 WireCommand(registration));
         }
 
+        // A module's log folder report (#2118): the same bytes the native
+        // NativeWireLogFolderJsonMatchesNetByteLayout test pins through hsm_collector_test_wire_log_folder_json.
+        [Fact]
+        public void Log_folder_report_matches_the_native_golden_bytes()
+        {
+            Assert.Equal(
+                "{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\",\"Key\":null,\"Path\":\"host-a/Api\"}",
+                WireCommand(new LogFolderRequest { ComputerName = "host-a", Module = "Api", Folder = "/var/log/api", Path = "host-a/Api" }));
+
+            Assert.Equal(
+                "{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"D:\\\\Logs\\\\Api\",\"Key\":null,\"Path\":\"host-a/Api\"}",
+                WireCommand(new LogFolderRequest { ComputerName = "host-a", Module = "Api", Folder = @"D:\Logs\Api", Path = "host-a/Api" }));
+
+            Assert.Equal(
+                "{\"Type\":1,\"ComputerName\":null,\"Module\":\"Api\",\"Folder\":\"/var/log/api\",\"Key\":null,\"Path\":\"Api\"}",
+                WireCommand(new LogFolderRequest { ComputerName = null, Module = "Api", Folder = "/var/log/api", Path = "Api" }));
+
+            Assert.Equal(
+                "{\"Type\":1,\"ComputerName\":\"h\\u00E9\",\"Module\":\"A\\u002BB\","
+                + "\"Folder\":\"C:\\\\Logs\\\\it\\u0027s \\u003Ca\\u0026b\\u003E \\u0022q\\u0022 \\u00E9\","
+                + "\"Key\":null,\"Path\":\"h\\u00E9/A\\u002BB\"}",
+                WireCommand(new LogFolderRequest { ComputerName = "h\u00E9", Module = "A+B", Folder = "C:\\Logs\\it's <a&b> \"q\" \u00E9", Path = "h\u00E9/A+B" }));
+        }
+
+        // Declared kinds (#2118 part 5b): the same bytes the native NativeWireLogFolderJsonMatchesNetByteLayout
+        // pins through hsm_collector_test_wire_log_folder_kinds_json. Kinds follow the folder; a null start
+        // pattern or VRL is null, an empty one "".
+        [Fact]
+        public void Log_folder_report_with_kinds_matches_the_native_golden_bytes()
+        {
+            Assert.Equal(
+                "{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\","
+                + "\"Kinds\":[{\"Name\":\"event\",\"Mask\":\"*.log\",\"StartPattern\":null,\"Vrl\":null}],"
+                + "\"Key\":null,\"Path\":\"host-a/Api\"}",
+                WireCommand(new LogFolderRequest
+                {
+                    ComputerName = "host-a",
+                    Module = "Api",
+                    Folder = "/var/log/api",
+                    Kinds = new List<LogKindDeclaration> { new LogKindDeclaration { Name = "event", Mask = "*.log" } },
+                    Path = "host-a/Api",
+                }));
+
+            Assert.Equal(
+                "{\"Type\":1,\"ComputerName\":null,\"Module\":\"Api\",\"Folder\":\"/var/log/api\","
+                + "\"Kinds\":[{\"Name\":\"event\",\"Mask\":\"Core\\\\*.log\",\"StartPattern\":\"^\\\\d{4}-\\\\d{2} \\u003Ca\\u0026b\\u003E\","
+                + "\"Vrl\":\".kind = \\u0022e\\u0022\\n.n = \\u0027x\\u0027 \\u002B \\u0022\\u00E9\\u0022\"},"
+                + "{\"Name\":\"counters\",\"Mask\":\"*.csv\",\"StartPattern\":\"\",\"Vrl\":\"\"}],"
+                + "\"Key\":null,\"Path\":\"Api\"}",
+                WireCommand(new LogFolderRequest
+                {
+                    ComputerName = null,
+                    Module = "Api",
+                    Folder = "/var/log/api",
+                    Kinds = new List<LogKindDeclaration>
+                    {
+                        new LogKindDeclaration { Name = "event", Mask = @"Core\*.log", StartPattern = @"^\d{4}-\d{2} <a&b>", Vrl = ".kind = \"e\"\n.n = 'x' + \"\u00E9\"" },
+                        new LogKindDeclaration { Name = "counters", Mask = "*.csv", StartPattern = "", Vrl = "" },
+                    },
+                    Path = "Api",
+                }));
+        }
+
         // Sensor move (#1724): a registration WITH previous paths carries the member right after
         // EnumOptions (the DTO declaration order); one without them omits it (the golden above,
         // which predates the member, keeps passing byte for byte). The native
