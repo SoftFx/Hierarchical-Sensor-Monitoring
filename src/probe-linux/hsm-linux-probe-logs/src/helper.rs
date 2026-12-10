@@ -3,13 +3,13 @@
 //! when it changed, survey the log files, track the lag, run the deletion rule when it is due, read
 //! Vector's metrics, and build the status the probe posts.
 
-use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::additional::{self, Handover, Product, Served};
-use crate::apply::{policies_of, Applier, ApplyReport, StateFs, Validator, VectorOutcome};
+use crate::additional;
+use crate::apply::{policies_of, Applier, StateFs, Validator};
+use crate::configure::{InEffect, Inputs};
 use crate::containers::{ContainerGuard, DEFAULT_DOCKER_ROOT, STATE_FILE as HELD_CONTAINERS};
 use crate::deletion::{Deleter, PassReport};
 use crate::files::Survey;
@@ -18,11 +18,11 @@ use crate::metrics::MetricsSource;
 use crate::policy::{Policy, HELPER_DROP_IN, VECTOR_DROP_IN};
 pub use crate::report::LagTracker;
 use crate::report::{
-    mark_not_read, pass_problems, problem_of, source_states, Counter, DeletionTotals, NotReadJudge,
+    mark_not_read, pass_problems, source_states, Counter, DeletionTotals, NotReadJudge,
     PassReadErrors, ReadErrorTracker,
 };
 use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
-use crate::status::{AdditionalStatus, ConfigurationStatus, Status, VectorStatus};
+use crate::status::{Status, VectorStatus};
 use crate::topology::FileSource;
 
 /// What the helper is told at start.
@@ -52,25 +52,9 @@ pub struct Helper<V, S, M> {
     errors: Counter,
     discarded: Counter,
     deleted: DeletionTotals,
-    /// The configuration applied last (the own one with the additional products' beside it), the
-    /// policy it was applied within, and what came of it.
-    applied: Option<(HostConfiguration, Policy, ApplyReport, Instant)>,
-    /// The last apply was made without an own configuration (the probe has handed none over yet,
-    /// only additional products'): nothing is reported for the own product.
-    own_missing: bool,
-    /// The own configuration the last apply was given: while the own handover is missing it is
-    /// applied as it was, so the own files stay as they are (as before part 6c) and only the
-    /// additional products change.
-    own_last: Option<HostConfiguration>,
-    /// The additional products' handover as last read (#2118 part 6c): kept while the file cannot
-    /// be read, so what is in effect for them stays.
-    additional: Option<Handover>,
-    /// Each additional product's configuration as in effect after the last apply Vector ran.
-    additional_good: BTreeMap<String, HostConfiguration>,
-    /// The additional configurations left out because Vector did not run with them (a refused
-    /// reload, or logins that broke the set), with why and when: not tried again until they
-    /// change or the retry period has passed, so they never hold the own product back.
-    additional_held: BTreeMap<String, (HostConfiguration, String, Instant)>,
+    /// The configuration in effect (the own one with the additional products' beside it) and what
+    /// is known of each product (#2118 part 6c, `crate::configure`, shared with the Windows agent).
+    pub in_effect: InEffect,
     /// The last deletion pass and when it ran.
     deletion: Option<(PassReport, Instant)>,
     /// What deletion passes put back, and the undelivered files they deleted, for the log
@@ -101,12 +85,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             errors: Counter::default(),
             discarded: Counter::default(),
             deleted: DeletionTotals::default(),
-            applied: None,
-            own_missing: false,
-            own_last: None,
-            additional: None,
-            additional_good: BTreeMap::new(),
-            additional_held: BTreeMap::new(),
+            in_effect: InEffect::default(),
             deletion: None,
             notes: Vec::new(),
             read_errors: ReadErrorTracker::default(),
@@ -172,9 +151,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         self.notes.extend(held);
 
         // 1. The configuration: the own one and the additional products' beside it (#2118 part
-        // 6c). A product refused alone never holds the own configuration or another product back.
-        let (handover, served) = self.read_additional(status);
-        let mut applied_now = false;
+        // 6c), the step both agents share (`crate::configure`). A product refused alone never
+        // holds the own configuration or another product back.
         let own = match HostConfiguration::read_from(
             &self.settings.host_configuration,
             &self.settings.owners,
@@ -185,128 +163,37 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             Err(_) if not_found(&self.settings.host_configuration) => Ok(None),
             Err(error) => Err(error),
         };
-        let shipped_additional = !self.additional_good.is_empty()
-            || !self.additional_held.is_empty()
-            || self
-                .applied
-                .as_ref()
-                .is_some_and(|(configuration, _, _, _)| {
-                    configuration
-                        .files
-                        .iter()
-                        .any(|file| additional::tag_of_name(&file.name).is_some())
-                });
-        let mut merge_refused = Vec::new();
-        match (&policy, own) {
-            (None, _) => {}
-            (Some(policy), Ok(own))
-                if own.is_some() || !handover.products.is_empty() || shipped_additional =>
-            {
-                // Missing: the own configuration as the last apply had it (none before any).
-                let own_missing = own.is_none() && self.own_last.is_none();
-                // The sources marked for another host are left out before anything else sees the
-                // configuration (#2118, part 4): apply, deletion, the status and the sensors all
-                // see the same set. A host whose names cannot be read has none, so every marked
-                // source is left out (`HostConfiguration::for_host`).
-                let names = self.host_names.clone().unwrap_or_else(this_host_names);
-                let containers = &self.containers;
-                let for_host =
-                    |c: &HostConfiguration| containers.exclude_in(&c.for_host(&names), now_ms);
-                let own = match own {
-                    Some(own) => for_host(&own),
-                    None => self.own_last.clone().unwrap_or_default(),
-                };
-                let products: Vec<Product> = handover
-                    .products
-                    .iter()
-                    .map(|p| Product {
-                        configuration: for_host(&p.configuration),
-                        ..p.clone()
-                    })
-                    .collect();
-                // A configuration Vector did not run with waits until it changes or its retry is
-                // due; meanwhile the product's last good one stays in effect (none: it is left out).
-                let wanted: Vec<Wanted> = products
-                    .iter()
-                    .filter_map(|p| match self.additional_held.get(&p.tag) {
-                        Some((held, _, at))
-                            if *held == p.configuration
-                                && mono.saturating_duration_since(*at)
-                                    < self.settings.retry_period =>
-                        {
-                            self.last_good(p)
-                        }
-                        _ => Some(Wanted {
-                            product: p.clone(),
-                            last_good: false,
-                        }),
-                    })
-                    .collect();
-                let (configuration, refused) = additional::merge(&own, &products_of(&wanted));
-                merge_refused = refused;
-                let due = match &self.applied {
-                    None => true,
-                    Some((last, last_policy, report, at)) => {
-                        *last != configuration
-                            || last_policy != policy
-                            || (report.retry_wanted()
-                                && mono.saturating_duration_since(*at)
-                                    >= self.settings.retry_period)
-                            // The `local` folder changed (#2118 part 8): judged again.
-                            || report.local_changed(&self.applier.layout.local_dir())
-                    }
-                };
-                if due {
-                    let (configuration, report) =
-                        self.apply_products(&own, wanted, configuration, &served, policy, mono);
-                    // Each read-position folder removed goes to the journal (#2102).
-                    self.notes.extend(report.checkpoint_notes());
-                    self.applied = Some((configuration, policy.clone(), report, mono));
-                    self.own_missing = own_missing;
-                    if !own_missing {
-                        self.own_last = Some(own);
-                    }
-                    applied_now = true;
-                }
-            }
-            (Some(_), Ok(_)) => {
-                // No configuration yet: nothing is shipped; Vector is left as it is.
-            }
-            (Some(_), Err(error)) => {
-                status.handover = Some(error.clone());
-                status.problems.push(error);
-            }
-        }
-        // The products served now decide what the sweeps keep, applied or not (a refused entry
-        // that went, a handover that could not be read).
-        if let Some((_, _, report, _)) = &mut self.applied {
-            report.additional = served;
-        }
-        // A pass that did not apply sweeps again (#2102): Vector may write the checkpoints of a
-        // dropped source after the apply's sweep. Logged only when something is removed.
-        if let (false, Some(_), Some((configuration, _, report, _))) =
-            (applied_now, &policy, &mut self.applied)
-        {
-            self.notes
-                .extend(self.applier.sweep_checkpoints(configuration, report));
-        }
-        if let Some((configuration, _, report, _)) = &self.applied {
-            if !self.own_missing {
-                // The own product's part only: an additional product refused is its own report's.
-                let own = report.part(None);
-                status.configuration = Some(ConfigurationStatus {
-                    version: configuration.version.clone(),
-                    complete: own.complete(),
-                    problem: problem_of(&own),
-                });
-            }
-            status.local.clone_from(&report.local);
-            status
-                .problems
-                .extend(report.checkpoint_problems.iter().cloned());
-        }
-        status.additional = self.additional_states(&handover, &merge_refused);
+        let path = self
+            .settings
+            .host_configuration
+            .with_file_name(additional::FILE_NAME);
+        let handover = additional::read_from(&path, &self.settings.owners);
+        // The sources marked for another host are left out before anything else sees the
+        // configuration (#2118, part 4): apply, deletion, the status and the sensors all see the
+        // same set. A host whose names cannot be read has none, so every marked source is left
+        // out (`HostConfiguration::for_host`). Read once, when there is something to apply.
+        let names = std::cell::OnceCell::new();
+        let host_names = &self.host_names;
+        let containers = &self.containers;
+        let for_host = |c: &HostConfiguration| {
+            let names = names.get_or_init(|| host_names.clone().unwrap_or_else(this_host_names));
+            containers.exclude_in(&c.for_host(names), now_ms)
+        };
+        self.in_effect.step(
+            &mut self.applier,
+            Inputs {
+                policy: policy.as_ref(),
+                own,
+                additional: handover,
+                retry_period: self.settings.retry_period,
+                mono,
+            },
+            &for_host,
+            status,
+            &mut self.notes,
+        );
         let policies: Vec<SourcePolicy> = self
+            .in_effect
             .applied
             .as_ref()
             .map(|(configuration, _, _, _)| policies_of(configuration))
@@ -316,7 +203,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         let sources: Vec<FileSource> = match self.applier.topology_in_effect() {
             Ok(topology) => topology.file_sources(),
             Err(error) => {
-                if self.applied.is_some() {
+                if self.in_effect.applied.is_some() {
                     status
                         .problems
                         .push(format!("configuration in effect: {error}"));
@@ -374,7 +261,10 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
 
         // 5. Per source.
         status.sources = source_states(
-            self.applied.as_ref().map(|(_, _, report, _)| report),
+            self.in_effect
+                .applied
+                .as_ref()
+                .map(|(_, _, report, _)| report),
             &sources,
             &policies,
             &survey,
@@ -392,240 +282,6 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         if let Some(problem) = self.containers.problem() {
             status.problems.push(problem.to_string());
         }
-    }
-}
-
-impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
-    /// The additional products' handover (#2118 part 6c) and what the sweep knows of them. No
-    /// file: no additional product (their read positions go). A file that cannot be read is a
-    /// problem of the pass: the last one read stays in effect, and with none (the helper just
-    /// started) the tagged read positions are left alone.
-    fn read_additional(&mut self, status: &mut Status) -> (Handover, Served) {
-        let path = self
-            .settings
-            .host_configuration
-            .with_file_name(additional::FILE_NAME);
-        match additional::read_from(&path, &self.settings.owners) {
-            Ok(handover) => {
-                let handover = handover.unwrap_or_default();
-                let served = Served::of(&handover);
-                self.additional = Some(handover.clone());
-                (handover, served)
-            }
-            Err(error) => {
-                let problem = format!("additional products: {error}; what is in effect stays");
-                status.additional_handover = Some(problem.clone());
-                status.problems.push(problem);
-                match &self.additional {
-                    Some(handover) => (handover.clone(), Served::of(handover)),
-                    None => (Handover::default(), Served::default()),
-                }
-            }
-        }
-    }
-
-    /// A held product's last good configuration, to keep in effect while it waits; `None`: it
-    /// never ran, so it is left out.
-    fn last_good(&self, product: &Product) -> Option<Wanted> {
-        self.additional_good.get(&product.tag).map(|good| Wanted {
-            product: Product {
-                configuration: good.clone(),
-                ..product.clone()
-            },
-            last_good: true,
-        })
-    }
-
-    /// Hold `product`'s configuration: Vector did not run with it (`reason`).
-    fn hold(&mut self, product: &Product, reason: &str, mono: Instant) {
-        let why =
-            format!("left out: Vector did not run with it beside the other products: {reason}");
-        self.additional_held.insert(
-            product.tag.clone(),
-            (product.configuration.clone(), why, mono),
-        );
-    }
-
-    /// Apply `configuration` (`own` with `wanted` beside it). When Vector does not run with it (a
-    /// refused reload or start, or logins that break the set) and an additional configuration
-    /// is new or changed since the last apply Vector ran with, the set with their last good
-    /// configurations instead (none: without them) is applied; when Vector runs with that, the
-    /// one changed product is held with why, or, when several changed, each is added back alone
-    /// and only those Vector does not run with are held. The own product goes on either way.
-    /// Returns what is in effect and its report.
-    fn apply_products(
-        &mut self,
-        own: &HostConfiguration,
-        wanted: Vec<Wanted>,
-        configuration: HostConfiguration,
-        served: &Served,
-        policy: &Policy,
-        mono: Instant,
-    ) -> (HostConfiguration, ApplyReport) {
-        let report = self.applier.apply_with(&configuration, served, policy);
-        let changed: Vec<Product> = wanted
-            .iter()
-            .filter(|w| self.additional_good.get(&w.product.tag) != Some(&w.product.configuration))
-            .map(|w| w.product.clone())
-            .collect();
-        let (configuration, report, applied) = match vector_refused(&report) {
-            Some(reason) if !changed.is_empty() => {
-                // The set with the changed products' last good configurations instead (none:
-                // without them).
-                let mut current: Vec<Wanted> = wanted
-                    .iter()
-                    .filter_map(|w| {
-                        if changed.iter().any(|c| c.tag == w.product.tag) {
-                            self.last_good(&w.product)
-                        } else {
-                            Some(w.clone())
-                        }
-                    })
-                    .collect();
-                let (mut in_effect, _) = additional::merge(own, &products_of(&current));
-                let mut last = self.applier.apply_with(&in_effect, served, policy);
-                if vector_refused(&last).is_some() {
-                    // The set fails without them too: the fault is not theirs.
-                    (configuration, report, wanted)
-                } else if let [only] = changed.as_slice() {
-                    self.hold(only, &reason, mono);
-                    (in_effect, last, current)
-                } else {
-                    // Several changed (every product after the helper starts): each is added back
-                    // alone, and only those Vector does not run with are held, so one broken
-                    // product never keeps the others out. One apply per changed product, at most
-                    // as many as the keys file holds.
-                    for product in &changed {
-                        let mut candidate: Vec<Wanted> = current
-                            .iter()
-                            .filter(|w| w.product.tag != product.tag)
-                            .cloned()
-                            .collect();
-                        candidate.push(Wanted {
-                            product: product.clone(),
-                            last_good: false,
-                        });
-                        let (with, _) = additional::merge(own, &products_of(&candidate));
-                        let attempt = self.applier.apply_with(&with, served, policy);
-                        match vector_refused(&attempt) {
-                            None => {
-                                current = candidate;
-                                in_effect = with;
-                                // The read positions the apply it follows removed are journalled.
-                                self.notes.extend(last.checkpoint_notes());
-                                last = attempt;
-                            }
-                            Some(why) => self.hold(product, &why, mono),
-                        }
-                    }
-                    (in_effect, last, current)
-                }
-            }
-            _ => (configuration, report, wanted),
-        };
-        if vector_refused(&report).is_none() {
-            for wanted in &applied {
-                let product = &wanted.product;
-                let in_effect = configuration
-                    .files
-                    .iter()
-                    .any(|f| additional::tag_of_name(&f.name) == Some(product.tag.as_str()))
-                    || product.configuration.files.is_empty();
-                if in_effect {
-                    if !wanted.last_good {
-                        self.additional_held.remove(&product.tag);
-                    }
-                    self.additional_good
-                        .insert(product.tag.clone(), product.configuration.clone());
-                }
-            }
-        }
-        // Products the probe no longer hands over are forgotten.
-        if let Some(tags) = &served.tags {
-            self.additional_good.retain(|tag, _| tags.contains_key(tag));
-            self.additional_held.retain(|tag, _| tags.contains_key(tag));
-        }
-        (configuration, report)
-    }
-
-    /// The state of each additional product the probe handed over, by tag (an entry without a
-    /// valid tag by its product's name).
-    fn additional_states(
-        &self,
-        handover: &Handover,
-        merge_refused: &[additional::Refused],
-    ) -> BTreeMap<String, AdditionalStatus> {
-        let mut states = BTreeMap::new();
-        let report = self.applied.as_ref().map(|(_, _, report, _)| report);
-        for product in &handover.products {
-            let version = Some(product.configuration.version.clone());
-            let refused = merge_refused
-                .iter()
-                .find(|r| r.tag == product.tag)
-                .map(|r| r.reason.clone())
-                .or_else(|| {
-                    let (_, why, _) = self.additional_held.get(&product.tag)?;
-                    Some(match self.additional_good.get(&product.tag) {
-                        Some(good) => format!("{why}; {} stays in effect", good.version),
-                        None => why.clone(),
-                    })
-                });
-            let (complete, problem) = match (refused, report) {
-                (Some(reason), _) => (false, Some(reason)),
-                (None, Some(report)) => {
-                    let part = report.part(Some(&product.tag));
-                    (part.complete(), problem_of(&part))
-                }
-                (None, None) => (false, Some("not applied yet".into())),
-            };
-            states.insert(
-                product.tag.clone(),
-                AdditionalStatus {
-                    product: product.product.clone(),
-                    version,
-                    complete,
-                    problem,
-                },
-            );
-        }
-        for refused in &handover.refused {
-            let key = if additional::is_tag(&refused.tag) {
-                refused.tag.clone()
-            } else {
-                refused.product.clone()
-            };
-            states.entry(key).or_insert_with(|| AdditionalStatus {
-                product: refused.product.clone(),
-                version: None,
-                complete: false,
-                problem: Some(format!("refused: {}", refused.reason)),
-            });
-        }
-        states
-    }
-}
-
-/// An additional product as it goes into an apply: the configuration handed over, or its last
-/// good one while the handed one is held (`last_good`).
-#[derive(Clone, Debug)]
-struct Wanted {
-    product: Product,
-    last_good: bool,
-}
-
-fn products_of(wanted: &[Wanted]) -> Vec<&Product> {
-    wanted.iter().map(|w| &w.product).collect()
-}
-
-/// Why Vector does not run with what an apply aimed at: a reload refused or a start that failed
-/// (the files rolled back), or logins that break the set; `None` when it does.
-fn vector_refused(report: &ApplyReport) -> Option<String> {
-    match (&report.vector, &report.secrets) {
-        (VectorOutcome::RolledBack { reason } | VectorOutcome::Failed { reason }, _) => {
-            Some(reason.clone())
-        }
-        (_, Some(Err(reason))) => Some(format!("logins refused: {reason}")),
-        _ => None,
     }
 }
 

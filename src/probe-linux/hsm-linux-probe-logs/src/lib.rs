@@ -38,15 +38,20 @@
 //! * [`additional`] — the configurations of those other products, fetched with each product's
 //!   key and shipped beside the own one (#2118 part 6c): their handover, their tag rule, their
 //!   merge and what their read positions follow;
+//! * [`shipper`] — the rounds that fetch them, the same on both agents (#2118 parts 6c and 6c-2):
+//!   the polling, the failures, a renamed product, the restart and the handover's limit;
 //! * [`status`] — what the helper reports to the probe, which posts it as sensors;
 //! * [`sensors`] — those sensors: their table (paths, types, units, alert) and what one status
 //!   means for them, the same for every agent that runs the bundled Vector;
 //! * `containers` — the containers whose log Docker cannot read: Vector re-reads Docker's error
 //!   line in a loop, so the helper stops reading that one container until it is recreated or its
 //!   log changes (#2101);
+//! * `configure` — the configuration step of a pass, the same on both agents (#2118 part 6c-2):
+//!   the own configuration and the other products' applied together, a refused product held;
 //! * `helper` — one pass of the helper (`src/main.rs` runs it every 30 s).
 //!
-//! The probe itself uses only [`status`], [`sensors`], [`product_keys`] and [`additional`] and builds this crate without the `helper` feature.
+//! The probe itself uses only [`status`], [`sensors`], [`product_keys`], [`additional`] and
+//! [`shipper`] and builds this crate without the `helper` feature.
 
 pub mod additional;
 pub mod checkpoints;
@@ -56,6 +61,7 @@ pub mod platform;
 pub mod policy;
 pub mod product_keys;
 pub mod sensors;
+pub mod shipper;
 pub mod status;
 pub mod topology;
 
@@ -70,6 +76,8 @@ pub mod schema;
 
 #[cfg(feature = "helper")]
 pub mod apply;
+#[cfg(all(any(target_os = "linux", windows), feature = "helper"))]
+pub mod configure;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod containers;
 #[cfg(all(target_os = "linux", feature = "helper"))]

@@ -8,9 +8,12 @@
 //   - the delivery JSON as the library reads it;
 //   - the sensor table is the golden one, and the collector registers the sensors from it;
 //   - a whole run in-process: preparation, open, fetch, handover, passes, readings, posts;
-//   - disabled: nothing is made; an error of the library is reported, never thrown.
+//   - disabled: nothing is made; an error of the library is reported, never thrown;
+//   - the keys of other products, and the products they serve shipped with their own keys against a
+//     loopback server (#2118 parts 6a, 6c-2).
 
 #include "agent/allow_logs_folder.hpp"
+#include "agent/other_products.hpp"
 #include "agent/product_keys.hpp"
 #include "agent/product_logs.hpp"
 
@@ -26,9 +29,13 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -466,6 +473,24 @@ namespace
         }
     };
 
+    // Hands the worker what a test put in `next`, and counts the worker's calls.
+    struct FakeOthers : logs::OtherProductsSource
+    {
+        std::optional<logs::Reading>* next = nullptr;
+        bool handed = false;
+        int starts = 0;
+        int stops = 0;
+        void Start() override { ++starts; }
+        void Stop() override { ++stops; }
+        std::optional<logs::Reading> Step(std::uint64_t, const std::string&) override
+        {
+            auto reading = std::move(*next);
+            next->reset();
+            return reading;
+        }
+        bool TakeHanded() override { return std::exchange(handed, false); }
+    };
+
     struct WorkerWorld
     {
         fs::path dir;
@@ -478,9 +503,12 @@ namespace
         std::vector<std::vector<logs::Reading>> posts;
         /// What the keys of other products hand the worker on its next step (#2118 part 6a).
         std::optional<logs::Reading> other_products;
+        std::shared_ptr<FakeOthers> fake_others = std::make_shared<FakeOthers>();
         std::unique_ptr<logs::ProductLogsWorker> worker;
 
-        explicit WorkerWorld(const std::string& name, std::string layout = {})
+        /// `others`: the other products the worker drives (null: `fake_others`), made for the world's folder.
+        explicit WorkerWorld(const std::string& name, std::string layout = {},
+                             std::function<std::shared_ptr<logs::OtherProductsSource>(const fs::path&, const logs::LogFn&)> others = {})
         {
             dir = Scratch(name);
             fs::create_directories(dir / "pd");
@@ -504,11 +532,8 @@ namespace
             deps.log = logged.Fn();
             deps.now_ms = [this] { return now; };
             deps.wall_ms = [this] { return static_cast<std::int64_t>(1700000000000 + now); };
-            deps.other_products = [this](std::uint64_t) {
-                auto reading = std::move(other_products);
-                other_products.reset();
-                return reading;
-            };
+            fake_others->next = &other_products;
+            deps.other_products = others ? others(dir, deps.log) : fake_others;
             worker =std::make_unique<logs::ProductLogsWorker>(std::move(deps));
         }
         void At(std::uint64_t ms)
@@ -1154,6 +1179,287 @@ namespace
         Check(posted, "the worker posts Other products");
     }
 
+    // A loopback server for many requests: answers each by its path and its Key header, and records them.
+    class StubServer
+    {
+    public:
+        struct Seen
+        {
+            std::string path;
+            std::string key;
+            std::string head;
+        };
+        using Handler = std::function<std::pair<int, std::string>(const std::string& path, const std::string& key)>;
+
+        explicit StubServer(Handler handler) : handler_(std::move(handler))
+        {
+            WSADATA wsa;
+            WSAStartup(MAKEWORD(2, 2), &wsa);
+            listen_ = socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            bind(listen_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+            listen(listen_, 8);
+            sockaddr_in bound{};
+            int len = sizeof(bound);
+            getsockname(listen_, reinterpret_cast<sockaddr*>(&bound), &len);
+            port_ = ntohs(bound.sin_port);
+            thread_ = std::thread([this] { Serve(); });
+        }
+        ~StubServer()
+        {
+            stop_.store(true);
+            closesocket(listen_);
+            thread_.join();
+            WSACleanup();
+        }
+        int Port() const { return port_; }
+        void Set(Handler handler)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            handler_ = std::move(handler);
+        }
+        std::vector<Seen> Requests()
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return seen_;
+        }
+
+    private:
+        void Serve()
+        {
+            while (!stop_.load())
+            {
+                fd_set readable;
+                FD_ZERO(&readable);
+                FD_SET(listen_, &readable);
+                timeval tv{ 0, 100000 };
+                if (select(0, &readable, nullptr, nullptr, &tv) <= 0)
+                    continue;
+                SOCKET connection = accept(listen_, nullptr, nullptr);
+                if (connection == INVALID_SOCKET)
+                    continue;
+                std::string raw;
+                char buffer[4096];
+                while (raw.find("\r\n\r\n") == std::string::npos)
+                {
+                    const int n = recv(connection, buffer, sizeof(buffer), 0);
+                    if (n <= 0)
+                        break;
+                    raw.append(buffer, static_cast<std::size_t>(n));
+                }
+                Seen seen;
+                seen.head = raw.substr(0, raw.find("\r\n\r\n"));
+                const auto first_space = seen.head.find(' ');
+                const auto second_space = seen.head.find(' ', first_space + 1);
+                if (first_space != std::string::npos && second_space != std::string::npos)
+                    seen.path = seen.head.substr(first_space + 1, second_space - first_space - 1);
+                const auto key_at = seen.head.find("\r\nKey: ");
+                if (key_at != std::string::npos)
+                {
+                    const auto from = key_at + 7;
+                    seen.key = seen.head.substr(from, seen.head.find("\r\n", from) - from);
+                }
+                std::pair<int, std::string> answer;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    answer = handler_(seen.path, seen.key);
+                    seen_.push_back(seen);
+                }
+                const std::string reply = "HTTP/1.1 " + std::to_string(answer.first) + " X\r\nContent-Type: application/json\r\n" +
+                                          "Content-Length: " + std::to_string(answer.second.size()) +
+                                          "\r\nConnection: close\r\n\r\n" + answer.second;
+                send(connection, reply.data(), static_cast<int>(reply.size()), 0);
+                shutdown(connection, SD_BOTH);
+                closesocket(connection);
+            }
+        }
+
+        Handler handler_;
+        SOCKET listen_ = INVALID_SOCKET;
+        int port_ = 0;
+        std::atomic<bool> stop_{ false };
+        std::mutex mutex_;
+        std::vector<Seen> seen_;
+        std::thread thread_;
+    };
+
+    // Another product's configuration, tagged, reading a folder of its own under `logs`.
+    std::string TaggedConfiguration(const std::string& tag, const std::string& version, const fs::path& logs)
+    {
+        return json{ { "version", version },
+                     { "files",
+                       json::array({ { { "name", tag + "-source-app.json" },
+                                       { "version", "r1" },
+                                       { "spec",
+                                         { { "sources",
+                                             { { tag + "-src-app",
+                                                 { { "type", "file" },
+                                                   { "root", (logs / tag).u8string() },
+                                                   { "include", json::array({ "*.log" }) },
+                                                   { "maxLineBytes", 4096 },
+                                                   { "retentionSecs", 86400 },
+                                                   { "logFilesOnly", true } } } } } } } } }) },
+                     { "secrets", { { tag + ".short_user", "not-a-real-login" } } },
+                     { "knownSources", json::array({ tag + "-src-app" }) } }
+            .dump();
+    }
+
+    // #2118 part 6c-2: two keys, two products, each configuration fetched with its own key (never the agent's),
+    // both handed over beside the own handover and taken by the pass; a product whose key the server then refuses
+    // goes alone, the other stays; with no keys left the handover goes. The rounds run here on the test's thread
+    // (`Round`), the agent's on a thread of their own. Without vector.exe and an elevated state directory the
+    // pass cannot apply them here: applying them with the real Vector (refused alone, removed) is
+    // tests/windows_vector.rs (`vector_for_windows_runs_other_products_beside_the_own_one`).
+    void OtherProductsAreFetchedWithTheirOwnKeysAndHandedToThePass()
+    {
+        bool refuse_gateway = false;
+        const auto handler = [&refuse_gateway](const std::string& path, const std::string& key) -> std::pair<int, std::string> {
+            if (key != kKeyA && key != kKeyB)
+                return { 401, "\"AccessKey is unknown.\"" };
+            const bool billing = key == kKeyA;
+            if (path == logs::kProductKeysPath)
+                return { 200, json{ { "product", billing ? "Billing" : "Gateway" }, { "canSendLogs", true } }.dump() };
+            if (path == logs::kAdditionalPath)
+            {
+                if (!billing && refuse_gateway)
+                    return { 403, std::string("\"AccessKey ") + kKeyB + " is blocked.\"" };
+                return { 200, TaggedConfiguration(billing ? "p0000000a" : "p0000000b", billing ? "va1" : "vb1",
+                                                  fs::path("C:\\ProgramData\\HSM\\logs")) };
+            }
+            return { 404, "" };
+        };
+        StubServer server(handler);
+        hc::CollectorOptions options;
+        options.access_key = kOwnKey;
+        options.server_address = "http://127.0.0.1";
+        options.port = server.Port();
+        options.allow_plaintext_transport = true;
+        options.extra_request_headers.push_back({ "X-Agent-Version", "0.9.14" });
+
+        std::shared_ptr<logs::OtherProducts> others;
+        fs::path keys_file;
+        WorkerWorld world("other-products-shipped", {}, [&](const fs::path& dir, const logs::LogFn& log) {
+            keys_file = dir / "product-keys.txt";
+            others = std::make_shared<logs::OtherProducts>(keys_file, dir / "state" / "handover", kOwnKey,
+                                                           logs::MakeCollectorKeyCheck(options, {}),
+                                                           logs::MakeCollectorConfigurationFetch(options), log);
+            return others;
+        });
+        const fs::path handover = world.dir / "state" / "handover" / "additional-configurations.json";
+        WriteFile(keys_file, std::string(kKeyA) + "\n" + kKeyB + "\n");
+        const auto other_products = [&world]() -> std::string {
+            for (auto it = world.posts.rbegin(); it != world.posts.rend(); ++it)
+                if (const auto* r = world.Find(*it, "Other products"))
+                    return r->string_value;
+            return "";
+        };
+        const auto additional = [&world]() {
+            const json status = json::parse(world.worker->last_status());
+            return status.contains("additional") ? status.at("additional") : json::object();
+        };
+
+        world.At(0);
+        Check(!others->Round(), "no round before the keys are checked");
+        world.At(1000);
+        world.At(2000);
+        CheckEq(other_products(), std::string("serves also: Billing, Gateway"), "the keys' report first");
+        Check(others->Round(), "a round right after the check");
+        Check(fs::exists(handover), "handed over beside the own handover");
+        const std::string text = ReadFile(handover);
+        Check(text.find("p0000000a") != std::string::npos && text.find("p0000000b") != std::string::npos, "both products: ", text);
+        CheckNoKey(text, "the handover");
+        world.At(3000);
+        CheckEq(json::parse(world.worker->last_status()).value("wallMs", 0LL), 1700000003000LL,
+                "a pass ran at once on the new handover");
+        json taken = additional();
+        Check(taken.contains("p0000000a") && taken["p0000000a"].value("version", "") == "va1", "the pass read Billing: ", taken.dump());
+        Check(taken.contains("p0000000b") && taken["p0000000b"].value("version", "") == "vb1", "and Gateway: ", taken.dump());
+        world.At(4000);
+        const std::string value = other_products();
+        Check(value.rfind("serves also: Billing, Gateway; Billing: ", 0) == 0 && value.find("; Gateway: ") != std::string::npos,
+              "each product's state follows: ", value);
+
+        int key_checks = 0;
+        int fetches = 0;
+        for (const auto& request : server.Requests())
+        {
+            Check(request.head.find(kOwnKey) == std::string::npos, "the agent's own key is never sent: ", request.path);
+            Check(request.key == kKeyA || request.key == kKeyB, "each request carries the product's key: ", request.path);
+            Check(request.head.find("X-Agent-Version") == std::string::npos, "and none of the agent's headers");
+            key_checks += request.path == logs::kProductKeysPath ? 1 : 0;
+            fetches += request.path == logs::kAdditionalPath ? 1 : 0;
+        }
+        CheckEq(key_checks, 2, "two key checks");
+        CheckEq(fetches, 2, "two configurations fetched, each with its own key");
+
+        // Gateway's key is refused for its configuration: Gateway goes, Billing stays.
+        refuse_gateway = true;
+        WriteFile(keys_file, std::string("# billing and gateway\n") + kKeyA + "\n" + kKeyB + "\n");
+        world.At(63000);
+        world.At(64000);
+        world.At(65000);
+        Check(others->Round(), "a round after the check");
+        const std::string after = ReadFile(handover);
+        Check(after.find("p0000000a") != std::string::npos && after.find("p0000000b") == std::string::npos,
+              "Gateway is no longer handed over, Billing is: ", after);
+        world.At(66000);
+        taken = additional();
+        Check(taken.contains("p0000000a") && !taken.contains("p0000000b"), "the pass keeps Billing alone: ", taken.dump());
+        world.At(67000);
+        const std::string refused = other_products();
+        Check(refused.find("Gateway: the server refuses the key (403): AccessKey <key> is blocked.; not shipped") != std::string::npos,
+              "the refusal is reported without the key: ", refused);
+        CheckNoKey(refused, "the report");
+
+        // No keys left: every other product goes.
+        fs::remove(keys_file);
+        world.At(127000);
+        Check(others->Round(), "a round after the file went");
+        Check(!fs::exists(handover), "the handover goes");
+        world.At(128000);
+        CheckEq(additional().size(), std::size_t{ 0 }, "the pass ships no other product");
+        CheckEq(other_products(), std::string("serves no other product"), "and the sensor says so");
+        for (const auto& line : world.logged.lines)
+            CheckNoKey(line.second, "the log");
+        world.worker->Stop();
+    }
+
+    // The worker drives the other products: started and stopped with it, and a pass at once after a handover.
+    void OtherProductsWorkerRunsAPassWhenTheyAreHandedOver()
+    {
+        {
+            WorkerWorld world("other-products-pass");
+            world.At(0);
+            CheckEq(json::parse(world.worker->last_status()).value("wallMs", 0LL), 1700000000000LL, "the first pass");
+            world.At(5000);
+            CheckEq(json::parse(world.worker->last_status()).value("wallMs", 0LL), 1700000000000LL, "none within 30 s");
+            world.fake_others->handed = true;
+            world.At(6000);
+            CheckEq(json::parse(world.worker->last_status()).value("wallMs", 0LL), 1700000006000LL,
+                    "a pass at once after the other products were handed over");
+            world.worker->Start();
+            world.worker->Stop();
+            CheckEq(world.fake_others->starts, 1, "started with the worker");
+            Check(world.fake_others->stops >= 1, "stopped with it");
+        }
+        {
+            // The real thread: started, and stopped at once even with no key check yet.
+            const fs::path dir = Scratch("other-products-thread");
+            Logged logged;
+            logs::OtherProducts others(dir / "product-keys.txt", dir, kOwnKey, {}, {}, logged.Fn());
+            others.Start();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const auto started = std::chrono::steady_clock::now();
+            others.Stop();
+            Check(std::chrono::steady_clock::now() - started < std::chrono::seconds(5), "the thread stops at once");
+            Check(!others.Round(), "no round once stopped");
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    }
+
     using TestFn = void (*)();
     const std::map<std::string, TestFn>& Tests()
     {
@@ -1181,6 +1487,9 @@ namespace
             { "product_keys_are_checked_at_start_hourly_and_on_change", ProductKeysAreCheckedAtStartHourlyAndOnChange },
             { "product_keys_add_writes_the_file_through_a_temporary_one", AddProductKeyWritesTheFileThroughATemporaryOne },
             { "product_keys_worker_posts_other_products", WorkerPostsOtherProducts },
+            { "other_products_are_fetched_with_their_own_keys_and_handed_to_the_pass",
+              OtherProductsAreFetchedWithTheirOwnKeysAndHandedToThePass },
+            { "other_products_worker_runs_a_pass_when_they_are_handed_over", OtherProductsWorkerRunsAPassWhenTheyAreHandedOver },
         };
         return tests;
     }

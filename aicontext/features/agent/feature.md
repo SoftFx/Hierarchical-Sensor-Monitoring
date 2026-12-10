@@ -1095,6 +1095,22 @@ products on Linux. On Windows nothing changes: the agent applies its own configu
 same entry points, whose read-position sweep leaves every tagged folder (`<tag>-src-*`) untouched,
 and fetches no other product's configuration yet (part 6c-2).
 
+0.9.14 (#2118 part 6c-2): the agent ships the other products, as the Linux agent does. After every
+check of the keys and every 60 s plus up to 15 s of jitter, a thread of its own (`OtherProducts`,
+`include/agent/other_products.hpp`; never the product-logs worker, so a slow server holds up no pass or
+post) fetches each served product's configuration with that product's key (`GET
+/api/agent/log-configuration?platform=windows&as=additional`, through a collector made for the request
+with the agent's address, port and TLS settings and never started; neither the agent's key nor its
+headers are sent) and hands the answers to the shared Rust rounds (`hsm_logs_shipper_*`: the Linux
+agent's `shipper`, with its rules for failures, renames, the restart, the redaction and the 4 MiB
+limit), which write `additional-configurations.json` beside the own handover. The worker runs a pass as
+soon as a round changed it; the pass applies the products beside the own configuration with the
+Linux agent's rules (the shared `configure` step: refused alone, added back, held, swept with their
+read positions), and `Product logs/Other products` says what became of each product, names only. The
+agent's own files are tried first: a product that claims what Vector lets only one component have
+(an Event Log channel the own configuration reads) is refused, never the own configuration. The
+shared library is the Linux agent's 0.18.14.
+
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 
 The agent's lanes (`agent-windows-build.yml` per PR, `agent-release.yml` before a release) run on

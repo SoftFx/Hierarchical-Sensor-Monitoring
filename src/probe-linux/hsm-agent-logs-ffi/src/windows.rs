@@ -1,8 +1,10 @@
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
+use std::collections::VecDeque;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
 use hsm_linux_probe_logs::host_config::HostConfiguration;
@@ -12,8 +14,9 @@ use hsm_linux_probe_logs::product_keys;
 use hsm_linux_probe_logs::sensors::{
     self, source_path, Delivery, HandedOver, Readings, SensorStatus, Wanted, WINDOWS,
 };
+use hsm_linux_probe_logs::shipper::{ConfigurationFetch, LogLevel, ServedKey, Shipper};
 use hsm_linux_probe_logs::status::Status;
-use hsm_linux_probe_logs::win::agent::{Layout, WindowsAgent};
+use hsm_linux_probe_logs::win::agent::{self as win_agent, Layout, WindowsAgent};
 use hsm_linux_probe_logs::win::service::HostCallbacks;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -463,9 +466,10 @@ pub unsafe extern "C" fn hsm_logs_product_keys_parse(
     .unwrap_or(std::ptr::null_mut())
 }
 
-/// One answer of the key check, as the agent hands it over.
+/// One answer of a GET with another product's key, as the agent hands it over: `body` when it is
+/// UTF-8, else `bodyHex` (the bytes as they came, so the answer is judged as on Linux).
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct KeyAnswerJson {
     line: usize,
     #[serde(default)]
@@ -473,7 +477,50 @@ struct KeyAnswerJson {
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
+    body_hex: Option<String>,
+    #[serde(default)]
     error: Option<String>,
+}
+
+impl KeyAnswerJson {
+    fn answer(&self) -> product_keys::Answer {
+        match (self.status, &self.error) {
+            (Some(status), _) => {
+                let body = match &self.body_hex {
+                    Some(hex) => from_hex(hex)?,
+                    None => self.body.clone().unwrap_or_default().into_bytes(),
+                };
+                Ok((status, body))
+            }
+            (None, Some(error)) => Err(error.clone()),
+            (None, None) => Err("no answer was handed over".into()),
+        }
+    }
+}
+
+/// `answers`' answer for `line` (none: "no answer was handed over").
+fn answer_for(answers: &[KeyAnswerJson], line: usize) -> product_keys::Answer {
+    answers.iter().find(|a| a.line == line).map_or_else(
+        || Err("no answer was handed over".into()),
+        KeyAnswerJson::answer,
+    )
+}
+
+/// Bytes written as hexadecimal digits, two per byte.
+fn from_hex(hex: &str) -> Result<Vec<u8>, String> {
+    let digits = hex.as_bytes();
+    if digits.len() % 2 != 0 {
+        return Err("the answer's bytes are not hexadecimal".into());
+    }
+    digits
+        .chunks(2)
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or_else(|| "the answer's bytes are not hexadecimal".to_string())
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -512,24 +559,20 @@ pub unsafe extern "C" fn hsm_logs_product_keys_report(
         let keys = product_keys::keys_of(&parsed, own_key);
         let mut checks = Vec::new();
         for key in &parsed.keys {
-            let answer: product_keys::Answer =
-                match input.answers.iter().find(|a| a.line == key.line()) {
-                    Some(KeyAnswerJson {
-                        status: Some(status),
-                        body,
-                        ..
-                    }) => Ok((*status, body.clone().unwrap_or_default().into_bytes())),
-                    Some(KeyAnswerJson {
-                        error: Some(error), ..
-                    }) => Err(error.clone()),
-                    _ => Err("no answer was handed over".into()),
-                };
+            let answer = answer_for(&input.answers, key.line());
             checks.push((key.line(), product_keys::check_of(&answer, &keys)));
         }
         let report = product_keys::report(&input.file, &parsed, &checks);
+        // The products whose logs the agent ships, by line (#2118 part 6c-2): their keys stay in
+        // the file, never in the answer.
+        let served: Vec<Value> = product_keys::served_lines(&checks)
+            .into_iter()
+            .map(|(line, product)| json!({"line": line, "product": product}))
+            .collect();
         Ok(into_c(
-            json!({"value": report.value, "error": report.error, "retrySoon": report.retry_soon})
-                .to_string(),
+            json!({"value": report.value, "error": report.error, "retrySoon": report.retry_soon,
+                   "served": served, "complete": product_keys::complete(&parsed, &checks)})
+            .to_string(),
         ))
     })
     .unwrap_or(std::ptr::null_mut())
@@ -560,6 +603,215 @@ pub unsafe extern "C" fn hsm_logs_product_keys_add(
         Ok(into_c(answer.to_string()))
     })
     .unwrap_or(std::ptr::null_mut())
+}
+
+/// The answers the agent fetched before a round (#2118 part 6c-2), handed to the shared
+/// [`Shipper`] in the order of the products served: the round asks once per product, in that
+/// order.
+#[derive(Default)]
+pub struct Prefetched(RefCell<VecDeque<product_keys::Answer>>);
+
+impl ConfigurationFetch for Prefetched {
+    fn fetch(&self, _key: &str) -> product_keys::Answer {
+        self.0
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| Err("no answer was handed over".into()))
+    }
+}
+
+/// `hsm_logs_shipper_t`: the rounds of the other products' fetches, between them. The agent's
+/// fetch thread and its worker both call it; the lock serializes them.
+pub struct HsmShipper {
+    shipper: Mutex<Shipper<Prefetched>>,
+}
+
+impl HsmShipper {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Shipper<Prefetched>> {
+        // A panic inside a round leaves the rounds' state as whole as a failed round does.
+        self.shipper
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A seed for the rounds' jitter that differs between hosts and starts.
+fn jitter_seed() -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    std::process::id().hash(&mut hasher);
+    SystemTime::now().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// # Safety
+/// `handover_dir` is a NUL-terminated string; `error` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn hsm_logs_shipper_open(
+    handover_dir: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut HsmShipper {
+    guarded(error, || {
+        let dir = PathBuf::from(text(handover_dir, "handover_dir")?);
+        let shipper = Shipper::new(
+            dir,
+            Prefetched::default(),
+            jitter_seed(),
+            win_agent::write_handover,
+        );
+        Ok(Box::into_raw(Box::new(HsmShipper {
+            shipper: Mutex::new(shipper),
+        })))
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `shipper` is NULL or came from [`hsm_logs_shipper_open`].
+#[no_mangle]
+pub unsafe extern "C" fn hsm_logs_shipper_due(shipper: *mut HsmShipper) -> i32 {
+    let Some(handle) = shipper.as_ref() else {
+        return 0;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        i32::from(handle.lock().due(Instant::now()))
+    }))
+    .unwrap_or(0)
+}
+
+/// `round_json`, as the header describes it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoundJson {
+    #[serde(default)]
+    served: Vec<ServedJson>,
+    #[serde(default)]
+    complete: bool,
+    #[serde(default)]
+    answers: Vec<KeyAnswerJson>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServedJson {
+    line: usize,
+    product: String,
+}
+
+/// # Safety
+/// `shipper` came from [`hsm_logs_shipper_open`]; `round_json` is a NUL-terminated string;
+/// `file_bytes` points at `file_length` bytes (NULL with 0: an empty file); `own_key` is NULL or a
+/// NUL-terminated string; `error` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn hsm_logs_shipper_round(
+    shipper: *mut HsmShipper,
+    round_json: *const c_char,
+    file_bytes: *const c_char,
+    file_length: usize,
+    own_key: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    guarded(error, || {
+        let handle = shipper.as_ref().ok_or("shipper is NULL")?;
+        let input: RoundJson = serde_json::from_str(text(round_json, "round_json")?)
+            .map_err(|e| format!("round_json: {e}"))?;
+        let own_key = optional(own_key, "own_key")?;
+        // The keys are the file's, by line: the JSON never holds one.
+        let parsed = product_keys::parse_bytes(bytes(file_bytes, file_length)?, own_key);
+        let mut others: Vec<product_keys::Key> = parsed.keys;
+        let mut served = Vec::new();
+        let mut answers = VecDeque::new();
+        for wanted in input.served {
+            let Some(at) = others.iter().position(|key| key.line() == wanted.line) else {
+                continue;
+            };
+            served.push(ServedKey {
+                key: others.remove(at),
+                product: wanted.product,
+            });
+            answers.push_back(answer_for(&input.answers, wanted.line));
+        }
+        // What the server says of one product is quoted without any key the agent holds.
+        let keys: Vec<&str> = served
+            .iter()
+            .map(|s| s.key.expose())
+            .chain(others.iter().map(product_keys::Key::expose))
+            .chain(own_key)
+            .collect();
+        let mut log = Vec::new();
+        let mut shipper = handle.lock();
+        *shipper.fetch_mut().0.borrow_mut() = answers;
+        let handed = shipper.round(
+            &served,
+            &keys,
+            input.complete,
+            Instant::now(),
+            &mut |level, text| {
+                let level = match level {
+                    LogLevel::Info => "info",
+                    LogLevel::Warn => "warn",
+                };
+                log.push(json!({"level": level, "text": text}));
+            },
+        );
+        // Whatever the round did not ask for is dropped with it.
+        shipper.fetch_mut().0.borrow_mut().clear();
+        Ok(into_c(json!({"handed": handed, "log": log}).to_string()))
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// `report_json` of [`hsm_logs_shipper_report`]: what `hsm_logs_product_keys_report` returned.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportJson {
+    value: String,
+    #[serde(default)]
+    error: bool,
+}
+
+/// # Safety
+/// `shipper` came from [`hsm_logs_shipper_open`]; `report_json` is a NUL-terminated string;
+/// `status_json` is NULL or a NUL-terminated string; `error` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn hsm_logs_shipper_report(
+    shipper: *mut HsmShipper,
+    report_json: *const c_char,
+    status_json: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    guarded(error, || {
+        let handle = shipper.as_ref().ok_or("shipper is NULL")?;
+        let input: ReportJson = serde_json::from_str(text(report_json, "report_json")?)
+            .map_err(|e| format!("report_json: {e}"))?;
+        let status = match optional(status_json, "status_json")? {
+            Some(text) => Some(Status::parse(text)?),
+            None => None,
+        };
+        let states = handle.lock().states(status.as_ref());
+        let report = product_keys::with_products(
+            product_keys::Report {
+                value: input.value,
+                error: input.error,
+                retry_soon: false,
+            },
+            &states,
+        );
+        Ok(into_c(
+            json!({"value": report.value, "error": report.error}).to_string(),
+        ))
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `shipper` is NULL or came from [`hsm_logs_shipper_open`] and is not used by any thread
+/// afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn hsm_logs_shipper_close(shipper: *mut HsmShipper) {
+    if !shipper.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(shipper))));
+    }
 }
 
 /// # Safety
@@ -621,6 +873,7 @@ pub unsafe extern "C" fn hsm_logs_close(logs: *mut HsmLogs) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hsm_linux_probe_logs::additional;
     use hsm_linux_probe_logs::win::service::{
         ServiceState, ERROR_SIZE, START_AUTOMATIC, START_DISABLED, START_MANUAL,
     };
@@ -1249,6 +1502,214 @@ mod tests {
             message.contains("own access key") && !message.contains(&OWN[..8]),
             "{message}"
         );
+    }
+
+    /// The other products' rounds over the C ABI (#2118 part 6c-2): the served products come from
+    /// the key report by line, the answers the agent fetched go in by line, the handover is
+    /// written beside the own one, and the report names what became of each product; no text
+    /// names a key, and the round's JSON holds none.
+    #[test]
+    fn other_products_are_fetched_handed_over_and_reported_without_a_key() {
+        const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        const B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+        const OWN: &str = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+        let tagged = |tag: &str, version: &str| {
+            format!(
+                r#"{{"version":"{version}","files":[{{"name":"{tag}-source-app.json","version":"r1","spec":{{"sources":{{"{tag}-src-app":{{"type":"file","include":["C:\\ProgramData\\HSM\\logs\\a\\*.log"],"maxLineBytes":102400}}}}}}}}],"secrets":{{"{tag}.short_user":"u","{tag}.short_password":"not-a-real-password"}},"knownSources":["{tag}-src-old"]}}"#
+            )
+        };
+        let dir = scratch("shipper");
+        let file = format!("{A}\n{B}\n");
+        let own = CString::new(OWN).unwrap();
+        let mut error: *mut c_char = std::ptr::null_mut();
+
+        // The key check: both serve, by line.
+        let input = CString::new(
+            json!({"file": "product-keys.txt", "answers": [
+                {"line": 1, "status": 200, "body": json!({"product": "Billing", "canSendLogs": true}).to_string()},
+                {"line": 2, "status": 200, "body": json!({"product": "Gateway", "canSendLogs": true}).to_string()}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        // SAFETY: NUL-terminated strings, the bytes of `file`, a writable error.
+        let report = take(unsafe {
+            hsm_logs_product_keys_report(
+                input.as_ptr(),
+                file.as_ptr() as *const c_char,
+                file.len(),
+                own.as_ptr(),
+                &mut error,
+            )
+        });
+        let report: Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(
+            report["served"],
+            json!([{"line": 1, "product": "Billing"}, {"line": 2, "product": "Gateway"}])
+        );
+        assert_eq!(report["complete"], true);
+
+        let handover_dir = CString::new(dir.display().to_string()).unwrap();
+        // SAFETY: as above.
+        let shipper = unsafe { hsm_logs_shipper_open(handover_dir.as_ptr(), &mut error) };
+        assert!(!shipper.is_null() && error.is_null());
+        assert_eq!(
+            unsafe { hsm_logs_shipper_due(shipper) },
+            1,
+            "the first at once"
+        );
+        let round = |answers: Value| {
+            let input = CString::new(
+                json!({"served": report["served"], "complete": true, "answers": answers})
+                    .to_string(),
+            )
+            .unwrap();
+            let mut error: *mut c_char = std::ptr::null_mut();
+            // SAFETY: as above.
+            let out = take(unsafe {
+                hsm_logs_shipper_round(
+                    shipper,
+                    input.as_ptr(),
+                    file.as_ptr() as *const c_char,
+                    file.len(),
+                    own.as_ptr(),
+                    &mut error,
+                )
+            });
+            serde_json::from_str::<Value>(&out).unwrap()
+        };
+        let report_of = |status: Option<&Status>| {
+            let input = CString::new(report.to_string()).unwrap();
+            let status = status.map(|s| CString::new(s.render()).unwrap());
+            let mut error: *mut c_char = std::ptr::null_mut();
+            // SAFETY: as above.
+            let out = take(unsafe {
+                hsm_logs_shipper_report(
+                    shipper,
+                    input.as_ptr(),
+                    status.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                    &mut error,
+                )
+            });
+            serde_json::from_str::<Value>(&out).unwrap()
+        };
+
+        let out = round(json!([
+            {"line": 2, "status": 200, "body": tagged("p0000000b", "vb1")},
+            {"line": 1, "status": 200, "body": tagged("p0000000a", "va1")}
+        ]));
+        assert_eq!(out["handed"], true);
+        assert_eq!(out["log"].as_array().unwrap().len(), 2, "{out}");
+        assert_eq!(
+            unsafe { hsm_logs_shipper_due(shipper) },
+            0,
+            "the next in a minute"
+        );
+        let written = std::fs::read_to_string(dir.join(additional::FILE_NAME)).unwrap();
+        let handover = additional::parse(&written).unwrap();
+        let taken: Vec<_> = handover
+            .products
+            .iter()
+            .map(|p| (p.tag.as_str(), p.product.as_str()))
+            .collect();
+        assert_eq!(taken, [("p0000000a", "Billing"), ("p0000000b", "Gateway")]);
+        assert_eq!(
+            win_agent::read_additional(&dir.join(additional::FILE_NAME))
+                .unwrap()
+                .unwrap(),
+            handover,
+            "a pass reads it as written"
+        );
+        let mut status = Status::new(1, 2);
+        status.additional.insert(
+            "p0000000a".into(),
+            hsm_linux_probe_logs::status::AdditionalStatus {
+                product: "Billing".into(),
+                version: Some("va1".into()),
+                complete: true,
+                problem: None,
+            },
+        );
+        let reported = report_of(Some(&status));
+        assert_eq!(
+            reported["value"],
+            "serves also: Billing, Gateway; Billing: applied va1; Gateway: vb1 handed over to the helper"
+        );
+        assert_eq!(reported["error"], false);
+
+        // Gateway's key is refused now, Billing's fetch fails: Billing stays, Gateway goes.
+        let out = round(json!([
+            {"line": 1, "error": format!("cannot connect with {A} and {OWN}")},
+            {"line": 2, "status": 403, "body": format!("\"AccessKey {B} is blocked.\"")}
+        ]));
+        assert_eq!(out["handed"], true);
+        let handover =
+            additional::parse(&std::fs::read_to_string(dir.join(additional::FILE_NAME)).unwrap())
+                .unwrap();
+        assert_eq!(handover.products.len(), 1);
+        assert_eq!(handover.products[0].tag, "p0000000a");
+        let reported = report_of(None);
+        let value = reported["value"].as_str().unwrap();
+        assert_eq!(
+            value,
+            "serves also: Billing, Gateway; Billing: not fetched: cannot connect with <key> and \
+             <key>; va1 stays in effect; Gateway: the server refuses the key (403): AccessKey \
+             <key> is blocked.; not shipped"
+        );
+        assert_eq!(reported["error"], true);
+        for key in [A, B, OWN] {
+            assert!(!value.contains(&key[..8]), "{value}");
+            assert!(!out.to_string().contains(&key[..8]), "{out}");
+        }
+
+        // An answer that is not UTF-8 is refused as on Linux; what is in effect stays.
+        let out = round(json!([
+            {"line": 1, "status": 200, "bodyHex": "7bff7d"},
+            {"line": 2, "status": 401, "body": ""}
+        ]));
+        assert_eq!(out["handed"], false, "{out}");
+        let reported = report_of(None);
+        assert!(
+            reported["value"].as_str().unwrap().contains(
+                "Billing: not fetched: the server's answer is refused: not UTF-8 text; va1 stays in effect"
+            ),
+            "{reported}"
+        );
+
+        // Billing has nothing to send, then no product is served: the handover goes.
+        round(json!([{"line": 1, "status": 404, "body": ""}]));
+        let gone = CString::new(json!({"served": [], "complete": true}).to_string()).unwrap();
+        // SAFETY: as above.
+        let out = take(unsafe {
+            hsm_logs_shipper_round(
+                shipper,
+                gone.as_ptr(),
+                file.as_ptr() as *const c_char,
+                file.len(),
+                own.as_ptr(),
+                &mut error,
+            )
+        });
+        assert!(out.contains("\"handed\":true"), "{out}");
+        assert!(!dir.join(additional::FILE_NAME).exists());
+        // SAFETY: from open; closed once.
+        unsafe { hsm_logs_shipper_close(shipper) };
+        // NULLs are errors or ignored.
+        assert_eq!(unsafe { hsm_logs_shipper_due(std::ptr::null_mut()) }, 0);
+        unsafe { hsm_logs_shipper_close(std::ptr::null_mut()) };
+        let refused = unsafe {
+            hsm_logs_shipper_round(
+                std::ptr::null_mut(),
+                gone.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut error,
+            )
+        };
+        assert!(refused.is_null());
+        assert_eq!(take(error), "shipper is NULL");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

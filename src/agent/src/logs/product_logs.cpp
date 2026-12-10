@@ -606,6 +606,8 @@ namespace hsm::agent::logs
         try
         {
             thread_ = std::thread([this] { Run(); });
+            if (deps_.other_products)
+                deps_.other_products->Start();
         }
         catch (const std::exception& e)
         {
@@ -644,6 +646,8 @@ namespace hsm::agent::logs
         cv_.notify_all();
         if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id())
             thread_.join();
+        if (deps_.other_products)
+            deps_.other_products->Stop();
         sink_.reset();
         if (handle_ != nullptr)
         {
@@ -779,16 +783,18 @@ namespace hsm::agent::logs
                 return;
         }
         const bool handed = fetcher_.Step(now);
-        if (handed || !last_pass_ || now - *last_pass_ >= kPassPeriodMs)
+        // The other products' handover changed (#2118 part 6c-2): applied at once, as the own one.
+        const bool others_handed = deps_.other_products && deps_.other_products->TakeHanded();
+        if (handed || others_handed || !last_pass_ || now - *last_pass_ >= kPassPeriodMs)
             Pass(now);
         if (table_ && !status_.empty() && (!last_post_ || now - *last_post_ >= static_cast<std::uint64_t>(table_->period_secs) * 1000))
             Post(now);
         if (deps_.other_products)
         {
-            // The keys of other products (#2118 part 6a): its own failures are its own to log.
+            // The other products (#2118 parts 6a, 6c-2): its own failures are its own to log.
             try
             {
-                if (auto reading = deps_.other_products(now))
+                if (auto reading = deps_.other_products->Step(now, status_))
                     other_products_ = std::move(reading);
             }
             catch (const std::exception& e)

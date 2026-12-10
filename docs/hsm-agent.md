@@ -76,7 +76,16 @@ hsm-agent: added the key on line 1 of C:\ProgramData\HSM Agent\product-keys.txt;
   hourly and when the file changes, and posts the sensor `Product logs/Other products`: `serves also:
   A, B`, or a problem by line number (`a key in <file> line 2: the server does not know this key`). No
   key is ever shown, logged or posted. To remove a key, delete its line in the file (as Administrator).
-- This version only checks the keys: the other products' logs are not read yet.
+- Each product the check finds with `canSendLogs` is shipped through this agent's Vector (since 0.9.14):
+  right after every check and about once a minute the agent fetches that product's log configuration
+  with that product's own key (never its own) and applies it beside its own. The sensor then says what
+  became of each product: `; Billing: applied <version>`, or why not (`not fetched: ...; <version> stays
+  in effect`, `the server refuses the key (403): ...; not shipped`, `nothing to send`). A product Vector
+  will not run with is refused alone; the agent's own product and the others go on. A key removed from
+  the file removes its product, with its logins and read positions, at the next check.
+- Two products cannot read the same Windows Event Log channel through one Vector: the second one's
+  event source is refused ("claimed by multiple components"), and the agent's own product always keeps
+  the channel.
 
 ## Uninstall
 

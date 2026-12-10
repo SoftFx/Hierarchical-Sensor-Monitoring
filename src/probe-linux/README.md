@@ -1135,7 +1135,10 @@ defence is its input.
   down. A fetch without an answer keeps what is in effect; 404 empties the product (read positions
   kept); 401 or 403, or the key removed from the file (seen at the next check that answered for every
   key), removes the product, its logins and its read positions. `Product logs/Other products` then
-  says `; <product>: applied <version>` or why not for each product.
+  says `; <product>: applied <version>` or why not for each product. Since 0.18.14 (#2118 part 6c-2)
+  the rounds are the shared crate's (`hsm_linux_probe_logs::shipper`), which the Windows agent runs
+  too, and the helper tries the own files before any other product's: of two configurations that
+  claim what Vector lets only one component have, the other product's is refused, never the own one.
 - **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
   a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in
   [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md)), and the log
