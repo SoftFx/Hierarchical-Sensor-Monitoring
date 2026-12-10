@@ -41,4 +41,5 @@ Use ADRs for durable decisions that future maintainers will ask about.
 | 0024 | Accepted | [A LevelDB database refuses writes after a failed write until its write-ahead log is rolled](0024-leveldb-refuses-writes-after-a-failed-write.md) | 2026-11-28 |
 | 0025 | Accepted | [The web principal is the stored user object — resolve by shape, never off Identity.Name](0025-web-principal-is-the-stored-user-resolve-by-shape.md) | 2026-12-03 |
 | 0027 | Accepted | [The column coders and the table batch codec come from the ColPack package](0027-column-codec-from-the-colpack-package.md) | 2026-12-05 |
+| 0028 | Accepted | [A release signature the HSM server cannot forge — agents and installers check it before they run what the server served](0028-release-signature-the-server-cannot-forge.md) | 2026-12-08 |
 | _template | Template | [ADR template](_TEMPLATE.md) | — |

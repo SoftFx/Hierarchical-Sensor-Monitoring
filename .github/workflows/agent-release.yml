@@ -6,13 +6,19 @@ name: HSM Agent release
 #      collector's registry publish, #1277),
 #   2. builds src/agent in Release with warnings-as-errors (statically linked, self-contained exe),
 #   3. runs the config-parser ctest suite + the real SCM service smoke (--install/--console/--uninstall),
-#   4. publishes the release with `hsm-agent.exe` + `hsm-agent.exe.sha256` as assets.
+#   4. checks that the agent it built trusts the release key of the repository (#2117),
+#   5. signs the exe with the release signing key and publishes the release with `hsm-agent.exe`,
+#      `hsm-agent.exe.sha256` and `hsm-agent.exe.sig` as assets.
 #
 # Consumers reference the release by version instead of rebuilding the agent from source:
 # server-build.yml downloads the release pinned in src/server/HSMServer/agent-release.txt and stages
-# it into wwwroot/agent/ (both the Windows zip and the Docker image legs). Code-signing, when it
-# arrives (#1167), slots in here — sign the exe before the release step, and every consumer ships the
-# same signed bytes (the byte-identical invariant in agent-download/feature.md).
+# it into wwwroot/agent/ (both the Windows zip and the Docker image legs). The exe is signed here and
+# nowhere else, and every consumer ships the same bytes with the same signature (the byte-identical
+# invariant in agent-download/feature.md).
+#
+# The signature (#2117, ADR-0028, keys/README.md) is what an agent checks before it installs a
+# binary: whoever takes over an HSM server can serve any bytes, but cannot sign them. The private key
+# is the HSM_RELEASE_SIGNING_KEY secret of the release-signing environment and is nowhere else.
 #
 # Build steps deliberately mirror agent-windows-build.yml (the per-PR CI lane for src/agent); that
 # lane keeps validating PRs, this one gates what actually ships.
@@ -32,6 +38,10 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    # The signing key is an environment secret (#2117): a tag push waits for the environment's
+    # approval before there is a key to sign with. A job that does not declare the environment gets
+    # the secret as an empty string, and the signing step below stops on that.
+    environment: release-signing
     env:
       VCPKG_DISABLE_METRICS: '1'
     steps:
@@ -158,6 +168,45 @@ jobs:
           cat staging/hsm-agent.exe.sha256
           ls -l staging
 
+      # #2117: --version reports the fingerprint of the release key an agent trusts, and this step
+      # makes the lane stop when the agent it built does not report the key of the repository. The
+      # lane signs with that key, so an agent built with another key must not leave as a release: it
+      # would refuse every release signed here, or trust a key that signs nothing. An agent that has
+      # no release-signature check reports none, and is not released either.
+      - name: The built agent trusts the release key
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=$(find build/agent -name 'hsm-agent.exe' -type f | head -1)
+          expected=$(bash keys/release-key-fingerprint.sh keys/hsm-release-1.pub.pem)
+          have=$("$exe" --version | grep -o 'release key [0-9a-f]\+' | cut -d' ' -f3 || true)
+          echo "the agent reports: ${have:-nothing}; keys/hsm-release-1.pub.pem is: $expected"
+          if [ -z "$have" ]; then
+            echo "::error::the built agent does not report its release key (--version prints no 'release key'): it has no release-signature check (#2117) and must not be released"
+            exit 1
+          fi
+          if [ "$have" != "$expected" ]; then
+            echo "::error::the built agent trusts the release key $have, not $expected (keys/hsm-release-1.pub.pem): it was configured with another key"
+            exit 1
+          fi
+
+      # #2117: the detached signature an agent checks before it installs this exe. keys/sign-release.sh
+      # takes the private key on stdin (never an argument, never a file of this workspace), keeps it
+      # in a file for one openssl call, destroys it at once, and verifies the signature with the key
+      # of the repository before it is given out. An empty secret is an error, not an unsigned release.
+      - name: Sign the release
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.HSM_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEY//[[:space:]]/}" ]; then
+            echo "::error::HSM_RELEASE_SIGNING_KEY is empty: set it in the release-signing environment (keys/README.md). Nothing is published unsigned"
+            exit 1
+          fi
+          printf '%s\n' "$SIGNING_KEY" | bash keys/sign-release.sh staging/hsm-agent.exe
+          ls -l staging
+
       # --latest=false: the repo's "Latest release" badge belongs to the server releases; an agent
       # release must never displace it (clients discover the server through that badge).
       - name: Publish GitHub Release
@@ -168,12 +217,13 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME#agent-v}"
           sha=$(cut -d' ' -f1 staging/hsm-agent.exe.sha256)
+          fingerprint=$(bash keys/release-key-fingerprint.sh keys/hsm-release-1.pub.pem)
           # Lane re-runs must not fail on "release already exists": a complete release is skipped, a
           # partial one (create succeeded, an asset upload didn't) is reported for manual deletion —
           # never silently kept, never auto-deleted.
           have=$(gh release view "$GITHUB_REF_NAME" --json assets -q '[.assets[].name] | sort | join(",")' 2>/dev/null || echo "__absent__")
-          if [ "$have" = "hsm-agent.exe,hsm-agent.exe.sha256" ]; then
-            echo "release $GITHUB_REF_NAME already exists with both assets (lane re-run) — skipping create"
+          if [ "$have" = "hsm-agent.exe,hsm-agent.exe.sha256,hsm-agent.exe.sig" ]; then
+            echo "release $GITHUB_REF_NAME already exists with all three assets (lane re-run) — skipping create"
             exit 0
           elif [ "$have" != "__absent__" ]; then
             echo "::error::release $GITHUB_REF_NAME exists but is incomplete (assets: '$have') — delete it (gh release delete $GITHUB_REF_NAME) and re-run"
@@ -182,10 +232,11 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             staging/hsm-agent.exe \
             staging/hsm-agent.exe.sha256 \
+            staging/hsm-agent.exe.sig \
             --verify-tag \
             --latest=false \
             --title "HSM Agent $version" \
-            --notes "$(printf 'HSM Agent %s — self-contained Windows service binary.\n\nSHA-256: %s\n\nConsumed by server-build.yml via src/server/HSMServer/agent-release.txt (see #1298). The exe is served byte-identical by the per-product download and the self-update channel.' "$version" "$sha")"
+            --notes "$(printf 'HSM Agent %s — self-contained Windows service binary.\n\nSHA-256: %s\n\nRelease signature: hsm-agent.exe.sig, made with the release key %s (keys/README.md, #2117). An agent that checks release signatures installs this exe only when that signature is valid.\n\nConsumed by server-build.yml via src/server/HSMServer/agent-release.txt (see #1298). The exe is served byte-identical by the per-product download and to hsm-agent.exe --update.' "$version" "$sha" "$fingerprint")"
 
       # --latest=false above is not reliable: the bootstrap agent-v0.5.28 release grabbed the repo's
       # "Latest" badge despite it (observed 2026-07-21; GET /releases/latest returned the agent
