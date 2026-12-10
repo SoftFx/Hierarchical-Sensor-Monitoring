@@ -372,6 +372,37 @@ namespace
         Check(c.sensors_process, "writing via the pointer flips the right field");
     }
 
+    // #1773: a sensor-group directive is saved to the config.json the run was loaded from, never to the
+    // default (installed service's) file on behalf of a `--config` console run; and only the service
+    // restarts to apply it. A console run that rewrote %ProgramData%\HSM Agent\config.json and then
+    // stopped is what this guards against.
+    void SensorGroupDirectiveIsSavedWhereTheRunWasLoadedFrom()
+    {
+        using hsm::agent::PlanSensorGroupDirective;
+        using hsm::agent::SensorGroupApply;
+
+        const std::wstring console_file = L"C:\\Users\\tester\\Downloads\\agent\\config.json";
+        const auto console = PlanSensorGroupDirective(console_file, /*is_service=*/false);
+        Check(console.persist_path == console_file, "a console run with --config saves to that file");
+        Check(console.apply == SensorGroupApply::NextStart, "a console run keeps running: the change applies on its next start");
+
+        const std::wstring service_file = L"C:\\ProgramData\\HSM Agent\\config.json";
+        const auto service = PlanSensorGroupDirective(service_file, /*is_service=*/true);
+        Check(service.persist_path == service_file, "the service saves to the file it was started with");
+        Check(service.apply == SensorGroupApply::RestartService, "the service restarts to apply the change");
+
+        const std::wstring custom_service_file = L"D:\\agents\\hsm\\config.json";
+        const auto custom_service = PlanSensorGroupDirective(custom_service_file, /*is_service=*/true);
+        Check(custom_service.persist_path == custom_service_file, "a service started with --config saves to that file");
+
+        const auto console_default = PlanSensorGroupDirective(service_file, /*is_service=*/false);
+        Check(console_default.persist_path == service_file, "a console run from the default file saves to it");
+        Check(console_default.apply == SensorGroupApply::NextStart, "and still neither stops nor bounces the service");
+
+        const auto nothing = PlanSensorGroupDirective(L"", /*is_service=*/false);
+        Check(nothing.persist_path.empty(), "a run with no config file writes nothing");
+    }
+
     // #1559: a double-click on hsm-agent.exe shows this text in a message box instead of a console that
     // flashes and closes. The box itself is UI and not tested; its wording must carry the four facts an
     // operator needs: what the exe is, how to install it, how to run it in the foreground, where logs go.
@@ -2327,6 +2358,7 @@ namespace
             { "agent_config_retired_update_section_loads", RetiredUpdateSectionLoads },
             { "agent_update_version_judged_with_and_without_downgrade", UpdateVersionJudgedWithAndWithoutDowngrade },
             { "agent_sensor_group_flag_maps_names", SensorGroupFlagMapsNames },
+            { "agent_sensor_group_directive_is_saved_where_the_run_was_loaded_from", SensorGroupDirectiveIsSavedWhereTheRunWasLoadedFrom },
             { "agent_launch_hint_message_guides_the_operator", LaunchHintMessageGuidesTheOperator },
             { "agent_retired_port_names_only_the_old_two", RetiredPortNamesOnlyTheOldTwo },
             { "agent_retired_port_verdict_follows_the_probes", RetiredPortVerdictFollowsTheProbes },

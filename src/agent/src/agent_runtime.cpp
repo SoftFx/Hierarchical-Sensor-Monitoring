@@ -139,6 +139,11 @@ namespace hsm::agent
         service_config_path_ = std::move(path);
     }
 
+    void AgentRuntime::SetConsoleConfigPath(std::wstring path)
+    {
+        console_config_path_ = std::move(path);
+    }
+
     bool AgentRuntime::StopRequested()
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -310,10 +315,56 @@ namespace hsm::agent
                     AgentConfig updated = config_;
                     updated.*member = enable;
 
+                    // Save to the file this run was loaded from, never to the default path on behalf
+                    // of a --config run, and restart only the service (#1773, PlanSensorGroupDirective).
+                    const bool is_service = !service_config_path_.empty();
+                    const SensorGroupDirectivePlan plan =
+                        PlanSensorGroupDirective(is_service ? service_config_path_ : console_config_path_, is_service);
+                    const std::string what = "directive: " + verb + ":" + group;
+
+                    if (plan.persist_path.empty())
+                    {
+                        // No config file to save to. Record the flag so the server's re-sent state
+                        // does not repeat this notice on every push.
+                        config_.*member = enable;
+                        Log(hc::LogLevel::Error, what + " — not saved: this run has no config file; change config.json and restart to apply");
+                        return;
+                    }
+
                     std::string cfg_err;
-                    const auto cfg_path_w = DefaultConfigPath();
-                    const std::string cfg_path = std::filesystem::path(cfg_path_w).string();
-                    if (!WriteAgentConfig(cfg_path, updated, cfg_err))
+                    std::string cfg_path_log;
+                    bool written = false;
+                    try
+                    {
+                        const std::filesystem::path cfg_path(plan.persist_path);
+                        const auto u8 = cfg_path.u8string();
+                        cfg_path_log.assign(u8.begin(), u8.end());
+                        // The narrow conversion throws for a path the active code page cannot represent.
+                        written = WriteAgentConfig(cfg_path.string(), updated, cfg_err);
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        cfg_err = ex.what();
+                    }
+
+                    if (plan.apply == SensorGroupApply::NextStart)
+                    {
+                        // A foreground run: never stop, never touch the installed service. Record the
+                        // flag either way, so the server's re-sent state (every data POST) is quiet
+                        // after this one notice instead of rewriting the file and logging again.
+                        config_.*member = enable;
+                        if (written)
+                            Log(hc::LogLevel::Info,
+                                what + " — saved to " + cfg_path_log +
+                                    "; a console run keeps running, the change applies on its next start");
+                        else
+                            Log(hc::LogLevel::Error,
+                                what + " — could not save it to " + cfg_path_log + ": " + cfg_err +
+                                    "; a console run keeps running without it");
+                        return;
+                    }
+
+                    if (!written)
                     {
                         // Persist failed — do NOT restart and do NOT touch config_: a restart would
                         // reload the unchanged file and the re-sent directive would just fail again.

@@ -120,6 +120,7 @@ if(HSM_AGENT_BUILD_TESTS)
             agent_config_retired_update_section_loads
             agent_update_version_judged_with_and_without_downgrade
             agent_sensor_group_flag_maps_names
+            agent_sensor_group_directive_is_saved_where_the_run_was_loaded_from
             agent_launch_hint_message_guides_the_operator
             agent_retired_port_names_only_the_old_two
             agent_retired_port_verdict_follows_the_probes

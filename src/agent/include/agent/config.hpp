@@ -74,7 +74,8 @@ namespace hsm::agent
     bool LoadAgentConfig(const std::string& path, AgentConfig& out, std::string& error);
 
     /// Serialize `config` back to `path` in config.json format. Called when a sensor-enable/disable
-    /// server directive arrives so the change persists across the service restart that follows.
+    /// server directive arrives so the change persists to the next start (the service restarts right
+    /// away; a console run applies it the next time it starts, #1773).
     bool WriteAgentConfig(const std::string& path, const AgentConfig& config, std::string& error);
 
     /// Map a sensor-group directive name ("computer"/"system"/"disk"/"network"/"module"/"process")
@@ -82,4 +83,26 @@ namespace hsm::agent
     /// shared by the runtime directive handler (#1198) and its unit test, so the name↔field mapping
     /// can never silently drift.
     bool AgentConfig::* SensorGroupFlag(const std::string& group);
+
+    /// How a changed sensor group (#1198) takes effect once it is saved.
+    enum class SensorGroupApply
+    {
+        RestartService, ///< the service: spawn the --restart-service helper and stop
+        NextStart,      ///< a foreground run: keep running; the saved change applies on its next start
+    };
+
+    /// Where a sensor-group directive is saved, and how it then takes effect (#1773).
+    struct SensorGroupDirectivePlan
+    {
+        std::wstring persist_path; ///< the config.json to rewrite; empty when this run has none
+        SensorGroupApply apply = SensorGroupApply::NextStart;
+    };
+
+    /// The choice the runtime directive handler makes. `run_config_path` is the config.json this run
+    /// was loaded from (the `--config` file, or the default path when none was given); `is_service` is
+    /// true only for the SCM-started service. The change is saved to the file the run was loaded from
+    /// and nowhere else, so a console test run with `--config` never rewrites the installed service's
+    /// `%ProgramData%\HSM Agent\config.json`; and only the service restarts itself to apply it, a
+    /// console run neither stops nor bounces the installed service.
+    SensorGroupDirectivePlan PlanSensorGroupDirective(const std::wstring& run_config_path, bool is_service);
 } // namespace hsm::agent

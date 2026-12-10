@@ -719,4 +719,15 @@ namespace hsm::agent
         if (group == "process")  return &AgentConfig::sensors_process;
         return nullptr;
     }
+
+    SensorGroupDirectivePlan PlanSensorGroupDirective(const std::wstring& run_config_path, bool is_service)
+    {
+        // The file this run was loaded from, whatever it is: the default path is written only by a run
+        // that was loaded from it. Only the service restarts; a foreground run must not bounce the
+        // installed service nor stop with nothing to start it again.
+        SensorGroupDirectivePlan plan;
+        plan.persist_path = run_config_path;
+        plan.apply = is_service ? SensorGroupApply::RestartService : SensorGroupApply::NextStart;
+        return plan;
+    }
 } // namespace hsm::agent
