@@ -103,6 +103,62 @@ namespace HSMServer.Core.Tests.Authentication.Sso
             }
         }
 
+        // The JSON provider gives a JSON null as "" (rejected by the bool and TimeSpan
+        // converters) and an empty list or object as a key with no value and no children,
+        // which a plain section[key] read cannot tell from an absent key.
+        [Theory]
+        [InlineData("AutoCreateUsers", "null")]
+        [InlineData("AutoCreateUsers", "[]")]
+        [InlineData("AutoCreateUsers", "{}")]
+        [InlineData("SessionLifetime", "null")]
+        [InlineData("SessionLifetime", "[]")]
+        [InlineData("SessionLifetime", "{}")]
+        public void NullOrEmptyListOrObject_KeepsSsoOff_AndStaysAsWritten(string key, string raw)
+        {
+            File.WriteAllText(SettingsFile, $$"""
+                { "Oidc": { "Enabled": true, "Authority": "https://sso.example.test/", "ClientId": "hsm", "{{key}}": {{raw}} } }
+                """);
+
+            for (var start = 1; start <= 2; start++)
+            {
+                var server = Start();
+
+                Assert.False(server.Oidc.IsActive, $"start {start}: SSO must stay off");
+                Assert.Contains(server.OidcErrors, error => error.Contains($"Oidc.{key}"));
+
+                var oidc = ReadFile()["Oidc"].AsObject();
+                Assert.True(oidc.ContainsKey(key));
+                Assert.Equal(raw, oidc[key]?.ToJsonString() ?? "null");
+            }
+        }
+
+        // The provider merges repeated sections ("Oidc" and "oidc", or "Oidc" twice) key by
+        // key and refuses the same key in two of them; the rejected value may sit in any one.
+        [Theory]
+        [InlineData("Oidc", "oidc", true)]
+        [InlineData("Oidc", "oidc", false)]
+        [InlineData("Oidc", "Oidc", true)]
+        [InlineData("Oidc", "Oidc", false)]
+        public void RejectedValue_InARepeatedSection_StaysAsWritten(string first, string second, bool rejectedInFirst)
+        {
+            var rejected = "\"AutoCreateUsers\": \"no\"";
+            var other = "\"DisplayName\": \"Authentik\"";
+
+            File.WriteAllText(SettingsFile, $$"""
+                { "{{first}}": { "Enabled": true, "Authority": "https://sso.example.test/", "ClientId": "hsm", {{(rejectedInFirst ? rejected : other)}} },
+                  "{{second}}": { {{(rejectedInFirst ? other : rejected)}} } }
+                """);
+
+            for (var start = 1; start <= 2; start++)
+            {
+                var server = Start();
+
+                Assert.False(server.Oidc.IsActive, $"start {start}: SSO must stay off");
+                Assert.Equal("Authentik", server.Oidc.DisplayName);
+                Assert.Equal("no", (string)ReadFile()["Oidc"]["AutoCreateUsers"]);
+            }
+        }
+
         [Fact]
         public void RejectedValue_KeyIsMatchedCaseInsensitively_AndCommentsAreAccepted()
         {

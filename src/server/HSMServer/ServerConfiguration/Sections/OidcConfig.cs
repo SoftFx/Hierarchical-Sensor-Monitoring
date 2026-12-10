@@ -96,15 +96,20 @@ namespace HSMServer.ServerConfiguration
             var settable = typeof(OidcConfig).GetProperties(BindingFlags.Public | BindingFlags.Instance)
                                              .Where(p => p.SetMethod?.IsPublic == true && p.GetCustomAttribute<JsonIgnoreAttribute>() is null);
 
+            // Keys present in the section, including an empty list or object: the JSON provider
+            // gives those a null value and no children, which section[key] cannot tell from an
+            // absent key (#1873). A JSON null arrives as "" and goes to the converter below.
+            var present = section.GetChildren().Select(child => child.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
             foreach (var property in settable)
             {
                 var value = section[property.Name];
 
                 if (value is null)
                 {
-                    // An array or object where a scalar belongs ("Scopes": ["openid", ...]):
-                    // reported instead of silently replaced by the default on the resave.
-                    if (section.GetSection(property.Name).GetChildren().Any())
+                    // An array or object where a scalar belongs ("Scopes": ["openid", ...], "[]",
+                    // "{}"): reported instead of silently replaced by the default.
+                    if (present.Contains(property.Name))
                     {
                         config._bindErrors.Add($"{SectionName}.{property.Name} must be a single value, not a list or an object " +
                                                $"(e.g. {property.GetValue(config) ?? "text"}); SSO stays off until it is fixed.");

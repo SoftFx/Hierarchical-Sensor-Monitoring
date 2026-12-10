@@ -312,12 +312,18 @@ namespace HSMServer.ServerConfiguration
             if (rejected.Count == 0)
                 return true;
 
-            JsonObject file = null;
+            var written = new Dictionary<(string Section, string Key), (string Name, JsonNode Value)>();
 
             try
             {
                 if (File.Exists(_settingsPath))
-                    file = JsonNode.Parse(File.ReadAllText(_settingsPath), documentOptions: _settingsReadOptions) as JsonObject;
+                {
+                    using var file = JsonDocument.Parse(File.ReadAllText(_settingsPath), _settingsReadOptions);
+
+                    foreach (var (sectionName, key) in rejected)
+                        if (TryFindWrittenValue(file.RootElement, sectionName, key, out var name, out var value))
+                            written[(sectionName, key)] = (name, JsonNode.Parse(value.GetRawText(), documentOptions: _settingsReadOptions));
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException)
             {
@@ -333,32 +339,38 @@ namespace HSMServer.ServerConfiguration
 
                 section.Remove(key);
 
-                if (TryGetNodeIgnoreCase(file, sectionName, out _, out var fileSection)
-                    && TryGetNodeIgnoreCase(fileSection as JsonObject, key, out var writtenName, out var written))
-                    section[writtenName] = written?.DeepClone();
+                if (written.TryGetValue((sectionName, key), out var raw))
+                    section[raw.Name] = raw.Value;
             }
 
             return true;
         }
 
-        // Case-insensitive like the configuration provider; the last case variant wins, as in
-        // TryGetPropertyIgnoreCase.
-        private static bool TryGetNodeIgnoreCase(JsonObject node, string name, out string foundName, out JsonNode value)
+        // The value the configuration provider bound: section and key match case-insensitively,
+        // every matching section counts ("Oidc" and a later "oidc" are merged key by key), and
+        // the last occurrence wins. JsonDocument keeps the duplicates a JsonObject would reject.
+        private static bool TryFindWrittenValue(JsonElement root, string sectionName, string key, out string name, out JsonElement value)
         {
-            foundName = null;
-            value = null;
+            name = null;
+            value = default;
 
-            if (node is null)
+            if (root.ValueKind != JsonValueKind.Object)
                 return false;
 
-            foreach (var property in node)
-                if (string.Equals(property.Key, name, StringComparison.OrdinalIgnoreCase))
-                {
-                    foundName = property.Key;
-                    value = property.Value;
-                }
+            foreach (var section in root.EnumerateObject())
+            {
+                if (section.Value.ValueKind != JsonValueKind.Object || !string.Equals(section.Name, sectionName, StringComparison.OrdinalIgnoreCase))
+                    continue;
 
-            return foundName is not null;
+                foreach (var property in section.Value.EnumerateObject())
+                    if (string.Equals(property.Name, key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        name = property.Name;
+                        value = property.Value;
+                    }
+            }
+
+            return name is not null;
         }
 
 
