@@ -1,9 +1,14 @@
 # HSM DataCollector 5.0.2-preview
 
-Prerelease for testing. New since 5.0.1-preview: a build error for apps on .NET 6 and 7; no API, wire or default-sensor changes.
+Prerelease for testing. New since 5.0.1-preview: a build error for apps on .NET 6 and 7, and bug fixes; no API or wire changes.
 
 ## Supported frameworks
 * .NET 8 and later, and .NET Framework 4.7.2 and later. **Apps on .NET 6 and 7 stay on 4.x or earlier.** Such an app no longer builds against 5.x: it fails with error `HSMDC0001`, which says so. Before, NuGet gave it the .NET Framework build with warning NU1701 only; the app built and ran, and every command and value failed to send (`FileLoadException` for `System.Text.Json` 8.0.0.5), so nothing reached the server (#2019). A multi-targeting project fails only for its .NET 6/7 frameworks. A .NET Standard 2.0 library still builds (with NU1701, as before): the app that hosts it decides which build of the collector runs.
+
+## Fixed
+* An error the collector reports while it takes no values (before `Start()`, or between a `Stop()` and the next `Start()`), such as a configuration call it refuses, now reaches the `Collector errors` sensor when the collector next reaches Running, once, with its repeat count. Before, it reached the log only, and a host without a logger never saw it. At most as many different errors as the deduplicator keeps are held; any beyond that are counted in the delivered message (#1772).
+* `Process time in GC` gets values on the .NET 8 build: the collector's listener now asks the runtime for a counter interval (the sensor's bar tick period, at least 1 second), without which the runtime publishes no counters to it. The listener is also released when the sensor is disposed without a `Stop()` (#2020).
+* On a saturated CPU, ordinary file values queued behind a file value large enough to go to the large-file uploader no longer wait seconds for the uploader's thread to start: the thread is made at normal priority and lowers itself to below normal as it starts, as the native collector's does (#2023).
 
 # HSM DataCollector 5.0.1-preview
 
