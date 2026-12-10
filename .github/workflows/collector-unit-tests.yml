@@ -6,6 +6,7 @@ on:
     paths:
       - 'src/collector/**'
       - 'src/api/**'
+      - 'scripts/test-collector-package-consumers.ps1'
       - '.github/workflows/collector-unit-tests.yml'
   pull_request:
     # ready_for_review is required so tests run when a draft is marked ready
@@ -30,6 +31,7 @@ env:
     src/Directory.Build.*
     global.json
     .gitattributes
+    scripts/test-collector-package-consumers.ps1
     .github/workflows/collector-unit-tests.yml
 
 jobs:
