@@ -1,3 +1,10 @@
+# HSM DataCollector 5.0.2-preview
+
+Prerelease for testing. New since 5.0.1-preview: bug fixes only; no API or wire changes.
+
+## Fixed
+* On a saturated CPU, ordinary file values queued behind a file value large enough to go to the large-file uploader no longer wait seconds for the uploader's thread to start: the thread is made at normal priority and lowers itself to below normal as it starts, as the native collector's does (#2023).
+
 # HSM DataCollector 5.0.1-preview
 
 Prerelease for testing. New since 5.0.0: fixes of the stop drain only; no API, wire or default-sensor changes.
