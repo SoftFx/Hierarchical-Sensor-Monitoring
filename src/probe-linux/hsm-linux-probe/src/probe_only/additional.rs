@@ -31,6 +31,7 @@
 //! and is written the same way (`0600`, atomically, no link followed).
 
 use std::collections::BTreeMap;
+use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -161,6 +162,12 @@ pub struct Shipper<F> {
     seed: u64,
     /// Why the handover could not be written, until it is.
     problem: Option<String>,
+    /// Tag -> a fingerprint of the key that last claimed it: a product is found by its key, not
+    /// by its name, which the server may change. A keyed hash with this process's random keys,
+    /// never written anywhere: it cannot be checked against a guessed key, and after a restart
+    /// the entries are known by name only.
+    owners: BTreeMap<String, u64>,
+    salt: std::collections::hash_map::RandomState,
 }
 
 impl<F: ConfigurationFetch> Shipper<F> {
@@ -185,6 +192,8 @@ impl<F: ConfigurationFetch> Shipper<F> {
             next: None,
             seed: seed | 1,
             problem: None,
+            owners: BTreeMap::new(),
+            salt: std::collections::hash_map::RandomState::new(),
         }
     }
 
@@ -218,13 +227,39 @@ impl<F: ConfigurationFetch> Shipper<F> {
         // The products whose key the server refuses: they go at once.
         let mut dropped: Vec<String> = Vec::new();
         let mut fetched = BTreeMap::new();
+        // The tags claimed this round, by the fingerprint of the key that claimed them.
+        let mut owners: BTreeMap<String, u64> = BTreeMap::new();
+        // A product whose entry was not found (renamed while the probe was down: an entry from
+        // before a restart is known by name only) and whose answer did not name its tag: an
+        // entry no one claims may be its, so none whose owner is unknown goes this round. After
+        // no answer it stays as it is; after "nothing to send" it names nothing, as that
+        // product's own entry would (its files go, its read positions stay).
+        let mut unsure = false;
+        let mut idle = false;
         for served in served {
-            // The product's entry so far: by its name (a handover from before a restart is
-            // known only by name).
-            let previous = entries
+            let fingerprint = self.salt.hash_one(served.key.expose());
+            // The product's entry so far: by its key, else by its name.
+            let previous = self
+                .owners
                 .iter()
-                .find(|(_, entry)| entry.product == served.product)
-                .map(|(tag, _)| tag.clone());
+                .find(|(tag, owner)| **owner == fingerprint && entries.contains_key(*tag))
+                .map(|(tag, _)| tag.clone())
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .find(|(_, entry)| entry.product == served.product)
+                        .map(|(tag, _)| tag.clone())
+                });
+            // Renamed on the server: the entry takes the new name.
+            if let Some(entry) = previous.as_ref().and_then(|tag| entries.get_mut(tag)) {
+                if entry.product != served.product {
+                    let tag = previous.as_deref().unwrap_or_default();
+                    let text = std::mem::take(&mut entry.text);
+                    *entry = Entry::new(tag, served.product.clone(), entry.version.clone(), text);
+                }
+            }
+            let claimed_before = claimed.len();
+            let found = previous.is_some();
             let answer = self.fetch.fetch(served.key.expose());
             let outcome = match answer {
                 Ok((200, body)) => match accept(&body) {
@@ -309,11 +344,44 @@ impl<F: ConfigurationFetch> Shipper<F> {
                     Fetched::Failed(redact_all(&error, keys))
                 }
             };
+            if claimed.len() > claimed_before {
+                if let Some(tag) = claimed.last() {
+                    owners.insert(tag.clone(), fingerprint);
+                }
+            } else if !found {
+                match outcome {
+                    Fetched::Refused(_) => {}
+                    Fetched::NothingToSend => idle = true,
+                    _ => unsure = true,
+                }
+            }
             fetched.insert(served.product.clone(), outcome);
         }
         // An entry no product claims: its key is gone from the file, refused, or may not send
-        // logs. It goes only when the check said so of every key.
-        entries.retain(|tag, _| !dropped.contains(tag) && (claimed.contains(tag) || !complete));
+        // logs. It goes only when the check said so of every key, and, while it is not known
+        // whose it is, only when every product without an entry named its tag.
+        let known = &self.owners;
+        let unknown = |tag: &String| {
+            !claimed.contains(tag) && !known.contains_key(tag) && !owners.contains_key(tag)
+        };
+        entries.retain(|tag, _| {
+            !dropped.contains(tag)
+                && (claimed.contains(tag) || !complete || ((unsure || idle) && unknown(tag)))
+        });
+        if complete && idle && !unsure {
+            for (tag, entry) in entries.iter_mut().filter(|(tag, _)| unknown(tag)) {
+                let nothing = hsm_linux_probe_logs::sensors::NOTHING.to_string();
+                *entry = Entry::new(tag, entry.product.clone(), nothing, nothing_to_send());
+            }
+        }
+        // Owners known before stay for the entries no one claimed this round (a check that did
+        // not answer for every key).
+        for (tag, owner) in &self.owners {
+            if entries.contains_key(tag) && !owners.contains_key(tag) {
+                owners.insert(tag.clone(), *owner);
+            }
+        }
+        self.owners = owners;
         self.fetched = fetched;
         if entries != self.entries || self.problem.is_some() {
             match self.write(&entries) {
@@ -417,7 +485,10 @@ impl<F: ConfigurationFetch> Shipper<F> {
                             .filter(|state| state.version.as_deref() == Some(version.as_str()));
                         match helper {
                             Some(state) => (state.line(), !state.complete),
-                            None => (format!("{version} handed over to the helper"), false),
+                            None if entry.is_some() => {
+                                (format!("{version} handed over to the helper"), false)
+                            }
+                            None => (format!("{version} not handed over to the helper"), true),
                         }
                     }
                     Fetched::NothingToSend => ("nothing to send".to_string(), false),
@@ -739,6 +810,124 @@ mod tests {
             "its read positions stay"
         );
         assert_eq!(world.shipper.states(&served, None)[0].1, "nothing to send");
+    }
+
+    /// The bot's finding on part 6c: a product renamed on the server is found by its key, so a
+    /// failed fetch right after the rename keeps what is in effect under the new name.
+    #[test]
+    fn a_renamed_product_whose_fetch_fails_keeps_what_is_in_effect() {
+        let mut world = World::new();
+        world.fetch.answer(A, ok("p0000000a", "va1"));
+        world.fetch.answer(A, Ok((503, b"\"busy\"".to_vec())));
+        world.round(0, &served(&[(A, "Billing")]), true);
+        let renamed = served(&[(A, "Billing Ltd")]);
+        world.round(100, &renamed, true);
+        assert_eq!(world.versions(), [entry("p0000000a", "Billing Ltd", "va1")]);
+        assert_eq!(
+            world.shipper.states(&renamed, None)[0].1,
+            "not fetched: the server answered 503: busy; va1 stays in effect"
+        );
+    }
+
+    /// Renamed, then nothing to send: its files go and its read positions stay, as without the
+    /// rename.
+    #[test]
+    fn a_renamed_product_with_nothing_to_send_keeps_its_read_positions() {
+        let mut world = World::new();
+        world.fetch.answer(A, ok("p0000000a", "va1"));
+        world.fetch.answer(A, Ok((404, Vec::new())));
+        world.round(0, &served(&[(A, "Billing")]), true);
+        world.round(100, &served(&[(A, "Billing Ltd")]), true);
+        let handover = world.handover().unwrap();
+        assert_eq!(handover.products.len(), 1);
+        let product = &handover.products[0];
+        assert_eq!(
+            (product.tag.as_str(), product.product.as_str()),
+            ("p0000000a", "Billing Ltd")
+        );
+        assert!(product.configuration.files.is_empty());
+        assert_eq!(
+            product.configuration.known_sources, None,
+            "its read positions stay"
+        );
+    }
+
+    /// Renamed while the probe was down: after the restart the entry is known by its old name
+    /// only. While the renamed product's answer does not name its tag (no answer, 503, 404), no
+    /// unclaimed entry goes; once it does, the entry is its.
+    #[test]
+    fn a_product_renamed_while_the_probe_was_down_is_not_swept_after_the_restart() {
+        let mut world = World::new();
+        world.fetch.answer(A, ok("p0000000a", "va1"));
+        world.fetch.answer(B, ok("p0000000b", "vb1"));
+        world.round(0, &served(&[(A, "Billing"), (B, "Gateway")]), true);
+        let dir = std::mem::take(&mut world.dir);
+        drop(world);
+        let mut world = World::in_dir(dir);
+        world.fetch.answer(A, Ok((503, Vec::new())));
+        world.fetch.answer(A, Ok((404, Vec::new())));
+        world.fetch.answer(A, ok("p0000000a", "va2"));
+        world.fetch.answer(B, ok("p0000000b", "vb1"));
+        let renamed = served(&[(A, "Billing Ltd"), (B, "Gateway")]);
+        world.round(0, &renamed, true);
+        let kept = [
+            entry("p0000000a", "Billing", "va1"),
+            entry("p0000000b", "Gateway", "vb1"),
+        ];
+        assert_eq!(world.versions(), kept, "a 503 sweeps nothing");
+        world.round(100, &renamed, true);
+        assert_eq!(
+            world.versions(),
+            [
+                entry("p0000000a", "Billing", "none"),
+                entry("p0000000b", "Gateway", "vb1")
+            ],
+            "a 404 sweeps nothing: the entry no one claims names nothing, its read positions stay"
+        );
+        world.round(200, &renamed, true);
+        assert_eq!(
+            world.versions(),
+            [
+                entry("p0000000a", "Billing Ltd", "va2"),
+                entry("p0000000b", "Gateway", "vb1")
+            ]
+        );
+    }
+
+    /// After a restart, "nothing to send" for a product renamed while the probe was down: no
+    /// entry is known to be its, so every entry no one claims names nothing (a product whose key
+    /// went while the probe was down ships nothing more, and no read position goes) until its
+    /// answer names its tag.
+    #[test]
+    fn after_a_restart_nothing_to_send_of_a_renamed_product_stops_the_unclaimed_and_keeps_their_positions(
+    ) {
+        let mut world = World::new();
+        world.fetch.answer(A, ok("p0000000a", "va1"));
+        world.fetch.answer(B, ok("p0000000b", "vb1"));
+        world.round(0, &served(&[(A, "Billing"), (B, "Gateway")]), true);
+        let dir = std::mem::take(&mut world.dir);
+        drop(world);
+        let mut world = World::in_dir(dir);
+        world.fetch.answer(A, Ok((404, Vec::new())));
+        world.fetch.answer(A, ok("p0000000a", "va2"));
+        let renamed = served(&[(A, "Billing Ltd")]);
+        world.round(0, &renamed, true);
+        assert_eq!(
+            world.versions(),
+            [
+                entry("p0000000a", "Billing", "none"),
+                entry("p0000000b", "Gateway", "none")
+            ]
+        );
+        let handover = world.handover().unwrap();
+        assert!(handover
+            .products
+            .iter()
+            .all(|p| p.configuration.files.is_empty()
+                && p.configuration.secrets.0.is_empty()
+                && p.configuration.known_sources.is_none()));
+        world.round(100, &renamed, true);
+        assert_eq!(world.versions(), [entry("p0000000a", "Billing Ltd", "va2")]);
     }
 
     #[test]

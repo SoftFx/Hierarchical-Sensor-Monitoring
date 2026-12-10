@@ -511,6 +511,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                             None => {
                                 current = candidate;
                                 in_effect = with;
+                                // The read positions the apply it follows removed are journalled.
+                                self.notes.extend(last.checkpoint_notes());
                                 last = attempt;
                             }
                             Some(why) => self.hold(product, &why, mono),
