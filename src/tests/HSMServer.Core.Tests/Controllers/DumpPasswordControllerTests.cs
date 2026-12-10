@@ -206,6 +206,7 @@ namespace HSMServer.Core.Tests.Controllers
         [InlineData(DumpPasswordSetOutcome.TooShort, 400, "at least 16 characters")]
         [InlineData(DumpPasswordSetOutcome.NotPrintableAscii, 400, "printable ASCII")]
         [InlineData(DumpPasswordSetOutcome.TooLong, 400, "at most 99 characters")]
+        [InlineData(DumpPasswordSetOutcome.Blank, 400, "not a space")]
         [InlineData(DumpPasswordSetOutcome.ProductUnknown, 404, null)]
         [InlineData(DumpPasswordSetOutcome.NotRootProduct, 404, null)]
         [InlineData(DumpPasswordSetOutcome.StoredRowUnreadable, 400, "cannot be read")]

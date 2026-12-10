@@ -311,6 +311,9 @@ namespace HSMServer.Core.Tests.LargeFiles.DumpPasswords
         [InlineData("short", true, DumpPasswordSetOutcome.TooShort)]
         [InlineData("password-with-я-letter", true, DumpPasswordSetOutcome.NotPrintableAscii)]
         [InlineData("abcdefghijklmnopqrstuvwx", true, DumpPasswordSetOutcome.Set)]
+        [InlineData("                    ", false, DumpPasswordSetOutcome.Blank)]
+        [InlineData("                        ", true, DumpPasswordSetOutcome.Blank)]
+        [InlineData("        x           ", false, DumpPasswordSetOutcome.Set)]
         public void SetPassword_Validates_Typed_Passwords(string password, bool generated, DumpPasswordSetOutcome expected)
         {
             var service = _context.CreateService();

@@ -40,6 +40,9 @@ namespace HSMServer.Core.LargeFiles.DumpPasswords
         /// so nothing is stored until an administrator has looked at the configuration database.
         /// </summary>
         StoredRowUnreadable,
+
+        /// <summary>A typed password made of spaces only (#2111).</summary>
+        Blank,
     }
 
 

@@ -53,7 +53,7 @@ An unknown product, and a product the caller cannot see (`User.IsProductAvailabl
 ## Generation and typed rules
 
 - **Generated:** 24 characters from `A–Z a–z 0–9` (62 symbols), drawn with `RandomNumberGenerator` — about 143 bits. Letters and digits only: nothing an archiver encodes differently, nothing hard to type.
-- **Typed:** at least 16 characters, at most 99, printable ASCII only (`0x20`–`0x7E`, the space included). 99 is the longest password 7-Zip opens a WinZip AES zip with: from 100 characters on it answers "Wrong password" (#2135). The limit applies when a new password is set; nothing checks stored versions against it, so a longer password saved before (the limit was 256) still opens its archives, is still shown and is still used to re-encrypt.
+- **Typed:** at least 16 characters, at most 99, printable ASCII only (`0x20`–`0x7E`, the space included), and not spaces only (`Blank`, "The password is blank: …", #2111). 99 is the longest password 7-Zip opens a WinZip AES zip with: from 100 characters on it answers "Wrong password" (#2135). The limit applies when a new password is set; nothing checks stored versions against it, so a longer password saved before (the limit was 256) still opens its archives, is still shown and is still used to re-encrypt.
 - `Set` treats a value as generated only when the page says so and the value looks generated (24 characters of the alphabet); anything else is checked as typed, so the flag cannot skip the rules.
 
 ## Versions and their retention
