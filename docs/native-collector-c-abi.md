@@ -616,20 +616,22 @@ server side (#2118) comes in a release later than HSMServer 3.46.0; an older ser
   Every refusal is logged through the error channel ("The log folder was not reported: ...", the logger and
   `.module/Collector errors`) and keeps the folder reported before. The folder itself is sent as given.
 - **When it is sent.** The last folder accepted is kept. Every Start sends it, after the Start's registration
-  batch; a call while the collector is starting or running is sent on the worker's next send cycle (before
-  that cycle's values, like a runtime registration); a call while it is stopped (or stopping) is sent by the
-  next Start. The stop drain sends one still due, within the stop budget; one it cannot deliver goes with the
-  next Start.
+  batch; a call while the collector is starting or running is sent at once; a call while it is stopped (or
+  stopping) is sent by the next Start. It goes on a thread of its own, started by the first report, so the
+  registrations and the values never wait for the answer to it; registrations that wait go first, for 15 s at
+  most, and on the session transport it waits for a session. A stop cuts an attempt in flight and does not wait
+  for a retry; its drain sends a report that has had no attempt yet, after the values and within the stop budget.
 - **Wire.** A `LogFolderRequest` (`"Type":1`, `Command.LogFolder`) in `POST /api/sensors/commands`, or the
   session's `commands` frame: `{"Type":1,"ComputerName":"host-a","Module":"Api","Folder":"/var/log/api",
   "Key":null,"Path":"host-a/Api"}`, `ComputerName` null when the collector has none and `Path` the module's
   node (computer and module joined as sensor paths join them). Strings escape as the rest of the wire
   (System.Text.Json's default encoder). **Always in a request of its own**: a server that predates the
-  command refuses the whole body, and the refusal is final, so registrations in the same body would be lost.
-- **Failures.** No session, no answer or a 5xx other than 500: posted again on the next send cycle; only the
-  latest folder waits (no queue). A 4xx or a 500: final, logged as an error naming the status and saying a
-  server that predates log folder reports does not take them (HSMServer answers 400 to a command it does not
-  know from 3.43.0 on and 500 before it, so a 500 retried would come back every cycle for good). A 200 whose per-path errors name the node: logged as an error, not
+  command refuses the whole body, and registrations in the same body would be lost.
+- **Failures.** A 4xx: final, logged as an error naming the status and saying a server that predates log folder
+  reports does not take them (HSMServer answers 400 to a command it does not know from 3.43.0 on). No answer or
+  a 5xx: posted again after 15 s, then twice as long each time, up to 30 min, for as long as the collector runs,
+  and logged as an error once per status, not per attempt (HSMServer before 3.43.0 answers 500 for good). Only
+  the latest folder waits (no queue): a newer report replaces it and goes at once. A 200 whose per-path errors name the node: logged as an error, not
   posted again. In each final case the next Start (or report) sends it again.
 - **Recording.** Each report is recorded in the canonical text of the conformance corpus
   (`{"Command":"LogFolder","Path":..,"ComputerName":..|null,"Module":..,"Folder":..}`) when it is due to be

@@ -19,6 +19,9 @@
 #   session_server_accept_upgrades                           upgrades are accepted again (the default)
 #   session_server_ack|op|status                             requests of op (list, commands) are acknowledged
 #                                                            with this status (default 200; 0 is no status)
+#   session_server_ack_containing|op|text|status|count       the next count requests of op that contain text are
+#                                                            acknowledged with this status (-1: every one)
+#   log_folder_retry_delays|first_ms|max_ms                  the pauses between the attempts of a log folder report
 #   session_server_stay_silent|count                         the next count requests are recorded and get no ack
 #   session_server_stop_answering_pings                      heartbeats are recorded and not answered
 #   session_server_drop_sessions                             every open session is cut without a close handshake
@@ -189,18 +192,88 @@ registration_refused_with_4xx_is_final|expect_session_requests_containing|comman
 registration_refused_with_4xx_is_final|stop
 registration_refused_with_4xx_is_final|expect_no_http_requests
 
-# A module's log folder report (#2118; verb report_log_folder, log_folder_contract.hsmtest) a server does not take is
-# sent once, and the registrations around it go through. Two answers say so: 400, and 500, which is what a server
-# before 3.43.0 answers to a command it does not know. The later registrations are the clock, as above: two, since
-# a collector may post the due registrations of a cycle before the report that would have come back with them.
+# A module's log folder report (#2118; verb report_log_folder, log_folder_contract.hsmtest) the server does not take
+# costs the collector the report and nothing else. A 4xx is final. After any 5xx (or no answer) the report is sent
+# again apart from everything else, in 15 s, then twice as long each time, up to 30 min; log_folder_retry_delays
+# replaces the two numbers, so no case waits for them. HSMServer before 3.43.0 answers 500 to a command it does not
+# know, for good: registrations and values go on while the report keeps failing, on the one session.
+log_folder_report_answered_500_for_good_holds_nothing_else|create_collector_on_session|50|20|5000
+log_folder_report_answered_500_for_good_holds_nothing_else|log_folder_retry_delays|20|40
+log_folder_report_answered_500_for_good_holds_nothing_else|session_server_ack_containing|commands|"Folder":"/var/log/api"|500|-1
+log_folder_report_answered_500_for_good_holds_nothing_else|report_log_folder|/var/log/api
+log_folder_report_answered_500_for_good_holds_nothing_else|start
+log_folder_report_answered_500_for_good_holds_nothing_else|expect_session_requests_containing_at_least|commands|"Folder":"/var/log/api"|3|15
+log_folder_report_answered_500_for_good_holds_nothing_else|create_int_sensor|contract/session/log-folder-later
+log_folder_report_answered_500_for_good_holds_nothing_else|expect_session_accepted_contains|commands|contract/session/log-folder-later"|15
+log_folder_report_answered_500_for_good_holds_nothing_else|add_int|0|71|Ok|held by nothing
+log_folder_report_answered_500_for_good_holds_nothing_else|expect_session_ints_once|71|1|15
+log_folder_report_answered_500_for_good_holds_nothing_else|expect_session_requests_containing_at_least|commands|"Folder":"/var/log/api"|6|15
+log_folder_report_answered_500_for_good_holds_nothing_else|create_int_sensor|contract/session/log-folder-last
+log_folder_report_answered_500_for_good_holds_nothing_else|expect_session_accepted_contains|commands|contract/session/log-folder-last"|15
+log_folder_report_answered_500_for_good_holds_nothing_else|expect_session_count|1|5
+log_folder_report_answered_500_for_good_holds_nothing_else|stop
+log_folder_report_answered_500_for_good_holds_nothing_else|expect_no_http_requests
+
+# A server that restarts: three 5xx, then the report is taken, once.
+log_folder_report_answered_500_a_few_times_arrives_once|create_collector_on_session|50|20|5000
+log_folder_report_answered_500_a_few_times_arrives_once|log_folder_retry_delays|20|40
+log_folder_report_answered_500_a_few_times_arrives_once|session_server_ack_containing|commands|"Folder":"/var/log/api"|500|3
+log_folder_report_answered_500_a_few_times_arrives_once|report_log_folder|/var/log/api
+log_folder_report_answered_500_a_few_times_arrives_once|start
+log_folder_report_answered_500_a_few_times_arrives_once|expect_session_accepted_contains|commands|"Folder":"/var/log/api"|15
+log_folder_report_answered_500_a_few_times_arrives_once|create_int_sensor|contract/session/log-folder-later
+log_folder_report_answered_500_a_few_times_arrives_once|expect_session_accepted_contains|commands|contract/session/log-folder-later"|15
+log_folder_report_answered_500_a_few_times_arrives_once|create_int_sensor|contract/session/log-folder-last
+log_folder_report_answered_500_a_few_times_arrives_once|expect_session_accepted_contains|commands|contract/session/log-folder-last"|15
+log_folder_report_answered_500_a_few_times_arrives_once|stop
+log_folder_report_answered_500_a_few_times_arrives_once|expect_session_requests_containing|commands|"Folder":"/var/log/api"|4|0
+log_folder_report_answered_500_a_few_times_arrives_once|expect_no_http_requests
+
+# The attempts are as rare as their pause says, not one per send cycle: with a pause of an hour one request, however
+# many cycles pass (the later registrations are the clock, as above). A newer report does not wait that pause out: it
+# takes the place of the one that waits and goes at once.
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|create_collector_on_session|50|20|5000
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|log_folder_retry_delays|3600000|3600000
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|session_server_ack_containing|commands|"Folder":"/var/log/api"|500|-1
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|start
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|report_log_folder|/var/log/api
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|15
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|create_int_sensor|contract/session/log-folder-later
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|expect_session_accepted_contains|commands|contract/session/log-folder-later"|15
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|create_int_sensor|contract/session/log-folder-last
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|expect_session_accepted_contains|commands|contract/session/log-folder-last"|15
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|0
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|report_log_folder|/var/log/new
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|expect_session_accepted_contains|commands|"Folder":"/var/log/new"|15
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|stop
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|0
+log_folder_report_waits_its_pause_and_a_newer_one_replaces_it|expect_no_http_requests
+
+# A stop does not wait for the pause, nor send the report that waits for it; the next Start sends it again.
+log_folder_report_that_waits_is_sent_by_the_next_start|create_collector_on_session|50|20|5000
+log_folder_report_that_waits_is_sent_by_the_next_start|log_folder_retry_delays|3600000|3600000
+log_folder_report_that_waits_is_sent_by_the_next_start|session_server_ack_containing|commands|"Folder":"/var/log/api"|500|1
+log_folder_report_that_waits_is_sent_by_the_next_start|report_log_folder|/var/log/api
+log_folder_report_that_waits_is_sent_by_the_next_start|create_int_sensor|contract/session/log-folder-first
+log_folder_report_that_waits_is_sent_by_the_next_start|start
+log_folder_report_that_waits_is_sent_by_the_next_start|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|15
+log_folder_report_that_waits_is_sent_by_the_next_start|create_int_sensor|contract/session/log-folder-later
+log_folder_report_that_waits_is_sent_by_the_next_start|expect_session_accepted_contains|commands|contract/session/log-folder-later"|15
+log_folder_report_that_waits_is_sent_by_the_next_start|stop
+log_folder_report_that_waits_is_sent_by_the_next_start|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|0
+log_folder_report_that_waits_is_sent_by_the_next_start|start
+log_folder_report_that_waits_is_sent_by_the_next_start|expect_session_accepted_contains|commands|"Folder":"/var/log/api"|15
+log_folder_report_that_waits_is_sent_by_the_next_start|stop
+log_folder_report_that_waits_is_sent_by_the_next_start|expect_session_requests_containing|commands|"Folder":"/var/log/api"|2|0
+log_folder_report_that_waits_is_sent_by_the_next_start|expect_no_http_requests
+
+# 400, the answer of HSMServer from 3.43.0 on to a command it does not know, is final.
 log_folder_report_refused_with_400_is_final|create_collector_on_session|50|20|5000
-log_folder_report_refused_with_400_is_final|create_int_sensor|contract/session/log-folder-first
+log_folder_report_refused_with_400_is_final|log_folder_retry_delays|20|40
+log_folder_report_refused_with_400_is_final|session_server_ack_containing|commands|"Folder":"/var/log/api"|400|-1
 log_folder_report_refused_with_400_is_final|start
-log_folder_report_refused_with_400_is_final|expect_session_accepted_contains|commands|contract/session/log-folder-first"|15
-log_folder_report_refused_with_400_is_final|session_server_ack|commands|400
 log_folder_report_refused_with_400_is_final|report_log_folder|/var/log/api
 log_folder_report_refused_with_400_is_final|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|15
-log_folder_report_refused_with_400_is_final|session_server_ack|commands|200
 log_folder_report_refused_with_400_is_final|create_int_sensor|contract/session/log-folder-later
 log_folder_report_refused_with_400_is_final|expect_session_accepted_contains|commands|contract/session/log-folder-later"|15
 log_folder_report_refused_with_400_is_final|create_int_sensor|contract/session/log-folder-last
@@ -209,35 +282,6 @@ log_folder_report_refused_with_400_is_final|expect_session_requests_containing|c
 log_folder_report_refused_with_400_is_final|expect_session_count|1|5
 log_folder_report_refused_with_400_is_final|stop
 log_folder_report_refused_with_400_is_final|expect_no_http_requests
-
-log_folder_report_answered_500_is_final|create_collector_on_session|50|20|5000
-log_folder_report_answered_500_is_final|create_int_sensor|contract/session/log-folder-first
-log_folder_report_answered_500_is_final|start
-log_folder_report_answered_500_is_final|expect_session_accepted_contains|commands|contract/session/log-folder-first"|15
-log_folder_report_answered_500_is_final|session_server_ack|commands|500
-log_folder_report_answered_500_is_final|report_log_folder|/var/log/api
-log_folder_report_answered_500_is_final|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|15
-log_folder_report_answered_500_is_final|session_server_ack|commands|200
-log_folder_report_answered_500_is_final|create_int_sensor|contract/session/log-folder-later
-log_folder_report_answered_500_is_final|expect_session_accepted_contains|commands|contract/session/log-folder-later"|15
-log_folder_report_answered_500_is_final|create_int_sensor|contract/session/log-folder-last
-log_folder_report_answered_500_is_final|expect_session_accepted_contains|commands|contract/session/log-folder-last"|15
-log_folder_report_answered_500_is_final|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|0
-log_folder_report_answered_500_is_final|expect_session_count|1|5
-log_folder_report_answered_500_is_final|stop
-log_folder_report_answered_500_is_final|expect_no_http_requests
-
-# Any other 5xx brings the report back until the server takes it (a proxy whose server is away answers so over HTTP).
-log_folder_report_answered_503_is_sent_again|create_collector_on_session|50|20|5000
-log_folder_report_answered_503_is_sent_again|start
-log_folder_report_answered_503_is_sent_again|expect_session_count|1|15
-log_folder_report_answered_503_is_sent_again|session_server_ack|commands|503
-log_folder_report_answered_503_is_sent_again|report_log_folder|/var/log/api
-log_folder_report_answered_503_is_sent_again|expect_session_requests_containing_at_least|commands|"Folder":"/var/log/api"|2|20
-log_folder_report_answered_503_is_sent_again|session_server_ack|commands|200
-log_folder_report_answered_503_is_sent_again|expect_session_accepted_contains|commands|"Folder":"/var/log/api"|15
-log_folder_report_answered_503_is_sent_again|stop
-log_folder_report_answered_503_is_sent_again|expect_no_http_requests
 
 # A value batch answered 4xx goes back to the queue and is sent again, as over HTTP.
 value_batch_refused_with_4xx_is_sent_again|create_collector_on_session|50|20|5000

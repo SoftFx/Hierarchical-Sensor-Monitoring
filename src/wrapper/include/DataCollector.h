@@ -159,7 +159,7 @@ namespace hsm_wrapper
 		// server can read them (since 2.2.0, #2118). True when accepted; false when the folder is empty or
 		// whitespace, the module is empty, or the collector is disposed (each refusal is logged through
 		// ".module/Collector errors"; the folder reported before is kept). The last folder accepted is sent
-		// by every Start, and on the next send cycle when the collector is running. The wrapper has no
+		// by every Start, and at once when the collector is running. The wrapper has no
 		// computer name option, so its reports name no host: the server reads the folder on every host of
 		// the product. Needs an HSM server later than 3.46.0; an older one refuses the report (logged,
 		// nothing else is lost). Callable from any thread; never throws.

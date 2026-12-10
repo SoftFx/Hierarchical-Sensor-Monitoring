@@ -359,6 +359,9 @@ namespace HSMDataCollector.Core
 
         internal Tables.TablePipeline TablePipeline => _dataProcessor.Tables;
 
+        /// <summary>For tests: the delays of the log folder report's retries (#2118).</summary>
+        internal LogFolderReporter LogFolderReporter => _dataProcessor.LogFolderReporter;
+
         /// <summary>For tests (#2013): awaited by a stop with a drain right before the loops of the value queues are stopped.</summary>
         internal Func<Task> BeforeQueueLoopsStopForTests
         {

@@ -296,6 +296,8 @@ polls until the expectation holds; `0` checks once.
 | `session_server_hello\|max_frame_bytes\|heartbeat_seconds` | what the hello of the sessions accepted from now on states (default `4194304` and `30`) |
 | `session_server_refuse_upgrades\|status` / `session_server_accept_upgrades` | every upgrade is refused with this HTTP status / upgrades are accepted again (the default) |
 | `session_server_ack\|op\|status` | requests of `op` (`list`, `commands`) are acknowledged with this status from now on (default 200); a status outside 2xx is a failure ack with an `error` text. `0` is no status and is refused: `session_server_stay_silent` leaves a request without an ack |
+| `session_server_ack_containing\|op\|text\|status\|count` | (#2118) the next `count` requests of `op` whose frame contains `text` are acknowledged with this status, whatever `session_server_ack` says; `-1` is every one, `0` lifts it |
+| `log_folder_retry_delays\|first_ms\|max_ms` | (#2118) the pauses between the attempts of a log folder report the server did not take: the first and the longest (15 s and 30 min by default, twice as long after each failure). Place it before `report_log_folder`. C#: `LogFolderReporter.FirstRetryDelay` / `MaxRetryDelay`; native: `hsm_collector_test_set_log_folder_retry` |
 | `session_server_stay_silent\|count` | the next `count` requests are recorded and get no ack |
 | `session_server_stay_silent_on_list\|text\|count` | (#2013) the next `count` `list` frames that contain `text` are recorded and get no ack; `0` lifts it |
 | `stop_waits_before_value_loops_for_list\|text\|timeout_ms` | (#2013) the next stops, right before they stop the loops that send values (managed: the four queue loops; native: the worker), wait until the server has a `list` request that contains `text`, at most `timeout_ms`; then a `session_server_stay_silent_on_list` still armed is lifted. C#: the seam `DataCollector.BeforeQueueLoopsStopForTests`; native: `large_files::test::BeforeWorkerStop` |
@@ -357,7 +359,8 @@ large files.
 A collector reports where its module writes its logs on this computer (managed `DataCollector.ReportLogFolder`, native
 `hsm_collector_report_log_folder`). The report is a command of its own (`Type` 1, `LogFolderRequest`), sent at every start
 and at once while the collector starts or runs, in a command package (a `POST /commands` body, a session `commands` frame)
-that holds nothing else. Corpus: `collector/log_folder_contract.hsmtest`.
+that holds nothing else. Corpus: `collector/log_folder_contract.hsmtest`; what each answer of the server does is in the
+`log_folder_report_*` cases of `collector/session_transport_contract.hsmtest`.
 
 | Verb | Semantics |
 |---|---|

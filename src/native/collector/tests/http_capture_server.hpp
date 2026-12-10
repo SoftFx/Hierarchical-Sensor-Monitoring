@@ -359,7 +359,8 @@ namespace hsm::test
         }
 
         // The next `count` requests whose body contains `needle` (any path) are answered `status` with
-        // `body` (sent as application/json; empty: none); a negative count answers every such request so.
+        // `body` (sent as application/json; empty: none); a negative count answers every such request so,
+        // and a status of 0 answers none (the request is recorded and held open).
         // Checked before every other rule; a later call replaces the script (#2118 part 4: the log folder
         // command answered apart from the registrations).
         void AnswerBodyContaining(std::string needle, int status, int count, std::string body = {})
@@ -421,6 +422,7 @@ namespace hsm::test
                 bool fail = false;
                 Answer answer = Answer::Ok;
                 std::string scripted;
+                bool script_hangs = false;
                 {
                     std::lock_guard<std::mutex> guard(mutex_);
                     if (script_remaining_ != 0 && !script_needle_.empty() && recorded.body.find(script_needle_) != std::string::npos)
@@ -428,10 +430,16 @@ namespace hsm::test
                         if (script_remaining_ > 0)
                             --script_remaining_;
                         recorded.status = script_status_;
+                        script_hangs = script_status_ == 0;
                         scripted = "HTTP/1.1 " + std::to_string(script_status_) + " Scripted\r\nContent-Type: application/json\r\nContent-Length: " +
                                    std::to_string(script_body_.size()) + "\r\nConnection: close\r\n\r\n" + script_body_;
                         requests_.push_back(std::move(recorded));
                     }
+                }
+                if (!scripted.empty() && script_hangs)
+                {
+                    hung_.push_back(conn); // never answered; closed by the destructor
+                    continue;
                 }
                 if (!scripted.empty())
                 {

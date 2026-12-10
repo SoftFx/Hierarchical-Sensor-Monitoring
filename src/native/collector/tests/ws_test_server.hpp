@@ -657,6 +657,17 @@ namespace hsm::test
                 commands_ack_status_.store(status, std::memory_order_release);
         }
 
+        // The next `count` requests of `op` whose frame contains `text` are acknowledged with `status`
+        // (-1: every one, 0: lifts it), whatever the other scripts say (#2118).
+        void AckContaining(const std::string& op, const std::string& text, int status, int count)
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            ack_text_op_ = "\"op\":\"" + op + "\"";
+            ack_text_ = text;
+            ack_text_status_ = status;
+            ack_text_budget_ = count;
+        }
+
         // The next `count` requests are recorded and get no ack.
         void StaySilentFor(int count) { silent_budget_.store(count, std::memory_order_release); }
 
@@ -2181,6 +2192,15 @@ namespace hsm::test
                     command_acks_.erase(command_acks_.begin());
                 }
             }
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                if (ack_text_budget_ != 0 && payload.find(ack_text_op_) != std::string::npos && payload.find(ack_text_) != std::string::npos)
+                {
+                    status = ack_text_status_;
+                    if (ack_text_budget_ > 0)
+                        --ack_text_budget_;
+                }
+            }
             // Recorded with its status only once the ack is written: a test that sees a request as
             // accepted and then cuts the session must not race the ack it is counting on.
             const bool acked = SendFrame(0x1, /*fin=*/true,
@@ -2204,6 +2224,10 @@ namespace hsm::test
         std::atomic<int> silent_budget_{ 0 };
         std::string silent_list_text_; // guarded by mutex_
         int silent_list_budget_ = 0;   // guarded by mutex_
+        std::string ack_text_op_;      // AckContaining, guarded by mutex_
+        std::string ack_text_;
+        int ack_text_status_ = 0;
+        int ack_text_budget_ = 0;
         std::atomic<bool> answer_pings_{ true };
         std::atomic<int> refused_upgrades_{ 0 };
         std::atomic<int> plain_http_requests_{ 0 };

@@ -125,6 +125,40 @@ namespace HSMDataCollector.Tests.Transport
         /// <summary>A <c>commands</c> request whose body carries <paramref name="path"/> is answered <paramref name="status"/>, every time.</summary>
         public void FaultCommandsCarrying(string path, int status) => _faultingPaths[path] = status;
 
+        /// <summary>
+        /// The next <paramref name="requests"/> requests of <paramref name="op"/> whose frame contains <paramref name="text"/>
+        /// are answered <paramref name="status"/> (-1: every one, 0: lifts it), whatever the other scripts say (#2118).
+        /// </summary>
+        public void AckRequestsContaining(string op, string text, int status, int requests)
+        {
+            lock (_script)
+            {
+                _ackTextOp = op;
+                _ackText = text;
+                _ackTextStatus = status;
+                _ackTextRequests = requests;
+            }
+        }
+
+        private string _ackTextOp;
+        private string _ackText;
+        private int _ackTextStatus;
+        private int _ackTextRequests;
+
+        private int? ScriptedForText(string op, string frame)
+        {
+            lock (_script)
+            {
+                if (_ackTextRequests == 0 || op != _ackTextOp || !frame.Contains(_ackText))
+                    return null;
+
+                if (_ackTextRequests > 0)
+                    _ackTextRequests--;
+
+                return _ackTextStatus;
+            }
+        }
+
         private int? FaultFor(string op, string body)
         {
             if (op != "commands" || _faultingPaths.IsEmpty || string.IsNullOrEmpty(body))
@@ -492,7 +526,7 @@ namespace HSMDataCollector.Tests.Transport
             if (!id.HasValue)
                 return;
 
-            var status = FaultFor(op, body) ?? (_ackStatus.TryGetValue(op ?? string.Empty, out var scripted) ? scripted : 200);
+            var status = ScriptedForText(op, text) ?? FaultFor(op, body) ?? (_ackStatus.TryGetValue(op ?? string.Empty, out var scripted) ? scripted : 200);
             var hold = false;
 
             lock (_script)

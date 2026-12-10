@@ -780,16 +780,19 @@ if(HSM_COLLECTOR_HTTP)
     add_test(NAME native_http_recovery_log_credits_only_retried_registrations
         COMMAND hsm_collector_tests native_http_recovery_log_credits_only_retried_registrations
     )
-    # A module's log folder (#2118 part 4): a request of its own after the registrations; a 4xx and a 500 (what
-    # servers before 3.43.0 answer to a command they do not know) final, any other 5xx retried.
+    # A module's log folder (#2118 part 4): a request of its own after the registrations, on a thread of its
+    # own; a 4xx is final, a 5xx or no answer is retried with growing pauses and holds nothing else.
     add_test(NAME native_http_log_folder_report_goes_alone_after_registrations
         COMMAND hsm_collector_tests native_http_log_folder_report_goes_alone_after_registrations
     )
     add_test(NAME native_http_log_folder_refusal_is_final_and_logged
         COMMAND hsm_collector_tests native_http_log_folder_refusal_is_final_and_logged
     )
-    add_test(NAME native_http_log_folder_500_is_final_and_logged
-        COMMAND hsm_collector_tests native_http_log_folder_500_is_final_and_logged
+    add_test(NAME native_http_unanswered_log_folder_holds_nothing
+        COMMAND hsm_collector_tests native_http_unanswered_log_folder_holds_nothing
+    )
+    add_test(NAME native_http_log_folder_retry_delays_match_net
+        COMMAND hsm_collector_tests native_http_log_folder_retry_delays_match_net
     )
     add_test(NAME native_http_log_folder_is_retried_after_5xx
         COMMAND hsm_collector_tests native_http_log_folder_is_retried_after_5xx

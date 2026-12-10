@@ -1237,6 +1237,18 @@ namespace HSMDataCollector.Tests
                     SessionServer(state).AckWith(step.Arg(0), int.Parse(step.Arg(1)));
                     break;
 
+                case "session_server_ack_containing":
+                    Assert.True(step.Arg(0) == "list" || step.Arg(0) == "commands", $"session_server_ack_containing: unknown op '{step.Arg(0)}'.");
+                    Assert.True(int.Parse(step.Arg(2)) > 0, "session_server_ack_containing: 0 is no status.");
+                    SessionServer(state).AckRequestsContaining(step.Arg(0), step.Arg(1), int.Parse(step.Arg(2)), int.Parse(step.Arg(3)));
+                    break;
+
+                // (#2118) The pauses between the attempts of a log folder report: the first and the longest, in ms.
+                case "log_folder_retry_delays":
+                    state.Collector.LogFolderReporter.FirstRetryDelay = TimeSpan.FromMilliseconds(int.Parse(step.Arg(0)));
+                    state.Collector.LogFolderReporter.MaxRetryDelay = TimeSpan.FromMilliseconds(int.Parse(step.Arg(1)));
+                    break;
+
                 case "session_server_stay_silent":
                     SessionServer(state).StaySilentFor(int.Parse(step.Arg(0)));
                     break;

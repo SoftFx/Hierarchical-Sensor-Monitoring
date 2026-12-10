@@ -59,7 +59,7 @@ The run-time DLLs are whatever vcpkg's app-local deployment puts next to `HSMCpp
 - **The module's log folder (2.2.0, native collector 0.18.0).** `DataCollectorProxy::ReportLogFolder(folder)`
   names the folder the module writes its logs to, so the HSM server can read them (#2118). It returns
   false (and logs the refusal) for an empty folder or module; the last folder accepted is sent by every
-  `Start`, and on the next send cycle while running, as a LogFolder command in a request of its own. The
+  `Start`, and at once while running, as a LogFolder command in a request of its own. The
   wrapper has no computer name option, so the report names no host and the server reads the folder on
   every host of the product. It needs an HSMServer later than 3.46.0; an older one refuses the report:
   logged as an error, nothing else is lost. A new non-virtual member: the ABI only grew.

@@ -19,9 +19,10 @@ namespace HSMDataCollector.Core
         /// log folder reports: later than 3.46.0.
         /// <para>
         /// The folder is sent at every Start and, while the collector starts or runs, at once; the last folder reported
-        /// wins. It goes in a request of its own: a server that does not know the report refuses it (400, or 500 before
-        /// HSMServer 3.43.0), which is logged; it is not sent again until the next Start or report, and nothing else is
-        /// lost.
+        /// wins. It goes in a request of its own, apart from the registrations and the values: a server that does not take
+        /// it costs the report and nothing else. A 4xx (the answer of a server that does not know the report) is final and
+        /// logged. After a 5xx or no answer the report is sent again in 15 s, then twice as long each time, up to 30 min,
+        /// and each status is logged once. Stop does not wait for a retry; the next Start sends the folder again.
         /// </para>
         /// <para>
         /// Which host reads the folder follows <see cref="CollectorOptions.ComputerName"/>: the host whose name equals it

@@ -115,6 +115,7 @@ namespace HSMDataCollector.Core
             _priorityQueue = new PriorityDataQueueProcessor(options, this, logger);
             _fileQueue     = new FileQueueProcessor(options, this, logger);
             _commandQueue  = new CommandQueueProcessor(options, this, logger);
+            _logFolderReporter = new LogFolderReporter(options.DataSender, logger, () => _commandQueue.QueueCount > 0, AddError);
             _messageDeduplicator = new MessageDeduplicator(scheduler,
                                                            (msg) => { _logger.Error(msg);
                                                                       DefaultSensors?.CollectorErrors?.SendCollectorError(msg);
@@ -149,6 +150,8 @@ namespace HSMDataCollector.Core
                 return false;
             }
 
+            _logFolderReporter.Start();
+
             // Never throws: a table pipeline that cannot start says so through its sensors and reports.
             Tables?.Start();
 
@@ -172,6 +175,11 @@ namespace HSMDataCollector.Core
         // === The module's log folder (#2118 part 4) ===
 
         private readonly object _logFolderLock = new object();
+
+        // Delivers the report apart from the command queue, so one the server does not take holds nothing else.
+        private readonly LogFolderReporter _logFolderReporter;
+
+        internal LogFolderReporter LogFolderReporter => _logFolderReporter;
 
         // The last folder accepted; null until one is.
         private string _logFolder;
@@ -206,14 +214,14 @@ namespace HSMDataCollector.Core
                 return false;
             }
 
-            // Under the lock with the enqueue, so two calls are sent in the order they changed the folder.
+            // Under the lock with the hand-over, so two calls reach the reporter in the order they changed the folder.
             lock (_logFolderLock)
             {
                 _logFolder = folder;
                 _logKinds = copies;
 
                 if (CanStartNewSensors)
-                    AddCommand(null, BuildLogFolderRequest(folder, copies));
+                    _logFolderReporter.Send(BuildLogFolderRequest(folder, copies));
             }
 
             return true;
@@ -260,7 +268,7 @@ namespace HSMDataCollector.Core
             lock (_logFolderLock)
             {
                 if (_logFolder != null)
-                    AddCommand(null, BuildLogFolderRequest(_logFolder, _logKinds));
+                    _logFolderReporter.Send(BuildLogFolderRequest(_logFolder, _logKinds));
             }
         }
 
@@ -386,7 +394,8 @@ namespace HSMDataCollector.Core
                         fileLoopOver.TrySetResult(true);
                     }
                 }, failures),
-                TryStopPhase(async () => commandStopped = await _commandQueue.StopAsync(mode).ConfigureAwait(false), failures)).ConfigureAwait(false);
+                TryStopPhase(async () => commandStopped = await _commandQueue.StopAsync(mode).ConfigureAwait(false), failures),
+                TryStopPhase(() => _logFolderReporter.StopAsync(mode.StopWaitTimeout(_options.RequestTimeout)), failures)).ConfigureAwait(false);
 
             // The large files' stop gives the routed values no begin was answered for back to the file queue once the file
             // queue's loop is over (#2013), and once the upload in progress, cut, is over (at most its stop bound, 1 s). The
@@ -463,7 +472,11 @@ namespace HSMDataCollector.Core
                 // The routed values given back are in the file queue (awaited above, before the budget); the close of the
                 // file connection is not waited for.
                 if (fileStopped)
-                    await FlushAndLogAsync(_fileQueue, drainBudget.Token, failures, valuesFailed).ConfigureAwait(false);
+                    valuesFailed = await FlushAndLogAsync(_fileQueue, drainBudget.Token, failures, valuesFailed).ConfigureAwait(false);
+
+                // Last, so a report takes no budget from a registration or a value; not to a server that has just failed one.
+                if (!valuesFailed)
+                    await TryStopPhase(() => _logFolderReporter.FlushAsync(budget), failures).ConfigureAwait(false);
 
                 await TryStopPhase(() => tablesDrain, failures).ConfigureAwait(false);
             }
@@ -510,6 +523,7 @@ namespace HSMDataCollector.Core
                 TryStopPhase(() => _priorityQueue.StopAsync(mode).AsTask(), failures),
                 TryStopPhase(() => _fileQueue.StopAsync(mode).AsTask(), failures),
                 TryStopPhase(() => _commandQueue.StopAsync(mode).AsTask(), failures),
+                TryStopPhase(() => _logFolderReporter.StopAsync(mode.StopWaitTimeout(_options.RequestTimeout)), failures),
                 TryStopPhase(() => Tables != null ? Tables.StopWithoutFlushAsync() : Task.CompletedTask, failures),
             };
             await Task.WhenAll(stopTasks).ConfigureAwait(false);
