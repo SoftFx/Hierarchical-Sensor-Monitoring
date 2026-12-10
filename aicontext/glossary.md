@@ -143,6 +143,7 @@ docs, PR descriptions, review comments, and user-facing documentation.
 | Chat setup guide | The steps of setting up a notification chat — creating the bot in BotFather, creating a Slack or a Mattermost incoming webhook, binding a Telegram group or direct chat — held once in code (`ChatSetupGuide`), each marked as the messenger's (a person does it inside Telegram, Slack or Mattermost) or HSM's (the person acts in HSM's own form). | The web UI's three help modals print it (#1827; the BotFather guide has no modal). The management API's guide (`GET /api/v1/chats/setup-guide`, `get_chat_setup_guide`, #1831) answers the messenger's steps as text and HSM's part as the calls that do it — never as a person's instructions. |
 | Next steps | The `nextSteps` lines an answer of a chat-setup write carries (#1831): what the orchestrator does next, each line naming its tool call. | They ride answers and never tool descriptions: a description is static and travels in every tool listing. On reads the member is absent. The invitation's next steps are the person's — the guide's words of its kind with the invitation in place. |
 | TTL | Time-to-live policy on a sensor. | Expiration and status transitions should be tested. |
+| Silence rule | The public name of a TTL policy in the wiki and README: an alert that fires when a sensor sends nothing for longer than its interval. | Use in user-facing docs; code and API keep "TTL policy". |
 
 ## API And Integration Terms
 
