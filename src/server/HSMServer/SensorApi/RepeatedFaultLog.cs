@@ -50,9 +50,13 @@ namespace HSMServer.SensorApi
 
         // True when the fault is to be logged now. `unlogged` is then the number of requests
         // with the same fault that were not logged since the line before.
-        public bool IsDue(Guid key, Exception fault, out long unlogged)
+        public bool IsDue(Guid key, Exception fault, out long unlogged) => IsDue(key, fault.GetType(), fault.Message, out unlogged);
+
+        // The same for a fault that is not an exception: `kind` and `reason` say what it is (a block refused as invalid
+        // and its error, #2159).
+        public bool IsDue(Guid key, Type kind, string reason, out long unlogged)
         {
-            var id = (key, fault.GetType(), fault.Message);
+            var id = (key, kind, reason);
             var now = elapsedMilliseconds();
 
             lock (_lock)

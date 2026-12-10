@@ -359,6 +359,28 @@ namespace HSMServer.Core.Tests.SensorApi
 
             await table.SendProbeAsync(2);
             Assert.Equal(200, (await table.ReceiveAckAsync()).Status);
+
+            // An operator sees which product and which connection sent it, and why (#2159).
+            var warnings = host.Log.Matching("invalid table block", $"product \"{TestProductsManager.TestProduct.DisplayName}\"", error);
+            Assert.Single(warnings);
+            Assert.Equal(NLog.LogLevel.Warn, warnings[0].Level);
+        }
+
+        // The same invalid block sent again and again is one warning a window, the ones held back counted in the next.
+        [Fact]
+        public async Task InvalidBlocksRepeated_AreOneWarningAWindow()
+        {
+            await using var host = await StartHost();
+            await RegisterAsync("q");
+            using var table = await OpenTableAsync(host);
+
+            for (var i = 1; i <= 3; i++)
+            {
+                await table.SendBlockAsync(i, _producer, i, []);
+                Assert.Equal(400, (await table.ReceiveAckAsync()).Status);
+            }
+
+            Assert.Single(host.Log.Matching("invalid table block"));
         }
 
         // A header that cannot be trusted has no request id to answer: a protocol error.
