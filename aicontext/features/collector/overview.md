@@ -157,7 +157,9 @@ component that invoked it** (#1102 A1/A2, #1103). Isolation layers:
 - `ProcessEventListener` (net8.0 time-in-gc counters) guards `OnEventSourceCreated`/`OnEventWritten`
   and parses counter payloads null-safely (null `EventName`, missing `Name`/`Mean` keys, non-double
   `Mean` are all skipped). The callback body is extracted into the internal `ProcessEventCounters`
-  method for direct adversarial testing.
+  method for direct adversarial testing. It enables `System.Runtime` with `EventCounterIntervalSec`
+  (the sensor's `BarTickPeriod`); a source seen from the base constructor, before the interval is
+  set, is enabled at the end of the listener's constructor (#2020).
 - `LoggerManager` and lifecycle events/`ILifecycleListener` dispatch were already isolated.
 
 Verification is three-layered because a host-process crash cannot be asserted in-process:

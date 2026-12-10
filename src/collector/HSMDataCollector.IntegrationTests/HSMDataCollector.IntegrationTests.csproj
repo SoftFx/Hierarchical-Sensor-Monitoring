@@ -50,6 +50,9 @@
     <Compile Include="..\HSMDataCollector.Tests\ObsoleteInitializeLifecycleTests.cs" Link="Shared\ObsoleteInitializeLifecycleTests.cs" />
     <!-- A failed start and its rollback racing Stop and Dispose: one processor stop. -->
     <Compile Include="..\HSMDataCollector.Tests\FailedStartRollbackTests.cs" Link="Shared\FailedStartRollbackTests.cs" />
+    <!-- Process time in GC (#2020): an EventCounter listener on net8.0, a performance counter on
+         net472, so the same test runs against both builds. -->
+    <Compile Include="..\HSMDataCollector.Tests\ProcessTimeInGcSensorTests.cs" Link="Shared\ProcessTimeInGcSensorTests.cs" />
   </ItemGroup>
 
   <ItemGroup>

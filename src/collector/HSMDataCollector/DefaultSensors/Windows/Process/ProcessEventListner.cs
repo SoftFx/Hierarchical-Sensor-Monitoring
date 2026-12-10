@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.Tracing;
+using System.Globalization;
 
 namespace HSMDataCollector.DefaultSensors.Windows.Process
 {
@@ -10,8 +11,46 @@ namespace HSMDataCollector.DefaultSensors.Windows.Process
         private const string RuntimeSourceName = "System.Runtime";
         private const string CountersEventName = "EventCounters";
         private const string TimeInGcCounterName = "time-in-gc";
+        private const string CounterIntervalArgument = "EventCounterIntervalSec";
+
+        // The default BarSensorOptions.BarTickPeriod: the sampling period of the net472
+        // performance-counter build of the same sensor.
+        internal const double DefaultCounterIntervalSec = 5;
+        internal const double MinCounterIntervalSec = 1;
+
+        // Field initializers run before the base constructor, which already calls
+        // OnEventSourceCreated for every existing source (System.Runtime included).
+        private readonly object _enableLock = new object();
+        private readonly List<EventSource> _pendingSources = new List<EventSource>();
+
+        // Zero until the constructor body runs.
+        private double _counterIntervalSec;
 
         public event Action<double> OnTimeInGC;
+
+
+        internal ProcessEventListener() : this(DefaultCounterIntervalSec) { }
+
+        // The runtime publishes its EventCounters (time-in-gc among them) only to a listener that
+        // asks for a publishing interval (#2020): enabled without one, the source stays silent.
+        internal ProcessEventListener(double counterIntervalSec)
+        {
+            EventSource[] pending;
+
+            lock (_enableLock)
+            {
+                _counterIntervalSec = NormalizeInterval(counterIntervalSec);
+                pending = _pendingSources.ToArray();
+                _pendingSources.Clear();
+            }
+
+            foreach (var source in pending)
+                EnableCounters(source);
+        }
+
+
+        internal static double NormalizeInterval(double counterIntervalSec) =>
+            double.IsNaN(counterIntervalSec) || counterIntervalSec < MinCounterIntervalSec ? MinCounterIntervalSec : counterIntervalSec;
 
         protected override void OnEventSourceCreated(EventSource source)
         {
@@ -19,8 +58,40 @@ namespace HSMDataCollector.DefaultSensors.Windows.Process
             // runtime-owned thread — a throw here must not escape (#1102-A2).
             try
             {
-                if (RuntimeSourceName.Equals(source?.Name, StringComparison.Ordinal))
-                    EnableEvents(source, EventLevel.Critical, EventKeywords.All, null);
+                if (!RuntimeSourceName.Equals(source?.Name, StringComparison.Ordinal))
+                    return;
+
+                lock (_enableLock)
+                {
+                    // Called from the base constructor: the interval is not known yet, the
+                    // constructor enables the source.
+                    if (_counterIntervalSec <= 0)
+                    {
+                        _pendingSources.Add(source);
+                        return;
+                    }
+                }
+
+                EnableCounters(source);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError($"{nameof(ProcessEventListener)} failed to enable events for source '{source?.Name}': {ex}");
+            }
+        }
+
+        private void EnableCounters(EventSource source)
+        {
+            try
+            {
+                var arguments = new Dictionary<string, string>
+                {
+                    [CounterIntervalArgument] = _counterIntervalSec.ToString(CultureInfo.InvariantCulture),
+                };
+
+                // Counter payloads are written at LogAlways, which every level admits; Critical
+                // keeps the source's other events out of this listener.
+                EnableEvents(source, EventLevel.Critical, EventKeywords.All, arguments);
             }
             catch (Exception ex)
             {
