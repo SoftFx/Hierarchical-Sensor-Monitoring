@@ -277,14 +277,23 @@ namespace HSMDataCollector.Tests
             {
                 source.HoldPidReads(pidReadEntered, releasePidRead);
 
-                var read = Task.Run(() => counter.NextValue());
+                try
+                {
+                    var read = Task.Run(() => counter.NextValue());
 
-                Assert.True(pidReadEntered.Wait(TimeSpan.FromSeconds(10)), "The read never reached its PID check.");
+                    Assert.True(pidReadEntered.Wait(TimeSpan.FromSeconds(10)), "The read never reached its PID check.");
 
-                counter.Dispose();
-                releasePidRead.Set();
+                    counter.Dispose();
+                    releasePidRead.Set();
 
-                Assert.Equal(42.0, read.Result);
+                    Assert.Equal(42.0, read.Result);
+                }
+                finally
+                {
+                    // However this ends, the read must not stay parked on the gate: disposing the
+                    // event does not wake a waiter.
+                    releasePidRead.Set();
+                }
             }
         }
 

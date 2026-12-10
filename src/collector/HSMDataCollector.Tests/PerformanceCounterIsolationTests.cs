@@ -100,17 +100,26 @@ namespace HSMDataCollector.Tests
                     // The collect loop is running: its next collect stays inside its PID check.
                     source.HoldPidReads(pidReadEntered, releasePidRead);
 
-                    Assert.True(pidReadEntered.Wait(TimeSpan.FromSeconds(10)), "No collect reached its PID check.");
+                    try
+                    {
+                        Assert.True(pidReadEntered.Wait(TimeSpan.FromSeconds(10)), "No collect reached its PID check.");
 
-                    var stop = sensor.CallStopAsync();
+                        var stop = sensor.CallStopAsync();
 
-                    // Released first; the collect loop is stopped after it.
-                    Assert.Equal(0, source.LiveCounters);
+                        // Released first; the collect loop is stopped after it.
+                        Assert.Equal(0, source.LiveCounters);
 
-                    releasePidRead.Set();
-                    await stop.ConfigureAwait(false);
+                        releasePidRead.Set();
+                        await stop.ConfigureAwait(false);
 
-                    Assert.Empty(reported);
+                        Assert.Empty(reported);
+                    }
+                    finally
+                    {
+                        // However this ends, the collect must not stay parked on the gate: disposing
+                        // the event does not wake a waiter.
+                        releasePidRead.Set();
+                    }
                 }
             }
         }
