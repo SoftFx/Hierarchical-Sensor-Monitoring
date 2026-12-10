@@ -119,6 +119,8 @@ namespace
         auto logger = MakeAgentLogger(&file, &event_log, /*also_stderr=*/true);
 
         AgentRuntime runtime(std::move(config), std::move(logger));
+        // A sensor-group directive is saved to this file and applies on the next start (#1773).
+        runtime.SetConsoleConfigPath(config_path);
         g_console_runtime.store(&runtime);
         SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 

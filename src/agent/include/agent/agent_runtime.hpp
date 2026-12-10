@@ -44,6 +44,12 @@ namespace hsm::agent
         /// foreground run must not rewrite a file it may not own, nor restart a service it is not.
         void SetServiceConfigPath(std::wstring path);
 
+        /// Call before `Run()` for a foreground (`--console`) run: the config.json this run was loaded
+        /// from. A sensor-group directive (#1198) is saved to it and applies on the next start; the run
+        /// neither stops nor restarts the installed service (#1773). Without a path (and without
+        /// `SetServiceConfigPath`) a directive is only reported, never written.
+        void SetConsoleConfigPath(std::wstring path);
+
     private:
         hsm::collector::CollectorOptions BuildOptions() const;
         std::string ResolveComputerName() const;
@@ -57,6 +63,7 @@ namespace hsm::agent
         AgentConfig config_;
         LogFn log_;
         std::wstring service_config_path_;
+        std::wstring console_config_path_;
 
         std::mutex mutex_;
         std::condition_variable cv_;

@@ -414,6 +414,21 @@ sends no update directive: an agent is updated by an administrator (#2026, see "
   spawns the helper (which re-reads the fully-updated config), the rest just record their flag. If the
   helper can't be spawned the agent does **not** stop (so it never strands itself down) and retries on
   the next re-send.
+- **Which file, and who restarts (#1773).** The change is written to the `config.json` *this run was
+  loaded from* — the service's own path (`%ProgramData%\HSM Agent\config.json`, or the `--config` it
+  was registered with), or a console run's `--config <path>` — never to the default path on behalf of a
+  run that was started with another file (a console test run with `--config` used to overwrite the
+  installed service's config: computer name, port, key, certificate switch). The choice is
+  `PlanSensorGroupDirective` (config.cpp, unit-tested). Only the service restarts to apply it. A
+  `--console` run keeps running, never spawns `--restart-service` (that would bounce the installed
+  service), logs once
+  `directive: sensor-enable:process — saved to <path>; a console run keeps running, the change applies on its next start`
+  (or `— could not save it to <path>: <error>; a console run keeps running without it`), and records
+  the flag so the server's re-sent state stays quiet afterwards. A console run without `--config` runs
+  from the default file and so saves to it, still without touching the service.
+- Not done: the product bundle's `config.json` carries no `sensors` block, so a fresh agent whose
+  product has a non-default group still applies it once on its first start (server-side bundle
+  generation; out of scope of #1773).
 - Toggling a product's sensor groups (server `ProductController.UpdateSensorGroups`) is gated by the
   **ProductManager** role on that product, like every other product mutation.
 
@@ -533,11 +548,12 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
 
 ## Verification
 
-- Portable unit tests (`tests/agent_tests.cpp`, name-dispatched, 22 cases — the config parser (a
+- Portable unit tests (`tests/agent_tests.cpp`, name-dispatched, 23 cases — the config parser (a
   config that still carries the retired `update` section included) + topCpu config + the update
   commands' version comparison with and without `--allow-downgrade`
   (`agent_update_version_judged_with_and_without_downgrade`) + the sensor-group directive name↔field
-  map + the interactive-launch message text,
+  map + where a directive is saved and who restarts
+  (`agent_sensor_group_directive_is_saved_where_the_run_was_loaded_from`, #1773) + the interactive-launch message text,
   `agent_launch_hint_message_guides_the_operator` + the retired-port rules, `agent_retired_port_*`:
   which ports are retired, the verdict for every probe outcome including "no probe for a port that is
   not retired", that every notice names the fix (and that a `--console` run's notices promise no
