@@ -53,6 +53,8 @@
     <!-- Process time in GC (#2020): an EventCounter listener on net8.0, a performance counter on
          net472, so the same test runs against both builds. -->
     <Compile Include="..\HSMDataCollector.Tests\ProcessTimeInGcSensorTests.cs" Link="Shared\ProcessTimeInGcSensorTests.cs" />
+    <!-- Errors reported while the collector takes no values, kept until it runs (#1772): lifecycle code. -->
+    <Compile Include="..\HSMDataCollector.Tests\PreStartCollectorErrorsTests.cs" Link="Shared\PreStartCollectorErrorsTests.cs" />
   </ItemGroup>
 
   <ItemGroup>
