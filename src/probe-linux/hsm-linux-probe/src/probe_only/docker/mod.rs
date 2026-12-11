@@ -2,7 +2,8 @@
 //! kills and block-device writes per hour under `<module>/Docker/<project>/<service>/…`, read from
 //! the Docker Engine API over its Unix socket, plus the memory sensors of #1818 (own memory,
 //! pressure, limit hits per hour, swap, in-container OOM kills) from the containers' cgroup v2
-//! files ([`cgroup`]).
+//! files ([`cgroup`]), and one host sensor, `Docker/Containers without log size limit` (#2034,
+//! [`log_limit`]), from the same inspects.
 //!
 //! A probe-only [`Source`] on a thread of its own with two cadences: stats every
 //! `probe.docker.samplePeriodSec`, 60 s by default (CPU and memory samples into 5-minute bars,
@@ -28,6 +29,7 @@ pub mod contract;
 pub mod engine;
 pub mod http;
 pub mod identity;
+pub mod log_limit;
 pub mod sensors;
 pub mod state;
 pub mod stats;
@@ -38,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hsm_collector::{Collector, SensorStatus};
+use hsm_collector::{Collector, IntSensor, SensorStatus};
 
 use crate::config::DockerConfig;
 use crate::logging::{Level, Logger};
@@ -47,6 +49,7 @@ use crate::probe_only::Source;
 use cgroup::{CgroupFs, CgroupMemory, OomKillTracker, PressureCounter, PressureTracker};
 use engine::{ApiVersion, EngineApi, EngineError};
 use identity::{Membership, Naming, ServiceKey};
+use log_limit::{LogLimit, LogLimitWatch, Seen};
 use sensors::{CgroupSensors, ServiceSensors};
 use state::{LoadOutcome, ServiceRecord, State};
 use stats::{CpuCounters, CpuTracker};
@@ -158,6 +161,10 @@ pub struct DockerSource<'c, E: EngineApi> {
     pressure: PressureTracker,
     /// The last `memory.events` `oom_kill` count of every sampled container (in memory only).
     oom_kills: OomKillTracker,
+    /// `Docker/Containers without log size limit` (#2034), registered once the daemon answers.
+    log_limit_sensor: Option<IntSensor<'c>>,
+    /// What that sensor last posted, and each container's last known log limit.
+    log_limit: LogLimitWatch,
 }
 
 impl<'c, E: EngineApi> DockerSource<'c, E> {
@@ -258,6 +265,8 @@ impl<'c, E: EngineApi> DockerSource<'c, E> {
             cgroups: CgroupFs::default(),
             pressure: PressureTracker::default(),
             oom_kills: OomKillTracker::default(),
+            log_limit_sensor: None,
+            log_limit: LogLimitWatch::default(),
         }
     }
 
@@ -350,6 +359,7 @@ impl<'c, E: EngineApi> DockerSource<'c, E> {
         let Some((services, roster)) = self.observe(logger, &|| false)? else {
             return Ok(0);
         };
+        self.ensure_log_limit_sensor(logger);
         // (has a healthcheck, has run)
         let present: BTreeMap<ServiceKey, (bool, bool)> = services
             .iter()
@@ -680,12 +690,25 @@ impl<'c, E: EngineApi> DockerSource<'c, E> {
                         self.started_at
                             .insert(container.id.clone(), inspect.state.started_at.clone());
                     }
+                    let log_limit = log_limit::classify(inspect.host_config.log_config.as_ref());
+                    if log_limit == LogLimit::NotReported
+                        && self.log_once.raise(&format!("logconfig:{}", container.id))
+                    {
+                        logger.info(format!(
+                            "docker: container '{}' ({}): the inspect names no log driver \
+                             (HostConfig.LogConfig.Type); its log size limit is unknown, so the \
+                             log size limit sensor keeps what it knew or names it as not reported",
+                            container.name(),
+                            short_id(&container.id)
+                        ));
+                    }
                     Some(InspectFacts {
                         restart_count: inspect.restart_count,
                         oom_killed: inspect.state.oom_killed,
                         health: inspect.state.health.map(|health| health.status),
                         exit_code: inspect.state.exit_code,
                         restart_policy: inspect.host_config.restart_policy.name,
+                        log_limit,
                     })
                 }
                 // A timeout here may be this one container wedged: skip it, keep the others.
@@ -711,6 +734,7 @@ impl<'c, E: EngineApi> DockerSource<'c, E> {
             }
             services.entry(key).or_default().push(ContainerObservation {
                 id: container.id.clone(),
+                name: container.name().to_string(),
                 state: container.state.clone(),
                 inspect,
             });
@@ -846,6 +870,8 @@ impl<'c, E: EngineApi> DockerSource<'c, E> {
             }
         }
 
+        self.post_log_limit(logger, &services);
+
         for (key, record) in self.tracker.state.services.iter_mut() {
             let ids = roster.get(key).map_or(&[][..], Vec::as_slice);
             for accumulator in [record.written.as_mut(), record.limit_hits.as_mut()]
@@ -873,6 +899,53 @@ impl<'c, E: EngineApi> DockerSource<'c, E> {
         self.oom_kills.retain(sampled);
         self.persist_if_dirty(logger);
         Ok(())
+    }
+
+    /// Register `Docker/Containers without log size limit` unless it is (a failure is logged and
+    /// retried at the next poll).
+    fn ensure_log_limit_sensor(&mut self, logger: &Logger) {
+        if self.log_limit_sensor.is_some() {
+            return;
+        }
+        let problems = sensors::ensure_log_limit(
+            &mut self.log_limit_sensor,
+            self.collector,
+            &log_limit::path(),
+        );
+        report_problems(logger, &mut self.log_once, &problems);
+    }
+
+    /// Post the containers of the monitored services whose log has no size limit, when that set
+    /// changed (#2034). A failed post is logged and posted again at the next poll.
+    fn post_log_limit(
+        &mut self,
+        logger: &Logger,
+        services: &BTreeMap<ServiceKey, Vec<ContainerObservation>>,
+    ) {
+        self.ensure_log_limit_sensor(logger);
+        let Some(sensor) = &self.log_limit_sensor else {
+            return;
+        };
+        let Some(reading) = self.log_limit.observe(&log_limit_seen(services)) else {
+            return;
+        };
+        let comment = reading.comment();
+        match sensor.add_with(reading.value(), SensorStatus::Ok, comment.as_deref()) {
+            Ok(()) => {
+                if self.log_once.clear("post:log-limit") {
+                    logger.log(Level::Debug, "docker: log size limit posted again");
+                }
+                self.log_limit.posted(reading);
+            }
+            Err(error) => {
+                if self.log_once.raise("post:log-limit") {
+                    logger.error(format!(
+                        "docker: {}: value not posted: {error}; retried at the next poll",
+                        log_limit::path()
+                    ));
+                }
+            }
+        }
     }
 
     /// The stats tick: one one-shot stats call per sampled container, CPU and memory into bars;
@@ -1429,6 +1502,29 @@ impl Hourly {
     }
 }
 
+/// The monitored containers as the log size limit sensor sees them: every container of the
+/// services the poll reports (excluded services, unlabelled containers under `composeOnly`, one-offs
+/// and completed jobs are not in `services`), named `<container> (<project>/<service>)`.
+fn log_limit_seen(services: &BTreeMap<ServiceKey, Vec<ContainerObservation>>) -> Vec<Seen> {
+    services
+        .iter()
+        .flat_map(|(key, containers)| {
+            containers.iter().map(move |container| Seen {
+                id: container.id.clone(),
+                label: format!(
+                    "{} ({key})",
+                    if container.name.is_empty() {
+                        short_id(&container.id)
+                    } else {
+                        &container.name
+                    }
+                ),
+                limit: container.inspect.as_ref().map(|facts| facts.log_limit),
+            })
+        })
+        .collect()
+}
+
 /// The priming stats read of one container failed (#1507): name the service, the container and
 /// the error, so a Start batch short of a few sensors can be explained from the journal.
 fn first_stats_failed(key: &ServiceKey, id: &str, error: &EngineError, skips_rest: bool) -> String {
@@ -1795,10 +1891,11 @@ pub(crate) mod tests {
         // services with a readable memory.pressure (not panelhost: no cgroup directory; not mdb: no
         // PSI), Memory limit hits per hour for the 10 with memory.events (all have a limit), Swap
         // used for hsm/app only (the one that swaps). The twelfth container, lumina-ci/ci-image,
-        // is a completed one-shot job and not monitored at all.
+        // is a completed one-shot job and not monitored at all. Plus the one host sensor
+        // `Containers without log size limit` (#2034).
         assert_eq!(
             docker.len(),
-            11 * 3 + 4 + 11 * 4 + 9 + 10 + 1,
+            11 * 3 + 4 + 11 * 4 + 9 + 10 + 1 + 1,
             "{docker:#?}"
         );
         assert!(paths.iter().all(|p| !p.ends_with("/Memory limit")));
@@ -1830,6 +1927,84 @@ pub(crate) mod tests {
             .all(|p| !p.starts_with(".probe/Docker/lumina-ci/ci-image/")));
         // No healthcheck, no Health node.
         assert!(!has(".probe/Docker/hsm/app/Health"));
+    }
+
+    /// Give every demo container a json-file log, with `max-size` except where `unlimited` says.
+    fn set_log_configs(engine: &mut FixtureEngine, unlimited: &[&str]) {
+        for (id, inspect) in engine.inspects.iter_mut() {
+            let mut options = HashMap::new();
+            if !unlimited.iter().any(|prefix| id.starts_with(prefix)) {
+                options.insert("max-size".to_string(), serde_json::json!("10m"));
+            }
+            inspect.host_config.log_config = Some(engine::InspectLogConfig {
+                kind: "json-file".into(),
+                config: Some(options),
+            });
+        }
+    }
+
+    const LOG_LIMIT_PATH: &str = ".probe/Docker/Containers without log size limit";
+
+    #[test]
+    fn the_log_limit_sensor_names_the_containers_without_max_size_and_posts_on_change() {
+        let collector = test_collector();
+        collector.start().expect("start");
+        let mut engine = FixtureEngine::demo();
+        // gitsrv/db and the completed one-shot job lumina-ci/ci-image have no limit; the job is
+        // not monitored, so it is not counted.
+        set_log_configs(&mut engine, &[GITSRV_DB, "3537ef2ee867"]);
+        let mut source = demo_source(&collector, engine, &DockerConfig::default(), None);
+        let never = || false;
+        source.poll(&quiet(), &never).expect("poll");
+        assert!(registered(&collector).iter().any(|p| p == LOG_LIMIT_PATH));
+        let first = source
+            .log_limit
+            .last_posted()
+            .expect("the first poll posts")
+            .clone();
+        assert_eq!(first.unlimited, vec!["gitsrv-db-1 (gitsrv/db)".to_string()]);
+        assert_eq!(first.comment().as_deref(), Some("gitsrv-db-1 (gitsrv/db)"));
+
+        // Unchanged: the next poll has nothing to post.
+        let (services, _) = source.observe(&quiet(), &never).unwrap().unwrap();
+        assert_eq!(source.log_limit.observe(&log_limit_seen(&services)), None);
+
+        // gitsrv/db recreated with max-size: posted again, Ok with 0.
+        set_log_configs(&mut source.engine, &[]);
+        source.poll(&quiet(), &never).expect("poll");
+        let fixed = source.log_limit.last_posted().unwrap();
+        assert_eq!(fixed.value(), 0);
+        assert_eq!(fixed.comment(), None);
+        collector.stop().expect("stop");
+    }
+
+    /// The demo inspects were captured trimmed of `LogConfig`: every limit is unknown, so the
+    /// sensor posts 0 with all eleven monitored containers named as not reported — never a
+    /// confident clean 0 — and nothing invented for them.
+    #[test]
+    fn inspects_without_a_log_config_are_named_as_not_reported() {
+        let collector = test_collector();
+        collector.start().expect("start");
+        let mut source = demo_source(
+            &collector,
+            FixtureEngine::demo(),
+            &DockerConfig::default(),
+            None,
+        );
+        source.poll(&quiet(), &|| false).expect("poll");
+        assert!(registered(&collector).iter().any(|p| p == LOG_LIMIT_PATH));
+        let reading = source.log_limit.last_posted().expect("posted").clone();
+        assert_eq!(reading.value(), 0);
+        // The completed job (lumina-ci/ci-image) is not monitored, so not named either.
+        assert_eq!(reading.unknown.len(), 11, "{:?}", reading.unknown);
+        assert!(reading
+            .unknown
+            .contains(&"gitsrv-db-1 (gitsrv/db)".to_string()));
+        assert!(reading
+            .comment()
+            .unwrap()
+            .starts_with("log driver not reported for: "));
+        collector.stop().expect("stop");
     }
 
     #[test]
@@ -1999,7 +2174,7 @@ pub(crate) mod tests {
             .iter()
             .filter(|j| j.contains("\"Path\":\".probe/Docker/"))
             .collect();
-        assert_eq!(docker.len(), 101);
+        assert_eq!(docker.len(), 102);
 
         let find = |path: &str| {
             registrations
@@ -2063,6 +2238,26 @@ pub(crate) mod tests {
             assert!(!json.contains("\"Alerts\":[{"), "{path}: {json}");
         }
         assert!(find("hsm/app/Memory limit hits per hour").contains("sent just after the hour"));
+        // The host's log size limit sensor (#2034): a count, no aggregation, and its alert: value
+        // > 0 → a warning notification naming the containers, no status change, no repeat.
+        let log_limit = find(contract::LOG_LIMIT);
+        assert!(log_limit.contains("\"OriginalUnit\":1100"), "{log_limit}");
+        assert!(
+            log_limit.contains(
+                "\"Alerts\":[{\"Conditions\":[{\"Combination\":0,\"Operation\":2,\"Property\":20,\
+                 \"Target\":{\"Type\":0,\"Value\":\"0\"}}],\"Status\":1,\"DestinationMode\":3,\
+                 \"Template\":\"[$product]$path: $value container(s) without a log size limit: \
+                 $comment\",\"Icon\":\"\\u26A0\",\"IsDisabled\":false,\"ConfirmationPeriod\":null,\
+                 \"ScheduledNotificationTime\":null,\"ScheduledRepeatMode\":null,\
+                 \"ScheduledInstantSend\":null}]"
+            ),
+            "{log_limit}"
+        );
+        assert!(!log_limit.contains("\"AggregateData\":true"), "{log_limit}");
+        assert!(
+            log_limit.contains("without the `max-size` option"),
+            "{log_limit}"
+        );
         assert!(find("hsm/app/OOM killed").contains("`oom_kill` counter"));
         // The state sensors store only changes on the server.
         for path in [
@@ -3051,6 +3246,7 @@ pub(crate) mod tests {
                 janitor.clone(),
                 vec![ContainerObservation {
                     id: "x".into(),
+                    name: "x".into(),
                     state: "running".into(),
                     inspect: Some(InspectFacts::default()),
                 }],

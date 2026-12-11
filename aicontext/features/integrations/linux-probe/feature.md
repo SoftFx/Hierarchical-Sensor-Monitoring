@@ -115,7 +115,31 @@ The probe registers **two separately pinned sets**:
    seen only when it ended the container. cgroup v1 (Docker Desktop on WSL2), rootless Docker: no
    cgroup directory → `Own memory` only, one INFO line per container. Pinned for demo-server's
    captures (12 Compose containers, 11 monitored services; cgroup fixtures `demo/cgroup-t0|t1`,
-   101 paths) by `DOCKER_DEMO_SET`.
+   102 paths with the host sensor below) by `DOCKER_DEMO_SET`.
+   **Containers without log size limit (#2034, probe 0.14.0):** one Int (count) sensor per host,
+   `.probe/Docker/Containers without log size limit`, beside the project nodes (a name with spaces
+   cannot be a project segment). Registered once the daemon answers (before Start when it answers at
+   prime). At every state poll the inspect the poll already makes is classified
+   (`probe_only/docker/log_limit.rs`): driver `json-file` without a `max-size` option is unlimited
+   — its file under `/var/lib/docker/containers/` grows until the container is removed and nothing
+   in HSM deletes it; `local` (rotates, 20 MB × 5 by default), `json-file` with `max-size`, and the
+   drivers that write no growing host file (`journald`, `syslog`, `fluentd`, `gelf`, `awslogs`,
+   `splunk`, `none`, …) are not. The daemon's `log-opts` defaults are merged into
+   `HostConfig.LogConfig` at create (moby `mergeAndVerifyLogConfig`), so the inspect is what the
+   container runs with; a default added later reaches only new containers. Counted: every container
+   of the monitored services (not excluded ones, unlabelled under `composeOnly`, one-offs or
+   completed jobs), exited ones included. Posted **only when the set changes** (and once after each
+   probe start; the set is not persisted): value = how many, status always Ok, the comment naming
+   them `<container> (<project>/<service>)` (sorted, at most 20, then `and N more`; none at 0).
+   The default alert, value > 0, sends a warning (⚠) notification with no status change, the
+   pattern of the other Docker warnings (the server has no Warning status: a posted Warning would
+   be stored as Error); it fires once per posted value above 0 (a change of the set, or the post
+   after a probe start), not hourly. No TTL. A failed post is posted again at the next poll. A container whose inspect fails, or answers without
+   `LogConfig.Type` (logged once), keeps its last known limit; one never read is not counted and is
+   named after the others, `; log driver not reported for: <names>`, so the count is visibly
+   incomplete and never a confident 0, while the known containers are still reported. A change of
+   that unknown set is posted too. No log size sensor: `/var/lib/docker` is root-only and the probe holds no
+   capability, and the Engine API reports no log size.
 4. **Top CPU processes** (#1479, part of the probe-only set; `probe_only/top_cpu/`) —
    `.computer/Top CPU processes/<name>`, the Windows agents' sensor family, **wire-identical** to
    `cpu_top.cpp`/`RunTopCpuLoop` and `WindowsTopCpuMonitor.cs` so alert templates carry over: Double,
@@ -412,7 +436,11 @@ Linux is the only supported target. The initiative is
 - **The Docker source never invents a value.** A skipped CPU delta (first sample, counter reset, new
   container id, interval outside ½…3× the period), a failed or timed-out inspect/stats call, or an
   unreachable daemon posts nothing — never 0, `false` or a stale state — and is logged once per
-  condition; one wedged container never blanks the other services.
+  condition; one wedged container never blanks the other services. `Containers without log size
+  limit` names a container whose limit was never read (failed inspect, no log driver) as not
+  reported instead of counting it, so a container is never dropped from the list, or counted as
+  limited, for lack of an
+  answer.
 - **Docker identity is the Compose `(project, service)`,** not the container: nodes survive
   recreate (and restarts: each node is remembered and re-adopted), a restart count never goes
   down, an OOM latch survives recreate, and `docker compose run` one-offs are not replicas. State
