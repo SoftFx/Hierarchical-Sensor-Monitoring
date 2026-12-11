@@ -33,6 +33,7 @@ const StateNames: Record<string, string> = {
     notSent: 'Not sent',
     waiting: 'Waiting for hosts',
     read: 'Read',
+    refused: 'Refused',
 };
 
 const StateClasses: Record<string, string> = {
@@ -42,6 +43,7 @@ const StateClasses: Record<string, string> = {
     notSent: 'bg-secondary',
     waiting: 'bg-info text-dark',
     read: 'bg-success',
+    refused: 'bg-danger',
 };
 
 function stateBadge(state: string | null | undefined, detail: string | null | undefined): HTMLElement {
@@ -93,12 +95,6 @@ function fillSelect(select: HTMLSelectElement, items: { value: string; text: str
 
 function openLogsPlaceholder(): HTMLButtonElement {
     return notYetButton('Open logs', "Will open this module's lines in the log viewer.");
-}
-
-// The example row's Remove: the example is not stored, so there is nothing to remove.
-function removeSamplePlaceholder(): HTMLButtonElement {
-    return notYetButton('Remove', 'On a row a module reported, removes it (a host that is gone or renamed); the row comes back if the module reports again.',
-        'btn btn-sm btn-outline-danger');
 }
 
 const ReportedRowComesBack = 'If the module reports its folder again, the row comes back.';
@@ -155,20 +151,6 @@ function declaredKinds(row: ModuleLog): HTMLElement {
     return el('div', { className: 'small mt-1 pl-declared-kinds', attrs: { 'data-pl-declared-kinds': '', title: TypeKindWins } },
         el('div', { className: 'text-muted', text: 'Kinds declared by the application' }),
         list);
-}
-
-function sampleReportedRow(): HTMLTableRowElement {
-    const willDo = 'An example: a module whose application reports its folder and declares its kinds through its collector. '
-        + 'Kinds declared by the application are shown on its row and read.';
-
-    return notYet('tr', willDo, 'pl-not-yet-row',
-        el('td', {},
-            el('span', { text: 'Api' }), ' ', notYetMark('example'), ' ', notYetMark(),
-            el('div', { className: 'small', text: 'kinds from the application: event, counters' })),
-        cell('D:\\Logs\\Billing\\Api', 'font-monospace'),
-        cell('Application'),
-        cell('\u2014'),
-        el('td', { className: 'text-nowrap' }, removeSamplePlaceholder(), ' ', openLogsPlaceholder()));
 }
 
 function countersPlaceholder(): HTMLElement {
@@ -384,10 +366,8 @@ function initProductTab(data: PageData): () => Promise<void> {
                         `Remove this reported row (a host that is gone or renamed). ${ReportedRowComesBack}`),
                     ' ', openLogsPlaceholder())));
 
-        // No module reported its folder: an example shows what such a row, with the kinds its application declares, will be.
         // Only over a table that was read: after a failed read nothing is known about the reported rows.
-        if (answer && reported.length === 0)
-            rowsBody.appendChild(sampleReportedRow());
+        show(byId('plModNoneReported'), !!answer && reported.length === 0);
     }
 
     // keepDraftAt: keep the unsaved administrator's rows, to be saved against this revision (after a reported row's removal).

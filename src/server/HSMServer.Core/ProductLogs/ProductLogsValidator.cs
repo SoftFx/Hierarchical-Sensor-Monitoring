@@ -813,7 +813,8 @@ namespace HSMServer.Core.ProductLogs
         /// <summary>
         /// A module's log folder a collector reported (#2118, part 4): the module as a collector names it, the folder as an
         /// administrator's row takes it (<see cref="NormalizeModuleFolders"/>), and the host, when the collector has a computer
-        /// name, in the shape the agents compare (<see cref="IsHostName"/>). Returns the first problem, or null.
+        /// name, in the shape the agents compare (<see cref="IsHostName"/>). Unlike an administrator, a collector may not name
+        /// the folder every product of a host shares (<see cref="Host.ConventionalFolder"/>). Returns the first problem, or null.
         /// </summary>
         public static string CheckReportedModuleFolder(string host, string module, string folder)
         {
@@ -825,7 +826,7 @@ namespace HSMServer.Core.ProductLogs
             CheckModuleName(module, "module", errors, required: true);
             CheckPath(folder, "folder", errors);
 
-            return errors.Any ? errors.ToString() : null;
+            return errors.Any ? errors.ToString() : Host.ConventionalFolder.Overlaps(folder) ? Host.ConventionalFolder.ReportRefused : null;
         }
 
         /// <summary>

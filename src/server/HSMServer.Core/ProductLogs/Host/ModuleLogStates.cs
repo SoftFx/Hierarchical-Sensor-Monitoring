@@ -25,6 +25,9 @@ namespace HSMServer.Core.ProductLogs.Host
 
         // Every host that reports it reads it.
         Read = 5,
+
+        // A collector's row only, never a kind: its folder may not be reported (ConventionalFolder); it is sent to no host.
+        Refused = 6,
     }
 
 
@@ -108,6 +111,13 @@ namespace HSMServer.Core.ProductLogs.Host
 
             foreach (var row in model?.ModuleFolders ?? [])
             {
+                // Before every other reason: only a person takes such a row away.
+                if (ConventionalFolder.IsRefused(row))
+                {
+                    result.Add(new ModuleFolderState(row, ModuleLogState.Refused, ConventionalFolder.ReportRefused, []));
+                    continue;
+                }
+
                 var kinds = ProductLogsService.KindsOfRow(model, type, row);
 
                 // Whether a collector's row is read at all comes first: an overridden or set-aside row is not read, whatever its kinds.
@@ -205,7 +215,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     // A row of one host is spoken for by that host's agent only; a row of every host by each agent of its platform.
                     if (entry is { Included: true })
                         foreach (var host in (productHosts ?? []).Where(h => h.Shared && h.State != ProductLogHostState.Waiting &&
-                                     (row.Host is null ? h.Platform == platform : string.Equals(row.Host, h.Host, StringComparison.OrdinalIgnoreCase) && (h.Platform ?? platform) == platform)))
+                                     (row.Host is null ? h.Platform == platform : IsHost(row.Host, h.Host, platform) && (h.Platform ?? platform) == platform)))
                         {
                             var applied = host.State == ProductLogHostState.Applied;
 
@@ -233,5 +243,11 @@ namespace HSMServer.Core.ProductLogs.Host
 
             return result;
         }
+
+        // The agents' own comparison (host_config.rs): a Linux host is also its name's first label, which is what a .NET
+        // collector there reports as its computer name.
+        private static bool IsHost(string reported, string host, HostPlatform platform) =>
+            string.Equals(reported, host, StringComparison.OrdinalIgnoreCase) ||
+            platform == HostPlatform.Linux && string.Equals(reported, host?.Split('.')[0], StringComparison.OrdinalIgnoreCase);
     }
 }

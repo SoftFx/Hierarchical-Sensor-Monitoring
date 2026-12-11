@@ -1593,7 +1593,7 @@ impl Drop for FakeDocker {
 fn a_container_whose_log_docker_cannot_read_is_held_and_vector_stops_asking() {
     use hsm_linux_probe_logs::containers::{ContainerGuard, STATE_FILE};
     use hsm_linux_probe_logs::report::{not_read_sources, ReadErrorTracker};
-    let broken = "a864bf6c3b0f21e2d8a0e71bd0a5fd7c0e0d2c6b5a4f3e2d1c0b9a8f7e6d5c4b";
+    let broken = "5d20c97e41ab84f6103be7295cda0b8e6f1347d2a95c80fe61b23d7a4c95e018";
     let healthy = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let mut host = Host::new("docker-loop", Duration::from_secs(30));
     let docker = FakeDocker::start(
@@ -1674,7 +1674,7 @@ fn a_container_whose_log_docker_cannot_read_is_held_and_vector_stops_asking() {
     let notes = guard.update(&errors, now_ms);
     assert_eq!(notes.len(), 1, "{errors:?}");
     assert!(
-        notes[0].starts_with("container app-seq (a864bf6c3b0f) is not read until "),
+        notes[0].starts_with("container app-seq (5d20c97e41ab) is not read until "),
         "{}",
         notes[0]
     );
@@ -1712,7 +1712,7 @@ fn a_container_whose_log_docker_cannot_read_is_held_and_vector_stops_asking() {
     assert_eq!(not_read[0].source, "ctr");
     assert!(
         not_read[0].detail.starts_with(
-            "container app-seq (a864bf6c3b0f) is not read: Docker cannot read its log"
+            "container app-seq (5d20c97e41ab) is not read: Docker cannot read its log"
         ),
         "{}",
         not_read[0].detail
@@ -1724,7 +1724,7 @@ fn a_container_whose_log_docker_cannot_read_is_held_and_vector_stops_asking() {
     let notes = guard.update(&Default::default(), now_ms + 1);
     assert_eq!(
         notes,
-        vec!["container app-seq (a864bf6c3b0f) is gone: its hold ends"]
+        vec!["container app-seq (5d20c97e41ab) is gone: its hold ends"]
     );
     assert_eq!(guard.exclude_in(&sent, now_ms + 1), sent);
     drop(receiver);

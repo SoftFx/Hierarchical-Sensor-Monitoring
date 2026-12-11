@@ -459,7 +459,7 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
 
-    const ID: &str = "a864bf6c3b0f21e2d8a0e71bd0a5fd7c0e0d2c6b5a4f3e2d1c0b9a8f7e6d5c4b";
+    const ID: &str = "5d20c97e41ab84f6103be7295cda0b8e6f1347d2a95c80fe61b23d7a4c95e018";
     const OTHER: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const HOUR: i64 = 3_600_000;
 
@@ -515,7 +515,7 @@ mod tests {
                     name: "src-containers.json".into(),
                     version: "v1".into(),
                     spec: json!({"sources": {
-                        "src-containers": {"type": "docker_logs", "includeContainers": ["lingua-"]},
+                        "src-containers": {"type": "docker_logs", "includeContainers": ["shop-"]},
                         "src-app": {"type": "file", "include": ["/var/log/hsm/app/*.log"],
                                     "maxLineBytes": 1024, "retentionSecs": 3600}
                     }}),
@@ -534,13 +534,13 @@ mod tests {
         }
     }
 
-    /// Field test 2026-12-07: lingua-seq's damaged log made Vector re-read one error line about
+    /// Field test 2026-12-07: shop-seq's damaged log made Vector re-read one error line about
     /// 66 times a second. Its timestamp errors held it: excluded from the source that reported
     /// it only, named in the status, kept across a restart of the helper.
     #[test]
     fn a_container_looping_on_an_error_line_is_held_and_excluded_from_its_source() {
         let dir = scratch("held");
-        let root = docker(&dir, ID, "lingua-seq", b"{\"log\":\"x\"}\n\0\0\0");
+        let root = docker(&dir, ID, "shop-seq", b"{\"log\":\"x\"}\n\0\0\0");
         let mut guard = ContainerGuard::new(dir.join(STATE_FILE), root.clone());
         let now = 1_796_656_593_000;
         // One error line on a rotation and a single connection error: nothing is held.
@@ -556,7 +556,7 @@ mod tests {
         let notes = guard.update(&looping, now);
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes[0].starts_with("container lingua-seq (a864bf6c3b0f) is not read until ")
+            notes[0].starts_with("container shop-seq (5d20c97e41ab) is not read until ")
                 && notes[0].contains("1980 times"),
             "{}",
             notes[0]
@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(excluded.files[1], configuration().files[1]);
         // What it renders is a file the schema takes.
         let policy = crate::policy::Policy {
-            containers: vec!["lingua-".into(), "app-".into()],
+            containers: vec!["shop-".into(), "app-".into()],
             ..crate::policy::Policy::default()
         };
         let rendered: Value =
@@ -592,12 +592,12 @@ mod tests {
         assert_eq!(not_read[0].source, "src-containers");
         assert_eq!(
             not_read[0].container.as_deref(),
-            Some("lingua-seq (a864bf6c3b0f)")
+            Some("shop-seq (5d20c97e41ab)")
         );
         assert_eq!(
             not_read[0].detail,
             format!(
-                "container lingua-seq (a864bf6c3b0f) is not read: Docker cannot read its log and \
+                "container shop-seq (5d20c97e41ab) is not read: Docker cannot read its log and \
                  answers with an error line (1980 times in one pass); not read until it is \
                  recreated, its log file changes, or {}",
                 utc_minute(now + HOUR)
@@ -623,7 +623,7 @@ mod tests {
     #[test]
     fn a_hold_ends_with_the_container_its_log_or_its_time() {
         let dir = scratch("ends");
-        let root = docker(&dir, ID, "lingua-seq", b"damaged\0");
+        let root = docker(&dir, ID, "shop-seq", b"damaged\0");
         let looping = pass(&[("src-containers", PARSER_FAILED, Some(ID), 500)]);
         let now = 1_796_656_593_000;
 
@@ -641,7 +641,7 @@ mod tests {
         let notes = guard.update(&PassReadErrors::default(), now + 2);
         assert_eq!(
             notes,
-            vec!["container lingua-seq (a864bf6c3b0f): its log file changed, it is read again"]
+            vec!["container shop-seq (5d20c97e41ab): its log file changed, it is read again"]
         );
         assert!(guard.held_ids(now + 2).is_empty());
         assert_eq!(guard.exclude_in(&configuration(), now + 2), configuration());
@@ -659,7 +659,7 @@ mod tests {
         let notes = guard.update(&PassReadErrors::default(), now + 5 + 2 * HOUR);
         assert_eq!(
             notes,
-            vec!["container lingua-seq (a864bf6c3b0f) is gone: its hold ends"]
+            vec!["container shop-seq (5d20c97e41ab) is gone: its hold ends"]
         );
         assert!(guard.held_ids(now + 5 + 2 * HOUR).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -682,7 +682,7 @@ mod tests {
                     Some("../../etc/shadow"),
                     100,
                 ),
-                ("src-containers", PARSER_FAILED, Some("a864bf6c"), 100),
+                ("src-containers", PARSER_FAILED, Some("5d20c97e"), 100),
             ]),
             now,
         );
@@ -732,10 +732,7 @@ mod tests {
         use crate::report::ReadErrorTracker;
         let dir = scratch("restart");
         let root = docker(
-            &dir,
-            ID,
-            "lingua-seq",
-            b"{}
+            &dir, ID, "shop-seq", b"{}
 ",
         );
         let mut guard = ContainerGuard::new(dir.join(STATE_FILE), root);
@@ -786,7 +783,7 @@ mod tests {
         assert_eq!(utc_minute(951_782_400_000), "2000-02-29 00:00 UTC");
         assert!(is_container_id(ID));
         assert!(!is_container_id(&ID.to_uppercase()));
-        assert!(is_container_name("lingua-seq"));
+        assert!(is_container_name("shop-seq"));
         assert!(!is_container_name("../x"));
     }
 }

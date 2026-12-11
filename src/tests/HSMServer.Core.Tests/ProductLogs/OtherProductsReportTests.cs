@@ -93,6 +93,46 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Null(Find(Text("Old name", "Old name: nothing to send")));
         }
 
+        // A version of the product quoted in another product's reason is not what the agent says of the product.
+        [Theory]
+        [InlineData("x: applied 00000000000000a2")]
+        [InlineData("x; y: applied 00000000000000a2")]
+        public void AVersionInAnotherProductsReason_IsNotTheProducts(string reason)
+        {
+            const string Older = "00000000000000c1";
+            var gateway = $"Gateway: {Foreign} not fully applied: {reason}";
+
+            Assert.Equal((AgentLogReportKind.Applied, Older), Find(Text("Billing, Gateway", $"Billing: applied {Older}", gateway)) is var found ? (found.Kind, found.Version) : default);
+            // The agent ships Gateway only, or another product had the name.
+            Assert.Null(Find(Text("Gateway", gateway)));
+            Assert.Null(Find(Text("Billing, Gateway", $"Billing: applied {Foreign}", gateway)));
+        }
+
+        [Fact]
+        public void ProductsThatSwappedNames_AreEachFoundByVersion()
+        {
+            var text = Text("Billing, Gateway", $"Billing: applied {Foreign}", $"Gateway: {Current} not fully applied: failed: x");
+
+            Assert.Equal((AgentLogReportKind.NotApplied, Current), (Find(text).Kind, Find(text).Version));
+            Assert.Equal((AgentLogReportKind.Applied, Foreign),
+                OtherProductsReport.Find(text, "Gateway", ["Billing"], v => v == Foreign, v => v == Current) is var other ? (other.Kind, other.Version) : default);
+            // The earlier name may hold the delimiters too.
+            Assert.Equal(AgentLogReportKind.Applied, Find(Text("Old; a: b", $"Old; a: b: applied {Current}")).Kind);
+        }
+
+        // product_keys.rs, clean: a name is cut at 200 characters, and an emoji is one, not two.
+        [Theory]
+        [InlineData(101)]
+        [InlineData(200)]
+        [InlineData(201)]
+        public void ALongName_IsCutAsTheAgentsCutIt(int length)
+        {
+            var name = string.Concat(Enumerable.Repeat("\U0001F4C8", length));
+            var kept = length <= 200 ? name : name[..400] + "…";
+
+            Assert.Equal(AgentLogReportKind.Applied, Find(Text(kept, $"{kept}: applied 00000000000000c1"), name).Kind);
+        }
+
         // A value cut at its limit: what is left of the product's state is not guessed from.
         [Fact]
         public void ACutText_IsNeverReadAsApplied()

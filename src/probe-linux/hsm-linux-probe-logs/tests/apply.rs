@@ -2358,7 +2358,7 @@ fn a_handover_the_helper_cannot_take_is_named_in_its_status() {
 }
 
 /// The container the not-read tests hold (#2101).
-const NOT_READ_ID: &str = "a864bf6c3b0f21e2d8a0e71bd0a5fd7c0e0d2c6b5a4f3e2d1c0b9a8f7e6d5c4b";
+const NOT_READ_ID: &str = "5d20c97e41ab84f6103be7295cda0b8e6f1347d2a95c80fe61b23d7a4c95e018";
 
 fn read_key(source: &str, kind: &str, container: Option<&str>) -> ReadErrorKey {
     ReadErrorKey {
@@ -2370,7 +2370,7 @@ fn read_key(source: &str, kind: &str, container: Option<&str>) -> ReadErrorKey {
 
 type NotReadHelper = hsm_linux_probe_logs::helper::Helper<FakeValidator, FakeService, FakeMetrics>;
 
-/// A helper with no policy, a Docker folder holding container [`NOT_READ_ID`] (`lingua-seq`),
+/// A helper with no policy, a Docker folder holding container [`NOT_READ_ID`] (`shop-seq`),
 /// and Vector's state folder, for the not-read tests (#2101).
 fn not_read_helper(name: &str) -> (PathBuf, Shared, NotReadHelper) {
     use hsm_linux_probe_logs::deletion::Deleter;
@@ -2419,7 +2419,7 @@ fn not_read_helper(name: &str) -> (PathBuf, Shared, NotReadHelper) {
     );
     let folder = dir.join("docker").join("containers").join(NOT_READ_ID);
     fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join("config.v2.json"), r#"{"Name": "/lingua-seq"}"#).unwrap();
+    fs::write(folder.join("config.v2.json"), r#"{"Name": "/shop-seq"}"#).unwrap();
     // Vector's state folder, which the package makes.
     fs::create_dir_all(dir.join("hsm-vector")).unwrap();
     let mut helper = Helper::new(applier, deleter, settings);
@@ -2490,11 +2490,11 @@ fn a_pass_names_what_vector_does_not_read() {
         .clone();
     assert_eq!(
         container.container.as_deref(),
-        Some("lingua-seq (a864bf6c3b0f)")
+        Some("shop-seq (5d20c97e41ab)")
     );
     assert!(
         container.detail.starts_with(
-            "container lingua-seq (a864bf6c3b0f) is not read: Docker cannot read its log"
+            "container shop-seq (5d20c97e41ab) is not read: Docker cannot read its log"
         ),
         "{}",
         container.detail

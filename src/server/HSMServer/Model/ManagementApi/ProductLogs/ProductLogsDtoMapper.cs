@@ -150,6 +150,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             ModuleLogState.Problem => "problem",
             ModuleLogState.NotSent => "notSent",
             ModuleLogState.Waiting => "waiting",
+            ModuleLogState.Refused => "refused",
             _ => "read",
         };
 
