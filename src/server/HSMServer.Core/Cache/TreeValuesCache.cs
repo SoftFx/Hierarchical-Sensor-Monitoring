@@ -1796,11 +1796,21 @@ namespace HSMServer.Core.Cache
                     var policy = sensor.Settings.KeepHistory.Value;
 
                     // The cutoff is the history floor's too (HistoryFloor: late values, large files), so what retention
-                    // removes and what they take as removed cannot drift. TimeIsUp implies a cutoff.
-                    if (policy.TimeIsUp(from) && policy.RetentionCutoff(DateTime.UtcNow) is { } cutoff)
+                    // removes and what they take as removed cannot drift. One reading of the clock gives it, and it is
+                    // the test as well: the history is cleared when it starts before the cutoff, which is what the clear
+                    // needs, since it deletes from From up to the cutoff. The test used to be TimeIsUp, on a reading of
+                    // the clock of its own: a history start that passed it between the two readings could lie at or after
+                    // the cutoff, and so could one on the last day of a month under a calendar preset (AddMonths clamps
+                    // the day), and the pass then announced a clear whose range was empty and logged that it failed.
+                    var cutoff = policy.RetentionCutoff(DateTime.UtcNow);
+
+                    // #2018: each line says what this pass removes or why it removes nothing. Both printed From, the start
+                    // of the history as the cache tracks it (01/01/0001 until a load finds rows or a clear moves it), where
+                    // an operator looked for the cutoff of a delete that cannot be undone.
+                    if (cutoff is { } && from < cutoff.Value)
                     {
-                        _logger.Info($"Clearing history [{sensor.Id}][{sensor.FullPath}] {policy} : {from}");
-                        ClearSensorHistory(new(sensor.Id, cutoff));
+                        _logger.Info($"Clearing history [{sensor.Id}][{sensor.FullPath}] {policy} : values older than {FormatUtc(cutoff.Value)}");
+                        ClearSensorHistory(new(sensor.Id, cutoff.Value));
                         cleared++;
 
                         if (policy.FolderPreset is not null)
@@ -1809,9 +1819,13 @@ namespace HSMServer.Core.Cache
                             inheritedPreset ??= policy;
                         }
                     }
+                    else if (cutoff is { })
+                    {
+                        _logger.Info($"Skipped [{sensor.Id}][{sensor.FullPath}] {policy} : history starts at {FormatUtc(from)}, nothing older than the cutoff {FormatUtc(cutoff.Value)}");
+                    }
                     else
                     {
-                        _logger.Info($"Skipped [{sensor.Id}][{sensor.FullPath}] {policy} : {from}");
+                        _logger.Info($"Skipped [{sensor.Id}][{sensor.FullPath}] {policy} : the period never removes history");
                     }
                 }
                 catch (Exception ex)
@@ -1826,6 +1840,10 @@ namespace HSMServer.Core.Cache
             if (clearedByInheritedPreset > 0)
                 InheritedPresetCleared(_inheritedPresetHistoryCleared, value.Product, $"history of {clearedByInheritedPreset} sensor(s) cleared by 'Keep sensor history' {inheritedPreset}");
         }
+
+        // A time in a log line of the retention pass and of a clear: the round-trip format, as UTC whatever kind the
+        // instant carries. The default format (11/03/2026 08:59:59) does not say which of the first two is the day.
+        private static string FormatUtc(DateTime time) => new DateTime(time.Ticks, DateTimeKind.Utc).ToString("O");
 
         // #1864: a calendar preset a product inherits from its folder used to be kept for ever, so once applied it deletes
         // history and sensors operators have had for longer than the folder says. The first pass that does so for a
@@ -1875,7 +1893,7 @@ namespace HSMServer.Core.Cache
 
             if (from > to)
             {
-                _logger.Info($"{nameof(ClearSensorHistory)} {request.Id} failed: {from} > {to}");
+                _logger.Info($"{nameof(ClearSensorHistory)} {request.Id} failed: {FormatUtc(from)} > {FormatUtc(to)}");
                 return;
             }
 
@@ -1895,7 +1913,7 @@ namespace HSMServer.Core.Cache
 
                 if (from > to)
                 {
-                    _logger.Info($"{nameof(ClearSensorHistory)} {request.Id} failed: {from} > {to}");
+                    _logger.Info($"{nameof(ClearSensorHistory)} {request.Id} failed: {FormatUtc(from)} > {FormatUtc(to)}");
                     return;
                 }
             }
@@ -3962,8 +3980,8 @@ namespace HSMServer.Core.Cache
                 // (FolderPreset, #1864: UseTicks is false, and the floor shifts by
                 // the calendar as for the preset set on the node). A calendar
                 // preset stored before #1864 and not yet resolved at start is
-                // FromFolder with 0 ticks. The retention pass
-                // (TimeIsUp) treats both as "never expires", and the floor must
+                // FromFolder with 0 ticks. The retention pass treats both as
+                // "never expires" (no cutoff for either), and the floor must
                 // agree: shifting long.MaxValue throws and would abort the whole
                 // batch loop, and shifting 0 floors at UtcNow and would refuse
                 // every out-of-order value. Any ticks window too large to
