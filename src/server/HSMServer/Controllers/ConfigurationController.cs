@@ -161,6 +161,12 @@ namespace HSMServer.Controllers
                     _logger.Warn("SaveTelegramSettings: no changes detected");
                 else
                     _logger.Info($"SaveTelegramSettings: {TelegramSettingsChanges.Describe(changes, GetUserName())}");
+
+                // The page is drawn again from this answer: it shows the settings as they were
+                // saved, not as they were typed.
+                var saved = TelegramBotSettings.Of(settings);
+                settings.BotName = saved.BotName;
+                settings.BotToken = saved.BotToken;
             }
 
             return PartialView("_Telegram", settings);

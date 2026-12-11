@@ -631,6 +631,20 @@ namespace HSMServer.Core.Tests.Notifications
         }
 
 
+        [Fact]
+        public void TheRealFactory_ARefusedToken_DisposesTheHttpClientMadeForIt()
+        {
+            // The library refuses a token that is not shaped like one in its constructor, before
+            // the wrapper that owns the HttpClient exists (#2164): the client goes back all the
+            // same.
+            using var handler = new DisposeRecordingHandler();
+
+            Assert.Throws<ArgumentException>(() => TelegramBot.CreateOwnedClient("not-a-token", new HttpClient(handler)));
+
+            Assert.True(handler.Disposed);
+        }
+
+
         // Says whether the HttpClient above it was disposed — without sending anything.
         private sealed class DisposeRecordingHandler : HttpClientHandler
         {

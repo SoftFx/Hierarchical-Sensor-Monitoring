@@ -25,9 +25,11 @@ namespace HSMServer.Core.Tests.Views
             var field = Tag(html, "input", "BotToken");
             var show = Tag(html, "button", "showBotToken");
 
-            // The token is in the field as before: to be edited, and posted with the form.
+            // The token is in the field as before: to be edited, and posted with the form. The
+            // browser is told to keep what was typed into it before out of its suggestions.
             Assert.Contains($"value=\"{Token}\"", field);
             Assert.DoesNotContain("type=\"password\"", field);
+            Assert.Contains("autocomplete=\"off\"", field);
             Assert.Contains("bot-token-masked", field);
 
             // The button submits nothing: showing the token saves nothing.

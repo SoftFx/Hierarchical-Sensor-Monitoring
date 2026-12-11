@@ -1,14 +1,20 @@
 using System;
 using System.Collections.Generic;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using HSMServer.Controllers;
+using HSMServer.Core.Cache;
 using HSMServer.Core.Journal;
 using HSMServer.Core.Model;
 using HSMServer.Folders;
 using HSMServer.Model.Configuration;
 using HSMServer.Notifications;
+using HSMServer.Notifications.Channels;
 using HSMServer.Notifications.Chats;
 using HSMServer.ServerConfiguration;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Moq;
 using Telegram.Bot;
 using Telegram.Bot.Requests.Abstractions;
@@ -20,7 +26,10 @@ namespace HSMServer.Core.Tests.Notifications
     // #2164: a bot token pasted with spaces around it is saved trimmed, as the management
     // surface already saved it. The settings page stored the token as typed, and the Restart
     // after such a save ran on the padding. The bot is the runtime seam everywhere but in the
-    // test that runs the save and the restart against the real TelegramBot.
+    // tests that run the save, the restart and the page's answer against the real TelegramBot.
+    //
+    // NLog-isolated: the save's action logs its changes.
+    [Collection("NLog isolated")]
     public sealed class TelegramSettingsTrimTests
     {
         private const string Token = "110201543:AAE-token-value-zzzzzzzzzzzzzzzzzzzzzzzzz";
@@ -121,6 +130,39 @@ namespace HSMServer.Core.Tests.Notifications
             Assert.Equal(string.Empty, await bot.StartBotAsync());
 
             Assert.Equal([Token, OtherToken], builtFor);
+        }
+
+
+        // ---- what the page shows after the save -----------------------------------------
+
+        // The page is drawn again from the save's answer, and it shows the settings as they were
+        // saved. Answered as typed, it kept showing the spaces the save had just removed.
+        [Fact]
+        public async Task SaveTelegramSettings_AnswersThePageWithTheSettingsAsStored()
+        {
+            var chats = new Mock<IChatsManager>();
+            var folders = new Mock<IFolderManager>();
+            folders.Setup(f => f.GetValues()).Returns([]);
+
+            using var slack = new HttpClient();
+            using var mattermost = new HttpClient();
+            await using var notifications = new NotificationsCenter(chats.Object, folders.Object, new Mock<ITreeValuesCache>().Object, _config.Object,
+                new SlackNotificationChannel(chats.Object, slack), new MattermostNotificationChannel(chats.Object, mattermost));
+            var controller = new ConfigurationController(_config.Object, notifications, null, null, null, _journal)
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+            };
+
+            var answer = await controller.SaveTelegramSettings(new TelegramSettingsViewModel
+            {
+                BotName = " hsm_oncall_bot ", BotToken = $" {OtherToken} ", IsEnabled = true,
+            });
+
+            var shown = Assert.IsType<TelegramSettingsViewModel>(Assert.IsType<PartialViewResult>(answer).ViewData.Model);
+            Assert.Equal(("hsm_oncall_bot", OtherToken), (shown.BotName, shown.BotToken));
+
+            // What the page shows is what is stored.
+            Assert.Equal((shown.BotName, shown.BotToken), (_telegram.BotName, _telegram.BotToken));
         }
 
 

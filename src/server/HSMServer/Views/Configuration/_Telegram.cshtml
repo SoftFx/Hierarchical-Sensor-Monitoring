@@ -11,7 +11,7 @@
     /* The bot token is a secret: it is drawn as discs until the Show button is pressed, as the member
        password is on the Users page. The field stays a text input on purpose — a password manager
        would take a type="password" field for the site's password, fill one in over the token or
-       offer to save it. */
+       offer to save it. Firefox does not support the property: there the token is drawn as it is. */
     .bot-token-masked { -webkit-text-security: disc; -moz-text-security: disc; text-security: disc; }
 </style>
 
@@ -55,7 +55,7 @@
     </div>
     <div class="col">
         <div class="position-relative">
-            <input class="form-control bot-token-masked pe-5" asp-for="BotToken" spellcheck="false">
+            <input class="form-control bot-token-masked pe-5" asp-for="BotToken" autocomplete="off" spellcheck="false">
             <button id="showBotToken" type="button" title="Show" aria-label="Show bot token" aria-pressed="false"
                     class="btn btn-link position-absolute top-50 end-0 translate-middle-y text-secondary text-decoration-none p-0 me-2" style="font-size: 0.875rem;">
                 <i class="fas fa-eye"></i>

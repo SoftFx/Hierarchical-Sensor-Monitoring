@@ -207,10 +207,28 @@ namespace HSMServer.Notifications
 
             var http = new HttpClient(clientHandler);
 
-            return new OwnedClient(new TelegramBotClient(token, http)
+            return CreateOwnedClient(token, http);
+        }
+
+        // The library's client in the wrapper that takes its HttpClient down with it. The
+        // library refuses a token that is not shaped like one by throwing in its constructor
+        // (#2164): the HttpClient goes back then, for no wrapper is left to take it. Internal
+        // for its own test.
+        internal static ITelegramBotClient CreateOwnedClient(string token, HttpClient http)
+        {
+            try
             {
-                Timeout = new TimeSpan(0, 5, 0) // 5 minutes timeout
-            }, http);
+                return new OwnedClient(new TelegramBotClient(token, http)
+                {
+                    Timeout = new TimeSpan(0, 5, 0) // 5 minutes timeout
+                }, http);
+            }
+            catch
+            {
+                http.Dispose();
+
+                throw;
+            }
         }
 
         // The library's client over the HttpClient it was built on. ITelegramBotClient has
@@ -311,7 +329,8 @@ namespace HSMServer.Notifications
             // like one — no colon, or an id before it that is not a number — by throwing as
             // it is built, before any request leaves. Built outside, that refusal escaped
             // the start: the settings page's Restart answered with an unhandled exception,
-            // and the start at server boot, which nobody awaits, said nothing at all.
+            // and at server boot it was lost altogether — the background service goes on
+            // whatever the bot's start ends in, and nothing observes that start's fault.
             ITelegramBotClient client = null;
 
             try
