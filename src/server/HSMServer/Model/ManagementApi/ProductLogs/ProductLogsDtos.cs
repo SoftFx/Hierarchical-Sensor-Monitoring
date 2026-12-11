@@ -669,7 +669,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     /// </summary>
     public sealed record ProductLogShippingHostDto
     {
-        // The computer name; null when the agent reports none.
+        // The host's name; null when the agent does not say it.
         public string Host { get; init; }
 
         // applied, waiting or refused.

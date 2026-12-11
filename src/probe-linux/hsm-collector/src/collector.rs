@@ -434,8 +434,8 @@ impl Collector {
 
     /// The value payloads the in-memory sender recorded (tests only: with no transport installed
     /// nothing leaves the process, and the collector keeps what it would have sent).
-    #[cfg(test)]
-    pub(crate) fn sent_payloads(&self) -> Vec<String> {
+    #[doc(hidden)]
+    pub fn sent_payloads(&self) -> Vec<String> {
         let _guard = self.lock();
         // SAFETY: valid handle; every returned pointer is collector-owned text copied out under
         // the lock.
