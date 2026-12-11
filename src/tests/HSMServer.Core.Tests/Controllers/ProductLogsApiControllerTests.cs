@@ -863,7 +863,7 @@ namespace HSMServer.Core.Tests.Controllers
         [Fact]
         public void TheStore_WhileNoneIsConfigured_IsOff()
         {
-            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller().GetLogStore().GetAwaiter().GetResult()));
+            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller().GetLogStore()));
 
             Assert.Equal(("off", "off", (string)null), (store.Mode, store.ReadPath, store.DefaultClass));
             Assert.Empty(store.Classes);
@@ -874,13 +874,13 @@ namespace HSMServer.Core.Tests.Controllers
         {
             var options = BundledStoreOptions();
 
-            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller(storeOptions: options, addresses: new LogGateQueryAddresses(options)).GetLogStore().GetAwaiter().GetResult()));
+            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller(storeOptions: options, addresses: new LogGateQueryAddresses(options)).GetLogStore()));
 
             Assert.Equal(("bundled", "gate", "short"), (store.Mode, store.ReadPath, store.DefaultClass));
             Assert.Equal(["short", "long"], store.Classes.Select(c => c.Name));
 
             var shortClass = store.Classes[0];
-            Assert.Equal((60d, "50GiB", "product", true), (shortClass.RetentionDays, shortClass.MaxDisk, shortClass.NameField, shortClass.DeletionAvailable));
+            Assert.Equal((60d, "50GiB", "product"), (shortClass.RetentionDays, shortClass.MaxDisk, shortClass.NameField));
             Assert.Equal(LogStoreOptions.BundledStreamFields, shortClass.StreamFields);
             Assert.Equal(["0:0", "7:3"], shortClass.Tenants.Select(t => t.Tenant));
             Assert.All(shortClass.Tenants, t => Assert.Equal(LogStoreOptions.BundledStreamFields, t.StreamFields));
@@ -894,7 +894,7 @@ namespace HSMServer.Core.Tests.Controllers
         {
             var options = ExistingOptions();
 
-            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller(storeOptions: options, addresses: new StoreQueryAddresses(options)).GetLogStore().GetAwaiter().GetResult()));
+            var store = Assert.IsType<LogStoreDto>(BodyOf(Controller(storeOptions: options, addresses: new StoreQueryAddresses(options)).GetLogStore()));
 
             Assert.Equal(("existing", "store", "short"), (store.Mode, store.ReadPath, store.DefaultClass));
 
@@ -902,7 +902,6 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(("service", (double?)null, (string)null), (shortClass.NameField, shortClass.RetentionDays, shortClass.MaxDisk));
             Assert.Equal(["service", "host"], shortClass.StreamFields);
             Assert.Equal([("0:0", "service,host"), ("7:2", "app")], shortClass.Tenants.Select(t => (t.Tenant, string.Join(",", t.StreamFields))));
-            Assert.False(shortClass.DeletionAvailable);
 
             AssertNoAddressLoginOrSecret(store, options);
         }
@@ -913,11 +912,11 @@ namespace HSMServer.Core.Tests.Controllers
             var options = BundledStoreOptions();
             var tools = new ProductLogsMcpTools(Service(storeOptions: options, addresses: new LogGateQueryAddresses(options)), HttpOf(_caller));
 
-            Assert.Equal(System.Text.Json.JsonSerializer.Serialize(BodyOf(Controller(storeOptions: options, addresses: new LogGateQueryAddresses(options)).GetLogStore().GetAwaiter().GetResult())),
-                System.Text.Json.JsonSerializer.Serialize(tools.GetLogStore().GetAwaiter().GetResult()));
+            Assert.Equal(System.Text.Json.JsonSerializer.Serialize(BodyOf(Controller(storeOptions: options, addresses: new LogGateQueryAddresses(options)).GetLogStore())),
+                System.Text.Json.JsonSerializer.Serialize(tools.GetLogStore()));
 
             Admit(read: false, write: false);
-            Assert.Throws<McpException>(() => tools.GetLogStore().GetAwaiter().GetResult());
+            Assert.Throws<McpException>(() => tools.GetLogStore());
         }
 
         private static void AssertNoAddressLoginOrSecret(LogStoreDto store, LogStoreOptions options)
@@ -932,7 +931,7 @@ namespace HSMServer.Core.Tests.Controllers
                 Assert.DoesNotContain(target.WriteUri.Host, json);
                 Assert.DoesNotContain(target.ReadUri.Host, json);
 
-                foreach (var login in new[] { target.Write, target.Read, target.Delete }.Where(l => l is not null))
+                foreach (var login in new[] { target.Write, target.Read }.Where(l => l is not null))
                 {
                     Assert.DoesNotContain(login.User, json);
                     Assert.DoesNotContain(login.PasswordSecret, json);
@@ -1394,15 +1393,13 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.GetProductLogSensors), false, c => c.GetProductLogSensors(product)),
             new(nameof(ProductLogsApiController.GetLogNames), false, c => c.GetLogNames()),
             new(nameof(ProductLogsApiController.GetStoreLogNames), false, c => c.GetStoreLogNames()),
-            new(nameof(ProductLogsApiController.GetLogStore), false, c => c.GetLogStore(hits: true).GetAwaiter().GetResult()),
-            new(nameof(ProductLogsApiController.GetLogVolumes), false, c => c.GetLogVolumes("7d").GetAwaiter().GetResult()),
+            new(nameof(ProductLogsApiController.GetLogStore), false, c => c.GetLogStore()),
             new(nameof(ProductLogsApiController.GetLogHosts), false, c => c.GetLogHosts(product, "linux", "current", 0, 10)),
             new(nameof(ProductLogsApiController.GetLogMaskingRules), false, c => c.GetLogMaskingRules()),
             new(nameof(ProductLogsApiController.GetLogProductTypes), false, c => c.GetLogProductTypes()),
             new(nameof(ProductLogsApiController.GetLogProductType), false, c => c.GetLogProductType(type)),
             new(nameof(ProductLogsApiController.GetFolderLogTenant), false, c => c.GetFolderLogTenant(_folderId)),
             new(nameof(ProductLogsApiController.GetLogProductTypeSensors), false, c => c.GetLogProductTypeSensors(type)),
-            new(nameof(ProductLogsApiController.GetLogDeletions), false, c => c.GetLogDeletions(default).GetAwaiter().GetResult()),
 
             new(nameof(ProductLogsApiController.SetProductLogType), true, c => c.SetProductLogType(product, new SetProductLogTypeRequestDto { ProductType = type })),
             new(nameof(ProductLogsApiController.AddLogName), true, c => c.AddLogName(product, new AddLogNameRequestDto { Name = $"legacy_{Guid.NewGuid():N}" })),
@@ -1416,9 +1413,6 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsApiController.SetLogProductTypeSources), true, c => c.SetLogProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [] })),
             new(nameof(ProductLogsApiController.SetLogProductTypeRules), true, c => c.SetLogProductTypeRules(type, new SetLogProductTypeRulesRequestDto())),
             new(nameof(ProductLogsApiController.SetFolderLogTenant), true, c => c.SetFolderLogTenant(_folderId, new SetFolderLogTenantRequestDto { Tenant = "3:7" })),
-            new(nameof(ProductLogsApiController.PreviewLogDeletion), true, c => c.PreviewLogDeletion(new LogDeletionRequestDto { ProductId = product }, default).GetAwaiter().GetResult()),
-            new(nameof(ProductLogsApiController.RunLogDeletion), true, c => c.RunLogDeletion(new RunLogDeletionRequestDto { ProductId = product }, default).GetAwaiter().GetResult()),
-            new(nameof(ProductLogsApiController.StopLogDeletion), true, c => c.StopLogDeletion("1", "short", default).GetAwaiter().GetResult()),
             new(nameof(ProductLogsApiController.SetLogProductTypeSensors), true, c => c.SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto
             {
                 Sensors = [CountSensor("Errors")],
@@ -1447,15 +1441,12 @@ namespace HSMServer.Core.Tests.Controllers
                 new(nameof(ProductLogsAdministrationService.GetLogNames), false, () => service.GetLogNames(false, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetStoreNames), false, () => service.GetStoreNames(caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetStore), false, () => service.GetStore(caller, access).ToActionResult()),
-                new(nameof(ProductLogsAdministrationService.GetStoreAsync), false, () => service.GetStoreAsync(true, caller, default, access).GetAwaiter().GetResult().ToActionResult()),
-                new(nameof(ProductLogsAdministrationService.GetVolumesAsync), false, () => service.GetVolumesAsync("1h", caller, default, access).GetAwaiter().GetResult().ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetLogHosts), false, () => service.GetLogHosts(null, null, null, null, null, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetMaskingRules), false, () => service.GetMaskingRules(caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductTypes), false, () => service.GetProductTypes(caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductType), false, () => service.GetProductType(type, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetFolderTenant), false, () => service.GetFolderTenant(_folderId, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.GetProductTypeSensors), false, () => service.GetProductTypeSensors(type, caller, access).ToActionResult()),
-                new(nameof(ProductLogsAdministrationService.GetLogDeletionsAsync), false, () => service.GetLogDeletionsAsync(caller, default, access).GetAwaiter().GetResult().ToActionResult()),
 
                 new(nameof(ProductLogsAdministrationService.SetProductType), true, () => service.SetProductType(product, new SetProductLogTypeRequestDto { ProductType = type }, caller, access).ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.AddLogName), true, () => service.AddLogName(product, new AddLogNameRequestDto { Name = $"legacy_{Guid.NewGuid():N}" }, caller, access).ToActionResult()),
@@ -1470,12 +1461,6 @@ namespace HSMServer.Core.Tests.Controllers
                 new(nameof(ProductLogsAdministrationService.SetProductTypeSensorsAsync), true, () => service.SetProductTypeSensorsAsync(type,
                     new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, caller, default, access).GetAwaiter().GetResult().ToActionResult()),
                 new(nameof(ProductLogsAdministrationService.SetFolderTenant), true, () => service.SetFolderTenant(_folderId, new SetFolderLogTenantRequestDto { Tenant = "3:7" }, caller, access).ToActionResult()),
-                new(nameof(ProductLogsAdministrationService.PreviewLogDeletionAsync), true, () => service.PreviewLogDeletionAsync(
-                    new LogDeletionRequestDto { ProductId = product }, caller, default, access).GetAwaiter().GetResult().ToActionResult()),
-                new(nameof(ProductLogsAdministrationService.RunLogDeletionAsync), true, () => service.RunLogDeletionAsync(
-                    new RunLogDeletionRequestDto { ProductId = product }, caller, default, access).GetAwaiter().GetResult().ToActionResult()),
-                new(nameof(ProductLogsAdministrationService.StopLogDeletionAsync), true, () => service.StopLogDeletionAsync("short", "1", caller, default, access)
-                    .GetAwaiter().GetResult().ToActionResult()),
                 // Last: the type is in use by the product above.
                 new(nameof(ProductLogsAdministrationService.DeleteProductType), true, () => service.DeleteProductType(type, caller, access).ToActionResult()),
             ];
@@ -1512,20 +1497,18 @@ namespace HSMServer.Core.Tests.Controllers
 
         private ProductLogsAdministrationService Service(ProductLogsService model = null, HostLogConfigurationService hosts = null,
             HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null,
-            LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null,
-            LogStoreUsage usage = null, LogStoreDeletions deletions = null)
+            LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null)
         {
             var store = new UnconfiguredLogStore();
 
             return new ProductLogsAdministrationService(model ?? _model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object,
-                hosts ?? _hosts, dryRun, scheduler, storeOptions, addresses, usage, deletions);
+                hosts ?? _hosts, dryRun, scheduler, storeOptions, addresses);
         }
 
         private ProductLogsApiController Controller(ProductLogsService model = null, HostLogConfigurationService hosts = null,
             HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, HSMServer.Core.LogSensors.LogSensorScheduler scheduler = null,
-            LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null,
-            LogStoreUsage usage = null, LogStoreDeletions deletions = null) =>
-            new(Service(model, hosts, dryRun, scheduler, storeOptions, addresses, usage, deletions))
+            LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null) =>
+            new(Service(model, hosts, dryRun, scheduler, storeOptions, addresses))
             {
                 ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = _caller } },
             };

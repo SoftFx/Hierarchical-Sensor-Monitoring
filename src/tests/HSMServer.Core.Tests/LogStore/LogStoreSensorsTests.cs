@@ -63,32 +63,6 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Equal((true, SensorStatus.Ok, "answers in 12 ms"), Last<bool>("long", LogStoreSensors.AvailableName));
         }
 
-        // The Store tab of the admin page (#2043, step 8.6) shows each class's disk from the last sample, and a failed sample
-        // by its status only: the store's message stays in the sensor's comment.
-        [Fact]
-        public async Task EachClassesSample_IsKeptForTheStoreTab_AndAFailureByItsStatusOnly()
-        {
-            var store = HostConfigurationComposerTests.Store();
-            var usage = new LogStoreUsage(store, _client.Object, () => new DateTime(2026, 12, 6, 10, 0, 0, DateTimeKind.Utc));
-            var counters = Counters(0) with { FreeDiskBytes = 5, TotalDiskBytes = 20, StoredBytes = 7 };
-
-            _client.Setup(c => c.GetHealthAsync(It.Is<LogStoreTarget>(t => t.ClassName == "short"), It.IsAny<CancellationToken>()))
-                   .ReturnsAsync(LogStoreResult<LogStoreHealth>.Ok(Fast));
-            _client.Setup(c => c.GetHealthAsync(It.Is<LogStoreTarget>(t => t.ClassName == "long"), It.IsAny<CancellationToken>()))
-                   .ReturnsAsync(LogStoreResult<LogStoreHealth>.Fail(LogStoreCallStatus.Unreachable, "dial tcp: the store's own words"));
-            _client.Setup(c => c.GetDropCountersAsync(It.IsAny<LogStoreTarget>(), It.IsAny<CancellationToken>()))
-                   .ReturnsAsync(LogStoreResult<LogStoreDropCounters>.Ok(counters));
-
-            Assert.Null(usage.DiskOf("short"));
-
-            await new LogStoreSensorsService(store, _client.Object, _node, usage).SampleAsync();
-
-            Assert.Equal(new LogStoreDiskSample(new DateTime(2026, 12, 6, 10, 0, 0, DateTimeKind.Utc), true, LogStoreCallStatus.Ok, 5, 20, 7, false),
-                usage.DiskOf("short"));
-            Assert.Equal((false, LogStoreCallStatus.Unreachable, (long?)null), (usage.DiskOf("long").Available, usage.DiskOf("long").Status, usage.DiskOf("long").FreeBytes));
-            Assert.DoesNotContain("own words", usage.DiskOf("long").ToString());
-        }
-
         [Fact]
         public async Task WithTheStoreOff_NothingIsSampled()
         {

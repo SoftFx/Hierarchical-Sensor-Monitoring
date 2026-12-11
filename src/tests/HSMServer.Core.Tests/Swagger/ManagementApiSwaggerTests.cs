@@ -438,7 +438,6 @@ namespace HSMServer.Core.Tests.Swagger
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetStoreLogNames))] = [401, 403, 500],
             // The store as the server is set up for it (#2043).
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogStore))] = [401, 403, 500],
-            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogVolumes))] = [400, 401, 403, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogHosts))] = [400, 401, 403, 500, 503],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogMaskingRules))] = [401, 403, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogMaskingRules))] = [400, 401, 403, 409, 422, 500],
@@ -449,11 +448,6 @@ namespace HSMServer.Core.Tests.Swagger
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.DeleteLogProductType))] = [401, 403, 404, 409, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeSources))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeRules))] = [400, 401, 403, 404, 409, 422, 500],
-            // Deletion by filter (#2043, step 8.7).
-            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.PreviewLogDeletion))] = [400, 401, 403, 404, 409, 422, 500],
-            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.RunLogDeletion))] = [400, 401, 403, 404, 409, 422, 500],
-            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogDeletions))] = [401, 403, 500],
-            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.StopLogDeletion))] = [401, 403, 404, 409, 500],
             // The sensors from logs (#2041).
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogSensors))] = [401, 403, 404, 500, 503],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogProductTypeSensors))] = [401, 403, 404, 500, 503],

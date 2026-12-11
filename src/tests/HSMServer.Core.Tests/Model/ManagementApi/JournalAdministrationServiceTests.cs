@@ -671,6 +671,35 @@ namespace HSMServer.Core.Tests.Model.ManagementApi
             Assert.Equal(record.Id, _journal.GetRecord(record.Id, TokenUser).Value.Record.Id);
         }
 
+        [Theory]
+        [InlineData("Log deletion", "gateway", "class short tenant 0:0: task 5, 42 line(s) counted at the preview; filter {product in (\"gateway\")} AND _time:[2026-12-01T00:00:00Z,2026-12-02T00:00:00Z)")]
+        [InlineData("Log deletion stopped", "product logs", "class short tenant 0:0: task 5; filter {product in (\"gateway\")}")]
+        public void ListRecords_RecordOfTheRemovedLogDeletion_IsListedAndReadAsStored(string property, string path, string value)
+        {
+            // And the deletion of stored lines by filter (#2043): one record per task it started or stopped.
+            var entityId = Guid.NewGuid();
+
+            _journalService.AddRecord(new JournalRecordModel(entityId, InitiatorInfo.AsUser("deletion-admin"))
+            {
+                Enviroment = "Product logs",
+                Kind = JournalKinds.ProductLogs,
+                Path = path,
+                PropertyName = property,
+                OldValue = "",
+                NewValue = value,
+            });
+
+            var listed = _journal.ListRecords(TokenUser,
+                new JournalFilter { Kind = JournalKinds.ProductLogs, EntityId = entityId, FromUtc = DateTime.UtcNow.AddMinutes(-5) }).Value;
+
+            var record = Assert.Single(listed);
+
+            Assert.Equal(property, record.Property);
+            Assert.Equal(value, record.NewValue);
+            Assert.False(record.Rollbackable);
+            Assert.Equal(record.Id, _journal.GetRecord(record.Id, TokenUser).Value.Record.Id);
+        }
+
         [Fact]
         public async Task Rollback_ByRecord_NonAdminTokenOwner_IsForbidden()
         {

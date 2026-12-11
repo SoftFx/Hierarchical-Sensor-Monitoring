@@ -712,40 +712,6 @@ namespace HSMServer.Core.ProductLogs
         }
 
         /// <summary>
-        /// The product each value of the name field found in a tenant belongs to (the Store tab's volumes, #2043): the root
-        /// product that holds the name and reads it in that tenant (a log name of it, or its own name in its own tenant).
-        /// A value attached to no product is left out.
-        /// </summary>
-        public IReadOnlyDictionary<(LogTenant Tenant, string Name), (Guid ProductId, string ProductName)> ProductsOfStoreNames(
-            IEnumerable<(LogTenant Tenant, string Name)> values)
-        {
-            ArgumentNullException.ThrowIfNull(values);
-
-            var products = new Dictionary<(LogTenant, string), (Guid, string)>();
-
-            lock (_lock)
-            {
-                foreach (var (tenant, name) in values)
-                {
-                    if (string.IsNullOrEmpty(name) || products.ContainsKey((tenant, name)))
-                        continue;
-
-                    if (_cache.GetNameHolder(name) is not { } holder || !TryGetRoot(holder, out var product))
-                        continue;
-
-                    var model = ModelOf(product);
-                    var reads = model.Names.Any(n => n.Name == name && (n.Tenant ?? TenantOf(product)) == tenant)
-                                || name == product.DisplayName && tenant == TenantOf(product);
-
-                    if (reads)
-                        products[(tenant, name)] = (product.Id, product.DisplayName);
-                }
-            }
-
-            return products;
-        }
-
-        /// <summary>
         /// The log names a reader of these root products reads, per tenant (the read gate, #2039): each product's own name
         /// in its tenant and its other names in theirs, each once, ordered ordinally. A product whose stored row cannot be
         /// read gives its own name only. Unknown ids, products that are not roots, and the names deleted products left
@@ -1486,28 +1452,6 @@ namespace HSMServer.Core.ProductLogs
                     return ProductLogsResult<LogRuleSet>.Conflict($"The stored product type '{name}' of the product cannot be read ({TypeRowKey(name)}).");
 
                 return ProductLogsResult<LogRuleSet>.Ok(new LogRuleSet(_globalMasking, type is null ? [] : [type]));
-            }
-        }
-
-        /// <summary>
-        /// Journals a deletion of stored lines by filter (#2043, step 8.7, D4): one record per task, what it deleted with
-        /// (class, tenant, task id or the failed call's status, the lines counted at the preview, the filter), never a line.
-        /// A product's deletion is on the product's entity; one of a store name on the settings of all products.
-        /// </summary>
-        public const string LogDeletionJournalProperty = "Log deletion";
-
-        public const string LogDeletionStopJournalProperty = "Log deletion stopped";
-
-        public void JournalLogDeletion(Guid? productId, string property, IReadOnlyList<string> values, InitiatorInfo initiator)
-        {
-            ArgumentNullException.ThrowIfNull(values);
-
-            lock (_lock)
-            {
-                var product = productId is { } id && TryGetRoot(id, out var root) ? root : null;
-
-                Journal(product?.Id ?? GlobalSettingsEntityId, product?.Id, product?.DisplayName ?? "product logs", initiator,
-                    [.. values.Select(v => new JournalAppender.Change(property, "", v))]);
             }
         }
 

@@ -11,9 +11,7 @@
         ["products"] = "Products",
         ["names"] = "Names",
         ["types"] = "Product types",
-        ["store"] = "Store",
         ["hosts"] = "Hosts",
-        ["deletion"] = "Deletion",
     };
 }
 
@@ -523,40 +521,6 @@
             </div>
         </div>
 
-        <div class="tab-pane fade @(Model.Tab == "store" ? "show active" : null)" id="pl-pane-store" role="tabpanel" aria-labelledby="pl-tab-store">
-            <div id="plStoreBanner" class="alert alert-warning d-none" role="alert"></div>
-
-            <div class="d-flex align-items-center gap-2 mb-1">
-                <h6 class="mb-0">Storage classes</h6>
-                <button type="button" id="plStoreRefresh" class="btn btn-sm btn-outline-secondary">Refresh</button>
-            </div>
-            <p class="text-muted small mb-1" id="plStoreSummary"></p>
-            <table class="table table-sm mb-4">
-                <thead><tr><th>Class</th><th>Retention</th><th>Max disk</th><th>Disk</th><th>Lines kept</th></tr></thead>
-                <tbody id="plStoreClasses"></tbody>
-            </table>
-
-            <h6>Volumes</h6>
-            <p class="text-muted small mb-1">
-                Lines and bytes per log name, module and kind over a window, largest first. Reading them queries the store,
-                so they are read only when asked, and an answer is kept for 10 minutes.
-            </p>
-            <div id="plVolumesForm" class="d-flex flex-wrap align-items-center gap-2 mb-2">
-                <select id="plVolumesWindow" class="form-select form-select-sm" style="max-width: 160px;" aria-label="Window" data-error-key="window">
-                    <option value="1h">Last hour</option>
-                    <option value="24h" selected>Last 24 hours</option>
-                    <option value="7d">Last 7 days</option>
-                </select>
-                <button type="button" id="plVolumesLoad" class="btn btn-sm btn-outline-primary">Load volumes</button>
-                <input type="search" id="plVolumesFilter" class="form-control form-control-sm" style="max-width: 300px;" placeholder="Filter by name, product, module or kind" autocomplete="off" />
-            </div>
-            <p class="text-muted small mb-1 d-none" id="plVolumesNote"></p>
-            <table class="table table-sm">
-                <thead><tr><th>Class</th><th>Tenant</th><th>Name</th><th>Product</th><th>Module</th><th>Kind</th><th class="text-end">Lines</th><th class="text-end">Size</th></tr></thead>
-                <tbody id="plVolumes"></tbody>
-            </table>
-        </div>
-
         <div class="tab-pane fade @(Model.Tab == "hosts" ? "show active" : null)" id="pl-pane-hosts" role="tabpanel" aria-labelledby="pl-tab-hosts">
             <div id="plAllHostsBanner" class="alert alert-warning d-none" role="alert"></div>
 
@@ -588,94 +552,6 @@
                 <button type="button" id="plAllHostsNext" class="btn btn-sm btn-outline-secondary" disabled>Next</button>
                 <span class="text-muted small" id="plAllHostsNote"></span>
             </div>
-        </div>
-
-        <div class="tab-pane fade @(Model.Tab == "deletion" ? "show active" : null)" id="pl-pane-deletion" role="tabpanel" aria-labelledby="pl-tab-deletion">
-            <div id="plDeletionBanner" class="alert alert-warning d-none" role="alert"></div>
-
-            <p class="text-muted small mb-2">
-                Deletes stored log lines by filter. Preview first: the server counts what the filter matches in each storage class
-                and tenant. The confirmation deletes exactly what was previewed, within 10 minutes, once. Deleted lines cannot be restored.
-            </p>
-            <div id="plDeletionForm" class="row g-2 mb-2">
-                <div class="col-md-4">
-                    <label class="form-label small mb-0" for="plDeletionProduct">Product</label>
-                    <select id="plDeletionProduct" class="form-select form-select-sm" data-error-key="productId"></select>
-                </div>
-                <div class="col-md-4" id="plDeletionNameGroup">
-                    <label class="form-label small mb-0" for="plDeletionName">Store name</label>
-                    <input type="text" id="plDeletionName" class="form-control form-control-sm" autocomplete="off" maxlength="1024" placeholder="A name the store holds, for example of a deleted product" data-error-key="name" />
-                </div>
-                <div class="col-md-2" id="plDeletionTenantGroup">
-                    <label class="form-label small mb-0" for="plDeletionTenant">Tenant</label>
-                    <input type="text" id="plDeletionTenant" class="form-control form-control-sm" autocomplete="off" placeholder="All tenants" data-error-key="tenant" />
-                </div>
-                <div class="col-md-2">
-                    <label class="form-label small mb-0" for="plDeletionClass">Storage class</label>
-                    <select id="plDeletionClass" class="form-select form-select-sm" data-error-key="storageClass">
-                        <option value="">All classes</option>
-                    </select>
-                </div>
-                <div class="col-md-3">
-                    <label class="form-label small mb-0" for="plDeletionModule">Module</label>
-                    <input type="text" id="plDeletionModule" class="form-control form-control-sm" autocomplete="off" placeholder="Any module" data-error-key="module" />
-                </div>
-                <div class="col-md-3">
-                    <label class="form-label small mb-0" for="plDeletionKind">Kind</label>
-                    <input type="text" id="plDeletionKind" class="form-control form-control-sm" autocomplete="off" placeholder="Any kind" data-error-key="kind" />
-                </div>
-                <div class="col-md-3">
-                    <label class="form-label small mb-0" for="plDeletionFrom">From (UTC, inclusive)</label>
-                    <input type="datetime-local" step="1" id="plDeletionFrom" class="form-control form-control-sm" data-error-key="from" />
-                </div>
-                <div class="col-md-3">
-                    <label class="form-label small mb-0" for="plDeletionTo">To (UTC, exclusive; empty: now)</label>
-                    <input type="datetime-local" step="1" id="plDeletionTo" class="form-control form-control-sm" data-error-key="to" />
-                </div>
-                <div class="col-12">
-                    <label class="form-label small mb-0" for="plDeletionExtra">Extra filter (LogsQL, ANDed)</label>
-                    <input type="text" id="plDeletionExtra" class="form-control form-control-sm font-monospace" autocomplete="off" maxlength="4096" placeholder="For example level:debug. No '|', no SECRET[, no _time." data-error-key="extra" />
-                </div>
-                <div class="col-12 d-flex align-items-center gap-2">
-                    <button type="button" id="plDeletionPreview" class="btn btn-sm btn-outline-primary">Preview</button>
-                    <span class="text-muted small" id="plDeletionNote"></span>
-                </div>
-                <div class="col-12">
-                    <div id="plDeletionErrors" class="alert alert-danger d-none mb-0" role="alert"></div>
-                </div>
-            </div>
-
-            <div id="plDeletionResult" class="d-none mb-4">
-                <p class="mb-1" id="plDeletionSummary"></p>
-                <table class="table table-sm mb-2">
-                    <thead><tr><th>Class</th><th>Tenant</th><th>Status</th><th class="text-end">Lines</th><th>Largest groups</th><th>Filter</th></tr></thead>
-                    <tbody id="plDeletionTasks"></tbody>
-                </table>
-                <div id="plDeletionConfirm" class="d-none">
-                    <div class="d-flex align-items-center gap-2">
-                        <button type="button" id="plDeletionRun" class="btn btn-sm btn-danger">Delete these lines</button>
-                        <span class="text-muted small" id="plDeletionExpiry"></span>
-                    </div>
-                </div>
-                <p class="mb-0 small d-none" id="plDeletionOutcome"></p>
-            </div>
-
-            <div class="d-flex align-items-center gap-2 mb-1">
-                <h6 class="mb-0">Running deletions</h6>
-                <button type="button" id="plDeletionRefresh" class="btn btn-sm btn-outline-secondary">Refresh</button>
-            </div>
-            <p class="text-muted small mb-1" id="plDeletionClasses"></p>
-            <table class="table table-sm mb-4">
-                <thead><tr><th>Class</th><th>Task</th><th>Tenants</th><th>Started</th><th>Filter</th><th></th></tr></thead>
-                <tbody id="plDeletionRunning"></tbody>
-            </table>
-
-            <h6>Started from this server</h6>
-            <p class="text-muted small mb-1">Since the server started; every deletion and stop is also in the journal.</p>
-            <table class="table table-sm">
-                <thead><tr><th>At</th><th>By</th><th>Class</th><th>Tenant</th><th>Task</th><th class="text-end">Lines counted</th><th>Filter</th><th>Running</th></tr></thead>
-                <tbody id="plDeletionRecent"></tbody>
-            </table>
         </div>
     </div>
 </div>

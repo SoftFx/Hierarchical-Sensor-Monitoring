@@ -261,59 +261,6 @@ export interface StoreClass {
     maxDisk: string | null;
     nameField: string;
     tenants?: { tenant: string; streamFields: string[] }[];
-    // The last sample of the class's instance (step 8.6); null before the first.
-    disk?: StoreDisk | null;
-    // Only with ?hits=true.
-    hits?: StoreHits | null;
-}
-
-export interface StoreDisk {
-    sampledAt: string;
-    available: boolean;
-    status: string;
-    freeBytes: number | null;
-    totalBytes: number | null;
-    storedBytes: number | null;
-    readOnly: boolean;
-}
-
-export interface StoreHits {
-    status: string;
-    from: string;
-    to: string;
-    computedAt: string;
-    oldestDay: string | null;
-    totalLines: number;
-    days: { day: string; lines: number }[];
-    failures: string[];
-}
-
-// The volumes of the store over a window (LogVolumesDto, step 8.6). Names, modules and kinds are any text a writer
-// to the store chose.
-export interface LogVolumes {
-    window: string;
-    mode: string;
-    classes: {
-        name: string;
-        status: string;
-        from: string;
-        to: string;
-        computedAt: string;
-        truncated: boolean;
-        failures: string[];
-        volumes: LogVolume[];
-    }[];
-}
-
-export interface LogVolume {
-    tenant: string;
-    name: string;
-    module: string;
-    kind: string;
-    lines: number;
-    bytes: number;
-    productId: string | null;
-    productName: string | null;
 }
 
 // The hosts of every product (LogHostsListDto, step 8.6).
@@ -349,54 +296,6 @@ export interface LogStore {
     readPath: string;
     defaultClass: string | null;
     classes: StoreClass[];
-}
-
-// Deletion by filter (#2043, step 8.7): LogDeletionDtos.cs. Filters, names, modules and kinds are text.
-export interface LogDeletionRequest {
-    productId?: string | null;
-    name?: string | null;
-    tenant?: string | null;
-    storageClass?: string | null;
-    module?: string | null;
-    kind?: string | null;
-    from?: string | null;
-    to?: string | null;
-    extra?: string | null;
-}
-
-export interface LogDeletionPreview {
-    from: string;
-    to: string;
-    lines: number;
-    tasks: LogDeletionTaskPreview[];
-    // Null when nothing would be deleted or a task was not counted.
-    confirmationToken: string | null;
-    expiresAt: string | null;
-}
-
-export interface LogDeletionTaskPreview {
-    storageClass: string;
-    tenant: string;
-    filter: string;
-    status: string;
-    lines: number;
-    groups: { name: string | null; module: string | null; kind: string | null; lines: number }[];
-    truncated: boolean;
-}
-
-export interface LogDeletionRun {
-    tasks: { storageClass: string; tenant: string; filter: string; lines: number; taskId: string | null; status: string }[];
-}
-
-export interface LogDeletions {
-    mode: string;
-    classes: {
-        storageClass: string;
-        deletionAvailable: boolean;
-        running: { taskId: string; tenants: string[]; filter: string; startedAt: string | null }[];
-        failures: string[];
-    }[];
-    recent: { at: string; by: string; storageClass: string; tenant: string; taskId: string; lines: number; filter: string; running: boolean }[];
 }
 
 export interface HostRules {

@@ -66,10 +66,6 @@ namespace HSMServer.Core.Tests.Controllers
         private readonly User _admin = new("web-admin") { Id = Guid.NewGuid(), IsAdmin = true };
         private readonly User _viewer = new("web-viewer") { Id = Guid.NewGuid(), IsAdmin = false };
 
-        // A bundled store whose deletions are played back: task 5 runs in tenant 0:0.
-        private readonly LogStoreDeletions _deletions = new(LogStore.LogStoreDeletionsTests.Bundled(), new LogStore.LogStoreDeletionsTests.Reader(),
-            new LogStore.LogStoreDeletionsTests.Deleter { Tasks = [new LogStoreDeleteTask("5", [new LogTenant(0, 0)], "{product in (\"gone\")}", null)] });
-
 
         public ProductLogsControllerTests(ProductLogsPageFixture fixture, DatabaseRegisterFixture registerFixture)
             : base(fixture, registerFixture, addTestProduct: false)
@@ -580,6 +576,17 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Null(unknown.ProductId);
         }
 
+        // The Store and Deletion tabs left the page (#2034): a bookmarked address of theirs opens the page as it opens itself.
+        [Theory]
+        [InlineData("store")]
+        [InlineData("deletion")]
+        public void TheAddressOfARemovedTab_OpensTheDefaultTab(string tab)
+        {
+            var page = Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index(tab)).Model);
+
+            Assert.Equal("modules", page.Tab);
+        }
+
         [Fact]
         public async Task ThePage_OpensTheHostsTabWithTheFiltersOfTheLink_AndDropsAFilterItDoesNotKnow()
         {
@@ -599,16 +606,14 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(((string)null, (string)null), (unknown.HostPlatform, unknown.HostState));
         }
 
-        // The store and hosts tabs (#2043, step 8.6) answer what REST answers: the same validation keys.
+        // The Hosts tab (#2043, step 8.6) answers what REST answers: the same validation keys.
         [Fact]
-        public async Task TheStoreAndHostsTabReads_AnswerThe400KeysOfRest()
+        public void TheHostsTabRead_AnswersThe400KeysOfRest()
         {
-            var volumes = await Controller(_admin).Volumes("2h");
             var hosts = Controller(_admin).AllHosts(null, "macos", null, null, 501);
 
-            Assert.Equal((400, "window"), (StatusOf(volumes), string.Join(",", ErrorOf(volumes).Details.Keys)));
             Assert.Equal((400, "limit,platform"), (StatusOf(hosts), string.Join(",", ErrorOf(hosts).Details.Keys.Order(StringComparer.Ordinal))));
-            Assert.Equal(StatusOf(await Rest().GetLogVolumes("2h")), StatusOf(volumes));
+            Assert.Equal(StatusOf(Rest().GetLogHosts(null, "macos", null, null, 501)), StatusOf(hosts));
         }
 
         [Fact]
@@ -648,8 +653,7 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.FolderTenant), false, c => c.FolderTenant(_folderId)),
             new(nameof(ProductLogsController.Names), false, c => c.Names()),
             new(nameof(ProductLogsController.StoreNames), false, c => c.StoreNames()),
-            new(nameof(ProductLogsController.Store), false, c => c.Store(hits: true).GetAwaiter().GetResult()),
-            new(nameof(ProductLogsController.Volumes), false, c => c.Volumes("24h").GetAwaiter().GetResult()),
+            new(nameof(ProductLogsController.Store), false, c => c.Store()),
             new(nameof(ProductLogsController.AllHosts), false, c => c.AllHosts(product, "windows", "notApplied", 0, 50)),
             new(nameof(ProductLogsController.MaskingRules), false, c => c.MaskingRules()),
             new(nameof(ProductLogsController.ProductTypeSensors), false, c => c.ProductTypeSensors(type)),
@@ -658,7 +662,6 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.RemoveReportedModuleFolder), true, c => c.RemoveReportedModuleFolder(product, new RemoveReportedModuleFolderRequestDto { Module = "Api", Host = "host-a" })),
             new(nameof(ProductLogsController.SetProductTypeModules), true, c => c.SetProductTypeModules(type, new SetLogProductTypeModulesRequestDto { Modules = [], Parsings = [] })),
             new(nameof(ProductLogsController.HostRules), false, c => c.HostRules(product)),
-            new(nameof(ProductLogsController.Deletions), false, c => c.Deletions(CancellationToken.None).GetAwaiter().GetResult()),
 
             new(nameof(ProductLogsController.SetProductType), true, c => c.SetProductType(product, new SetProductLogTypeRequestDto { ProductType = type })),
             new(nameof(ProductLogsController.AddLogName), true, c => c.AddLogName(product, new AddLogNameRequestDto { Name = _legacyName })),
@@ -674,22 +677,9 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.SetMaskingRules), true, c => c.SetMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [] })),
             new(nameof(ProductLogsController.SetProductTypeSensors), true, c => c.SetProductTypeSensors(type,
                 new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, CancellationToken.None).GetAwaiter().GetResult()),
-            new(nameof(ProductLogsController.PreviewDeletion), true, c => c.PreviewDeletion(Deletion(), CancellationToken.None).GetAwaiter().GetResult()),
-            new(nameof(ProductLogsController.RunDeletion), true, c => c.RunDeletion(Confirmed(c), CancellationToken.None).GetAwaiter().GetResult()),
-            new(nameof(ProductLogsController.StopDeletion), true, c => c.StopDeletion("short", "5", CancellationToken.None).GetAwaiter().GetResult()),
             // A type no product has: the other is set on the product above.
             new(nameof(ProductLogsController.DeleteProductType), true, c => c.DeleteProductType(_spareType)),
         ];
-
-        private static LogDeletionRequestDto Deletion() => new() { Name = "gone", Tenant = "0:0", StorageClass = "short" };
-
-        // The deletion the page's user previewed, with its token (none when the preview was refused).
-        private static RunLogDeletionRequestDto Confirmed(ProductLogsController controller)
-        {
-            var preview = (controller.PreviewDeletion(Deletion(), CancellationToken.None).GetAwaiter().GetResult() as ObjectResult)?.Value as LogDeletionPreviewDto;
-
-            return new() { Name = "gone", Tenant = "0:0", StorageClass = "short", From = preview?.From, To = preview?.To, ConfirmationToken = preview?.ConfirmationToken };
-        }
 
         private static IEnumerable<MethodInfo> Actions() =>
             typeof(ProductLogsController).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
@@ -735,7 +725,7 @@ namespace HSMServer.Core.Tests.Controllers
             var store = new UnconfiguredLogStore();
 
             return new ProductLogsAdministrationService(_model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object, _hosts,
-                dryRun, null, storeOptions, addresses, deletions: _deletions);
+                dryRun, null, storeOptions, addresses);
         }
 
         private ProductLogsController Controller(User user, HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, LogStoreOptions storeOptions = null,

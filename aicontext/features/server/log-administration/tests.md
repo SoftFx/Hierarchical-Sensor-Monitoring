@@ -1,8 +1,8 @@
 # Tests: product logs administration page
 
-> Owner: server | Last reviewed: 2026-12-10 | Canonical: yes
+> Owner: server | Last reviewed: 2026-12-11 | Canonical: yes
 
-The page of #2043 (step 8.3: the shell, Products and Names; step 8.4: the Product types tab; step 8.6: the Store and Hosts tabs; step 8.7: the Deletion tab) and the seams of step 8.1. The seams' own matrix is in `feature.md` (Tests); this file covers the page.
+The page of #2043 (step 8.3: the shell, Products and Names; step 8.4: the Product types tab; step 8.6: the Hosts tab) and the seams of step 8.1. The seams' own matrix is in `feature.md` (Tests); this file covers the page.
 
 ## Controller (`Controllers/ProductLogsControllerTests.cs`)
 
@@ -14,7 +14,7 @@ Over the real log model, cache and configuration database, with a cookie `User` 
 - **The REST envelopes.** For an invalid tenant, a padded name, an unknown type, an unknown source kind (`sources[1].kind`), a short folder tenant and an invalid tenant on remove, the page and `/api/v1` answer the same status (422), `error` and `details` keys.
 - **409.** A sources draft read before someone else saved is the same 409 body as REST (`changed meanwhile`) and changes nothing; so is one whose type changed since (`expectedTypeRevision`); read again, the same draft saves.
 - **The picker.** `Products` lists a typed product with its type and logs in use, and an idle one without.
-- **The page.** `Index("products", id)` selects the product; `NAMES` opens the names tab; no tab or an unknown one opens `modules`, and an unknown product selects nothing. The Playwright `admin_page_access` spec checks that the page from the menu opens on `modules` with `modules`, `kinds` first in the strip, and that the Products tab still opens by a click. The initial JSON of a product named `<img src=x onerror=alert(1)>…` has no `<` or `>` (`<` escapes) and parses back to the name.
+- **The page.** `Index("products", id)` selects the product; `NAMES` opens the names tab; no tab or an unknown one opens `modules`, and so do `store` and `deletion`, the tabs that left the page (#2034), and an unknown product selects nothing. The Playwright `admin_page_access` spec checks that the page from the menu opens on `modules` with `modules`, `kinds` first in the strip, and that the Products tab still opens by a click. The initial JSON of a product named `<img src=x onerror=alert(1)>…` has no `<` or `>` (`<` escapes) and parses back to the name.
 - **Attach and remove.** A name added with a tenant (the Attach of a store name) is a name of the product and in `Names`; removing it with its tenant takes it away.
 - **The Product types tab (8.4).** The operations table holds its reads (`Store`, `MaskingRules`, `ProductTypeSensors`, `HostRules`) and writes (`CreateProductType`, `UpdateProductType`, `DeleteProductType` of a type no product has, `SetProductTypeSources`, `SetProductTypeRules`, `SetMaskingRules`, `SetProductTypeSensors`), so the admin-only, antiforgery, journal and GET-changes-nothing tests above cover them; the snapshot also holds the revisions of the masking of all types and of the type's sensors.
   - **422 as REST:** rules refused by the model (`parsingRules[0].steps[0].pattern`, `parsingRules[1].steps[0].values`, `maskingRules[0].pattern`, `classRoutes[0].class`, `defaultClass`) and by the mapper (`parsingRules[0].steps[1].kind`), type sources (`sources[0].include`), the masking of all types (`rules[1].kind`), sensors (`sensors[0].periodMinutes`, `sensors[1].name`) and a bad type name: the page and `/api/v1` answer the same status, `error` and keys, and nothing is journaled.
@@ -27,89 +27,32 @@ Over the real log model, cache and configuration database, with a cookie `User` 
 
 `Mcp/HsmMcpWireTests.Wire_NoLogOfTheSdk_HoldsAToolsArguments_UnderTheServersTraceLevel` sends a real tools/call of `get_log_product_type` with a marker as its argument through the in-memory host at Trace. No captured log holds the marker, and no `ModelContextProtocol` log is below Information. A second case adds configuration that asks for `ModelContextProtocol.Server.McpServer` at Trace (for every provider and for the capturing one) and a code filter at Trace: the same holds. **Fail-first:** without the floor in `AddHsmMcpServer`, the SDK's Trace log of the received message holds the argument.
 
-## The Store and Hosts tabs (step 8.6)
+## The Hosts tab (step 8.6)
 
-`LogStore/LogStoreUsageTests.cs` runs `LogStoreUsage` over a fake store client and clock:
+`Controllers/ProductLogsApiControllerTests.Hosts.cs`, over the real log model:
 
-- **The queries.** Volumes are one query per tenant of the class, `stats by ("<name field>", module, kind) count() lines, sum_len(_msg) bytes | sort by (bytes desc) | limit 1001`, with the window's `Start`/`End` and `maxRows` 1000; the window is `1h`, `24h` or `7d` only. The lines per day are `stats by (_time:1d) count()` over the retention plus a day, added up over the tenants, with the oldest day that has a line; a class without a known retention goes back 400 days.
-- **Cache and single flight.** An answer is kept 10 minutes per class and window, then read again; a failed one is not kept. Three callers of the same read share one query per tenant. A class runs one read at a time (`MaxInFlight` 1) while another class is not held up. A caller that gives up does not cancel the read the others share.
-- **Deadline and bounds.** A read past its deadline is `timeout` ("not read within 0.2 s") and its class answers the next read. 1001 rows of a tenant are cut to 1000 with `truncated`. A tenant the store refuses is `7:0: Refused`, without the store's message. With the store off nothing is asked.
+- `logs/hosts` lists the hosts of two products with platform, versions, state, problem, skipped sources and the sources reported in another state than `ok` (#2101: a source `error` with its comment is listed, an `ok` one is not, nor one last posted an hour before the host's report), the local Vector configuration line of each host (#2118 part 8: valid on a Linux host, invalid on a Windows one, none on a host whose agent sends no comment), filtered by product, platform and state and paged; `list_log_hosts` is its twin and refuses a token that is not an administrator's. A platform, state, offset or limit out of bounds is 400 on its key; without a host configuration service it is 503.
 
-`LogStore/LogStoreSensorsTests.EachClassesSample_IsKeptForTheStoreTab_AndAFailureByItsStatusOnly`: each class's sample reaches `LogStoreUsage`, a failure by its status only.
+`ProductLogsApiControllerTests` and `ProductLogsControllerTests` hold the action in their operations tables (admin only, GETs change nothing) and the service's seam table. `ProductLogsControllerTests` also opens `?tab=hosts&platform=&state=` (an unknown value is dropped) and answers the page read's 400 keys as REST.
 
-`Controllers/ProductLogsApiControllerTests.StoreHosts.cs`, over the real log model:
+## Playwright: `product_logs/hosts.spec.ts`
 
-- `logs/store` shows each class's last disk sample, and with `hits` its lines per day and oldest day, without the store's message.
-- `logs/volumes` links each name to the product that reads it in its tenant (a name `<img src=x onerror=alert(1)>…` attached to none has no product); a window that is not one of three is 400 under `window` and asks the store nothing; with no store the answer is empty and the window a day.
-- `get_log_store` (with `includeHits`) and `get_log_volumes` answer what the service does, and refuse a token that is not an administrator's.
-- `logs/hosts` lists the hosts of two products with platform, versions, state, problem, skipped sources and the sources reported in another state than `ok` (#2101: a source `error` with its comment is listed, an `ok` one is not, nor one last posted an hour before the host's report), the local Vector configuration line of each host (#2118 part 8: valid on a Linux host, invalid on a Windows one, none on a host whose agent sends no comment), filtered by product, platform and state and paged; `list_log_hosts` is its twin. A platform, state, offset or limit out of bounds is 400 on its key; without a host configuration service it is 503.
+Against a local server with no reporting host: the hosts' answers are played back with `page.route`.
 
-`ProductLogsApiControllerTests` and `ProductLogsControllerTests` hold the new actions in their operations tables (admin only, GETs change nothing) and the service's seam table. `ProductLogsControllerTests` also opens `?tab=hosts&platform=&state=` (an unknown value is dropped) and answers the page reads' 400 keys as REST.
-
-**Fail-first.** With each change below, the named tests fail (red, then restored):
-
-- volumes not shared (`CallersAskingForTheSameRead…`); no gate per class (`OneQueryOfAClass…`); no cache (`AnAnswer_IsKept…`, `TheStore_ShowsEachClassesLastDiskSample…`); no deadline (`AReadPastItsDeadline…`); the store's message in a failure (`ATenantTheStoreRefuses…`, `TheStore_Shows…`);
-- the admin check dropped from the volumes and hosts reads (`ACallerWhoIsNotAnAdministrator…`, `AViewerPastTheAttribute…`, `TheVolumesAndStoreMcpTools…`); names mapped without their tenant (`TheVolumes_GiveEachNameItsProduct…`); no row cap (`TheRowsOfATenant_AreBounded…`, `TheVolumes_AreOneServerBuiltQuery…`).
-
-## Playwright: `product_logs/store_hosts.spec.ts`
-
-Against a local server with no log store: the store's and the hosts' answers are played back with `page.route`.
-
-- **Store.** The classes show retention, max disk, the disk sample and the oldest day kept. No `Volumes` request is made until **Load volumes**; then the rows show, a store name `<img src=x onerror=alert(1)>…` as text (no `img` element, no alert), its product a link, and the window sent is the one chosen.
 - **Hosts.** `?tab=hosts&platform=linux&state=behind` opens the tab with those filters and sends them (offset 0); a host and its problem with markup show as text, and a source it reports in error as `src-containers: error — <detail>` (#2101); Next asks for offset 100; changing a filter starts at offset 0 again and moves the address.
-- **The server itself.** Without a store the Store tab and Load volumes say the store is not configured; `AllHosts?limit=501` and `Volumes?window=2h` are 400 under their keys; the Hosts tab says no host matches and the Products tab's own hosts table stays empty.
+- **The server itself.** `AllHosts?limit=501` is 400 under `limit`; the Hosts tab says no host matches and the Products tab's own hosts table stays empty.
 
-## Deletion by filter (step 8.7)
+## What the removed deletion by filter left (#2034)
 
-`LogStore/LogStoreDeletionsTests.cs` (the core, over fake read and delete clients and a fixed clock):
-
-- The filter per class and tenant is `{product in (…)} AND module:=… AND kind:=… AND _time:[from, to) AND (extra)`; without a window everything up to now, rounded down to the second; an end after now is now; `from` after `to` is 422 under `from`.
-- No product or name: 422 under `name`, nothing planned. An extra filter with `|` (bare, in double, single or back quotes), `SECRET[` (any case), unbalanced or closing parentheses (`x) OR (*`), an unclosed quote, `_time` or `#` is 422 under `extra`; one of 4 KB is taken, one byte more refused.
-- An existing store's class without a delete login is 409 and listed as unavailable without asking the store; with one it is planned. The store off is 409; an unknown class 422.
-- The preview counts each task with the read login, gives the groups and a token, and deletes nothing. A task the store did not count gets no token and is named by its status only, also in the server log (`WarnCapture`: the store's message is absent). Nothing to delete gets no token.
-- The token runs exactly its deletion once (a second run is 422). Another extra, no extra, another module, kind, name, class, an earlier start, a later end or the window left out: 422 and nothing starts, and the refused attempt does not spend the token. Another user, an expired token, a tampered MAC or count, garbage, an empty token and one of another key (another process): refused.
-- A task the store refused to start is answered by its status; the others run.
-- The list keeps the tasks whose tenants are all the class's own, asks each store instance once, and names a failed listing by tenant and status. A stop of an id that is not a running task of the class's tenants (another tenant's, an unknown id, a non-numeric id, an unknown class) is 404 and the store is not asked to stop; a running one is stopped with the target of its tenant; a stop while the tasks cannot be listed is 409.
-
-`LogStore/VictoriaLogsClientTests.cs`: `run_task` posts the form `filter` under `/logs/<class>/delete/` with the tenant headers and the delete login; `active_tasks` of the bundled store is read without a login and parsed (tenants, filter, start time); `stop_task` sends `task_id` in the query and a non-numeric id is refused before any request; an answer without a task id and a refused call are failures by status.
-
-`LogStore/LogStoreConfigTests.cs`: a class delete login and a tenant's own; none means `CanDelete` false; a bad secret name switches the logs off; the bundled store can delete without a login.
-
-`Controllers/ProductLogsApiControllerTests.Deletion.cs` (the service over the real log model):
-
-- A product's deletion deletes its own display name in its tenant and the name it was given in `7:0`, each task with the extra; the run starts both, is journaled once per task with the administrator, the product and "42 line(s) counted at the preview; filter {…}", and no group name (what the store read).
-- A store name is deleted in its tenant or in every tenant and class.
-- No product or name, both, a tenant with a product, an unknown tenant, a refused extra: 422; an unknown product 404 (preview and run); nothing is counted or journaled.
-- A token previewed by one cookie user is refused to another (422 under `confirmationToken`, nothing starts or is journaled), then taken by the same user over the bearer route (the token binds the user, not the credential), once.
-- The store's words are in no answer and no journal: a count refused is `refused` with no token, a start refused is a 409 naming the status and journaled as "not started (Refused)" on the global entry ("product logs").
-- An existing store without a delete login: preview 409, `deletionAvailable` false in the list and in `logs/store`, the store not asked. With one: true, and the login is never shown. The bundled store: true. Without a store: preview 409, stop 404, the list `mode: off`.
-- The list shows the class's own running task only; a stop of another tenant's task, an unknown id or an unknown class is 404 and journals nothing; a stop of its own is journaled with class, tenant, task and filter.
-- MCP `preview_log_deletion` answers the counts with no token and no expiry; without a name it is refused; with read rights only it is refused before the store is asked; there is no run or stop tool.
-
-The REST and page operations tables hold the four new actions (preview, run and stop are writes; the list is a read), so a non-administrator is refused each, a read-only token reads the list only, GETs change nothing and every POST validates the antiforgery token. `ManagementApiSwaggerTests` pins their status codes; the MCP tool count is 82.
-
-`caddy/test-log-store.sh`: the store's own `/delete/active_tasks` answers 200 inside the compose network (so a 404 through Caddy is Caddy's); `/logs/short/delete/run_task`, `active_tasks`, `stop_task` (with and without `task_id`), `delete/`, `DELETE/run_task` and two `..` paths to `delete/run_task` are 404 by GET and POST, anonymous, as a reader, as an administrator and with the write login, on `hsm.example.com` and the catch-all; the class without write logins (`long`) goes to the app; no task was started and the line is still there.
-
-**Fail-first.** With each change below the named tests fail (red, then restored):
-
-- no `|` check: the three quoted-pipe cases of `AnExtraFilterThatCouldWidenTheDeletion_IsRefused`; no `SECRET[` check: its two `SECRET[` cases; `CheckFilter` skipped: its parentheses, quote, `_time` and `#` cases and the 4 KB test;
-- the user left out of the MAC: `ATokenOfAnotherUser_IsRefused`, `ATokenPreviewedByOneUser_IsRefusedToAnother…`; the filters left out: eight cases of `ATokenOfAnotherDeletion_IsRefused_AndNothingStarts`; no expiry check: `AnExpiredToken_IsRefused`; no used-token check: `ThePreviewsToken_RunsExactlyThatDeletion_OnceAndOnlyOnce`, `ATokenPreviewedByOneUser…`;
-- a stop that does not look the id up among the class's tasks: `AStopOfAnIdThatIsNotARunningTaskOfTheClassesTenants_IsNotFound…` (3 cases), `AStopOfARunningTaskOfTheClass…`, `TheList_ShowsTheRunningTasks…`; `CanDelete` always true: the existing-store tests of the core, the config, the list and `logs/store`; no names check: `WithoutAProductOrAStoreName_NothingIsPlanned`;
-- a Caddy image with `/logs/<class>/delete/*` added to the read allow-list: `caddy/test-log-store.sh` fails ("path /logs/short/delete/run_task: status 400, expected 404").
-
-## Playwright: `product_logs/deletion.spec.ts`
-
-Against a local server with no log store: the store's answers are played back with `page.route`.
-
-- **Preview and confirm.** A store name of markup, a tenant, a class and an extra are sent with the antiforgery header; the counts, the groups (`<img …> / api / main: 40`) and the filter show as text with no `img` element and no alert; **Delete 42 line(s)** sends the same request with the window the preview answered and its token; the outcome names the task, and the list read again shows it running and among those started from this server. The class without deletion is named.
-- **A change drops the confirmation.** After a preview, typing in the form hides the confirmation and says to preview again; a preview with a task not counted offers none.
-- **A refused extra** (422 under `extra`) marks its field and shows the message; **Stop** sends the class and the task id.
-- **The server itself.** Without a store the tab says so and Preview is disabled; `PreviewDeletion` without the antiforgery token is 400; `Deletions` answers `mode: off`.
+- `ProductLogs/StoredLogDeletionRecordsTests.cs`: the journal records of deletions an earlier build ran (`Log deletion`: a started task and one the store refused) and stopped (`Log deletion stopped`), put into a real journal database byte for byte as that build wrote them. The server lists and opens them, writes records of its own beside them, restarts, and each record is byte for byte as it was. The feature had no other rows.
+- `JournalAdministrationServiceTests.ListRecords_RecordOfTheRemovedLogDeletion_*`: both records list by kind and entity and open through the journal's administration service.
+- `LogStore/LogStoreConfigTests.cs`: an existing store's `Delete` logins are still read and checked (a bad secret name switches the logs off) and kept by the resave of every start.
+- `caddy/test-log-store.sh`: the bundled store refuses its own `/delete/active_tasks`, `run_task` and `stop_task` (400) inside the compose network; through Caddy `/logs/short/delete/run_task`, `active_tasks`, `stop_task` (with and without `task_id`), `delete/`, `DELETE/run_task` and two `..` paths to `delete/run_task` are 404 by GET and POST, anonymous, as a reader, as an administrator and with the write login, on `hsm.example.com` and the catch-all; the class without write logins (`long`) goes to the app; the line is still there. **Fail-first:** a Caddy image with `/logs/<class>/delete/*` added to the read allow-list fails ("path /logs/short/delete/run_task: status 400, expected 404").
 
 ## Views (`Views/EncodedOutputViewTests.cs`)
 
 - `Views/ProductLogs/Index.cshtml` renders a product, folder and type named `<img src=x onerror=alert(1)>` plus `</script><script>alert(2)</script>`: no `<img src=x`, one `</script>` only (the block's own), the antiforgery input, and the JSON block parses back to the exact name. The type to open (`typeName`, the same markup) and the section are in the block the same way, and the Product types pane is markup of the view only.
-- The Store and Hosts panes (step 8.6) are markup of the view only, and so is the Deletion pane (step 8.7: its preview, run and running-task ids are there); no tab says "coming" any more. `?tab=hosts` carries a known platform in the JSON block and drops an unknown state. No id of the page is used twice. **Fail-first:** with the Hosts tab's first ids (`plHosts`, `plHostsBanner`, already the Products tab's per-product hosts table) the test fails; Playwright had shown the tab writing into the hidden Products table.
+- The Hosts pane (step 8.6) is markup of the view only; the Store and Deletion panes and tabs are not on the page (#2034); no tab says "coming" any more. `?tab=hosts` carries a known platform in the JSON block and drops an unknown state. No id of the page is used twice. **Fail-first:** with the Hosts tab's first ids (`plHosts`, `plHostsBanner`, already the Products tab's per-product hosts table) the test fails; Playwright had shown the tab writing into the hidden Products table.
 - `Views/Home/_MetaInfo.cshtml` of a product shows `administerLogs_<id>` to an administrator and not to a viewer.
 
 ## REST twin (`Controllers/ProductLogsApiControllerTests.cs`)
@@ -119,7 +62,7 @@ Against a local server with no log store: the store's answers are played back wi
 
 ## Playwright (`src/tests/Autotests/product_logs/`)
 
-- `admin_page_access.spec.ts`: an administrator opens the page from Configuration; the Deletion tab shows its Preview and moves `?tab=`; `?tab=names` opens Names; a POST without the token is 400; a viewer has no menu item, gets 401 for the page and for `Products`.
+- `admin_page_access.spec.ts`: an administrator opens the page from Configuration; the Store and Deletion tabs are not on it, their old addresses (`?tab=store`, `?tab=deletion`) open the page as it opens itself and their page reads are 404; `?tab=names` opens Names; a POST without the token is 400; a viewer has no menu item, gets 401 for the page and for `Products`.
 - `names_sources.spec.ts` (serial, one product): the product page's "Administer logs" deep-links the product; a name `<img src=x onerror=alert(1)>…` shows as text on both tabs with no `img` element and no alert, its product link opens the Products tab, and it is removed; a folder source without a mask gets `is-invalid` on its mask field, then saves and appears in the effective sources; a draft saved after another write gets "Changed by someone else", keeps the typed value, and Reload drops it; the conventional root added from the kind select is saved switched off and shows so in the effective sources; with the first product's type request held (`page.route`) and its answer given a source in flight, picking a second product and then releasing the held answer leaves the second product's name, picker and (empty) sources on the page, and Save sends the second product's id with its own empty list (red on the bundle before the selection generation: the first product's source appeared).
 
 - `types_tab.spec.ts` (serial, one type created and deleted by the spec): a type is created from the tab (the address follows `?tab=types&type=&section=rules`); a parse rule whose pattern names no group gets `is-invalid` on its pattern and changes no revision; fixed, it saves (revision + 1) and reads back with the id the server gave; a type source's fingerprint lines `1.5` is marked and the save sends nothing until it is `3`, which reads back; rules saved after another write (a POST with the page's token at the read revision) show "Changed by someone else", keep the typed value, and Reload brings the other write (its default class); a sensor whose save is answered with the store's dry-run refusal (played back with `page.route`, no store runs locally) shows it on its filter and stays dirty, a filter with a pipe is the server's own 422 on the filter, a fixed one saves, and the same name as an average is refused on its statistic with "Rename it"; with the sensors save held (`page.route`), the sensor's fields, Add and Save are disabled and the card `aria-busy`; released, the answer is applied, the fields are enabled again holding what was sent and the draft is clean, and an edit typed then stays (red on the bundle before the lock: the field stayed enabled during the save); a drop value and a sensor name made of markup read back as text with no `img` element and no alert; the type is deleted after a confirmation that names it.

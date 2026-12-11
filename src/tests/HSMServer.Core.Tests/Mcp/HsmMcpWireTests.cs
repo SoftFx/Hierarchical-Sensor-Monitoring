@@ -145,12 +145,8 @@ namespace HSMServer.Core.Tests.Mcp
             // The admin page's seams (#2043).
             "get_log_store",
 
-            // The store and hosts tabs (#2043, step 8.6).
-            "get_log_volumes",
+            // The Hosts tab (#2043, step 8.6).
             "list_log_hosts",
-
-            // Deletion by filter: the preview only, without a token (#2043, step 8.7).
-            "preview_log_deletion",
         ];
 
 
@@ -791,7 +787,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(82, tools.Count);
+                Assert.Equal(80, tools.Count);
 
                 foreach (var tool in tools)
                 {

@@ -1,6 +1,6 @@
 # Feature: Product logs: the store connection
 
-> Owner: server | Last reviewed: 2026-12-05 | Canonical: yes
+> Owner: server | Last reviewed: 2026-12-11 | Canonical: yes
 > Scope: where product logs are stored and how HSM reaches the store (#2036, step 1 of epic #2034, ADR-0026 points 5, 6, 20, 23, 24): the `LogStore` settings section, the write and read addresses, logins and tenants of each storage class, the bundled store in compose (VictoriaLogs per class behind HSM's Caddy), and the read client (health, the names found, the store's drop counters). The log model that uses it is `aicontext/features/server/product-logs/feature.md` (#2037); the plan is `docs/initiatives/product-logs.md`.
 
 ---
@@ -33,7 +33,6 @@ Off by default. A server without the `LogStore` section, or with `"Mode": "Off"`
         "Retention": "60d",
         "Write": { "User": "hsm-writer", "PasswordSecret": "short-write" },
         "Read": { "User": "hsm-reader", "PasswordSecret": "short-read" },
-        "Delete": { "User": "hsm-deleter", "PasswordSecret": "short-delete" },
         "Tenants": [
           { "AccountId": 0, "ProjectId": 0, "StreamFields": "product,host,module,kind" },
           { "AccountId": 7, "ProjectId": 0, "StreamFields": "service",
@@ -47,7 +46,7 @@ Off by default. A server without the `LogStore` section, or with `"Mode": "Off"`
 
 - A class is a store address: `WriteUrl` is where hosts post (`/insert/jsonline` is appended), `ReadUrl` where HSM reads (empty: `WriteUrl`). Both are absolute http(s) addresses with an optional path prefix, no query and no login.
 - `QueryUrl` and `UiUrl` (#2042) are the store's addresses for readers outside HSM (`ILogQueryAddresses`): `QueryUrl` the address they query (empty: `ReadUrl`, which is often an address inside HSM's network; neither set: no address, never `WriteUrl`), `UiUrl` the store's web UI for a person (empty: none), which the log-based sensors link to. `QueryUrl` is checked at start, and no answer of this branch gives it: the log catalog that did is on the branch `feature/2034-first-design-extras`. Both are absolute http(s) addresses without a query; an address with a user part is never shown to readers. The bundled store has neither: it is read from outside only through HSM's read gate (#2039, `aicontext/features/server/log-read-gate/feature.md`).
-- Its proxy decides who may write which tenant. The settings model that as class → tenants → write login: a tenant's `Write`/`Read`/`Delete` replace the class's (`Delete`, optional since step 8.7 of #2043: the login HSM deletes by filter with; without it the class or tenant cannot be deleted from), so a proxy that chooses the tenant by login is described with one write login per tenant (ADR-0026, point 24). An agent receives only the logins of its folder's tenant (step 3).
+- Its proxy decides who may write which tenant. The settings model that as class → tenants → write login: a tenant's `Write`/`Read` replace the class's, so a proxy that chooses the tenant by login is described with one write login per tenant (ADR-0026, point 24). An agent receives only the logins of its folder's tenant (step 3). A `Delete` login (of a class or a tenant), which the deletion by filter of an earlier build used, is still read, checked and written back, and nothing uses it: HSM deletes no lines from a store.
 - `StreamFields` (comma-separated) are exactly the stream fields the tenant's lines already use (ADR-0026, point 2); `NameField` holds the log name (point 1). A `StreamFields` that lists both `application` and `log` and neither `module` nor `kind` (the stamped fields before #2118) is rewritten at startup to `module` and `kind` in place, kept by the settings resave, with a startup warning naming the change; any other list is left as set.
 - `Retention` as the store's `-retentionPeriod` (`60d`, `1y`, `4w`; a bare number counts months): agents keep a file that was not delivered that long (the delivery-bound retention). Empty or unreadable: unknown (an unreadable value is a startup warning, not an error).
 - The hosts' sinks to an existing store send compressed bodies (zstd; ADR-0026, point 5). That is the host configuration's business (step 3); nothing of it is configured here.
@@ -65,7 +64,7 @@ Plus two lines in `.env` (`aicontext/architecture/docker.md`, "Product logs"): `
 |---|---|
 | Write address | `https://<HSM_DOMAIN>/logs/<class>` (`PublicUrl` replaces `https://<HSM_DOMAIN>`) |
 | Write login | user `tenant-<account>-<project>`, password in `Config/LogStoreSecrets/logs-<class>-<account>-<project>` (`LogStoreConfig.BundledWriteLogin`) |
-| Read address | `http://logs-<class>:9428/logs/<class>`, inside the compose network, no login; also where HSM deletes (the stores run with `-delete.enable`; Caddy answers 404 to `/logs/<class>/delete/*`, step 8.7) |
+| Read address | `http://logs-<class>:9428/logs/<class>`, inside the compose network, no login. The stores run without `-delete.enable`, so they refuse their delete API even there; Caddy answers 404 to `/logs/<class>/delete/*` |
 | Stream fields, name field | `product,host,module,kind`; `product` |
 | Retention | `HSM_LOGS_<CLASS>_RETENTION` (compose passes the short and long values to the app as well as to the stores); without it 60d for `short`, 365d for `long` |
 | Disk cap | `HSM_LOGS_<CLASS>_MAX_DISK` (the store's `-retention.maxDiskSpaceUsageBytes`; compose passes it to the app too, #2043); without it 50GiB. The app only shows it (`LogStoreTarget.MaxDisk`, `GET /api/v1/logs/store`): a value that is not a size (bytes, or a number with `KB`…`PB` or `KiB`…`PiB`) is a startup warning, without the value, and shown as unknown; logs stay on. An existing store's disk cap is unknown |
@@ -91,13 +90,12 @@ A typed `HttpClient` (`AddLogStore`). Singletons hold it for the server's lifeti
 - `GetFieldValuesAsync` / `GetNameValuesAsync`: the values of a field with their line counts (`stream_field_values` when the field is a stream field of the tenant, else `field_values`), `Truncated` when as many came back as were asked for. `GetTenantNameValuesAsync` adds up the classes of a tenant; one class that cannot be read fails the answer, so a name never looks gone because its store was away.
 - `GetDropCountersAsync`: `/metrics` of the class's instance: `vl_rows_dropped_total` by `reason` and `vl_too_long_lines_skipped_total`, the lines the store answered 200 for and then dropped (ADR-0026, point 20); from the same answer (#2038) the free and total space of the data volume (`vl_free_disk_space_bytes`, `vl_total_disk_space_bytes`), what the data takes (`vl_data_size_bytes`, storage and index added up) and whether the storage turned read-only (`vl_storage_is_read_only`). Per instance, not per tenant. An existing store's proxy must let the read login reach `/metrics`.
 - `QueryAsync` (#2041): a LogsQL statistics query as a POST form to `/select/logsql/query` (the query, `extra_filters` or `extra_stream_filters` with the names in scope, so a long scope is no URL), answered as NDJSON rows of text values, at most the rows asked for (`Truncated` past them), with the caller's timeout. Used by the sensors from logs (`aicontext/features/server/log-sensors/feature.md`) and their dry run.
-- The delete client (`ILogStoreDeleteClient`, the same class, step 8.7 of #2043): `StartDeleteAsync` posts the form `filter` to `/delete/run_task` in the target's tenant and answers the task id; `GetDeleteTasksAsync` reads `/delete/active_tasks` (every tenant's tasks with their tenants, normalized filter and start time: the store does not scope it by tenant); `StopDeleteAsync` posts `/delete/stop_task?task_id=` (digits only, checked before any request). An existing store is called with the class's or tenant's optional `Delete` login (`LogStoreTarget.Delete`; `CanDelete` is true for the bundled store or with that login); the bundled store at the read address with no login. What deletes and who may is in `aicontext/features/server/log-administration/feature.md` ("The Deletion tab").
 
 At startup, with a store configured, `LogStoreStartupCheck` reports each class and tenant once after 10 s: reachable or why not, latency, drops so far.
 
 ### Diagnostic sensors (#2038)
 
-With a store configured, `LogStoreSensorsService` samples each class's instance every 5 minutes (first after a minute), through the first tenant of the class and its read login, into the self-monitoring product (`LogStoreSensors`, created on a class's first sample). Each class's last sample is also kept in memory by `LogStoreUsage` for the Store tab of the administration page and `logs/store` (`disk`; a failure by its status only; `aicontext/features/server/log-administration/feature.md`):
+With a store configured, `LogStoreSensorsService` samples each class's instance every 5 minutes (first after a minute), through the first tenant of the class and its read login, into the self-monitoring product (`LogStoreSensors`, created on a class's first sample):
 
 | Sensor | Value | Status and alert |
 |---|---|---|
