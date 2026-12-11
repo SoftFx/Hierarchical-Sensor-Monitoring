@@ -130,7 +130,7 @@ The probe registers **two separately pinned sets**:
    of the monitored services (not excluded ones, unlabelled under `composeOnly`, one-offs or
    completed jobs), exited ones included. Posted **only when the set changes** (and once after each
    probe start; the set is not persisted): value = how many, status always Ok, the comment naming
-   them `<container> (<project>/<service>)` (sorted, at most 20, then `and N more`; none at 0).
+   them `<container> (<project>/<service>)` (sorted, at most 20, then `and N more`, the same limit again for the ones not reported; none at 0).
    The default alert, value > 0, sends a warning (⚠) notification with no status change, the
    pattern of the other Docker warnings (the server has no Warning status: a posted Warning would
    be stored as Error); it fires once per posted value above 0 (a change of the set, or the post
