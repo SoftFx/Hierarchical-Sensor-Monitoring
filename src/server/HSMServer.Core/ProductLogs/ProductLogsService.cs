@@ -1,3 +1,4 @@
+using HSMCommon.Extensions;
 using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
 using HSMServer.Core.Cache;
 using HSMServer.Core.DataLayer;
@@ -45,17 +46,17 @@ namespace HSMServer.Core.ProductLogs
 
         public static ProductLogsResult<T> Invalid(IDictionary<string, string[]> errors) => new(default, ProductLogsOutcome.Invalid, errors, null);
 
-        public static ProductLogsResult<T> Invalid(string key, string message) => Invalid(new Dictionary<string, string[]> { [key] = [message] });
+        public static ProductLogsResult<T> Invalid(string key, params string[] messages) => Invalid(new Dictionary<string, string[]> { [key] = messages });
 
         public static ProductLogsResult<T> Conflict(string message) => new(default, ProductLogsOutcome.Conflict, null, message);
     }
 
 
-    /// <summary>A source in effect for a product: its own, its type's, or a convention source it did not list.</summary>
     /// <summary>
-    /// A source of the product's host configuration. <see cref="ModuleFolder"/> is set only on the sources the server
-    /// generates from the product's module table and its type's tree (#2118): the composer knows them by it, never by
-    /// their id, so no source an administrator wrote or a stored row holds is taken for one.
+    /// A source in effect for a product: its own, its type's, or a convention source it did not list.
+    /// <see cref="ModuleFolder"/> is set only on the sources the server generates from the product's module table and its
+    /// type's tree (#2118): the composer knows them by it, never by their id, so no source an administrator wrote or a
+    /// stored row holds is taken for one.
     /// </summary>
     public sealed record EffectiveLogSource(LogSource Source, bool FromProductType, bool Implicit, ModuleFolderSource ModuleFolder = null);
 
@@ -107,17 +108,6 @@ namespace HSMServer.Core.ProductLogs
     public sealed record ProductLogsSummary(Guid ProductId, string ProductName, Guid? FolderId, string ProductType, bool HasLogs, bool Unreadable);
 
 
-    /// <summary>
-    /// The log model of products (#2037, ADR-0026): the product type and log names of each root product, the log sources of
-    /// products and product types, the parsing, masking and class rules of each type, the masking rules of all types and
-    /// the tenant of each folder. Kept in memory, stored in rows of its own (see <see cref="ProductLogsEntity"/>), changed
-    /// through this class only. Every change runs under one lock, writes the database first and publishes only after the
-    /// write landed. Every change leaves `productLogs` journal records. Authorization is the caller's (administrators only).
-    ///
-    /// A log name belongs to one product: the names share one namespace with root product names, held by the cache
-    /// (<see cref="ITreeValuesCache.TryClaimLogName"/>). A product with logs in use also has its own name claimed, so a
-    /// deleted product's names stay reserved (orphaned) until an administrator releases them.
-    /// </summary>
     /// <summary>The log names the products a reader sees give it, per tenant (the read gate, #2039).</summary>
     public interface ILogReadableNames
     {
@@ -140,6 +130,17 @@ namespace HSMServer.Core.ProductLogs
     }
 
 
+    /// <summary>
+    /// The log model of products (#2037, ADR-0026): the product type and log names of each root product, the log sources of
+    /// products and product types, the parsing, masking and class rules of each type, the masking rules of all types and
+    /// the tenant of each folder. Kept in memory, stored in rows of its own (see <see cref="ProductLogsEntity"/>), changed
+    /// through this class only. Every change runs under one lock, writes the database first and publishes only after the
+    /// write landed. Every change leaves `productLogs` journal records. Authorization is the caller's (administrators only).
+    ///
+    /// A log name belongs to one product: the names share one namespace with root product names, held by the cache
+    /// (<see cref="ITreeValuesCache.TryClaimLogName"/>). A product with logs in use also has its own name claimed, so a
+    /// deleted product's names stay reserved (orphaned) until an administrator releases them.
+    /// </summary>
     public sealed class ProductLogsService : IDisposable, ILogReadableNames, IModuleFolderReports
     {
         public const string JournalEnviroment = "Product logs";
@@ -168,7 +169,6 @@ namespace HSMServer.Core.ProductLogs
         private readonly ITreeValuesCache _cache;
         private readonly IJournalService _journal;
         private readonly ILogStoreSettings _store;
-        private readonly Func<DateTime> _clock;
 
         private readonly Dictionary<Guid, ProductLogs> _products = [];
         private readonly Dictionary<string, LogProductType> _types = new(StringComparer.Ordinal);
@@ -192,14 +192,12 @@ namespace HSMServer.Core.ProductLogs
         public event Action<Guid> SourcesChanged;
 
 
-        public ProductLogsService(IDatabaseCore database, ITreeValuesCache cache, IJournalService journal, ILogStoreSettings store,
-            Func<DateTime> clock = null)
+        public ProductLogsService(IDatabaseCore database, ITreeValuesCache cache, IJournalService journal, ILogStoreSettings store)
         {
             _database = database ?? throw new ArgumentNullException(nameof(database));
             _cache = cache ?? throw new ArgumentNullException(nameof(cache));
             _journal = journal ?? throw new ArgumentNullException(nameof(journal));
             _store = store ?? new UnconfiguredLogStore();
-            _clock = clock ?? (() => DateTime.UtcNow);
 
             Load();
 
@@ -275,16 +273,12 @@ namespace HSMServer.Core.ProductLogs
                 var next = current with { ProductType = typeName };
 
                 if (ProductLogsValidator.ChannelConflicts(EffectiveSources(next).Select(s => s.Source)) is { Count: > 0 } conflicts)
-                    return ProductLogsResult<ProductLogsView>.Invalid(new Dictionary<string, string[]> { ["productType"] = [.. conflicts] });
+                    return ProductLogsResult<ProductLogsView>.Invalid("productType", [.. conflicts]);
 
                 if (AdministratorSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
                     return ProductLogsResult<ProductLogsView>.Invalid("productType", $"The product type is refused: {tooMany}.");
 
-                if (Save(product, next, initiator, [new("Product type", current.ProductType ?? "", typeName ?? "")]) is { } failure)
-                    return ProductLogsResult<ProductLogsView>.Conflict(failure);
-
-                SourcesChanged?.Invoke(productId);
-                return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+                return SaveSources(product, next, initiator, [new("Product type", current.ProductType ?? "", typeName ?? "")]);
             }
         }
 
@@ -312,7 +306,7 @@ namespace HSMServer.Core.ProductLogs
                 if (!_cache.TryClaimLogName(name, productId, out var holder))
                     return ProductLogsResult<ProductLogsView>.Conflict(HolderMessage(name, holder));
 
-                var next = current with { Names = [.. current.Names, new LogNameEntry(name, tenant, origin, _clock(), initiator?.Info ?? initiator?.Type.ToString())] };
+                var next = current with { Names = [.. current.Names, new LogNameEntry(name, tenant, origin, DateTime.UtcNow, initiator?.Info ?? initiator?.Type.ToString())] };
 
                 if (Save(product, next, initiator, [new("Log name", "", Describe(name, tenant))]) is { } failure)
                 {
@@ -380,18 +374,14 @@ namespace HSMServer.Core.ProductLogs
                 if (errors.Any)
                     return ProductLogsResult<ProductLogsView>.Invalid(errors.ToDictionary());
 
-                if (_unreadableRows.Contains(ProductRowKey(product.Id)))
-                    return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(ProductRowKey(product.Id)));
-
-                if (expectedRevision is { } expected && expected != current.Revision)
-                    return ProductLogsResult<ProductLogsView>.Conflict(
-                        $"The log model of product '{product.DisplayName}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+                if (RefusedWrite(product, current, expectedRevision) is { } refused)
+                    return refused;
 
                 // The disabled ids name sources of the product's type: a change of the type since the read would make them
                 // switch off a source the caller never saw. A product without a type has no type revision to expect.
                 if (expectedTypeRevision is { } expectedType)
                 {
-                    long? typeRevision = current.ProductType is { } typeName && _types.TryGetValue(typeName, out var productType) ? productType.Revision : null;
+                    var typeRevision = TypeOfModel(current)?.Revision;
 
                     if (typeRevision != expectedType)
                         return ProductLogsResult<ProductLogsView>.Conflict(typeRevision is null
@@ -402,13 +392,9 @@ namespace HSMServer.Core.ProductLogs
                 var next = current with { Sources = normalized, DisabledTypeSourceIds = disabled };
 
                 if (ProductLogsValidator.ChannelConflicts(EffectiveSources(next).Select(s => s.Source)) is { Count: > 0 } conflicts)
-                    return ProductLogsResult<ProductLogsView>.Invalid(new Dictionary<string, string[]> { ["sources"] = [.. conflicts] });
+                    return ProductLogsResult<ProductLogsView>.Invalid("sources", [.. conflicts]);
 
-                if (Save(product, next, initiator, SourceChanges(current.Sources, normalized, current.DisabledTypeSourceIds, disabled)) is { } failure)
-                    return ProductLogsResult<ProductLogsView>.Conflict(failure);
-
-                SourcesChanged?.Invoke(productId);
-                return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+                return SaveSources(product, next, initiator, SourceChanges(current.Sources, normalized, current.DisabledTypeSourceIds, disabled));
             }
         }
 
@@ -432,14 +418,10 @@ namespace HSMServer.Core.ProductLogs
                 if (!TryGetRoot(productId, out var product))
                     return ProductLogsResult<ProductLogsView>.NotFound();
 
-                if (_unreadableRows.Contains(ProductRowKey(product.Id)))
-                    return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(ProductRowKey(product.Id)));
-
                 var current = ModelOf(product);
 
-                if (expectedRevision is { } expected && expected != current.Revision)
-                    return ProductLogsResult<ProductLogsView>.Conflict(
-                        $"The log model of product '{product.DisplayName}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+                if (RefusedWrite(product, current, expectedRevision) is { } refused)
+                    return refused;
 
                 static string Describe(LogModuleFolder row) => $"{row.Module}: {row.Folder}";
 
@@ -459,11 +441,7 @@ namespace HSMServer.Core.ProductLogs
                 if (AdministratorSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
                     return ProductLogsResult<ProductLogsView>.Invalid("modules", $"The module table is refused: {tooMany}.");
 
-                if (Save(product, next, initiator, changes) is { } failure)
-                    return ProductLogsResult<ProductLogsView>.Conflict(failure);
-
-                SourcesChanged?.Invoke(productId);
-                return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+                return SaveSources(product, next, initiator, changes);
             }
         }
 
@@ -486,7 +464,7 @@ namespace HSMServer.Core.ProductLogs
         /// <see cref="ProductLogsValidator.MaxKinds"/> with the report's kinds and not without them, leaves out all the kinds
         /// of the report: the folder is taken, the row has no declared kinds (those it had are cleared, so the kinds read are
         /// always the module's latest accepted declaration, or none), and the answer says the kinds were left out for the
-        /// cap. A folder that passes <see cref="ProductLogsValidator.MaxKinds"/> without its kinds is refused, as before.
+        /// cap. A folder that passes <see cref="ProductLogsValidator.MaxKinds"/> without its kinds is refused.
         /// The declared kinds of a row are read (part 5c): see <see cref="KindsOfRow"/>.
         /// </summary>
         public string ReportModuleFolder(Guid productId, string host, string module, string folder, InitiatorInfo initiator,
@@ -499,9 +477,9 @@ namespace HSMServer.Core.ProductLogs
                 return $"The log folder report is refused: {problem}";
 
             var refusedKinds = new ProductLogsValidator.Errors();
+            IReadOnlyList<LogDeclaredKind> takenKinds = [];
 
-            // Null: the report's kinds are left out for a cap, and the row has none.
-            IReadOnlyList<LogDeclaredKind> takenKinds = null;
+            // Why all the report's kinds are left out, and the row has none.
             string capProblem = null;
 
             if (declaredKinds.Count > ProductLogsValidator.MaxKindsPerModule)
@@ -519,11 +497,11 @@ namespace HSMServer.Core.ProductLogs
 
                 var current = ModelOf(product);
                 var rows = current.ModuleFolders.ToList();
-                var index = rows.FindIndex(row => row.IsReported && row.Module == module && string.Equals(row.Host, host, StringComparison.OrdinalIgnoreCase));
+                var index = IndexOfReported(rows, module, host);
                 var previousKinds = index >= 0 ? rows[index].DeclaredKinds : [];
 
                 // The product-wide caps, over the kinds of the product's other reported rows and this row's as reported now.
-                if (takenKinds is { Count: > 0 })
+                if (takenKinds.Count > 0)
                 {
                     var others = rows.Where((row, i) => row.IsReported && i != index).SelectMany(row => row.DeclaredKinds).ToList();
                     var kindCount = others.Count + takenKinds.Count;
@@ -535,7 +513,7 @@ namespace HSMServer.Core.ProductLogs
                         capProblem = $"the product's declared-kind cap is reached: their text would take about {kindBytes} bytes, at most {ProductLogsValidator.MaxDeclaredKindBytes}";
 
                     if (capProblem is not null)
-                        takenKinds = null;
+                        takenKinds = [];
                 }
 
                 if (index < 0 && rows.Count(row => row.IsReported) >= ProductLogsValidator.MaxReportedModuleFolders)
@@ -543,7 +521,7 @@ namespace HSMServer.Core.ProductLogs
 
                 // A cap clears the row's kinds (part 5c): kinds kept from an earlier report would go on being read as if the
                 // module still declared them.
-                var next = new LogModuleFolder { Module = module, Folder = folder, Origin = LogSourceOrigin.Collector, Host = host, DeclaredKinds = takenKinds ?? [] };
+                var next = new LogModuleFolder { Module = module, Folder = folder, Origin = LogSourceOrigin.Collector, Host = host, DeclaredKinds = takenKinds };
                 var type = TypeOfModel(current);
 
                 ProductLogs With(LogModuleFolder row)
@@ -560,7 +538,7 @@ namespace HSMServer.Core.ProductLogs
 
                 // The product's module sources, its declared kinds' included (part 5c). Past the cap with the report's kinds
                 // and not without them, the kinds are left out and the folder is taken; past it without them, the report is
-                // refused as before.
+                // refused.
                 var nextModel = With(next);
 
                 if (ModuleSourcesProblem(current, type, nextModel, type) is { } tooMany)
@@ -568,14 +546,13 @@ namespace HSMServer.Core.ProductLogs
                     if (next.DeclaredKinds.Count == 0)
                         return $"The log folder report is refused: {tooMany}.";
 
-                    var bare = next with { DeclaredKinds = [] };
+                    next = next with { DeclaredKinds = [] };
+                    nextModel = With(next);
 
-                    if (ModuleSourcesProblem(current, type, With(bare), type) is { } bareTooMany)
+                    if (ModuleSourcesProblem(current, type, nextModel, type) is { } bareTooMany)
                         return $"The log folder report is refused: {bareTooMany}.";
 
                     capProblem = tooMany;
-                    next = bare;
-                    nextModel = With(bare);
                 }
 
                 // What is answered once the folder was taken: the kinds left out for a cap, or each kind refused by its index.
@@ -601,6 +578,10 @@ namespace HSMServer.Core.ProductLogs
                 return partial;
             }
         }
+
+        // The row a module reported from the host (null: for every host); -1 when there is none.
+        private static int IndexOfReported(List<LogModuleFolder> rows, string module, string host) =>
+            rows.FindIndex(row => row.IsReported && row.Module == module && string.Equals(row.Host, host, StringComparison.OrdinalIgnoreCase));
 
         // A reported row as the journal names it: the module, the host and the folder, then the kinds it declared (name and
         // mask; '+' marks a start pattern or VRL).
@@ -644,17 +625,13 @@ namespace HSMServer.Core.ProductLogs
                 if (!TryGetRoot(productId, out var product))
                     return ProductLogsResult<ProductLogsView>.NotFound();
 
-                if (_unreadableRows.Contains(ProductRowKey(product.Id)))
-                    return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(ProductRowKey(product.Id)));
-
                 var current = ModelOf(product);
 
-                if (expectedRevision is { } expected && expected != current.Revision)
-                    return ProductLogsResult<ProductLogsView>.Conflict(
-                        $"The log model of product '{product.DisplayName}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+                if (RefusedWrite(product, current, expectedRevision) is { } refused)
+                    return refused;
 
                 var rows = current.ModuleFolders.ToList();
-                var index = rows.FindIndex(row => row.IsReported && row.Module == module && string.Equals(row.Host, host, StringComparison.OrdinalIgnoreCase));
+                var index = IndexOfReported(rows, module, host);
 
                 if (index < 0)
                     return ProductLogsResult<ProductLogsView>.NotFound(
@@ -663,12 +640,8 @@ namespace HSMServer.Core.ProductLogs
                 var removed = rows[index];
                 rows.RemoveAt(index);
 
-                if (Save(product, current with { ModuleFolders = rows }, initiator,
-                        [new("Reported module folder", DescribeReported(removed), "")]) is { } failure)
-                    return ProductLogsResult<ProductLogsView>.Conflict(failure);
-
-                SourcesChanged?.Invoke(productId);
-                return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+                return SaveSources(product, current with { ModuleFolders = rows }, initiator,
+                    [new("Reported module folder", DescribeReported(removed), "")]);
             }
         }
 
@@ -722,13 +695,8 @@ namespace HSMServer.Core.ProductLogs
 
                 void Add(LogTenant tenant, string name)
                 {
-                    if (string.IsNullOrEmpty(name))
-                        return;
-
-                    if (!names.TryGetValue(tenant, out var set))
-                        names[tenant] = set = new SortedSet<string>(StringComparer.Ordinal);
-
-                    set.Add(name);
+                    if (!string.IsNullOrEmpty(name))
+                        names.GetOrAdd(tenant, () => new SortedSet<string>(StringComparer.Ordinal)).Add(name);
                 }
 
                 foreach (var id in productIds.Distinct())
@@ -762,15 +730,9 @@ namespace HSMServer.Core.ProductLogs
                 if (!_products.TryGetValue(deletedProductId, out var model) || model.OrphanedAt is null)
                     return ProductLogsResult<IReadOnlyList<string>>.NotFound();
 
-                try
-                {
-                    _database.RemoveProductLogs(deletedProductId);
-                }
-                catch (Exception ex)
-                {
-                    _logger.Error(ex, $"The log model of the deleted product {deletedProductId} could not be removed");
+                if (!TryWrite(() => _database.RemoveProductLogs(deletedProductId),
+                        $"The log model of the deleted product {deletedProductId} could not be removed"))
                     return ProductLogsResult<IReadOnlyList<string>>.Conflict("The names could not be released: the database refused the change.");
-                }
 
                 _products.Remove(deletedProductId);
 
@@ -799,23 +761,39 @@ namespace HSMServer.Core.ProductLogs
         public ProductLogsResult<LogProductType> GetProductType(string name)
         {
             lock (_lock)
-            {
-                if (UnreadableType(name) is { } unreadable)
-                    return unreadable;
-
-                return name is not null && _types.TryGetValue(name, out var type) ? ProductLogsResult<LogProductType>.Ok(type) : ProductLogsResult<LogProductType>.NotFound();
-            }
+                return RefusedType(name, null, out var type) ?? ProductLogsResult<LogProductType>.Ok(type);
         }
 
         // Under the lock: the conflict of a type whose stored row cannot be read, null otherwise.
         private ProductLogsResult<LogProductType> UnreadableType(string name) =>
             name is not null && _unreadableRows.Contains(TypeRowKey(name)) ? ProductLogsResult<LogProductType>.Conflict(UnreadableMessage(TypeRowKey(name))) : null;
 
+        // Under the lock: why the type cannot be given or changed (its stored row cannot be read, there is none, or it is not
+        // of the revision the caller read); null, with the type, otherwise.
+        private ProductLogsResult<LogProductType> RefusedType(string name, long? expectedRevision, out LogProductType type)
+        {
+            type = null;
+
+            if (UnreadableType(name) is { } unreadable)
+                return unreadable;
+
+            if (name is null || !_types.TryGetValue(name, out type))
+                return ProductLogsResult<LogProductType>.NotFound();
+
+            return expectedRevision is { } expected && expected != type.Revision
+                ? ProductLogsResult<LogProductType>.Conflict(
+                    $"The product type '{name}' changed meanwhile (revision {type.Revision}, the request expected {expected}): read it again.")
+                : null;
+        }
+
         public IReadOnlyList<Guid> ProductsOfType(string name)
         {
             lock (_lock)
-                return [.. _products.Values.Where(p => p.OrphanedAt is null && p.ProductType == name).Select(p => p.ProductId)];
+                return [.. ModelsOfType(name).Select(p => p.ProductId)];
         }
+
+        // A deleted product's model keeps its type but cannot be given another: it does not hold the type.
+        private IEnumerable<ProductLogs> ModelsOfType(string name) => _products.Values.Where(p => p.OrphanedAt is null && p.ProductType == name);
 
         public ProductLogsResult<LogProductType> CreateType(string name, string description, InitiatorInfo initiator)
         {
@@ -837,9 +815,7 @@ namespace HSMServer.Core.ProductLogs
                 if (_types.ContainsKey(name))
                     return ProductLogsResult<LogProductType>.Conflict($"The product type '{name}' exists already.");
 
-                var type = new LogProductType { Name = name, Description = description, Revision = 1 };
-
-                return SaveType(null, type, initiator, [new("Product type", "", name)]);
+                return SaveType(new LogProductType { Name = name, Description = description }, initiator, [new("Product type", "", name)]);
             }
         }
 
@@ -853,16 +829,13 @@ namespace HSMServer.Core.ProductLogs
 
             lock (_lock)
             {
-                if (UnreadableType(name) is { } unreadable)
-                    return unreadable;
-
-                if (name is null || !_types.TryGetValue(name, out var current))
-                    return ProductLogsResult<LogProductType>.NotFound();
+                if (RefusedType(name, null, out var current) is { } refused)
+                    return refused;
 
                 if (current.Description == description)
                     return ProductLogsResult<LogProductType>.Ok(current);
 
-                return SaveType(current, current with { Description = description, Revision = current.Revision + 1 }, initiator,
+                return SaveType(current with { Description = description }, initiator,
                     [new("Description", current.Description ?? "", description ?? "")]);
             }
         }
@@ -871,28 +844,17 @@ namespace HSMServer.Core.ProductLogs
         {
             lock (_lock)
             {
-                if (UnreadableType(name) is { } unreadable)
-                    return unreadable;
+                if (RefusedType(name, null, out var current) is { } refused)
+                    return refused;
 
-                if (name is null || !_types.TryGetValue(name, out var current))
-                    return ProductLogsResult<LogProductType>.NotFound();
-
-                // A deleted product's model keeps its type but cannot be given another: it does not hold the type.
-                var users = _products.Values.Where(p => p.ProductType == name && p.OrphanedAt is null).ToList();
+                var users = ModelsOfType(name).ToList();
 
                 if (users.Count > 0)
                     return ProductLogsResult<LogProductType>.Conflict(
                         $"The product type '{name}' is the type of {users.Count} product(s) ({string.Join(", ", users.Take(10).Select(p => NameOf(p)))}): set another type on them first.");
 
-                try
-                {
-                    _database.RemoveLogProductType(name);
-                }
-                catch (Exception ex)
-                {
-                    _logger.Error(ex, $"The product type {name} could not be removed");
+                if (!TryWrite(() => _database.RemoveLogProductType(name), $"The product type {name} could not be removed"))
                     return ProductLogsResult<LogProductType>.Conflict("The product type could not be removed: the database refused the change.");
-                }
 
                 _types.Remove(name);
                 Journal(TypeEntityId(name), null, $"product type {name}", initiator, [new("Product type", name, "")]);
@@ -908,15 +870,8 @@ namespace HSMServer.Core.ProductLogs
         {
             lock (_lock)
             {
-                if (UnreadableType(name) is { } unreadable)
-                    return unreadable;
-
-                if (name is null || !_types.TryGetValue(name, out var current))
-                    return ProductLogsResult<LogProductType>.NotFound();
-
-                if (expectedRevision is { } expected && expected != current.Revision)
-                    return ProductLogsResult<LogProductType>.Conflict(
-                        $"The product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+                if (RefusedType(name, expectedRevision, out var current) is { } refused)
+                    return refused;
 
                 var errors = new ProductLogsValidator.Errors();
                 var normalized = ProductLogsValidator.NormalizeSources(sources, ofType: true, errors, existing: current.Sources);
@@ -924,28 +879,22 @@ namespace HSMServer.Core.ProductLogs
                 if (errors.Any)
                     return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
 
-                var next = current with { Sources = normalized, Revision = current.Revision + 1 };
+                var next = current with { Sources = normalized };
 
                 if (ProductLogsValidator.ChannelConflicts(normalized) is { Count: > 0 } own)
-                    return ProductLogsResult<LogProductType>.Invalid(new Dictionary<string, string[]> { ["sources"] = [.. own] });
+                    return ProductLogsResult<LogProductType>.Invalid("sources", [.. own]);
 
                 // A channel the type takes must not be one a product of the type reads already.
                 var conflicts = new List<string>();
 
-                foreach (var product in _products.Values.Where(p => p.OrphanedAt is null && p.ProductType == name))
+                foreach (var product in ModelsOfType(name))
                     foreach (var conflict in ProductLogsValidator.ChannelConflicts(EffectiveSources(product, next).Select(s => s.Source)))
                         conflicts.Add($"Product '{NameOf(product)}': {conflict}");
 
                 if (conflicts.Count > 0)
-                    return ProductLogsResult<LogProductType>.Invalid(new Dictionary<string, string[]> { ["sources"] = [.. conflicts.Take(20)] });
+                    return ProductLogsResult<LogProductType>.Invalid("sources", [.. conflicts.Take(20)]);
 
-                var result = SaveType(current, next, initiator, SourceChanges(current.Sources, normalized, [], []), rulesChanged: false);
-
-                if (result.Success)
-                    foreach (var productId in ProductsOfTypeUnlocked(name))
-                        SourcesChanged?.Invoke(productId);
-
-                return result;
+                return SaveTypeSources(next, initiator, SourceChanges(current.Sources, normalized, [], []), rulesChanged: false);
             }
         }
 
@@ -965,15 +914,8 @@ namespace HSMServer.Core.ProductLogs
 
             lock (_lock)
             {
-                if (UnreadableType(name) is { } unreadable)
-                    return unreadable;
-
-                if (name is null || !_types.TryGetValue(name, out var current))
-                    return ProductLogsResult<LogProductType>.NotFound();
-
-                if (expectedRevision is { } expected && expected != current.Revision)
-                    return ProductLogsResult<LogProductType>.Conflict(
-                        $"The product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+                if (RefusedType(name, expectedRevision, out var current) is { } refused)
+                    return refused;
 
                 var next = current with
                 {
@@ -981,7 +923,6 @@ namespace HSMServer.Core.ProductLogs
                     MaskingRules = rules.MaskingRules,
                     ClassRoutes = rules.ClassRoutes,
                     DefaultClass = rules.DefaultClass,
-                    Revision = current.Revision + 1,
                 };
 
                 ProductLogsValidator.CheckHostRules(new LogRuleSet(_globalMasking, [next]), "rules", errors);
@@ -1000,7 +941,7 @@ namespace HSMServer.Core.ProductLogs
                 if (changes.Count == 0)
                     return ProductLogsResult<LogProductType>.Ok(current);
 
-                return SaveType(current, next, initiator, changes);
+                return SaveType(next, initiator, changes);
             }
         }
 
@@ -1028,15 +969,8 @@ namespace HSMServer.Core.ProductLogs
 
             lock (_lock)
             {
-                if (UnreadableType(name) is { } unreadable)
-                    return unreadable;
-
-                if (name is null || !_types.TryGetValue(name, out var current))
-                    return ProductLogsResult<LogProductType>.NotFound();
-
-                if (expectedRevision is { } expected && expected != current.Revision)
-                    return ProductLogsResult<LogProductType>.Conflict(
-                        $"The product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.");
+                if (RefusedType(name, expectedRevision, out var current) is { } refused)
+                    return refused;
 
                 // Each parsing is a program of its own on the hosts (a remap in the file of each kind that chose it), checked
                 // above as the agents check it; the type's shared pipeline does not change with the tree.
@@ -1045,7 +979,6 @@ namespace HSMServer.Core.ProductLogs
                     Modules = modules,
                     Parsings = parsings,
                     SwitchedOffKinds = switchedOffKinds ?? current.SwitchedOffKinds,
-                    Revision = current.Revision + 1,
                 };
 
                 var changes = new List<JournalAppender.Change>();
@@ -1063,21 +996,14 @@ namespace HSMServer.Core.ProductLogs
                 // composition cuts the total at the cap).
                 var tooMany = new List<string>();
 
-                foreach (var product in _products.Values.Where(p => p.OrphanedAt is null && p.ProductType == name))
+                foreach (var product in ModelsOfType(name))
                     if (AdministratorSourcesProblem(product, current, product, next) is { } problem)
                         tooMany.Add($"Product '{NameOf(product)}': {problem}.");
 
                 if (tooMany.Count > 0)
-                    return ProductLogsResult<LogProductType>.Invalid(new Dictionary<string, string[]> { ["modules"] = [.. tooMany.Take(20)] });
+                    return ProductLogsResult<LogProductType>.Invalid("modules", [.. tooMany.Take(20)]);
 
-                var result = SaveType(current, next, initiator, changes);
-
-                // The sources of the products of the type change with its kinds.
-                if (result.Success)
-                    foreach (var productId in ProductsOfTypeUnlocked(name))
-                        SourcesChanged?.Invoke(productId);
-
-                return result;
+                return SaveTypeSources(next, initiator, changes);
             }
         }
 
@@ -1097,7 +1023,7 @@ namespace HSMServer.Core.ProductLogs
             long? expectedRevision = null)
         {
             var errors = new ProductLogsValidator.Errors();
-            rules = WithIds(rules ?? [], "mask");
+            rules = WithIds(rules ?? []);
             ProductLogsValidator.CheckMaskingRules(rules, "maskingRules", errors);
 
             if (errors.Any)
@@ -1127,19 +1053,14 @@ namespace HSMServer.Core.ProductLogs
                 if (changes.Count == 0)
                     return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Ok(_globalMasking);
 
-                try
+                var saved = TryWrite(() => _database.PutLogSettings(new LogSettingsEntity
                 {
-                    _database.PutLogSettings(new LogSettingsEntity
-                    {
-                        MaskingRules = [.. rules.Select(ProductLogsEntityMapper.ToEntity)],
-                        Revision = _globalMaskingRevision + 1,
-                    });
-                }
-                catch (Exception ex)
-                {
-                    _logger.Error(ex, "The masking rules of all types could not be saved");
+                    MaskingRules = [.. rules.Select(ProductLogsEntityMapper.ToEntity)],
+                    Revision = _globalMaskingRevision + 1,
+                }), "The masking rules of all types could not be saved");
+
+                if (!saved)
                     return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Conflict("The masking rules could not be saved: the database refused the change.");
-                }
 
                 _globalMasking = rules;
                 _globalMaskingRevision++;
@@ -1255,10 +1176,7 @@ namespace HSMServer.Core.ProductLogs
                         lock (_lock)
                         {
                             if (TryGetRoot(productId, out var product) && !Knows(product, value.Name, tenant))
-                            {
-                                var result = AddLogName(productId, value.Name, tenant, InitiatorInfo.AsSystemInfo("log store"), LogNameOrigin.Store);
-                                attached = result.Success;
-                            }
+                                attached = AddLogName(productId, value.Name, tenant, InitiatorInfo.AsSystemInfo("log store"), LogNameOrigin.Store).Success;
                         }
                     }
 
@@ -1269,6 +1187,8 @@ namespace HSMServer.Core.ProductLogs
             return states;
         }
 
+
+        // === What the sensors from logs, the generation and the agents read ===
 
         /// <summary>
         /// What the sensors from logs run on at a tick (#2041), read under one lock: every root product whose logs are in use
@@ -1286,30 +1206,14 @@ namespace HSMServer.Core.ProductLogs
                         continue;
 
                     var tenant = TenantOf(product);
-                    var names = new List<(string Name, LogTenant Tenant)> { (product.DisplayName, tenant) };
+                    var names = model.Names.Select(entry => (entry.Name, entry.Tenant ?? tenant))
+                        .Prepend((product.DisplayName, tenant)).Distinct();
 
-                    foreach (var entry in model.Names)
-                    {
-                        var name = (entry.Name, entry.Tenant ?? tenant);
-
-                        if (!names.Contains(name))
-                            names.Add(name);
-                    }
-
-                    products.Add(new LogSensorProduct(product.Id, product.DisplayName, names));
+                    products.Add(new LogSensorProduct(product.Id, product.DisplayName, [.. names]));
                 }
 
                 return products;
             }
-        }
-
-
-        // === What the generation and the agents read ===
-
-        public LogRuleSet GetRuleSet()
-        {
-            lock (_lock)
-                return new LogRuleSet(_globalMasking, [.. _types.Values.OrderBy(t => t.Name, StringComparer.Ordinal)]);
         }
 
         /// <summary>
@@ -1431,7 +1335,7 @@ namespace HSMServer.Core.ProductLogs
                 {
                     // Deleted while this model did not run (a downgraded server, say): its names stay reserved.
                     if (model.OrphanedAt is null && model.HasLogs)
-                        TrySave(model with { OrphanedAt = _clock() }, "a product deleted while the log model was not running");
+                        TrySave(model with { OrphanedAt = DateTime.UtcNow }, "a product deleted while the log model was not running");
 
                     ClaimAll(_products[model.ProductId]);
                     continue;
@@ -1515,7 +1419,7 @@ namespace HSMServer.Core.ProductLogs
                             {
                                 if (model.HasLogs)
                                 {
-                                    var orphaned = model with { OrphanedAt = _clock(), LastSeenOwnName = product.DisplayName };
+                                    var orphaned = model with { OrphanedAt = DateTime.UtcNow, LastSeenOwnName = product.DisplayName };
 
                                     if (TrySave(orphaned, "a deleted product"))
                                         Journal(product.Id, product.Id, product.DisplayName, InitiatorInfo.System,
@@ -1524,7 +1428,7 @@ namespace HSMServer.Core.ProductLogs
                                 else
                                 {
                                     _products.Remove(product.Id);
-                                    TryRemove(product.Id);
+                                    TryWrite(() => _database.RemoveProductLogs(product.Id), $"The log model of product {product.Id} could not be removed");
                                     _cache.ReleaseLogName(product.DisplayName, product.Id);
                                 }
                             }
@@ -1560,7 +1464,7 @@ namespace HSMServer.Core.ProductLogs
                 {
                     if (_cache.TryClaimLogName(oldName, product.Id, out var holder))
                     {
-                        names.Add(new LogNameEntry(oldName, oldTenant, LogNameOrigin.FormerName, _clock(), initiator.Info ?? initiator.Type.ToString()));
+                        names.Add(new LogNameEntry(oldName, oldTenant, LogNameOrigin.FormerName, DateTime.UtcNow, initiator.Info ?? initiator.Type.ToString()));
                         changes.Add(new("Log name", "", $"{Describe(oldName, oldTenant)} (former name)"));
                     }
                     else
@@ -1574,7 +1478,7 @@ namespace HSMServer.Core.ProductLogs
             }
             else if (current.HasLogs && oldTenant != newTenant && !names.Any(n => n.Name == oldName && n.Tenant == oldTenant))
             {
-                names.Add(new LogNameEntry(oldName, oldTenant, LogNameOrigin.FormerTenant, _clock(), initiator.Info ?? initiator.Type.ToString()));
+                names.Add(new LogNameEntry(oldName, oldTenant, LogNameOrigin.FormerTenant, DateTime.UtcNow, initiator.Info ?? initiator.Type.ToString()));
                 changes.Add(new("Log name", "", $"{Describe(oldName, oldTenant)} (former tenant)"));
             }
 
@@ -1587,6 +1491,30 @@ namespace HSMServer.Core.ProductLogs
                 _logger.Error($"The log model could not record the change of product {product.Id}: {failure}");
             else if (next.HasLogs)
                 _cache.TryClaimLogName(product.DisplayName, product.Id, out _);
+        }
+
+        // Under the lock: the conflict of a write over a stored row that cannot be read, or over another revision of the
+        // product's log model than the one the caller read; null otherwise.
+        private ProductLogsResult<ProductLogsView> RefusedWrite(ProductModel product, ProductLogs current, long? expectedRevision)
+        {
+            if (_unreadableRows.Contains(ProductRowKey(product.Id)))
+                return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(ProductRowKey(product.Id)));
+
+            return expectedRevision is { } expected && expected != current.Revision
+                ? ProductLogsResult<ProductLogsView>.Conflict(
+                    $"The log model of product '{product.DisplayName}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read it again.")
+                : null;
+        }
+
+        // Saves a change of what the product's agents read, and tells them.
+        private ProductLogsResult<ProductLogsView> SaveSources(ProductModel product, ProductLogs next, InitiatorInfo initiator,
+            IReadOnlyList<JournalAppender.Change> changes)
+        {
+            if (Save(product, next, initiator, changes) is { } failure)
+                return ProductLogsResult<ProductLogsView>.Conflict(failure);
+
+            SourcesChanged?.Invoke(product.Id);
+            return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
         }
 
         // Writes a product's model and publishes it; journals the changes. Null when saved, otherwise the reason.
@@ -1612,52 +1540,59 @@ namespace HSMServer.Core.ProductLogs
 
         private bool TrySave(ProductLogs model, string what)
         {
-            try
-            {
-                _database.PutProductLogs(ProductLogsEntityMapper.ToEntity(model));
-            }
-            catch (Exception ex)
-            {
-                _logger.Error(ex, $"The log model of product {model.ProductId} could not be saved after {what}");
+            if (!TryWrite(() => _database.PutProductLogs(ProductLogsEntityMapper.ToEntity(model)),
+                    $"The log model of product {model.ProductId} could not be saved after {what}"))
                 return false;
-            }
 
             _products[model.ProductId] = model;
             return true;
         }
 
-        private void TryRemove(Guid productId)
+        // A change of the database; a failure is logged as the given text, and the caller answers it.
+        private static bool TryWrite(Action write, string failure)
         {
             try
             {
-                _database.RemoveProductLogs(productId);
+                write();
+                return true;
             }
             catch (Exception ex)
             {
-                _logger.Error(ex, $"The log model of product {productId} could not be removed");
+                _logger.Error(ex, failure);
+                return false;
             }
         }
 
-        private ProductLogsResult<LogProductType> SaveType(LogProductType current, LogProductType next, InitiatorInfo initiator,
+        // Saves a change of what the agents of the type's products read, and tells them.
+        private ProductLogsResult<LogProductType> SaveTypeSources(LogProductType next, InitiatorInfo initiator,
+            IReadOnlyList<JournalAppender.Change> changes, bool rulesChanged = true)
+        {
+            var result = SaveType(next, initiator, changes, rulesChanged);
+
+            if (result.Success)
+                foreach (var productId in ProductsOfType(next.Name))
+                    SourcesChanged?.Invoke(productId);
+
+            return result;
+        }
+
+        // Writes a type as its next revision and publishes it; journals the changes.
+        private ProductLogsResult<LogProductType> SaveType(LogProductType next, InitiatorInfo initiator,
             IReadOnlyList<JournalAppender.Change> changes, bool rulesChanged = true)
         {
             if (UnreadableType(next.Name) is { } unreadable)
                 return unreadable;
 
-            try
-            {
-                _database.PutLogProductType(ProductLogsEntityMapper.ToEntity(next));
-            }
-            catch (Exception ex)
-            {
-                _logger.Error(ex, $"The product type {next.Name} could not be saved");
+            next = next with { Revision = next.Revision + 1 };
+
+            if (!TryWrite(() => _database.PutLogProductType(ProductLogsEntityMapper.ToEntity(next)),
+                    $"The product type {next.Name} could not be saved"))
                 return ProductLogsResult<LogProductType>.Conflict("The product type could not be saved: the database refused the change.");
-            }
 
             _types[next.Name] = next;
             Journal(TypeEntityId(next.Name), null, $"product type {next.Name}", initiator, changes);
 
-            if (rulesChanged || current is null)
+            if (rulesChanged)
                 RulesChanged?.Invoke();
 
             return ProductLogsResult<LogProductType>.Ok(next);
@@ -1671,7 +1606,7 @@ namespace HSMServer.Core.ProductLogs
             try
             {
                 // Successive ticks for the records of one write, so no two share a storage key.
-                var now = _clock().Ticks;
+                var now = DateTime.UtcNow.Ticks;
                 var stamp = _journalTicks = Math.Max(now, _journalTicks + 1);
                 _journalTicks += changes.Count - 1;
 
@@ -1716,7 +1651,7 @@ namespace HSMServer.Core.ProductLogs
             return new ProductLogsView(product.Id, product.DisplayName, TenantOf(product), model, EffectiveSources(model))
             {
                 UnreadableRows = [.. rows.Where(_unreadableRows.Contains)],
-                ProductTypeRevision = model.ProductType is { } typeName && _types.TryGetValue(typeName, out var productType) ? productType.Revision : null,
+                ProductTypeRevision = TypeOfModel(model)?.Revision,
             };
         }
 
@@ -1733,16 +1668,12 @@ namespace HSMServer.Core.ProductLogs
 
             result.AddRange(own.Select(s => new EffectiveLogSource(s, false, false)));
 
-            var type = typeOverride ?? (model.ProductType is not null && _types.TryGetValue(model.ProductType, out var t) ? t : null);
+            var type = typeOverride ?? TypeOfModel(model);
 
-            if (type is not null && type.Name == model.ProductType)
-            {
+            if (type is not null)
                 result.AddRange(type.Sources.Where(s => !model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => new EffectiveLogSource(s, true, false)));
-                result.AddRange(ModuleSources(model, type));
-            }
-            else if (model.ProductType is null)
-                // No type: the module table is read through the kinds its modules declared (part 5c).
-                result.AddRange(ModuleSources(model, null));
+
+            result.AddRange(ModuleSources(model, type));
 
             return result;
         }
@@ -1760,42 +1691,21 @@ namespace HSMServer.Core.ProductLogs
         /// rows cut are shown as not sent (<see cref="ModuleSourcesOverCap"/>).
         /// </summary>
         public static IEnumerable<EffectiveLogSource> ModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null) =>
-            SplitModuleSources(model, type, taken).Generated;
+            AllModuleSources(model, type, taken).Take(ProductLogsValidator.MaxKinds).ToList();
 
         /// <summary>
         /// The ids of the module sources past <see cref="ProductLogsValidator.MaxKinds"/>, not generated (#2118, part 4): the
         /// same enumeration as <see cref="ModuleSources"/>, with the same ids taken, so the page names exactly what the host
         /// configuration left out.
         /// </summary>
-        public static IReadOnlySet<string> ModuleSourcesOverCap(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null) =>
-            SplitModuleSources(model, type, taken).OverCap.Select(s => s.Source.Id).ToHashSet(StringComparer.Ordinal);
-
-        // The module sources as the composer gets them: the first MaxKinds, in the table's order, and the rest. An id taken
-        // (by default, one a source of the product or its type holds: IdsBeforeModuleSources) is skipped by both.
-        private static (IReadOnlyList<EffectiveLogSource> Generated, IReadOnlyList<EffectiveLogSource> OverCap) SplitModuleSources(
-            ProductLogs model, LogProductType type, IReadOnlySet<string> taken)
-        {
-            var all = AllModuleSources(model, type, taken ?? IdsBeforeModuleSources(model, type)).ToList();
-
-            return (all.Take(ProductLogsValidator.MaxKinds).ToList(), all.Skip(ProductLogsValidator.MaxKinds).ToList());
-        }
-
-        // Every module source the product would generate without the cap: those generated and those cut.
-        private static int ModuleSourceCount(ProductLogs model, LogProductType type)
-        {
-            var (generated, overCap) = SplitModuleSources(model, type, null);
-
-            return generated.Count + overCap.Count;
-        }
+        public static IReadOnlySet<string> ModuleSourcesOverCap(ProductLogs model, LogProductType type) =>
+            AllModuleSources(model, type).Skip(ProductLogsValidator.MaxKinds).Select(s => s.Source.Id).ToHashSet(StringComparer.Ordinal);
 
         // The ids EffectiveSources lists before the module sources: the conventional sources (or the product's own of their
         // ids), the product's own sources and its type's sources the product did not turn off.
         private static HashSet<string> IdsBeforeModuleSources(ProductLogs model, LogProductType type)
         {
             var ids = new HashSet<string>(StringComparer.Ordinal) { LogSource.ConventionRootId, LogSource.ConventionContainersId };
-
-            if (model is null)
-                return ids;
 
             ids.UnionWith(model.Sources.Select(s => s.Id));
 
@@ -1810,14 +1720,14 @@ namespace HSMServer.Core.ProductLogs
         /// (#2118, part 4): a product's module sources (one per effective row and kind of its module, after an administrator's
         /// row wins, the kinds the modules declared included, part 5c) are at most <see cref="ProductLogsValidator.MaxKinds"/>,
         /// which keeps its host configuration under the agents' limits however many hosts report. A report that does not add
-        /// to them is taken. Counted by the enumeration the composition and the page use (<see cref="SplitModuleSources"/>):
+        /// to them is taken. Counted by the enumeration the composition and the page use (<see cref="AllModuleSources"/>):
         /// an id a source of the product or its type already holds is not generated, so it is not counted either.
         /// </summary>
         public static string ModuleSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType)
         {
-            var after = ModuleSourceCount(next, nextType);
+            var after = AllModuleSources(next, nextType).Count();
 
-            return after > ProductLogsValidator.MaxKinds && after > ModuleSourceCount(current, currentType)
+            return after > ProductLogsValidator.MaxKinds && after > AllModuleSources(current, currentType).Count()
                 ? $"the product would get {after} module sources (one per module folder and kind of its module, the declared kinds included), at most {ProductLogsValidator.MaxKinds}"
                 : null;
         }
@@ -1838,25 +1748,23 @@ namespace HSMServer.Core.ProductLogs
         private LogProductType TypeOfModel(ProductLogs model) =>
             model.ProductType is not null && _types.TryGetValue(model.ProductType, out var type) ? type : null;
 
+        // Every module source the product has, in the table's order: those generated (the first MaxKinds) and those cut. An
+        // id taken (by default, one a source of the product or its type holds) is left out.
         private static IEnumerable<EffectiveLogSource> AllModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null)
         {
             if (!ReadsModules(model, type))
                 yield break;
 
-            foreach (var row in model.ModuleFolders)
-            {
-                // An administrator's row of a module wins over the rows its collectors reported, on every host, with their
-                // declared kinds; a module that reports per host is read through those rows only (part 4).
-                if (IsOverridden(model, row) || IsSetAsideForHosts(model, row))
-                    continue;
+            taken ??= IdsBeforeModuleSources(model, type);
 
+            foreach (var row in RowsRead(model))
                 foreach (var kind in KindsOfRow(model, type, row))
                 {
                     // A declared kind has the id a type's kind of its name would have: none collides, since the type's
                     // kind wins by name, and the hosts keep their read positions when the type takes a kind over.
                     var id = LogSource.ModuleSourceId(row.Module, kind.Name, row.Host);
 
-                    if (taken?.Contains(id) == true)
+                    if (taken.Contains(id))
                         continue;
 
                     yield return new EffectiveLogSource(new LogSource
@@ -1870,8 +1778,13 @@ namespace HSMServer.Core.ProductLogs
                         Include = [kind.Mask],
                     }, false, false, new ModuleFolderSource(row.Module, kind.Name, kind.Parsing, row.Host, kind.Declared));
                 }
-            }
         }
+
+        // The rows of the module table that are read. An administrator's row of a module wins over the rows its collectors
+        // reported, on every host, with their declared kinds; a module that reports per host is read through those rows only
+        // (part 4).
+        private static IEnumerable<LogModuleFolder> RowsRead(ProductLogs model) =>
+            model.ModuleFolders.Where(row => !IsOverridden(model, row) && !IsSetAsideForHosts(model, row));
 
         // Whether the product's module table is read with this type: with its type, or with none when the product has none
         // (part 5c: its modules' declared kinds are read). A product whose type cannot be read reads nothing of it.
@@ -1920,10 +1833,7 @@ namespace HSMServer.Core.ProductLogs
         // where it was. At most MaxDeclaredKinds per product, well under the configuration's MaxKnownSources.
         private static IEnumerable<string> SwitchedOffDeclaredSourceIds(ProductLogs model, LogProductType type)
         {
-            if (type is null || type.SwitchedOffKinds.Count == 0 || !ReadsModules(model, type))
-                yield break;
-
-            foreach (var row in model.ModuleFolders.Where(r => r.IsReported && !IsOverridden(model, r) && !IsSetAsideForHosts(model, r)))
+            foreach (var row in RowsRead(model).Where(r => r.IsReported))
                 foreach (var declared in row.DeclaredKinds ?? [])
                     if (IsDeclaredKindSwitchedOff(type, row.Module, declared.Name))
                         yield return LogSource.ModuleSourceId(row.Module, declared.Name, row.Host);
@@ -1970,9 +1880,6 @@ namespace HSMServer.Core.ProductLogs
             return name == product.DisplayName && tenant == TenantOf(product) && model.HasLogs;
         }
 
-        private IReadOnlyList<Guid> ProductsOfTypeUnlocked(string name) =>
-            [.. _products.Values.Where(p => p.OrphanedAt is null && p.ProductType == name).Select(p => p.ProductId)];
-
         private string NameOf(ProductLogs model) => _cache.GetProduct(model.ProductId)?.DisplayName ?? model.LastSeenOwnName ?? model.ProductId.ToString();
 
         private string HolderMessage(string name, Guid holder)
@@ -1995,8 +1902,6 @@ namespace HSMServer.Core.ProductLogs
             return new Guid(hash);
         }
 
-        public static Guid JournalEntityIdOfType(string name) => TypeEntityId(name);
-
         private static void CheckDescription(string description, ProductLogsValidator.Errors errors)
         {
             if (description is not null && (description.Length > 1000 || description.Any(c => char.IsControl(c) && c is not '\n' and not '\r' and not '\t')))
@@ -2005,13 +1910,13 @@ namespace HSMServer.Core.ProductLogs
 
         private static LogTypeRules WithRuleIds(LogTypeRules rules) => rules with
         {
-            ParsingRules = WithIds(rules.ParsingRules ?? [], "rule", r => r.Id, (r, id) => r is null ? null : r with { Id = id }),
-            MaskingRules = WithIds(rules.MaskingRules ?? [], "mask"),
+            ParsingRules = WithIds(rules.ParsingRules ?? [], "rule", r => r.Id, (r, id) => r with { Id = id }),
+            MaskingRules = WithIds(rules.MaskingRules ?? []),
             ClassRoutes = rules.ClassRoutes ?? [],
         };
 
-        private static IReadOnlyList<LogMaskingRule> WithIds(IReadOnlyList<LogMaskingRule> rules, string prefix) =>
-            WithIds(rules, prefix, r => r.Id, (r, id) => r is null ? null : r with { Id = id });
+        private static IReadOnlyList<LogMaskingRule> WithIds(IReadOnlyList<LogMaskingRule> rules) =>
+            WithIds(rules, "mask", r => r.Id, (r, id) => r with { Id = id });
 
         private static IReadOnlyList<T> WithIds<T>(IReadOnlyList<T> items, string prefix, Func<T, string> idOf, Func<T, string, T> withId) where T : class
         {
@@ -2054,12 +1959,11 @@ namespace HSMServer.Core.ProductLogs
 
             foreach (var source in after)
             {
+                var was = old.TryGetValue(source.Id, out var previous) ? JsonSerializer.Serialize(previous) : "";
                 var text = JsonSerializer.Serialize(source);
 
-                if (!old.TryGetValue(source.Id, out var previous))
-                    changes.Add(new($"Log source {source.Id}", "", text));
-                else if (JsonSerializer.Serialize(previous) != text)
-                    changes.Add(new($"Log source {source.Id}", JsonSerializer.Serialize(previous), text));
+                if (was != text)
+                    changes.Add(new($"Log source {source.Id}", was, text));
             }
 
             foreach (var source in before.Where(s => !@new.ContainsKey(s.Id)))

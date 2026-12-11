@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
+using Errors = HSMServer.Core.ProductLogs.ProductLogsValidator.Errors;
 
 namespace HSMServer.Model.ManagementApi.ProductLogs
 {
@@ -225,26 +226,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // === From the wire ===
 
-        public static IReadOnlyList<LogSource> ToModel(IReadOnlyList<LogSourceDto> sources, string prefix, Errors errors)
+        public static IReadOnlyList<LogSource> ToModel(IReadOnlyList<LogSourceDto> sources, Errors errors)
         {
             var result = new List<LogSource>();
 
-            for (var i = 0; i < (sources?.Count ?? 0); i++)
+            foreach (var (key, dto) in errors.Present(sources, "sources", "A source is required."))
             {
-                var dto = sources[i];
-                var key = $"{prefix}[{i}]";
-
-                if (dto is null)
-                {
-                    errors.Add(key, "A source is required.");
+                if (!TryParse(SourceKinds, dto.Kind, "kind", key, errors, out var kind))
                     continue;
-                }
-
-                if (!TryParse(SourceKinds, dto.Kind, out var kind))
-                {
-                    errors.Add($"{key}.kind", $"The kind is one of {Names(SourceKinds)}.");
-                    continue;
-                }
 
                 result.Add(new LogSource
                 {
@@ -282,13 +271,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         {
             ParsingRules = ToParsingRules(request.ParsingRules, errors),
             MaskingRules = ToMaskingRules(request.MaskingRules, "maskingRules", errors),
-            ClassRoutes = [.. (request.ClassRoutes ?? []).Select((r, i) =>
-            {
-                if (r is null)
-                    errors.Add($"classRoutes[{i}]", "A class route is required.");
-
-                return r is null ? null : new LogClassRoute(r.Module ?? "*", r.Kind ?? "*", r.Class);
-            }).Where(r => r is not null)],
+            ClassRoutes = [.. errors.Present(request.ClassRoutes, "classRoutes", "A class route is required.")
+                .Select(r => new LogClassRoute(r.Item.Module ?? "*", r.Item.Kind ?? "*", r.Item.Class))],
             DefaultClass = string.IsNullOrEmpty(request.DefaultClass) ? null : request.DefaultClass,
         };
 
@@ -296,22 +280,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         {
             var result = new List<LogMaskingRule>();
 
-            for (var i = 0; i < (rules?.Count ?? 0); i++)
+            foreach (var (key, dto) in errors.Present(rules, prefix, "A masking rule is required."))
             {
-                var dto = rules[i];
-                var key = $"{prefix}[{i}]";
-
-                if (dto is null)
-                {
-                    errors.Add(key, "A masking rule is required.");
+                if (!TryParse(MaskingKinds, dto.Kind, "kind", key, errors, out var kind))
                     continue;
-                }
-
-                if (!TryParse(MaskingKinds, dto.Kind, out var kind))
-                {
-                    errors.Add($"{key}.kind", $"The kind is one of {Names(MaskingKinds)}.");
-                    continue;
-                }
 
                 result.Add(new LogMaskingRule
                 {
@@ -331,43 +303,19 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         {
             var result = new List<LogParsingRule>();
 
-            for (var i = 0; i < (rules?.Count ?? 0); i++)
+            foreach (var (key, dto) in errors.Present(rules, "parsingRules", "A parsing rule is required."))
             {
-                var dto = rules[i];
-                var key = $"parsingRules[{i}]";
-
-                if (dto is null)
-                {
-                    errors.Add(key, "A parsing rule is required.");
-                    continue;
-                }
-
                 var steps = new List<LogRuleStep>();
 
-                for (var j = 0; j < (dto.Steps?.Count ?? 0); j++)
+                foreach (var (stepKey, step) in errors.Present(dto.Steps, $"{key}.steps", "A step is required."))
                 {
-                    var step = dto.Steps[j];
-                    var stepKey = $"{key}.steps[{j}]";
-
-                    if (step is null)
-                    {
-                        errors.Add(stepKey, "A step is required.");
+                    if (!TryParse(StepKinds, step.Kind, "kind", stepKey, errors, out var kind))
                         continue;
-                    }
-
-                    if (!TryParse(StepKinds, step.Kind, out var kind))
-                    {
-                        errors.Add($"{stepKey}.kind", $"The kind is one of {Names(StepKinds)}.");
-                        continue;
-                    }
 
                     var parser = LogParser.Regex;
 
-                    if (kind == LogRuleStepKind.Parse && !TryParse(Parsers, step.Parser, out parser))
-                    {
-                        errors.Add($"{stepKey}.parser", $"The parser is one of {Names(Parsers)}.");
+                    if (kind == LogRuleStepKind.Parse && !TryParse(Parsers, step.Parser, "parser", stepKey, errors, out parser))
                         continue;
-                    }
 
                     steps.Add(new LogRuleStep
                     {
@@ -476,38 +424,19 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         internal const string TenantMessage = "A tenant is written AccountID:ProjectID, two whole numbers, for example 0:1.";
 
 
-        private static bool TryParse<T>(Dictionary<T, string> names, string text, out T value) where T : struct
+        // Reads the field of the item at the key; a name that is none of the table's is an error that lists them.
+        private static bool TryParse<T>(Dictionary<T, string> names, string text, string field, string key, Errors errors, out T value) where T : struct
         {
-            foreach (var (key, name) in names)
+            foreach (var (known, name) in names)
                 if (string.Equals(name, text, StringComparison.OrdinalIgnoreCase))
                 {
-                    value = key;
+                    value = known;
                     return true;
                 }
 
+            errors.Add($"{key}.{field}", $"The {field} is one of {string.Join(", ", names.Values.Select(n => $"'{n}'"))}.");
             value = default;
             return false;
-        }
-
-        private static string Names<T>(Dictionary<T, string> names) => string.Join(", ", names.Values.Select(n => $"'{n}'"));
-
-
-        /// <summary>Field-keyed messages of one request, in the area's details shape.</summary>
-        internal sealed class Errors
-        {
-            private readonly Dictionary<string, List<string>> _errors = new(StringComparer.Ordinal);
-
-            public bool Any => _errors.Count > 0;
-
-            public void Add(string key, string message)
-            {
-                if (!_errors.TryGetValue(key, out var list))
-                    _errors[key] = list = [];
-
-                list.Add(message);
-            }
-
-            public IDictionary<string, string[]> ToDictionary() => _errors.ToDictionary(p => p.Key, p => p.Value.ToArray());
         }
     }
 }

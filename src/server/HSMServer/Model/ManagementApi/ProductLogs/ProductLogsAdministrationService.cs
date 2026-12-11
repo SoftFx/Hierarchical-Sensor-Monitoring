@@ -9,7 +9,6 @@ using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Core.ProductLogs.Vrl;
 using HSMServer.Folders;
-using HSMServer.Model.Authentication;
 using HSMServer.Model.ManagementApi.Alerts;
 using HSMServer.Model.ManagementApi.ChangeSets;
 
@@ -106,13 +105,13 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public PolicyWriteResult<ProductLogsDto> SetProductSources(Guid productId, SetProductLogSourcesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
             Write(caller, access, initiator =>
             {
-                var errors = new ProductLogsDtoMapper.Errors();
-                var sources = ProductLogsDtoMapper.ToModel(request?.Sources, "sources", errors);
+                var errors = new ProductLogsValidator.Errors();
+                var sources = ProductLogsDtoMapper.ToModel(request?.Sources, errors);
 
                 if (errors.Any)
                     return PolicyWriteResult<ProductLogsDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
 
-                return ToWrite(_model.SetProductSources(productId, sources, request?.DisabledTypeSourceIds ?? [], initiator, request?.ExpectedRevision,
+                return ToWrite(_model.SetProductSources(productId, sources, request?.DisabledTypeSourceIds, initiator, request?.ExpectedRevision,
                     request?.ExpectedTypeRevision),
                     ProductLogsDtoMapper.ToDto);
             });
@@ -137,18 +136,13 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         /// product's type names for it, the host configuration composed for the folder's platform and what the hosts report.
         /// </summary>
         public ManagementReadResult<ProductModuleLogsDto> GetProductModules(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
-            Read(caller, access, () =>
+            Read(caller, access, () => ToRead(_model.GetProduct(productId), view =>
             {
-                var product = _model.GetProduct(productId);
-
-                if (!product.Success)
-                    return ToRead(product, _ => (ProductModuleLogsDto)null);
-
-                var view = product.Value;
-                var type = view.Model.ProductType is { } typeName && _model.GetProductType(typeName) is { Success: true } found ? found.Value : null;
+                // No value: the product has no type, or its type's row cannot be read.
+                var type = _model.GetProductType(view.Model.ProductType).Value;
                 var states = ModuleLogStates.Of(view.Model, type, _hosts?.GetStates(productId));
 
-                return ManagementReadResult<ProductModuleLogsDto>.Ok(new ProductModuleLogsDto
+                return new ProductModuleLogsDto
                 {
                     ProductId = view.ProductId,
                     ProductName = view.ProductName,
@@ -183,8 +177,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                             SwitchedOffByType = ProductLogsService.IsDeclaredKindSwitchedOff(type, s.Row.Module, k.Name),
                         })],
                     })],
-                });
-            });
+                };
+            }));
 
         /// <summary>The transforms the product's rules make for its hosts, as step 3 puts them into a host configuration.</summary>
         public ManagementReadResult<ProductLogHostRulesDto> GetHostRules(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
@@ -207,10 +201,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 if (_hosts is null)
                     return ManagementReadResult<ProductLogHostsDto>.Fail(ManagementReadOutcome.Unavailable, message: "The host configuration is not served by this server.");
 
-                if (_model.GetProduct(productId).Outcome == ProductLogsOutcome.NotFound)
-                    return ManagementReadResult<ProductLogHostsDto>.Fail(ManagementReadOutcome.NotFound);
-
-                return ManagementReadResult<ProductLogHostsDto>.Ok(ProductLogsDtoMapper.ToDto(_hosts.GetStates(productId)));
+                return ToRead(_model.GetProduct(productId), _ => ProductLogsDtoMapper.ToDto(_hosts.GetStates(productId)));
             });
 
 
@@ -372,8 +363,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public PolicyWriteResult<LogProductTypeDto> SetProductTypeSources(string name, SetLogProductTypeSourcesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
             Write(caller, access, initiator =>
             {
-                var errors = new ProductLogsDtoMapper.Errors();
-                var sources = ProductLogsDtoMapper.ToModel(request?.Sources, "sources", errors);
+                var errors = new ProductLogsValidator.Errors();
+                var sources = ProductLogsDtoMapper.ToModel(request?.Sources, errors);
 
                 if (errors.Any)
                     return PolicyWriteResult<LogProductTypeDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
@@ -386,7 +377,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             {
                 request ??= new();
 
-                var errors = new ProductLogsDtoMapper.Errors();
+                var errors = new ProductLogsValidator.Errors();
                 var rules = ProductLogsDtoMapper.ToModel(request, errors);
 
                 if (errors.Any)
@@ -410,21 +401,13 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         /// <summary>The sensors from logs of a product: its streams and the jobs that read its logs.</summary>
         public ManagementReadResult<ProductLogSensorsDto> GetProductSensors(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
-            Read(caller, access, () =>
+            Read(caller, access, () => ToRead(_model.GetProduct(productId), _ => new ProductLogSensorsDto
             {
-                var product = _model.GetProduct(productId);
-
-                if (product.Outcome != ProductLogsOutcome.Ok)
-                    return ToRead(product, _ => (ProductLogSensorsDto)null);
-
-                return ManagementReadResult<ProductLogSensorsDto>.Ok(new ProductLogSensorsDto
-                {
-                    ProductId = productId,
-                    Running = _scheduler is not null,
-                    Streams = [.. (_scheduler?.StreamsOf(productId) ?? []).Select(LogSensorsDtoMapper.ToDto)],
-                    Jobs = [.. (_scheduler?.JobsOf(productId) ?? []).Select(LogSensorsDtoMapper.ToDto)],
-                });
-            });
+                ProductId = productId,
+                Running = _scheduler is not null,
+                Streams = [.. (_scheduler?.StreamsOf(productId) ?? []).Select(LogSensorsDtoMapper.ToDto)],
+                Jobs = [.. (_scheduler?.JobsOf(productId) ?? []).Select(LogSensorsDtoMapper.ToDto)],
+            }));
 
 
         // === The masking rules of all types ===
@@ -435,17 +418,13 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public PolicyWriteResult<LogMaskingRulesDto> SetMaskingRules(SetLogMaskingRulesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
             Write(caller, access, initiator =>
             {
-                var errors = new ProductLogsDtoMapper.Errors();
+                var errors = new ProductLogsValidator.Errors();
                 var rules = ProductLogsDtoMapper.ToMaskingRules(request?.Rules, "rules", errors);
 
                 if (errors.Any)
                     return PolicyWriteResult<LogMaskingRulesDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
 
-                var result = _model.SetGlobalMasking(rules, initiator, request?.ExpectedRevision);
-
-                return result.Success
-                    ? PolicyWriteResult<LogMaskingRulesDto>.Ok(MaskingDto())
-                    : Fail<LogMaskingRulesDto, IReadOnlyList<LogMaskingRule>>(result);
+                return ToWrite(_model.SetGlobalMasking(rules, initiator, request?.ExpectedRevision), _ => MaskingDto());
             });
 
         private LogMaskingRulesDto MaskingDto()
@@ -509,11 +488,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             };
 
         private static PolicyWriteResult<TDto> ToWrite<T, TDto>(ProductLogsResult<T> result, Func<T, TDto> map) =>
-            result.Success ? PolicyWriteResult<TDto>.Ok(map(result.Value)) : Fail<TDto, T>(result);
-
-        private static PolicyWriteResult<TDto> Fail<TDto, T>(ProductLogsResult<T> result) =>
             result.Outcome switch
             {
+                ProductLogsOutcome.Ok => PolicyWriteResult<TDto>.Ok(map(result.Value)),
                 ProductLogsOutcome.NotFound => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.NotFound, message: result.Message),
                 ProductLogsOutcome.Invalid => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.Invalid, result.Errors),
                 _ => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.Conflict, message: result.Message),
