@@ -393,6 +393,52 @@ namespace HSMServer.Core.Tests.SensorApi
             Assert.Equal($"No sensor \"{_root}/missing\" in the product of the key.", Encoding.UTF8.GetString(answer.Body));
         }
 
+        // The 404 echoes the requested path as text/plain: a browser must not sniff it into anything else (#2159).
+        // Every answer of the Sensor API carries the header, a refusal and a success alike.
+        [Fact]
+        public async Task EveryAnswer_CarriesNosniff()
+        {
+            await using var host = await StartHost();
+            await RegisterAsync("q");
+            Put(Edges("q"));
+
+            var missing = await ReadAsync(host, "missing", T0, T0.AddHours(1));
+            var found = await ReadAsync(host, "q", T0, T0.AddHours(1));
+            var noKey = await PostAsync(host, Body("q", T0, T0.AddHours(1)), key: null);
+
+            Assert.Equal(HttpStatusCode.NotFound, missing.Status);
+            Assert.Equal("nosniff", missing.Header("X-Content-Type-Options"));
+            Assert.Equal(HttpStatusCode.OK, found.Status);
+            Assert.Equal("nosniff", found.Header("X-Content-Type-Options"));
+            Assert.Equal("nosniff", noKey.Header("X-Content-Type-Options"));
+        }
+
+        // A row may be at DateTime.MaxValue (the block format allows 0..DateTime.MaxValue.Ticks), and To cannot be later
+        // than that: To at DateTime.MaxValue includes it, or no range could ever read the row (#2159).
+        [Fact]
+        public async Task ARowAtDateTimeMaxValue_IsReadWithToAtDateTimeMaxValue()
+        {
+            await using var host = await StartHost();
+            await RegisterAsync("edge");
+
+            var max = DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc);
+            Put(Table("edge", (max.AddTicks(-1), 1.0, 1), (max, 2.0, 2)));
+
+            var all = await ReadAsync(host, "edge", max.AddHours(-1), max, format: 1);
+
+            Assert.Equal(HttpStatusCode.OK, all.Status);
+            Assert.Equal(
+                "time,bid,size\r\n" +
+                "9999-12-31T23:59:59.9999998Z,1,1\r\n" +
+                "9999-12-31T23:59:59.9999999Z,2,2\r\n",
+                Encoding.UTF8.GetString(all.Body));
+
+            // Any other To stays exclusive.
+            var before = await ReadAsync(host, "edge", max.AddHours(-1), max.AddTicks(-1), format: 1);
+
+            Assert.Equal("time,bid,size\r\n", Encoding.UTF8.GetString(before.Body));
+        }
+
         // A path is found in its normal form, as it was registered.
         [Fact]
         public async Task APathInAnotherSpelling_FindsTheSensor()
