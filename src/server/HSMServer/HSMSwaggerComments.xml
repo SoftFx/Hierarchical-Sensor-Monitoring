@@ -785,7 +785,8 @@
         </member>
         <member name="M:HSMServer.Controllers.ProductLogsApiController.ReleaseOrphanedLogNames(System.Guid)">
             <summary>
-            Releases the log names a deleted product left: another product may take them afterwards. Administrators only.
+            Releases the log names a deleted product left: another product may take them afterwards. The next product that
+            takes a name can read the old product's log lines until their retention ends. Administrators only.
             </summary>
         </member>
         <member name="M:HSMServer.Controllers.ProductLogsApiController.GetStoreLogNames">

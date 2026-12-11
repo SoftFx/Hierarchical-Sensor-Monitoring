@@ -11,7 +11,7 @@
 |---|---|
 | Store modes (`Off`, `Bundled`, `Existing`), the `Existing` settings in full, write and read logins, name field, stream fields per tenant, retention | `aicontext/features/server/log-store/feature.md` |
 | The bundled store's `.env` knobs, Caddy routes, login files | `aicontext/architecture/docker.md` ("Product logs") |
-| API paths and payloads, MCP tools, revisions and 409s | `feature.md` ("API / Public Contracts"); the page's own reads, the Store, Hosts and Deletion tabs in `aicontext/features/server/log-administration/feature.md` |
+| API paths and payloads, MCP tools, revisions and 409s | `feature.md` ("API / Public Contracts"); the page's own reads and the Hosts tab in `aicontext/features/server/log-administration/feature.md` |
 | Fields every line carries (`product`, `product_type`, `host`, `module`, `kind`; `application` and `log` before #2118), reserved fields, rule kinds, regex limits, source checks (Windows paths, masks, containers, journal units) | `feature.md` ("Invariants") |
 | Source ids kept by a write without ids; read positions of a removed or switched-off source (`knownSources`) | `feature.md` (Invariants, "The host configuration"); the agent side in `aicontext/features/integrations/linux-probe/feature.md` ("Read positions of a source that is gone") |
 | A folder source's `deleteUploaded` | Sent to the host as `deleteOutsideRoot` (`HostConfigurationComposer`); its meaning in the Linux agent's `deletion` module |

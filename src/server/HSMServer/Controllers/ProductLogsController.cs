@@ -13,8 +13,8 @@ using Microsoft.AspNetCore.Mvc;
 namespace HSMServer.Controllers
 {
     /// <summary>
-    /// The product logs administration page (#2043): one page with tabs (products, names, product types, store, hosts,
-    /// deletion) and the JSON actions it calls. Administrators only, twice: <see cref="AuthorizeIsAdminAttribute"/> here and
+    /// The product logs administration page (#2043): one page with tabs (products, names, product types, hosts) and the
+    /// JSON actions it calls. Administrators only, twice: <see cref="AuthorizeIsAdminAttribute"/> here and
     /// the service's cookie seam (<see cref="CookieAdminAccess"/>), which reads the user's role on every call.
     /// </summary>
     // Thin on purpose (rule 4): every action is one call of ProductLogsAdministrationService, the one the REST controller
@@ -81,14 +81,7 @@ namespace HSMServer.Controllers
         public IActionResult StoreNames() => _service.GetStoreNames(CurrentUser, Access).ToActionResult();
 
         [HttpGet]
-        public async Task<IActionResult> Store(bool hits = false, CancellationToken token = default) =>
-            (await _service.GetStoreAsync(hits, CurrentUser, token, Access)).ToActionResult();
-
-        // === Reads of the store and hosts tabs (step 8.6) ===
-
-        [HttpGet]
-        public async Task<IActionResult> Volumes(string window = null, CancellationToken token = default) =>
-            (await _service.GetVolumesAsync(window, CurrentUser, token, Access)).ToActionResult();
+        public IActionResult Store() => _service.GetStore(CurrentUser, Access).ToActionResult();
 
         [HttpGet]
         public IActionResult AllHosts(Guid? productId = null, string platform = null, string state = null, int? offset = null, int? limit = null) =>
@@ -191,27 +184,5 @@ namespace HSMServer.Controllers
         [ValidateAntiForgeryToken]
         public async Task<IActionResult> SetProductTypeSensors(string name, [FromBody] SetLogProductTypeSensorsRequestDto request, CancellationToken token) =>
             (await _service.SetProductTypeSensorsAsync(name, request, CurrentUser, token, Access)).ToActionResult();
-
-
-        // === Deletion by filter (step 8.7): preview, run with its token, list, stop ===
-
-        [HttpGet]
-        public async Task<IActionResult> Deletions(CancellationToken token) =>
-            (await _service.GetLogDeletionsAsync(CurrentUser, token, Access)).ToActionResult();
-
-        [HttpPost]
-        [ValidateAntiForgeryToken]
-        public async Task<IActionResult> PreviewDeletion([FromBody] LogDeletionRequestDto request, CancellationToken token) =>
-            (await _service.PreviewLogDeletionAsync(request, CurrentUser, token, Access)).ToActionResult();
-
-        [HttpPost]
-        [ValidateAntiForgeryToken]
-        public async Task<IActionResult> RunDeletion([FromBody] RunLogDeletionRequestDto request, CancellationToken token) =>
-            (await _service.RunLogDeletionAsync(request, CurrentUser, token, Access)).ToActionResult();
-
-        [HttpPost]
-        [ValidateAntiForgeryToken]
-        public async Task<IActionResult> StopDeletion(string storageClass, string taskId, CancellationToken token) =>
-            (await _service.StopLogDeletionAsync(storageClass, taskId, CurrentUser, token, Access)).ToActionResult();
     }
 }

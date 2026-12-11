@@ -22,10 +22,9 @@ test.describe('Product logs page: access', () => {
     await expect(page.locator('#plProductSelect')).toBeVisible();
     await expect(page).toHaveURL(/tab=products/);
 
-    // The Deletion tab (step 8.7) deep-links like the others.
-    await page.locator('#pl-tab-deletion').click();
-    await expect(page.locator('#plDeletionPreview')).toBeVisible();
-    await expect(page).toHaveURL(/tab=deletion/);
+    // The Store and Deletion tabs left the page (#2034).
+    await expect(page.locator('#pl-tab-store')).toHaveCount(0);
+    await expect(page.locator('#pl-tab-deletion')).toHaveCount(0);
   });
 
   test('?tab=names opens the Names tab', async ({ adminPage: page }) => {
@@ -34,6 +33,22 @@ test.describe('Product logs page: access', () => {
     await expect(page.locator('#pl-tab-names')).toHaveClass(/active/);
     await expect(page.locator('#pl-pane-names')).toBeVisible();
     await expect(page.locator('#plAllNames tr').first()).toBeVisible();
+  });
+
+  for (const tab of ['store', 'deletion']) {
+    test(`The address of the removed ${tab} tab opens the page as it opens itself`, async ({ adminPage: page }) => {
+      await page.goto(`/ProductLogs?tab=${tab}`);
+
+      await expect(page.locator('#pl-tab-modules')).toHaveClass(/active/);
+      await expect(page.locator('#plModProductSelect')).toBeVisible();
+    });
+  }
+
+  test('The actions of the removed tabs are gone', async ({ adminPage: page }) => {
+    for (const action of ['Volumes', 'Deletions']) {
+      const response = await page.request.get(`/ProductLogs/${action}`);
+      expect(response.status(), action).toBe(404);
+    }
   });
 
   test('A write without the antiforgery token is refused', async ({ adminPage: page }) => {

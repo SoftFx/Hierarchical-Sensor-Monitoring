@@ -1,7 +1,7 @@
 # Feature: Product logs: the administration page
 
-> Owner: server | Last reviewed: 2026-12-10 | Canonical: yes
-> Scope: the web page administrators use to run product logs (#2043, step 8 of epic #2034) and the backend seams it stands on. Step 8.1 added the seams; step 8.3 the page with its Products and Names tabs; step 8.4 the Product types tab; step 8.6 the Store and Hosts tabs; step 8.7 the Deletion tab (deletion of stored lines by filter, decision D4 in the comments of issue #2043).
+> Owner: server | Last reviewed: 2026-12-11 | Canonical: yes
+> Scope: the web page administrators use to run product logs (#2043, step 8 of epic #2034) and the backend seams it stands on. Step 8.1 added the seams; step 8.3 the page with its Products and Names tabs; step 8.4 the Product types tab; step 8.6 the Hosts tab.
 
 ---
 
@@ -11,11 +11,11 @@ Product logs are administered through `ProductLogsAdministrationService` (`aicon
 
 1. **A cookie seam** (`IProductLogsAccess`), so a web administrator is let in without an API token, while `/api/v1` and `/mcp` stay bearer-only.
 2. **`expectedRevision` on every whole-list write**, so two administrators editing the same list do not overwrite each other: the page keeps the draft on a 409.
-3. **A read of the store's setup** (`GET /api/v1/logs/store`, `get_log_store`), so the page can show the storage classes, their retention and disk cap without reading the settings file.
+3. **A read of the store's setup** (`GET /api/v1/logs/store`, `get_log_store`), so the Product types tab can offer the storage classes and show their retention and disk cap without reading the settings file. It answers from the settings of the server; the store is not asked.
 
-Step 8.2, the saved queries of a product type, moved to the branch `feature/2034-first-design-extras` (owner, 2026-12-10); see `aicontext/features/server/product-logs/feature.md` ("Moved to").
+Step 8.2 (the saved queries of a product type), the Store tab of step 8.6 and step 8.7 (deletion of stored lines by filter) moved to the branch `feature/2034-first-design-extras` (owner, 2026-12-10); see `aicontext/features/server/product-logs/feature.md` ("Moved to").
 
-Step 8.3 added the page itself: one page with six tabs (Products, Names, Product types, Store, Hosts, Deletion). Step 8.4 made the Product types tab work, step 8.6 the Store and Hosts tabs and step 8.7 the Deletion tab.
+Step 8.3 added the page itself, with its Products and Names tabs; step 8.4 the Product types tab and step 8.6 the Hosts tab. With the two simple tabs of #2118 the page has six: Logs of a product, Logs of a type, Products, Names, Product types, Hosts.
 
 ### The simple tabs: Logs of a product, Logs of a type (#2118)
 
@@ -39,7 +39,7 @@ Two tabs placed first, before Products; `/ProductLogs` with no `?tab=` (or an un
 ### The Names tab
 
 - Every log name, with its tenant, product (a link that opens the product on the Products tab) and origin, filtered by name or product.
-- The names of deleted products, one row per product, with Release (all its names at once).
+- The names of deleted products, one row per product, with Release (all its names at once). The question before a release says that the next product that takes a released name can read the old product's log lines until their retention ends. When the store's setup (`Store`) gives the retention of every class, it adds the longest one in days, rounded up; with an unknown one (an existing store may have none set), no store, or a setup that could not be read, it adds nothing. It never gives a date: `aicontext/features/server/product-logs/feature.md` (Invariants) says why.
 - The names the last store listing found that are attached to no product, each with a product picker and Attach, which is `AddLogName` with the store name and its tenant. A note says when the store is not configured or not listed yet.
 - After an Attach (or a Release), the product open on the Products tab is read again when it is the one changed, as this page's own write: a dirty sources draft stays, and its base revision follows only when the answer is exactly one revision later.
 
@@ -54,18 +54,6 @@ Two tabs placed first, before Products; `/ProductLogs` with no `?tab=` (or an un
 - **Drafts and revisions.** Every section is a whole-list draft with the revision it was read at, sent back as `expectedRevision`. A 409 shows "Changed by someone else" with the server's message and a Reload; the draft stays until the administrator reloads. The rules, the sources and the description share the type's revision: after one of them is saved, another dirty draft's base moves on only when the answer is exactly one revision after the base it was saved against. A 422 maps each key to the field that carries it; a type's rules write marks fields in both the Rules section and the type's masking. Picking a type advances a selection generation, as on the Products tab, and drops answers for the type picked before; switching with a dirty draft asks first.
 - **An editor is locked while its write is out.** A save (or Create, Set, Add, Delete) disables the fields and buttons of its editor (`aria-busy` on it) until the answer is applied, on both tabs (`whileSaving` in `dom.ts`): the answer replaces the draft, so an edit typed meanwhile would be lost, and a second click cannot send the write twice. Only the controls the lock disabled are enabled again; a control the page itself enables or disables meanwhile (the folder tenant of a product without a folder, Add of what is not kept in raw JSON) goes through `setEnabled` and ends as the page asked.
 
-### The Store tab (step 8.6)
-
-- Each storage class: its retention, its max disk (`HSM_LOGS_<CLASS>_MAX_DISK`, the bundled store only), the last disk sample of its instance and its lines per day.
-  - The disk sample is the one `LogStoreSensorsService` took for the class's sensors (stored, free and total bytes, read-only); the tab reads no disk itself. Before the first sample it says "not sampled yet"; an instance that did not answer shows its status only, never the store's message.
-  - The lines per day are `Store?hits=true` (`GET logs/store?hits=true`, `get_log_store` with `includeHits`): one query per tenant of the class, `stats by (_time:1d) count()`, over the retention plus a day (at most 400 days). The oldest day kept is the first day with a line. The tab shows the settings at once and the lines when they come.
-- **Volumes** are read only when the administrator asks: a window (1h, 24h, 7d) and **Load volumes**, which is `Volumes?window` (`GET logs/volumes`, `get_log_volumes`). Per class and tenant one query, `stats by (<name field>, module, kind) count(), sum_len(_msg)`, largest first. Each name the store holds is linked to the product that reads it in that tenant (its names, or its own display name in its own tenant); a name no product reads says so. A filter narrows the rows by name, product, module and kind.
-- Every store read of the tab goes through `LogStoreUsage`, a singleton:
-  - The server builds the LogsQL; the window is one of three values, so nothing the caller sends reaches the query.
-  - An answer is kept for 10 minutes. Callers asking for the same read meanwhile share one query. A class runs one of its reads at a time, so a burst of different windows queues instead of stampeding the store.
-  - A read has its own deadline (30 s), which a caller leaving does not cancel: the next caller gets its answer. A read past it answers `timeout`; a failed or timed-out read is not kept.
-  - At most 1000 rows per tenant (`truncated` when there were more). A failure names the tenant and the store's status, never the store's message (it can carry a query or an address).
-
 ### The Hosts tab (step 8.6)
 
 - Every host that reports its log configuration, across products and platforms, one row each: host, product (a link to it on the Products tab), platform, the version it reports and the current one of its platform, its state, its problems, the sources its platform's configuration skips (with the reason) and when it last reported. It is `AllHosts` (`GET logs/hosts`, `list_log_hosts`).
@@ -73,18 +61,6 @@ Two tabs placed first, before Products; `/ProductLogs` with no `?tab=` (or an un
 - The state: `current` (it applied the version composed now), `behind` (it applied another version, or one of no known platform), `notApplied` (it reported a version it did not apply), `unknown` (no version).
 - Filters by product, platform (`linux`, `windows`, `unknown`) and state, a page of 100 at a time with Previous and Next; the filters are in the address (`?tab=hosts&product=&platform=&state=`).
 - Only hosts that reported are listed: a product without reporting hosts has no row.
-
-### The Deletion tab (step 8.7)
-
-Deletion of stored lines by filter, in two steps (decision D4). The bundled stores run with `-delete.enable`; HSM calls their delete API at the internal read address (`http://logs-<class>:9428/logs/<class>/delete/*`), and Caddy keeps `/logs/<class>/delete/*` at 404 for everyone (pinned by `caddy/test-log-store.sh`). An existing store is given an optional delete login per class (`Existing.Classes[].Delete`, a tenant may override it); a class or tenant without one has `deletionAvailable: false` and refuses a deletion (409).
-
-- **What is deleted.** Exactly one of a product (its readable names, each in its own tenant: its display name in its folder's tenant and the names it was given) or one store name (in one tenant, or in every tenant of the store), optionally one storage class (default: every class), a module and a kind (exact), a window and an extra filter. The server builds one filter per class and tenant: `{<name field> in ("a", "b")} AND module:="…" AND kind:="…" AND _time:[from, to) AND (extra)`. The window is rounded down to seconds: `to` defaults to now and is capped at now, `from` defaults to the Unix epoch, and `from` must be before `to`.
-- **The extra filter** is at most 4 KB and is checked as a sensor filter is (`LogSensorValidator.CheckFilter`: no control character, quotes closed, no pipe, no `_time`, no `#`, parentheses that never close the server's own), and also has no `|` anywhere, even inside quotes, and no `SECRET[` in any case (a masked value is not what was stored). It is ANDed in parentheses.
-- **Preview** (`POST logs/deletions/preview`, page `PreviewDeletion`, MCP `preview_log_deletion`): per class and tenant, with the class's read login, the lines the filter matches (`| stats count()`) and the largest 100 groups by name, module and kind. Nothing is deleted or journaled. The answer echoes the window and, when every task was counted and something matches, a `confirmationToken` valid for 10 minutes. A task the store did not count answers its status only (never the store's message) and the preview has no token.
-- **Run** (`POST logs/deletions`, page `RunDeletion`): the same request, the window the preview answered and its token. The server builds the filters again; the token is refused (422 under `confirmationToken`) unless it was issued by this server process for this user and exactly these tasks (class, tenant, filter), has not expired and was not used. A refused attempt does not spend it; an accepted one is spent before the store is called. Each task is started with `POST /delete/run_task` in its tenant (the delete login for an existing store) and journaled: who, class, tenant, task id or "not started (status)", the lines counted at the preview and the filter, never a line. 409 when no task started.
-- **List** (`GET logs/deletions`, page `Deletions`): the store's running tasks per class (`GET /delete/active_tasks`, which lists every tenant's: only those whose tenants are all the class's own are shown; one listing per store instance), whether the class can delete, and the deletions this server started since it started (the last 50, in memory). A class without deletion is listed without asking the store.
-- **Stop** (`DELETE logs/deletions/{id}?storageClass=`, page `StopDeletion`): 404 unless the id is among the class's running tasks in its own tenants (the store would stop any id of any tenant), 409 when the tasks could not be listed. Journaled. Lines already deleted stay deleted.
-- **The page**: a form (product or store name with tenant, class, module, kind, from and to in UTC, extra), **Preview**, the counts per class and tenant with their groups and filters, and **Delete N line(s)** with the expiry of the confirmation. Any change to the form drops the confirmation. Below: the running deletions with **Stop**, and the deletions started from this server.
 
 ### Errors on the page
 
@@ -106,12 +82,10 @@ Deletion of stored lines by filter, in two steps (decision D4). The bundled stor
 - **A stale revision changes nothing.** The whole-list writes are a type's rules, sources and log-based sensors, a product's sources, and the masking rules of all types. `ProductLogsService` compares `expectedRevision` with the stored revision under its lock. A difference is the 409 the type's rules already answered ("changed meanwhile … read it again"). Absent means no check.
   - The revisions are those the reads already return. A product's is the revision of its whole log model: a change of its type or names also makes a sources draft stale.
   - A product's sources also take `expectedTypeRevision`: its `disabledTypeSourceIds` name sources of its type, and a change of the type (its sources, rules or description) advances only the type's revision. `GET products/{id}/logs` returns `productTypeRevision` for the page to echo back. A product without a type refuses any value (409); absent means no check.
-- **The Store and Hosts reads change nothing and are bounded.** Volumes and lines per day are server-built queries, shared, cached for 10 minutes, one per class at a time, under a deadline and a row cap (`LogStoreUsage`); the hosts list is paged (at most 500 rows). An invalid `window`, `platform`, `state`, `offset` or `limit` is a 400 with that key.
-- **The store read never carries an address, a login, a user part or a secret.** `LogStoreDtoMapper` builds the answer field by field from `LogStoreOptions`; a target's addresses and logins have no field to land in. `deletionAvailable` (per class: any of its tenants; per tenant under `tenants`) is true for the bundled store and for a class or tenant of an existing store given a delete login (step 8.7); the login itself is never shown.
-- **A deletion runs only as previewed, by the user who previewed it, once.** The token is an HMAC-SHA256 (a random key per server process) over the user (the cookie user's id, or the id of the API token's owner: the same person on both routes), the expiry, the counts and each task's class, tenant and filter. It is compared in constant time and kept as used until it expires. MCP gets the preview only and its answer carries no token: no destructive MCP tool.
-- **Deletion writes rights only, administrators only.** Preview, run and stop need write rights (the preview hands out what starts a deletion); the list needs read rights. All four go through `IProductLogsAccess` like every other method.
+- **The hosts read changes nothing and is bounded.** It is paged (at most 500 rows). An invalid `platform`, `state`, `offset` or `limit` is a 400 with that key.
+- **The store read never carries an address, a login, a user part or a secret.** `LogStoreDtoMapper` builds the answer field by field from `LogStoreOptions`; a target's addresses and logins have no field to land in.
+- **Nothing of HSM deletes lines from the store.** There is no client, route, MCP tool or page for it, and the bundled stores run without `-delete.enable`, so they refuse their delete API (400) even inside the compose network; Caddy answers 404 to `/logs/<class>/delete/*` for everyone (`caddy/test-log-store.sh`). A line leaves the store with its class's retention or disk cap.
 - **No log holds an MCP tool's arguments.** `AddHsmMcpServer` floors the `ModelContextProtocol` log categories at Information (`McpLogFloor`). Below it the SDK writes whole JSON-RPC messages, tool arguments included, through its "...Sensitive" log variants. The floor is not a logging filter: it wraps the application's `ILoggerFactory`, so no configuration (a more specific category, a provider's own level) turns it back on.
-- **The store's words stay out.** A count, start, list or stop that fails is named by tenant and status in answers, the journal and the server log; the store's message (it can quote the filter or a line) is never kept.
 
 ## API / Public Contracts
 
@@ -120,20 +94,14 @@ Deletion of stored lines by filter, in two steps (decision D4). The bundled stor
 | `IProductLogsAccess`, `TokenProductLogsAccess`, `CookieAdminAccess` | `src/server/HSMServer/Model/ManagementApi/ProductLogs/ProductLogsAccess.cs` | The seam; the twins are internal, for the page's controller in the same assembly |
 | `expectedRevision?` on `SetProductLogSourcesRequestDto`, `SetLogProductTypeSourcesRequestDto`, `SetLogMaskingRulesRequestDto` | `ProductLogsDtos.cs`; MCP `set_product_log_sources`, `set_log_product_type_sources`, `set_log_masking_rules` | Optional and additive; joins the existing ones on the type's rules and sensors |
 | `expectedTypeRevision?` on `SetProductLogSourcesRequestDto`; `productTypeRevision` on `ProductLogsDto` | `ProductLogsDtos.cs`; MCP `set_product_log_sources`, `get_product_logs` | Optional and additive: the type's revision the disabled ids were chosen against |
-| `GET /api/v1/logs/store`, MCP `get_log_store` | `ProductLogsApiController.GetLogStore`, `ProductLogsMcpTools.GetLogStore`, `LogStoreDtos.cs` | Read rights. `{mode, readPath, defaultClass, classes[{name, retentionDays, maxDisk, nameField, streamFields, tenants[{tenant, streamFields}], deletionAvailable, disk, hits?}]}`. Step 8.6: `disk` `{sampledAt, available, status, freeBytes, totalBytes, storedBytes, readOnly}` is the class's last sample (null before it); `?hits=true` (MCP `includeHits`) adds `hits` `{status, from, to, computedAt, oldestDay, totalLines, days[{day, lines}], failures}` |
-| `GET /api/v1/logs/volumes?window=1h\|24h\|7d`, MCP `get_log_volumes` | `ProductLogsApiController.GetLogVolumes`, `ProductLogsMcpTools.GetLogVolumes`, `LogStoreDtos.cs`, `LogStoreUsage` | Step 8.6. Read rights; `window` defaults to 24h, anything else is 400 (`window`). `{window, mode, classes[{name, status, from, to, computedAt, truncated, failures, volumes[{tenant, name, module, kind, lines, bytes, productId, productName}]}]}`; `status` is `ok`, `off`, `partial`, `unavailable` or `timeout` |
+| `GET /api/v1/logs/store`, MCP `get_log_store` | `ProductLogsApiController.GetLogStore`, `ProductLogsMcpTools.GetLogStore`, `LogStoreDtos.cs` | Read rights. `{mode, readPath, defaultClass, classes[{name, retentionDays, maxDisk, nameField, streamFields, tenants[{tenant, streamFields}]}]}`, from the settings only |
 | `GET /api/v1/logs/hosts?productId=&platform=&state=&offset=&limit=`, MCP `list_log_hosts` | `ProductLogsApiController.GetLogHosts`, `ProductLogsMcpTools.ListLogHosts`, `LogHostsDtos.cs` | Step 8.6. Read rights; `limit` 1 to 500 (default 100). `{total, offset, limit, hosts[{productId, productName, host, platform, version, currentVersion, applied, state, configuration, problem, status, skippedSources[{sourceId, reason}], sourceProblems[{componentId, sourceId, state, detail}], localConfig, localConfigValid, lastSeen}]}`; `localConfig` (#2118 part 8) is the host's local Vector configuration line as the agent wrote it, `localConfigValid` whether it validates (both null when the agent reports none); `sourceProblems` (#2101) are the host's sources reported in a state other than `ok`; 503 when the server serves no host configuration |
-| `GET /ProductLogs?tab=&product=` | `ProductLogsController.Index`, `Views/ProductLogs/Index.cshtml`, `ProductLogsPageViewModel` | The page; `tab` is one of `modules`, `kinds`, `products`, `names`, `types`, `store`, `hosts`, `deletion` (none or anything else opens `modules`); `product` selects a root product (an unknown id selects nothing) |
+| `GET /ProductLogs?tab=&product=` | `ProductLogsController.Index`, `Views/ProductLogs/Index.cshtml`, `ProductLogsPageViewModel` | The page; `tab` is one of `modules`, `kinds`, `products`, `names`, `types`, `hosts` (none or anything else, the `store` and `deletion` of earlier builds included, opens `modules`); `product` selects a root product (an unknown id selects nothing) |
 | Page reads (GET): `Products`, `Product?productId`, `Hosts?productId`, `ProductTypes`, `ProductType?name`, `FolderTenant?folderId`, `Names?orphaned`, `StoreNames` | `ProductLogsController` | Cookie and administrator; the DTOs of `/api/v1`. `Products` answers `ProductLogsListItemDto[]` `{productId, productName, folderId, folderName, productType, logsInUse, unreadable}` |
 | Page writes (POST, antiforgery): `SetProductType`, `AddLogName`, `RemoveLogName` (`{name, tenant}` in the body), `SetProductSources`, `SetFolderTenant`, `ReleaseOrphanedNames` | `ProductLogsController` | The request DTOs of `/api/v1` with the ids in the query |
 | `GET /ProductLogs?tab=types&type=&section=` | `ProductLogsController.Index`, `ProductLogsPageViewModel.TypeName`, `Section` | Step 8.4: `type` opens a type (only one of the types, compared exactly); `section` is one of `rules`, `sources`, `masking`, `sensors` (anything else opens `rules`) |
-| Page reads of the types tab (GET): `Store`, `MaskingRules`, `ProductTypeSensors?name`, `HostRules?productId` | `ProductLogsController` | The service's reads |
-| `GET /ProductLogs?tab=hosts&product=&platform=&state=`; page reads (GET) `Store?hits`, `Volumes?window`, `AllHosts?productId&platform&state&offset&limit` | `ProductLogsController`, `ProductLogsPageViewModel.HostPlatform`, `HostState` | Step 8.6: the filters of the Hosts tab (a value the list does not know is dropped); the reads are the service's, with the REST 400 keys |
-| `POST /api/v1/logs/deletions/preview`, MCP `preview_log_deletion`, page `PreviewDeletion` (POST, antiforgery) | `ProductLogsApiController.PreviewLogDeletion`, `ProductLogsMcpTools.PreviewLogDeletion`, `ProductLogsController`, `LogDeletionDtos.cs`, `LogStoreDeletions` | Step 8.7. Write rights. Request `{productId?, name?, tenant?, storageClass?, module?, kind?, from?, to?, extra?}`. Answer `{from, to, lines, tasks[{storageClass, tenant, filter, status, lines, groups[{name, module, kind, lines}], truncated}], confirmationToken, expiresAt}` (MCP: no token). 422 under `name`, `tenant`, `storageClass`, `module`, `kind`, `from`, `extra`; 404 for an unknown product; 409 with the store off or a class without deletion |
-| `POST /api/v1/logs/deletions`, page `RunDeletion` (POST, antiforgery) | `ProductLogsApiController.RunLogDeletion`, `ProductLogsController` | Step 8.7. Write rights. The preview's request with its `from`, `to` and `confirmationToken`. Answer `{tasks[{storageClass, tenant, filter, lines, taskId, status}]}`; 422 under `confirmationToken`; 409 when no task started. No MCP tool |
-| `GET /api/v1/logs/deletions`, page `Deletions` | `ProductLogsApiController.GetLogDeletions`, `ProductLogsController` | Step 8.7. Read rights. `{mode, classes[{storageClass, deletionAvailable, running[{taskId, tenants, filter, startedAt}], failures}], recent[{at, by, storageClass, tenant, taskId, lines, filter, running}]}` |
-| `DELETE /api/v1/logs/deletions/{id}?storageClass=`, page `StopDeletion?storageClass&taskId` (POST, antiforgery) | `ProductLogsApiController.StopLogDeletion`, `ProductLogsController` | Step 8.7. Write rights. `{storageClass, taskId}`; 404 for an id that is not a running task of the class's tenants, 409 when they could not be listed. No MCP tool |
-| `Existing.Classes[].Delete`, `Existing.Classes[].Tenants[].Delete` (`{User, PasswordSecret}`) | `LogStoreConfig.cs`, `LogStoreTarget.Delete`, `CanDelete` | Step 8.7. Optional delete login of an existing store; the bundled store needs none |
+| Page reads of the types tab (GET): `Store` (the Names tab reads it too), `MaskingRules`, `ProductTypeSensors?name`, `HostRules?productId` | `ProductLogsController` | The service's reads |
+| `GET /ProductLogs?tab=hosts&product=&platform=&state=`; page read (GET) `AllHosts?productId&platform&state&offset&limit` | `ProductLogsController`, `ProductLogsPageViewModel.HostPlatform`, `HostState` | Step 8.6: the filters of the Hosts tab (a value the list does not know is dropped); the read is the service's, with the REST 400 keys |
 | Page writes of the types tab (POST, antiforgery): `CreateProductType`, `UpdateProductType?name`, `DeleteProductType?name`, `SetProductTypeSources?name`, `SetProductTypeRules?name`, `SetMaskingRules`, `SetProductTypeSensors?name` | `ProductLogsController` | The request DTOs of `/api/v1`; the same 422 keys and 409 as REST. `CreateProductType` answers 200 with the type (REST: 201), `DeleteProductType` 200 with it (REST: 204) |
 
 The fields of `logs/store`:
@@ -152,18 +120,14 @@ The fields of `logs/store`:
 |---|---|
 | `src/server/HSMServer/Model/ManagementApi/ProductLogs/ProductLogsAccess.cs` | The access seam and its two implementations |
 | `src/server/HSMServer/Model/ManagementApi/ProductLogs/ProductLogsAdministrationService.cs` | Takes the seam on every method; `GetStore` |
-| `src/server/HSMServer/Model/ManagementApi/ProductLogs/LogStoreDtos.cs` | The store's wire shape and its mapper; the disk, hits and volumes shapes (step 8.6) |
-| `src/server/HSMServer.Core/LogStore/LogStoreUsage.cs` | Step 8.6: the last disk sample per class, and the store reads of the Store tab (lines per day, volumes): their queries, cache, single flight, gate per class, deadline and row cap |
+| `src/server/HSMServer/Model/ManagementApi/ProductLogs/LogStoreDtos.cs` | The wire shape of the store's setup and its mapper |
 | `src/server/HSMServer/Model/ManagementApi/ProductLogs/LogHostsDtos.cs` | Step 8.6: the hosts list of all products |
-| `src/server/HSMServer.Core/LogStore/LogStoreDeletions.cs` | Step 8.7: the filter of a deletion, its counts, the confirmation token, the start, list and stop of the store's tasks, the recent list |
-| `src/server/HSMServer.Core/LogStore/ILogStoreDeleteClient.cs`, `VictoriaLogsClient.cs` | Step 8.7: `/delete/run_task`, `/delete/active_tasks`, `/delete/stop_task` |
-| `src/server/HSMServer/Model/ManagementApi/ProductLogs/LogDeletionDtos.cs` | Step 8.7: the deletion wire shapes |
 | `src/server/HSMServer.Core/ProductLogs/ProductLogsService.cs` | The revision checks of the whole-list writes |
 | `src/server/HSMServer/ServerConfiguration/Sections/LogStoreConfig.cs` | `MaxDiskVariable`, the disk cap read for display |
 | `src/server/HSMServer/Controllers/ProductLogsController.cs` | The page and its JSON actions |
 | `src/server/HSMServer/Model/ProductLogsPage/ProductLogsPageViewModel.cs` | The tab, the selected product and the initial JSON |
-| `src/server/HSMServer/Views/ProductLogs/Index.cshtml` | The tab shell, the panes (Store and Hosts since step 8.6; the Hosts tab's ids are `plAllHosts*`, as `plHosts*` are the Products tab's), the Deletion tab (step 8.7) |
-| `src/server/HSMServer/wwwroot/src/ts/product-logs/` | `api.ts` (fetch, antiforgery header, envelope), `dom.ts` (text-only helpers), `errors.ts` (422 keys to fields, banners), `fields.ts` (labelled fields with their 422 keys; whole numbers only), `lists.ts`, `sources.ts` (the source cards of both tabs), `masking.ts`, `rules.ts`, `sensors.ts`, `products.ts`, `names.ts`, `types.ts` (the Product types tab), `store.ts` and `hosts.ts` (step 8.6), `deletion.ts` (step 8.7), `index.ts` (tabs, deep links); imported by `wwwroot/src/index.js` |
+| `src/server/HSMServer/Views/ProductLogs/Index.cshtml` | The tab shell and the panes (the Hosts tab's ids are `plAllHosts*`, as `plHosts*` are the Products tab's) |
+| `src/server/HSMServer/wwwroot/src/ts/product-logs/` | `api.ts` (fetch, antiforgery header, envelope), `dom.ts` (text-only helpers), `errors.ts` (422 keys to fields, banners), `fields.ts` (labelled fields with their 422 keys; whole numbers only), `lists.ts`, `sources.ts` (the source cards of both tabs), `masking.ts`, `rules.ts`, `sensors.ts`, `products.ts`, `names.ts`, `types.ts` (the Product types tab), `hosts.ts` (step 8.6), `index.ts` (tabs, deep links); imported by `wwwroot/src/index.js` |
 
 ## Storage / Persistence
 
@@ -191,19 +155,13 @@ The matrix is in `tests.md` next to this file. In `src/tests/HSMServer.Core.Test
   - `logs/store` off, bundled and existing, never with an address, login or secret. Its MCP twin. `AddApplicationServices` gives the service the store's options and read path.
 - `LogStore/LogStoreConfigTests.cs`: the disk cap.
 - `Swagger/ManagementApiSwaggerTests.cs`: the status codes of `logs/store`.
-- `Mcp/HsmMcpServerRegistrationTests.cs`, `Mcp/HsmMcpWireTests.cs`: the tool count (82) and names; the SDK logs no tool argument under the server's Trace level.
-- `LogStore/LogStoreUsageTests.cs`, `Controllers/ProductLogsApiControllerTests.StoreHosts.cs`, `LogStore/LogStoreSensorsTests.cs`: the Store and Hosts tabs' backend (step 8.6, see `tests.md`).
+- `Mcp/HsmMcpServerRegistrationTests.cs`, `Mcp/HsmMcpWireTests.cs`: the tool count (80) and names; the SDK logs no tool argument under the server's Trace level.
+- `Controllers/ProductLogsApiControllerTests.Hosts.cs`: the Hosts tab's read (step 8.6, see `tests.md`).
 - `Controllers/ProductLogsControllerTests.cs` and `Views/EncodedOutputViewTests.cs`: the page, its Product types tab included (see `tests.md`).
-- `LogStore/LogStoreDeletionsTests.cs`, `Controllers/ProductLogsApiControllerTests.Deletion.cs`, `LogStore/VictoriaLogsClientTests.cs`, `LogStore/LogStoreConfigTests.cs`; `caddy/test-log-store.sh`: deletion by filter (step 8.7, see `tests.md`).
+- `ProductLogs/StoredLogDeletionRecordsTests.cs`: the journal records of the deletions of earlier builds (see `tests.md`).
 
 ## Known Issues / Limitations
 
-- Deletion by filter:
-  - A deletion cannot be undone; stopping one keeps what was already deleted.
-  - The confirmation token and the list of deletions started from this server are in memory: a restart refuses an outstanding token (preview again) and empties the list. The journal keeps every run and stop.
-  - The counts are those of the preview: lines written into the window after it are deleted too, and the journal says "counted at the preview".
-  - The store deletes in the background; the page shows a task as running until the store's list no longer has it.
-- The Store tab's volumes and lines per day are kept for 10 minutes: a line written meanwhile shows after that. The disk sample is as old as the store sensors' last period.
 - The hosts list is built from each product's host states in memory on every read, then filtered and paged; it is not indexed.
 - `GetProducts` (the picker) has no REST route or MCP tool.
 - The structured step editor covers the step kinds and members of today's model; anything else (a new member, a kind the page does not know) is edited as JSON.

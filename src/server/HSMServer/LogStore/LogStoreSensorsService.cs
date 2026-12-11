@@ -18,7 +18,6 @@ namespace HSMServer.LogStore
         private readonly LogStoreOptions _options;
         private readonly ILogStoreClient _client;
         private readonly LogStoreSensors _sensors;
-        private readonly LogStoreUsage _usage;
 
 
         public override TimeSpan Delay { get; } = TimeSpan.FromMinutes(5);
@@ -26,16 +25,14 @@ namespace HSMServer.LogStore
         public override TimeSpan StartDelay { get; } = TimeSpan.FromMinutes(1);
 
 
-        public LogStoreSensorsService(LogStoreOptions options, ILogStoreClient client, DataCollectorWrapper collector, LogStoreUsage usage = null)
-            : this(options, client, collector.LogStoreSensors, usage) { }
+        public LogStoreSensorsService(LogStoreOptions options, ILogStoreClient client, DataCollectorWrapper collector)
+            : this(options, client, collector.LogStoreSensors) { }
 
-        // usage: where the admin page's Store tab reads the last sample of each class (#2043); null keeps none.
-        internal LogStoreSensorsService(LogStoreOptions options, ILogStoreClient client, LogStoreSensors sensors, LogStoreUsage usage = null)
+        internal LogStoreSensorsService(LogStoreOptions options, ILogStoreClient client, LogStoreSensors sensors)
         {
             _options = options;
             _client = client;
             _sensors = sensors;
-            _usage = usage;
         }
 
 
@@ -54,7 +51,6 @@ namespace HSMServer.LogStore
                     var metrics = health.IsOk ? await _client.GetDropCountersAsync(target, token) : null;
 
                     _sensors.Post(target.ClassName, health, metrics);
-                    _usage?.RecordSample(target.ClassName, health, metrics);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {

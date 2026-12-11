@@ -56,11 +56,6 @@ namespace HSMServer.Core.LogStore
 
         public LogStoreLogin Read { get; init; }
 
-        // The login HSM deletes lines by filter with (#2043, step 8.7, D4): sent to ReadUri's /delete endpoints. An existing
-        // store's is optional (null: no deletion in this class and tenant); the bundled instance needs none inside the
-        // compose network, where it runs with -delete.enable.
-        public LogStoreLogin Delete { get; init; }
-
         // The address readers outside HSM query (people, AI agents, #2042): an existing store's
         // QueryUrl, else its ReadUrl, never its write address: null when neither is set, and for the bundled store, which
         // is read from outside only through HSM's read gate (step 4).
@@ -82,9 +77,6 @@ namespace HSMServer.Core.LogStore
 
 
         public string Tenant => $"{AccountId}:{ProjectId}";
-
-        // Lines of this class and tenant can be deleted by filter: the bundled store, or an existing one with a delete login.
-        public bool CanDelete => IsBundled || Delete is not null;
 
 
         public override string ToString() => $"class {ClassName} tenant {Tenant} (reads {ReadUri})";

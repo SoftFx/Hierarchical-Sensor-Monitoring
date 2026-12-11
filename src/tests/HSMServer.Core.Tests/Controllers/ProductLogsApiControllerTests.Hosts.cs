@@ -1,15 +1,11 @@
 using System;
-using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using HSMSensorDataObjects.SensorValueRequests;
-using HSMServer.Core.LogStore;
 using HSMServer.Core.Model;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
-using HSMServer.Core.TableOfChanges;
-using HSMServer.Core.Tests.LogStore;
 using HSMServer.Core.Tests.ProductLogs;
 using HSMServer.Mcp;
 using HSMServer.Model.ManagementApi;
@@ -19,151 +15,9 @@ using Xunit;
 
 namespace HSMServer.Core.Tests.Controllers
 {
-    // The Store and Hosts tabs' reads (#2043, step 8.6): the store's disk, lines per day and volumes, and the hosts of every
-    // product, over REST and MCP.
+    // The Hosts tab's read (#2043, step 8.6): the hosts of every product, over REST and MCP.
     public sealed partial class ProductLogsApiControllerTests
     {
-        private const string StoresOwnWords = "cannot parse: password=hunter2 near 'a stored line'";
-
-
-        // === GET logs/store: the disk and, when asked, the lines per day ===
-
-        [Fact]
-        public async Task TheStore_ShowsEachClassesLastDiskSample_AndWithHitsItsLinesPerDayAndOldestDay_WithoutTheStoresMessage()
-        {
-            var options = HostConfigurationComposerTests.Store();
-            var client = new LogStoreUsageTests.FakeClient((target, _) => target.AccountId == 7 && target.ClassName == "long"
-                ? LogStoreResult<LogStoreRows>.Fail(LogStoreCallStatus.Refused, StoresOwnWords)
-                : LogStoreResult<LogStoreRows>.Ok(new LogStoreRows(
-                    [Day("2026-11-30", 4), Day("2026-12-01", 6)], false)));
-            var usage = new LogStoreUsage(options, client);
-
-            usage.RecordSample("short", LogStoreResult<LogStoreHealth>.Ok(new LogStoreHealth(TimeSpan.FromMilliseconds(3))),
-                LogStoreResult<LogStoreDropCounters>.Ok(new LogStoreDropCounters(new Dictionary<string, long>(), 0, true)
-                {
-                    FreeDiskBytes = 10, TotalDiskBytes = 100, StoredBytes = 42,
-                }));
-            usage.RecordSample("long", LogStoreResult<LogStoreHealth>.Fail(LogStoreCallStatus.Unreachable, StoresOwnWords), null);
-
-            // Without hits the store is not asked.
-            var plain = Assert.IsType<LogStoreDto>(BodyOf(await Controller(storeOptions: options, usage: usage).GetLogStore()));
-            Assert.Empty(client.Calls);
-            Assert.All(plain.Classes, c => Assert.Null(c.Hits));
-            Assert.Equal((true, "ok", 10L, 100L, 42L), (plain.Classes[0].Disk.Available, plain.Classes[0].Disk.Status, plain.Classes[0].Disk.FreeBytes.Value,
-                plain.Classes[0].Disk.TotalBytes.Value, plain.Classes[0].Disk.StoredBytes.Value));
-            Assert.Equal((false, "unreachable", (long?)null), (plain.Classes[1].Disk.Available, plain.Classes[1].Disk.Status, plain.Classes[1].Disk.FreeBytes));
-
-            var store = Assert.IsType<LogStoreDto>(BodyOf(await Controller(storeOptions: options, usage: usage).GetLogStore(hits: true)));
-
-            var shortHits = store.Classes.Single(c => c.Name == "short").Hits;
-            Assert.Equal(("ok", "2026-11-30", 20L), (shortHits.Status, shortHits.OldestDay, shortHits.TotalLines));
-            Assert.Equal([("2026-11-30", 8L), ("2026-12-01", 12L)], shortHits.Days.Select(d => (d.Day, d.Lines)));
-
-            var longHits = store.Classes.Single(c => c.Name == "long").Hits;
-            Assert.Equal(("partial", 10L), (longHits.Status, longHits.TotalLines));
-            Assert.Equal(["7:0: Refused"], longHits.Failures);
-
-            var json = JsonSerializer.Serialize(store);
-            Assert.DoesNotContain("hunter2", json);
-            Assert.DoesNotContain("a stored line", json);
-
-            // Kept: asked again, the store is not asked again.
-            var asked = client.Calls.Count;
-            await Controller(storeOptions: options, usage: usage).GetLogStore(hits: true);
-            Assert.Equal(asked + 2, client.Calls.Count); // the partial class only
-            Assert.Empty(_records);
-        }
-
-
-        // === GET logs/volumes ===
-
-        [Fact]
-        public async Task TheVolumes_GiveEachNameItsProductInItsTenant_AndANameAttachedToNoneNoProduct()
-        {
-            var product = await AddProductAsync();
-            var legacy = $"legacy_{Guid.NewGuid():N}";
-            var stranger = $"<img src=x onerror=alert(1)>{Guid.NewGuid():N}";
-            Assert.Equal(200, StatusOf(Controller().AddLogName(product.Id, new AddLogNameRequestDto { Name = legacy, Tenant = "7:0" })));
-
-            var options = HostConfigurationComposerTests.Store();
-            var client = new LogStoreUsageTests.FakeClient((target, _) => LogStoreResult<LogStoreRows>.Ok(new LogStoreRows(
-            [
-                Volume(product.DisplayName, 100),
-                Volume(legacy, 50),
-                Volume(stranger, 10),
-            ], false)));
-            var usage = new LogStoreUsage(options, client);
-            _records.Clear();
-
-            var result = await Controller(storeOptions: options, usage: usage).GetLogVolumes("1h");
-
-            Assert.Equal(200, StatusOf(result));
-            var volumes = Assert.IsType<LogVolumesDto>(BodyOf(result));
-            Assert.Equal(("1h", "existing"), (volumes.Window, volumes.Mode));
-            Assert.Equal(["short", "long"], volumes.Classes.Select(c => c.Name));
-            Assert.All(volumes.Classes, c => Assert.Equal("ok", c.Status));
-
-            var rows = volumes.Classes[0].Volumes;
-            Assert.Equal(6, rows.Count);
-
-            // The own name in the product's tenant (0:0), the log name in the tenant it was given (7:0); nothing else.
-            Assert.Equal(product.Id, rows.Single(r => r.Name == product.DisplayName && r.Tenant == "0:0").ProductId);
-            Assert.Null(rows.Single(r => r.Name == product.DisplayName && r.Tenant == "7:0").ProductId);
-            Assert.Equal((product.Id, product.DisplayName), rows.Where(r => r.Name == legacy && r.Tenant == "7:0").Select(r => (r.ProductId.Value, r.ProductName)).Single());
-            Assert.Null(rows.Single(r => r.Name == legacy && r.Tenant == "0:0").ProductId);
-            Assert.All(rows.Where(r => r.Name == stranger), r => Assert.Null(r.ProductId));
-
-            Assert.Empty(_records);
-        }
-
-        [Theory]
-        [InlineData("2h")]
-        [InlineData("24h | delete")]
-        [InlineData("7D")]
-        public async Task AWindowThatIsNotOneOfThree_Is400OnTheWindow_AndTheStoreIsNotAsked(string window)
-        {
-            var client = new LogStoreUsageTests.FakeClient((_, _) => LogStoreResult<LogStoreRows>.Ok(new LogStoreRows([], false)));
-            var options = HostConfigurationComposerTests.Store();
-
-            var result = await Controller(storeOptions: options, usage: new LogStoreUsage(options, client)).GetLogVolumes(window);
-
-            Assert.Equal(400, StatusOf(result));
-            Assert.Equal(["window"], ErrorOf(result).Details.Keys);
-            Assert.Empty(client.Calls);
-        }
-
-        [Fact]
-        public async Task TheVolumes_WhileNoStoreIsConfigured_AreEmpty_AndDefaultToADay()
-        {
-            var volumes = Assert.IsType<LogVolumesDto>(BodyOf(await Controller().GetLogVolumes()));
-
-            Assert.Equal(("24h", "off"), (volumes.Window, volumes.Mode));
-            Assert.Empty(volumes.Classes);
-        }
-
-        [Fact]
-        public async Task TheVolumesAndStoreMcpTools_RenderTheSameService_ForAdministratorsOnly()
-        {
-            var options = HostConfigurationComposerTests.Store();
-            var client = new LogStoreUsageTests.FakeClient((_, _) => LogStoreResult<LogStoreRows>.Ok(new LogStoreRows([Volume("a", 1)], false)));
-            var usage = new LogStoreUsage(options, client);
-            var tools = new ProductLogsMcpTools(Service(storeOptions: options, usage: usage), HttpOf(_caller));
-
-            Assert.Equal(JsonSerializer.Serialize(BodyOf(await Controller(storeOptions: options, usage: usage).GetLogVolumes("7d"))),
-                JsonSerializer.Serialize(await tools.GetLogVolumes("7d")));
-            Assert.NotNull((await tools.GetLogStore(includeHits: true)).Classes[0].Hits);
-            await Assert.ThrowsAsync<McpException>(() => tools.GetLogVolumes("2h"));
-
-            Admit(read: false, write: false);
-            var asked = client.Calls.Count;
-
-            await Assert.ThrowsAsync<McpException>(() => tools.GetLogVolumes("1h"));
-            await Assert.ThrowsAsync<McpException>(() => tools.GetLogStore(includeHits: true));
-            Assert.Throws<McpException>(() => tools.ListLogHosts());
-            Assert.Equal(asked, client.Calls.Count);
-        }
-
-
         // === GET logs/hosts ===
 
         [Fact]
@@ -241,6 +95,10 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(JsonSerializer.Serialize(List(product: a.Id)), JsonSerializer.Serialize(tools.ListLogHosts(a.Id)));
 
             Assert.Empty(_records);
+
+            // Administrators only.
+            Admit(read: false, write: false);
+            Assert.Throws<McpException>(() => tools.ListLogHosts());
         }
 
         [Theory]
@@ -266,12 +124,6 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(503, StatusOf(service.GetLogHosts(null, null, null, null, null, _caller).ToActionResult()));
         }
 
-
-        private static IReadOnlyDictionary<string, string> Day(string day, long lines) =>
-            new Dictionary<string, string> { ["_time"] = $"{day}T00:00:00Z", ["lines"] = lines.ToString() };
-
-        private static IReadOnlyDictionary<string, string> Volume(string name, long bytes) =>
-            new Dictionary<string, string> { ["product"] = name, ["module"] = "app", ["kind"] = "main", ["lines"] = "1", ["bytes"] = bytes.ToString() };
 
         private AccessKeyModel AddLogKey(ProductModel product)
         {

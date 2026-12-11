@@ -140,9 +140,6 @@ namespace HSMServer.LogStore
             // Each call has its own timeout (VictoriaLogsClient); the client's own is off.
             services.AddHttpClient<ILogStoreClient, VictoriaLogsClient>(client => client.Timeout = Timeout.InfiniteTimeSpan)
                     .ConfigurePrimaryHttpMessageHandler(() => CreatePrimaryHandler(options));
-            // Deletion by filter (#2043, step 8.7): the same client, with each class's delete login.
-            services.AddHttpClient<ILogStoreDeleteClient, VictoriaLogsClient>(client => client.Timeout = Timeout.InfiniteTimeSpan)
-                    .ConfigurePrimaryHttpMessageHandler(() => CreatePrimaryHandler(options));
 
             if (options.IsOn)
             {

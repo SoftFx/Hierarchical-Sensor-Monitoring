@@ -67,7 +67,6 @@ namespace HSMServer.Core.Tests.Mcp
                 "get_log_product_type",
                 "get_log_product_type_sensors",
                 "get_log_store",
-                "get_log_volumes",
                 "get_node",
                 "get_product_log_host_rules",
                 "get_product_log_hosts",
@@ -92,7 +91,6 @@ namespace HSMServer.Core.Tests.Mcp
                 "list_store_log_names",
                 "move_sensors",
                 "mute_sensor",
-                "preview_log_deletion",
                 "release_orphaned_log_names",
                 "remove_product_log_name",
                 "remove_reported_product_log_module",
@@ -180,7 +178,7 @@ namespace HSMServer.Core.Tests.Mcp
 
             var tools = provider.GetRequiredService<IEnumerable<McpServerTool>>().ToList();
 
-            Assert.Equal(82, tools.Count);
+            Assert.Equal(80, tools.Count);
             Assert.All(tools, tool =>
             {
                 var schema = tool.ProtocolTool.OutputSchema;

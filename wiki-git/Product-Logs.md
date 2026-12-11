@@ -109,7 +109,7 @@ This turns product logs on for one product and one Linux server. It takes about 
 
 - Run `docker compose up -d`. It starts the store and recreates HSM with the new settings.
 
-*It worked when:* within about 2 minutes, the sensor `Log store/short/Available` in the product **HSM Server Monitoring** is true. Open **Configuration → Product logs** and the **Store** tab: it lists the class `short` with its retention.
+*It worked when:* within about 2 minutes, the sensor `Log store/short/Available` in the product **HSM Server Monitoring** is true.
 
 **2. Let the agent's key send logs.** The access key the agent uses needs the permission `canSendLogs`. Only an administrator can grant it, and only through the API (or the [MCP](MCP) tool `update_access_key`).
 
@@ -427,7 +427,7 @@ login ok user=tester token=***
 
 *It worked when:* the host's `Configuration` sensor shows a new version `applied`, and new lines show `***`.
 
-Masking applies to new lines only. A secret already stored stays until its class's retention ends; to remove it at once, delete those lines on the **Deletion** tab (preview first, then **Delete these lines**).
+Masking applies to new lines only. A secret already stored stays until its class's retention ends: HSM cannot delete lines from the store. Change a password that reached the logs.
 
 If masking cannot handle a line (a JSON value nested more than three levels deep under a masked key), the line is stored as `[masking failed]` and marked `hsm_masking_failed: true`. Its text is never stored.
 
@@ -472,7 +472,7 @@ With an existing store, use that store's own web UI.
 - `Rule failures`: lines a parsing or masking rule failed on;
 - `Credentials in logs`: see [Hide passwords](#hide-passwords).
 
-The **Store** tab of the Product logs page shows each class's retention, disk limit, disk use and lines per day. Click **Load volumes** for lines and bytes per stored product name, module and kind.
+The **Rules** section of a product type (tab **Product types** of the Product logs page) names each class with its retention and disk limit.
 
 The product **HSM Server Monitoring** has `Log store/<class>/` sensors for each class: whether it is available, its free disk, what it stores, and lines it dropped.
 

@@ -235,20 +235,18 @@ namespace HSMServer.Core.Tests.Views
 
             // The types tab is markup of the view only: its data arrives from the JSON actions.
             Assert.Contains("id=\"pl-pane-types\"", html);
-            Assert.DoesNotContain("coming in a later step", html[html.IndexOf("id=\"pl-pane-types\"", StringComparison.Ordinal)..html.IndexOf("id=\"pl-pane-store\"", StringComparison.Ordinal)]);
+            Assert.DoesNotContain("coming in a later step", html[html.IndexOf("id=\"pl-pane-types\"", StringComparison.Ordinal)..html.IndexOf("id=\"pl-pane-hosts\"", StringComparison.Ordinal)]);
 
-            // So are the Store and Hosts tabs (step 8.6): store names and hosts arrive from the JSON actions.
-            var storeAndHosts = html[html.IndexOf("id=\"pl-pane-store\"", StringComparison.Ordinal)..html.IndexOf("id=\"pl-pane-deletion\"", StringComparison.Ordinal)];
-            Assert.Contains("id=\"plVolumesLoad\"", storeAndHosts);
-            Assert.Contains("id=\"pl-pane-hosts\"", storeAndHosts);
-            Assert.Contains("<option value=\"notApplied\">", storeAndHosts);
+            // So is the Hosts tab (step 8.6): hosts arrive from the JSON actions.
+            Assert.Contains("<option value=\"notApplied\">", html[html.IndexOf("id=\"pl-pane-hosts\"", StringComparison.Ordinal)..]);
 
-            // And the Deletion tab (step 8.7): previews, filters and running tasks arrive from the JSON actions. No tab is a
-            // placeholder any more.
-            var deletion = html[html.IndexOf("id=\"pl-pane-deletion\"", StringComparison.Ordinal)..];
-            Assert.Contains("id=\"plDeletionPreview\"", deletion);
-            Assert.Contains("id=\"plDeletionRun\"", deletion);
-            Assert.Contains("id=\"plDeletionRunning\"", deletion);
+            // The Store and Deletion tabs left the page (#2034), their buttons with them.
+            Assert.DoesNotContain("pl-pane-store", html);
+            Assert.DoesNotContain("pl-tab-store", html);
+            Assert.DoesNotContain("pl-pane-deletion", html);
+            Assert.DoesNotContain("pl-tab-deletion", html);
+
+            // No tab is a placeholder any more.
             Assert.DoesNotContain("coming in a later step", html);
         }
 
@@ -272,8 +270,7 @@ namespace HSMServer.Core.Tests.Views
             Assert.Empty(ids.GroupBy(id => id).Where(g => g.Count() > 1).Select(g => g.Key));
             Assert.Contains("plAllHosts", ids);
             Assert.Contains("plHosts", ids);
-            Assert.Contains("plDeletionTasks", ids);
-            Assert.Contains("pl-pane-deletion", ids);
+            Assert.Contains("pl-pane-hosts", ids);
         }
 
         [Fact]

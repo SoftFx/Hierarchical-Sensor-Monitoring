@@ -88,13 +88,6 @@ namespace HSMServer.ServiceExtensions
                     // The store's check of a type's log-based sensors before they are saved (#2041); none without a store.
                     .AddSingleton(provider => new HSMServer.Core.LogSensors.LogSensorDryRun(
                         provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetService<HSMServer.Core.LogStore.ILogStoreClient>()))
-                    // The Store tab's disk samples, lines per day and volumes (#2043, step 8.6); off without a store.
-                    .AddSingleton(provider => new HSMServer.Core.LogStore.LogStoreUsage(
-                        provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetService<HSMServer.Core.LogStore.ILogStoreClient>()))
-                    // Deletion by filter (#2043, step 8.7): its tokens and the deletions started since the server started.
-                    .AddSingleton(provider => new HSMServer.Core.LogStore.LogStoreDeletions(
-                        provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>(), provider.GetService<HSMServer.Core.LogStore.ILogStoreClient>(),
-                        provider.GetService<HSMServer.Core.LogStore.ILogStoreDeleteClient>()))
                     .AddScoped<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService>()
                     .AddHostedService<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNamesService>();
 

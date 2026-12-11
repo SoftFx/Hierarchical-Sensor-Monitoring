@@ -145,12 +145,8 @@ namespace HSMServer.Core.Tests.Mcp
             // The admin page's seams (#2043).
             "get_log_store",
 
-            // The store and hosts tabs (#2043, step 8.6).
-            "get_log_volumes",
+            // The Hosts tab (#2043, step 8.6).
             "list_log_hosts",
-
-            // Deletion by filter: the preview only, without a token (#2043, step 8.7).
-            "preview_log_deletion",
         ];
 
 
@@ -436,6 +432,11 @@ namespace HSMServer.Core.Tests.Mcp
             var updateBot = Descriptions(tools["update_telegram_bot"]);
             Assert.Contains("Must match the bot Telegram reports for the effective token", updateBot);
             Assert.Contains("write-only: never returned, never logged", updateBot);
+
+            // Releasing a log name (#2034): who takes the name next reads what the old product stored, and an agent must
+            // know it before its first call: HSM cannot delete those lines.
+            Assert.Contains("The next product that takes a name can read the old product's log lines until their retention ends",
+                tools["release_orphaned_log_names"].Description);
 
             // The chat setup (#1831): the guide's own description says what it answers and that it
             // is the web modals' text, and its parameter names every channel.
@@ -791,7 +792,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(82, tools.Count);
+                Assert.Equal(80, tools.Count);
 
                 foreach (var tool in tools)
                 {

@@ -1,16 +1,14 @@
 // The product logs administration page (#2043; the tabs modules and kinds are the simple path of #2118): reads the page's JSON block, starts its tabs and keeps the address in
 // step with the open tab, product, type and section, so ?tab=products&product=<id>, ?tab=names and
-// ?tab=types&type=<name>&section=rules|sources|masking|sensors, ?tab=store and
-// ?tab=hosts&product=<id>&platform=<p>&state=<s> and ?tab=deletion deep-link. Runs only on that page.
+// ?tab=types&type=<name>&section=rules|sources|masking|sensors and
+// ?tab=hosts&product=<id>&platform=<p>&state=<s> deep-link. Runs only on that page.
 
 import { PageData } from './api';
 import { byId } from './dom';
 import { HostsTab, initHosts } from './hosts';
 import { initNames, NamesTab } from './names';
 import { initProducts } from './products';
-import { initDeletion } from './deletion';
 import { initModuleLogs } from './module-logs';
-import { initStore } from './store';
 import { initTypes, TypesTab } from './types';
 
 function start(): void {
@@ -80,10 +78,8 @@ function start(): void {
         products.select(productId);
     };
 
-    // Read each time the tab opens; the volumes only when asked on the tab.
-    const store = initStore(openProduct);
+    // Read each time the tab opens.
     hosts = initHosts(data, products, openProduct, syncAddress);
-    const deletion = initDeletion(products);
     const moduleLogs = initModuleLogs(data);
 
     function opened(tab: string): void {
@@ -98,12 +94,6 @@ function start(): void {
 
         if (tab === 'types')
             void types.load();
-
-        if (tab === 'store')
-            void store.load();
-
-        if (tab === 'deletion')
-            void deletion.load();
 
         if (tab === 'hosts')
             void hosts.load();

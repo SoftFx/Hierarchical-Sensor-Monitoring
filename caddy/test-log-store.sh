@@ -594,11 +594,13 @@ for method in PUT DELETE PATCH OPTIONS; do
     expect_status "method $method" 404 "$(read_status reader-p1 "$select_url/logsql/query?query=*" -X "$method")"
 done
 
-# Deletion (#2043, step 8.7, D4): the stores run with -delete.enable for the app, which calls them
-# at the internal read address. Through Caddy every delete endpoint stays 404 for every caller and
+# Deletion: nothing of HSM deletes lines, and the stores run without -delete.enable, so they refuse
+# it even inside the compose network. Through Caddy every delete endpoint stays 404 for every caller and
 # method, on HSM's name and the catch-all; the class without write logins goes to the app as before.
-expect_status store-delete-enabled 200 "$(client curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
-    http://logs-short:9428/logs/short/delete/active_tasks)"
+for endpoint in active_tasks run_task stop_task; do
+    expect_status "store refuses delete/$endpoint" 400 "$(client curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
+        --data-urlencode "filter=$m1" "http://logs-short:9428/logs/short/delete/$endpoint")"
+done
 for path in /logs/short/delete/run_task /logs/short/delete/active_tasks /logs/short/delete/stop_task \
     '/logs/short/delete/stop_task?task_id=1' /logs/short/delete/ /logs/short/DELETE/run_task \
     '/logs/short/select/../delete/run_task' '/logs/short/select/logsql/query/../../../delete/run_task'; do
@@ -614,8 +616,6 @@ for path in /logs/short/delete/run_task /logs/short/delete/active_tasks /logs/sh
 done
 long_delete="$(client curl -sk --max-time 10 --data-urlencode 'filter=*' https://hsm.example.com/logs/long/delete/run_task)"
 [ "$long_delete" = 'app page /logs/long/delete/run_task' ] || fail "the long class's delete path answered '$long_delete'"
-[ "$(client curl -s --max-time 10 http://logs-short:9428/logs/short/delete/active_tasks)" = '[]' ] \
-    || fail 'a deletion was started through Caddy'
 body="$(read_as admin logsql/query --data-urlencode "query=$m1")"
 has not-deleted "$body" "$m1"
 

@@ -5,8 +5,8 @@ using Xunit;
 
 namespace HSMServer.Core.Tests.ProductLogs
 {
-    // The one LogsQL filter builder of product logs (#2042): the read gate's mandatory filter (step 4, an HTTP header),
-    // the sensors from logs (step 6) and the deletions (step 8.7).
+    // The one LogsQL filter builder of product logs (#2042): the read gate's mandatory filter (step 4, an HTTP header)
+    // and the sensors from logs (step 6).
     public class LogsQlFilterTests
     {
         [Fact]
