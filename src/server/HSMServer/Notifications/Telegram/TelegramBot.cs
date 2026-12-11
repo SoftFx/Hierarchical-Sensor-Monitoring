@@ -304,14 +304,22 @@ namespace HSMServer.Notifications
             // The token THIS start is attempted with: the redaction below must target it even when
             // the saved token changes while the request is in flight.
             var token = BotToken;
-            var client = _clientFactory(token);
-            _bot = client;
-            _running = new RunningBot(token, Username: null);
 
             // The start addresses its client through the local reference: disposing the bot
-            // while the start is in flight clears the field.
+            // while the start is in flight clears the field. The client is built under the
+            // same try as its first request (#2164): it refuses a token that is not shaped
+            // like one — no colon, or an id before it that is not a number — by throwing as
+            // it is built, before any request leaves. Built outside, that refusal escaped
+            // the start: the settings page's Restart answered with an unhandled exception,
+            // and the start at server boot, which nobody awaits, said nothing at all.
+            ITelegramBotClient client = null;
+
             try
             {
+                client = _clientFactory(token);
+                _bot = client;
+                _running = new RunningBot(token, Username: null);
+
                 var me = await client.GetMe(_tokenSource.Token);
 
                 _running = new RunningBot(token, me.Username);
