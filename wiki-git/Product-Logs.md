@@ -462,7 +462,7 @@ _time:1d | stats by (product) count() lines, sum_len(_msg) bytes | sort by (byte
 
 ## When files are deleted
 
-**HSM never deletes the files of a module's folder.** The application, or you, must clean them up.
+**HSM never deletes the files of a module's folder**, as long as that folder is not below the conventional root. The application, or you, must clean them up.
 
 This part is about the conventional root and the sources with **Delete uploaded files**. Their files exist only to be delivered, on Linux and on Windows alike.
 

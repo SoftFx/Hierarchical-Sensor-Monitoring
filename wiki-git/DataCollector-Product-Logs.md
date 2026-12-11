@@ -60,7 +60,7 @@ collector.ReportLogFolder("/srv/billing/api", new[]
 await collector.Start();
 ```
 
-`ReportLogFolder` also works on an `IDataCollector`. The `"""` string needs C# 11; with an older compiler use a verbatim string.
+`ReportLogFolder` also works on an `IDataCollector` that is this `DataCollector`; on your own implementation of the interface, such as a test double, it throws `NotSupportedException` unless that implements `ILogFolderCollector` too. The `"""` string needs C# 11; with an older compiler use a verbatim string.
 
 ## C++
 
