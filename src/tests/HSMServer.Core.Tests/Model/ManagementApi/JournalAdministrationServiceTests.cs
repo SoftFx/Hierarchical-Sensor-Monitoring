@@ -674,9 +674,11 @@ namespace HSMServer.Core.Tests.Model.ManagementApi
         [Theory]
         [InlineData("Log deletion", "gateway", "class short tenant 0:0: task 5, 42 line(s) counted at the preview; filter {product in (\"gateway\")} AND _time:[2026-12-01T00:00:00Z,2026-12-02T00:00:00Z)")]
         [InlineData("Log deletion stopped", "product logs", "class short tenant 0:0: task 5; filter {product in (\"gateway\")}")]
-        public void ListRecords_RecordOfTheRemovedLogDeletion_IsListedAndReadAsStored(string property, string path, string value)
+        [InlineData("Log-based sensors", "product type gateway", "[{\"Id\":\"sensor-1\",\"Name\":\"Errors\",\"Filter\":\"level:error\",\"Stat\":0,\"Group\":0,\"PeriodMinutes\":5,\"WindowMinutes\":5}]")]
+        public void ListRecords_RecordOfARemovedLogFeature_IsListedAndReadAsStored(string property, string path, string value)
         {
-            // And the deletion of stored lines by filter (#2043): one record per task it started or stopped.
+            // And the deletion of stored lines by filter (#2043, one record per task it started or stopped), and the
+            // log-based sensors of a product type (#2041, one record per save).
             var entityId = Guid.NewGuid();
 
             _journalService.AddRecord(new JournalRecordModel(entityId, InitiatorInfo.AsUser("deletion-admin"))

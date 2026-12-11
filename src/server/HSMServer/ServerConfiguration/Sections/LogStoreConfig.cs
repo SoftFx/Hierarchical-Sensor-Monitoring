@@ -562,8 +562,7 @@ namespace HSMServer.ServerConfiguration
 
         public LogStoreLoginConfig Read { get; set; }
 
-        // Nothing uses it on this branch: deletion of lines by filter (#2043, step 8.7) is on feature/2034-first-design-extras.
-        // Still bound and checked, so a settings file that has it keeps it through the resave of every start.
+        // Unused: kept bound and checked so a settings file that has it keeps it through the resave of every start.
         public LogStoreLoginConfig Delete { get; set; }
 
         public List<LogStoreTenantConfig> Tenants { get; set; }
@@ -603,10 +602,6 @@ namespace HSMServer.ServerConfiguration
     {
         public int StreamPeriodMinutes { get; set; } = 5;
 
-        public int CredentialsPeriodMinutes { get; set; } = 15;
-
-        public int CredentialsWindowMinutes { get; set; } = 60;
-
         public int SettleMinutes { get; set; } = 2;
 
         public int MaxConcurrentQueries { get; set; } = 2;
@@ -627,8 +622,6 @@ namespace HSMServer.ServerConfiguration
         public LogSensorOptions ToOptions() => LogSensorOptions.Default with
         {
             StreamPeriod = TimeSpan.FromMinutes(StreamPeriodMinutes),
-            CredentialsPeriod = TimeSpan.FromMinutes(CredentialsPeriodMinutes),
-            CredentialsWindow = TimeSpan.FromMinutes(CredentialsWindowMinutes),
             Settle = TimeSpan.FromMinutes(SettleMinutes),
             MaxConcurrentQueries = MaxConcurrentQueries,
             MaxConcurrentQueriesPerClass = MaxConcurrentQueriesPerClass,

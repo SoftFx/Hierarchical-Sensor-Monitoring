@@ -18,16 +18,16 @@ using Xunit;
 namespace HSMServer.Core.Tests.ProductLogs
 {
     /// <summary>
-    /// The saved queries of a product type (#2043) left the server (#2034), and the rows earlier builds stored did not: a
-    /// server opens a database that holds them, loads and changes the product types, and leaves every one of those rows
-    /// byte for byte as it was.
+    /// The saved queries (#2043) and the log-based sensors (#2041) of a product type left the server (#2034), and the rows
+    /// earlier builds stored did not: a server opens a database that holds them, loads and changes the product types, and
+    /// leaves every one of those rows byte for byte as it was.
     /// </summary>
-    public sealed class StoredSavedQueriesTests : IDisposable
+    public sealed class StoredTypeRowsTests : IDisposable
     {
         private static readonly InitiatorInfo Admin = InitiatorInfo.AsUser("admin");
 
-        // As the server that had the feature wrote them: the parameterless serializer, "LogTypeQueries_<type name>".
-        // The last two could not be read by it either.
+        // As the server that had the features wrote them: the parameterless serializer, "LogTypeQueries_<type name>" and
+        // "LogTypeSensors_<type name>". The last two of each could not be read by it either.
         private static readonly Dictionary<string, byte[]> Rows = new()
         {
             ["LogTypeQueries_gateway"] = Encoding.UTF8.GetBytes(
@@ -37,13 +37,21 @@ namespace HSMServer.Core.Tests.ProductLogs
             ["LogTypeQueries_no-such-type"] = Encoding.UTF8.GetBytes("""{"TypeName":"no-such-type","Queries":[],"Revision":2}"""),
             ["LogTypeQueries_other"] = Encoding.UTF8.GetBytes("""{"TypeName":"another","Queries":null,"Revision":1}"""),
             ["LogTypeQueries_broken"] = [0x7B, 0xFF],
+
+            ["LogTypeSensors_gateway"] = Encoding.UTF8.GetBytes(
+                """{"TypeName":"gateway","Definitions":[{"Id":"sensor-1","Name":"Errors","Description":"Errors of a module","Filter":"level:error","Stat":0,"Field":null,"Group":0,"PeriodMinutes":5,"WindowMinutes":5,"Unit":null,"AlertOperation":0,"AlertTarget":10},{"Id":"sensor-2","Name":"Fills","Description":null,"Filter":"level:error","Stat":0,"Field":null,"Group":1,"PeriodMinutes":5,"WindowMinutes":5,"Unit":null,"AlertOperation":null,"AlertTarget":null},{"Id":"sensor-3","Name":"Latency","Description":null,"Filter":"level:error","Stat":3,"Field":"latency","Group":0,"PeriodMinutes":10,"WindowMinutes":60,"Unit":1010,"AlertOperation":null,"AlertTarget":null}],"Revision":1}"""),
+            ["LogTypeSensors_renamed"] = Encoding.UTF8.GetBytes(
+                """{"TypeName":"renamed","Definitions":[{"Id":"fills","Name":"Fills","Description":null,"Filter":null,"Stat":0,"Field":null,"Group":1,"PeriodMinutes":5,"WindowMinutes":5,"Unit":null,"AlertOperation":null,"AlertTarget":null}],"Revision":4}"""),
+            ["LogTypeSensors_no-such-type"] = Encoding.UTF8.GetBytes("""{"TypeName":"no-such-type","Definitions":[],"Revision":2}"""),
+            ["LogTypeSensors_other"] = Encoding.UTF8.GetBytes("""{"TypeName":"another","Definitions":null,"Revision":1}"""),
+            ["LogTypeSensors_broken"] = [0x7B, 0xFF],
         };
 
-        private readonly string _folder = Path.Combine(Path.GetTempPath(), $"hsm-saved-queries-{Guid.NewGuid():N}");
+        private readonly string _folder = Path.Combine(Path.GetTempPath(), $"hsm-type-rows-{Guid.NewGuid():N}");
         private readonly IDatabaseSettings _settings;
 
 
-        public StoredSavedQueriesTests()
+        public StoredTypeRowsTests()
         {
             _settings = new DatabaseSettings { DatabaseFolder = _folder, LargeFilesFolder = Path.Combine(_folder, "LargeFiles") };
         }
@@ -52,7 +60,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
 
         [Fact]
-        public void TheServer_LoadsAndChangesTheTypes_AndLeavesTheStoredSavedQueriesAsTheyAre()
+        public void TheServer_LoadsAndChangesTheTypes_AndLeavesTheRowsOfTheRemovedFeaturesAsTheyAre()
         {
             WithModel(model =>
             {
@@ -96,7 +104,9 @@ namespace HSMServer.Core.Tests.ProductLogs
 
         private void AssertRowsAsStored() => WithRows(database =>
         {
-            var stored = database.GetAllKeyValuePairsStartingWith("LogTypeQueries_"u8.ToArray()).ToDictionary(r => Encoding.UTF8.GetString(r.Key), r => r.Value);
+            var stored = database.GetAllKeyValuePairsStartingWith("LogTypeQueries_"u8.ToArray())
+                .Concat(database.GetAllKeyValuePairsStartingWith("LogTypeSensors_"u8.ToArray()))
+                .ToDictionary(r => Encoding.UTF8.GetString(r.Key), r => r.Value);
 
             Assert.Equal(Rows.Keys.Order(), stored.Keys.Order());
 

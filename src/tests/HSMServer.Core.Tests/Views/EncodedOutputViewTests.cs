@@ -211,7 +211,7 @@ namespace HSMServer.Core.Tests.Views
                     ProductType = Markup,
                     LogsInUse = true,
                 },
-            ], [Markup], typeName: Markup, section: "sensors");
+            ], [Markup], typeName: Markup, section: "masking");
 
             var html = await Render("~/Views/ProductLogs/Index.cshtml", model);
 
@@ -231,7 +231,7 @@ namespace HSMServer.Core.Tests.Views
 
             // The type to open on the Product types tab (step 8.4) is in the block the same way.
             Assert.Equal(Markup, document.RootElement.GetProperty("typeName").GetString());
-            Assert.Equal("sensors", document.RootElement.GetProperty("section").GetString());
+            Assert.Equal("masking", document.RootElement.GetProperty("section").GetString());
 
             // The types tab is markup of the view only: its data arrives from the JSON actions.
             Assert.Contains("id=\"pl-pane-types\"", html);

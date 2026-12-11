@@ -1,6 +1,6 @@
 # Manual testing: Product logs on a Linux host
 
-> Owner: server | Last reviewed: 2026-12-07 | Canonical: yes
+> Owner: server | Last reviewed: 2026-12-11 | Canonical: yes
 > Scope: step-by-step scenarios a tester runs by hand against a real server, a bundled store and a Linux agent. They cover: the delivery-bound retention (ADR-0026 point 12, amendments 2026-12-07); the hidden-name rule; masking; the containers-without-log-limit sensor; and source ids (#2102): a PUT without ids keeps them, a removed source loses its read positions, a switched-off one keeps them. The automated tests are in `tests.md`; the user guide is `wiki-git/Product-Logs.md`; the operator reference (`--explain` reasons, source states) is `troubleshooting.md`.
 
 ---
@@ -286,7 +286,6 @@ There is no safe way to cause a survey doubt by hand: the helper runs as root an
   - `login ok token=***`
 - `_time:1h S3cretValue*` finds no line.
 - None of the lines carries `hsm_masking_failed`.
-- No `.logs/testapp/main/Credentials in logs` sensor appears (it is created on the first line that still looks like a credential).
 
 **Clean up.** Put the masking rules back as they were. `g.log` is deleted by the rule about an hour later.
 

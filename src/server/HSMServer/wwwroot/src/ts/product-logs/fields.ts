@@ -110,24 +110,6 @@ export function intListField(options: FieldOptions, value: unknown, onChange: (v
     return column(options, area);
 }
 
-// A finite number (an alert's target). Empty is not a number either: the member has no "none".
-export function numberField(options: FieldOptions, value: unknown, onChange: (value: number) => void): HTMLElement {
-    const input = el('input', { className: 'form-control form-control-sm', attrs: attrs(options, { type: 'number', step: 'any' }) });
-
-    input.value = value === null || value === undefined ? '' : String(value);
-    input.addEventListener('input', () => {
-        const text = input.value.trim();
-
-        if (input.validity.badInput || text === '' || !Number.isFinite(Number(text)))
-            return markLocal(input, 'A number.');
-
-        unmarkLocal(input);
-        onChange(Number(text));
-    });
-
-    return column(options, input);
-}
-
 // A lookup table, one key=value per line (split at the first '='); empty is null. A line without '=': marked, draft kept.
 export function tableField(options: FieldOptions, value: unknown, onChange: (value: Record<string, string> | null) => void): HTMLElement {
     const area = el('textarea', { className: 'form-control form-control-sm font-monospace', attrs: attrs(options, { rows: String(options.rows ?? 3), spellcheck: 'false' }) });

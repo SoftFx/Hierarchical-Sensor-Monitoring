@@ -23,7 +23,7 @@ namespace HSMServer.Model.ProductLogsPage
         public static readonly IReadOnlyList<string> Tabs = [ModulesTab, "kinds", ProductsTab, "names", "types", "hosts"];
 
         // The sections of a product type on the types tab; the values of ?section=. The first opens by default.
-        public static readonly IReadOnlyList<string> TypeSections = ["rules", "sources", "masking", "sensors"];
+        public static readonly IReadOnlyList<string> TypeSections = ["rules", "sources", "masking"];
 
         // The page's JSON matches the wire of the actions (camelCase, the DTOs' own JsonIgnore rules). The default encoder
         // escapes <, >, & and quotes, so no value can close the script element it is written into.

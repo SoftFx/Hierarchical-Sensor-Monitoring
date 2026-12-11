@@ -122,10 +122,6 @@ namespace HSMDatabase.AccessManager
         void PutFolderLogTenant(FolderLogTenantEntity entity);
         void RemoveFolderLogTenant(Guid folderId);
 
-        ProductLogsRows<LogTypeSensorsEntity> ReadAllLogTypeSensors();
-        void PutLogTypeSensors(LogTypeSensorsEntity entity);
-        void RemoveLogTypeSensors(string typeName);
-
         LogSensorStateEntity ReadLogSensorState();
         void PutLogSensorState(LogSensorStateEntity entity);
 

@@ -150,7 +150,7 @@ namespace HSMServer.LogStore
                 var sensorOptions = config.LogStore.SensorOptions ?? LogSensorOptions.Default;
 
                 services.AddSingleton(provider => new LogSensorScheduler(options, provider.GetRequiredService<ILogStoreClient>(),
-                    provider.GetRequiredService<ILogQueryAddresses>(), provider.GetRequiredService<ProductLogsService>().GetLogSensorInputs,
+                    provider.GetRequiredService<ILogQueryAddresses>(), provider.GetRequiredService<ProductLogsService>().GetLogSensorProducts,
                     provider.GetRequiredService<IServerSensorValues>(), new DatabaseLogSensorStateStore(provider.GetRequiredService<IDatabaseCore>()),
                     sensorOptions));
                 services.AddHostedService<LogSensorsService>();

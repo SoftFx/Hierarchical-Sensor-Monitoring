@@ -315,21 +315,6 @@ namespace HSMServer.Core.Tests.Infrastructure
             _inner.RemoveFolderLogTenant(folderId);
         }
 
-        public ProductLogsRows<LogTypeSensorsEntity> GetAllLogTypeSensors() =>
-            WithUnreadable(_inner.GetAllLogTypeSensors(), r => "LogTypeSensors_" + r.TypeName);
-
-        public void PutLogTypeSensors(LogTypeSensorsEntity entity)
-        {
-            FailProductLogs(nameof(PutLogTypeSensors));
-            _inner.PutLogTypeSensors(entity);
-        }
-
-        public void RemoveLogTypeSensors(string typeName)
-        {
-            FailProductLogs(nameof(RemoveLogTypeSensors));
-            _inner.RemoveLogTypeSensors(typeName);
-        }
-
         public LogSensorStateEntity GetLogSensorState()
         {
             FailProductLogs(nameof(GetLogSensorState));

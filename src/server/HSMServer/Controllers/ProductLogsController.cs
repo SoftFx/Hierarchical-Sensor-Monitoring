@@ -1,7 +1,5 @@
 using System;
 using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
 using HSMServer.Attributes;
 using HSMServer.Authentication;
 using HSMServer.Model.ManagementApi;
@@ -91,9 +89,6 @@ namespace HSMServer.Controllers
         public IActionResult MaskingRules() => _service.GetMaskingRules(CurrentUser, Access).ToActionResult();
 
         [HttpGet]
-        public IActionResult ProductTypeSensors(string name) => _service.GetProductTypeSensors(name, CurrentUser, Access).ToActionResult();
-
-        [HttpGet]
         public IActionResult HostRules(Guid productId) => _service.GetHostRules(productId, CurrentUser, Access).ToActionResult();
 
         [HttpGet]
@@ -179,10 +174,5 @@ namespace HSMServer.Controllers
         [ValidateAntiForgeryToken]
         public IActionResult SetMaskingRules([FromBody] SetLogMaskingRulesRequestDto request) =>
             _service.SetMaskingRules(request, CurrentUser, Access).ToActionResult();
-
-        [HttpPost]
-        [ValidateAntiForgeryToken]
-        public async Task<IActionResult> SetProductTypeSensors(string name, [FromBody] SetLogProductTypeSensorsRequestDto request, CancellationToken token) =>
-            (await _service.SetProductTypeSensorsAsync(name, request, CurrentUser, token, Access)).ToActionResult();
     }
 }

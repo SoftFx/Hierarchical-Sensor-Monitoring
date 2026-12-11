@@ -1407,8 +1407,9 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
         // one "LogSettings_" row. Every key has a prefix no other key of this database starts with, and none is a bare guid
         // (the sensor-type walk takes those for sensors). Like the dump passwords: synced writes that propagate failures,
         // the parameterless serializer, and an unreadable row reported by its key and kept as it is.
-        // "LogTypeQueries_<type name>" is a taken prefix: earlier builds kept the saved queries of a product type there
-        // (#2043). Nothing here reads, rewrites or deletes those rows; do not use the prefix for anything else.
+        // "LogTypeQueries_<type name>" and "LogTypeSensors_<type name>" are taken prefixes: earlier builds kept the saved
+        // queries (#2043) and the log-based sensors (#2041) of a product type there. Nothing here reads, rewrites or deletes
+        // those rows; do not use the prefixes for anything else.
         private const string ProductLogsPrefix = "ProductLogs_";
         private const string LogProductTypePrefix = "LogProductType_";
         private const string FolderLogTenantPrefix = "FolderLogTenant_";
@@ -1470,24 +1471,8 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
 
         public void RemoveFolderLogTenant(Guid folderId) => _database.DeleteSynced(Encoding.UTF8.GetBytes(FolderLogTenantPrefix + folderId));
 
-        // The sensors from logs (#2041): "LogTypeSensors_<type name>" per product type and the one "LogSensorState_" row.
-        private const string LogTypeSensorsPrefix = "LogTypeSensors_";
+        // Where the sensors from logs (#2041) stopped: the one "LogSensorState_" row.
         private static readonly byte[] LogSensorStateKey = "LogSensorState_"u8.ToArray();
-
-        public ProductLogsRows<LogTypeSensorsEntity> ReadAllLogTypeSensors() =>
-            ReadRows<LogTypeSensorsEntity>(LogTypeSensorsPrefix, (key, row) => !string.IsNullOrEmpty(row.TypeName) && row.TypeName == key);
-
-        public void PutLogTypeSensors(LogTypeSensorsEntity entity)
-        {
-            ArgumentNullException.ThrowIfNull(entity);
-
-            if (string.IsNullOrEmpty(entity.TypeName))
-                throw new ArgumentException("The log-based sensors need the name of their product type.", nameof(entity));
-
-            _database.PutSynced(Encoding.UTF8.GetBytes(LogTypeSensorsPrefix + entity.TypeName), JsonSerializer.SerializeToUtf8Bytes(entity));
-        }
-
-        public void RemoveLogTypeSensors(string typeName) => _database.DeleteSynced(Encoding.UTF8.GetBytes(LogTypeSensorsPrefix + typeName));
 
         public LogSensorStateEntity ReadLogSensorState() =>
             _database.TryRead(LogSensorStateKey, out var value) ? JsonSerializer.Deserialize<LogSensorStateEntity>(value) : null;

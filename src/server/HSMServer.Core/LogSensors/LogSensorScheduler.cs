@@ -22,7 +22,7 @@ namespace HSMServer.Core.LogSensors
 
     /// <summary>
     /// What the scheduler counted since it was last asked (failed queries, windows skipped beyond the catch-up horizon,
-    /// values the products' queues did not add, streams and postings forgotten to keep the state row within its size, saves
+    /// values the products' queues did not add, streams forgotten to keep the state row within its size, saves
     /// of a state row the cursors of live jobs alone keep over its size, values for sensors a user blocked: not lost), and how
     /// far its slowest job is behind.
     /// </summary>
@@ -35,12 +35,12 @@ namespace HSMServer.Core.LogSensors
 
 
     /// <summary>
-    /// A job of the sensors from logs that reads a product's logs: its class and tenant, the definition it runs (none for the
-    /// streams and the credentials check), the product's names it reads, the end of the last window it posted, and the last
-    /// error of the job or of its class and tenant with the time of the next attempt (none while it runs).
+    /// A job of the sensors from logs that reads a product's logs: its class and tenant, the product's names it reads, the
+    /// end of the last window it posted, and the last error of the job or of its class and tenant with the time of the next
+    /// attempt (none while it runs).
     /// </summary>
-    public sealed record LogSensorJobStatus(string Key, LogSensorJobKind Kind, string Class, string Tenant, string ProductType, string DefinitionId,
-        IReadOnlyList<string> Names, DateTime? PostedUpTo, string LastError, DateTime? NextAttempt);
+    public sealed record LogSensorJobStatus(string Key, string Class, string Tenant, IReadOnlyList<string> Names, DateTime? PostedUpTo, string LastError,
+        DateTime? NextAttempt);
 
 
     /// <summary>
@@ -57,8 +57,8 @@ namespace HSMServer.Core.LogSensors
             [TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(4), TimeSpan.FromMinutes(8), TimeSpan.FromMinutes(15)];
 
         public const string DiagnosticDescription =
-            "Whether the sensors from logs of this product ran: false while a class or tenant of the store its logs are in cannot be read, its " +
-            "product type's sensors cannot be read, it has more streams than are posted, or a path of its sensors holds something else (a sensor " +
+            "Whether the sensors from logs of this product ran: false while a class or tenant of the store its logs are in cannot be read, " +
+            "it has more streams than are posted, or a path of its sensors holds something else (a sensor " +
             "of another type, a table sensor, an alias) so their values are not added. The comment says what is wrong and where.";
 
         private static readonly Logger _logger = LogManager.GetLogger("LogSensors");
@@ -66,7 +66,7 @@ namespace HSMServer.Core.LogSensors
         private readonly LogStoreOptions _store;
         private readonly ILogStoreClient _client;
         private readonly ILogQueryAddresses _addresses;
-        private readonly Func<LogSensorInputs> _inputs;
+        private readonly Func<IReadOnlyList<LogSensorProduct>> _products;
         private readonly ILogSensorStateStore _stateStore;
         private readonly LogSensorOptions _options;
         private readonly Func<DateTime> _clock;
@@ -95,13 +95,13 @@ namespace HSMServer.Core.LogSensors
         private TimeSpan _lag;
 
 
-        public LogSensorScheduler(LogStoreOptions store, ILogStoreClient client, ILogQueryAddresses addresses, Func<LogSensorInputs> inputs,
-            IServerSensorValues values, ILogSensorStateStore stateStore, LogSensorOptions options = null, Func<DateTime> clock = null)
+        public LogSensorScheduler(LogStoreOptions store, ILogStoreClient client, ILogQueryAddresses addresses,
+            Func<IReadOnlyList<LogSensorProduct>> products, IServerSensorValues values, ILogSensorStateStore stateStore, LogSensorOptions options = null, Func<DateTime> clock = null)
         {
             _store = store ?? LogStoreOptions.Off;
             _client = client;
             _addresses = addresses ?? new StoreQueryAddresses(_store);
-            _inputs = inputs;
+            _products = products;
             _stateStore = stateStore;
             _options = options ?? LogSensorOptions.Default;
             _clock = clock ?? (() => DateTime.UtcNow);
@@ -121,9 +121,8 @@ namespace HSMServer.Core.LogSensors
             {
                 LoadState();
 
-                var inputs = _inputs?.Invoke() ?? LogSensorInputs.Empty;
-                var jobs = LogSensorPlanner.Jobs(inputs, _store, _options);
-                var patterns = CredentialPatterns.From(inputs.MaskingRules);
+                var products = _products?.Invoke() ?? [];
+                var jobs = LogSensorPlanner.Jobs(products, _store, _options);
                 LogSensorResults results;
 
                 lock (_lock)
@@ -131,13 +130,10 @@ namespace HSMServer.Core.LogSensors
                     if (_state.Forget(started - _options.StreamForgetAfter) > 0)
                         _dirty = true;
 
-                    if (_state.Prune(inputs.Products, inputs.TypeSensors, inputs.UnreadableTypes) > 0)
-                        _dirty = true;
-
                     ForgetCursors(jobs, started);
-                    ForgetRuntime(inputs, jobs);
+                    ForgetRuntime(products, jobs);
                     _liveJobs = jobs.Select(j => j.Key).ToHashSet(StringComparer.Ordinal);
-                    results = new LogSensorResults(_state, _options, inputs.TypeSensors);
+                    results = new LogSensorResults(_state, _options);
                 }
 
                 using var all = new SemaphoreSlim(_options.MaxConcurrentQueries);
@@ -146,9 +142,7 @@ namespace HSMServer.Core.LogSensors
 
                 try
                 {
-                    // Streams first in each class: the other jobs read the streams they find.
-                    var ordered = jobs.OrderBy(j => j.Kind).ToList();
-                    await Task.WhenAll(ordered.Select(job => RunJobAsync(job, patterns, results, started, all, perClass[job.Target.ClassName], token)));
+                    await Task.WhenAll(jobs.Select(job => RunJobAsync(job, results, started, all, perClass[job.Target.ClassName], token)));
                 }
                 finally
                 {
@@ -156,7 +150,7 @@ namespace HSMServer.Core.LogSensors
                         semaphore.Dispose();
                 }
 
-                PostDiagnostics(inputs, jobs, results, started, token);
+                PostDiagnostics(products, jobs, results, started, token);
 
                 // The posts of this tick, waited for within what is left of the budget, so their cursors are saved now.
                 var left = _options.TickBudget - (_clock() - started);
@@ -218,7 +212,7 @@ namespace HSMServer.Core.LogSensors
         /// <summary>The jobs that read a product's logs now (from the current log model), with how they ran so far.</summary>
         public IReadOnlyList<LogSensorJobStatus> JobsOf(Guid productId)
         {
-            var jobs = LogSensorPlanner.Jobs(_inputs?.Invoke() ?? LogSensorInputs.Empty, _store, _options);
+            var jobs = LogSensorPlanner.Jobs(_products?.Invoke() ?? [], _store, _options);
 
             lock (_lock)
             {
@@ -232,8 +226,8 @@ namespace HSMServer.Core.LogSensors
                     var error = target?.LastError ?? state?.LastError;
                     var next = new[] { state?.NextAttempt, target?.NextAttempt }.Max();
 
-                    return new LogSensorJobStatus(job.Key, job.Kind, job.Target.ClassName, job.Tenant.ToString(), job.ProductType, job.Definition?.Id,
-                        job.NamesOf(productId), _state.Cursors.TryGetValue(job.Key, out var end) ? end : null, error,
+                    return new LogSensorJobStatus(job.Key, job.Target.ClassName, job.Tenant.ToString(), job.NamesOf(productId),
+                        _state.Cursors.TryGetValue(job.Key, out var end) ? end : null, error,
                         error is not null && next > DateTime.MinValue ? next : null);
                 })];
             }
@@ -252,8 +246,8 @@ namespace HSMServer.Core.LogSensors
 
         // === A job ===
 
-        private async Task RunJobAsync(LogSensorJob job, CredentialPatterns patterns, LogSensorResults results, DateTime started,
-            SemaphoreSlim all, SemaphoreSlim perClass, CancellationToken token)
+        private async Task RunJobAsync(LogSensorJob job, LogSensorResults results, DateTime started, SemaphoreSlim all, SemaphoreSlim perClass,
+            CancellationToken token)
         {
             IReadOnlyList<LogSensorWindow> windows;
             TargetState target;
@@ -273,7 +267,7 @@ namespace HSMServer.Core.LogSensors
                 if (state.InFlight.Count > 0 && (cursor is null || state.InFlight[^1].End > cursor))
                     cursor = state.InFlight[^1].End;
 
-                windows = LogSensorPlanner.Windows(cursor, started, job.Period, job.Window, _options.Settle, LogSensorPlanner.Horizon(job.Target, _options),
+                windows = LogSensorPlanner.Windows(cursor, started, job.Period, _options.Settle, LogSensorPlanner.Horizon(job.Target, _options),
                     _options.MaxWindowsPerJobPerTick, out var skipped, out var skippedTo);
 
                 if (skipped > 0)
@@ -294,23 +288,12 @@ namespace HSMServer.Core.LogSensors
                 if (_clock() - started > _options.TickBudget || token.IsCancellationRequested)
                     return;
 
-                // Another job of the class and tenant failed meanwhile: its backoff holds this one too.
-                lock (_lock)
-                    if (target.NextAttempt > started)
-                        return;
-
-                var query = job.Kind switch
-                {
-                    LogSensorJobKind.Streams => LogSensorQueries.Streams(job.Target.NameField, window.From, window.To),
-                    LogSensorJobKind.Credentials => LogSensorQueries.Credentials(job.Target.NameField, patterns, window.From, window.To),
-                    _ => LogSensorQueries.Definition(job.Target.NameField, job.Definition, window.From, window.To),
-                };
-
+                var query = LogSensorQueries.Streams(job.Target.NameField, window.From, window.To);
                 var rows = new List<IReadOnlyDictionary<string, string>>();
 
                 foreach (var scope in scopes)
                 {
-                    // The store bounds the query to the window too, whatever the filter says.
+                    // The store bounds the query to the window too, whatever its text says.
                     var answer = await QueryAsync(job, query, scope with { Start = window.From, End = window.To }, all, perClass, started, token);
 
                     if (answer is null)
@@ -343,12 +326,7 @@ namespace HSMServer.Core.LogSensors
                     Succeeded(job, target, state);
 
                     bytesMissing = results.BytesMissing;
-                    values = job.Kind switch
-                    {
-                        LogSensorJobKind.Streams => results.Streams(job, window, rows, ui),
-                        LogSensorJobKind.Credentials => results.Credentials(job, window, rows, ui),
-                        _ => results.Definition(job, window, rows, ui),
-                    };
+                    values = results.Streams(job, window, rows, ui);
 
                     // A Bytes value without its column is lost, though its Lines is posted.
                     bytesMissing = results.BytesMissing - bytesMissing;
@@ -441,8 +419,8 @@ namespace HSMServer.Core.LogSensors
 
             foreach (var (path, reason) in conflicts)
                 LogOnce($"conflict|{productId}|{path}|{reason}",
-                        $"Sensors from logs: the values of {path} of product {productId} are not added: {reason} Rename the log-based sensor, " +
-                        "or move or remove what holds the path (logged once per path and reason)");
+                        $"Sensors from logs: the values of {path} of product {productId} are not added: {reason} " +
+                        "Move or remove what holds the path (logged once per path and reason)");
 
             lock (_lock)
             {
@@ -585,27 +563,21 @@ namespace HSMServer.Core.LogSensors
         // === The per-product diagnostic ===
 
         // `.logs/Log sensors` of every product in use: posted when it changes, and again every DiagnosticRepeat.
-        private void PostDiagnostics(LogSensorInputs inputs, IReadOnlyList<LogSensorJob> jobs, LogSensorResults results, DateTime now, CancellationToken token)
+        private void PostDiagnostics(IReadOnlyList<LogSensorProduct> products, IReadOnlyList<LogSensorJob> jobs, LogSensorResults results, DateTime now, CancellationToken token)
         {
-            var unreadable = inputs.UnreadableTypes.ToHashSet(StringComparer.Ordinal);
-
-            foreach (var product in inputs.Products)
+            foreach (var product in products)
             {
                 var problems = new List<string>();
 
                 lock (_lock)
                 {
-                    foreach (var job in jobs.Where(j => j.Kind == LogSensorJobKind.Streams && j.Owners.Values.Any(p => p.ProductId == product.ProductId)))
+                    foreach (var job in jobs.Where(j => j.Owners.Values.Any(p => p.ProductId == product.ProductId)))
                         if (_targets.TryGetValue(job.TargetKey, out var target) && target.LastError is not null)
                             problems.Add($"class {target.Class} tenant {target.Tenant} cannot be read: {target.LastError}");
 
-                    foreach (var job in jobs.Where(j => j.Kind == LogSensorJobKind.Definition && j.Owners.Values.Any(p => p.ProductId == product.ProductId)))
-                        if (_jobs.TryGetValue(job.Key, out var state) && state.LastError is not null)
-                            problems.Add($"the store refuses the query of the log-based sensor '{job.Definition.Name}': {state.LastError}");
-
                     if (_conflicts.TryGetValue(product.ProductId, out var conflicts))
                         foreach (var (path, conflict) in conflicts.OrderBy(c => c.Key, StringComparer.Ordinal).Take(3))
-                            problems.Add($"{path} is not posted: {conflict.Reason.TrimEnd('.')}; rename the log-based sensor, or move or remove what holds the path");
+                            problems.Add($"{path} is not posted: {conflict.Reason.TrimEnd('.')}; move or remove what holds the path");
 
                     if (conflicts?.Count > 3)
                         problems.Add($"{conflicts.Count - 3} more paths are not posted for the same reason (the server log names them)");
@@ -613,9 +585,6 @@ namespace HSMServer.Core.LogSensors
                     if (results.Excess.TryGetValue(product.ProductId, out var excess))
                         problems.Add($"{excess} streams are not posted: the product has the most streams it may have ({_options.MaxStreamsPerProduct})");
                 }
-
-                if (product.ProductType is { } type && unreadable.Contains(type))
-                    problems.Add($"the log-based sensors of the product type {type} cannot be read");
 
                 var ok = problems.Count == 0;
                 var comment = ok ? "The sensors from logs run." : string.Join("; ", problems.Distinct()) + ".";
@@ -674,12 +643,11 @@ namespace HSMServer.Core.LogSensors
                 entity = fit.Entity;
                 _dirty = false;
 
-                if (fit.Streams + fit.Postings + fit.Cursors > 0)
+                if (fit.Streams + fit.Cursors > 0)
                 {
-                    _streamsForgotten += fit.Streams + fit.Postings;
-                    _logger.Error($"Sensors from logs: the state row reached its limit of {_options.MaxStateBytes} bytes; {fit.Streams} streams seen longest ago, " +
-                                  $"{fit.Postings} product-level postings and {fit.Cursors} cursors of jobs that no longer exist are forgotten (the sensors " +
-                                  "are posted again once their lines are seen)");
+                    _streamsForgotten += fit.Streams;
+                    _logger.Error($"Sensors from logs: the state row reached its limit of {_options.MaxStateBytes} bytes; {fit.Streams} streams seen longest ago " +
+                                  $"and {fit.Cursors} cursors of jobs that no longer exist are forgotten (the sensors are posted again once their lines are seen)");
                 }
 
                 // Written whole all the same: dropping a live job's cursor would post its windows again after a restart.
@@ -726,12 +694,12 @@ namespace HSMServer.Core.LogSensors
             }
         }
 
-        // Under the lock: what the scheduler keeps in memory follows the log model, so a churn of products, types or
-        // definitions does not grow it: the diagnostics of products not in use, the classes and tenants no job reads, and
-        // the jobs that are gone with nothing in flight (a job with posts in flight goes at a later tick).
-        private void ForgetRuntime(LogSensorInputs inputs, IReadOnlyList<LogSensorJob> jobs)
+        // Under the lock: what the scheduler keeps in memory follows the log model, so a churn of products does not grow it:
+        // the diagnostics of products not in use, the classes and tenants no job reads, and the jobs that are gone with
+        // nothing in flight (a job with posts in flight goes at a later tick).
+        private void ForgetRuntime(IReadOnlyList<LogSensorProduct> inUse, IReadOnlyList<LogSensorJob> jobs)
         {
-            var products = inputs.Products.Select(p => p.ProductId).ToHashSet();
+            var products = inUse.Select(p => p.ProductId).ToHashSet();
             var live = jobs.Select(j => j.Key).ToHashSet(StringComparer.Ordinal);
             var targets = jobs.Select(j => j.TargetKey).ToHashSet(StringComparer.Ordinal);
 
@@ -757,11 +725,10 @@ namespace HSMServer.Core.LogSensors
         }
 
         /// <summary>The sizes of what the scheduler keeps in memory. For tests.</summary>
-        internal (int Targets, int Jobs, int Diagnostics, int Cursors, int Streams, int ProductPostings, int StreamPostings) Sizes()
+        internal (int Targets, int Jobs, int Diagnostics, int Cursors, int Streams) Sizes()
         {
             lock (_lock)
-                return (_targets.Count, _jobs.Count, _diagnostics.Count, _state?.Cursors.Count ?? 0, _state?.Streams.Count ?? 0,
-                        _state?.ProductPosting.Count ?? 0, _state?.Streams.Values.Sum(s => s.Posting.Count) ?? 0);
+                return (_targets.Count, _jobs.Count, _diagnostics.Count, _state?.Cursors.Count ?? 0, _state?.Streams.Count ?? 0);
         }
 
         private TimeSpan Lag(IReadOnlyList<LogSensorJob> jobs, DateTime now)

@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Security.Claims;
-using System.Threading;
 using System.Threading.Tasks;
 using HSMServer.Attributes;
 using HSMServer.Authentication;
@@ -360,10 +359,6 @@ namespace HSMServer.Core.Tests.Controllers
             };
             var badSources = new SetLogProductTypeSourcesRequestDto { Sources = [new LogSourceDto { Kind = "folder", Module = "app", LogKind = "main", Path = "/var/log/app" }] };
             var badMasking = new SetLogMaskingRulesRequestDto { Rules = [new LogMaskingRuleDto { Kind = "fixTags", Tags = [0] }, new LogMaskingRuleDto { Kind = "nope" }] };
-            var badSensors = new SetLogProductTypeSensorsRequestDto
-            {
-                Sensors = [CountSensor("Errors") with { PeriodMinutes = 0 }, CountSensor("bad/name") with { Stat = "sum" }],
-            };
 
             (string What, IActionResult Page, IActionResult Api)[] pairs =
             [
@@ -371,8 +366,6 @@ namespace HSMServer.Core.Tests.Controllers
                 ("step kind", Controller(_admin).SetProductTypeRules(type, badKind), Rest().SetLogProductTypeRules(type, badKind)),
                 ("sources", Controller(_admin).SetProductTypeSources(type, badSources), Rest().SetLogProductTypeSources(type, badSources)),
                 ("masking", Controller(_admin).SetMaskingRules(badMasking), Rest().SetLogMaskingRules(badMasking)),
-                ("sensors", await Controller(_admin).SetProductTypeSensors(type, badSensors, CancellationToken.None),
-                    await Rest().SetLogProductTypeSensors(type, badSensors, CancellationToken.None)),
                 ("create", Controller(_admin).CreateProductType(new CreateLogProductTypeRequestDto { Name = "Not A Name" }),
                     Rest().CreateLogProductType(new CreateLogProductTypeRequestDto { Name = "Not A Name" })),
             ];
@@ -386,7 +379,7 @@ namespace HSMServer.Core.Tests.Controllers
             }
 
             // The keys the tab's fields carry (data-error-key): rules by rule and step, routes, the default class, the
-            // masking of all types under "rules", the sensors by item.
+            // masking of all types under "rules".
             var rules = ErrorOf(pairs[0].Page).Details.Keys;
             Assert.Contains("parsingRules[0].steps[0].pattern", rules);
             Assert.Contains("parsingRules[1].steps[0].values", rules);
@@ -396,53 +389,7 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(["parsingRules[0].steps[1].kind"], ErrorOf(pairs[1].Page).Details.Keys);
             Assert.Contains("sources[0].include", ErrorOf(pairs[2].Page).Details.Keys);
             Assert.Contains("rules[1].kind", ErrorOf(pairs[3].Page).Details.Keys);
-            Assert.Contains("sensors[0].periodMinutes", ErrorOf(pairs[4].Page).Details.Keys);
-            Assert.Contains("sensors[1].name", ErrorOf(pairs[4].Page).Details.Keys);
             Assert.Empty(_records);
-        }
-
-        [Fact]
-        public async Task AStoreRefusal_AndAChangeOfValueKind_AreThe422OfRest_OnTheirFields()
-        {
-            var (_, type) = await WorldAsync();
-            var refused = DryRun(LogStoreCallStatus.Refused);
-            var sensors = new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors", "level:=")] };
-
-            var page = await Controller(_admin, refused).SetProductTypeSensors(type, sensors, CancellationToken.None);
-            var rest = await Rest(refused).SetLogProductTypeSensors(type, sensors, CancellationToken.None);
-
-            Assert.Equal(422, StatusOf(page));
-            Assert.Equal(ErrorOf(rest).Error, ErrorOf(page).Error);
-            Assert.Equal(ErrorOf(rest).Details.Keys, ErrorOf(page).Details.Keys);
-            Assert.Equal(["sensors[0].filter"], ErrorOf(page).Details.Keys);
-            Assert.Contains("The log store refused the query", Assert.Single(Assert.IsAssignableFrom<IEnumerable<string>>(ErrorOf(page).Details["sensors[0].filter"])));
-
-            Assert.Empty(_records);
-
-            // A count saved, then the same name as an average: the server refuses the change of value kind under the stat.
-            Assert.Equal(200, StatusOf(await Controller(_admin).SetProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Latency")] },
-                CancellationToken.None)));
-
-            var average = new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Latency") with { Stat = "avg", Field = "duration" }] };
-            var kindPage = await Controller(_admin).SetProductTypeSensors(type, average, CancellationToken.None);
-            var kindRest = await Rest().SetLogProductTypeSensors(type, average, CancellationToken.None);
-
-            Assert.Equal(422, StatusOf(kindPage));
-            Assert.Equal(ErrorOf(kindRest).Details.Keys, ErrorOf(kindPage).Details.Keys);
-            Assert.Contains("Rename it", Assert.Single(Assert.IsAssignableFrom<IEnumerable<string>>(ErrorOf(kindPage).Details["sensors[0].stat"])));
-        }
-
-        [Fact]
-        public async Task WhatTheStoreCouldNotCheck_IsSavedAndNamedUnchecked()
-        {
-            var (_, type) = await WorldAsync();
-            var away = DryRun(LogStoreCallStatus.Unreachable);
-
-            var sensors = Assert.IsType<LogTypeSensorsDto>(BodyOf(await Controller(_admin, away).SetProductTypeSensors(type,
-                new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, CancellationToken.None)));
-
-            Assert.Equal(["Errors"], sensors.Unchecked);
-            Assert.Single(sensors.Sensors);
         }
 
         [Fact]
@@ -451,7 +398,6 @@ namespace HSMServer.Core.Tests.Controllers
             var (product, type) = await WorldAsync();
             var read = Assert.IsType<LogProductTypeDto>(BodyOf(Controller(_admin).ProductType(type)));
             var masking = Assert.IsType<LogMaskingRulesDto>(BodyOf(Controller(_admin).MaskingRules()));
-            var sensors = Assert.IsType<LogTypeSensorsDto>(BodyOf(Controller(_admin).ProductTypeSensors(type)));
 
             // Someone else saves each list after the page read it.
             var folder = new LogSourceDto { Kind = "folder", Module = "app", LogKind = "main", Path = "/var/log/app", Include = ["*.log"] };
@@ -461,7 +407,6 @@ namespace HSMServer.Core.Tests.Controllers
                 Rules = [new LogMaskingRuleDto { Kind = "jsonKeys", Keys = ["password"] }],
                 ExpectedRevision = masking.Revision,
             })));
-            Assert.Equal(200, StatusOf(await Rest().SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Other")] }, CancellationToken.None)));
 
             var before = Snapshot(product.Id, type);
             _records.Clear();
@@ -469,15 +414,12 @@ namespace HSMServer.Core.Tests.Controllers
             var staleRules = new SetLogProductTypeRulesRequestDto { ExpectedRevision = read.Revision };
             var staleSources = new SetLogProductTypeSourcesRequestDto { Sources = [], ExpectedRevision = read.Revision };
             var staleMasking = new SetLogMaskingRulesRequestDto { Rules = [], ExpectedRevision = masking.Revision };
-            var staleSensors = new SetLogProductTypeSensorsRequestDto { Sensors = [], ExpectedRevision = sensors.Revision };
 
             (string What, IActionResult Page, IActionResult Api)[] pairs =
             [
                 ("rules", Controller(_admin).SetProductTypeRules(type, staleRules), Rest().SetLogProductTypeRules(type, staleRules)),
                 ("sources", Controller(_admin).SetProductTypeSources(type, staleSources), Rest().SetLogProductTypeSources(type, staleSources)),
                 ("masking", Controller(_admin).SetMaskingRules(staleMasking), Rest().SetLogMaskingRules(staleMasking)),
-                ("sensors", await Controller(_admin).SetProductTypeSensors(type, staleSensors, CancellationToken.None),
-                    await Rest().SetLogProductTypeSensors(type, staleSensors, CancellationToken.None)),
             ];
 
             foreach (var (what, page, rest) in pairs)
@@ -507,15 +449,15 @@ namespace HSMServer.Core.Tests.Controllers
         {
             var (_, type) = await WorldAsync();
 
-            var linked = Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index("types", null, type, "SENSORS")).Model);
+            var linked = Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index("types", null, type, "MASKING")).Model);
             Assert.Equal("types", linked.Tab);
             Assert.Equal(type, linked.TypeName);
-            Assert.Equal("sensors", linked.Section);
+            Assert.Equal("masking", linked.Section);
 
             using (var json = System.Text.Json.JsonDocument.Parse(linked.InitialJson))
             {
                 Assert.Equal(type, json.RootElement.GetProperty("typeName").GetString());
-                Assert.Equal("sensors", json.RootElement.GetProperty("section").GetString());
+                Assert.Equal("masking", json.RootElement.GetProperty("section").GetString());
             }
 
             // An unknown type selects nothing (names are compared exactly); an unknown section opens the rules.
@@ -523,8 +465,9 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Null(unknown.TypeName);
             Assert.Equal("rules", unknown.Section);
 
-            // So does a link saved before the saved queries left the page (#2034).
-            Assert.Equal("rules", Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index("types", null, type, "queries")).Model).Section);
+            // So does a link saved before the saved queries and the sensors of a type left the page (#2034).
+            foreach (var section in new[] { "queries", "sensors" })
+                Assert.Equal("rules", Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index("types", null, type, section)).Model).Section);
         }
 
 
@@ -656,7 +599,6 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.Store), false, c => c.Store()),
             new(nameof(ProductLogsController.AllHosts), false, c => c.AllHosts(product, "windows", "notApplied", 0, 50)),
             new(nameof(ProductLogsController.MaskingRules), false, c => c.MaskingRules()),
-            new(nameof(ProductLogsController.ProductTypeSensors), false, c => c.ProductTypeSensors(type)),
             new(nameof(ProductLogsController.ProductModules), false, c => c.ProductModules(product)),
             new(nameof(ProductLogsController.SetProductModules), true, c => c.SetProductModules(product, new SetProductLogModulesRequestDto { Modules = [] })),
             new(nameof(ProductLogsController.RemoveReportedModuleFolder), true, c => c.RemoveReportedModuleFolder(product, new RemoveReportedModuleFolderRequestDto { Module = "Api", Host = "host-a" })),
@@ -675,8 +617,6 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.SetProductTypeSources), true, c => c.SetProductTypeSources(type, new SetLogProductTypeSourcesRequestDto { Sources = [] })),
             new(nameof(ProductLogsController.SetProductTypeRules), true, c => c.SetProductTypeRules(type, new SetLogProductTypeRulesRequestDto())),
             new(nameof(ProductLogsController.SetMaskingRules), true, c => c.SetMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [] })),
-            new(nameof(ProductLogsController.SetProductTypeSensors), true, c => c.SetProductTypeSensors(type,
-                new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, CancellationToken.None).GetAwaiter().GetResult()),
             // A type no product has: the other is set on the product above.
             new(nameof(ProductLogsController.DeleteProductType), true, c => c.DeleteProductType(_spareType)),
         ];
@@ -716,28 +656,25 @@ namespace HSMServer.Core.Tests.Controllers
             _model.GetProductTypes().Count,
             _model.GetFolderTenant(_folderId)?.ToString() ?? "default",
             _model.GetLogNames(false).Count,
-            _model.GetGlobalMasking().Revision,
-            _model.GetTypeSensors(type) is { Success: true } sensors ? sensors.Value.Revision.ToString() : "none");
+            _model.GetGlobalMasking().Revision);
 
-        private ProductLogsAdministrationService Service(HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, LogStoreOptions storeOptions = null,
-            ILogQueryAddresses addresses = null)
+        private ProductLogsAdministrationService Service(LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null)
         {
             var store = new UnconfiguredLogStore();
 
             return new ProductLogsAdministrationService(_model, _storeNames, store, store, _folders.Object, _authorization.Object, _users.Object, _hosts,
-                dryRun, null, storeOptions, addresses);
+                null, storeOptions, addresses);
         }
 
-        private ProductLogsController Controller(User user, HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, LogStoreOptions storeOptions = null,
-            ILogQueryAddresses addresses = null) =>
-            new(_users.Object, Service(dryRun, storeOptions, addresses))
+        private ProductLogsController Controller(User user, LogStoreOptions storeOptions = null, ILogQueryAddresses addresses = null) =>
+            new(_users.Object, Service(storeOptions, addresses))
             {
                 ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = user } },
             };
 
         // The REST twin, called with an administrator's token.
-        private ProductLogsApiController Rest(HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null) =>
-            new(Service(dryRun))
+        private ProductLogsApiController Rest() =>
+            new(Service())
             {
                 ControllerContext = new ControllerContext
                 {
@@ -762,27 +699,6 @@ namespace HSMServer.Core.Tests.Controllers
         private Task<ProductModel> AddProductAsync() => _valuesCache.AddProductAsync($"product_{Guid.NewGuid():N}", Guid.Empty);
 
         private static string UniqueType() => $"type-{Guid.NewGuid():N}"[..20];
-
-        private static LogSensorDefinitionDto CountSensor(string name, string filter = "level:error") => new()
-        {
-            Name = name,
-            Filter = filter,
-            Stat = "count",
-            PeriodMinutes = 5,
-        };
-
-        // A dry run over a store whose query endpoint answers every query with the given status.
-        private static HSMServer.Core.LogSensors.LogSensorDryRun DryRun(LogStoreCallStatus status)
-        {
-            var client = new Mock<ILogStoreClient>();
-            client.Setup(c => c.QueryAsync(It.IsAny<LogStoreTarget>(), It.IsAny<string>(), It.IsAny<LogStoreScope>(), It.IsAny<int>(),
-                                           It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
-                  .ReturnsAsync(status == LogStoreCallStatus.Ok
-                      ? LogStoreResult<LogStoreRows>.Ok(new LogStoreRows([], false))
-                      : LogStoreResult<LogStoreRows>.Fail(status, "cannot parse `query` arg: unexpected token"));
-
-            return new HSMServer.Core.LogSensors.LogSensorDryRun(BundledOptions(), client.Object);
-        }
 
         private static LogStoreOptions BundledOptions()
         {

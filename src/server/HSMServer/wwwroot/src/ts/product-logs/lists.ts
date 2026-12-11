@@ -33,14 +33,3 @@ export function itemButtons<T>(list: T[], index: number, options: Pick<ListOptio
         down,
         button('Remove', 'btn btn-sm btn-outline-danger', change(() => list.splice(index, 1)), `Remove the ${what}`));
 }
-
-// The members of an item the page sends: an empty one is left out, so the server reads it as absent.
-export function withoutEmpty<T extends object>(item: T): T {
-    const copy = { ...item } as Record<string, unknown>;
-
-    for (const [member, value] of Object.entries(copy))
-        if (value === null || value === undefined || value === '')
-            delete copy[member];
-
-    return copy as T;
-}

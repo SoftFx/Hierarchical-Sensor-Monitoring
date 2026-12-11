@@ -4,18 +4,14 @@ namespace HSMServer.Core.LogSensors
 {
     /// <summary>
     /// The schedule and limits of the sensors from logs (#2041), from the <c>LogStore:Sensors</c> section. The defaults are
-    /// the plan's: streams every 5 minutes, the credentials check every 15 minutes over the last hour, a window closes 2
-    /// minutes after its end, at most 2 queries at a time and 1 per class, 30 s per query, 50 s per tick, a day of catch-up.
+    /// the plan's: streams every 5 minutes, a window closes 2 minutes after its end, at most 2 queries at a time and 1 per
+    /// class, 30 s per query, 50 s per tick, a day of catch-up.
     /// </summary>
     public sealed record LogSensorOptions
     {
         public static LogSensorOptions Default { get; } = new();
 
         public TimeSpan StreamPeriod { get; init; } = TimeSpan.FromMinutes(5);
-
-        public TimeSpan CredentialsPeriod { get; init; } = TimeSpan.FromMinutes(15);
-
-        public TimeSpan CredentialsWindow { get; init; } = TimeSpan.FromMinutes(60);
 
         // How long after its end a window is first read: lines arrive late (the agents batch, the store indexes).
         public TimeSpan Settle { get; init; } = TimeSpan.FromMinutes(2);
@@ -64,12 +60,7 @@ namespace HSMServer.Core.LogSensors
             }
 
             Minutes(nameof(StreamPeriod) + "Minutes", StreamPeriod, 1, 60);
-            Minutes(nameof(CredentialsPeriod) + "Minutes", CredentialsPeriod, 1, 60);
-            Minutes(nameof(CredentialsWindow) + "Minutes", CredentialsWindow, 1, 1440);
             Minutes(nameof(Settle) + "Minutes", Settle, 0, 60);
-
-            if (CredentialsWindow < CredentialsPeriod)
-                problems.Add($"{nameof(CredentialsWindow)}Minutes must not be shorter than {nameof(CredentialsPeriod)}Minutes.");
 
             if (MaxConcurrentQueries is < 1 or > 16)
                 problems.Add($"{nameof(MaxConcurrentQueries)} = {MaxConcurrentQueries} must be from 1 to 16.");

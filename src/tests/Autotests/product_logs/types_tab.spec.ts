@@ -3,7 +3,7 @@ import { type Page } from '@playwright/test';
 
 // #2043, step 8.4: the Product types tab of the product logs page. Every section is a whole-list write with the revision it
 // was read at: a 422 key lands on its field, a stale revision shows "Changed by someone else" and keeps the draft. Rule
-// values and sensor names come from administrators and MCP clients, so markup must arrive as text.
+// values come from administrators and MCP clients, so markup must arrive as text.
 test.describe.configure({ mode: 'serial' });
 
 test.describe('Product logs page: product types', () => {
@@ -117,85 +117,41 @@ test.describe('Product logs page: product types', () => {
     await expect(page.locator('#plDefaultClass')).toHaveValue('long');
   });
 
-  test('A sensor the store refuses shows the refusal on its filter; a change of value kind is refused on its statistic', async ({ adminPage: page }) => {
-    await openType(page, 'sensors');
-
-    await page.locator('#plAddSensor').click();
-    await page.locator('#plSensor0_name').fill('Errors');
-    await page.locator('#plSensor0_filter').fill('level:ERROR');
-
-    // No log store runs here: its dry-run refusal (a 422 under sensors[0].filter) is played back as the server words it.
-    const sensorsSave = (url: URL) => url.pathname === '/ProductLogs/SetProductTypeSensors';
-    await page.route(sensorsSave, route => route.fulfill({
-      status: 422,
-      json: {
-        error: 'validation_failed',
-        message: 'The request has invalid fields.',
-        details: { 'sensors[0].filter': ['The log store refused the query of this sensor: cannot parse `query` arg: unexpected token'] },
-      },
-    }));
-    await page.locator('#plSensorsSave').click();
-    await expect(page.locator('#plSensor0_filter')).toHaveClass(/is-invalid/);
-    await expect(page.locator('#plSensorsCard')).toContainText('The log store refused the query of this sensor');
-    await expect(page.locator('#plSensorsDirty')).toBeVisible();
-    await page.unroute(sensorsSave);
-
-    // The server's own check of a filter: no pipe.
-    await page.locator('#plSensor0_filter').fill('level:ERROR | stats count()');
-    await page.locator('#plSensorsSave').click();
-    await expect(page.locator('#plSensorsCard')).not.toContainText('The log store refused');
-    await expect(page.locator('#plSensor0_filter')).toHaveClass(/is-invalid/);
-    await expect(page.locator('#plSensorsCard')).toContainText('|');
-
-    await page.locator('#plSensor0_filter').fill('level:ERROR');
-    await page.locator('#plSensorsSave').click();
-    await expect(page.locator('#plSensorsDirty')).toBeHidden();
-    await expect(page.locator('#plSensorsResult')).toContainText('Saved');
-
-    // A count saved under a name stays a count: an average under the same name is refused under the statistic.
-    await page.locator('#plSensor0_stat').selectOption('avg');
-    await page.locator('#plSensor0_field').fill('duration');
-    await page.locator('#plSensorsSave').click();
-    await expect(page.locator('#plSensor0_stat')).toHaveClass(/is-invalid/);
-    await expect(page.locator('#plSensorsCard')).toContainText('Rename it');
-  });
-
   test('An editor is locked while its save is in flight, so the answer replaces nothing typed meanwhile', async ({ adminPage: page }) => {
-    await openType(page, 'sensors');
+    await openType(page, 'sources');
 
     // The save is held until the test releases it; the answer then replaces the draft with what the server saved.
     let release: () => void = () => {};
     const released = new Promise<void>(resolve => { release = resolve; });
-    const sensorsSave = (url: URL) => url.pathname === '/ProductLogs/SetProductTypeSensors';
-    await page.route(sensorsSave, async route => { await released; await route.continue(); });
+    const sourcesSave = (url: URL) => url.pathname === '/ProductLogs/SetProductTypeSources';
+    await page.route(sourcesSave, async route => { await released; await route.continue(); });
 
-    await page.locator('#plSensor0_description').fill('Sent with the save');
-    await page.locator('#plSensorsSave').click();
+    await page.locator('#plTSrc0_path').fill('/var/log/sent-with-the-save');
+    await page.locator('#plTypeSourcesSave').click();
 
-    await expect(page.locator('#plSensor0_description')).toBeDisabled();
-    await expect(page.locator('#plSensor0_name')).toBeDisabled();
-    await expect(page.locator('#plSensorsSave')).toBeDisabled();
-    await expect(page.locator('#plAddSensor')).toBeDisabled();
-    await expect(page.locator('#plSensorsCard')).toHaveAttribute('aria-busy', 'true');
+    await expect(page.locator('#plTSrc0_path')).toBeDisabled();
+    await expect(page.locator('#plTSrc0_module')).toBeDisabled();
+    await expect(page.locator('#plTypeSourcesSave')).toBeDisabled();
+    await expect(page.locator('#plAddTypeSource')).toBeDisabled();
+    await expect(page.locator('#plTypeSourcesCard')).toHaveAttribute('aria-busy', 'true');
 
     release();
-    await expect(page.locator('#plSensorsResult')).toContainText('Saved');
-    await page.unroute(sensorsSave);
+    await expect(page.locator('#plTypeSourcesDirty')).toBeHidden();
+    await page.unroute(sourcesSave);
 
     // Unlocked again, holding what was sent and nothing else: no edit was taken while the request was out.
-    await expect(page.locator('#plSensor0_description')).toBeEnabled();
-    await expect(page.locator('#plSensor0_description')).toHaveValue('Sent with the save');
-    await expect(page.locator('#plSensorsSave')).toBeEnabled();
-    await expect(page.locator('#plSensorsDirty')).toBeHidden();
-    await expect(page.locator('#plSensorsCard')).not.toHaveAttribute('aria-busy', 'true');
+    await expect(page.locator('#plTSrc0_path')).toBeEnabled();
+    await expect(page.locator('#plTSrc0_path')).toHaveValue('/var/log/sent-with-the-save');
+    await expect(page.locator('#plTypeSourcesSave')).toBeEnabled();
+    await expect(page.locator('#plTypeSourcesCard')).not.toHaveAttribute('aria-busy', 'true');
 
     // What is typed after the answer stays in the draft.
-    await page.locator('#plSensor0_description').fill('Typed after the answer');
-    await expect(page.locator('#plSensorsDirty')).toBeVisible();
-    await expect(page.locator('#plSensor0_description')).toHaveValue('Typed after the answer');
+    await page.locator('#plTSrc0_path').fill('/var/log/typed-after-the-answer');
+    await expect(page.locator('#plTypeSourcesDirty')).toBeVisible();
+    await expect(page.locator('#plTSrc0_path')).toHaveValue('/var/log/typed-after-the-answer');
   });
 
-  test('Markup in a rule value and a sensor name is shown as text', async ({ adminPage: page }) => {
+  test('Markup in a rule value is shown as text, and the sensors of a type are gone from the page', async ({ adminPage: page }) => {
     const seen = alerts(page);
 
     await openType(page, 'rules');
@@ -205,22 +161,18 @@ test.describe('Product logs page: product types', () => {
     await page.locator('#plRulesSave').click();
     await expect(page.locator('[data-pl-rules-dirty]').first()).toBeHidden();
 
-    await openType(page, 'sensors');
-    await page.locator('#plSensor0_name').fill(markup);
-    await page.locator('#plSensorsSave').click();
-    await expect(page.locator('#plSensorsDirty')).toBeHidden();
-
-    // Read back: the value and the name are text in their fields and headers; no element was made of them.
+    // Read back: the value is text in its field; no element was made of it.
     await openType(page, 'rules');
     const drop = page.locator('#plDrops tr').filter({ hasText: 'host' });
     await expect(drop).toHaveCount(1);
     await expect(drop.locator('textarea')).toHaveValue(markup);
     await expect(page.locator('#pl-pane-types img')).toHaveCount(0);
 
-    await page.locator('#plTypeSections [data-pl-section="sensors"]').click();
-    await expect(page).toHaveURL(/section=sensors/);
-    await expect(page.locator('#plSensors .fw-medium').first()).toHaveText(markup);
-    await expect(page.locator('#pl-pane-types img')).toHaveCount(0);
+    // A link saved before the sensors of a type left the page (#2034) opens the rules.
+    await page.goto(`/ProductLogs?tab=types&type=${encodeURIComponent(typeName)}&section=sensors`);
+    await expect(page.locator('#plTypeName')).toHaveText(typeName);
+    await expect(page.locator('#plTypeSections [data-pl-section]')).toHaveText(['Rules', 'Sources', 'Masking']);
+    await expect(page.locator('#plTypeSections [data-pl-section="rules"]')).toHaveClass(/active/);
 
     expect(seen.filter(d => d.startsWith('alert'))).toEqual([]);
   });

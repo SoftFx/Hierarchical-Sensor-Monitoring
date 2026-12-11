@@ -75,7 +75,7 @@ namespace HSMServer.BackgroundServices
                 parts.Add("a product's queue did not add them, or its lane was full; the server log names the sensors");
 
             if (counters.StreamsForgotten > 0)
-                parts.Add($"{counters.StreamsForgotten} streams or postings were forgotten: the state row reached its size limit, " +
+                parts.Add($"{counters.StreamsForgotten} streams were forgotten: the state row reached its size limit, " +
                           "their sensors are posted again once their lines are seen");
 
             if (counters.ValuesBlocked > 0)
