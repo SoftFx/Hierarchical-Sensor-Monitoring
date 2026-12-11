@@ -185,7 +185,7 @@ An application with an HSM collector can report its log folder and declare its k
 
 - **The folder.** Enter a folder for the same module on **Logs of a product**. Your row wins, on every host. The kinds the application declared are not used then, so the type must have them.
 - **A kind.** On **Logs of a type**, declared kinds are marked `application`. **Override** copies one into the type, where you can change it. **Switch off** stops reading it on every product of the type. Then click **Save**.
-- **A row nobody needs.** Rows do not disappear by themselves. Click **Remove**, then **Save**. If the application reports its folder again, the row comes back.
+- **A row nobody needs.** Rows do not disappear by themselves. Click **Remove**. A row an application reported goes at once, and comes back if the application reports its folder again. A row you entered goes when you click **Save**.
 
 ---
 
