@@ -2955,6 +2955,7 @@ namespace
             response.status_code = result.status;
             response.error = result.error;
             response.body = result.body;
+            response.cancelled_unsent = result.cancelled_unsent;
             return response;
         }
 
@@ -2988,6 +2989,8 @@ namespace
             Retry,
             Rejected,
             Split,
+            // The log folder report only: the stop cut it before anything of it was given to the connection.
+            Unsent,
         };
 
         RegistrationPost PostRegistrationsWire(const std::vector<std::shared_ptr<NativeSensor>>& sensors, bool runtime = false)
@@ -3251,7 +3254,8 @@ namespace
                     return RegistrationPost::Rejected;
                 }
                 if (log_folder_stopping_.load(std::memory_order_acquire))
-                    return RegistrationPost::Retry; // cut by the stop, which is no failure
+                    // Cut by the stop, which is no failure.
+                    return response.cancelled_unsent ? RegistrationPost::Unsent : RegistrationPost::Retry;
                 {
                     std::lock_guard<std::mutex> guard(mutex_);
                     if (!log_folder_said_.insert((std::max<int64_t>)(response.status_code, 0)).second)
@@ -3377,6 +3381,11 @@ namespace
             std::lock_guard<std::mutex> guard(mutex_);
             if (version != log_folder_version_)
                 return;
+            if (outcome == RegistrationPost::Unsent)
+            {
+                --log_folder_attempts_; // as it was before this attempt, for the stop drain
+                return;
+            }
             if (outcome != RegistrationPost::Retry)
             {
                 log_folder_post_pending_ = false;
@@ -3387,9 +3396,10 @@ namespace
         }
 
         // The report's part of the stop drain, after the registrations and the values: one attempt for a
-        // report that has had none yet, within what is left of the budget. One that waits for a retry, or
-        // whose attempt the stop cut, is left to the next Start, which sends the folder again in any case: a
-        // server that never answers it does not make the stop longer.
+        // report that has had none yet, within what is left of the budget. An attempt the stop cut before
+        // anything of it was given to the connection is none. A report that waits for a retry, or whose request
+        // may have left when the stop cut it, is left to the next Start, which sends the folder again in any
+        // case: it does not go twice in one stop, and a server that never answers it does not make the stop longer.
         void FlushUntriedLogFolderReport()
         {
             std::string folder;
@@ -7832,7 +7842,7 @@ namespace
 #if defined(HSM_COLLECTOR_HTTP)
         bool log_folder_post_pending_ = false;
         uint64_t log_folder_version_ = 0;             // changes with every report to deliver
-        int log_folder_attempts_ = 0;                 // attempts made to deliver the pending report, one in flight included
+        int log_folder_attempts_ = 0;                 // attempts made to deliver the pending report, one in flight included; not one cut unsent
         std::unordered_set<int64_t> log_folder_said_; // the statuses already said for it; 0 for no answer
         int64_t log_folder_turn_ms_ = 0;              // when the attempt due now began to wait for registrations; 0 not yet
         // The delivery of the report (SendLogFolderWhenDue) on a thread of its own, started by the first

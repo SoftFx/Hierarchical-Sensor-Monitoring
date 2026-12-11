@@ -44,7 +44,8 @@ namespace HSMDataCollector.Core
         private LogFolderRequest _pending;
         private int _version;
 
-        // The attempts made to deliver the pending report, one in flight included.
+        // The attempts made to deliver the pending report, one in flight included; not one the stop cut before anything of
+        // it was given to the connection.
         private int _attempts;
 
         // The current run, between Start and Stop. A loop of an earlier run changes nothing.
@@ -147,8 +148,9 @@ namespace HSMDataCollector.Core
 
         /// <summary>
         /// The report's part of the stop drain, after the registrations and the values: one attempt for a report that has
-        /// had none yet, within the drain's budget. One that waits for a retry, or whose attempt the stop cut, is left to
-        /// the next Start, so a server that never answers it does not make the stop longer.
+        /// had none yet, within the drain's budget. An attempt the stop cut before anything of it was given to the connection
+        /// is none. A report that waits for a retry, or whose request may have left when the stop cut it, is left to the next
+        /// Start: it does not go twice in one stop, and a server that never answers it does not make the stop longer.
         /// </summary>
         internal async Task FlushAsync(CancellationToken budget)
         {
@@ -169,7 +171,8 @@ namespace HSMDataCollector.Core
             if (await Task.WhenAny(attempt, Task.Delay(Timeout.Infinite, budget)).ConfigureAwait(false) != attempt)
                 return;
 
-            var info = await attempt.ConfigureAwait(false);
+            if (!(await attempt.ConfigureAwait(false) is PackageSendingInfo info))
+                return;
 
             SayPathRefusal(request, info);
 
@@ -201,7 +204,17 @@ namespace HSMDataCollector.Core
                         _attempts++;
                     }
 
-                    var info = await SendOnceAsync(request, token).ConfigureAwait(false);
+                    if (!(await SendOnceAsync(request, token).ConfigureAwait(false) is PackageSendingInfo info))
+                    {
+                        // Only a stop cancels the token: the report is as it was before this attempt, for the drain.
+                        lock (_lock)
+                        {
+                            if (version == _version)
+                                _attempts--;
+                        }
+
+                        return;
+                    }
 
                     SayPathRefusal(request, info);
 
@@ -276,11 +289,19 @@ namespace HSMDataCollector.Core
         }
 
         // A request of its own: a server that does not know the command refuses everything in the request with it.
-        private async Task<PackageSendingInfo> SendOnceAsync(LogFolderRequest request, CancellationToken token)
+        // Null when the token cut it before anything of it was given to the connection.
+        private async Task<PackageSendingInfo?> SendOnceAsync(LogFolderRequest request, CancellationToken token)
         {
+            if (token.IsCancellationRequested)
+                return null;
+
             try
             {
                 return await _sender.SendCommandAsync(new CommandRequestBase[] { request }, token).ConfigureAwait(false);
+            }
+            catch (SendNotStartedException)
+            {
+                return null;
             }
             catch (Exception ex)
             {

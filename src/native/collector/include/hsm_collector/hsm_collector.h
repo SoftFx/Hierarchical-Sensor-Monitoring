@@ -763,7 +763,7 @@ hsm_result_t hsm_collector_get_registration_json(
     size_t index,
     const char** out_json);
 
-/* ---- The module's log folder (#2118, since 0.18.0) ------------------------------------------
+/* ---- The module's log folder (#2118, since 0.19.0) ------------------------------------------
    Names the folder this module (the `module` option) writes its logs to, so the HSM server can read
    them. The server keeps it per product (the access key's), host (the `computer_name` option; a
    collector without one names no host, and the server then reads the folder on every host of the

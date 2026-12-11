@@ -5,10 +5,15 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
+using HSMDataCollector.Client;
+using HSMDataCollector.Client.Session;
 using HSMDataCollector.Core;
 using HSMDataCollector.IntegrationTests.Helpers;
 using HSMDataCollector.Logging;
+using HSMSensorDataObjects;
+using HSMSensorDataObjects.SensorRequests;
 using Xunit;
 
 namespace HSMDataCollector.Tests.Transport
@@ -58,6 +63,98 @@ namespace HSMDataCollector.Tests.Transport
                                  () => server.Requests.Where(r => r.Op == "list").Select(r => r.Body));
             }
         }
+
+        // A report called right before a stop arrives once, wherever the stop finds it: not begun, about to be written, or
+        // written. The pauses only move the stop over those moments; every one must pass. Native:
+        // native_session_log_folder_report_right_before_a_stop_arrives_once.
+        [Fact]
+        public async Task A_report_right_before_a_stop_arrives_once()
+        {
+            using (var server = new ScriptedSessionServer())
+            using (var collector = new DataCollector(OptionsFor(server)))
+            {
+                int Sent(string text) => server.Requests.Count(r => r.Op == "commands" && r.Frame.Contains(text));
+
+                collector.CreateIntSensor("stop/first");
+
+                string previous = null;
+
+                for (var round = 0; round < 60; round++)
+                {
+                    await collector.Start();
+
+                    // The session is up and idle: the Start registered the sensor, or sent the folder it keeps.
+                    Assert.True(await WaitForAsync(() => previous == null ? Sent("stop/first") >= 1 : Sent(previous) == 2), "Nothing arrived after the Start.");
+
+                    previous = $"/var/log/round-{round}\"";
+                    Assert.True(collector.ReportLogFolder($"/var/log/round-{round}"));
+
+                    var pause = System.Diagnostics.Stopwatch.StartNew();
+
+                    while (pause.Elapsed.TotalMilliseconds < round * 0.02) { }
+
+                    await collector.Stop();
+
+                    Assert.True(Sent(previous) == 1, $"Round {round}: the report arrived {Sent(previous)} time(s).");
+                }
+            }
+        }
+
+        // What the reporter relies on: a cancelled send says whether its frame may have left.
+        [Fact]
+        public async Task A_cancelled_session_send_says_whether_it_had_begun()
+        {
+            var report = new CommandRequestBase[] { new LogFolderRequest { ComputerName = "h", Module = "m", Folder = "/var/log/api" } };
+
+            using (var server = new ScriptedSessionServer())
+            using (var sender = new SessionDataSender(OptionsFor(server), new RecordingLogger()))
+            using (var cancel = new CancellationTokenSource())
+            {
+                sender.Start();
+                Assert.True(await WaitForAsync(() => sender.Connection.IsUp), "The session never came up.");
+
+                server.StaySilentFor(1);
+                var left = sender.SendCommandAsync(report, cancel.Token).AsTask();
+                Assert.True(await WaitForAsync(() => server.Requests.Any()), "The frame did not arrive.");
+                cancel.Cancel();
+
+                Assert.IsNotType<SendNotStartedException>(await Assert.ThrowsAnyAsync<OperationCanceledException>(() => left));
+                await Assert.ThrowsAsync<SendNotStartedException>(() => sender.SendCommandAsync(report, cancel.Token).AsTask());
+
+                await sender.StopAsync(terminal: false);
+                Assert.Single(server.Requests);
+            }
+        }
+
+        [Fact]
+        public async Task An_http_send_cancelled_before_it_began_says_so()
+        {
+            var report = new CommandRequestBase[] { new LogFolderRequest { ComputerName = "h", Module = "m", Folder = "/var/log/api" } };
+
+            using (var server = new FakeHsmServer())
+            using (var client = new HsmHttpsClient(new CollectorOptions
+            {
+                ServerAddress = server.ServerAddress, Port = server.Port, AccessKey = "refusal-key", AllowPlaintextTransport = true,
+            }, new RecordingLogger()))
+            {
+                await Assert.ThrowsAsync<SendNotStartedException>(() => client.SendCommandAsync(report, new CancellationToken(canceled: true)).AsTask());
+                Assert.Empty(server.CommandRequests);
+            }
+        }
+
+        private static CollectorOptions OptionsFor(ScriptedSessionServer server) => new CollectorOptions
+        {
+            ServerAddress = server.ServerAddress,
+            Port = server.Port,
+            AccessKey = "refusal-key",
+            ClientName = "refusal-client",
+            ComputerName = "refusal-host",
+            Module = "refusal-module",
+            AllowPlaintextTransport = true,
+            Transport = CollectorTransport.Session,
+            PackageCollectPeriod = TimeSpan.FromMilliseconds(20),
+            RequestTimeout = TimeSpan.FromSeconds(10),
+        };
 
         private static async Task CheckAsync(string address, int port, CollectorTransport transport, Func<IEnumerable<string>> commands, Func<IEnumerable<string>> values)
         {

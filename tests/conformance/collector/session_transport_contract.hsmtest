@@ -305,26 +305,16 @@ log_folder_report_refused_in_a_200_answer|expect_session_requests_containing|lis
 log_folder_report_refused_in_a_200_answer|expect_session_count|1|5
 log_folder_report_refused_in_a_200_answer|expect_no_http_requests
 
-# The refusal can also come while the collector stops: a registration the server keeps failing makes the report wait, so
-# the stop sends it last, when the values have gone. The error is then sent by the next Start, once.
-log_folder_report_refused_while_stopping_is_said_once|create_collector_on_session|50|20|5000
-log_folder_report_refused_while_stopping_is_said_once|add_collector_monitoring_sensors
-log_folder_report_refused_while_stopping_is_said_once|start
-log_folder_report_refused_while_stopping_is_said_once|expect_session_accepted_contains|commands|Collector errors"|15
-log_folder_report_refused_while_stopping_is_said_once|session_server_ack|commands|500
-log_folder_report_refused_while_stopping_is_said_once|create_int_sensor|contract/session/log-folder-held
-log_folder_report_refused_while_stopping_is_said_once|expect_session_requests_containing_at_least|commands|contract/session/log-folder-held"|1|15
-log_folder_report_refused_while_stopping_is_said_once|session_server_ack_containing|commands|"Folder":"/var/log/api"|200|1|conformance-host/conformance-module|The log folder report is refused: no such kind
-log_folder_report_refused_while_stopping_is_said_once|report_log_folder|/var/log/api
-log_folder_report_refused_while_stopping_is_said_once|stop
-log_folder_report_refused_while_stopping_is_said_once|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|0
-log_folder_report_refused_while_stopping_is_said_once|session_server_ack|commands|200
-log_folder_report_refused_while_stopping_is_said_once|start
-log_folder_report_refused_while_stopping_is_said_once|expect_session_accepted_contains|list|The log folder report is refused: no such kind|15
-log_folder_report_refused_while_stopping_is_said_once|expect_session_requests_containing|commands|"Folder":"/var/log/api"|2|15
-log_folder_report_refused_while_stopping_is_said_once|stop
-log_folder_report_refused_while_stopping_is_said_once|expect_session_requests_containing|list|The log folder report is refused: no such kind|1|0
-log_folder_report_refused_while_stopping_is_said_once|expect_no_http_requests
+# A report called right before a stop arrives once, wherever the stop finds it: a stop that cuts its first attempt before
+# anything of it was given to the connection leaves it to the stop drain, which sends it last.
+log_folder_report_right_before_a_stop_arrives_once|create_collector_on_session|50|20|5000
+log_folder_report_right_before_a_stop_arrives_once|create_int_sensor|contract/session/log-folder-first
+log_folder_report_right_before_a_stop_arrives_once|start
+log_folder_report_right_before_a_stop_arrives_once|expect_session_accepted_contains|commands|contract/session/log-folder-first"|15
+log_folder_report_right_before_a_stop_arrives_once|report_log_folder|/var/log/api
+log_folder_report_right_before_a_stop_arrives_once|stop
+log_folder_report_right_before_a_stop_arrives_once|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|0
+log_folder_report_right_before_a_stop_arrives_once|expect_no_http_requests
 
 # A value batch answered 4xx goes back to the queue and is sent again, as over HTTP.
 value_batch_refused_with_4xx_is_sent_again|create_collector_on_session|50|20|5000

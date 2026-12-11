@@ -804,6 +804,12 @@ if(HSM_COLLECTOR_HTTP)
     add_test(NAME native_session_log_folder_report_is_a_commands_frame_of_its_own
         COMMAND hsm_collector_tests native_session_log_folder_report_is_a_commands_frame_of_its_own
     )
+    add_test(NAME native_transports_say_whether_a_cancelled_request_left
+        COMMAND hsm_collector_tests native_transports_say_whether_a_cancelled_request_left
+    )
+    add_test(NAME native_session_log_folder_report_right_before_a_stop_arrives_once
+        COMMAND hsm_collector_tests native_session_log_folder_report_right_before_a_stop_arrives_once
+    )
 endif()
 
 # Table sensors in every build (#1848): the C ABI, the wrapper and the pipeline's parts. Without

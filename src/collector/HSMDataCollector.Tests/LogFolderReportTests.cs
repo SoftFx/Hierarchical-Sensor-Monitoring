@@ -172,6 +172,28 @@ namespace HSMDataCollector.Tests
             Assert.Equal(1, sender.AcceptedReports);
         }
 
+        // The stop cuts the first attempt. One of which nothing was given to the connection is none, so the drain makes it;
+        // a request that may have left is not sent again in this stop. Either way the server is asked once.
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task An_attempt_the_stop_cut_is_made_by_the_drain_only_when_it_had_not_left(bool left)
+        {
+            var sender = new OldServerSender { RefuseReports = false, HangReports = left, HoldReportsUnsent = left ? 0 : 1 };
+
+            using (var collector = CreateCollector(sender, requestTimeout: TimeSpan.FromMinutes(10)))
+            {
+                await collector.Start();
+                Assert.True(collector.ReportLogFolder("/var/log/api"));
+                Assert.True(await sender.WaitAsync(() => left ? sender.ReportPackages == 1 : sender.HeldUnsent == 1, Timeout), sender.Describe());
+
+                await collector.Stop();
+
+                Assert.Equal(1, sender.ReportPackages);
+                Assert.Equal(left ? 0 : 1, sender.AcceptedReports);
+            }
+        }
+
         // The answer to the report of the stop drain comes after the values have gone, when the queues take none: the
         // error is kept for the next Start (#1772). A server names a refusal in the per-path errors of a 200, or in a 400.
         [Theory]
@@ -179,7 +201,8 @@ namespace HSMDataCollector.Tests
         [InlineData(false, "The server refused the log folder report of logs-host/logs-module: HTTP 400.")]
         public async Task A_refusal_of_the_report_the_drain_sends_is_logged_once_and_sent_once_by_the_next_Start(bool byPath, string refusal)
         {
-            var sender = new OldServerSender { RefuseReports = !byPath, ReportsRefused = 1, PathError = byPath ? "no such kind" : null, FailRegistrations = true };
+            // The report waits for a connection until the stop, so the drain makes its first attempt, whatever the timing.
+            var sender = new SenderNotConnected { RefuseReports = !byPath, ReportsRefused = 1, PathError = byPath ? "no such kind" : null };
             var logger = new RecordingLogger();
 
             using (var collector = CreateCollector(sender))
@@ -188,8 +211,6 @@ namespace HSMDataCollector.Tests
                 AddCollectorErrors(collector);
                 await collector.Start();
 
-                collector.CreateIntSensor("logs/held");
-                Assert.True(await sender.WaitAsync(() => sender.Packages >= 1, Timeout), sender.Describe());
                 Assert.True(collector.ReportLogFolder("/var/log/api"));
 
                 await collector.Stop();
@@ -199,7 +220,7 @@ namespace HSMDataCollector.Tests
                 Assert.DoesNotContain(sender.CollectorErrors, e => e.Contains("log folder report"));
 
                 // The next Start sends the folder again, and this time the server takes it.
-                sender.FailRegistrations = false;
+                sender.Connected = true;
                 sender.PathError = null;
                 await collector.Start();
 
@@ -432,7 +453,7 @@ namespace HSMDataCollector.Tests
 
 
         /// <summary>A server before log folder reports: any command package that holds one is refused as a whole.</summary>
-        private sealed class OldServerSender : IDataSender
+        private class OldServerSender : IDataSender
         {
             private readonly object _lock = new object();
             private readonly List<(CommandRequestBase[] Commands, bool Accepted)> _packages = new List<(CommandRequestBase[], bool)>();
@@ -462,6 +483,13 @@ namespace HSMDataCollector.Tests
 
             // A report gets no answer until its send is cancelled.
             internal bool HangReports { get; set; }
+
+            // How many sends of a report are held, as by a busy connection, until they are cancelled: nothing of them leaves.
+            internal int HoldReportsUnsent { get; set; }
+
+            private int _heldUnsent;
+
+            internal int HeldUnsent => Volatile.Read(ref _heldUnsent);
 
             // The per-path error of a report that is taken; null for none.
             internal string PathError { get; set; }
@@ -550,6 +578,14 @@ namespace HSMDataCollector.Tests
                 var list = commands.ToArray();
                 var isReport = list.Any(c => c is LogFolderRequest);
 
+                if (isReport && HeldUnsent < HoldReportsUnsent)
+                {
+                    Interlocked.Increment(ref _heldUnsent);
+
+                    try { await Task.Delay(System.Threading.Timeout.Infinite, token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { throw new SendNotStartedException(token); }
+                }
+
                 if ((HangReports && isReport) || (FailRegistrations && !isReport))
                 {
                     lock (_lock)
@@ -607,6 +643,18 @@ namespace HSMDataCollector.Tests
             }
         }
 
+
+        /// <summary>A sender that keeps a connection, and has none until <see cref="Connected"/>; a send goes all the same.</summary>
+        private sealed class SenderNotConnected : OldServerSender, ICollectorTransport
+        {
+            internal bool Connected { get; set; }
+
+            public void Start() { }
+
+            public Task StopAsync(bool terminal) => Task.CompletedTask;
+
+            public Task WaitForConnectionAsync(CancellationToken token) => Connected ? Task.CompletedTask : Task.Delay(System.Threading.Timeout.Infinite, token);
+        }
 
         private sealed class RecordingLogger : ICollectorLogger
         {

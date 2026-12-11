@@ -11071,6 +11071,79 @@ namespace
         Require(LogsCount(sink, "the product has no such module") == 1, "the per-path refusal is one line");
     }
 
+    // What the report relies on: a cancelled request says whether anything of it may have left.
+    void NativeTransportsSayWhetherACancelledRequestLeft()
+    {
+        {
+            hsm::test::HttpKeepAliveServer server;
+            hsm::http::HttpTransport transport(5000, /*verify_peer=*/false);
+            transport.Cancel();
+            const auto refused = transport.Post("http://127.0.0.1:" + std::to_string(server.Port()) + "/api/sensors/commands", "[1]", {});
+            Require(!refused.transport_ok && refused.cancelled_unsent, "a POST started after Cancel() has not left");
+            Require(server.Requests().empty(), "and the server got nothing");
+        }
+
+        if (!WsAvailable("native_transports_say_whether_a_cancelled_request_left"))
+            return;
+
+        hsm::test::WebSocketTestServer server(SessionServerOptions());
+        hsm::http::SessionTransport transport(SessionTransportOptions(server));
+        transport.Start();
+        Require(WaitUntilFor([&] { return transport.IsUp(); }, 10000), "the session must come up");
+
+        server.StaySilent(true);
+        hsm::http::SessionResult left;
+        std::thread waiting([&] { left = transport.Request("commands", "[1]", 30000); });
+        const bool arrived = WaitUntilFor([&] { return SessionFrames(server, { "[1]" }) == 1; }, 10000);
+        transport.Cancel();
+        waiting.join();
+        Require(arrived, "the frame must arrive");
+        Require(!left.acked && !left.cancelled_unsent, "a frame that was written may have left");
+
+        const auto refused = transport.Request("commands", "[2]", 5000);
+        Require(!refused.acked && refused.cancelled_unsent, "a request made after Cancel() has not left");
+        transport.ResetCancel();
+        transport.Stop(1000);
+        Require(SessionFrames(server, { "[2]" }) == 0, "and the server got nothing");
+    }
+
+    // A report called right before a stop arrives once: the stop cuts its attempt, and one it cut before the
+    // frame was given to the connection counts as none, so the stop drain makes it. The pauses only move the
+    // stop over that window (the session thread takes a frame within its poll of 50 ms); every one must pass.
+    void NativeSessionLogFolderReportRightBeforeAStopArrivesOnce()
+    {
+        if (!WsAvailable("native_session_log_folder_report_right_before_a_stop_arrives_once"))
+            return;
+
+        hsm::test::WebSocketTestServer server(SessionServerOptions());
+        auto options = SessionCollectorOptions(server);
+        options.computer_name = "host-a";
+        options.module = "Api";
+        CollectorHandle collector = CreateCollector(options);
+        Require(hsm_collector_use_session_transport(collector.value) == HSM_RESULT_OK, "the session transport must install");
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/first");
+
+        std::string previous;
+        for (int round = 0; round < 30; ++round)
+        {
+            Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "collector start failed");
+            // The session is up and idle: the Start registered the sensor, or sent the folder it keeps.
+            if (previous.empty())
+                Require(WaitUntilFor([&] { return SessionFrames(server, { "\"op\":\"commands\"", "folder/first" }) >= 1; }, 15000), "the registration");
+            else
+                Require(WaitUntilFor([&] { return SessionFrames(server, { previous.c_str() }) == 2; }, 15000), "a Start sends the folder that is kept");
+
+            const std::string folder = "/var/log/round-" + std::to_string(round);
+            previous = "\"Folder\":\"" + folder + "\"";
+            Require(hsm_collector_report_log_folder(collector.value, folder.c_str()) == HSM_RESULT_OK, "report");
+            std::this_thread::sleep_for(std::chrono::milliseconds(round));
+            Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "collector stop failed");
+
+            const size_t sent = SessionFrames(server, { previous.c_str() });
+            Require(sent == 1, ("round " + std::to_string(round) + ": a report right before a stop must arrive once, got " + std::to_string(sent)).c_str());
+        }
+    }
+
     // After a 5xx the report is sent again until the server takes it, said once; the registrations are
     // posted once.
     void NativeHttpLogFolderIsRetriedAfter5xx(int status)
@@ -13175,6 +13248,8 @@ namespace
             { "native_http_log_folder_retry_delays_match_net", [](const std::string&) { NativeLogFolderRetryDelaysMatchNet(); } },
             { "native_http_log_folder_kinds_travel_with_the_folder_and_survive_a_retry", [](const std::string&) { NativeHttpLogFolderKindsTravelWithTheFolderAndSurviveARetry(); } },
             { "native_session_log_folder_report_is_a_commands_frame_of_its_own", [](const std::string&) { NativeSessionLogFolderReportIsACommandsFrameOfItsOwn(); } },
+            { "native_transports_say_whether_a_cancelled_request_left", [](const std::string&) { NativeTransportsSayWhetherACancelledRequestLeft(); } },
+            { "native_session_log_folder_report_right_before_a_stop_arrives_once", [](const std::string&) { NativeSessionLogFolderReportRightBeforeAStopArrivesOnce(); } },
 #endif
             { "native_http_endpoint_routing_matches_net", [](const std::string&) { NativeHttpEndpointRoutingMatchesNet(); } },
             { "native_http_retry_policy_matches_net", [](const std::string&) { NativeHttpRetryPolicyMatchesNet(); } },

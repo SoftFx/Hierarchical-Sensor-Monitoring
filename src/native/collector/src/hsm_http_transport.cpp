@@ -97,6 +97,7 @@ namespace hsm::http
         if (cancelled_.load())
         {
             response.error = curl_easy_strerror(CURLE_ABORTED_BY_CALLBACK);
+            response.cancelled_unsent = true;
             return response;
         }
 

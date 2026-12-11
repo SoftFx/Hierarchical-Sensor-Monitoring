@@ -156,7 +156,7 @@ namespace hsm_wrapper
 		hsm::collector::Collector& Native();
 
 		// Names the folder this module (the `module` of the constructor) writes its logs to, so the HSM
-		// server can read them (since 2.2.0, #2118). True when accepted; false when the folder is empty or
+		// server can read them (since 2.3.0, #2118). True when accepted; false when the folder is empty or
 		// whitespace, the module is empty, or the collector is disposed (each refusal is logged through
 		// ".module/Collector errors"; the folder reported before is kept). The last folder accepted is sent
 		// by every Start, and at once when the collector is running. The wrapper has no

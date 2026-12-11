@@ -188,7 +188,7 @@ counted in `Queue overflow`. Over HTTP files up to 10 MiB are posted. If your ho
 turn the server's file connections on or call `proxy.UseHttpTransport()` (raising `MaxFrameBytes` helps
 little: the collector uses at most 8 MiB of a frame, about 2 MiB of file in the worst case). Large files as a feature: HSM epic #1882.
 
-**The module's log folder (2.2.0).** `proxy.ReportLogFolder(folder)` names the folder the module writes
+**The module's log folder (2.3.0).** `proxy.ReportLogFolder(folder)` names the folder the module writes
 its logs to, so the server can read them; false when the folder or the module is empty. Sent by every
 `Start` (and at once while running) in a request of its own; the report names no host (the wrapper has no
 computer name), so the server reads the folder on every host of the product. Needs an HSMServer later

@@ -56,7 +56,7 @@ The run-time DLLs are whatever vcpkg's app-local deployment puts next to `HSMCpp
   stop is dropped, logged and counted the same way. Over HTTP (1.x, or after `UseHttpTransport()`) files
   up to 10 MiB are posted (the server takes request bodies up to 50 MiB). Large files as a feature: epic
   [#1882](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/1882).
-- **The module's log folder (2.2.0, native collector 0.18.0).** `DataCollectorProxy::ReportLogFolder(folder)`
+- **The module's log folder (2.3.0, native collector 0.19.0).** `DataCollectorProxy::ReportLogFolder(folder)`
   names the folder the module writes its logs to, so the HSM server can read them (#2118). It returns
   false (and logs the refusal) for an empty folder or module; the last folder accepted is sent by every
   `Start`, and at once while running, as a LogFolder command in a request of its own. The

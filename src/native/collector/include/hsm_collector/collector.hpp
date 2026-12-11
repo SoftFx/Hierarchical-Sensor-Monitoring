@@ -800,7 +800,7 @@ namespace hsm::collector
                 "Failed to enable service status monitoring.");
         }
 
-        // ---- The module's log folder (since 0.18.0, #2118) ------------------------------------
+        // ---- The module's log folder (since 0.19.0, #2118) ------------------------------------
 
         /// Names the folder this module (CollectorOptions::module) writes its logs to, so the server
         /// can read them; the server keeps it per product, host (CollectorOptions::computer_name, none
