@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -236,6 +237,13 @@ namespace
         CheckEq(world.script.calls, 1, "and fetches nothing");
         CheckEq(world.Problem(), std::string(), "no problem");
 
+        // A directive received after the step took its time (the collector's thread runs on) waits as any other.
+        FetchWorld late("debounce-late", { Http(200, Golden("host-configuration.windows.json")) });
+        late.Directive(GoldenVersion(), 1001);
+        late.Step(1000);
+        CheckEq(late.script.calls, 0, "nothing fetched by the step it arrived in");
+        Check(late.Step(3001), "handed over 2 s after it arrived");
+
         // A new agent over the same folder: the handover in place counts.
         world.Make();
         Check(world.fetcher->delivery().handed_over && world.fetcher->delivery().handed_over->at_mono_ns == 0,
@@ -425,6 +433,8 @@ namespace
     {
         bool running = false;
         std::map<std::string, int> calls;
+        /// Runs at each state query (every pass makes one); empty: nothing.
+        std::function<void()> on_query;
         hsm_logs_host_t Host()
         {
             hsm_logs_host_t host{};
@@ -432,6 +442,8 @@ namespace
             host.query_state = [](void* c, hsm_logs_service_state_t* state, char*, size_t) -> int32_t {
                 auto& self = *static_cast<FakeVector*>(c);
                 ++self.calls["query"];
+                if (self.on_query)
+                    self.on_query();
                 state->exists = 1;
                 state->running = self.running ? 1 : 0;
                 state->start_type = HSM_LOGS_START_MANUAL;
@@ -834,6 +846,49 @@ namespace
         // Passes stop giving a status (the handle closed under it): after 90 s nothing is posted.
         world.worker->Stop();
         CheckEq(world.worker->ready(), false, "stopped: the handle is closed");
+    }
+
+    // The clock runs on during a pass, and the post comes in the same step: it goes out, says nothing of an
+    // old pass, and no count made since the last post is lost.
+    void WorkerPostsAfterAPassThatTookTime()
+    {
+        WorkerWorld world("slow-pass");
+        const fs::path metrics = world.dir / "state" / "metrics";
+        fs::create_directories(metrics);
+        // Vector's own count of its errors, as it writes it each second.
+        const auto vector_counts = [&metrics](int errors) {
+            SYSTEMTIME at{};
+            GetSystemTime(&at);
+            char stamp[32];
+            std::snprintf(stamp, sizeof(stamp), "%04d-%02d-%02dT%02d:%02d:%02dZ", at.wYear, at.wMonth, at.wDay, at.wHour,
+                          at.wMinute, at.wSecond);
+            std::ofstream(metrics / "metrics-2026121100.json", std::ios::app | std::ios::binary)
+                << R"({"name":"component_errors_total","namespace":"vector","tags":{},"timestamp":")" << stamp
+                << R"(","kind":"absolute","counter":{"value":)" << errors << "}}\n";
+        };
+        const auto errors_posted = [&world](std::size_t post) -> long long {
+            const auto* errors = post < world.posts.size() ? world.Find(world.posts[post], "Errors") : nullptr;
+            return errors ? errors->int_value : -1;
+        };
+        vector_counts(1);
+        world.At(0);
+        CheckEq(world.posts.size(), std::size_t{ 1 }, "the first post");
+
+        // One tick of GetTickCount64.
+        world.vector.on_query = [&world] { world.now += 16; };
+        vector_counts(6);
+        world.At(60000);
+        Check(world.now > 60000, "setup: the pass took time");
+        CheckEq(world.posts.size(), std::size_t{ 2 }, "posted in the step of a pass that took 16 ms");
+        CheckEq(errors_posted(1), 5LL, "the errors since the first post");
+
+        world.vector.on_query = {};
+        vector_counts(8);
+        world.At(120000);
+        CheckEq(world.posts.size(), std::size_t{ 3 }, "and a minute after that step began");
+        CheckEq(errors_posted(2), 2LL, "the errors since the second post");
+        for (const auto& [level, line] : world.logged.lines)
+            Check(level != hc::LogLevel::Error, "no error is logged: ", line);
     }
 
     void WorkerPreparesOnlyWhileVectorIsStopped()
@@ -1478,6 +1533,7 @@ namespace
             { "product_logs_pass_log_names_every_undelivered_file_deleted", PassLogNamesEveryUndeliveredFileDeleted },
             { "product_logs_pass_log_names_every_read_position_folder_removed", PassLogNamesEveryReadPositionFolderRemoved },
             { "product_logs_worker_runs_passes_and_posts_the_sensors", WorkerRunsPassesAndPostsTheSensors },
+            { "product_logs_worker_posts_after_a_pass_that_took_time", WorkerPostsAfterAPassThatTookTime },
             { "product_logs_worker_prepares_only_while_vector_is_stopped", WorkerPreparesOnlyWhileVectorIsStopped },
             { "product_logs_disabled_runs_nothing", DisabledRunsNothing },
             { "product_logs_library_error_is_reported_not_thrown", LibraryErrorIsReportedNotThrown },
