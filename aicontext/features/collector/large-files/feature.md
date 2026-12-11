@@ -100,7 +100,9 @@ watch — `ArgumentException`; after its dispose — allowed (same state file).
 
 ## The upload
 
-On the uploader's thread (`ThreadPriority.BelowNormal`; no effect on Linux), reading, SHA-256, CRC-32 and zstd level 3
+On the uploader's thread (`ThreadPriority.BelowNormal`, which the thread sets itself as it starts, as the native one does:
+made below normal, a thread whose `Start` waits for it to run could hold the file queue for seconds on a saturated CPU, #2023;
+no effect on Linux), reading, SHA-256, CRC-32 and zstd level 3
 (`ZstdSharp`, as table blocks). Every status as the wire contract says:
 
 | Request | Answer | What the collector does |
