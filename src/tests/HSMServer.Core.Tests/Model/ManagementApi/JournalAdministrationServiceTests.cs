@@ -643,6 +643,35 @@ namespace HSMServer.Core.Tests.Model.ManagementApi
         }
 
         [Fact]
+        public void ListRecords_RecordOfTheRemovedSavedQueries_IsListedAndReadAsStored()
+        {
+            // So did the saved queries of a product type (#2043): a save journaled them under this property.
+            const string saved = """[{"Id":"query-1","Name":"Errors","Description":null,"Language":"logsql","Query":"level:error"}]""";
+            var typeId = Guid.NewGuid();
+
+            _journalService.AddRecord(new JournalRecordModel(typeId, InitiatorInfo.AsUser("queries-admin"))
+            {
+                Enviroment = "Product logs",
+                Kind = JournalKinds.ProductLogs,
+                Path = "product type tts",
+                PropertyName = "Saved queries",
+                OldValue = "[]",
+                NewValue = saved,
+            });
+
+            var listed = _journal.ListRecords(TokenUser,
+                new JournalFilter { Kind = JournalKinds.ProductLogs, EntityId = typeId, FromUtc = DateTime.UtcNow.AddMinutes(-5) }).Value;
+
+            var record = Assert.Single(listed);
+
+            Assert.Equal("Saved queries", record.Property);
+            Assert.Equal("[]", record.OldValue);
+            Assert.Equal(saved, record.NewValue);
+            Assert.False(record.Rollbackable);
+            Assert.Equal(record.Id, _journal.GetRecord(record.Id, TokenUser).Value.Record.Id);
+        }
+
+        [Fact]
         public async Task Rollback_ByRecord_NonAdminTokenOwner_IsForbidden()
         {
             // #1588 breaking change: Manager tokens can no longer roll back —

@@ -306,7 +306,7 @@ The two folders above a file name its module and its kind. An application that w
 
 ### Product types
 
-A product type is created on the **Product types** tab and given to a product on the **Products** tab. Its settings are in sections: **Rules**, **Sources**, **Masking**, **Sensors from logs** and **Saved queries**.
+A product type is created on the **Product types** tab and given to a product on the **Products** tab. Its settings are in sections: **Rules**, **Sources**, **Masking** and **Sensors from logs**.
 
 A type's sources are in its **Sources** section. Every product of the type reads them. To leave one out for one product, untick it under **Sources of the product type** on the **Products** tab.
 

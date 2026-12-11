@@ -1,6 +1,6 @@
 // The Product types tab of the product logs page (#2043, step 8.4): pick, create, describe or delete a product type, then
 // edit its sections: rules (parsing rules, class routes and the default class, what is not kept), sources, masking (its own,
-// saved with the rules, and the masking of all types, a write of its own), sensors from logs and saved queries.
+// saved with the rules, and the masking of all types, a write of its own) and sensors from logs.
 //
 // Every section is a whole-list draft kept with the revision it was read at and sent back as expectedRevision: a 409 shows
 // "Changed by someone else" and keeps the draft until the administrator reloads; a 422 marks the fields its keys name. The
@@ -9,8 +9,8 @@
 // selection generation: every answer captured under an older one is dropped. Everything shown is text.
 
 import * as api from './api';
-import { ClassRoute, HostRules, LogSource, LogStore, MaskingRule, MaskingRules, PageData, ParsingRule, ProductQueryLinks, ProductType,
-    SavedQuery, SensorDefinition, TypeQueries, TypeSensors } from './api';
+import { ClassRoute, HostRules, LogSource, LogStore, MaskingRule, MaskingRules, PageData, ParsingRule, ProductType,
+    SensorDefinition, TypeSensors } from './api';
 import { byId, clear, el, setEnabled, setText, show, whileSaving } from './dom';
 import { clearErrors, reportFailure, Scope, showBanner, showSummary, unreadableText } from './errors';
 import { hasLocalErrors, linesOf } from './fields';
@@ -18,10 +18,10 @@ import { ListOptions } from './lists';
 import { newMaskingRule, renderMaskingList } from './masking';
 import { ProductsTab } from './products';
 import { ClassChoices, classField, newRule, renderDrops, renderParsingRules, renderRoutes, structuredCovers } from './rules';
-import { newQuery, newSensor, queriesForWrite, renderQueries, renderQueryLinks, renderSensors, sensorsForWrite } from './sensors';
+import { newSensor, renderSensors, sensorsForWrite } from './sensors';
 import { newSource, renderSourceList, sourcesForWrite } from './sources';
 
-export const Sections = ['rules', 'sources', 'masking', 'sensors', 'queries'];
+export const Sections = ['rules', 'sources', 'masking', 'sensors'];
 
 export interface TypesTab {
     // The tab opened: the first time it reads the store, the masking of all types and the types (and opens the linked type).
@@ -84,7 +84,6 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
     const sources = new Draft<LogSource[]>([], () => [byId('plTypeSourcesDirty')]);
     const globalMasking = new Draft<MaskingRule[]>([], () => [byId('plGlobalMaskingDirty')]);
     const sensors = new Draft<SensorDefinition[]>([], () => [byId('plSensorsDirty')]);
-    const queries = new Draft<SavedQuery[]>([], () => [byId('plQueriesDirty')]);
 
     const picker = byId<HTMLSelectElement>('plTypeSelect');
     const typeSummary = byId('plTypeSummary');
@@ -126,7 +125,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
     }
 
     function anyDirty(): boolean {
-        return rules.dirty || sources.dirty || sensors.dirty || queries.dirty;
+        return rules.dirty || sources.dirty || sensors.dirty;
     }
 
     picker.addEventListener('change', () => {
@@ -154,14 +153,12 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         rules.reset({ parsingRules: [], maskingRules: [], classRoutes: [], defaultClass: null }, 0);
         sources.reset([], 0);
         sensors.reset([], 0);
-        queries.reset([], 0);
         state.raw = false;
 
-        for (const id of ['plRulesConflict', 'plTypeSourcesConflict', 'plSensorsConflict', 'plQueriesConflict', 'plSensorsResult', 'plQueriesResult'])
+        for (const id of ['plRulesConflict', 'plTypeSourcesConflict', 'plSensorsConflict', 'plSensorsResult'])
             show(byId(id), false);
 
         clearErrors(byId('plType'), typeSummary);
-        clear(byId('plQueryLinks'));
         show(byId('plHostRules'), false);
         renderPicker();
         render();
@@ -170,7 +167,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         if (!name)
             return;
 
-        await Promise.all([loadType(), loadSensors(), loadQueries()]);
+        await Promise.all([loadType(), loadSensors()]);
     }
 
     async function loadType(): Promise<void> {
@@ -255,8 +252,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         renderTypeMasking();
         renderGlobalMasking();
         renderSensorList();
-        renderQueryList();
-        renderProductPickers();
+        renderProductPicker();
     }
 
     function productsText(type: ProductType): string {
@@ -338,7 +334,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
     byId('plTypeDelete').addEventListener('click', async () => {
         const type = state.type;
 
-        if (!type || !window.confirm(`Delete the product type '${type.name}' with its rules, sources, sensors from logs and saved queries? ` +
+        if (!type || !window.confirm(`Delete the product type '${type.name}' with its rules, sources and sensors from logs? ` +
             'A type that products still have cannot be deleted.'))
             return;
 
@@ -582,23 +578,20 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         show(out, true);
     });
 
-    function renderProductPickers(): void {
-        for (const id of ['plHostRulesProduct', 'plQueryLinksProduct']) {
-            const select = byId<HTMLSelectElement>(id);
-            const current = select.value;
+    function renderProductPicker(): void {
+        const select = byId<HTMLSelectElement>('plHostRulesProduct');
+        const current = select.value;
+        const ids = state.type?.productIds ?? [];
 
-            clear(select);
+        clear(select);
 
-            const ids = state.type?.productIds ?? [];
+        if (ids.length === 0)
+            select.appendChild(el('option', { text: 'No product has the type', attrs: { value: '' } }));
 
-            if (ids.length === 0)
-                select.appendChild(el('option', { text: 'No product has the type', attrs: { value: '' } }));
-
-            for (const productId of ids) {
-                const option = el('option', { text: productName(productId), attrs: { value: productId } });
-                option.selected = productId === current;
-                select.appendChild(option);
-            }
+        for (const productId of ids) {
+            const option = el('option', { text: productName(productId), attrs: { value: productId } });
+            option.selected = productId === current;
+            select.appendChild(option);
         }
     }
 
@@ -823,113 +816,6 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         sensors.setDirty(false);
         clearErrors(byId('plSensorsCard'), byId('plSensorsSummary'));
         await loadSensors();
-    });
-
-
-    // === Saved queries ===
-
-    function renderQueryList(): void {
-        renderQueries(byId('plQueries'), queries.items, {
-            idPrefix: 'plQuery',
-            keyPrefix: 'queries',
-            onChange: () => queries.setDirty(true),
-            rerender: renderQueryList,
-        });
-    }
-
-    async function loadQueries(): Promise<void> {
-        const name = state.selected;
-        const token = selection;
-
-        if (!name)
-            return;
-
-        const result = await api.get<TypeQueries>('ProductTypeQueries', { name });
-
-        if (token !== selection)
-            return;
-
-        showBanner(byId('plQueriesBanner'), api.failed(result) ? result.message : null);
-
-        if (!api.failed(result) && !queries.dirty) {
-            queries.reset(result.data.queries ?? [], result.data.revision);
-            show(byId('plQueriesConflict'), false);
-        }
-
-        renderQueryList();
-    }
-
-    byId('plAddQuery').addEventListener('click', () => {
-        queries.items.push(newQuery());
-        queries.setDirty(true);
-        renderQueryList();
-    });
-
-    byId('plQueriesSave').addEventListener('click', async () => {
-        const type = state.type;
-        const card = byId('plQueriesCard');
-        const summary = byId('plQueriesSummary');
-        const outcome = byId('plQueriesResult');
-
-        if (!type)
-            return;
-
-        if (hasLocalErrors(card))
-            return showSummary(summary, 'Correct the marked fields first: they are not in the draft.', []);
-
-        const token = selection;
-
-        show(outcome, true);
-        setText(outcome, 'Saving: the store checks each query first…');
-
-        const result = await whileSaving(card, () => api.post<TypeQueries>('SetProductTypeQueries', { name: type.name },
-            { queries: queriesForWrite(queries.items), expectedRevision: queries.base }));
-
-        if (token !== selection)
-            return;
-
-        if (api.failed(result)) {
-            setText(outcome, result.status === 422 ? 'Not saved: the marked fields were refused (by the checks or by the store).' : 'Not saved.');
-
-            if (result.status === 409)
-                return conflict('plQueriesConflict', 'plQueriesConflictText', result, card, summary);
-
-            return reportFailure(card, result, summary);
-        }
-
-        clearErrors(card, summary);
-        queries.reset(result.data.queries ?? [], result.data.revision);
-        setText(outcome, checkedText('query', result.data.unchecked));
-        renderQueryList();
-    });
-
-    byId('plQueriesReload').addEventListener('click', async () => {
-        queries.setDirty(false);
-        clearErrors(byId('plQueriesCard'), byId('plQueriesSummary'));
-        await loadQueries();
-    });
-
-    byId('plQueryLinksShow').addEventListener('click', async () => {
-        const productId = byId<HTMLSelectElement>('plQueryLinksProduct').value;
-        const token = selection;
-
-        if (!productId)
-            return;
-
-        const result = await api.get<ProductQueryLinks>('ProductQueryLinks', { productId });
-
-        if (token !== selection)
-            return;
-
-        if (api.failed(result)) {
-            showBanner(byId('plQueryLinksBanner'), result.message);
-            clear(byId('plQueryLinks'));
-            return;
-        }
-
-        showBanner(byId('plQueryLinksBanner'), unreadableText(result.data.unreadableRows)
-            ?? (queries.dirty ? 'These are the saved queries; the draft above is not saved yet.' : null));
-        renderQueryLinks(byId('plQueryLinks'), result.data);
     });
 
 

@@ -1,7 +1,7 @@
 # Feature: Product logs: the read gate and vmui
 
-> Owner: server | Last reviewed: 2026-12-05 | Canonical: yes
-> Scope: who reads which product logs of the bundled store, and how (#2039, step 4 of epic #2034, ADR-0026 points 21 to 23): the app's read gate `GET /logs-gate`, Caddy's read route and vmui under `/logs/<class>/`, the links from product and sensor pages, and the gate's addresses in the log catalog. The plan is `docs/initiatives/product-logs.md`.
+> Owner: server | Last reviewed: 2026-12-11 | Canonical: yes
+> Scope: who reads which product logs of the bundled store, and how (#2039, step 4 of epic #2034, ADR-0026 points 21 to 23): the app's read gate `GET /logs-gate`, Caddy's read route and vmui under `/logs/<class>/`, and the links from product and sensor pages. The plan is `docs/initiatives/product-logs.md`.
 
 ---
 
@@ -9,7 +9,7 @@
 
 The bundled store (`aicontext/features/server/log-store/feature.md`) has no logins of its own for readers. Readers reach it only through HSM's Caddy, at `https://<HSM_DOMAIN>/logs/<class>/`: the query API of VictoriaLogs (`/select/logsql/...`) and its web UI vmui (`/select/vmui/`). Before every such request Caddy asks the app (`forward_auth`) who reads; the app answers with the tenant and a **mandatory filter**, the LogsQL stream filter of the log names the reader may read. Caddy forces both into the request, whatever the client sent, and passes the request to the store. No log line and no byte of vmui passes through the app.
 
-The reader is the one HSM already knows: the web session of a browser, or an HSM API token (`hsm_pat_`) for scripts and AI agents (`aicontext/features/server/api-tokens/feature.md`). The log catalog tells token holders the address (`via: gate`, `auth: hsmToken`; `aicontext/features/server/log-catalog/feature.md`); product and sensor pages link to vmui.
+The reader is the one HSM already knows: the web session of a browser, or an HSM API token (`hsm_pat_`) for scripts and AI agents (`aicontext/features/server/api-tokens/feature.md`). Product and sensor pages link to vmui.
 
 An existing store (`Mode = Existing`) keeps its own access: no gate, no read route, no link.
 
@@ -61,9 +61,9 @@ The filter is `LogsQlFilter.NameFilter` over the reader's names in the tenant: `
 
 Present for a class exactly when its write route is (`HSM_LOGS_MODE=bundled` and write logins of the class). In order: the hardening response headers (deferred); remove the client's `X-Hsm-Logs-*`; `forward_auth https://app:443` with `uri /logs-gate?class=<class>` copying the three headers (`header_up Host {hostport}`, the app's certificate not verified, as for the app upstream); 403 unless the account and project match `^[0-9]{1,10}$` and the filter is non-empty; `AccountID`/`ProjectID` from the gate; `uri query { extra_filters <filter>; -extra_stream_filters }`; remove `Cookie`, `Authorization` and `X-Hsm-Logs-*`; `reverse_proxy logs-<class>:9428 { flush_interval -1 }`. `/select/tenant_ids` asks the gate with `tenants=1` and answers `X-Hsm-Logs-Tenants` itself (`Content-Type: application/json`; 403 without it). No access log.
 
-### Addresses in the log catalog
+### Addresses
 
-With the bundled store `ILogQueryAddresses` is `LogGateQueryAddresses` (`readPath: gate`): a bundled class answers `via: gate`, `url: https://<HSM_DOMAIN>/logs/<class>` (the class's write address), `ui: <url>/select/vmui/`, `auth: hsmToken`; the JSON shape is the same as the store's (pinned against the golden file).
+With the bundled store `ILogQueryAddresses` is `LogGateQueryAddresses` (`readPath: gate`): a bundled class answers `via: gate`, `url: https://<HSM_DOMAIN>/logs/<class>` (the class's write address), `ui: <url>/select/vmui/`, `auth: hsmToken`. The log-based sensors take the address of vmui from it (`aicontext/features/server/log-sensors/feature.md`) and `GET /api/v1/logs/store` its `readPath`.
 
 ### Links to vmui (`LogsUiLinks`, `Views/Home/_MetaInfo.cshtml`)
 
@@ -105,7 +105,7 @@ The links on product and sensor pages; vmui itself. Token use of the gate shows 
 ## Dependencies
 
 - Depends on: the store connection and the bundled compose services (`log-store`), the log model (`product-logs`), API tokens and their authorization, the web session.
-- Used by: the log catalog (addresses), people and AI agents reading product logs.
+- Used by: people and AI agents reading product logs; the log-based sensors and `GET /api/v1/logs/store` (the addresses).
 
 ## Tests
 

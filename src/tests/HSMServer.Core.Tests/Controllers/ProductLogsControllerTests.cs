@@ -368,7 +368,6 @@ namespace HSMServer.Core.Tests.Controllers
             {
                 Sensors = [CountSensor("Errors") with { PeriodMinutes = 0 }, CountSensor("bad/name") with { Stat = "sum" }],
             };
-            var badQueries = new SetLogProductTypeQueriesRequestDto { Queries = [SavedQuery("a/b"), SavedQuery("SecretQuery", "SECRET[x]")] };
 
             (string What, IActionResult Page, IActionResult Api)[] pairs =
             [
@@ -378,8 +377,6 @@ namespace HSMServer.Core.Tests.Controllers
                 ("masking", Controller(_admin).SetMaskingRules(badMasking), Rest().SetLogMaskingRules(badMasking)),
                 ("sensors", await Controller(_admin).SetProductTypeSensors(type, badSensors, CancellationToken.None),
                     await Rest().SetLogProductTypeSensors(type, badSensors, CancellationToken.None)),
-                ("queries", await Controller(_admin).SetProductTypeQueries(type, badQueries, CancellationToken.None),
-                    await Rest().SetLogProductTypeQueries(type, badQueries, CancellationToken.None)),
                 ("create", Controller(_admin).CreateProductType(new CreateLogProductTypeRequestDto { Name = "Not A Name" }),
                     Rest().CreateLogProductType(new CreateLogProductTypeRequestDto { Name = "Not A Name" })),
             ];
@@ -393,7 +390,7 @@ namespace HSMServer.Core.Tests.Controllers
             }
 
             // The keys the tab's fields carry (data-error-key): rules by rule and step, routes, the default class, the
-            // masking of all types under "rules", the sensors and queries by item.
+            // masking of all types under "rules", the sensors by item.
             var rules = ErrorOf(pairs[0].Page).Details.Keys;
             Assert.Contains("parsingRules[0].steps[0].pattern", rules);
             Assert.Contains("parsingRules[1].steps[0].values", rules);
@@ -405,8 +402,6 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Contains("rules[1].kind", ErrorOf(pairs[3].Page).Details.Keys);
             Assert.Contains("sensors[0].periodMinutes", ErrorOf(pairs[4].Page).Details.Keys);
             Assert.Contains("sensors[1].name", ErrorOf(pairs[4].Page).Details.Keys);
-            Assert.Contains("queries[0].name", ErrorOf(pairs[5].Page).Details.Keys);
-            Assert.Contains("queries[1].query", ErrorOf(pairs[5].Page).Details.Keys);
             Assert.Empty(_records);
         }
 
@@ -416,7 +411,6 @@ namespace HSMServer.Core.Tests.Controllers
             var (_, type) = await WorldAsync();
             var refused = DryRun(LogStoreCallStatus.Refused);
             var sensors = new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors", "level:=")] };
-            var queries = new SetLogProductTypeQueriesRequestDto { Queries = [SavedQuery("Errors", "level:= | stats count()")] };
 
             var page = await Controller(_admin, refused).SetProductTypeSensors(type, sensors, CancellationToken.None);
             var rest = await Rest(refused).SetLogProductTypeSensors(type, sensors, CancellationToken.None);
@@ -427,12 +421,6 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(["sensors[0].filter"], ErrorOf(page).Details.Keys);
             Assert.Contains("The log store refused the query", Assert.Single(Assert.IsAssignableFrom<IEnumerable<string>>(ErrorOf(page).Details["sensors[0].filter"])));
 
-            var pageQueries = await Controller(_admin, refused).SetProductTypeQueries(type, queries, CancellationToken.None);
-            var restQueries = await Rest(refused).SetLogProductTypeQueries(type, queries, CancellationToken.None);
-
-            Assert.Equal(422, StatusOf(pageQueries));
-            Assert.Equal(ErrorOf(restQueries).Details.Keys, ErrorOf(pageQueries).Details.Keys);
-            Assert.Equal(["queries[0].query"], ErrorOf(pageQueries).Details.Keys);
             Assert.Empty(_records);
 
             // A count saved, then the same name as an average: the server refuses the change of value kind under the stat.
@@ -456,13 +444,9 @@ namespace HSMServer.Core.Tests.Controllers
 
             var sensors = Assert.IsType<LogTypeSensorsDto>(BodyOf(await Controller(_admin, away).SetProductTypeSensors(type,
                 new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, CancellationToken.None)));
-            var queries = Assert.IsType<LogTypeQueriesDto>(BodyOf(await Controller(_admin, away).SetProductTypeQueries(type,
-                new SetLogProductTypeQueriesRequestDto { Queries = [SavedQuery("Errors")] }, CancellationToken.None)));
 
             Assert.Equal(["Errors"], sensors.Unchecked);
-            Assert.Equal(["Errors"], queries.Unchecked);
             Assert.Single(sensors.Sensors);
-            Assert.Single(queries.Queries);
         }
 
         [Fact]
@@ -472,7 +456,6 @@ namespace HSMServer.Core.Tests.Controllers
             var read = Assert.IsType<LogProductTypeDto>(BodyOf(Controller(_admin).ProductType(type)));
             var masking = Assert.IsType<LogMaskingRulesDto>(BodyOf(Controller(_admin).MaskingRules()));
             var sensors = Assert.IsType<LogTypeSensorsDto>(BodyOf(Controller(_admin).ProductTypeSensors(type)));
-            var queries = Assert.IsType<LogTypeQueriesDto>(BodyOf(Controller(_admin).ProductTypeQueries(type)));
 
             // Someone else saves each list after the page read it.
             var folder = new LogSourceDto { Kind = "folder", Module = "app", LogKind = "main", Path = "/var/log/app", Include = ["*.log"] };
@@ -483,7 +466,6 @@ namespace HSMServer.Core.Tests.Controllers
                 ExpectedRevision = masking.Revision,
             })));
             Assert.Equal(200, StatusOf(await Rest().SetLogProductTypeSensors(type, new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Other")] }, CancellationToken.None)));
-            Assert.Equal(200, StatusOf(await Rest().SetLogProductTypeQueries(type, new SetLogProductTypeQueriesRequestDto { Queries = [SavedQuery("Other")] }, CancellationToken.None)));
 
             var before = Snapshot(product.Id, type);
             _records.Clear();
@@ -492,7 +474,6 @@ namespace HSMServer.Core.Tests.Controllers
             var staleSources = new SetLogProductTypeSourcesRequestDto { Sources = [], ExpectedRevision = read.Revision };
             var staleMasking = new SetLogMaskingRulesRequestDto { Rules = [], ExpectedRevision = masking.Revision };
             var staleSensors = new SetLogProductTypeSensorsRequestDto { Sensors = [], ExpectedRevision = sensors.Revision };
-            var staleQueries = new SetLogProductTypeQueriesRequestDto { Queries = [], ExpectedRevision = queries.Revision };
 
             (string What, IActionResult Page, IActionResult Api)[] pairs =
             [
@@ -501,8 +482,6 @@ namespace HSMServer.Core.Tests.Controllers
                 ("masking", Controller(_admin).SetMaskingRules(staleMasking), Rest().SetLogMaskingRules(staleMasking)),
                 ("sensors", await Controller(_admin).SetProductTypeSensors(type, staleSensors, CancellationToken.None),
                     await Rest().SetLogProductTypeSensors(type, staleSensors, CancellationToken.None)),
-                ("queries", await Controller(_admin).SetProductTypeQueries(type, staleQueries, CancellationToken.None),
-                    await Rest().SetLogProductTypeQueries(type, staleQueries, CancellationToken.None)),
             ];
 
             foreach (var (what, page, rest) in pairs)
@@ -528,50 +507,6 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         [Fact]
-        public async Task QueryLinks_GiveEachStoresQueryLimitedToTheProduct_AndVmuiAsAPathOnHsmsOrigin()
-        {
-            var (product, type) = await WorldAsync();
-            var options = BundledOptions();
-            var addresses = new LogGateQueryAddresses(options);
-
-            // Without a type a product has no saved queries.
-            var none = Assert.IsType<ProductQueryLinksDto>(BodyOf(Controller(_admin, storeOptions: options, addresses: addresses).ProductQueryLinks(product.Id)));
-            Assert.Null(none.ProductType);
-            Assert.Empty(none.Queries);
-
-            Assert.Equal(200, StatusOf(Controller(_admin).SetProductType(product.Id, new SetProductLogTypeRequestDto { ProductType = type })));
-            Assert.Equal(200, StatusOf(await Controller(_admin).SetProductTypeQueries(type, new SetLogProductTypeQueriesRequestDto
-            {
-                Queries = [SavedQuery("<b>Errors", "level:error | stats count()"), SavedQuery("Joined", "level:error | union (level:warn)")],
-            }, CancellationToken.None)));
-
-            var links = Assert.IsType<ProductQueryLinksDto>(BodyOf(Controller(_admin, storeOptions: options, addresses: addresses).ProductQueryLinks(product.Id)));
-
-            Assert.Equal(type, links.ProductType);
-            Assert.Equal(["<b>Errors", "Joined"], links.Queries.Select(q => q.Name));
-            Assert.Equal(["query-1", "query-2"], links.Queries.Select(q => q.Id));
-
-            var errors = links.Queries[0];
-            Assert.Equal(["short", "long"], errors.Links.Select(l => l.Class));
-            Assert.All(errors.Links, link =>
-            {
-                Assert.Equal("product", link.Scope);
-                Assert.Equal("0:0", link.Tenant);
-                Assert.Contains("(level:error)", link.Query);
-                Assert.StartsWith($"/logs/{link.Class}/select/vmui/#/?query=", link.Path);
-                Assert.Contains(Uri.EscapeDataString(link.Query), link.Path);
-                Assert.DoesNotContain("hsm.example.com", link.Path);
-            });
-
-            // A query that cannot be limited is given as written: scope type.
-            Assert.All(links.Queries[1].Links, link => Assert.Equal("type", link.Scope));
-
-            // Another store than the bundled one: no vmui path.
-            var existing = Assert.IsType<ProductQueryLinksDto>(BodyOf(Controller(_admin).ProductQueryLinks(product.Id)));
-            Assert.All(existing.Queries, q => Assert.Empty(q.Links));
-        }
-
-        [Fact]
         public async Task ThePage_OpensTheTypeAndSectionOfTheLink()
         {
             var (_, type) = await WorldAsync();
@@ -591,6 +526,9 @@ namespace HSMServer.Core.Tests.Controllers
             var unknown = Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index("types", null, type.ToUpperInvariant(), "</script>")).Model);
             Assert.Null(unknown.TypeName);
             Assert.Equal("rules", unknown.Section);
+
+            // So does a link saved before the saved queries left the page (#2034).
+            Assert.Equal("rules", Assert.IsType<ProductLogsPageViewModel>(Assert.IsType<ViewResult>(Controller(_admin).Index("types", null, type, "queries")).Model).Section);
         }
 
 
@@ -715,8 +653,6 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.AllHosts), false, c => c.AllHosts(product, "windows", "notApplied", 0, 50)),
             new(nameof(ProductLogsController.MaskingRules), false, c => c.MaskingRules()),
             new(nameof(ProductLogsController.ProductTypeSensors), false, c => c.ProductTypeSensors(type)),
-            new(nameof(ProductLogsController.ProductTypeQueries), false, c => c.ProductTypeQueries(type)),
-            new(nameof(ProductLogsController.ProductQueryLinks), false, c => c.ProductQueryLinks(product)),
             new(nameof(ProductLogsController.ProductModules), false, c => c.ProductModules(product)),
             new(nameof(ProductLogsController.SetProductModules), true, c => c.SetProductModules(product, new SetProductLogModulesRequestDto { Modules = [] })),
             new(nameof(ProductLogsController.RemoveReportedModuleFolder), true, c => c.RemoveReportedModuleFolder(product, new RemoveReportedModuleFolderRequestDto { Module = "Api", Host = "host-a" })),
@@ -738,8 +674,6 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.SetMaskingRules), true, c => c.SetMaskingRules(new SetLogMaskingRulesRequestDto { Rules = [] })),
             new(nameof(ProductLogsController.SetProductTypeSensors), true, c => c.SetProductTypeSensors(type,
                 new SetLogProductTypeSensorsRequestDto { Sensors = [CountSensor("Errors")] }, CancellationToken.None).GetAwaiter().GetResult()),
-            new(nameof(ProductLogsController.SetProductTypeQueries), true, c => c.SetProductTypeQueries(type,
-                new SetLogProductTypeQueriesRequestDto { Queries = [SavedQuery("Errors")] }, CancellationToken.None).GetAwaiter().GetResult()),
             new(nameof(ProductLogsController.PreviewDeletion), true, c => c.PreviewDeletion(Deletion(), CancellationToken.None).GetAwaiter().GetResult()),
             new(nameof(ProductLogsController.RunDeletion), true, c => c.RunDeletion(Confirmed(c), CancellationToken.None).GetAwaiter().GetResult()),
             new(nameof(ProductLogsController.StopDeletion), true, c => c.StopDeletion("short", "5", CancellationToken.None).GetAwaiter().GetResult()),
@@ -793,8 +727,7 @@ namespace HSMServer.Core.Tests.Controllers
             _model.GetFolderTenant(_folderId)?.ToString() ?? "default",
             _model.GetLogNames(false).Count,
             _model.GetGlobalMasking().Revision,
-            _model.GetTypeSensors(type) is { Success: true } sensors ? sensors.Value.Revision.ToString() : "none",
-            _model.GetTypeQueries(type) is { Success: true } queries ? queries.Value.Revision.ToString() : "none");
+            _model.GetTypeSensors(type) is { Success: true } sensors ? sensors.Value.Revision.ToString() : "none");
 
         private ProductLogsAdministrationService Service(HSMServer.Core.LogSensors.LogSensorDryRun dryRun = null, LogStoreOptions storeOptions = null,
             ILogQueryAddresses addresses = null)
@@ -839,8 +772,6 @@ namespace HSMServer.Core.Tests.Controllers
         private Task<ProductModel> AddProductAsync() => _valuesCache.AddProductAsync($"product_{Guid.NewGuid():N}", Guid.Empty);
 
         private static string UniqueType() => $"type-{Guid.NewGuid():N}"[..20];
-
-        private static LogSavedQueryDto SavedQuery(string name, string query = "level:error | stats count()") => new() { Name = name, Query = query };
 
         private static LogSensorDefinitionDto CountSensor(string name, string filter = "level:error") => new()
         {

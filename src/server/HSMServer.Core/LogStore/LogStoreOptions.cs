@@ -61,7 +61,7 @@ namespace HSMServer.Core.LogStore
         // compose network, where it runs with -delete.enable.
         public LogStoreLogin Delete { get; init; }
 
-        // The address readers outside HSM query (people, AI agents through the log catalog, #2042): an existing store's
+        // The address readers outside HSM query (people, AI agents, #2042): an existing store's
         // QueryUrl, else its ReadUrl, never its write address: null when neither is set, and for the bundled store, which
         // is read from outside only through HSM's read gate (step 4).
         public Uri QueryUri { get; init; }

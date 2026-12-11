@@ -55,9 +55,6 @@ namespace HSMServer.Core.Tests.LogStore
 
             public Task<LogStoreResult<LogStoreDropCounters>> GetDropCountersAsync(LogStoreTarget target, CancellationToken token) => throw new NotSupportedException();
 
-            public Task<LogStoreResult<LogStoreStreams>> GetStreamsAsync(LogStoreTarget target, DateTime fromUtc, DateTime toUtc, int limit,
-                                                                         CancellationToken token) => throw new NotSupportedException();
-
             public Task<LogStoreResult<LogStoreRows>> QueryAsync(LogStoreTarget target, string query, LogStoreScope scope, int maxRows,
                                                                  TimeSpan timeout, CancellationToken token) => throw new NotSupportedException();
         }

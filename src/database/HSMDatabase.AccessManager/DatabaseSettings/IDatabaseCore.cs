@@ -173,11 +173,6 @@ namespace HSMServer.Core.DataLayer
         void PutLogTypeSensors(LogTypeSensorsEntity entity);
         void RemoveLogTypeSensors(string typeName);
 
-        // The saved queries of a product type (#2043), a row per type apart from the type's own row, like its sensors.
-        ProductLogsRows<LogTypeQueriesEntity> GetAllLogTypeQueries();
-        void PutLogTypeQueries(LogTypeQueriesEntity entity);
-        void RemoveLogTypeQueries(string typeName);
-
         // The cursors and stream state of the sensors from logs (#2041): one row. Null when never written; throws when
         // the row cannot be read.
         LogSensorStateEntity GetLogSensorState();

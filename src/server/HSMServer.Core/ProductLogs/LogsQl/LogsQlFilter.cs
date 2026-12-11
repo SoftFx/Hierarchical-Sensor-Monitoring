@@ -8,10 +8,10 @@ using System.Text.RegularExpressions;
 namespace HSMServer.Core.ProductLogs.LogsQl
 {
     /// <summary>
-    /// The one builder of the LogsQL filter that selects the lines of a set of log names (#2042): the log catalog gives it
-    /// per store (step 7), the read gate puts it into every query as a mandatory filter (step 4, sent in an HTTP header),
-    /// and the sensors from logs start their queries with it (step 6). Its output is printable ASCII and the same for the
-    /// same input, whatever the order of the names.
+    /// The one builder of the LogsQL filter that selects the lines of a set of log names (#2042): the read gate puts
+    /// it into every query as a mandatory filter (step 4, sent in an HTTP header), and the sensors from logs start their
+    /// queries with it (step 6). Its output is printable ASCII and the same for the same input, whatever the order of the
+    /// names.
     /// </summary>
     public static partial class LogsQlFilter
     {
@@ -46,50 +46,6 @@ namespace HSMServer.Core.ProductLogs.LogsQl
                 ? $"{{{field} in ({list})}}"
                 : $"{Quote(field)}:in({list})";
         }
-
-        /// <summary>
-        /// A query limited to the lines <paramref name="filter"/> selects (a saved query of a product type, #2043):
-        /// <c>filter (head) | pipes</c>, the head being the part of the query before its first pipe outside quotes (all of
-        /// it without a pipe). The parentheses keep a top-level <c>or</c> of the query inside the filter's AND. Null when
-        /// that cannot be done safely: a quoted string not closed, a comment ('#') before the first pipe (it could hide the
-        /// closing parenthesis), parentheses in the head that would close the scope early or never close, or a
-        /// <c>union</c> or <c>join</c> pipe (it brings in the lines of a query of its own). A time filter in the query stays:
-        /// it narrows the reader's range.
-        /// </summary>
-        public static string ScopeQuery(string filter, string query)
-        {
-            ArgumentException.ThrowIfNullOrEmpty(filter);
-
-            if (string.IsNullOrWhiteSpace(query))
-                return null;
-
-            var index = new List<int>(query.Length);
-            var outside = HSMServer.Core.LogSensors.LogSensorValidator.OutsideQuotes(query, index);
-
-            if (outside is null)
-                return null;
-
-            var pipe = outside.IndexOf('|');
-            var headOutside = pipe < 0 ? outside : outside[..pipe];
-
-            if (headOutside.Contains('#') || HSMServer.Core.LogSensors.LogSensorValidator.CheckParentheses(headOutside) is not null)
-                return null;
-
-            if (pipe >= 0 && OtherQueryPipeRegex().IsMatch(outside[pipe..]))
-                return null;
-
-            var head = (pipe < 0 ? query : query[..index[pipe]]).Trim();
-            var pipes = pipe < 0 ? null : query[index[pipe]..].TrimEnd();
-
-            if (head.Length == 0)
-                return pipes is null ? null : $"{filter} {pipes}";
-
-            return pipes is null ? $"{filter} ({head})" : $"{filter} ({head}) {pipes}";
-        }
-
-        // A pipe that reads the lines of a query of its own, outside the scope: '| union (...)', '| join by (...) (...)'.
-        [GeneratedRegex(@"\|\s*(union|join)(?![A-Za-z0-9_.-])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-        private static partial Regex OtherQueryPipeRegex();
 
         /// <summary>
         /// A LogsQL double-quoted string holding exactly the text, in printable ASCII: <c>"</c> and <c>\</c> escaped with a

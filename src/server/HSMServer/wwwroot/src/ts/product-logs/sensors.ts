@@ -1,9 +1,9 @@
-// The log-based sensors and the saved queries of a product type on the Product types tab (#2043). Each is a whole-list write
-// with its own revision; the store checks every query once on a save (the dry run): a query it refuses is a 422 on the
-// field, one it could not check in time is saved and named in `unchecked`. Names, filters and query text are data.
+// The log-based sensors of a product type on the Product types tab (#2043): a whole-list write with its own revision. The
+// store checks every query once on a save (the dry run): a query it refuses is a 422 on the field, one it could not check
+// in time is saved and named in `unchecked`. Names and filters are data.
 
-import { ProductQueryLinks, SavedQuery, SensorDefinition } from './api';
-import { append, cell, el, logsUiLink, noteRow } from './dom';
+import { SensorDefinition } from './api';
+import { append, el } from './dom';
 import { checkField, intField, numberField, selectField, textField } from './fields';
 import { itemButtons, ListOptions, withoutEmpty } from './lists';
 
@@ -88,77 +88,4 @@ function sensorCard(sensors: SensorDefinition[], sensor: SensorDefinition, index
 // A sensor as sent: an empty member is absent (a missing period is then the server's 422 on its field, not a 400).
 export function sensorsForWrite(sensors: SensorDefinition[]): SensorDefinition[] {
     return sensors.map(sensor => withoutEmpty(sensor));
-}
-
-
-// === Saved queries ===
-
-export function newQuery(): SavedQuery {
-    return { name: '', query: '', language: 'logsql' };
-}
-
-export function renderQueries(list: HTMLElement, queries: SavedQuery[], options: ListOptions): void {
-    list.replaceChildren();
-
-    if (queries.length === 0)
-        list.appendChild(el('p', { className: 'text-muted small mb-2', text: 'No saved queries.' }));
-
-    queries.forEach((query, index) => {
-        const key = `queries[${index}]`;
-        const id = (member: string) => `${options.idPrefix}${index}_${member}`;
-        const set = (member: string) => (value: unknown) => {
-            query[member] = value;
-            options.onChange();
-        };
-
-        const card = el('div', { className: 'border rounded p-2 mb-2', attrs: { 'data-error-key': key } });
-
-        append(card,
-            el('div', { className: 'd-flex align-items-center gap-2 mb-2' },
-                el('span', { className: 'small fw-medium text-break', text: query.name ? query.name : `Query ${index + 1}` }),
-                itemButtons(queries, index, options, 'query')),
-            el('div', { className: 'row g-2' },
-                textField({ id: id('name'), label: 'Name', errorKey: `${key}.name`, column: 'col-md-5' }, query.name, set('name')),
-                textField({ id: id('id'), label: 'Id', errorKey: `${key}.id`, column: 'col-md-3', placeholder: 'given by the server' }, query.id, set('id')),
-                textField({ id: id('language'), label: 'Language', errorKey: `${key}.language`, column: 'col-md-2', placeholder: 'logsql' }, query.language, set('language')),
-                textField({ id: id('query'), label: 'LogsQL query (pipes allowed; the time range is the reader\'s)', errorKey: `${key}.query`, column: 'col-12', rows: 3 },
-                    query.query, set('query'), true),
-                textField({ id: id('description'), label: 'Description', errorKey: `${key}.description`, column: 'col-12' }, query.description, set('description'))));
-
-        list.appendChild(card);
-    });
-}
-
-export function queriesForWrite(queries: SavedQuery[]): SavedQuery[] {
-    return queries.map(query => withoutEmpty(query));
-}
-
-// The links of each saved query for one product of the type: per store, the query limited to the product (or as written),
-// and vmui through HSM's read gate when the store is the bundled one.
-export function renderQueryLinks(body: HTMLElement, links: ProductQueryLinks): void {
-    body.replaceChildren();
-
-    for (const query of links.queries) {
-        if (query.links.length === 0) {
-            body.appendChild(el('tr', {}, cell(query.name, 'text-break'), el('td', { className: 'text-muted small', text: 'No store: nothing to open.', attrs: { colspan: '4' } })));
-            continue;
-        }
-
-        for (const link of query.links) {
-            const open = logsUiLink(link.path, 'Open in vmui');
-            const scope = link.scope === 'product'
-                ? el('span', { className: 'badge text-bg-success', text: 'product', attrs: { title: 'The query reads only this product\'s lines.' } })
-                : el('span', { className: 'badge text-bg-warning', text: 'type', attrs: { title: 'The query could not be limited to the product: its results can hold other products\' lines.' } });
-
-            body.appendChild(el('tr', {},
-                cell(query.name, 'text-break'),
-                cell(`${link.class} (${link.tenant})`),
-                el('td', {}, scope),
-                el('td', { className: 'text-break' }, el('code', { text: link.query })),
-                el('td', { className: 'text-nowrap' }, open ?? el('span', { className: 'text-muted small', text: 'read at the store\'s own address' }))));
-        }
-    }
-
-    if (body.childElementCount === 0)
-        body.appendChild(noteRow('The type has no saved queries.', 5));
 }

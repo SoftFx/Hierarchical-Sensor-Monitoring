@@ -93,7 +93,7 @@ Configuration database: `LogTypeSensors_<type>` per product type (its definition
 
 ## Dependencies
 
-- Depends on: the store connection and its read client (`features/server/log-store/feature.md`), the log model (`features/server/product-logs/feature.md`), the shared LogsQL name filter and query addresses (`features/server/log-catalog/feature.md`), the server-posted values of `features/server/table-feed-sensors/feature.md`.
+- Depends on: the store connection and its read client (`features/server/log-store/feature.md`), the log model (`features/server/product-logs/feature.md`), the shared LogsQL name filter (`LogsQlFilter`) and the query addresses (`ILogQueryAddresses`, `features/server/log-read-gate/feature.md`), the server-posted values of `features/server/table-feed-sensors/feature.md`.
 - Used by: the administration page (step 8).
 
 ## Tests
