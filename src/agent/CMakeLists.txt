@@ -33,7 +33,7 @@ if(CMAKE_HOST_WIN32 AND NOT DEFINED VCPKG_TARGET_TRIPLET)
     set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "vcpkg triplet for the self-contained agent build")
 endif()
 
-project(HsmAgent VERSION 0.9.15 LANGUAGES CXX)
+project(HsmAgent VERSION 0.9.16 LANGUAGES CXX)
 
 if(MSVC)
     # Static CRT (/MT) to match the static triplet — the exe must run on a clean machine with no VC++
@@ -352,6 +352,7 @@ if(HSM_AGENT_BUILD_TESTS)
                 product_logs_pass_log_names_every_undelivered_file_deleted
                 product_logs_pass_log_names_every_read_position_folder_removed
                 product_logs_worker_runs_passes_and_posts_the_sensors
+                product_logs_worker_posts_after_a_pass_that_took_time
                 product_logs_worker_prepares_only_while_vector_is_stopped
                 product_logs_disabled_runs_nothing
                 product_logs_library_error_is_reported_not_thrown

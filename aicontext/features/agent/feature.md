@@ -1035,7 +1035,7 @@ like the others (the C++ registers it from the table; no C++ change but the test
 (`linux-probe/feature.md` → *What Vector does not read*) does not apply; `file` and
 `windows_event_log` errors do.
 
-**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 17 cases, the real library linked):
+**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, the real library linked):
 the directive and its debounce, a failed fetch keeping what is in effect with the back-off, the 304 rule,
 `none`; the fetch through a real collector against a loopback HTTP server (path, key, `X-Agent-Platform`,
 `X-Agent-Version`, a 304, a body past 4 MiB refused); the handover write (a stale temp file not reused,
@@ -1044,7 +1044,7 @@ junction refused); the delivery JSON the library reads; the table equal to the g
 registered from it (alert, cap; `Not read` with its warning alert, 0.9.4); a failed post of `Errors` whose increments come with the next good post
 while `Discarded events`, posted, is not repeated (fail-first: with the baseline moved on regardless, 2
 instead of 7); the pass log names every undelivered file deleted, and every read-position folder removed (0.9.3); a whole run against a fake SCM and clock (open, prepare, fetch, handover,
-passes, posts); preparation only while Vector is stopped; disabled makes nothing; a library error
+passes, posts); a post in the step of a pass that took time, with every count kept (0.9.16); preparation only while Vector is stopped; disabled makes nothing; a library error
 reported, not thrown. Fail-first: with the 304 accepted unconditionally, the stale temp file reused, no
 debounce, or the plain `MoveFileExW` replace, the matching case fails. `agent_tests` adds
 `agent_product_logs_config_is_off_by_default`. The agent with Vector and a server on a machine: the
@@ -1135,6 +1135,15 @@ itself), plus `hsm_collector_server_get`, the GET the agent already used. From m
 at a time on a machine, and a rollback that overwrites a failed binary it cannot move aside (both above).
 The shared library is the Linux agent's 0.18.15.
 
+0.9.16 (#2118): when the clock (`GetTickCount64`, which moves every 10 to 16 ms) moved on during a pass, the post of
+the `Product logs` sensors in the same step was skipped, with `the last good pass is 18446744073709551 s old:
+nothing is posted` in the agent's log, and the counts (`Errors`, `Discarded events`, `Undelivered files deleted`)
+from the post before it to the next good one were lost. The age of the last good pass (over 90 s nothing is posted) and the periods of the passes and posts
+are now measured between the starts of the worker's steps; the clock read after the pass is gone. A
+`log-configuration` directive that arrives while a step is under way waits its 2 s like any other; before, that
+step fetched it at once. The Linux agent has neither fault (its differences never go below zero), so it did not
+change.
+
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 
 The agent's lanes (`agent-windows-build.yml` per PR, `agent-release.yml` before a release) run on
@@ -1196,11 +1205,15 @@ unelevated: it installs services, trusts a certificate machine-wide and deletes 
      `ok`, and every path of the shared table is posted.
   6. **A second version with `source-events.json`.** It is fetched and applied, and HsmVector runs
      (reported: reloaded in place or restarted). An Application event written with `eventcreate` (one
-     every 10 s until it arrives, since only new events are read) reaches the store with module
-     `windows` and kind `events`: Vector reads the Event Log as `NT SERVICE\HsmVector`.
+     every 10 s until it arrives, since only new events are read and Windows refused a write once) reaches
+     the store with module `windows` and kind `events`: Vector reads the Event Log as `NT SERVICE\HsmVector`.
   7. **Uninstall.** `uninstall-hsmagent-service.cmd` leaves no HSMAgent, no HsmVector and no Vector beside
      the exe. `HSM\logs`, the policy file and `data` stay, the logs root and `data` have no HsmVector ACE,
      and the module's folders (descriptors) and `fresh.log` (content) are unchanged.
+  8. **The agent's log.** No `[ERROR]` line from this smoke's install to its uninstall; the lines are printed.
+     None is expected: the stub answers everything the agent asks. Lines an earlier smoke of the job left in the
+     same log (its agent ran against a dead address) are not looked at. A log without the start of this smoke's
+     agent fails too.
 - **Verified locally (unelevated)**: the stub against curl and a real Vector run as a user (TLS, basic
   auth, gzip, tenants). The smoke's certificate chain is verified by Vector with the CA given as
   `ca_file`; the CA itself is trusted through the machine's root store only on the runner. The stub's two host configurations are applied by the crate's `Applier` with the

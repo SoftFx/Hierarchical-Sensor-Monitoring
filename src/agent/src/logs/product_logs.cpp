@@ -325,7 +325,8 @@ namespace hsm::agent::logs
             retry_ms_ = kFirstRetryMs;
             failure_.reset();
         }
-        if (now_ms >= changed_at_ms && now_ms - changed_at_ms < kDebounceMs)
+        // The directive may be newer than the step's time (another thread received it), so nothing is subtracted.
+        if (now_ms < changed_at_ms + kDebounceMs)
             return;
         if (next_attempt_ms_ && now_ms < *next_attempt_ms_)
             return;
@@ -830,7 +831,7 @@ namespace hsm::agent::logs
         }
         Recovered("pass");
         status_ = *text;
-        status_at_ = Now();
+        status_at_ = now;
         // The pass's own problems (the Linux helper's log): logged when they change. A broken status
         // says nothing here: the readings refuse it loudly.
         const auto said = PassLogOf(status_);

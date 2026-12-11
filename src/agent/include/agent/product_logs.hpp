@@ -399,6 +399,8 @@ namespace hsm::agent::logs
         std::optional<std::uint64_t> last_pass_;
         std::optional<std::uint64_t> last_post_;
         std::string status_;
+        /// The time of the step whose pass gave `status_`. Like the three above it is the step's one clock reading,
+        /// taken as it begins, so a post in the same step never subtracts a later time from an earlier one.
         std::uint64_t status_at_ = 0;
         PostBaselines baselines_;
         std::string last_problems_;
