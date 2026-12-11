@@ -31,6 +31,7 @@
  - [Sensor Settings](DataCollector-sensor-settings)
  - [Table Sensors](DataCollector-Table-Sensors)
  - [Large Files](DataCollector-Large-Files)
+ - [Product Logs](DataCollector-Product-Logs)
  - Default sensors
    - [Windows](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Windows-sensors-collection)
    - [Unix](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Unix-sensors-collection)

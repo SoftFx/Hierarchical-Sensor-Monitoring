@@ -997,8 +997,8 @@ From 0.15.0 the package carries [Vector](https://vector.dev), which reads the ho
 journal and container output and sends them to the product's log store (epic #2034,
 [ADR-0026](../../docs/decisions/0026-product-logs-vector-and-victorialogs-set-up-by-hsm.md)). From
 0.16.0 the root helper `hsm-linux-probe-logs` configures, runs and watches it and deletes log
-files by the delivery-bound retention (below); what the server sends and how the probe hands it over is the next part of #2040, so
-nothing runs on its own yet:
+files by the delivery-bound retention (below). Nothing runs until an administrator turns product
+logs on ([First setup](../../wiki-git/Product-Logs.md#first-setup)):
 
 - **The pinned release, unmodified.** `src/vector/vector.pin` names the version and the SHA-256 of
   its archives; `packaging/fetch-vector.sh` downloads the static `x86_64-unknown-linux-musl` build
@@ -1150,8 +1150,7 @@ defence is its input.
   does not name, VRL that calls a network, environment, secret or file function or writes to
   Vector's own log (`log`, `assert`, `assert_eq`), and refuses anything else
   before `vector validate` sees it. Read only when it is a regular file owned by root or `hsm-probe`
-  with no group or other access (opened without following a link or blocking). The probe does not
-  write it yet.
+  with no group or other access (opened without following a link or blocking).
 - **Every 30 s** it applies a changed configuration (ADR-0026 points 15–16): each file is generated,
   staged and checked with `vector validate --no-environment --resolve-secrets` on the base file plus
   the staging copy, with a cleared environment, as `hsm-vector-validate` (a user of its own in
@@ -1377,7 +1376,13 @@ it the default here).
 
 ## Platform support
 
-**Linux is the only supported target.** OS-specific code is `cfg`-gated so the pure parts (config
+**Debian 13 (amd64) is the supported system.** Ubuntu is not, yet (#2194): on 22.04 the package does not
+install (no `libcurl4t64`); on 24.04 it starts but delivers nothing over the default session transport (libcurl
+8.5.0, 8.14.0 is needed), and `"transport": "http"` is untried there; on 26.04 it installs but was not run in full. With
+`rsyslog`, as on an Ubuntu server, folders below `/var/log` are refused for product logs because the group `syslog` may
+write there; others, such as `/srv/...`, are accepted.
+
+Linux is the only target. OS-specific code is `cfg`-gated so the pure parts (config
 parsing, log formatting, the key-permission logic) compile and test anywhere, but the probe is built, tested
 and shipped for Linux only; the integration test is `#[cfg(target_os = "linux")]`.
 
