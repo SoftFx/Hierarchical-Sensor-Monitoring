@@ -18,7 +18,11 @@ namespace HSMServer.Model.Configuration
     {
         internal static TelegramBotSettings Of(TelegramConfig config) => new(config.BotName, config.BotToken, config.IsRunning);
 
-        internal static TelegramBotSettings Of(TelegramSettingsViewModel posted) => new(posted.BotName, posted.BotToken, posted.IsEnabled);
+        // The form's values as the management surface takes them (#2164): a name and a token
+        // pasted with spaces around them are stored without the padding. Saved as typed, a
+        // padded token replaced the working one, and the page's Restart ran on it.
+        internal static TelegramBotSettings Of(TelegramSettingsViewModel posted) =>
+            new(posted.BotName?.Trim(), posted.BotToken?.Trim(), posted.IsEnabled);
     }
 
 

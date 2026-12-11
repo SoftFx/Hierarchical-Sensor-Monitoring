@@ -207,10 +207,28 @@ namespace HSMServer.Notifications
 
             var http = new HttpClient(clientHandler);
 
-            return new OwnedClient(new TelegramBotClient(token, http)
+            return CreateOwnedClient(token, http);
+        }
+
+        // The library's client in the wrapper that takes its HttpClient down with it. The
+        // library refuses a token that is not shaped like one by throwing in its constructor
+        // (#2164): the HttpClient goes back then, for no wrapper is left to take it. Internal
+        // for its own test.
+        internal static ITelegramBotClient CreateOwnedClient(string token, HttpClient http)
+        {
+            try
             {
-                Timeout = new TimeSpan(0, 5, 0) // 5 minutes timeout
-            }, http);
+                return new OwnedClient(new TelegramBotClient(token, http)
+                {
+                    Timeout = new TimeSpan(0, 5, 0) // 5 minutes timeout
+                }, http);
+            }
+            catch
+            {
+                http.Dispose();
+
+                throw;
+            }
         }
 
         // The library's client over the HttpClient it was built on. ITelegramBotClient has
@@ -304,14 +322,23 @@ namespace HSMServer.Notifications
             // The token THIS start is attempted with: the redaction below must target it even when
             // the saved token changes while the request is in flight.
             var token = BotToken;
-            var client = _clientFactory(token);
-            _bot = client;
-            _running = new RunningBot(token, Username: null);
 
             // The start addresses its client through the local reference: disposing the bot
-            // while the start is in flight clears the field.
+            // while the start is in flight clears the field. The client is built under the
+            // same try as its first request (#2164): it refuses a token that is not shaped
+            // like one — no colon, or an id before it that is not a number — by throwing as
+            // it is built, before any request leaves. Built outside, that refusal escaped
+            // the start: the settings page's Restart answered with an unhandled exception,
+            // and at server boot it was lost altogether — the background service goes on
+            // whatever the bot's start ends in, and nothing observes that start's fault.
+            ITelegramBotClient client = null;
+
             try
             {
+                client = _clientFactory(token);
+                _bot = client;
+                _running = new RunningBot(token, Username: null);
+
                 var me = await client.GetMe(_tokenSource.Token);
 
                 _running = new RunningBot(token, me.Username);
