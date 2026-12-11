@@ -1205,11 +1205,15 @@ unelevated: it installs services, trusts a certificate machine-wide and deletes 
      `ok`, and every path of the shared table is posted.
   6. **A second version with `source-events.json`.** It is fetched and applied, and HsmVector runs
      (reported: reloaded in place or restarted). An Application event written with `eventcreate` (one
-     every 10 s until it arrives, since only new events are read) reaches the store with module
-     `windows` and kind `events`: Vector reads the Event Log as `NT SERVICE\HsmVector`.
+     every 10 s until it arrives, since only new events are read and Windows refused a write once) reaches
+     the store with module `windows` and kind `events`: Vector reads the Event Log as `NT SERVICE\HsmVector`.
   7. **Uninstall.** `uninstall-hsmagent-service.cmd` leaves no HSMAgent, no HsmVector and no Vector beside
      the exe. `HSM\logs`, the policy file and `data` stay, the logs root and `data` have no HsmVector ACE,
      and the module's folders (descriptors) and `fresh.log` (content) are unchanged.
+  8. **The agent's log.** No `[ERROR]` line from this smoke's install to its uninstall; the lines are printed.
+     None is expected: the stub answers everything the agent asks. Lines an earlier smoke of the job left in the
+     same log (its agent ran against a dead address) are not looked at. A log without the start of this smoke's
+     agent fails too.
 - **Verified locally (unelevated)**: the stub against curl and a real Vector run as a user (TLS, basic
   auth, gzip, tenants). The smoke's certificate chain is verified by Vector with the CA given as
   `ca_file`; the CA itself is trusted through the machine's root store only on the runner. The stub's two host configurations are applied by the crate's `Applier` with the

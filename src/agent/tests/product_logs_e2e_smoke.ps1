@@ -38,6 +38,7 @@
 #   7. uninstall-hsmagent-service.cmd: no HSMAgent, no HsmVector, no Vector beside the exe; HSM\logs,
 #      the policy file and the data folder stay; the logs root without HsmVector's ACE; the
 #      application's folder and its kept file unchanged (descriptor and content).
+#   8. The agent's log from this smoke's install to its uninstall: no [ERROR] line.
 param(
     [Parameter(Mandatory = $true)] [string] $Bundle,
     [Parameter(Mandatory = $true)] [string] $SddlTool,
@@ -76,6 +77,9 @@ $appLog = Join-Path $app 'main'
 $vectorService = 'HsmVector'
 $vectorSid = 'S-1-5-80-2248615491-3012399216-2707963910-2726264947-1420143837'
 $accessKey = 'e2e-smoke-access-key'
+$agentLog = Join-Path $agentData 'logs\hsm-agent.log'
+# The lines already there: an earlier smoke of the same job ran an agent against a dead address, and its log stays.
+$agentLogBefore = @(Get-Content -LiteralPath $agentLog -ErrorAction SilentlyContinue).Count
 $versions = @{ 1 = 'e2esmoke1'; 2 = 'e2esmoke2' }
 
 $work = Join-Path ($(if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() })) "hsm-product-logs-e2e-$PID"
@@ -153,6 +157,26 @@ function Assert-Descriptor([string] $path, [string] $which) {
     Ok "$path is $which ($actual)"
 }
 
+function Get-AgentLog() {
+    # What this smoke's own agent logged.
+    return @(Get-Content -LiteralPath $agentLog -ErrorAction SilentlyContinue | Select-Object -Skip $agentLogBefore)
+}
+
+function Select-ErrorLines([string[]] $lines) {
+    # None is let through: the stub answers everything the agent asks from before its start until after its uninstall,
+    # and the ERROR event the smoke writes goes to the Application log. A line this smoke ever has to provoke is
+    # excluded here, by its exact text and with the reason.
+    return @($lines | Where-Object { $_ -match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \[ERROR\] ' })
+}
+
+function Assert-AgentLog([string[]] $lines) {
+    # Without its first line this is not the agent's log of this run (moved, or rolled over): that must not pass.
+    if (-not ($lines -match "HSM Agent starting: streaming to https://127\.0\.0\.1:$AgentPort")) { throw "$agentLog has no start of this smoke's agent in its $($lines.Count) new lines" }
+    $errors = @(Select-ErrorLines $lines)
+    if ($errors.Count -gt 0) { throw "the agent logged $($errors.Count) [ERROR] line(s):`n$($errors -join "`n")" }
+    Ok "no [ERROR] among the $($lines.Count) lines the agent logged"
+}
+
 function Get-AppliedVersion() {
     # Replaced atomically by the agent: a read that meets the replace is retried by the caller.
     try { return ([IO.File]::ReadAllText((Join-Path $state 'applied.json')) | ConvertFrom-Json).version } catch { return $null }
@@ -227,7 +251,8 @@ function Show-Diagnostics() {
     foreach ($name in 'HSMAgent', $vectorService) {
         foreach ($q in 'qc', 'queryex', 'qprivs', 'qsidtype') { sc.exe $q $name 2>&1 | Out-String | Write-Host }
     }
-    $agentLog = Join-Path $agentData 'logs\hsm-agent.log'
+    Write-Host "--- [ERROR] lines of this smoke's agent"
+    Select-ErrorLines (Get-AgentLog) | Write-Host
     if (Test-Path -LiteralPath $agentLog) {
         Write-Host "--- $agentLog (last 150 lines)"
         Get-Content -LiteralPath $agentLog -Tail 150 | Write-Host
@@ -539,6 +564,10 @@ try {
     if ((Get-Acl -LiteralPath $appLog).GetSecurityDescriptorSddlForm('All') -ne $appLogBefore) { throw "the uninstall changed the security of $appLog" }
     if ((Get-FileHash -LiteralPath $fresh).Hash -ne $freshBefore.Hash) { throw "the uninstall changed $fresh" }
     Ok "services removed; $logs, the policy and data\ kept without HsmVector's ACE; $app untouched"
+
+    # --- 8. the agent's log -------------------------------------------------------------------------
+    Step "the agent's log"
+    Assert-AgentLog (Get-AgentLog)
 
     $failed = $false
     Write-Host 'product logs end-to-end smoke ok'
