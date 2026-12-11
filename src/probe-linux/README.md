@@ -1375,7 +1375,13 @@ it the default here).
 
 ## Platform support
 
-**Linux is the only supported target.** OS-specific code is `cfg`-gated so the pure parts (config
+**Debian 13 (amd64) is the supported system.** Ubuntu is not, yet (#2194): on 22.04 the package does not
+install (no `libcurl4t64`); on 24.04 it starts but delivers nothing over the default session transport (libcurl
+8.5.0, 8.14.0 is needed), and `"transport": "http"` is untried there; on 26.04 it installs but was not run in full. With
+`rsyslog`, as on an Ubuntu server, folders below `/var/log` are refused for product logs because the group `syslog` may
+write there; others, such as `/srv/...`, are accepted.
+
+Linux is the only target. OS-specific code is `cfg`-gated so the pure parts (config
 parsing, log formatting, the key-permission logic) compile and test anywhere, but the probe is built, tested
 and shipped for Linux only; the integration test is `#[cfg(target_os = "linux")]`.
 

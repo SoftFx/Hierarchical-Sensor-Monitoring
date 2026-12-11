@@ -81,7 +81,7 @@ The `id` in the answer is the key. Keep it like a password: with it, anyone can 
 
 Each host's agent has a product of its own, here `web-1`, and serves `Billing` besides it. If the host has no agent yet, create the product `web-1`, click **Download Linux probe** (or **Download Windows agent**) on that product's page, and install the package.
 
-**On Linux:**
+**On Linux.** The supported system is Debian 13. See [Ubuntu](#ubuntu) before you use that.
 
 1. In `/etc/hsm-linux-probe/config.json` add at the top level `"productLogs": {"enabled": true}`, and run `sudo systemctl restart hsm-linux-probe`.
 2. In `/etc/hsm-linux-probe/logs-policy.json` put the host name of your HSM server into `sinkHosts`: `"sinkHosts": ["hsm.example.com"]`. The host sends logs nowhere else.
@@ -93,7 +93,7 @@ Each host's agent has a product of its own, here `web-1`, and serves `Billing` b
    sudo hsm-linux-probe-logs --add-product-key
    ```
 
-The folder must exist. Every folder above it must belong to root, and only root may write there; the log folder itself may belong to the application. On Ubuntu `/var/log` does not meet this, because the group `syslog` may write there, so folders below it are refused.
+The folder must exist. Every folder above it must belong to root, and only root may write there; the log folder itself may belong to the application.
 
 **On Windows**, for example with the folder `D:\Logs\Billing\Api`:
 
@@ -108,6 +108,16 @@ The folder must exist. Every folder above it must belong to root, and only root 
    ```
 
 Allowing a parent folder, such as `/srv/billing`, covers every module that logs below it later. HSM cannot allow a folder from the server. That is on purpose: whoever breaks into the server still cannot read other files of your hosts.
+
+#### Ubuntu
+
+Ubuntu is not supported yet ([issue 2194](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/2194)):
+
+- **22.04:** the package does not install.
+- **24.04:** the agent starts but delivers nothing, because its default connection needs a newer libcurl. The setting `"transport": "http"` has not been tried there.
+- **26.04:** the package installs; it has not been tested in full.
+
+On 24.04 and 26.04 folders below `/var/log` are refused, because Ubuntu lets the group `syslog` write there. Other folders, such as `/srv/billing/api`, can be used.
 
 ### 6. Check it
 
