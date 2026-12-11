@@ -39,7 +39,7 @@ Two tabs placed first, before Products; `/ProductLogs` with no `?tab=` (or an un
 ### The Names tab
 
 - Every log name, with its tenant, product (a link that opens the product on the Products tab) and origin, filtered by name or product.
-- The names of deleted products, one row per product, with Release (all its names at once).
+- The names of deleted products, one row per product, with Release (all its names at once). The question before a release says that the next product that takes a released name can read the old product's log lines until their retention ends. When the store's setup (`Store`) gives the retention of every class, it adds the longest one in days, rounded up; with an unknown one (an existing store may have none set), no store, or a setup that could not be read, it adds nothing. It never gives a date: `aicontext/features/server/product-logs/feature.md` (Invariants) says why.
 - The names the last store listing found that are attached to no product, each with a product picker and Attach, which is `AddLogName` with the store name and its tenant. A note says when the store is not configured or not listed yet.
 - After an Attach (or a Release), the product open on the Products tab is read again when it is the one changed, as this page's own write: a dirty sources draft stays, and its base revision follows only when the answer is exactly one revision later.
 
@@ -100,7 +100,7 @@ Two tabs placed first, before Products; `/ProductLogs` with no `?tab=` (or an un
 | Page reads (GET): `Products`, `Product?productId`, `Hosts?productId`, `ProductTypes`, `ProductType?name`, `FolderTenant?folderId`, `Names?orphaned`, `StoreNames` | `ProductLogsController` | Cookie and administrator; the DTOs of `/api/v1`. `Products` answers `ProductLogsListItemDto[]` `{productId, productName, folderId, folderName, productType, logsInUse, unreadable}` |
 | Page writes (POST, antiforgery): `SetProductType`, `AddLogName`, `RemoveLogName` (`{name, tenant}` in the body), `SetProductSources`, `SetFolderTenant`, `ReleaseOrphanedNames` | `ProductLogsController` | The request DTOs of `/api/v1` with the ids in the query |
 | `GET /ProductLogs?tab=types&type=&section=` | `ProductLogsController.Index`, `ProductLogsPageViewModel.TypeName`, `Section` | Step 8.4: `type` opens a type (only one of the types, compared exactly); `section` is one of `rules`, `sources`, `masking`, `sensors` (anything else opens `rules`) |
-| Page reads of the types tab (GET): `Store`, `MaskingRules`, `ProductTypeSensors?name`, `HostRules?productId` | `ProductLogsController` | The service's reads |
+| Page reads of the types tab (GET): `Store` (the Names tab reads it too), `MaskingRules`, `ProductTypeSensors?name`, `HostRules?productId` | `ProductLogsController` | The service's reads |
 | `GET /ProductLogs?tab=hosts&product=&platform=&state=`; page read (GET) `AllHosts?productId&platform&state&offset&limit` | `ProductLogsController`, `ProductLogsPageViewModel.HostPlatform`, `HostState` | Step 8.6: the filters of the Hosts tab (a value the list does not know is dropped); the read is the service's, with the REST 400 keys |
 | Page writes of the types tab (POST, antiforgery): `CreateProductType`, `UpdateProductType?name`, `DeleteProductType?name`, `SetProductTypeSources?name`, `SetProductTypeRules?name`, `SetMaskingRules`, `SetProductTypeSensors?name` | `ProductLogsController` | The request DTOs of `/api/v1`; the same 422 keys and 409 as REST. `CreateProductType` answers 200 with the type (REST: 201), `DeleteProductType` 200 with it (REST: 204) |
 

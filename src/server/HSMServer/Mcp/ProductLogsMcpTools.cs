@@ -125,7 +125,7 @@ namespace HSMServer.Mcp
             new() { Names = McpToolErrors.Unwrap(_service.GetLogNames(orphaned, User)) };
 
         [McpServerTool(Name = "release_orphaned_log_names", ReadOnly = false, Idempotent = false, OpenWorld = false, UseStructuredContent = true)]
-        [Description("Releases the log names a deleted product left, so another product may take them." + Admin)]
+        [Description("Releases the log names a deleted product left, so another product may take them. The next product that takes a name can read the old product's log lines until their retention ends (retentionDays of the classes in get_log_store, null when unknown)." + Admin)]
         public ReleasedLogNamesDto ReleaseOrphanedLogNames([Description("Id of the deleted product (from list_log_names with orphaned).")] Guid productId) =>
             McpToolWriteErrors.Unwrap(_service.ReleaseOrphanedNames(productId, User));
 

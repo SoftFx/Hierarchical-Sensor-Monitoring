@@ -433,6 +433,11 @@ namespace HSMServer.Core.Tests.Mcp
             Assert.Contains("Must match the bot Telegram reports for the effective token", updateBot);
             Assert.Contains("write-only: never returned, never logged", updateBot);
 
+            // Releasing a log name (#2034): who takes the name next reads what the old product stored, and an agent must
+            // know it before its first call: HSM cannot delete those lines.
+            Assert.Contains("The next product that takes a name can read the old product's log lines until their retention ends",
+                tools["release_orphaned_log_names"].Description);
+
             // The chat setup (#1831): the guide's own description says what it answers and that it
             // is the web modals' text, and its parameter names every channel.
             Assert.Contains("The web UI's help modals' own text", tools["get_chat_setup_guide"].Description);

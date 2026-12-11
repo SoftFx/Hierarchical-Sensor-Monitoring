@@ -3,7 +3,7 @@
 // write login, so they are shown as text and sent back only as a JSON value.
 
 import * as api from './api';
-import { NameListItem, ProductLogs, ReleasedNames, StoreNames } from './api';
+import { LogStore, NameListItem, ProductLogs, ReleasedNames, StoreNames } from './api';
 import { button, byId, cell, clear, el, link, noteRow, setText, time } from './dom';
 import { reportFailure, showBanner, showSummary } from './errors';
 import { ProductsTab } from './products';
@@ -17,14 +17,15 @@ export function initNames(products: ProductsTab, openProduct: (productId: string
     const filter = byId<HTMLInputElement>('plNamesFilter');
     let names: NameListItem[] = [];
     let store: StoreNames | null = null;
+    let setup: LogStore | null = null;
 
     // Loads overlap (the tab opened, an attach, a release): only the latest one is rendered.
     let loading = 0;
 
-
     async function load(): Promise<void> {
         const token = ++loading;
-        const [all, store_] = await Promise.all([api.get<NameListItem[]>('Names'), api.get<StoreNames>('StoreNames')]);
+        const [all, store_, setup_] = await Promise.all(
+            [api.get<NameListItem[]>('Names'), api.get<StoreNames>('StoreNames'), api.get<LogStore>('Store')]);
         const problems: string[] = [];
 
         if (token !== loading)
@@ -39,6 +40,9 @@ export function initNames(products: ProductsTab, openProduct: (productId: string
             store = store_.data;
         else
             problems.push(store_.message);
+
+        // Only the release question reads it, and it says less without it: no banner of its own.
+        setup = api.failed(setup_) ? null : setup_.data;
 
         showBanner(banner, problems.length > 0 ? problems.join(' ') : null);
         render();
@@ -105,8 +109,22 @@ export function initNames(products: ProductsTab, openProduct: (productId: string
             body.appendChild(noteRow('No deleted product holds a name.', 4));
     }
 
+    // What follows a release. The longest retention is named only when every class's is known. No date: a host may still
+    // send lines under the name after the product is deleted, and the retention can be changed, so HSM knows no last day.
+    function afterRelease(): string {
+        const follows = "The next product that takes a released name can read the old product's log lines until their retention ends.";
+        const days = (setup?.classes ?? []).map(c => c.retentionDays);
+
+        if (days.length === 0 || days.some(d => typeof d !== 'number'))
+            return follows;
+
+        const longest = Math.ceil(Math.max(...days as number[]));
+
+        return `${follows} The log store is set to keep lines for up to ${longest} ${longest === 1 ? 'day' : 'days'}.`;
+    }
+
     async function release(productId: string, items: NameListItem[], summary: HTMLElement, scope: HTMLElement): Promise<void> {
-        if (!window.confirm(`Release ${items.length} name(s) of the deleted product '${items[0].productName ?? productId}'?`))
+        if (!window.confirm(`Release ${items.length} name(s) of the deleted product '${items[0].productName ?? productId}'?\n\n${afterRelease()}`))
             return;
 
         const result = await api.post<ReleasedNames>('ReleaseOrphanedNames', { productId });

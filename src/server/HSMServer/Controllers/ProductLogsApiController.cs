@@ -217,7 +217,8 @@ namespace HSMServer.Controllers
         public IActionResult GetLogNames([FromQuery] bool orphaned = false) => _service.GetLogNames(orphaned, User).ToActionResult();
 
         /// <summary>
-        /// Releases the log names a deleted product left: another product may take them afterwards. Administrators only.
+        /// Releases the log names a deleted product left: another product may take them afterwards. The next product that
+        /// takes a name can read the old product's log lines until their retention ends. Administrators only.
         /// </summary>
         [HttpDelete("logs/names/orphaned/{productId:guid}")]
         [ProducesResponseType(typeof(ReleasedLogNamesDto), StatusCodes.Status200OK)]

@@ -11,6 +11,7 @@ test.describe.configure({ mode: 'serial' });
 test.describe('Product logs page: names and sources', () => {
   const productName = uniqueName('PlProduct');
   const otherName = uniqueName('PlOther');
+  const deletedName = uniqueName('PlDeleted');
   const markupName = `<img src=x onerror=alert(1)>${Date.now().toString(36)}`;
   let productId = '';
 
@@ -36,6 +37,7 @@ test.describe('Product logs page: names and sources', () => {
       await login(page, testConfig.admin_user, testConfig.admin_user_password, testConfig.apiUrl);
       await cleanup.product(page, productName);
       await cleanup.product(page, otherName);
+      await cleanup.product(page, deletedName);
     } finally {
       await page.close();
     }
@@ -211,5 +213,76 @@ test.describe('Product logs page: names and sources', () => {
 
     expect(new URL(request.url()).searchParams.get('productId')).toBe(otherId);
     expect(request.postDataJSON().sources).toEqual([]);
+  });
+
+  test('Releasing the names of a deleted product says what the next product of the name can read', async ({ adminPage: page }) => {
+    const extraName = `${deletedName}-old`;
+
+    await page.getByRole('link', { name: 'Products' }).click();
+    await page.getByRole('link', { name: 'Add product' }).click();
+    await page.getByRole('textbox', { name: 'New product name' }).fill(deletedName);
+    await page.getByRole('button', { name: 'Add' }).click();
+    await expect(page.getByRole('link', { name: deletedName, exact: true })).toBeVisible();
+    const deletedId = await productIdOf(page, deletedName);
+
+    // A name of its own puts the product's logs in use, so its names stay reserved after it is deleted.
+    await page.goto(`/ProductLogs?tab=products&product=${encodeURIComponent(deletedId)}`);
+    await expect(page.locator('#plProductName')).toHaveText(deletedName);
+    await page.locator('#plNewName').fill(extraName);
+    await page.locator('#plAddName').click();
+    await expect(page.locator('#plNames tr').filter({ hasText: extraName })).toHaveCount(1);
+
+    await cleanup.product(page, deletedName);
+
+    const question = `Release 2 name(s) of the deleted product '${deletedName}'?\n\n` +
+      "The next product that takes a released name can read the old product's log lines until their retention ends.";
+    const row = page.locator('#plOrphanedNames tr').filter({ hasText: extraName });
+
+    const dialogs: string[] = [];
+    let accept = false;
+    page.on('dialog', async dialog => {
+      dialogs.push(dialog.message());
+      if (accept) await dialog.accept(); else await dialog.dismiss();
+    });
+
+    let releases = 0;
+    page.on('request', request => {
+      if (new URL(request.url()).pathname === '/ProductLogs/ReleaseOrphanedNames') releases++;
+    });
+
+    // The store's setup is played back: no store runs beside the server. The longest retention is named only when every
+    // class's is known (an existing store's may not be), and never as a date.
+    const classOf = (name: string, retentionDays: number | null) => ({ name, retentionDays, maxDisk: null, nameField: 'product', tenants: [] });
+    const cases = [
+      { mode: 'bundled', classes: [classOf('short', 60), classOf('long', 365)], says: ' The log store is set to keep lines for up to 365 days.' },
+      { mode: 'existing', classes: [classOf('main', 0.5)], says: ' The log store is set to keep lines for up to 1 day.' },
+      { mode: 'existing', classes: [classOf('main', 60), classOf('audit', null)], says: '' },
+      { mode: 'existing', classes: [classOf('main', null)], says: '' },
+      { mode: 'off', classes: [], says: '' },
+      { mode: null, classes: [], says: '' }, // the setup could not be read
+    ];
+
+    for (const { mode, classes, says } of cases) {
+      await page.unroute('**/ProductLogs/Store');
+      await page.route('**/ProductLogs/Store', route => mode === null
+        ? route.fulfill({ status: 503, contentType: 'application/json', body: '{}' })
+        : route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ mode, readPath: 'none', defaultClass: classes[0]?.name ?? null, classes }) }));
+
+      await page.goto('/ProductLogs?tab=names');
+      await expect(row).toHaveCount(1);
+      await row.getByRole('button', { name: 'Release' }).click();
+
+      expect(dialogs.pop()).toBe(question + says);
+      await expect(page.locator('#plNamesBanner')).toBeHidden();
+    }
+
+    // Cancelled each time: nothing was sent and the names are still reserved. Confirmed: they are released at once.
+    expect(releases).toBe(0);
+    await expect(row).toHaveCount(1);
+
+    accept = true;
+    await row.getByRole('button', { name: 'Release' }).click();
+    await expect(row).toHaveCount(0);
+    expect(releases).toBe(1);
   });
 });
