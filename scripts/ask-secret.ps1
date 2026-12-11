@@ -674,6 +674,8 @@ function Get-HttpAnswer([string] $Url, [string] $Token, [bool] $ReadBody) {
 
 function Get-ShapeProblem([string] $Value) {
     # Why the value cannot be a token of the kind, or nothing. The value is never in the answer.
+    # Of another shape, the person is told the rule itself, and the keyboard layout to check: the
+    # value is typed hidden, and with another layout its letters are not Latin, which nobody sees.
     if ([string]::IsNullOrEmpty($Value)) {
         return 'Nothing was entered.'
     }
@@ -682,10 +684,10 @@ function Get-ShapeProblem([string] $Value) {
     }
     if ($Kind -eq 'bot-token') {
         if ($Value -notmatch '^[0-9]+:[A-Za-z0-9_-]+$') {
-            return 'A bot token is two parts with a colon between, as @BotFather shows it: 123456789:AA... Copy the token alone, without a space or a line break.'
+            return 'A bot token is two parts with a colon between, as @BotFather shows it: 123456789:AA... The first part is digits, the second Latin letters, digits, _ and -. Check the keyboard layout, and copy the token alone, without a space or a line break.'
         }
     } elseif ($Value -notmatch '^[A-Za-z0-9._~+/-]+=*$') {
-        return 'It has a character no token has: a space, a quote, a line break. Copy the token alone.'
+        return 'It has a character no token has (a token has Latin letters, digits and . _ ~ + / - alone, and = at its end). Check the keyboard layout, and copy the token alone.'
     }
     return $null
 }

@@ -240,6 +240,10 @@ try {
     $botDown = '1234567890:AAAAa-bot-while-telegram-is-down'
     $botGone = '1234567890:AAAAa-bot-that-is-not-found'
     $botOther = '1234567890:AAAAanother-token-of-another-bot'
+    # Typed with a Russian keyboard layout, where the keys of abcdef give фисвуа and a digit and a
+    # colon stay the same (#2165). Nothing shows it, for the value is typed hidden.
+    $tokenInRussian = 'фисвуа' * 13
+    $botInRussian = '1234567890:' + ('Фисвуа' * 6)
     # Their check makes a file, or a link to a folder, stand at the path the helper will save to: a
     # second run that saved first, while this one waited for the value.
     $appearingToken = 'hsm_pat_v1_' + ('G' * 22) + '.' + ('h' * 43)
@@ -502,9 +506,19 @@ try {
     Confirm-That 'nothing answers: exit 4, and so it says' ($run.Code -eq 4 -and $run.Out -like "*Could not check the token: nothing answers at 127.0.0.1:$closedPort*") "exit $($run.Code): $($run.Out)"
     Confirm-NothingSaved $file
 
+    # The answer names the rule itself, and the keyboard layout: the value is typed hidden, and in
+    # another layout its letters are not Latin, which nobody sees.
+    $tokenRule = 'It has a character no token has (a token has Latin letters, digits and . _ ~ + / - alone, and = at its end). Check the keyboard layout, and copy the token alone.'
     Clear-Requests
     $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') 'has a space, and a quote"too'
-    Confirm-That 'not a token: exit 2, and nothing was sent' ($run.Code -eq 2 -and $run.Out -like '*It has a character no token has*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
+    Confirm-That 'not a token: exit 2, the rule is named, and nothing was sent' ($run.Code -eq 2 -and $run.Out.Contains($tokenRule) -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
+    Confirm-NothingSaved $file
+
+    # Through a pipe the letters come as the code page of the console has them, as question marks
+    # where it has none of them: the answer is one for every character no token has.
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') $tokenInRussian
+    Confirm-That 'typed with another keyboard layout: exit 2, the rule is named, and nothing was sent' ($run.Code -eq 2 -and $run.Out.Contains($tokenRule) -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
     Confirm-NothingSaved $file
 
     $run = Invoke-WithSecret @('-Kind', 'token', '-Server', $hsm, '-OutFile', $file, '-StdIn') ''
@@ -632,9 +646,15 @@ try {
     $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botNoName $telegram
     Confirm-That 'no username in the answer: exit 4, could not be checked' ($run.Code -eq 4 -and $run.Out -like "*Telegram answered HTTP 200 without the bot's username*") "exit $($run.Code): $($run.Out)"
 
+    $botTokenRule = 'A bot token is two parts with a colon between, as @BotFather shows it: 123456789:AA... The first part is digits, the second Latin letters, digits, _ and -. Check the keyboard layout, and copy the token alone, without a space or a line break.'
     Clear-Requests
     $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') '1234567890 has a space'
-    Confirm-That 'not a bot token: exit 2, and nothing was sent' ($run.Code -eq 2 -and $run.Out -like '*A bot token is two parts with a colon between*' -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
+    Confirm-That 'not a bot token: exit 2, the rule is named, and nothing was sent' ($run.Code -eq 2 -and $run.Out.Contains($botTokenRule) -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
+    Confirm-NothingSaved $botOtherFile
+
+    Clear-Requests
+    $run = Invoke-WithSecret @('-Kind', 'bot-token', '-OutFile', $botOtherFile, '-StdIn') $botInRussian
+    Confirm-That 'a bot token typed with another keyboard layout: exit 2, the rule is named, and nothing was sent' ($run.Code -eq 2 -and $run.Out.Contains($botTokenRule) -and (Get-Requests).Count -eq 0) "exit $($run.Code): $($run.Out); the requests are: $(Get-Requests)"
     Confirm-NothingSaved $botOtherFile
 
     # With Telegram itself, the prompt says so and names no other address. Nothing is sent: the
