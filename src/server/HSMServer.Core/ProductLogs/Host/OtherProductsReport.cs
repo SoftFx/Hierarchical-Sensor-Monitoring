@@ -71,8 +71,8 @@ namespace HSMServer.Core.ProductLogs.Host
         /// <summary>
         /// What <paramref name="text"/> says of the product; null when the agent does not ship it. <paramref name="name"/>:
         /// the product's name now, <paramref name="otherNames"/>: every other product's. <paramref name="isOurs"/>: whether
-        /// a version is one of the product's, which also finds a product the agent still calls by an earlier name (it asks
-        /// for the names every hour); <paramref name="isForeign"/>: whether it is another product's.
+        /// a version is one of the product's, which finds a product the agent still calls by an earlier name (it asks for the
+        /// names every hour) when no entry has its name now; <paramref name="isForeign"/>: whether it is another product's.
         /// </summary>
         public static AgentLogReport Find(string text, string name, IEnumerable<string> otherNames, Func<string, bool> isOurs, Func<string, bool> isForeign)
         {
@@ -81,14 +81,16 @@ namespace HSMServer.Core.ProductLogs.Host
             if (name.Length == 0 || text is null || !text.StartsWith("serves ", StringComparison.Ordinal))
                 return null;
 
-            if (AnyState().Matches(text).FirstOrDefault(m => m.Groups["version"].Success && isOurs(m.Groups["version"].Value)) is { } byVersion)
-                return Read(text, byVersion);
-
             var longer = otherNames.Select(Clean).Where(o => o.Length > name.Length && o.Contains(name, StringComparison.Ordinal)).ToList();
             var entries = Places(text, "; ", name, ": ", longer).Select(at => StateHere().Match(text, at)).Where(m => m.Success).ToList();
 
             // Another product had this name when the agent last asked.
-            if (entries.Any(m => m.Groups["version"].Success && isForeign(m.Groups["version"].Value)))
+            var isAnothers = entries.Any(m => m.Groups["version"].Success && isForeign(m.Groups["version"].Value));
+
+            if (entries.Count == 0 || isAnothers)
+                entries = AnyState().Matches(text).Where(m => m.Groups["version"].Success && isOurs(m.Groups["version"].Value) && IsEntry(text, m.Index)).ToList();
+
+            if (isAnothers && entries.Count == 0)
                 return null;
 
             if (entries.Count > 0)
@@ -109,6 +111,21 @@ namespace HSMServer.Core.ProductLogs.Host
             return isListed ? new AgentLogReport(AgentLogReportKind.Unreadable) : null;
         }
 
+
+        // Whether the state at this place is an entry's: a name the text lists before it stands between "; " and ": ".
+        private static bool IsEntry(string text, int state)
+        {
+            for (var at = text.LastIndexOf("; ", state, StringComparison.Ordinal); at >= Serves.Length; at = text.LastIndexOf("; ", at, StringComparison.Ordinal))
+            {
+                var listed = $", {text[Serves.Length..(at + 2)]}";
+                var name = text[(at + 2)..(state - 2)];
+
+                if (listed.Contains($", {name}, ", StringComparison.Ordinal) || listed.Contains($", {name}; ", StringComparison.Ordinal))
+                    return true;
+            }
+
+            return false;
+        }
 
         private static AgentLogReport Read(string text, Match state)
         {
@@ -146,12 +163,12 @@ namespace HSMServer.Core.ProductLogs.Host
             return places;
         }
 
-        // A product's name as the agents keep it (product_keys.rs, clean).
+        // A product's name as the agents keep it (product_keys.rs, clean): cut by Unicode characters, not by UTF-16 units.
         private static string Clean(string name)
         {
             var clean = string.Concat((name ?? string.Empty).Select(c => char.IsControl(c) ? ' ' : c)).Trim();
 
-            return clean.Length <= MaxNameLength ? clean : clean[..MaxNameLength] + "…";
+            return clean.EnumerateRunes().Count() <= MaxNameLength ? clean : string.Concat(clean.EnumerateRunes().Take(MaxNameLength)) + "…";
         }
     }
 }
