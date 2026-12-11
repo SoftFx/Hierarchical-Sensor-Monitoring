@@ -75,6 +75,25 @@
                             host (readRoots of the host's policy file); until then the row says "Not allowed on this host" and names the one command
                             the host's administrator runs on that host to allow it. Only .log and .csv files are read.
                         </p>
+
+                        @* #2118 part 6d: what the hosts did with the configuration, in plain words. *@
+                        <div class="card mt-3" id="plModHostsCard">
+                            <div class="card-body">
+                                <h6 class="card-title">Hosts that ship this product's logs</h6>
+                                <table id="plModHostsTable" class="table table-sm align-middle mb-0">
+                                    <thead><tr><th>Host</th><th>State</th><th>What it means</th><th>Agent last reported</th></tr></thead>
+                                    <tbody id="plModHosts"></tbody>
+                                </table>
+                                <div id="plModNoHosts" class="d-none">
+                                    <p class="mb-1">No agent ships this product's logs yet.</p>
+                                    <p class="text-muted small mb-0">
+                                        Install an HSM agent on the host with an access key of this product that may send logs. If an agent already runs
+                                        there for another product, add this product's key to it instead: <code>sudo hsm-linux-probe-logs --add-product-key</code>
+                                        on Linux, <code>hsm-agent.exe --add-product-key</code> as administrator on Windows; the command asks for the key.
+                                    </p>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>

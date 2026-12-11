@@ -19,6 +19,7 @@ import { DeclaredKind, failed, get, ModuleFolder, ModuleKindHost, ModuleKindStat
 import { reportFailure, showSummary } from './errors';
 import { button, byId, cell, clear, el, noteRow, setText, show, whileSaving } from './dom';
 import { NotInTheFirstVersion, notYet, notYetButton, notYetMark, originMark } from './placeholders';
+import { loadShippingHosts } from './shipping-hosts';
 
 export interface ModuleLogsTabs {
     loadProduct(): Promise<void>;
@@ -398,6 +399,8 @@ function initProductTab(data: PageData): () => Promise<void> {
 
         if (!id)
             return;
+
+        void loadShippingHosts(id, () => id === productId);
 
         const result = await get<ProductModuleLogs>('ProductModules', { productId: id });
 

@@ -6,6 +6,7 @@ using HSMSensorDataObjects.SensorValueRequests;
 using HSMServer.Core.Model;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
+using HSMServer.Core.TableOfChanges;
 using HSMServer.Core.Tests.ProductLogs;
 using HSMServer.Mcp;
 using HSMServer.Model.ManagementApi;
@@ -124,6 +125,53 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(503, StatusOf(service.GetLogHosts(null, null, null, null, null, _caller).ToActionResult()));
         }
 
+
+        // #2118 part 6d: an agent of another product ships this one. Its text quotes Vector's errors, which name its own
+        // product's and its other products' components, files and folders: none of that may be in this product's answers.
+        [Fact]
+        public async Task ASharedAgentsHost_IsInTheHostsAnswer_AndNothingOfItsOtherProductsIs()
+        {
+            var billing = await AddProductAsync();
+            var infra = await AddProductAsync();
+            var hidden = await AddProductAsync();
+            var type = $"type-{Guid.NewGuid():N}"[..20];
+            Assert.True(_model.CreateType(type, null, InitiatorInfo.System).Success);
+            Assert.True(_model.SetTypeModules(type, [new LogTypeModule { Name = "Api", Kinds = [new LogTypeKind { Name = "event", Mask = "*.log" }] }], [], null, InitiatorInfo.System).Success);
+            Assert.True(_model.SetProductType(billing.Id, type, InitiatorInfo.System).Success);
+            Assert.True(_model.SetModuleFolders(billing.Id, [new LogModuleFolder { Module = "Api", Folder = "/var/log/api" }], InitiatorInfo.System).Success);
+
+            using var hosts = new HostLogConfigurationService(_model, _valuesCache, HostConfigurationComposerTests.Store(), HostConfigurationComposerTests.Secrets());
+            var version = hosts.Get(billing.Id, HostPlatform.Linux, HostConfigurationVariant.Additional).Version;
+            var key = AddLogKey(infra);
+            string[] tags = [$"p{infra.Id.ToString("N")[..8]}", $"p{hidden.Id.ToString("N")[..8]}"];
+            string[] reasons =
+            [
+                $"rolled back: {tags[0]}-src-root of {tags[0]}-source-root.json: /srv/secret-app/logs",
+                $"{tags[1]}-pipeline.json refused: vector validate exited 78: Transform \"{tags[1]}-mask\"; error[E203]: /srv/secret-app/logs",
+                "source 'x': '/srv/secret-app/logs' is not under readRoots of /etc/secret-policy.json",
+                $"something nobody knows about {hidden.DisplayName} in /srv/secret-app/logs",
+                $"logins refused: {tags[1]}.short_user",
+            ];
+
+            for (var i = 0; i < reasons.Length; i++)
+                await AddReportAsync(key, infra, $"shared-{i}/secret-module/Product logs/Other products",
+                    $"serves also: {hidden.DisplayName}, {billing.DisplayName}; a key in /etc/secret-keys line 3: the key of '{hidden.DisplayName}' may not send logs: give it canSendLogs on the server; " +
+                    $"{hidden.DisplayName}: applied 00000000000000cc; {billing.DisplayName}: {version} not fully applied: {reasons[i]}");
+
+            await AddReportAsync(key, infra, "shared-9/secret-module/Product logs/Other products", $"serves also: {billing.DisplayName}; {billing.DisplayName}: applied {version}");
+
+            var answer = Assert.IsType<ProductLogHostsDto>(BodyOf(Controller(hosts: hosts).GetProductLogHosts(billing.Id)));
+
+            Assert.Equal(["shared-0", "shared-1", "shared-2", "shared-3", "shared-4", "shared-9"], answer.ShippingHosts.Select(h => h.Host));
+            Assert.Equal(["refused", "refused", "refused", "refused", "refused", "applied"], answer.ShippingHosts.Select(h => h.State));
+            Assert.All(answer.ShippingHosts, h => Assert.True(h.LastReport is not null && !h.Silent && h.Text.Length > 0));
+
+            var modules = JsonSerializer.Serialize(BodyOf(Controller(hosts: hosts).GetProductLogModules(billing.Id)));
+            Assert.All(answer.ShippingHosts, h => Assert.Contains(h.Host, modules));
+
+            string[] secrets = [infra.DisplayName, infra.Id.ToString(), hidden.DisplayName, hidden.Id.ToString(), .. tags, "secret", "00000000000000cc", "readRoots", "/etc/"];
+            Assert.All(new[] { JsonSerializer.Serialize(answer), modules }, json => Assert.All(secrets, secret => Assert.DoesNotContain(secret, json, StringComparison.OrdinalIgnoreCase)));
+        }
 
         private AccessKeyModel AddLogKey(ProductModel product)
         {

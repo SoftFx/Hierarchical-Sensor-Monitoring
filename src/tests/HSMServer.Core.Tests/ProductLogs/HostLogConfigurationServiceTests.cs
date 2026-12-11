@@ -991,6 +991,134 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === The hosts that ship a product's logs, in plain words (#2118 part 6d) ===
+
+        private const string OtherProducts = "Product logs/Other products";
+        private const string Configuration = "Product logs/Configuration";
+
+        private static readonly LogModuleFolder[] ApiFolder = [new() { Module = "Api", Folder = "/var/log/billing/api" }];
+
+        private static IReadOnlyList<(string Host, ProductLogHostState State, string Text)> Rows(HostLogConfigurationService hosts, ProductModel product) =>
+            [.. hosts.GetProductHosts(hosts.GetStates(product.Id), ApiFolder).Select(h => (h.Host, h.State, h.Text))];
+
+        [Fact]
+        public async Task TheProductsHosts_AreItsOwnAgentsAndThoseOfOtherProducts_OneRowPerHost()
+        {
+            var (logs, hosts) = CreateServices();
+            var type = CreateType(logs);
+            var billing = await AddProductAsync(logs, type);
+            var infra = await AddProductAsync(logs, type);
+            var idle = await AddProductAsync(logs, type);
+            var (own, other) = (AddKey(billing, LogKey), AddKey(infra, LogKey));
+            var current = Composed(hosts, billing).Version;
+            var additional = Composed(hosts, billing, HostPlatform.Linux, HostConfigurationVariant.Additional).Version;
+            var windows = Composed(hosts, billing, HostPlatform.Windows, HostConfigurationVariant.Additional).Version;
+            string Serves(string state) => $"serves also: {billing.DisplayName}; {billing.DisplayName}: {state}";
+
+            Assert.Empty(Rows(hosts, billing));
+
+            // Its own agents: one in effect, one with a refused folder, one that names no computer.
+            await AddValueAsync(own, billing, $"app-1/.probe/{Configuration}", $"{current} applied");
+            await AddValueAsync(own, billing, $"app-2/.probe/{Configuration}", $"{current} not fully applied: source-x.json 00000000000000aa refused: source 'src-x': '/var/log/billing/api' is not under readRoots of /etc/p.json; {current} is partly in effect");
+            await AddValueAsync(own, billing, $".probe/{Configuration}", $"{current} applied");
+            // Agents of another product.
+            await AddValueAsync(other, infra, $"shared-1/.probe/{OtherProducts}", Serves($"applied {additional}"));
+            await AddValueAsync(other, infra, $"WIN-1/HSM Agent/{OtherProducts}", Serves($"{windows} handed over to the helper"));
+            await AddValueAsync(other, infra, $"shared-2/.probe/{OtherProducts}", Serves("applied 00000000000000a1"));
+            // Both on one host: the worse state is shown, whatever the case of the name.
+            await AddValueAsync(other, infra, $"APP-1/.probe/{OtherProducts}", Serves("the server refuses the key (401); not shipped"));
+
+            Assert.Equal(
+            [
+                ("APP-1", ProductLogHostState.Refused, "The server does not know this product's key on the host. Nothing is shipped."),
+                ("app-2", ProductLogHostState.Refused, "The folder /var/log/billing/api is not allowed on this host. The host keeps what worked before."),
+                ("shared-1", ProductLogHostState.Applied, "The host runs the current configuration."),
+                ("shared-2", ProductLogHostState.Waiting, "The host still runs the previous configuration."),
+                ("WIN-1", ProductLogHostState.Waiting, "The agent has the configuration and has not reported the result yet."),
+                (null, ProductLogHostState.Applied, "The host runs the current configuration."),
+            ], Rows(hosts, billing));
+
+            var rows = hosts.GetProductHosts(hosts.GetStates(billing.Id), ApiFolder);
+            Assert.Equal([HostPlatform.Linux, HostPlatform.Windows], new[] { "shared-1", "WIN-1" }.Select(n => rows.Single(r => r.Host == n).Platform.Value));
+            Assert.Equal(["/var/log/billing/api"], rows.Single(r => r.Host == "app-2").RefusedFolders);
+
+            // A product none of them ships has no host, and the agents' own product has no row of its shared text.
+            Assert.Empty(Rows(hosts, idle));
+            Assert.Empty(Rows(hosts, infra));
+        }
+
+        [Fact]
+        public async Task ASharedHost_IsFoundAfterARename_AndGoesSilentWithItsAgent()
+        {
+            var (logs, hosts) = CreateServices();
+            var type = CreateType(logs);
+            var billing = await AddProductAsync(logs, type);
+            var infra = await AddProductAsync(logs, type);
+            var key = AddKey(infra, LogKey);
+            var additional = Composed(hosts, billing, variant: HostConfigurationVariant.Additional).Version;
+
+            await AddValueAsync(key, infra, $"shared-1/.probe/{OtherProducts}", $"serves also: Old name; Old name: applied {additional}");
+            Assert.Equal([("shared-1", ProductLogHostState.Applied, "The host runs the current configuration.")], Rows(hosts, billing));
+
+            ProductLogHost Row() => hosts.GetProductHosts(hosts.GetStates(billing.Id), ApiFolder).Single();
+            var first = Row();
+            Assert.False(first.Silent);
+
+            // The text is posted on a change only; the agent's own configuration says that it still runs.
+            await Task.Delay(20);
+            await AddValueAsync(key, infra, $"shared-1/.probe/{Configuration}", "00000000000000b1 applied");
+            Assert.True(Row().LastReport > first.LastReport);
+
+            _time.Advance(TimeSpan.FromMinutes(9));
+            Assert.False(Row().Silent);
+            _time.Advance(TimeSpan.FromMinutes(2));
+            Assert.True(Row().Silent);
+        }
+
+        [Fact]
+        public async Task AModuleRow_IsSpokenForByTheSharedAgentOfItsHost()
+        {
+            var (logs, hosts) = CreateServices();
+            var type = CreateType(logs);
+            Assert.True(logs.SetTypeModules(type, [new LogTypeModule { Name = "Api", Kinds = [new LogTypeKind { Name = "event", Mask = "*.log" }] }], [], null, Admin).Success);
+            var billing = await AddProductAsync(logs, type);
+            var infra = await AddProductAsync(logs, type);
+            var key = AddKey(infra, LogKey);
+            Assert.True(logs.SetModuleFolders(billing.Id, ApiFolder, Admin).Success);
+            var version = Composed(hosts, billing, variant: HostConfigurationVariant.Additional).Version;
+
+            ModuleFolderState State()
+            {
+                var states = hosts.GetStates(billing.Id);
+
+                return ModuleLogStates.Of(logs.GetProduct(billing.Id).Value.Model, logs.GetProductType(type).Value, states, hosts.GetProductHosts(states, ApiFolder)).Single();
+            }
+
+            Task Says(string state) => AddValueAsync(key, infra, $"shared-1/.probe/{OtherProducts}", $"serves also: {billing.DisplayName}; {billing.DisplayName}: {state}");
+
+            Assert.Equal(ModuleLogState.Waiting, State().State);
+
+            await Says($"{version} handed over to the helper");
+            Assert.Equal(ModuleLogState.Waiting, State().State);
+
+            await Says($"applied {version}");
+            Assert.Equal((ModuleLogState.Read, "shared-1", "ok"), State() is var read ? (read.State, read.Kinds[0].Hosts.Single().Host, read.Kinds[0].Hosts[0].State) : default);
+
+            await Says($"{version} not fully applied: rolled back: p0000000a-src-secret failed");
+            Assert.Equal((ModuleLogState.Problem, "shared-1: event: Vector did not run with the configuration. The host keeps what worked before."), (State().State, State().Detail));
+
+            await Says($"{version} not fully applied: p0000000a-source-x.json 00000000000000aa refused: source 'p0000000a-src-x': '/var/log/billing/api' is not under readRoots of /etc/p.json");
+            Assert.Equal(ModuleLogState.NotAllowed, State().State);
+            Assert.StartsWith("shared-1: event: The folder /var/log/billing/api is not allowed on this host. To allow the folder, run this", State().Detail);
+            Assert.EndsWith(ModuleLogStates.AllowFolderCommand(HostPlatform.Linux, "/var/log/billing/api"), State().Detail);
+
+            // A refusal of another row's folder is not this row's problem.
+            var rows = hosts.GetProductHosts(hosts.GetStates(billing.Id), ApiFolder).Select(h => h with { RefusedFolders = ["/var/log/billing/worker"] }).ToList();
+            var other = ModuleLogStates.Of(logs.GetProduct(billing.Id).Value.Model, logs.GetProductType(type).Value, hosts.GetStates(billing.Id), rows).Single();
+            Assert.Equal((ModuleLogState.Waiting, "shared-1: event: another folder of this product is not allowed there; this one is not confirmed yet."), (other.State, other.Detail));
+        }
+
+
         private (ProductLogsService Logs, HostLogConfigurationService Hosts) CreateServices(LogStoreOptions store = null, ILogStoreSecrets secrets = null,
             byte[] versionKey = null)
         {

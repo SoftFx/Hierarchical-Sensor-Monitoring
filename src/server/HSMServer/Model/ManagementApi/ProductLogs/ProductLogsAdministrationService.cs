@@ -140,7 +140,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             {
                 // No value: the product has no type, or its type's row cannot be read.
                 var type = _model.GetProductType(view.Model.ProductType).Value;
-                var states = ModuleLogStates.Of(view.Model, type, _hosts?.GetStates(productId));
+                var hosts = _hosts?.GetStates(productId);
+                var states = ModuleLogStates.Of(view.Model, type, hosts, hosts is null ? null : _hosts.GetProductHosts(hosts, view.Model.ModuleFolders));
 
                 return new ProductModuleLogsDto
                 {
@@ -201,7 +202,15 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 if (_hosts is null)
                     return ManagementReadResult<ProductLogHostsDto>.Fail(ManagementReadOutcome.Unavailable, message: "The host configuration is not served by this server.");
 
-                return ToRead(_model.GetProduct(productId), _ => ProductLogsDtoMapper.ToDto(_hosts.GetStates(productId)));
+                return ToRead(_model.GetProduct(productId), view =>
+                {
+                    var states = _hosts.GetStates(productId);
+
+                    return ProductLogsDtoMapper.ToDto(states) with
+                    {
+                        ShippingHosts = [.. _hosts.GetProductHosts(states, view.Model.ModuleFolders).Select(ProductLogsDtoMapper.ToDto)],
+                    };
+                });
             });
 
 

@@ -421,6 +421,15 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             };
         }
 
+        public static ProductLogShippingHostDto ToDto(ProductLogHost host) => new()
+        {
+            Host = host.Host,
+            State = host.State.ToString().ToLowerInvariant(),
+            Text = host.Text,
+            LastReport = host.LastReport == DateTime.MinValue ? null : host.LastReport,
+            Silent = host.Silent,
+        };
+
         internal const string TenantMessage = "A tenant is written AccountID:ProjectID, two whole numbers, for example 0:1.";
 
 

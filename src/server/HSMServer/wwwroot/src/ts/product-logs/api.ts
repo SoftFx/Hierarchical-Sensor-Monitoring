@@ -317,6 +317,18 @@ export interface ProductHosts {
     productId: string;
     platforms: HostPlatform[];
     hosts: HostState[];
+    shippingHosts: ShippingHost[];
+}
+
+// A host that ships the product's logs, in plain words (ProductLogShippingHostDto, #2118 part 6d).
+export interface ShippingHost {
+    // null: the agent reports no computer name.
+    host: string | null;
+    // applied, waiting or refused.
+    state: string;
+    text: string;
+    lastReport: string | null;
+    silent: boolean;
 }
 
 export interface NameListItem {
