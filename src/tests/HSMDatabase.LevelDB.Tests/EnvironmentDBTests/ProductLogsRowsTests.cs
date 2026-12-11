@@ -187,8 +187,8 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
             _worker.PutLogProductType(new LogProductTypeEntity { Name = "gateway" });
             _worker.PutLogSettings(new LogSettingsEntity { Revision = 1 });
             _worker.PutFolderLogTenant(new FolderLogTenantEntity { FolderId = Guid.NewGuid(), Tenant = "0:1" });
-            _worker.PutLogTypeSensors(new LogTypeSensorsEntity { TypeName = "gateway", Revision = 1 });
             _adapter.Put("LogTypeQueries_gateway"u8.ToArray(), """{"TypeName":"gateway","Queries":[],"Revision":1}"""u8.ToArray());
+            _adapter.Put("LogTypeSensors_gateway"u8.ToArray(), """{"TypeName":"gateway","Definitions":[],"Revision":1}"""u8.ToArray());
             _worker.PutLogSensorState(new LogSensorStateEntity());
 
             Assert.Equal(before, _worker.GetSensorTypes().Count);
@@ -196,53 +196,6 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
 
 
         // === The sensors from logs (#2041) ===
-
-        [Fact]
-        public void TheLogBasedSensorsOfAType_ReadBackAsWritten_AndAreRemoved()
-        {
-            _worker.PutLogTypeSensors(new LogTypeSensorsEntity
-            {
-                TypeName = "gateway",
-                Revision = 4,
-                Definitions =
-                [
-                    new LogSensorDefinitionEntity
-                    {
-                        Id = "sensor-1", Name = "Errors", Description = "d", Filter = "level:=error", Stat = 0, Group = 0,
-                        PeriodMinutes = 5, WindowMinutes = 15, Unit = 1100, AlertOperation = 0, AlertTarget = 10,
-                    },
-                    new LogSensorDefinitionEntity { Id = "sensor-2", Name = "Bytes", Stat = 1, Field = "bytes", Group = 1, PeriodMinutes = 1, WindowMinutes = 1 },
-                ],
-            });
-
-            var row = Assert.Single(_worker.ReadAllLogTypeSensors().Rows);
-
-            Assert.Equal("gateway", row.TypeName);
-            Assert.Equal(4, row.Revision);
-            Assert.Equal(["sensor-1", "sensor-2"], row.Definitions.Select(d => d.Id));
-            Assert.Equal("level:=error", row.Definitions[0].Filter);
-            Assert.Equal((byte)0, row.Definitions[0].AlertOperation);
-            Assert.Equal(10, row.Definitions[0].AlertTarget);
-            Assert.Equal(1100, row.Definitions[0].Unit);
-            Assert.Null(row.Definitions[1].AlertOperation);
-            Assert.Equal("bytes", row.Definitions[1].Field);
-
-            _worker.RemoveLogTypeSensors("gateway");
-
-            Assert.Empty(_worker.ReadAllLogTypeSensors().Rows);
-        }
-
-        [Fact]
-        public void ALogBasedSensorsRow_OfAnotherType_IsReportedByItsKey()
-        {
-            _adapter.Put(Encoding.UTF8.GetBytes("LogTypeSensors_gateway"), JsonSerializer.SerializeToUtf8Bytes(new LogTypeSensorsEntity { TypeName = "other" }));
-            _adapter.Put(Encoding.UTF8.GetBytes("LogTypeSensors_broken"), [0x7B, 0xFF]);
-
-            var rows = _worker.ReadAllLogTypeSensors();
-
-            Assert.Empty(rows.Rows);
-            Assert.Equal(["LogTypeSensors_broken", "LogTypeSensors_gateway"], rows.UnreadableKeys.Order());
-        }
 
         [Fact]
         public void TheLogSensorState_ReadsBackAsWritten()
@@ -259,10 +212,9 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
                     new LogSensorStreamEntity
                     {
                         ProductId = productId, Module = "web", Kind = "-", Class = "short", Tenant = "0:0",
-                        SeenTicks = 5, LastLineTicks = 4, Posting = ["credentials", "gateway/sensor-1"],
+                        SeenTicks = 5, LastLineTicks = 4,
                     },
                 ],
-                Products = [new LogSensorPostingEntity { ProductId = productId, Key = "gateway/sensor-2" }],
             });
 
             var state = _worker.ReadLogSensorState();
@@ -270,8 +222,7 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
             Assert.Equal(638_000_000_000_000_000, Assert.Single(state.Cursors).EndTicks);
             var stream = Assert.Single(state.Streams);
             Assert.Equal(productId, stream.ProductId);
-            Assert.Equal(["credentials", "gateway/sensor-1"], stream.Posting);
-            Assert.Equal("gateway/sensor-2", Assert.Single(state.Products).Key);
+            Assert.Equal((5L, 4L), (stream.SeenTicks, stream.LastLineTicks));
         }
     }
 }

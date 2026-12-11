@@ -19,11 +19,11 @@ using Xunit;
 namespace HSMServer.Core.Tests.ProductLogs
 {
     /// <summary>
-    /// The deletion of stored lines by filter (#2043) left the server (#2034). It kept no row of its own; what it left in the
-    /// database are the journal records of the deletions it ran and stopped. A server opens a journal that holds them, reads
-    /// them, writes its own records beside them, and leaves every one of them byte for byte as it was.
+    /// The deletion of stored lines by filter (#2043) and the log-based sensors of a product type (#2041) left the server
+    /// (#2034), the journal records of what was done with them did not. A server opens a journal that holds them, reads them,
+    /// writes its own records beside them, and leaves every one of them byte for byte as it was.
     /// </summary>
-    public sealed class StoredLogDeletionRecordsTests : IDisposable
+    public sealed class StoredJournalRecordsTests : IDisposable
     {
         private static readonly InitiatorInfo Admin = InitiatorInfo.AsUser("admin");
 
@@ -32,14 +32,17 @@ namespace HSMServer.Core.Tests.ProductLogs
         // A deletion of a name no product has, and every stop, is on the settings of all products.
         private static readonly Guid Global = ProductLogsService.GlobalSettingsEntityId;
 
-        private readonly string _folder = Path.Combine(Path.GetTempPath(), $"hsm-log-deletions-{Guid.NewGuid():N}");
+        // Saving the sensors of a type was journaled under the type: this is the id of "gateway".
+        private static readonly Guid GatewayType = new("c0c449fa-bbbd-6536-9bec-0719f1288577");
+
+        private readonly string _folder = Path.Combine(Path.GetTempPath(), $"hsm-journal-records-{Guid.NewGuid():N}");
         private readonly IDatabaseSettings _settings;
 
         // As the server that had the feature wrote them: the parameterless serializer, successive ticks for one deletion.
         private readonly Dictionary<JournalKey, string> _rows;
 
 
-        public StoredLogDeletionRecordsTests()
+        public StoredJournalRecordsTests()
         {
             _settings = new DatabaseSettings { DatabaseFolder = _folder, LargeFilesFolder = Path.Combine(_folder, "LargeFiles") };
 
@@ -53,6 +56,8 @@ namespace HSMServer.Core.Tests.ProductLogs
                     """{"Enviroment":"Product logs","Initiator":"User (admin)","PropertyName":"Log deletion","OldValue":"","NewValue":"class long tenant 0:0: not started (Unreachable), 7 line(s) counted at the preview; filter {product in (\u0022gateway\u0022)} AND _time:[2026-12-01T00:00:00Z,2026-12-02T00:00:00Z)","Path":"gateway","Kind":"productLogs","ProductId":"1c3f6f0e-7a55-4c53-9d0f-0f6f6a2b2043","ChangeSetId":null}""",
                 [new JournalKey(Global, ticks)] =
                     """{"Enviroment":"Product logs","Initiator":"User (admin)","PropertyName":"Log deletion stopped","OldValue":"","NewValue":"class short tenant 0:0: task 1796519614856303368; filter {product in (\u0022gateway\u0022)}","Path":"product logs","Kind":"productLogs","ProductId":null,"ChangeSetId":null}""",
+                [new JournalKey(GatewayType, ticks)] =
+                    """{"Enviroment":"Product logs","Initiator":"User (admin)","PropertyName":"Log-based sensors","OldValue":"[]","NewValue":"[{\u0022Id\u0022:\u0022sensor-1\u0022,\u0022Name\u0022:\u0022Errors\u0022,\u0022Description\u0022:\u0022Errors of a module\u0022,\u0022Filter\u0022:\u0022level:error\u0022,\u0022Stat\u0022:0,\u0022Field\u0022:null,\u0022Group\u0022:0,\u0022PeriodMinutes\u0022:5,\u0022WindowMinutes\u0022:5,\u0022Unit\u0022:null,\u0022Alert\u0022:{\u0022Operation\u0022:0,\u0022Target\u0022:10,\u0022Symbol\u0022:\u0022\\u003E\u0022},\u0022IsInteger\u0022:true},{\u0022Id\u0022:\u0022sensor-2\u0022,\u0022Name\u0022:\u0022Fills\u0022,\u0022Description\u0022:null,\u0022Filter\u0022:\u0022level:error\u0022,\u0022Stat\u0022:0,\u0022Field\u0022:null,\u0022Group\u0022:1,\u0022PeriodMinutes\u0022:5,\u0022WindowMinutes\u0022:5,\u0022Unit\u0022:null,\u0022Alert\u0022:null,\u0022IsInteger\u0022:true},{\u0022Id\u0022:\u0022sensor-3\u0022,\u0022Name\u0022:\u0022Latency\u0022,\u0022Description\u0022:null,\u0022Filter\u0022:\u0022level:error\u0022,\u0022Stat\u0022:3,\u0022Field\u0022:\u0022latency\u0022,\u0022Group\u0022:0,\u0022PeriodMinutes\u0022:10,\u0022WindowMinutes\u0022:60,\u0022Unit\u0022:1010,\u0022Alert\u0022:null,\u0022IsInteger\u0022:false}]","Path":"product type gateway","Kind":"productLogs","ProductId":null,"ChangeSetId":null}""",
             };
         }
 
@@ -60,7 +65,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
 
         [Fact]
-        public void TheServer_ListsAndOpensTheRecordsOfTheDeletions_AndLeavesThemAsTheyAre()
+        public void TheServer_ListsAndOpensTheRecordsOfTheRemovedFeatures_AndLeavesThemAsTheyAre()
         {
             // The journal of the week the rows are in, as a server creates it.
             WithServer((_, journal) => journal.AddRecord(new JournalRecordModel(Guid.NewGuid(), Admin, _rows.Keys.First().Time)));
@@ -84,6 +89,13 @@ namespace HSMServer.Core.Tests.ProductLogs
                     Assert.Equal(("Log deletion", "gateway", JournalKinds.ProductLogs, Admin.ToString()), (opened.PropertyName, opened.Path, opened.Kind, opened.Initiator));
                     Assert.Equal("class short tenant 0:0: task 1796519614856303368, 42 line(s) counted at the preview; " +
                                  "filter {product in (\"gateway\")} AND _time:[2026-12-01T00:00:00Z,2026-12-02T00:00:00Z)", opened.NewValue);
+
+                    Assert.Single(listed, r => r.PropertyName == "Log-based sensors" && r.Key.Id == GatewayType);
+
+                    var sensors = journal.GetRecord(_rows.Keys.Single(k => k.Id == GatewayType));
+
+                    Assert.Equal(("product type gateway", JournalKinds.ProductLogs, "[]"), (sensors.Path, sensors.Kind, sensors.OldValue));
+                    Assert.StartsWith("[{\"Id\":\"sensor-1\",\"Name\":\"Errors\"", sensors.NewValue);
 
                     // A write of today, journaled beside them.
                     Assert.True(model.CreateType($"type-{start}", null, Admin).Success);

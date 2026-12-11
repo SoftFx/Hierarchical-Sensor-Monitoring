@@ -227,34 +227,6 @@ export interface MaskingRules {
     unreadableRows?: string[];
 }
 
-export interface SensorAlert {
-    operation: string;
-    target: number;
-}
-
-export interface SensorDefinition {
-    id?: string | null;
-    name?: string | null;
-    description?: string | null;
-    filter?: string | null;
-    stat?: string | null;
-    field?: string | null;
-    group?: string | null;
-    periodMinutes?: number | null;
-    windowMinutes?: number | null;
-    unit?: string | null;
-    alert?: SensorAlert | null;
-
-    [member: string]: unknown;
-}
-
-export interface TypeSensors {
-    productType: string;
-    sensors: SensorDefinition[];
-    revision: number;
-    unchecked?: string[];
-}
-
 export interface StoreClass {
     name: string;
     retentionDays: number | null;

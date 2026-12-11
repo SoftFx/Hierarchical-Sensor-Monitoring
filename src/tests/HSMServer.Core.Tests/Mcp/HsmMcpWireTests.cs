@@ -138,9 +138,7 @@ namespace HSMServer.Core.Tests.Mcp
             "set_product_log_modules",
 
             // Sensors from logs (#2041).
-            "get_log_product_type_sensors",
             "get_product_log_sensors",
-            "set_log_product_type_sensors",
 
             // The admin page's seams (#2043).
             "get_log_store",
@@ -792,7 +790,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(80, tools.Count);
+                Assert.Equal(78, tools.Count);
 
                 foreach (var tool in tools)
                 {
@@ -1196,8 +1194,6 @@ namespace HSMServer.Core.Tests.Mcp
                 HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.LogProductTypeEntity>([], []));
             database.Setup(d => d.GetAllFolderLogTenants()).Returns(new HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.ProductLogsRows<
                 HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.FolderLogTenantEntity>([], []));
-            database.Setup(d => d.GetAllLogTypeSensors()).Returns(new HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.ProductLogsRows<
-                HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.LogTypeSensorsEntity>([], []));
 
             return database.Object;
         }

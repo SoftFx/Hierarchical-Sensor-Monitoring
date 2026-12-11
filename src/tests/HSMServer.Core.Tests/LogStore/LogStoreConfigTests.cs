@@ -677,24 +677,39 @@ namespace HSMServer.Core.Tests.LogStore
 
             Assert.Empty(config.Resolve(Domain, BundledMode));
             Assert.Equal(HSMServer.Core.LogSensors.LogSensorOptions.Default, config.SensorOptions);
-            Assert.Contains("\"Sensors\":{\"StreamPeriodMinutes\":5,\"CredentialsPeriodMinutes\":15,\"CredentialsWindowMinutes\":60", Resave(config));
+            Assert.Contains("\"Sensors\":{\"StreamPeriodMinutes\":5,", Resave(config));
         }
 
         [Fact]
         public void Sensors_AreRead_FromTheSection()
         {
             var config = Bind("""
-                { "LogStore": { "Mode": "Bundled", "Sensors": { "StreamPeriodMinutes": 10, "CredentialsWindowMinutes": 120, "QueryTimeoutSeconds": 20,
+                { "LogStore": { "Mode": "Bundled", "Sensors": { "StreamPeriodMinutes": 10, "QueryTimeoutSeconds": 20,
                   "MaxStreamsPerProduct": 50 } } }
                 """);
 
             Assert.Empty(config.Resolve(Domain, BundledMode));
             Assert.Empty(config.Warnings);
             Assert.Equal(TimeSpan.FromMinutes(10), config.SensorOptions.StreamPeriod);
-            Assert.Equal(TimeSpan.FromMinutes(120), config.SensorOptions.CredentialsWindow);
             Assert.Equal(TimeSpan.FromSeconds(20), config.SensorOptions.QueryTimeout);
             Assert.Equal(50, config.SensorOptions.MaxStreamsPerProduct);
-            Assert.Equal(TimeSpan.FromMinutes(15), config.SensorOptions.CredentialsPeriod);
+        }
+
+        // Earlier builds wrote the two settings of the credentials check into every file. One of them out of its range used to
+        // put all the settings of the section back to their defaults; now nothing reads them.
+        [Fact]
+        public void Sensors_WithTheSettingsOfTheRemovedCredentialsCheck_AreReadWithoutThem_AndWrittenBackWithoutThem()
+        {
+            var config = Bind("""
+                { "LogStore": { "Mode": "Bundled", "Sensors": { "StreamPeriodMinutes": 10, "CredentialsPeriodMinutes": 0, "CredentialsWindowMinutes": 60,
+                  "MaxStreamsPerProduct": 50 } } }
+                """);
+
+            Assert.Empty(config.Resolve(Domain, BundledMode));
+            Assert.Empty(config.Warnings);
+            Assert.Equal(HSMServer.Core.LogSensors.LogSensorOptions.Default with { StreamPeriod = TimeSpan.FromMinutes(10), MaxStreamsPerProduct = 50 },
+                config.SensorOptions);
+            Assert.DoesNotContain("Credentials", Resave(config));
         }
 
         [Fact]

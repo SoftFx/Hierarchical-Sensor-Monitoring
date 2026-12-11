@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using HSMServer.Core.LogSensors;
@@ -28,25 +27,6 @@ namespace HSMServer.Core.Tests.LogSensors
             IsBundled = true,
         };
 
-        // A LogsQL quoted string read back: \\ and \" unescaped (the patterns hold no other escape at the LogsQL level).
-        private static string Unquote(string text, int start, out int end)
-        {
-            Assert.Equal('"', text[start]);
-            var value = new StringBuilder();
-            var i = start + 1;
-
-            while (text[i] != '"')
-            {
-                if (text[i] == '\\')
-                    i++;
-
-                value.Append(text[i++]);
-            }
-
-            end = i + 1;
-            return value.ToString();
-        }
-
 
         [Fact]
         public void TheWindow_IsHalfOpen_InUtc()
@@ -69,52 +49,6 @@ namespace HSMServer.Core.Tests.LogSensors
             var query = LogSensorQueries.Streams("serv\"ice\\name", S, E);
 
             Assert.Contains("stats by (\"serv\\\"ice\\\\name\", module, kind)", query);
-        }
-
-        [Fact]
-        public void TheCredentialsQuery_CarriesThePatternsExactly()
-        {
-            var patterns = CredentialPatterns.Default;
-            var query = LogSensorQueries.Credentials("service.name", patterns, S, E);
-
-            Assert.StartsWith("_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) (_msg:~\"", query);
-            Assert.EndsWith(" | stats by (\"service.name\", module, kind) count() lines | limit 10001", query);
-
-            var at = "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) (_msg:~".Length;
-            Assert.Equal(patterns.Json, Unquote(query, at, out var end));
-
-            Assert.StartsWith(" OR (_msg:~", query[end..]);
-            Assert.Equal(patterns.FixContext, Unquote(query, end + " OR (_msg:~".Length, out end));
-            Assert.Equal(patterns.Fix, Unquote(query, end + " _msg:~".Length, out end));
-
-            Assert.Contains(" | extract_regexp ", query);
-            Assert.Contains(" | filter (hsm_fix:~\".\" _msg:~", query);
-            Assert.Contains("(hsm_cred:~\".\" NOT hsm_cred:~", query);
-
-            var placeholder = query.IndexOf("NOT hsm_cred:~", StringComparison.Ordinal) + "NOT hsm_cred:~".Length;
-            Assert.Equal(patterns.Placeholder, Unquote(query, placeholder, out _));
-        }
-
-        [Theory]
-        [InlineData(LogSensorStat.Count, null, LogSensorGroup.Stream, "level:=error",
-            "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) (level:=error) | stats by (\"product\", module, kind) count() v | limit 10001")]
-        [InlineData(LogSensorStat.Sum, "bytes", LogSensorGroup.Product, null,
-            "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) \"bytes\":* | stats by (\"product\") sum(\"bytes\") v | limit 10001")]
-        [InlineData(LogSensorStat.Avg, "req.ms", LogSensorGroup.Stream, "a OR b",
-            "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) (a OR b) \"req.ms\":* | stats by (\"product\", module, kind) avg(\"req.ms\") v | limit 10001")]
-        [InlineData(LogSensorStat.Rate, null, LogSensorGroup.Product, "",
-            "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) | stats by (\"product\") rate() v | limit 10001")]
-        [InlineData(LogSensorStat.Rate, "n", LogSensorGroup.Product, null,
-            "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) \"n\":* | stats by (\"product\") rate_sum(\"n\") v | limit 10001")]
-        [InlineData(LogSensorStat.Min, "x", LogSensorGroup.Product, null,
-            "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) \"x\":* | stats by (\"product\") min(\"x\") v | limit 10001")]
-        [InlineData(LogSensorStat.Max, "x", LogSensorGroup.Product, null,
-            "_time:[2026-12-05T14:00:00Z,2026-12-05T14:05:00Z) \"x\":* | stats by (\"product\") max(\"x\") v | limit 10001")]
-        public void ADefinitionQuery_IsTheGoldenText(LogSensorStat stat, string field, LogSensorGroup group, string filter, string expected)
-        {
-            var definition = new LogSensorDefinition { Id = "d", Name = "n", Stat = stat, Field = field, Group = group, Filter = filter, PeriodMinutes = 5, WindowMinutes = 5 };
-
-            Assert.Equal(expected, LogSensorQueries.Definition("product", definition, S, E));
         }
 
         [Fact]

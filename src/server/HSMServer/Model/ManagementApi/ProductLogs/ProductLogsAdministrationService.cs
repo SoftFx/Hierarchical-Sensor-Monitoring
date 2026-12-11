@@ -2,8 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Claims;
-using System.Threading;
-using System.Threading.Tasks;
 using HSMServer.Authentication;
 using HSMServer.Core.LogSensors;
 using HSMServer.Core.LogStore;
@@ -38,7 +36,6 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         private readonly IApiTokenAuthorizationService _authorization;
         private readonly IUserManager _users;
         private readonly HostLogConfigurationService _hosts;
-        private readonly LogSensorDryRun _dryRun;
         private readonly LogSensorScheduler _scheduler;
         private readonly LogStoreOptions _storeOptions;
         private readonly ILogQueryAddresses _queryAddresses;
@@ -46,14 +43,13 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public ProductLogsAdministrationService(ProductLogsService model, ProductLogsStoreNames storeNames, ILogStoreSettings store,
             ILogStoreNameSource storeSource, IFolderManager folders, IApiTokenAuthorizationService authorization, IUserManager users,
-            HostLogConfigurationService hosts = null, LogSensorDryRun dryRun = null, LogSensorScheduler scheduler = null,
+            HostLogConfigurationService hosts = null, LogSensorScheduler scheduler = null,
             LogStoreOptions storeOptions = null, ILogQueryAddresses queryAddresses = null)
         {
             _storeOptions = storeOptions ?? LogStoreOptions.Off;
             _queryAddresses = queryAddresses ?? new StoreQueryAddresses(_storeOptions);
             _scheduler = scheduler;
             _hosts = hosts;
-            _dryRun = dryRun;
             _model = model;
             _storeNames = storeNames;
             _store = store;
@@ -410,9 +406,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     request?.ExpectedRevision, initiator, ProductLogsDtoMapper.ToModel(request?.SwitchedOffKinds)), TypeDto));
 
 
-        // === Log-based sensors of a product type (#2041) ===
+        // === Sensors from logs (#2041) ===
 
-        /// <summary>The sensors from logs of a product: its type's definitions, its streams and the jobs that read its logs.</summary>
+        /// <summary>The sensors from logs of a product: its streams and the jobs that read its logs.</summary>
         public ManagementReadResult<ProductLogSensorsDto> GetProductSensors(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
             Read(caller, access, () =>
             {
@@ -421,81 +417,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 if (product.Outcome != ProductLogsOutcome.Ok)
                     return ToRead(product, _ => (ProductLogSensorsDto)null);
 
-                LogTypeSensorsDto typeSensors = null;
-
-                if (product.Value.Model.ProductType is { } type)
-                {
-                    var sensors = _model.GetTypeSensors(type);
-
-                    if (sensors.Outcome != ProductLogsOutcome.Ok)
-                        return ToRead(sensors, _ => (ProductLogSensorsDto)null);
-
-                    typeSensors = LogSensorsDtoMapper.ToDto(sensors.Value);
-                }
-
                 return ManagementReadResult<ProductLogSensorsDto>.Ok(new ProductLogSensorsDto
                 {
                     ProductId = productId,
                     Running = _scheduler is not null,
-                    TypeSensors = typeSensors,
                     Streams = [.. (_scheduler?.StreamsOf(productId) ?? []).Select(LogSensorsDtoMapper.ToDto)],
                     Jobs = [.. (_scheduler?.JobsOf(productId) ?? []).Select(LogSensorsDtoMapper.ToDto)],
                 });
             });
-
-        public ManagementReadResult<LogTypeSensorsDto> GetProductTypeSensors(string name, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
-            Read(caller, access, () => ToRead(_model.GetTypeSensors(name), LogSensorsDtoMapper.ToDto));
-
-        /// <summary>
-        /// Replaces the log-based sensors of a type: the shapes are checked, then the store runs each query once (a query
-        /// it refuses is a 422 under sensors[i].filter; a store that cannot be asked does not block the save), then the
-        /// model saves them under the expected revision.
-        /// </summary>
-        public async Task<PolicyWriteResult<LogTypeSensorsDto>> SetProductTypeSensorsAsync(string name, SetLogProductTypeSensorsRequestDto request,
-            ClaimsPrincipal caller, CancellationToken token, IProductLogsAccess access = null)
-        {
-            if (!AccessOf(caller, access).CanWrite)
-                return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
-
-            var errors = new ProductLogsDtoMapper.Errors();
-            var definitions = LogSensorsDtoMapper.ToModel(request?.Sensors, errors);
-
-            if (errors.Any)
-                return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
-
-            // The checks of the model first (they are cheap and the store needs a valid filter), so the store is asked
-            // only about sensors that would be saved; the model checks them again under its lock.
-            var shape = new ProductLogsValidator.Errors();
-            var normalized = LogSensorValidator.Normalize(definitions, shape);
-
-            if (shape.Any)
-                return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Invalid, shape.ToDictionary());
-
-            var current = _model.GetTypeSensors(name);
-
-            if (!current.Success)
-                return Fail<LogTypeSensorsDto, LogTypeSensors>(current);
-
-            LogSensorValidator.CheckValueKinds(current.Value.Definitions, normalized, shape);
-
-            if (shape.Any)
-                return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Invalid, shape.ToDictionary());
-
-            IReadOnlyList<string> notChecked = null;
-
-            if (_dryRun is not null && normalized.Count > 0)
-            {
-                var check = await _dryRun.CheckAsync(normalized, token);
-
-                if (check.Refused.Count > 0)
-                    return PolicyWriteResult<LogTypeSensorsDto>.Fail(PolicyWriteOutcome.Invalid, check.Refused);
-
-                notChecked = check.Unchecked.Count > 0 ? check.Unchecked : null;
-            }
-
-            return ToWrite(_model.SetTypeSensors(name, normalized, request?.ExpectedRevision, ChangeSetRecorder.InitiatorOf(caller, _users)),
-                sensors => LogSensorsDtoMapper.ToDto(sensors) with { Unchecked = notChecked });
-        }
 
 
         // === The masking rules of all types ===

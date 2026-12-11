@@ -63,7 +63,7 @@ Present for a class exactly when its write route is (`HSM_LOGS_MODE=bundled` and
 
 ### Addresses
 
-With the bundled store `ILogQueryAddresses` is `LogGateQueryAddresses` (`readPath: gate`): a bundled class answers `via: gate`, `url: https://<HSM_DOMAIN>/logs/<class>` (the class's write address), `ui: <url>/select/vmui/`, `auth: hsmToken`. The log-based sensors take the address of vmui from it (`aicontext/features/server/log-sensors/feature.md`) and `GET /api/v1/logs/store` its `readPath`.
+With the bundled store `ILogQueryAddresses` is `LogGateQueryAddresses` (`readPath: gate`): a bundled class answers `via: gate`, `url: https://<HSM_DOMAIN>/logs/<class>` (the class's write address), `ui: <url>/select/vmui/`, `auth: hsmToken`. The sensors from logs take the address of vmui from it (`aicontext/features/server/log-sensors/feature.md`) and `GET /api/v1/logs/store` its `readPath`.
 
 ### Links to vmui (`LogsUiLinks`, `Views/Home/_MetaInfo.cshtml`)
 
@@ -105,7 +105,7 @@ The links on product and sensor pages; vmui itself. Token use of the gate shows 
 ## Dependencies
 
 - Depends on: the store connection and the bundled compose services (`log-store`), the log model (`product-logs`), API tokens and their authorization, the web session.
-- Used by: people and AI agents reading product logs; the log-based sensors and `GET /api/v1/logs/store` (the addresses).
+- Used by: people and AI agents reading product logs; the sensors from logs and `GET /api/v1/logs/store` (the addresses).
 
 ## Tests
 

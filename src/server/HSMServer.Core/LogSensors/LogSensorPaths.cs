@@ -15,7 +15,6 @@ namespace HSMServer.Core.LogSensors
         public const string LinesName = "Lines";
         public const string BytesName = "Bytes";
         public const string LastLineName = "Last line";
-        public const string CredentialsName = "Credentials in logs";
         public const string RuleFailuresName = "Rule failures";
         public const string DiagnosticName = "Log sensors";
 
@@ -23,7 +22,7 @@ namespace HSMServer.Core.LogSensors
 
         public const int MaxSegmentLength = 64;
 
-        // Appended to a module whose segment is the name of a product-level sensor.
+        // Appended to a module whose segment is the name of the product's diagnostic.
         public const string ModuleSuffix = " (module)";
 
 

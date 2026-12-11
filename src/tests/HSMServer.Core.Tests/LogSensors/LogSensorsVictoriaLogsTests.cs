@@ -16,7 +16,6 @@ using HSMServer.Core.LogStore;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.Tests.ProductLogs;
 using Xunit;
-using Xunit.Abstractions;
 using static HSMServer.Core.Tests.LogSensors.LogSensorTestData;
 
 namespace HSMServer.Core.Tests.LogSensors
@@ -29,17 +28,6 @@ namespace HSMServer.Core.Tests.LogSensors
         {
             if (Environment.GetEnvironmentVariable("HSM_VICTORIALOGS_TESTS") != "1")
                 Skip = $"Set HSM_VICTORIALOGS_TESTS=1 to run the sensors from logs against a real VictoriaLogs ({Image}, through Docker)";
-        }
-    }
-
-
-    /// <summary>The cost of the credentials check over about a million lines: minutes of ingestion, so gated twice.</summary>
-    public sealed class VictoriaLogsPerformanceFactAttribute : FactAttribute
-    {
-        public VictoriaLogsPerformanceFactAttribute()
-        {
-            if (Environment.GetEnvironmentVariable("HSM_VICTORIALOGS_TESTS") != "1" || Environment.GetEnvironmentVariable("HSM_VICTORIALOGS_PERF") != "1")
-                Skip = "Set HSM_VICTORIALOGS_TESTS=1 and HSM_VICTORIALOGS_PERF=1 to time the credentials check over a million lines";
         }
     }
 
@@ -205,13 +193,12 @@ namespace HSMServer.Core.Tests.LogSensors
 
     /// <summary>
     /// The sensors from logs against a real VictoriaLogs (#2041): the windows are half-open and tenant-isolated, the scope
-    /// selects the products' lines, the credentials corpus runs in the store's own RE2, each statistic is answered, a
-    /// query the store cannot parse is refused, a long scope is accepted, a paused store times out and the next tick
-    /// catches up, and the cost of the credentials check over a million lines. Docker runs as a child process, so the
-    /// class runs alone (see <see cref="VectorAloneCollection"/>).
+    /// selects the products' lines, a query the store cannot parse is refused, a long scope is accepted, and a paused store
+    /// times out and the next tick catches up. Docker runs as a child process, so the class runs alone (see
+    /// <see cref="VectorAloneCollection"/>).
     /// </summary>
     [Collection(VectorAloneCollection.Name)]
-    public sealed class LogSensorsVictoriaLogsTests(VictoriaLogsContainer store, ITestOutputHelper output) : IClassFixture<VictoriaLogsContainer>
+    public sealed class LogSensorsVictoriaLogsTests(VictoriaLogsContainer store) : IClassFixture<VictoriaLogsContainer>
     {
         private static readonly TimeSpan Five = TimeSpan.FromMinutes(5);
 
@@ -240,7 +227,7 @@ namespace HSMServer.Core.Tests.LogSensors
             var values = new RecordingValues();
             var client = new RowsSeen(store.Client());
             var scheduler = new LogSensorScheduler(new LogStoreOptions { Mode = LogStoreMode.Existing, Targets = [store.Target()] }, client, null,
-                () => Inputs([Product(product, name)]), values, null, null, () => Base + TimeSpan.FromMinutes(7.5));
+                () => [Product(product, name)], values, null, null, () => Base + TimeSpan.FromMinutes(7.5));
 
             await scheduler.TickAsync();
             await scheduler.WhenPosted();
@@ -261,84 +248,29 @@ namespace HSMServer.Core.Tests.LogSensors
             Assert.DoesNotContain(client.Rows, r => r.GetValueOrDefault("product") == other);
         }
 
+        // The window is in the text of the query and in the bounds the store gets beside it: without the text, the bounds
+        // alone still keep out the lines before the window.
         [VictoriaLogsFact]
-        public async Task TheCredentialsCorpus_InTheStoresRe2_CountsEveryPositiveOnce_AndNoNegative()
+        public async Task TheBoundsOfTheScope_AloneKeepTheQueryToTheWindow()
         {
-            var name = Unique("corpus");
-            var lines = CredentialCorpus.Positives.Select((p, i) => VictoriaLogsContainer.Line(name, $"p{i}", "main", Base + TimeSpan.FromSeconds(i), p.Line))
-                .Concat(CredentialCorpus.Negatives.Select((n, i) => VictoriaLogsContainer.Line(name, $"n{i}", "main", Base + TimeSpan.FromSeconds(i), n.Line)))
-                .ToList();
-            await store.WriteAsync(Tenant, lines);
-
-            var rows = await QueryAsync(LogSensorQueries.Credentials("product", CredentialPatterns.Default, Base, Base + TimeSpan.FromHours(1)), name);
-            var counted = rows.ToDictionary(r => r["module"], r => long.Parse(r["lines"], CultureInfo.InvariantCulture));
-
-            var missed = CredentialCorpus.Positives.Select((p, i) => (p, i)).Where(x => counted.GetValueOrDefault($"p{x.i}") != 1).Select(x => x.p.Reason).ToList();
-            var wrong = CredentialCorpus.Negatives.Select((n, i) => (n, i)).Where(x => counted.ContainsKey($"n{x.i}")).Select(x => x.n.Reason).ToList();
-
-            Assert.True(missed.Count == 0, "Positives not counted once: " + string.Join("; ", missed));
-            Assert.True(wrong.Count == 0, "Negatives counted: " + string.Join("; ", wrong));
-        }
-
-        [VictoriaLogsFact]
-        public async Task EveryStatistic_IsAnsweredByTheStore_OverTheLinesWithTheField()
-        {
-            var name = Unique("stats");
+            var name = Unique("bounds");
             await store.WriteAsync(Tenant,
             [
-                VictoriaLogsContainer.Line(name, "api", "main", Base, "a", ("level", "error"), ("latency", 10)),
-                VictoriaLogsContainer.Line(name, "api", "main", Base + TimeSpan.FromMinutes(1), "b", ("level", "error"), ("latency", 30)),
-                VictoriaLogsContainer.Line(name, "api", "main", Base + TimeSpan.FromMinutes(2), "c", ("level", "error")),
-                VictoriaLogsContainer.Line(name, "api", "main", Base + TimeSpan.FromMinutes(3), "d", ("level", "info"), ("latency", 1000)),
+                VictoriaLogsContainer.Line(name, "app", "main", Base + TimeSpan.FromMinutes(1), "in the window"),
+                VictoriaLogsContainer.Line(name, "app", "main", Base - TimeSpan.FromMinutes(30), "before"),
+                VictoriaLogsContainer.Line(name, "app", "main", Base - TimeSpan.FromMinutes(40), "before"),
             ]);
 
-            async Task<double> Stat(LogSensorStat stat, string field)
-            {
-                var definition = Definition("S", stat, field);
-                var row = Assert.Single(await QueryAsync(LogSensorQueries.Definition("product", definition, Base, Base + Five), name));
-                return double.Parse(row[LogSensorQueries.Value], CultureInfo.InvariantCulture);
-            }
+            var query = LogSensorQueries.Streams("product", Base, Base + Five);
+            var unbounded = query.Replace(LogSensorQueries.TimeFilter(Base, Base + Five), "*");
+            Assert.NotEqual(query, unbounded);
 
-            Assert.Equal(3, await Stat(LogSensorStat.Count, null));
-            Assert.Equal(40, await Stat(LogSensorStat.Sum, "latency"));
-            Assert.Equal(10, await Stat(LogSensorStat.Min, "latency"));
-            Assert.Equal(30, await Stat(LogSensorStat.Max, "latency"));
-            Assert.Equal(20, await Stat(LogSensorStat.Avg, "latency"));
-            Assert.Equal(3 / 300d, await Stat(LogSensorStat.Rate, null), 6);
-            Assert.Equal(40 / 300d, await Stat(LogSensorStat.Rate, "latency"), 6);
+            var target = store.Target();
+            var scope = Assert.Single(LogSensorQueries.Scopes(target, [name], 8 * 1024)) with { Start = Base, End = Base + Five };
+            var answer = await store.Client().QueryAsync(target, unbounded, scope, LogSensorQueries.RowLimit + 1, TimeSpan.FromSeconds(30), default);
 
-            // No line matches: no row, so no value.
-            var none = Definition("S") with { Filter = "level:fatal" };
-            Assert.Empty(await QueryAsync(LogSensorQueries.Definition("product", none, Base, Base + Five), name));
-        }
-
-        // A filter that closes the parentheses the server puts it in (the validator refuses it; here it reaches the scheduler
-        // as if a stored row held it) cannot count lines outside the window: the store bounds the query by the window's
-        // start and end as well.
-        [VictoriaLogsFact]
-        public async Task AFilterThatEscapesItsParentheses_StillCountsOnlyTheWindow()
-        {
-            var product = Guid.NewGuid();
-            var name = Unique("escape");
-            await store.WriteAsync(Tenant,
-            [
-                VictoriaLogsContainer.Line(name, "app", "main", Base + TimeSpan.FromMinutes(1), "in the window", ("level", "error")),
-                VictoriaLogsContainer.Line(name, "app", "main", Base - TimeSpan.FromMinutes(30), "before", ("level", "info")),
-                VictoriaLogsContainer.Line(name, "app", "main", Base - TimeSpan.FromMinutes(40), "before", ("level", "info")),
-            ]);
-
-            var escape = Definition("Escape", group: LogSensorGroup.Product) with { Filter = "level:error) OR * OR (level:error" };
-            Assert.NotNull(LogSensorValidator.CheckFilter(escape.Filter));
-
-            var values = new RecordingValues();
-            var scheduler = new LogSensorScheduler(new LogStoreOptions { Mode = LogStoreMode.Existing, Targets = [store.Target()] }, store.Client(), null,
-                () => Inputs([Product(product, name, "gateway")], ("gateway", [escape])), values, null, null, () => Base + TimeSpan.FromMinutes(7.5));
-
-            await scheduler.TickAsync();
-            await scheduler.WhenPosted();
-
-            Assert.Equal(0, scheduler.TakeCounters().FailedQueries);
-            Assert.Equal(1, values.Int(product, ".logs/Escape"));
+            Assert.True(answer.IsOk, answer.Message);
+            Assert.Equal("1", Assert.Single(answer.Value.Rows)[LogSensorQueries.Lines]);
         }
 
         [VictoriaLogsFact]
@@ -346,10 +278,9 @@ namespace HSMServer.Core.Tests.LogSensors
         {
             var client = store.Client();
             var target = store.Target();
-            var bad = Definition("S") with { Filter = "level:(" };
 
-            var refused = await client.QueryAsync(target, LogSensorQueries.Definition("product", bad, Base, Base + Five), LogStoreScope.None,
-                LogSensorQueries.RowLimit + 1, TimeSpan.FromSeconds(10), default);
+            var refused = await client.QueryAsync(target, "level:( | stats count() lines", LogStoreScope.None, LogSensorQueries.RowLimit + 1,
+                TimeSpan.FromSeconds(10), default);
             Assert.Equal(LogStoreCallStatus.Refused, refused.Status);
 
             var names = Enumerable.Range(0, 400).Select(i => $"product-with-a-long-name-{i:D4}").ToList();
@@ -380,7 +311,7 @@ namespace HSMServer.Core.Tests.LogSensors
             var values = new RecordingValues();
             var options = LogSensorOptions.Default with { QueryTimeout = TimeSpan.FromSeconds(2) };
             var scheduler = new LogSensorScheduler(new LogStoreOptions { Mode = LogStoreMode.Existing, Targets = [store.Target()] }, store.Client(), null,
-                () => Inputs([Product(product, name)]), values, null, options, () => now);
+                () => [Product(product, name)], values, null, options, () => now);
             var job = LogSensorPlanner.StreamsKey("standard", Tenant);
 
             await scheduler.TickAsync();
@@ -411,68 +342,8 @@ namespace HSMServer.Core.Tests.LogSensors
             Assert.Null(Assert.Single(scheduler.Targets()).LastError);
         }
 
-        [VictoriaLogsPerformanceFact]
-        public async Task TheCredentialsCheck_OverAMillionLines_IsTimed()
-        {
-            const int total = 1_000_000;
-            var name = Unique("perf");
-            var random = new Random(2041);
-            var planted = 0;
-
-            IEnumerable<IReadOnlyDictionary<string, object>> Lines()
-            {
-                for (var i = 0; i < total; i++)
-                {
-                    var time = Base + TimeSpan.FromMilliseconds(i * 3600_000d / total);
-                    var message = (i % 1000) switch
-                    {
-                        0 => $"{{\"user\":\"u{i}\",\"password\":\"real-pass-{i}\"}}",
-                        < 50 => $"8=FIX.4.4|35=D|49=CLIENT|56=BROKER|11=ord{i}|55=EURUSD|54=1|38={random.Next(1, 100)}|10=123",
-                        < 100 => $"{{\"user\":\"u{i}\",\"password\":\"***\",\"action\":\"login\"}}",
-                        _ => $"{{\"level\":\"info\",\"path\":\"/api/orders/{i}\",\"latency\":{random.Next(1, 500)},\"user\":\"u{i % 5000}\",\"status\":200}}",
-                    };
-
-                    if (i % 1000 == 0)
-                        planted++;
-
-                    yield return VictoriaLogsContainer.Line(name, $"app{i % 10}", "main", time, message);
-                }
-            }
-
-            var ingest = Stopwatch.StartNew();
-            await store.WriteAsync(Tenant, Lines());
-            output.WriteLine($"Ingested {total} lines in {ingest.Elapsed.TotalSeconds:0.0} s");
-
-            var query = LogSensorQueries.Credentials("product", CredentialPatterns.Default, Base, Base + TimeSpan.FromHours(1));
-            var times = new List<double>();
-            long counted = 0;
-
-            for (var run = 0; run < 3; run++)
-            {
-                var watch = Stopwatch.StartNew();
-                var rows = await QueryAsync(query, name, TimeSpan.FromMinutes(2));
-                times.Add(watch.Elapsed.TotalMilliseconds);
-                counted = rows.Sum(r => long.Parse(r["lines"], CultureInfo.InvariantCulture));
-            }
-
-            output.WriteLine($"The credentials check over {total} lines (an hour): {string.Join(", ", times.Select(t => $"{t:0} ms"))}; counted {counted} of {planted} planted");
-            Assert.Equal(planted, counted);
-        }
-
 
         private static string Unique(string prefix) => $"{prefix}-{Guid.NewGuid():N}"[..20];
-
-        private async Task<IReadOnlyList<IReadOnlyDictionary<string, string>>> QueryAsync(string query, string name, TimeSpan? timeout = null)
-        {
-            var client = store.Client();
-            var target = store.Target();
-            var scope = Assert.Single(LogSensorQueries.Scopes(target, [name], 8 * 1024));
-
-            var result = await client.QueryAsync(target, query, scope, LogSensorQueries.RowLimit + 1, timeout ?? TimeSpan.FromSeconds(30), default);
-
-            Assert.True(result.IsOk, $"{result.Status}: {result.Message}");
-            return result.Value.Rows;
-        }
 
 
         // The real client, keeping every row the store answered.

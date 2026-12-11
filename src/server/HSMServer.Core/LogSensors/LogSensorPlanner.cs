@@ -6,29 +6,16 @@ using HSMServer.Core.ProductLogs;
 
 namespace HSMServer.Core.LogSensors
 {
-    public enum LogSensorJobKind : byte
-    {
-        Streams,
-        Credentials,
-        Definition,
-    }
-
-
     /// <summary>
-    /// One query the sensors from logs run on a schedule (#2041), for one class and tenant of the store: the streams of the
-    /// products in scope, their credentials check, or a log-based sensor of a product type over its products. The scope is
-    /// the log names of the products in the tenant, each name owned by one product.
+    /// The query the sensors from logs run on a schedule (#2041) for one class and tenant of the store: the streams of the
+    /// products in scope. The scope is the log names of the products in the tenant, each name owned by one product.
     /// </summary>
     public sealed record LogSensorJob(
         string Key,
-        LogSensorJobKind Kind,
         LogStoreTarget Target,
         LogTenant Tenant,
         TimeSpan Period,
-        TimeSpan Window,
-        IReadOnlyDictionary<string, LogSensorProduct> Owners,
-        string ProductType = null,
-        LogSensorDefinition Definition = null)
+        IReadOnlyDictionary<string, LogSensorProduct> Owners)
     {
         public string TargetKey => TargetKeyOf(Target.ClassName, Tenant);
 
@@ -45,34 +32,32 @@ namespace HSMServer.Core.LogSensors
 
     /// <summary>
     /// The jobs and windows of the sensors from logs (#2041), as pure functions of the log model, the store's targets, the
-    /// options and the clock. Windows are absolute, half-open and on the job's period grid (from the Unix epoch), and end at
+    /// options and the clock. Windows are absolute, half-open, one period long and on its grid (from the Unix epoch), and end at
     /// least the settle time before now; a job catches up its oldest windows first, a few per tick, back to its horizon.
     /// </summary>
     public static class LogSensorPlanner
     {
+        /// <summary>
+        /// The key of a job, under which its cursor is saved. "credentials|..." and "definition|..." are taken: earlier
+        /// builds saved the cursors of two more kinds of jobs under them (#2041).
+        /// </summary>
         public static string StreamsKey(string storageClass, LogTenant tenant) => $"streams|{storageClass}|{tenant}";
-
-        public static string CredentialsKey(string storageClass, LogTenant tenant) => $"credentials|{storageClass}|{tenant}";
-
-        public static string DefinitionKey(string storageClass, LogTenant tenant, string type, string id) => $"definition|{storageClass}|{tenant}|{type}|{id}";
 
 
         /// <summary>
-        /// The jobs of a tick: per class and tenant that holds a log name of a product in use, its streams and its
-        /// credentials check, and each log-based sensor of a product type whose products have a name there. A name held by
-        /// two products in a tenant (which the model refuses) goes to the first. No jobs while the store is off.
+        /// The jobs of a tick: one per class and tenant that holds a log name of a product in use. A name held by two
+        /// products in a tenant (which the model refuses) goes to the first. No jobs while the store is off.
         /// </summary>
-        public static IReadOnlyList<LogSensorJob> Jobs(LogSensorInputs inputs, LogStoreOptions store, LogSensorOptions options)
+        public static IReadOnlyList<LogSensorJob> Jobs(IReadOnlyList<LogSensorProduct> products, LogStoreOptions store, LogSensorOptions options)
         {
             var jobs = new List<LogSensorJob>();
 
-            if (inputs is null || store is null || !store.IsOn)
+            if (products is null || store is null || !store.IsOn)
                 return jobs;
 
-            var unreadable = inputs.UnreadableTypes.ToHashSet(StringComparer.Ordinal);
             var owners = new Dictionary<LogTenant, Dictionary<string, LogSensorProduct>>();
 
-            foreach (var product in inputs.Products)
+            foreach (var product in products)
                 foreach (var (name, tenant) in product.LogNames)
                 {
                     if (!owners.TryGetValue(tenant, out var names))
@@ -83,27 +68,7 @@ namespace HSMServer.Core.LogSensors
 
             foreach (var (tenant, names) in owners.OrderBy(o => o.Key.AccountId).ThenBy(o => o.Key.ProjectId))
                 foreach (var target in store.TargetsOf(tenant.AccountId, tenant.ProjectId))
-                {
-                    jobs.Add(new LogSensorJob(StreamsKey(target.ClassName, tenant), LogSensorJobKind.Streams, target, tenant,
-                        options.StreamPeriod, options.StreamPeriod, names));
-                    jobs.Add(new LogSensorJob(CredentialsKey(target.ClassName, tenant), LogSensorJobKind.Credentials, target, tenant,
-                        options.CredentialsPeriod, options.CredentialsWindow, names));
-
-                    foreach (var (type, sensors) in inputs.TypeSensors.OrderBy(t => t.Key, StringComparer.Ordinal))
-                    {
-                        if (unreadable.Contains(type) || sensors.Definitions.Count == 0)
-                            continue;
-
-                        var typed = names.Where(n => n.Value.ProductType == type).ToDictionary(n => n.Key, n => n.Value, StringComparer.Ordinal);
-
-                        if (typed.Count == 0)
-                            continue;
-
-                        foreach (var definition in sensors.Definitions)
-                            jobs.Add(new LogSensorJob(DefinitionKey(target.ClassName, tenant, type, definition.Id), LogSensorJobKind.Definition, target, tenant,
-                                TimeSpan.FromMinutes(definition.PeriodMinutes), TimeSpan.FromMinutes(definition.WindowMinutes), typed, type, definition));
-                    }
-                }
+                    jobs.Add(new LogSensorJob(StreamsKey(target.ClassName, tenant), target, tenant, options.StreamPeriod, names));
 
             return jobs;
         }
@@ -127,7 +92,7 @@ namespace HSMServer.Core.LogSensors
         /// otherwise, the windows that end before the horizon skipped (<paramref name="skipped"/> says how many, and
         /// <paramref name="skippedTo"/> the end the cursor jumps to).
         /// </summary>
-        public static IReadOnlyList<LogSensorWindow> Windows(DateTime? cursor, DateTime now, TimeSpan period, TimeSpan window, TimeSpan settle,
+        public static IReadOnlyList<LogSensorWindow> Windows(DateTime? cursor, DateTime now, TimeSpan period, TimeSpan settle,
             TimeSpan horizon, int max, out long skipped, out DateTime? skippedTo)
         {
             skipped = 0;
@@ -138,7 +103,7 @@ namespace HSMServer.Core.LogSensors
 
             if (cursor is null)
             {
-                windows.Add(new LogSensorWindow(latest - window, latest));
+                windows.Add(new LogSensorWindow(latest - period, latest));
                 return windows;
             }
 
@@ -153,7 +118,7 @@ namespace HSMServer.Core.LogSensors
             }
 
             for (var end = first; end <= latest && windows.Count < max; end += period)
-                windows.Add(new LogSensorWindow(end - window, end));
+                windows.Add(new LogSensorWindow(end - period, end));
 
             return windows;
         }

@@ -44,8 +44,8 @@ test.describe('Product logs page: access', () => {
     });
   }
 
-  test('The actions of the removed tabs are gone', async ({ adminPage: page }) => {
-    for (const action of ['Volumes', 'Deletions']) {
+  test('The actions of the removed tabs and sections are gone', async ({ adminPage: page }) => {
+    for (const action of ['Volumes', 'Deletions', 'ProductTypeSensors']) {
       const response = await page.request.get(`/ProductLogs/${action}`);
       expect(response.status(), action).toBe(404);
     }

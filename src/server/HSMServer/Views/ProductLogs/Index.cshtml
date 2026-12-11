@@ -17,7 +17,7 @@
 
 @*
     The product logs administration page (#2043). Everything that comes from outside (log names, store names, source
-    paths, descriptions, type names, rule text, patterns, sensor names and filters) reaches the page in the JSON block below
+    paths, descriptions, type names, rule text, patterns) reaches the page in the JSON block below
     or from the JSON actions, and the scripts (wwwroot/src/ts/product-logs) write it as text only.
 *@
 <div id="productLogsPage" class="mx-auto py-3 px-3" style="max-width: 1300px;">
@@ -27,7 +27,7 @@
     <h4 class="mb-1">Product logs</h4>
     <p class="text-muted small">
         The log names, sources and product type of each product, the names the log store holds, and the product types with their
-        sources, rules, masking and sensors from logs. Every change is recorded in the Journal.
+        sources, rules and masking. Every change is recorded in the Journal.
     </p>
 
     <div id="plBanner" class="alert alert-warning d-none" role="alert"></div>
@@ -355,7 +355,6 @@
                             <li class="nav-item"><button class="nav-link" type="button" data-pl-section="rules">Rules</button></li>
                             <li class="nav-item"><button class="nav-link" type="button" data-pl-section="sources">Sources</button></li>
                             <li class="nav-item"><button class="nav-link" type="button" data-pl-section="masking">Masking</button></li>
-                            <li class="nav-item"><button class="nav-link" type="button" data-pl-section="sensors">Sensors from logs</button></li>
                         </ul>
 
                         <div id="plRulesConflict" class="alert alert-warning d-none" role="alert">
@@ -491,28 +490,6 @@
                                     </div>
                                     <button id="plGlobalMaskingSave" class="btn btn-sm btn-primary" type="button">Save the masking of all types</button>
                                     <span id="plGlobalMaskingDirty" class="text-muted small ms-2 d-none">Unsaved changes</span>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div id="plSectionSensors" data-pl-section-pane="sensors" class="d-none">
-                            <div class="card mb-3" id="plSensorsCard">
-                                <div class="card-body">
-                                    <h6 class="card-title">Sensors from logs</h6>
-                                    <p class="text-muted small mb-2">A statistic of the lines a filter selects, posted under each product of the type every period. The store checks each filter once when they are saved.</p>
-                                    <div id="plSensorsBanner" class="alert alert-warning d-none" role="alert"></div>
-                                    <div id="plSensorsConflict" class="alert alert-warning d-none" role="alert">
-                                        <span id="plSensorsConflictText"></span>
-                                        <button id="plSensorsReload" class="btn btn-sm btn-outline-secondary ms-2" type="button">Reload (drops the draft)</button>
-                                    </div>
-                                    <div id="plSensorsSummary" class="alert alert-danger d-none" role="alert"></div>
-                                    <div id="plSensors" data-error-key="sensors"></div>
-                                    <button id="plAddSensor" class="btn btn-sm btn-outline-secondary mb-3" type="button">Add sensor</button>
-                                    <div>
-                                        <button id="plSensorsSave" class="btn btn-sm btn-primary" type="button">Save sensors</button>
-                                        <span id="plSensorsDirty" class="text-muted small ms-2 d-none">Unsaved changes</span>
-                                    </div>
-                                    <div id="plSensorsResult" class="small mt-2 d-none" role="status"></div>
                                 </div>
                             </div>
                         </div>

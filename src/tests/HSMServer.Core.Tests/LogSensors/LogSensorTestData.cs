@@ -28,35 +28,11 @@ namespace HSMServer.Core.Tests.LogSensors
         public static LogStoreOptions Store(params LogStoreTarget[] targets) =>
             new() { Mode = LogStoreMode.Existing, Targets = targets.Length == 0 ? [Target()] : targets };
 
-        public static LogSensorProduct Product(Guid id, string name, string type = null, params (string Name, LogTenant Tenant)[] extra)
+        public static LogSensorProduct Product(Guid id, string name, params (string Name, LogTenant Tenant)[] extra)
         {
             var names = new List<(string, LogTenant)> { (name, Tenant) };
             names.AddRange(extra);
-            return new LogSensorProduct(id, name, type, names);
-        }
-
-        public static LogSensorDefinition Definition(string name, LogSensorStat stat = LogSensorStat.Count, string field = null,
-            LogSensorGroup group = LogSensorGroup.Stream, int period = 5, int window = 5, LogSensorAlert alert = null, string id = null) => new()
-        {
-            Id = id ?? name.ToLowerInvariant().Replace(' ', '-'),
-            Name = name,
-            Filter = "level:error",
-            Stat = stat,
-            Field = field,
-            Group = group,
-            PeriodMinutes = period,
-            WindowMinutes = window,
-            Alert = alert,
-        };
-
-        public static LogSensorInputs Inputs(IReadOnlyList<LogSensorProduct> products, params (string Type, LogSensorDefinition[] Definitions)[] types)
-        {
-            var sensors = new Dictionary<string, LogTypeSensors>(StringComparer.Ordinal);
-
-            foreach (var (type, definitions) in types)
-                sensors[type] = new LogTypeSensors(type, definitions, 1);
-
-            return new LogSensorInputs(products, sensors, [], []);
+            return new LogSensorProduct(id, name, names);
         }
 
         public static IReadOnlyDictionary<string, string> Row(params (string Key, string Value)[] cells)

@@ -1,6 +1,6 @@
 // The Product types tab of the product logs page (#2043, step 8.4): pick, create, describe or delete a product type, then
-// edit its sections: rules (parsing rules, class routes and the default class, what is not kept), sources, masking (its own,
-// saved with the rules, and the masking of all types, a write of its own) and sensors from logs.
+// edit its sections: rules (parsing rules, class routes and the default class, what is not kept), sources and masking (its
+// own, saved with the rules, and the masking of all types, a write of its own).
 //
 // Every section is a whole-list draft kept with the revision it was read at and sent back as expectedRevision: a 409 shows
 // "Changed by someone else" and keeps the draft until the administrator reloads; a 422 marks the fields its keys name. The
@@ -9,8 +9,7 @@
 // selection generation: every answer captured under an older one is dropped. Everything shown is text.
 
 import * as api from './api';
-import { ClassRoute, HostRules, LogSource, LogStore, MaskingRule, MaskingRules, PageData, ParsingRule, ProductType,
-    SensorDefinition, TypeSensors } from './api';
+import { ClassRoute, HostRules, LogSource, LogStore, MaskingRule, MaskingRules, PageData, ParsingRule, ProductType } from './api';
 import { byId, clear, el, setEnabled, setText, show, whileSaving } from './dom';
 import { clearErrors, reportFailure, Scope, showBanner, showSummary, unreadableText } from './errors';
 import { hasLocalErrors, linesOf } from './fields';
@@ -18,10 +17,9 @@ import { ListOptions } from './lists';
 import { newMaskingRule, renderMaskingList } from './masking';
 import { ProductsTab } from './products';
 import { ClassChoices, classField, newRule, renderDrops, renderParsingRules, renderRoutes, structuredCovers } from './rules';
-import { newSensor, renderSensors, sensorsForWrite } from './sensors';
 import { newSource, renderSourceList, sourcesForWrite } from './sources';
 
-export const Sections = ['rules', 'sources', 'masking', 'sensors'];
+export const Sections = ['rules', 'sources', 'masking'];
 
 export interface TypesTab {
     // The tab opened: the first time it reads the store, the masking of all types and the types (and opens the linked type).
@@ -83,7 +81,6 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         () => [byId('plRulesDirtyNote'), ...Array.from(document.querySelectorAll<HTMLElement>('[data-pl-rules-dirty]'))]);
     const sources = new Draft<LogSource[]>([], () => [byId('plTypeSourcesDirty')]);
     const globalMasking = new Draft<MaskingRule[]>([], () => [byId('plGlobalMaskingDirty')]);
-    const sensors = new Draft<SensorDefinition[]>([], () => [byId('plSensorsDirty')]);
 
     const picker = byId<HTMLSelectElement>('plTypeSelect');
     const typeSummary = byId('plTypeSummary');
@@ -125,7 +122,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
     }
 
     function anyDirty(): boolean {
-        return rules.dirty || sources.dirty || sensors.dirty;
+        return rules.dirty || sources.dirty;
     }
 
     picker.addEventListener('change', () => {
@@ -152,10 +149,9 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         state.type = null;
         rules.reset({ parsingRules: [], maskingRules: [], classRoutes: [], defaultClass: null }, 0);
         sources.reset([], 0);
-        sensors.reset([], 0);
         state.raw = false;
 
-        for (const id of ['plRulesConflict', 'plTypeSourcesConflict', 'plSensorsConflict', 'plSensorsResult'])
+        for (const id of ['plRulesConflict', 'plTypeSourcesConflict'])
             show(byId(id), false);
 
         clearErrors(byId('plType'), typeSummary);
@@ -167,7 +163,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         if (!name)
             return;
 
-        await Promise.all([loadType(), loadSensors()]);
+        await loadType();
     }
 
     async function loadType(): Promise<void> {
@@ -251,7 +247,6 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
         renderTypeSources();
         renderTypeMasking();
         renderGlobalMasking();
-        renderSensorList();
         renderProductPicker();
     }
 
@@ -334,7 +329,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
     byId('plTypeDelete').addEventListener('click', async () => {
         const type = state.type;
 
-        if (!type || !window.confirm(`Delete the product type '${type.name}' with its rules, sources and sensors from logs? ` +
+        if (!type || !window.confirm(`Delete the product type '${type.name}' with its rules and sources? ` +
             'A type that products still have cannot be deleted.'))
             return;
 
@@ -735,102 +730,7 @@ export function initTypes(data: PageData, products: ProductsTab, onChange: () =>
     });
 
 
-    // === Sensors from logs ===
-
-    function renderSensorList(): void {
-        renderSensors(byId('plSensors'), sensors.items, {
-            idPrefix: 'plSensor',
-            keyPrefix: 'sensors',
-            onChange: () => sensors.setDirty(true),
-            rerender: renderSensorList,
-        });
-    }
-
-    async function loadSensors(): Promise<void> {
-        const name = state.selected;
-        const token = selection;
-
-        if (!name)
-            return;
-
-        const result = await api.get<TypeSensors>('ProductTypeSensors', { name });
-
-        if (token !== selection)
-            return;
-
-        showBanner(byId('plSensorsBanner'), api.failed(result) ? result.message : null);
-
-        if (!api.failed(result) && !sensors.dirty) {
-            sensors.reset(result.data.sensors ?? [], result.data.revision);
-            show(byId('plSensorsConflict'), false);
-        }
-
-        renderSensorList();
-    }
-
-    byId('plAddSensor').addEventListener('click', () => {
-        sensors.items.push(newSensor());
-        sensors.setDirty(true);
-        renderSensorList();
-    });
-
-    byId('plSensorsSave').addEventListener('click', async () => {
-        const type = state.type;
-        const card = byId('plSensorsCard');
-        const summary = byId('plSensorsSummary');
-        const outcome = byId('plSensorsResult');
-
-        if (!type)
-            return;
-
-        if (hasLocalErrors(card))
-            return showSummary(summary, 'Correct the marked fields first: they are not in the draft.', []);
-
-        const token = selection;
-
-        show(outcome, true);
-        setText(outcome, 'Saving: the store checks each filter first…');
-
-        const result = await whileSaving(card, () => api.post<TypeSensors>('SetProductTypeSensors', { name: type.name },
-            { sensors: sensorsForWrite(sensors.items), expectedRevision: sensors.base }));
-
-        if (token !== selection)
-            return;
-
-        if (api.failed(result)) {
-            setText(outcome, result.status === 422 ? 'Not saved: the marked fields were refused (by the checks or by the store).' : 'Not saved.');
-
-            if (result.status === 409)
-                return conflict('plSensorsConflict', 'plSensorsConflictText', result, card, summary);
-
-            return reportFailure(card, result, summary);
-        }
-
-        clearErrors(card, summary);
-        sensors.reset(result.data.sensors ?? [], result.data.revision);
-        setText(outcome, checkedText('filter', result.data.unchecked));
-        renderSensorList();
-    });
-
-    byId('plSensorsReload').addEventListener('click', async () => {
-        sensors.setDirty(false);
-        clearErrors(byId('plSensorsCard'), byId('plSensorsSummary'));
-        await loadSensors();
-    });
-
-
     // === Shared ===
-
-    // The store's own check of a save: what it could not check in time is saved unchecked.
-    function checkedText(what: string, notChecked: string[] | undefined): string {
-        if (notChecked && notChecked.length > 0)
-            return `Saved. The store could not check these in time, so they were saved unchecked: ${notChecked.join(', ')}.`;
-
-        if (!state.store || state.store.mode === 'off')
-            return `Saved. No log store is configured: no ${what} was checked by a store.`;
-
-        return `Saved. The store checked every ${what}.`;
-    }
 
     function conflict(bannerId: string, textId: string, failure: api.ApiFail, scope: Scope, summary: HTMLElement): void {
         clearErrors(scope, summary);

@@ -1,6 +1,6 @@
 # HSM Glossary
 
-> Owner: shared | Last reviewed: 2026-12-07 | Canonical: yes
+> Owner: shared | Last reviewed: 2026-12-11 | Canonical: yes
 
 Canonical terms for Hierarchical-Sensor-Monitoring. Prefer these names in code,
 docs, PR descriptions, review comments, and user-facing documentation.
@@ -132,8 +132,6 @@ docs, PR descriptions, review comments, and user-facing documentation.
 | canSendLogs | The access-key permission without which an agent does not receive the host log configuration, which carries the store's write logins (#2037). Granted and removed by administrators only. | Not part of a new key's default permissions. The access key itself never reaches the store. |
 | Log name | A name under which the log lines of a product are stored; a product has a list of them, the first being its own name (ADR-0026, point 1). The logs of a product are the lines whose name field holds one of its log names. | A log name belongs to one product. Not the product id, and not the name of a log file. |
 | Stream sensor | A sensor HSM posts for every stream of a product's logs (its `module` and `kind`, `-` for one that is missing) from the stored lines: `.logs/<module>/<kind>/Lines`, `Bytes`, `Last line` and `Rule failures` (#2041). | Posted by the server from statistics queries of the store, never from log lines; no default alert and no TTL. See `features/server/log-sensors/feature.md`. |
-| Log-based sensor | A sensor of a product type, posted on every product of the type: a statistic (count, sum, min, max, avg, rate) of the lines a LogsQL filter selects over a window, per stream or per product (#2041). | Defined on the type (`PUT /api/v1/logProductTypes/{name}/sensors`), at most 20; an optional alert condition posts Error and gives the sensor the default alert. Not a sensor a collector sends. |
-| Credentials check | The default log-based check of every product with logs: per stream, the lines of the last hour that still look like they hold a credential after the masking rules (JSON keys, FIX logon tags), posted as `Credentials in logs` with an alert (#2041, decision 20). | Counts lines only; no value reaches HSM. Every 15 minutes over the last 60. |
 | Name field | The field of a stored log line that holds the log name: `product` in a bundled store, the field already in use in an existing one; a setting of the store connection (ADR-0026). | Below it is written `product` whatever its real name. |
 | Log source | One thing a host reads logs from, kept in a product's list in HSM: a folder with masks, a Windows Event Log channel set, journal units, or a set of containers. The conventional root and container output are always read without being listed. | Edited by HSM administrators only. Not a sensor. |
 | Conventional root (Windows) | The folder every Windows agent reads without it being listed: `%ProgramData%\HSM\logs\<module>\<kind>\<file>`. The host configuration names it `root: convention` and gives masks relative to it; the agent resolves where it is, and the stamp takes the module and the kind from the two parts before the file name (#2040, part W2). | On Linux the conventional root is `/var/log/hsm/<module>/<kind>/`, written as absolute patterns. Not a source an administrator lists; one can change its masks or switch it off (`convention:root`). See `features/server/product-logs/feature.md`. |

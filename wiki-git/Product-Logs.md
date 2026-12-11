@@ -306,7 +306,7 @@ The two folders above a file name its module and its kind. An application that w
 
 ### Product types
 
-A product type is created on the **Product types** tab and given to a product on the **Products** tab. Its settings are in sections: **Rules**, **Sources**, **Masking** and **Sensors from logs**.
+A product type is created on the **Product types** tab and given to a product on the **Products** tab. Its settings are in sections: **Rules**, **Sources** and **Masking**.
 
 A type's sources are in its **Sources** section. Every product of the type reads them. To leave one out for one product, untick it under **Sources of the product type** on the **Products** tab.
 
@@ -431,8 +431,6 @@ Masking applies to new lines only. A secret already stored stays until its class
 
 If masking cannot handle a line (a JSON value nested more than three levels deep under a masked key), the line is stored as `[masking failed]` and marked `hsm_masking_failed: true`. Its text is never stored.
 
-HSM also checks the stored lines for anything that still looks like a credential. It counts them in the sensor `.logs/<module>/<kind>/Credentials in logs`, which turns Error when it finds one.
-
 ---
 
 ## Read the logs
@@ -469,8 +467,7 @@ With an existing store, use that store's own web UI.
 
 - `Lines` and `Bytes`: how many lines and how many bytes of message text arrived in each 5-minute window;
 - `Last line`: how long ago the last line came;
-- `Rule failures`: lines a parsing or masking rule failed on;
-- `Credentials in logs`: see [Hide passwords](#hide-passwords).
+- `Rule failures`: lines a parsing or masking rule failed on.
 
 The **Rules** section of a product type (tab **Product types** of the Product logs page) names each class with its retention and disk limit.
 

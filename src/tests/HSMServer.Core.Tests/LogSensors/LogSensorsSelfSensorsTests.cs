@@ -66,7 +66,7 @@ namespace HSMServer.Core.Tests.LogSensors
 
             var value = Last<int>(LogSensorsSelfSensors.ValuesNotPostedName);
             Assert.Equal((0, SensorStatus.Error), Pair(value));
-            Assert.StartsWith("12 streams or postings were forgotten: the state row reached its size limit", value.Comment);
+            Assert.StartsWith("12 streams were forgotten: the state row reached its size limit", value.Comment);
         }
 
         [Fact]
@@ -136,7 +136,7 @@ namespace HSMServer.Core.Tests.LogSensors
             values.Setup(v => v.AddServerValuesAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyList<ServerSensorValue>>(), It.IsAny<CancellationToken>()))
                   .ReturnsAsync(new Dictionary<string, string>());
 
-            var scheduler = new LogSensorScheduler(Store(), client.Object, null, () => Inputs([Product(Guid.NewGuid(), "gw")]), values.Object, null);
+            var scheduler = new LogSensorScheduler(Store(), client.Object, null, () => [Product(Guid.NewGuid(), "gw")], values.Object, null);
 
             await new LogSensorsService(scheduler, _node).RunAsync();
 
@@ -147,7 +147,7 @@ namespace HSMServer.Core.Tests.LogSensors
         [Fact]
         public async Task TheService_WithTheStoreOff_PostsZeros()
         {
-            var scheduler = new LogSensorScheduler(LogStoreOptions.Off, null, null, () => LogSensorInputs.Empty, Mock.Of<IServerSensorValues>(), null);
+            var scheduler = new LogSensorScheduler(LogStoreOptions.Off, null, null, () => [], Mock.Of<IServerSensorValues>(), null);
 
             await new LogSensorsService(scheduler, _node).RunAsync();
 

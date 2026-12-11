@@ -8,8 +8,7 @@ namespace HSMServer.Core.LogSensors
 {
     /// <summary>
     /// A stream of a product as the sensors from logs know it: its path segments (module and kind, sanitized), the
-    /// values it came from (for the link), where it was last seen, its last line, and the sensors posted every window once
-    /// created (credentials and count definitions).
+    /// values it came from (for the link), where it was last seen, and its last line.
     /// </summary>
     public sealed class LogStreamState
     {
@@ -26,36 +25,28 @@ namespace HSMServer.Core.LogSensors
 
         // The time of the last line; MinValue: unknown.
         public DateTime LastLine { get; set; }
-
-        public HashSet<string> Posting { get; } = new(StringComparer.Ordinal);
     }
 
 
     /// <summary>
     /// The row <see cref="LogSensorState.Fit"/> gives to write: its bytes, whether it is still over the limit (only the
-    /// cursors of live jobs keep it there), and how many streams, product-level postings and cursors of gone jobs it forgot.
+    /// cursors of live jobs keep it there), and how many streams and cursors of gone jobs it forgot.
     /// </summary>
-    public sealed record LogSensorFit(LogSensorStateEntity Entity, long Bytes, bool Over, int Streams, int Postings, int Cursors);
+    public sealed record LogSensorFit(LogSensorStateEntity Entity, long Bytes, bool Over, int Streams, int Cursors);
 
 
     /// <summary>
     /// Where the sensors from logs stopped (#2041, owner decision 8), kept in one row of the configuration database so a
-    /// restart catches up its downtime: the end of the last window each job posted, the streams of each product, and the
-    /// product-level sensors posted every window once created. Not thread-safe: the scheduler guards it.
+    /// restart catches up its downtime: the end of the last window each job posted, and the streams of each product. The row
+    /// of an earlier build also has the cursors of jobs that are gone (the scheduler forgets them once they are older than
+    /// its catch-up horizon) and a list of what those jobs posted (not read). Not thread-safe: the scheduler guards it.
     /// </summary>
     public sealed class LogSensorState
     {
-        public const string CredentialsKey = "credentials";
-
-
         public Dictionary<string, DateTime> Cursors { get; } = new(StringComparer.Ordinal);
 
         public Dictionary<(Guid Product, string Module, string Kind), LogStreamState> Streams { get; } = [];
 
-        public HashSet<(Guid Product, string Key)> ProductPosting { get; } = [];
-
-
-        public static string DefinitionKey(string type, string id) => $"d/{type}/{id}";
 
         public int StreamsOf(Guid productId) => Streams.Keys.Count(k => k.Product == productId);
 
@@ -71,59 +62,15 @@ namespace HSMServer.Core.LogSensors
         }
 
         /// <summary>
-        /// Drops the postings nothing owns any more (#2041): the product-level ones of a product whose logs are not in use
-        /// (or that is gone), and, for the products in use, the definitions their type no longer has or that belong to
-        /// another type, in the product-level postings and in their streams' postings. A type whose sensors cannot be read
-        /// keeps its definitions. The streams themselves go by <see cref="Forget"/>. Returns how many entries went.
-        /// </summary>
-        public int Prune(IReadOnlyList<LogSensorProduct> products, IReadOnlyDictionary<string, LogTypeSensors> types, IEnumerable<string> unreadableTypes)
-        {
-            var live = new Dictionary<Guid, string>();
-
-            foreach (var product in products ?? [])
-                live.TryAdd(product.ProductId, product.ProductType);
-
-            var unreadable = (unreadableTypes ?? []).ToHashSet(StringComparer.Ordinal);
-            var keys = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-
-            bool Keeps(string type, string key)
-            {
-                if (key == CredentialsKey)
-                    return true;
-
-                if (type is null)
-                    return false;
-
-                if (unreadable.Contains(type))
-                    return key.StartsWith(DefinitionKey(type, string.Empty), StringComparison.Ordinal);
-
-                if (!keys.TryGetValue(type, out var set))
-                    keys[type] = set = types is not null && types.TryGetValue(type, out var sensors)
-                        ? sensors.Definitions.Select(d => DefinitionKey(type, d.Id)).ToHashSet(StringComparer.Ordinal)
-                        : [];
-
-                return set.Contains(key);
-            }
-
-            var removed = ProductPosting.RemoveWhere(p => !live.TryGetValue(p.Product, out var type) || !Keeps(type, p.Key));
-
-            foreach (var (key, stream) in Streams)
-                if (live.TryGetValue(key.Product, out var type))
-                    removed += stream.Posting.RemoveWhere(k => !Keeps(type, k));
-
-            return removed;
-        }
-
-        /// <summary>
         /// Keeps the row within <paramref name="maxBytes"/> where it can: forgets the streams seen longest ago, a tenth at a
-        /// time, then the product-level postings, then the cursors of jobs that no longer exist (<paramref name="liveJobs"/>;
-        /// null: every job is live), oldest first, a tenth at a time, measuring the row again after each step. The cursors of
-        /// live jobs are never forgotten (without them a restart would post windows again): a row they alone keep over the
-        /// limit is returned whole and <see cref="LogSensorFit.Over"/> says so.
+        /// time, then the cursors of jobs that no longer exist (<paramref name="liveJobs"/>; null: every job is live), oldest
+        /// first, a tenth at a time, measuring the row again after each step. The cursors of live jobs are never forgotten
+        /// (without them a restart would post windows again): a row they alone keep over the limit is returned whole and
+        /// <see cref="LogSensorFit.Over"/> says so.
         /// </summary>
         public LogSensorFit Fit(long maxBytes, IReadOnlySet<string> liveJobs)
         {
-            int streams = 0, postings = 0, cursors = 0;
+            int streams = 0, cursors = 0;
             var entity = ToEntity();
             var size = Size(entity);
 
@@ -135,14 +82,6 @@ namespace HSMServer.Core.LogSensors
                     Streams.Remove(key);
 
                 streams += oldest.Count;
-                entity = ToEntity();
-                size = Size(entity);
-            }
-
-            if (size > maxBytes && ProductPosting.Count > 0)
-            {
-                postings = ProductPosting.Count;
-                ProductPosting.Clear();
                 entity = ToEntity();
                 size = Size(entity);
             }
@@ -164,7 +103,7 @@ namespace HSMServer.Core.LogSensors
                 size = Size(entity);
             }
 
-            return new LogSensorFit(entity, size, size > maxBytes, streams, postings, cursors);
+            return new LogSensorFit(entity, size, size > maxBytes, streams, cursors);
         }
 
         /// <summary>The bytes of the row as the configuration database stores it.</summary>
@@ -184,10 +123,7 @@ namespace HSMServer.Core.LogSensors
                     Tenant = s.Value.Tenant,
                     SeenTicks = s.Value.Seen.Ticks,
                     LastLineTicks = s.Value.LastLine.Ticks,
-                    Posting = [.. s.Value.Posting.Order(StringComparer.Ordinal)],
                 })],
-            Products = [.. ProductPosting.OrderBy(p => p.Product).ThenBy(p => p.Key, StringComparer.Ordinal)
-                .Select(p => new LogSensorPostingEntity { ProductId = p.Product, Key = p.Key })],
         };
 
         public static LogSensorState FromEntity(LogSensorStateEntity entity)
@@ -216,15 +152,8 @@ namespace HSMServer.Core.LogSensors
                     LastLine = new DateTime(stream.LastLineTicks, DateTimeKind.Utc),
                 };
 
-                foreach (var key in stream.Posting ?? [])
-                    value.Posting.Add(key);
-
                 state.Streams[(stream.ProductId, LogSensorPaths.Segment(value.Module), LogSensorPaths.Segment(value.Kind))] = value;
             }
-
-            foreach (var posting in entity.Products ?? [])
-                if (posting?.Key is not null)
-                    state.ProductPosting.Add((posting.ProductId, posting.Key));
 
             return state;
         }
