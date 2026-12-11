@@ -271,6 +271,17 @@ Every change is recorded in the **Journal**, under the kind `productLogs`.
 
 A change reaches the hosts usually within a minute. Until a host has applied it, the card **Hosts that ship this product's logs** shows it as `Waiting`.
 
+### Shown on the page, but not working yet
+
+Four things on the tabs **Logs of a product** and **Logs of a type** are drawn in grey with a dashed border and do nothing. They show what may come later. The names under them are examples, not your data.
+
+| On the page | Its mark | Until it works |
+|---|---|---|
+| The button **Open logs** in a module's row | `not working yet` | Use the links in the product's info panel, see [Read the logs](#read-the-logs) |
+| `lines today —` and `unparsed lines —` under a kind | `not working yet` | Nothing is counted. The dash means "not known", not zero |
+| **Modules only on a product**, with the example module `Scheduler` | `not working yet`, `example` | Open **Logs of a product** for each product of the type |
+| **Windows events**, with the example kind `system` | `not in the first version`, `example` | This version has no setting for it on the page |
+
 ---
 
 ## Other ways to read logs
