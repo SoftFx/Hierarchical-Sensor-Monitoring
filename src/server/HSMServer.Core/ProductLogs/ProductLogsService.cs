@@ -1859,10 +1859,12 @@ namespace HSMServer.Core.ProductLogs
         /// <summary>
         /// Whether a collector's row for every host is set aside (#2118, part 4): the module also reports from named hosts,
         /// so a host would read the same folder twice and store every line twice. The rows of the named hosts are read; a
-        /// host without one reads nothing of the module until it reports with its computer name.
+        /// host without one reads nothing of the module until it reports with its computer name. A refused row of a host
+        /// (<see cref="Host.ConventionalFolder"/>) is read by nobody, so it sets nothing aside.
         /// </summary>
         public static bool IsSetAsideForHosts(ProductLogs model, LogModuleFolder row) =>
-            row.IsReported && row.Host is null && model.ModuleFolders.Any(other => other.IsReported && other.Host is not null && other.Module == row.Module);
+            row.IsReported && row.Host is null && model.ModuleFolders.Any(other => other.IsReported && other.Host is not null && other.Module == row.Module &&
+                !Host.ConventionalFolder.IsRefused(other));
 
         private LogTenant TenantOf(ProductModel product) => TenantOfFolder(product.FolderId);
 

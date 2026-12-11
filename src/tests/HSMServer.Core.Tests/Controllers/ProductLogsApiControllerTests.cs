@@ -723,6 +723,35 @@ namespace HSMServer.Core.Tests.Controllers
                 Assert.Throws<McpException>(() => tools.RemoveReportedProductLogModule(product.Id, "Api")).Message);
         }
 
+        // #2118: a reported row of the conventional log folder, stored before such reports were refused, says refused and why,
+        // over REST and MCP alike, with the kinds its module declared; it is removed as any reported row.
+        [Fact]
+        public async Task AStoredRowOfTheConventionalFolder_IsRefused_OverRestAndMcp_AndIsRemovedByHand()
+        {
+            var product = await ProductWithReportedRowsAsync();
+            var model = _model.GetProduct(product.Id).Value.Model;
+            var rows = model.ModuleFolders.Select(r => r.Host is null ? r : r with { Folder = "/var/log/hsm", DeclaredKinds = [new() { Name = "event", Mask = "*.log" }] });
+            _databaseCoreManager.DatabaseCore.PutProductLogs(ProductLogsEntityMapper.ToEntity(model with { ModuleFolders = [.. rows] }));
+
+            using var stored = new ProductLogsService(_databaseCoreManager.DatabaseCore, _valuesCache, _journal.Object, new UnconfiguredLogStore());
+            using var hosts = new HostLogConfigurationService(stored, _valuesCache, HostConfigurationComposerTests.Store(), HostConfigurationComposerTests.Secrets());
+            var service = Service(stored, hosts);
+
+            foreach (var read in new[] { service.GetProductModules(product.Id, _caller).Value, new ProductLogsMcpTools(service, HttpOf(_caller)).GetProductLogModules(product.Id) })
+            {
+                var refused = read.Modules.Single(m => m.Host == "host-a");
+                Assert.Equal(("refused", ConventionalFolder.ReportRefused, "/var/log/hsm"), (refused.State, refused.Detail, refused.Folder));
+                Assert.Empty(refused.Kinds);
+                Assert.Equal("event", Assert.Single(refused.DeclaredKinds).Name);
+
+                // The module's row for every host is read again: nothing is read of the refused one.
+                Assert.Equal("waiting", read.Modules.Single(m => m.Host is null).State);
+            }
+
+            Assert.True(service.RemoveReportedModuleFolder(product.Id, new RemoveReportedModuleFolderRequestDto { Module = "Api", Host = "host-a" }, _caller).Success);
+            Assert.Null(Assert.Single(stored.GetProduct(product.Id).Value.Model.ModuleFolders).Host);
+        }
+
         // #2118 part 5a: the read of the module table answers each reported row's declared kinds, over REST and MCP alike;
         // nothing writes them (a table sent back keeps the reported rows as they are).
         [Fact]

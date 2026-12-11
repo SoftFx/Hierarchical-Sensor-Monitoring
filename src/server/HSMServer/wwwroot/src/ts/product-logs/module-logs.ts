@@ -33,6 +33,7 @@ const StateNames: Record<string, string> = {
     notSent: 'Not sent',
     waiting: 'Waiting for hosts',
     read: 'Read',
+    refused: 'Refused',
 };
 
 const StateClasses: Record<string, string> = {
@@ -42,6 +43,7 @@ const StateClasses: Record<string, string> = {
     notSent: 'bg-secondary',
     waiting: 'bg-info text-dark',
     read: 'bg-success',
+    refused: 'bg-danger',
 };
 
 function stateBadge(state: string | null | undefined, detail: string | null | undefined): HTMLElement {

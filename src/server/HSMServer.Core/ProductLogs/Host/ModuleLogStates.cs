@@ -25,6 +25,9 @@ namespace HSMServer.Core.ProductLogs.Host
 
         // Every host that reports it reads it.
         Read = 5,
+
+        // A collector's row only, never a kind: its folder may not be reported (ConventionalFolder); it is sent to no host.
+        Refused = 6,
     }
 
 
@@ -108,6 +111,13 @@ namespace HSMServer.Core.ProductLogs.Host
 
             foreach (var row in model?.ModuleFolders ?? [])
             {
+                // Before every other reason: only a person takes such a row away.
+                if (ConventionalFolder.IsRefused(row))
+                {
+                    result.Add(new ModuleFolderState(row, ModuleLogState.Refused, ConventionalFolder.ReportRefused, []));
+                    continue;
+                }
+
                 var kinds = ProductLogsService.KindsOfRow(model, type, row);
 
                 // Whether a collector's row is read at all comes first: an overridden or set-aside row is not read, whatever its kinds.

@@ -194,6 +194,10 @@ namespace HSMServer.Core.ProductLogs.Host
 
                 var output = stampId;
 
+                // A collector's report stored before such reports were refused (#2118). Skipped, not dropped, as below.
+                if (effective.ModuleFolder is not null && source.Origin == LogSourceOrigin.Collector && ConventionalFolder.Overlaps(source.Path))
+                    skipped ??= ConventionalFolder.ReportRefused;
+
                 if (skipped is null && effective.ModuleFolder is { } module)
                     (output, skipped) = AddModuleFolder(input, module, spec, naming.Id($"p-{key}-"), componentId, stampId);
 
