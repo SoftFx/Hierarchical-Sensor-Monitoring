@@ -197,9 +197,9 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (skipped is null && effective.ModuleFolder is { } module)
                     (output, skipped) = AddModuleFolder(input, module, spec, naming.Id($"p-{key}-"), componentId, stampId);
 
-                // Skipped, not dropped: it stays among the known sources, so the agent keeps its read positions. Without them
-                // the deletion rule takes a file both products have read as the own product's alone, and deletes it after the
-                // quiet period instead of the retention.
+                // Skipped, not dropped: it stays among the known sources, so an agent that gets them keeps its read positions.
+                // Without the positions the deletion rule takes a file both products have read as the own product's alone, and
+                // deletes it after the quiet period instead of the retention.
                 if (naming.Tag is not null && effective.Implicit)
                     skipped ??= ConventionalRootIsShared;
 
