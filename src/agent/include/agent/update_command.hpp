@@ -25,7 +25,10 @@ namespace hsm::agent
     /// `allow_downgrade` — download the binary, verify its SHA-256, and hand it to
     /// `ApplyStagedUpdate` (`apply_update.hpp`): the service is stopped, the binaries swapped, the
     /// service started and gated, and the previous binary put back when the new version does not
-    /// come up. A service whose start type is disabled is refused (exit 1, nothing changed) before
+    /// come up. One at a time on a machine (`UpdateLock`, a file of the data directory held open
+    /// until the command ends, taken after the checks that say what to do — they change nothing):
+    /// a second run, while one is going on, is refused with exit 1 before anything is changed. A
+    /// service whose start type is disabled is refused (exit 1, nothing changed) before
     /// anything is downloaded: the gate could not start it. The server's certificate is verified
     /// whatever the config says (the binary runs as SYSTEM, and its SHA-256 comes over the same
     /// connection); `allow_untrusted`, the `--allow-untrusted` flag, accepts a certificate that is

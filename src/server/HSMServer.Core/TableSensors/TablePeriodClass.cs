@@ -7,8 +7,8 @@ namespace HSMServer.Core.TableSensors
     /// The retention period class of a table sensor (ADR-0021 point 12, #1850): its history setting in whole weeks,
     /// rounded up, at least 1; 0 for kept for ever. The batches of an hour go to the class the sensor has at the merge.
     /// <para>
-    /// The same rule as the cleanup of ordinary sensor history (<c>TimeIntervalModel.TimeIsUp</c> and the retention floor
-    /// in <c>TreeValuesCache</c>): what never expires there is kept for ever here. A calendar preset counts by its nominal
+    /// The same rule as the cleanup of ordinary sensor history (<c>TimeIntervalModel.RetentionCutoff</c> and the retention
+    /// floor in <c>TreeValuesCache</c>): what never expires there is kept for ever here. A calendar preset counts by its nominal
     /// length (a month 31 days: 5 weeks; three months 14; six months 27; a year 53; five years, 1826 days, 261 since #1945),
     /// whether it is set on the sensor or the product or inherited from a folder (<see cref="TimeIntervalModel.FolderPreset"/>,
     /// #1864). An inherited setting

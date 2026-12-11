@@ -11,6 +11,7 @@ using HSMDataCollector.Extensions;
 using HSMDataCollector.Logging;
 using HSMDataCollector.SyncQueue.Data;
 using HSMSensorDataObjects;
+using HSMSensorDataObjects.SensorRequests;
 using HSMSensorDataObjects.SensorValueRequests;
 
 namespace HSMDataCollector.Client.Session
@@ -307,11 +308,16 @@ namespace HSMDataCollector.Client.Session
 
             var elements = new List<string>();
             var paths = new List<string>();
+            string logFolderPath = null;
+            Dictionary<string, string> pathErrors = null;
 
             foreach (var item in items)
             {
                 elements.Add(HttpRequest<T>.SerializeElement(item));
                 paths.Add(PathOf(item));
+
+                if (item is LogFolderRequest report)
+                    logFolderPath = report.Path;
             }
 
             // What is done with, by position in the package: acknowledged, refused for good, or
@@ -395,7 +401,11 @@ namespace HSMDataCollector.Client.Session
                 if (ack.IsSuccess)
                 {
                     if (isRegistration)
-                        NoteRegistrations(paths, unsendable, frameStart, index, LogRegistrationErrors(ack.Body));
+                    {
+                        // Of the last frame only: the one who reads them (LogFolderReporter) sends one command, one frame.
+                        pathErrors = ReadRegistrationErrors(ack.Body, logFolderPath);
+                        NoteRegistrations(paths, unsendable, frameStart, index, pathErrors);
+                    }
 
                     MarkSettled(settled, frameStart, index);
                     continue;
@@ -430,7 +440,7 @@ namespace HSMDataCollector.Client.Session
                     : PackageSendingInfo.NotSent(error, settled, dropped);
             }
 
-            return PackageSendingInfo.Answered(contentSize, 200, null, dropped);
+            return PackageSendingInfo.Answered(contentSize, 200, null, dropped).WithPathErrors(pathErrors);
         }
 
         private static void MarkSettled(bool[] settled, int from, int to)
@@ -467,8 +477,9 @@ namespace HSMDataCollector.Client.Session
         }
 
         // A success ack of a commands frame carries the per-path errors of the route: a
-        // registration the server took but could not apply as asked.
-        private Dictionary<string, string> LogRegistrationErrors(string body)
+        // registration the server took but could not apply as asked. Each is logged, but for the one of
+        // the log folder report at logFolderPath, which LogFolderReporter says (#2118).
+        private Dictionary<string, string> ReadRegistrationErrors(string body, string logFolderPath)
         {
             if (string.IsNullOrEmpty(body))
                 return null;
@@ -481,7 +492,8 @@ namespace HSMDataCollector.Client.Session
                     return null;
 
                 foreach (var error in errors)
-                    _logger?.Error($"Command request for {error.Key} has been faulted. {error.Value}.");
+                    if (error.Key != logFolderPath)
+                        _logger?.Error($"Command request for {error.Key} has been faulted. {error.Value}.");
 
                 return errors;
             }

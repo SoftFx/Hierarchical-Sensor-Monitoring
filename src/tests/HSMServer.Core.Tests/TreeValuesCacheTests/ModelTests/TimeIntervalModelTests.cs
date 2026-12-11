@@ -32,7 +32,8 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests.ModelTests
         {
             Assert.Equal(expected, policy.RetentionCutoff(Now));
 
-            // Retention removes history (TimeIsUp of the oldest possible row) exactly when there is a cutoff.
+            // The pass clears a history that starts before the cutoff, and no history starts below DateTime.MinValue: it
+            // removes history exactly when there is a cutoff. TimeIsUp says the same of the oldest possible row.
             Assert.Equal(expected is not null, policy.TimeIsUp(DateTime.MinValue));
         }
 

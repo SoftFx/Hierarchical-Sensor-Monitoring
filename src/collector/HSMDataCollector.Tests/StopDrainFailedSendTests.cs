@@ -24,7 +24,9 @@ namespace HSMDataCollector.Tests
     /// <see cref="IDataSender"/>: nothing here depends on the built-in HTTP client.
     ///
     /// Nothing is timed: a send that should not happen is seen as a recorded send, not as a
-    /// stop that took long. Compiled into both collector test projects (net472 and net8.0).
+    /// stop that took long. Neither are the stop's clocks (#2131): the stop waits for the queue
+    /// loops however long they take, and the drain's budget is never spent, unless a test sets
+    /// them itself. Compiled into both collector test projects (net472 and net8.0).
     /// </summary>
     public sealed class StopDrainFailedSendTests
     {
@@ -136,10 +138,107 @@ namespace HSMDataCollector.Tests
             Assert.Contains(4242, sender.DeliveredInts);
         }
 
+        // #2131: on a busy host the continuation of a queue's loop can wait for a thread longer than the stop's bound
+        // for that loop (1 s here), and the stop gives the loop up. The registrations of a command loop given up were
+        // left out of the drain, and the stop sent the values only. The hold below keeps the command loop past its
+        // bound in the log call that follows its failed send, as a thread-starved continuation would.
+        [Fact]
+        public async Task Registrations_of_a_loop_the_stop_gave_up_are_drained_once_it_has_ended()
+        {
+            var sender = new ScriptedSender { Mode = SenderMode.CommandsDown };
+            var hold = new CommandLoopHold();
+
+            try
+            {
+                using (var collector = CreateCollector(sender))
+                {
+                    collector.AddCustomLogger(hold);
+
+                    // The loops' real bound, which the held loop misses; let go once the stop has given the loop up: the
+                    // drain's budget is made after the loops' stop. The budget is held, so the end of the loop is not
+                    // raced against a clock.
+                    collector.QueueLoopStopWaitForTests = wait => wait;
+                    collector.StopDrainBudgetForTests = budget =>
+                    {
+                        hold.Release();
+                        return new CancellationTokenSource();
+                    };
+
+                    var data = collector.CreateIntSensor("failed-send/held-registration");
+                    await collector.Start();
+
+                    Assert.True(hold.WaitHeld(Timeout), "The command loop never logged its failed registration.");
+
+                    data.AddValue(4242);
+
+                    sender.Mode = SenderMode.CommandsDownAtStop;
+
+                    await collector.Stop();
+                }
+            }
+            finally
+            {
+                hold.Release();
+            }
+
+            // As if the loop had stopped in time: the registrations first, then the values.
+            Assert.Equal(new[] { SendKind.Command, SendKind.Data }, sender.SendsIn(SenderMode.CommandsDownAtStop));
+            Assert.Contains(4242, sender.DeliveredInts);
+
+            Assert.Contains("Command queue processor did not stop within 00:00:01. IDataSender may ignore cancellation.", hold.Errors);
+            Assert.Contains("Command queue processor stopped after the stop had given it up; its queue is drained within the stop budget.", hold.Infos);
+        }
+
+        // #2131, rule 8: a loop that does not end within the drain's budget keeps its queue out of the drain, and what
+        // that queue still holds when the collector is disposed is lost with it, said with its count.
+        [Fact]
+        public async Task Registrations_of_a_loop_that_did_not_end_within_the_budget_are_counted_at_dispose()
+        {
+            var sender = new ScriptedSender { Mode = SenderMode.CommandsDown };
+            var hold = new CommandLoopHold();
+
+            try
+            {
+                using (var collector = CreateCollector(sender))
+                {
+                    collector.AddCustomLogger(hold);
+
+                    // The loops' real bound, which the held loop misses. The budget is spent before the drain begins, and
+                    // the loop is still held.
+                    collector.QueueLoopStopWaitForTests = wait => wait;
+                    collector.StopDrainBudgetForTests = budget =>
+                    {
+                        var spent = new CancellationTokenSource();
+                        spent.Cancel();
+                        return spent;
+                    };
+
+                    collector.CreateIntSensor("failed-send/lost-registration");
+                    await collector.Start();
+
+                    Assert.True(hold.WaitHeld(Timeout), "The command loop never logged its failed registration.");
+
+                    sender.Mode = SenderMode.CommandsDownAtStop;
+
+                    await collector.Stop();
+                }
+            }
+            finally
+            {
+                hold.Release();
+            }
+
+            Assert.Empty(sender.SendsIn(SenderMode.CommandsDownAtStop));
+            Assert.DoesNotContain(hold.Infos, info => info.StartsWith("Command queue processor stopped after the stop had given it up"));
+            Assert.Contains("Command queue discarded 1 item(s) during collector shutdown.", hold.Infos);
+        }
+
 
         private static DataCollector CreateCollector(IDataSender sender)
         {
-            return new DataCollector(new CollectorOptions
+            // The stop's clocks are out of the way (#2131): on a busy host a loop's continuation can wait past its
+            // bound for a thread, and the drain behind it past its budget.
+            var collector = new DataCollector(new CollectorOptions
             {
                 AccessKey = "failed-send-key",
                 ClientName = "failed-send-client",
@@ -153,6 +252,11 @@ namespace HSMDataCollector.Tests
                 ExceptionDeduplicatorWindow = TimeSpan.FromMinutes(10),
                 MaxDeduplicatedMessages = 100,
             });
+
+            collector.QueueLoopStopWaitForTests = _ => System.Threading.Timeout.InfiniteTimeSpan;
+            collector.StopDrainBudgetForTests = _ => new CancellationTokenSource();
+
+            return collector;
         }
 
 
@@ -258,6 +362,69 @@ namespace HSMDataCollector.Tests
                         _deliveredInts.AddRange(values.OfType<IntSensorValue>().Select(v => v.Value));
 
                 return new ValueTask<PackageSendingInfo>(new PackageSendingInfo(1, 200, null));
+            }
+        }
+
+        /// <summary>
+        /// Holds the command queue's loop in the log call that follows its first failed send, until
+        /// <see cref="Release"/>. Records the Info and Error lines.
+        /// </summary>
+        private sealed class CommandLoopHold : ICollectorLogger
+        {
+            private readonly ManualResetEventSlim _held = new ManualResetEventSlim();
+            private readonly ManualResetEventSlim _released = new ManualResetEventSlim();
+            private readonly List<string> _infos = new List<string>();
+            private readonly List<string> _errors = new List<string>();
+
+            private int _holds;
+
+            internal List<string> Infos
+            {
+                get
+                {
+                    lock (_infos)
+                        return _infos.ToList();
+                }
+            }
+
+            internal List<string> Errors
+            {
+                get
+                {
+                    lock (_errors)
+                        return _errors.ToList();
+                }
+            }
+
+            internal bool WaitHeld(TimeSpan timeout) => _held.Wait(timeout);
+
+            internal void Release() => _released.Set();
+
+            public void Debug(string message) => HoldOnce(message);
+
+            public void Info(string message)
+            {
+                lock (_infos)
+                    _infos.Add(message);
+            }
+
+            public void Error(string message)
+            {
+                lock (_errors)
+                    _errors.Add(message);
+
+                HoldOnce(message);
+            }
+
+            public void Error(Exception ex) { }
+
+            private void HoldOnce(string message)
+            {
+                if (!message.StartsWith("Queue: Command,", StringComparison.Ordinal) || Interlocked.Exchange(ref _holds, 1) == 1)
+                    return;
+
+                _held.Set();
+                _released.Wait();
             }
         }
 

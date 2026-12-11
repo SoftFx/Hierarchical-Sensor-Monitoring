@@ -70,6 +70,8 @@ namespace HSMDataCollector.DefaultSensors.Windows
     /// alone) and re-validated on every read: when Windows reshuffles instance indexes after a neighbor
     /// process exits ("App#1" becomes "App"), the counter re-resolves instead of silently reporting
     /// another process's data.
+    /// The binding is the PID counter and the value counter of one instance, bound, read and released
+    /// together.
     /// </summary>
     internal sealed class ProcessAwarePerformanceCounter : IPerformanceCounter
     {
@@ -97,30 +99,36 @@ namespace HSMDataCollector.DefaultSensors.Windows
         {
             var counterInstance = new ProcessAwarePerformanceCounter(source, category, counter, pidCounterName, instanceFilter, processId);
 
-            return counterInstance.TryBind() ? counterInstance : null;
+            return counterInstance.TryBind(out _) ? counterInstance : null;
         }
 
         public double NextValue()
         {
-            if (!IsBindingStillOurs())
+            // Taken from the fields and used from here. The sensor's stop (WindowsSensorBase.StopAsync)
+            // disposes this counter before it stops the collect loop, so a collect can be in this read
+            // when the fields are cleared; a released counter still answers (#2154).
+            var pidCounter = _pidCounter;
+            var valueCounter = _valueCounter;
+
+            if (pidCounter == null || valueCounter == null || !IsBindingStillOurs(pidCounter))
             {
                 DisposeCounters();
 
-                if (!TryBind())
+                if (!TryBind(out valueCounter))
                     throw new InvalidOperationException(
                         $"Performance counter instance for '{_instanceFilter}' (pid {_processId}) disappeared from category '{_category}'.");
             }
 
-            return _valueCounter.NextValue();
+            return valueCounter.NextValue();
         }
 
         public void Dispose() => DisposeCounters();
 
-        private bool IsBindingStillOurs()
+        private bool IsBindingStillOurs(IPerformanceCounter pidCounter)
         {
             try
             {
-                return (int)_pidCounter.NextValue() == _processId;
+                return (int)pidCounter.NextValue() == _processId;
             }
             catch
             {
@@ -129,7 +137,11 @@ namespace HSMDataCollector.DefaultSensors.Windows
             }
         }
 
-        private bool TryBind()
+        /// <summary>
+        /// Binds to the instance of this category whose PID counter reads <see cref="_processId"/>:
+        /// stores both counters and gives the value counter back for the caller to read.
+        /// </summary>
+        private bool TryBind(out IPerformanceCounter valueCounter)
         {
             foreach (var name in _source.GetInstanceNames(_category) ?? new string[0])
             {
@@ -147,17 +159,23 @@ namespace HSMDataCollector.DefaultSensors.Windows
                         continue;
                     }
 
-                    _pidCounter = pidCounter;
-                    _valueCounter = _source.Create(_category, _counter, name);
-                    return true;
+                    valueCounter = _source.Create(_category, _counter, name);
                 }
                 catch
                 {
-                    // The candidate disappeared between enumeration and the PID read — try the next one.
+                    // The candidate disappeared between enumeration and the creation of its counters — try the next one.
                     pidCounter?.Dispose();
+                    continue;
                 }
+
+                // Stored together, once both exist: a candidate whose value counter cannot be created
+                // is no binding (#2154).
+                _valueCounter = valueCounter;
+                _pidCounter = pidCounter;
+                return true;
             }
 
+            valueCounter = null;
             return false;
         }
 

@@ -156,15 +156,18 @@ by `find_package(hsm_collector)` tracks this ABI semver.
 
 Version history:
 
-- **0.19.0** (#2118 part 5b) — additive: a module declares the kinds of its logs with its folder.
-  `hsm_log_kind_t` and `hsm_collector_report_log_folder_with_kinds`; the recorded report text gains `"Kinds"`
-  when the module declares any. C++: `hsm::collector::LogKind` and `Collector::ReportLogFolder(folder, kinds)`.
-  See "The kinds a module declares (0.19.0)" below.
-- **0.18.0** (#2118 part 4) — additive: a module names its log folder to the server.
-  `hsm_collector_report_log_folder`, and the recorded reports `hsm_collector_log_folder_report_count` /
-  `hsm_collector_get_log_folder_report_json` (the count is of every report recorded; only the last two texts are kept). C++:
-  `Collector::ReportLogFolder` (noexcept, true when accepted), `LogFolderReportCount`, `LogFolderReportJson`.
-  See "The module's log folder (0.18.0)" below.
+- **0.20.0** (#2040) — additive: one GET on the collector's server for the host, `hsm_collector_server_get` (with
+  the callbacks `hsm_server_get_response_callback_t` and `hsm_server_get_cancel_callback_t`). The HSM agents fetch
+  what a server directive names with it, over the collector's own address, TLS settings, request timeout and
+  headers. Nothing else changes: no sensor, command or wire format. See "A GET on the collector's server (0.20.0)"
+  below.
+- **0.19.0** (#2118 parts 4 and 5b; 0.18.0 was never released) — additive: a module names its log folder to the
+  server and declares the kinds of its logs with it. `hsm_collector_report_log_folder`, `hsm_log_kind_t` and
+  `hsm_collector_report_log_folder_with_kinds`, and the recorded reports `hsm_collector_log_folder_report_count` /
+  `hsm_collector_get_log_folder_report_json` (the count is of every report recorded; only the last two texts are kept;
+  the text has `"Kinds"` when the module declares any). C++: `hsm::collector::LogKind`, `Collector::ReportLogFolder(folder)`
+  and `(folder, kinds)` (noexcept, true when accepted), `LogFolderReportCount`, `LogFolderReportJson`.
+  See "The module's log folder (0.19.0)" and "The kinds a module declares (0.19.0)" below.
 - **0.15.2** (#1848, table sensors step 6) — no ABI change: every WebSocket send of the collector (the session,
   the table connection) ends by its timeout or a cancel on every TLS backend. Before, on Windows with TLS (libcurl's
   Schannel backend), a send to a server that stopped reading waited inside libcurl until the server read again, and
@@ -604,32 +607,43 @@ hsm_large_file_watch_release(w);                             /* stops watching *
   and the outcome stays `CANCELLED`; once the collector has the server's `stored` and has decided the delete, the
   outcome is `STORED` (and `source_deleted` says whether the delete was done).
 
-## The module's log folder (0.18.0)
+## The module's log folder (0.19.0)
 
 `hsm_collector_report_log_folder(collector, folder)` names the folder the collector's module (the `module`
 option) writes its logs to. The server keeps it per product (the access key's), host (the `computer_name`
-option) and module, and reads the folder through the kinds the product's type names for the module.
+option) and module, and reads the folder through the kinds the product's type names for the module. HSMServer
+takes the report from 3.46.8 on (#2118); an older server refuses it.
 
 - **Refusals.** `HSM_RESULT_INVALID_ARGUMENT` for a NULL collector and a NULL or whitespace-only folder;
-  `HSM_RESULT_INVALID_STATE` when the collector has no module (empty or whitespace-only) or is disposed.
-  Every refusal is logged through the error channel ("The log folder was not reported: ...", the logger and
-  `.module/Collector errors`) and keeps the folder reported before. The folder itself is sent as given.
-- **When it is sent.** The last folder accepted is kept. Every Start sends it, after the Start's registration
-  batch; a call while the collector is starting or running is sent on the worker's next send cycle (before
-  that cycle's values, like a runtime registration); a call while it is stopped (or stopping) is sent by the
-  next Start. The stop drain sends one still due, within the stop budget; one it cannot deliver goes with the
-  next Start.
+  `HSM_RESULT_INVALID_STATE` when the collector has no module (empty or whitespace-only) or is disposed. The
+  module is checked first, as in the managed collector. Every refusal is logged through the error channel
+  ("The log folder was not reported: ...", the logger and `.module/Collector errors`) and keeps the folder
+  reported before. While the collector is stopped, before its first Start included, that sensor takes no values,
+  so such a refusal is in the logger only (the managed collector keeps it for the next Start, #1772). The folder
+  itself is sent as given.
+- **When it is sent.** The last folder accepted is kept. Every Start sends it, after
+  it has posted the registrations; a call while the collector is running is sent at once, one while it is starting
+  goes with that Start, in place of the folder kept before; a call while it is stopped (or stopping) is sent by the
+  next Start. It goes on a thread of its own, started by the first report, so the registrations and the values never
+  wait for the answer to it; registrations that wait go first, for 15 s at most (no strict order: do not count on
+  it), and on the session transport it waits for a session. A stop cuts an attempt in flight and does not wait
+  for a retry; its drain sends a report that has had no attempt yet, after the values and within the stop budget.
+  An attempt cut before anything of it was given to the connection is none, so a report called right before a stop
+  on a session is not lost; one whose request may have left is not sent again in that stop.
 - **Wire.** A `LogFolderRequest` (`"Type":1`, `Command.LogFolder`) in `POST /api/sensors/commands`, or the
   session's `commands` frame: `{"Type":1,"ComputerName":"host-a","Module":"Api","Folder":"/var/log/api",
   "Key":null,"Path":"host-a/Api"}`, `ComputerName` null when the collector has none and `Path` the module's
   node (computer and module joined as sensor paths join them). Strings escape as the rest of the wire
   (System.Text.Json's default encoder). **Always in a request of its own**: a server that predates the
-  command refuses the whole body with 400, and a 4xx on a commands request is final, so registrations in
-  the same body would be lost.
-- **Failures.** No session, no answer or a 5xx: posted again on the next send cycle; only the latest folder
-  waits (no queue). A 4xx: final, logged as an error naming the status and saying a server that predates log
-  folder reports does not take them. A 200 whose per-path errors name the node: logged as an error, not
-  posted again. In each final case the next Start (or report) sends it again.
+  command refuses the whole body, and registrations in the same body would be lost.
+- **Failures.** A 4xx: final, logged as an error naming the status and saying a server that predates log folder
+  reports does not take them (HSMServer answers 400 to a command it does not know from 3.43.0 on). No answer or
+  a 5xx: posted again after 15 s, then twice as long each time, up to 30 min, for as long as the collector runs,
+  and logged as an error once per status, not per attempt (HSMServer before 3.43.0 answers 500 for good). Only
+  the latest folder waits (no queue): a newer report replaces it and goes at once. A 200 whose per-path
+  errors name the node: logged as an error with the server's text ("The server refused the log folder report of
+  host-a/Api: ...", the words of the managed collector), not posted again. In each final case the next Start (or
+  report) sends it again.
 - **Recording.** Each report is recorded in the canonical text of the conformance corpus
   (`{"Command":"LogFolder","Path":..,"ComputerName":..|null,"Module":..,"Folder":..}`) when it is due to be
   sent (at Start with a folder; at a call while starting or running), on every build and transport, like the
@@ -674,11 +688,33 @@ hsm_result_t r = hsm_collector_report_log_folder_with_kinds(collector, "/var/log
 - **Wire.** `"Kinds"` right after `"Folder"`, in the order of the array, each kind's members `Name`, `Mask`,
   `StartPattern`, `Vrl`: `{"Type":1,...,"Folder":"/var/log/api","Kinds":[{"Name":"event","Mask":"*.log",
   "StartPattern":null,"Vrl":null}],"Key":null,"Path":"host-a/Api"}`. A report without kinds has no member, byte
-  for byte the 0.18.0 report. Byte-identical to the managed `ReportLogFolder(folder, kinds)` (the paired golden
+  for byte the report of `hsm_collector_report_log_folder`. Byte-identical to the managed `ReportLogFolder(folder, kinds)` (the paired golden
   tests `NativeWireLogFolderJsonMatchesNetByteLayout` / `WireFormatGoldenLockTests`).
 - **Recording.** The canonical text gains `,"Kinds":[{"Name":..,"Mask":..,"StartPattern":..|null,"Vrl":..|null},..]`
   after the folder when the report declares kinds. Scenario: the `report_log_folder_with_kinds` cases of
   `tests/conformance/collector/log_folder_contract.hsmtest`.
+
+## A GET on the collector's server (0.20.0)
+
+`hsm_collector_server_get(collector, path, max_body_bytes, on_response, should_cancel, user_data)` does one GET on
+the collector's server for the host, so a host needs no HTTP stack of its own to fetch what a server directive
+names (the agents: `GET /api/agent/log-configuration`).
+
+- **Request.** `path` is appended to the server root (`<scheme>://<host>[:<port>]`). It starts with one `/` (not
+  `//`) and is at most 2048 printable ASCII characters without spaces; a query is allowed. The headers are `Key`,
+  `ClientName` and the extra request headers; the TLS settings and the request timeout are the collector's. No
+  redirect is followed. Each call has a connection of its own.
+- **Answer.** Any HTTP status is an answer: `on_response` is called once, on the calling thread, with the status and
+  the body (valid during the call only), and the result is `HSM_RESULT_OK`.
+- **Limits.** `max_body_bytes` (above 0) is required; a larger body is `HSM_RESULT_LIMIT_EXCEEDED` and never reaches
+  the host. `should_cancel` (NULL: none) is polled during the transfer, about once a second; true ends it.
+- **Failures.** `HSM_RESULT_INTERNAL_ERROR` for a transfer that failed or was cancelled (`hsm_collector_last_error`
+  says why, with the path without its query); `HSM_RESULT_INVALID_ARGUMENT` for a bad path, no callback or no limit;
+  `HSM_RESULT_INVALID_STATE` for a disposed collector and in a build without `HSM_COLLECTOR_HTTP`. Nothing is logged.
+- **Threads.** It blocks the caller for up to the request timeout: never call it from a collector callback. The
+  collector need not be started.
+
+The managed collector has no counterpart: a managed host has `HttpClient`.
 
 ## Alerts (registration payload)
 

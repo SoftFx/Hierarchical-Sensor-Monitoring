@@ -379,6 +379,33 @@ namespace HSMDataCollector.Tests
         }
 
 
+        [Fact]
+        public async Task A_second_period_refused_before_Start_reaches_Collector_errors_after_Start()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                return;
+
+            // #1772, the issue's repro: no logger, so the sensor is the host's only way to see the refusal.
+            var sender = new PreStartCollectorErrorsTests.ErrorRecordingSender();
+
+            using (var collector = CreateCollector(sender))
+            {
+                collector.Windows.AddCollectorErrors();
+                collector.Windows.AddNetworkConnectionFailuresRate(TimeSpan.FromSeconds(30));
+                collector.Windows.AddNetworkConnectionFailuresRate(TimeSpan.FromSeconds(45));
+
+                await collector.Start();
+
+                Assert.True(await sender.WaitForAsync(v => v.Contains("already added with a period of 00:00:30") && v.Contains("00:00:45"), TimeSpan.FromSeconds(15)),
+                            "The refused period never reached Collector errors.");
+
+                await collector.Stop();
+            }
+
+            Assert.Single(sender.Errors, v => v.Contains("already added with a period of 00:00:30"));
+        }
+
+
         // The monitor and its rate sensor are registered one after the other, and the storage can
         // take the first and refuse the second. The two cases below are the two ways it does.
 

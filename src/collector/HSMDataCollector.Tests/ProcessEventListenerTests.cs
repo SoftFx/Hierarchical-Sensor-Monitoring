@@ -148,6 +148,19 @@ namespace HSMDataCollector.Tests
             }
         }
 
+        [Theory]
+        [InlineData(5, 5)]
+        [InlineData(1, 1)]
+        [InlineData(2.5, 2.5)]
+        [InlineData(0.2, 1)]
+        [InlineData(0, 1)]
+        [InlineData(-3, 1)]
+        [InlineData(double.NaN, 1)]
+        public void Counter_interval_is_at_least_one_second(double requested, double expected)
+        {
+            Assert.Equal(expected, ProcessEventListener.NormalizeInterval(requested));
+        }
+
         [Fact]
         public void Other_event_names_are_ignored()
         {

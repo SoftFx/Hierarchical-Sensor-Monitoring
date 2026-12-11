@@ -10,12 +10,18 @@
 // Both run as the installed exe — the binary the HSMAgent service is registered with, wherever the
 // agent is installed (#1812) — and refuse any other copy (one run from a downloaded bundle): the
 // version they compare is the one compiled into the exe that runs them, and only the service's own
-// binary can be swapped under the service. --update then goes on, in this very process:
-//   1. Refuse a service whose start type is disabled: the health gate could not start it.
-//   2. Download GET /api/agent/exe (Key header), verify the SHA-256 against the manifest, stage
+// binary can be swapped under the service. --update then goes on, in this very process: the checks
+// of Prepare that say what to do — the installed service, this exe, elevation, the config and the
+// manifest, none of which changes anything — and then, under the lock:
+//   1. One at a time on a machine (UpdateLock, a file of the data directory held open until the
+//      command ends): a second --update, while one runs, is refused with exit 1 before anything
+//      is changed. It would stage its binary while the first is in its health gate, and stop the
+//      service under that gate.
+//   2. Refuse a service whose start type is disabled: the health gate could not start it.
+//   3. Download GET /api/agent/exe (Key header), verify the SHA-256 against the manifest, stage
 //      the file as hsm-agent.new.exe — held open until the service is stopped, so that a service
 //      started again meanwhile cannot delete it as a leftover.
-//   3. ApplyStagedUpdate (apply_update.cpp): stop, swap, start, the health gate, the rollback.
+//   4. ApplyStagedUpdate (apply_update.cpp): stop, swap, start, the health gate, the rollback.
 //
 // Exit codes, apart from the agent's usual 1 (error), so that a script or an orchestrator can tell
 // the outcomes apart:
@@ -377,8 +383,23 @@ namespace hsm::agent
         // The binary is installed only over a connection that proves what it is, unless the
         // administrator accepted that it does not.
         const UntrustedCertificate policy = allow_untrusted ? UntrustedCertificate::AsTheConfigSays : UntrustedCertificate::Refused;
+        // The checks that say what to do come first, with no lock held: the installed exe, the
+        // elevation, the installed service, the config and the manifest. Prepare changes nothing,
+        // so two runs may pass it at once — they are kept apart where it matters, under the lock.
         if (!Prepare(config_path, policy, L"--update", registration, config, offered, error))
             return error.empty() ? 1 : Refuse(error);
+
+        // One at a time, for everything that changes anything: the download, the staging, the
+        // swap. A second --update, staging its binary while this one is in its health gate, would
+        // stop the service under the gate: a good version rolled back. The lock is a file of the
+        // data directory (UpdateLock): only SYSTEM and Administrators can hold it (#1279), and the
+        // only process that takes it is --update.
+        const UpdateLock one{ ProgramDataAgentDir() + L"\\" + kUpdateLockFile };
+        if (one.state() == UpdateLock::State::HeldByAnother)
+            return Refuse("another --update is running on this machine; nothing is changed. Run it again once that one has ended");
+        if (one.state() == UpdateLock::State::NotTaken)
+            return Refuse("cannot take the lock that keeps updates one at a time on this machine (error " + std::to_string(one.error()) +
+                          "); nothing is changed");
 
         // Said, not refused: the flag is harmless when it has nothing to do.
         if (allow_untrusted && !config.allow_untrusted_certificate)

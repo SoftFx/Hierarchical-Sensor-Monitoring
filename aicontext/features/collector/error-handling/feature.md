@@ -44,9 +44,23 @@ DataCollector must never crash the host application. All exceptions from sensor 
 - Cleanup runs on a `ScheduledTaskHandle` through the per-collector scheduler.
 - Lock protects the cache; `_messagesToDelete` is a reused scratch list (safe under the lock).
 
+### Errors reported while the collector takes no values (#1772)
+
+A sensor value is taken only while the collector accepts data (Starting, Running, Stopping). An error the deduplicator lets through at another time goes to the log at once, as always, and is **kept** for `Collector errors` (`Core/PendingCollectorErrors.cs`) — before the first `Start()` (the configuration mistakes of a host: a second `AddNetworkConnectionFailuresRate` with another period, a refused sensor, an unsupported OS call) and between a `Stop()` and the next `Start()`. Before, such an error reached the log only, so a host without a logger never saw it, and the deduplication window then hid its repeats.
+
+- **Delivered when the collector becomes Running**, before the `Running` handlers and after the sensors are registered (`DataProcessor.OnRunning`, called under the lifecycle gate right after `CompleteStart`). A failed start (rollback to Stopped) keeps them for the next Start.
+- **One value per message**, with the number of times it was let through meanwhile in the deduplicator's wording (`message N times`). With a deduplication window, repeats inside the window are counted by the deduplicator and reported when the window ends, as for a running collector; the kept value stands for the reports the deduplicator let through before Start.
+- **Bounded** by `MaxDeduplicatedMessages` distinct messages (the deduplicator's own bound). When full, the oldest kept message is dropped and counted; the delivery ends with `N more collector error(s) reported while the collector was not running were not kept: more than M different errors waited for the start.` Each dropped one is in the log already.
+- **`AddCollectorErrors()` order does not matter before Start**: the sensor is looked up at delivery. A host that never adds it gets nothing on the wire; the kept errors are dropped at Running (not accumulated), and a collector never started keeps at most the bound and frees it on `Dispose()`. A report after `Dispose()` is not kept.
+- **Starting and Stopping** take values, so an error then goes straight to the sensor as before.
+- **A send the collector refuses is kept too.** The send says whether the collector or its queue refused the value because it no longer takes values (`CollectorErrorsSensor.SendCollectorErrorRefusedByStoppedCollector` → `SensorBase.SendValueRefusedByStoppedCollector` → `DataProcessor.AddValue`, all internal). That covers a Stop that ends between the check and the send, and an error raised during Stopping after the data queue was drained (the server's refusal of a log folder report the drain sent last, #2118): both are delivered at the next Running. If a delivery ran in between (the collector was started again), the error is sent again instead of kept; that can happen only once per full Stop and Start, so there is no busy loop.
+- **Thread safety**: the "send now or keep" decision and the take of the kept errors happen under one lock, and the status is Running before the take, so an error reported concurrently with `Start()` is delivered exactly once (`Errors_reported_from_many_threads_across_Start_arrive_once_each` holds the start in Starting and asserts that both paths were taken; `Error_refused_because_a_Stop_ended_between_check_and_send_is_kept_for_the_next_Start` forces the Stop between check and send through a test hook). A failing send never reaches the reporter.
+- Tests: `PreStartCollectorErrorsTests` (net472 in the unit project, net8.0 linked into the integration project) and `TcpFailureRateTests.A_second_period_refused_before_Start_reaches_Collector_errors_after_Start` (the issue's repro, asserted on the sensor value).
+- The native collector does not keep them yet (`PostCollectorError` posts through `AddValueJson`, which drops a value while the collector is not accepting data); see the parity note under "Native port".
+
 ### Diagnostic Sensors
 
-- `CollectorErrors` — receives deduplicated error messages.
+- `CollectorErrors` — receives deduplicated error messages, including those reported before Start (above).
 - `QueueOverflow` — overflow + retry-drop counts per queue; lost table rows under the queue "Table rows" (#1846, `table-sensors/feature.md`).
 - `PackageProcessTime`, `PackageDataCount`, `PackageContentSize` — send statistics; suppressed after the stop drain boundary (#1075, see `data-pipeline/feature.md`).
 
@@ -56,7 +70,8 @@ DataCollector must never crash the host application. All exceptions from sensor 
 
 | File | Purpose |
 |---|---|
-| `Exceptions/MessageDeduplicator.cs` | Bounded dedup cache with periodic cleanup |
+| `Exceptions/MessageDeduplicator.cs` | Bounded dedup cache with periodic cleanup; an internal overload hands the receiver the message and its count apart (#1772) |
+| `Core/PendingCollectorErrors.cs` | Sends a let-through error to `Collector errors`, or keeps it (bounded, coalesced) until the collector runs (#1772) |
 | `Logging/LoggerManager.cs`, `NLogLogger.cs`, `ICollectorLogger.cs`, `LoggerOptions.cs` | Logging stack (NLog default, custom loggers, swallow-all) |
 | `Core/DataProcessor.cs` | Routing entry points (AddException, AddQueueLoopError, AddError, ReportRejectedPackage, LogDroppedValue, the stop-time overflow report) |
 | `Core/DataCollector.cs` | Lifecycle event isolation, dispose isolation |
@@ -92,5 +107,7 @@ Verified by `native_logger_*`, `native_metric_sample_error_is_reported` and
 [`docs/native-collector-c-abi.md`](../../../../docs/native-collector-c-abi.md).
 
 ## Known Issues / Limitations
+
+- Native parity gap (#1772): an error the native collector reports while it is not accepting data (before Start, between runs) reaches the log sink only — `PostCollectorError` → `AddValueJson` returns without enqueueing — and an error reported before `HSM_DEFAULT_COLLECTOR_ERRORS` is added has no path at all. The managed collector keeps them for the next Running (above). A `ReportLogFolder` call refused while the collector is stopped (no module, a blank folder, a bad kind; #2118) is such an error. An error raised during Stopping after the drain is not: it stays in the native value queue and the next Start sends it, as in the managed collector (`LogFolderReportTests.A_refusal_of_the_report_the_drain_sends_is_logged_once_and_sent_once_by_the_next_Start`).
 
 - Deduplication is exact-string; messages differing only by timestamp/address are not grouped.

@@ -902,7 +902,7 @@ Modules:
   (`probe_only/log_configuration.rs`, `Inbox`); a source of its own (1 s tick) acts on it once it has
   held for 2 s (a burst costs one fetch), fetches `GET
   /api/agent/log-configuration?platform=linux` through the collector (`hsm_collector_server_get`,
-  collector 0.17.0: the collector's own address, TLS settings, request timeout, `Key` and extra
+  collector 0.20.0: the collector's own address, TLS settings, request timeout, `Key` and extra
   headers; libcurl only, no HTTP or JSON code of the probe's), at most **4 MiB** (a quarter of the helper's 16, for
   the memory budget below), checks it with the
   helper's own parser, and writes it atomically to
