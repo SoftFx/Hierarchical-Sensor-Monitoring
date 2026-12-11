@@ -56,6 +56,16 @@ hsm::collector::Collector& DataCollectorImplWrapper::Native()
 	return impl->Native();
 }
 
+bool DataCollectorImplWrapper::ReportLogFolder(const std::string& folder)
+{
+	return impl->ReportLogFolder(folder);
+}
+
+bool DataCollectorImplWrapper::ReportLogFolder(const std::string& folder, const std::vector<LogKind>& kinds)
+{
+	return impl->ReportLogFolder(folder, kinds);
+}
+
 void DataCollectorImplWrapper::InitializeSystemMonitoring(bool is_cpu, bool is_free_ram, bool is_time_in_gc)
 {
 	impl->InitializeSystemMonitoring(is_cpu, is_free_ram, is_time_in_gc);
@@ -271,6 +281,16 @@ void DataCollectorProxy::UseHttpTransport()
 hsm::collector::Collector& DataCollectorProxy::Native()
 {
 	return impl_wrapper->Native();
+}
+
+bool DataCollectorProxy::ReportLogFolder(const std::string& folder)
+{
+	return impl_wrapper->ReportLogFolder(folder);
+}
+
+bool DataCollectorProxy::ReportLogFolder(const std::string& folder, const std::vector<LogKind>& kinds)
+{
+	return impl_wrapper->ReportLogFolder(folder, kinds);
 }
 
 void DataCollectorProxy::InitializeSystemMonitoring(bool is_cpu, bool is_free_ram, bool is_time_in_gc)

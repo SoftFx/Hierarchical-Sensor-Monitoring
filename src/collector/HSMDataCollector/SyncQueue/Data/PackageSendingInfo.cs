@@ -1,4 +1,5 @@
-﻿using System.Net.Http;
+﻿using System.Collections.Generic;
+using System.Net.Http;
 
 namespace HSMDataCollector.SyncQueue.Data
 {
@@ -36,6 +37,7 @@ namespace HSMDataCollector.SyncQueue.Data
             Settled = null;
             DroppedCount = 0;
             IsTransportDown = false;
+            PathErrors = null;
             Error = !IsSuccess ? response == null ? exception : DescribeFailure(response, serverMessage: null) : null;
         }
 
@@ -54,6 +56,7 @@ namespace HSMDataCollector.SyncQueue.Data
             Settled = null;
             DroppedCount = 0;
             IsTransportDown = false;
+            PathErrors = null;
         }
 
         /// <summary>
@@ -72,7 +75,14 @@ namespace HSMDataCollector.SyncQueue.Data
         /// </summary>
         internal bool IsTransportDown { get; }
 
-        private PackageSendingInfo(double contentSize, bool isSuccess, int? statusCode, string error, bool[] settled, int droppedCount, bool isTransportDown)
+        /// <summary>
+        /// For a command package the server took: what it refused in it, by the path of the command. The send is a success
+        /// all the same. Null when a sender does not say.
+        /// </summary>
+        internal IReadOnlyDictionary<string, string> PathErrors { get; }
+
+        private PackageSendingInfo(double contentSize, bool isSuccess, int? statusCode, string error, bool[] settled, int droppedCount, bool isTransportDown,
+                                   IReadOnlyDictionary<string, string> pathErrors = null)
         {
             ContentSize = contentSize;
             IsSuccess = isSuccess;
@@ -81,7 +91,12 @@ namespace HSMDataCollector.SyncQueue.Data
             Settled = settled;
             DroppedCount = droppedCount;
             IsTransportDown = isTransportDown;
+            PathErrors = pathErrors;
         }
+
+        /// <summary>This result with the per-path errors of the server's answer.</summary>
+        internal PackageSendingInfo WithPathErrors(IReadOnlyDictionary<string, string> errors) =>
+            new PackageSendingInfo(ContentSize, IsSuccess, StatusCode, Error, Settled, DroppedCount, IsTransportDown, errors);
 
         /// <summary>Nothing reached the server, or no answer came back: there is no status.</summary>
         internal static PackageSendingInfo NotSent(string reason, bool[] settled = null, int droppedCount = 0) =>

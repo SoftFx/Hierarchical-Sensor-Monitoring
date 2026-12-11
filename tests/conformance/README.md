@@ -296,6 +296,8 @@ polls until the expectation holds; `0` checks once.
 | `session_server_hello\|max_frame_bytes\|heartbeat_seconds` | what the hello of the sessions accepted from now on states (default `4194304` and `30`) |
 | `session_server_refuse_upgrades\|status` / `session_server_accept_upgrades` | every upgrade is refused with this HTTP status / upgrades are accepted again (the default) |
 | `session_server_ack\|op\|status` | requests of `op` (`list`, `commands`) are acknowledged with this status from now on (default 200); a status outside 2xx is a failure ack with an `error` text. `0` is no status and is refused: `session_server_stay_silent` leaves a request without an ack |
+| `session_server_ack_containing\|op\|text\|status\|count[\|path\|error]` | (#2118) the next `count` requests of `op` whose frame contains `text` are acknowledged with this status, whatever `session_server_ack` says; `-1` is every one, `0` lifts it. With `path` and `error` (status `200` only) the ack's body is the per-path error `{"<path>":"<error>"}`, how the server names a command it refuses in a request it took; both are plain text that JSON does not escape |
+| `log_folder_retry_delays\|first_ms\|max_ms` | (#2118) the pauses between the attempts of a log folder report the server did not take: the first and the longest (15 s and 30 min by default, twice as long after each failure). Place it before `report_log_folder`. C#: `LogFolderReporter.FirstRetryDelay` / `MaxRetryDelay`; native: `hsm_collector_test_set_log_folder_retry` |
 | `session_server_stay_silent\|count` | the next `count` requests are recorded and get no ack |
 | `session_server_stay_silent_on_list\|text\|count` | (#2013) the next `count` `list` frames that contain `text` are recorded and get no ack; `0` lifts it |
 | `stop_waits_before_value_loops_for_list\|text\|timeout_ms` | (#2013) the next stops, right before they stop the loops that send values (managed: the four queue loops; native: the worker), wait until the server has a `list` request that contains `text`, at most `timeout_ms`; then a `session_server_stay_silent_on_list` still armed is lifted. C#: the seam `DataCollector.BeforeQueueLoopsStopForTests`; native: `large_files::test::BeforeWorkerStop` |
@@ -351,6 +353,23 @@ return to the stop drain when a stop comes before its upload began.
 The verbs and the answers each `file_server_answer_*_next` takes are listed in the fixture's header. Both drivers
 implement every verb (managed 4.2.0, #1888; native 0.16.0, #1887); the native driver runs the fixture in builds with
 large files.
+
+### Module log folder (#2118)
+
+A collector reports where its module writes its logs on this computer (managed `DataCollector.ReportLogFolder`, native
+`hsm_collector_report_log_folder`). The report is a command of its own (`Type` 1, `LogFolderRequest`), sent at every start
+and at once while the collector starts or runs, in a command package (a `POST /commands` body, a session `commands` frame)
+that holds nothing else. Corpus: `collector/log_folder_contract.hsmtest`; what each answer of the server does is in the
+`log_folder_report_*` cases of `collector/session_transport_contract.hsmtest`.
+
+| Verb | Semantics |
+|---|---|
+| `report_log_folder\|folder` | reports the folder (a text token, see **Text tokens**); the call must be taken |
+| `expect_report_log_folder_refused\|folder` | the call is refused (returns false): no module, a blank folder. Nothing is kept or sent |
+| `expect_log_folder_report_count\|count[\|timeout_s]` | the log folder reports sent so far; with a timeout it polls until the count **equals**, without one it checks once. Each report travelled alone: a package that holds one and anything else fails the driver |
+| `expect_log_folder_report_contains\|index\|substring` | a NEGATIVE index counts back from the end (−1 = last); substring of the canonical text `{"Command":"LogFolder","Path":"...","ComputerName":"..."\|null,"Module":"...","Folder":"..."}` — `Path` is the collector's `computer/module` (the module alone without a computer name), strings JSON-escaped; a report that declares kinds (#2118 part 5b) has `,"Kinds":[{"Name":"...","Mask":"...","StartPattern":"..."\|null,"Vrl":"..."\|null},...]` after the folder, in the order of the call, and one without kinds no such member |
+| `report_log_folder_with_kinds\|folder[\|name\|mask\|start_pattern\|vrl]...` | reports the folder with the kinds the module declares (managed `ReportLogFolder(folder, kinds)`, native `hsm_collector_report_log_folder_with_kinds`): four text tokens per kind (`token:null` is a null start pattern or VRL), none for a call that declares no kind; the call must be taken |
+| `expect_report_log_folder_with_kinds_refused\|folder[\|name\|mask\|start_pattern\|vrl]...` | the same call is refused (returns false): a kind whose name or mask is null or blank, or part 4's refusals. The folder and kinds reported before are kept |
 
 ### Tooling
 

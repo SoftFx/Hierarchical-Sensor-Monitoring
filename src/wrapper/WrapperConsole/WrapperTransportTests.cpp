@@ -391,6 +391,56 @@ namespace
 		Require(!AnyUpgradeRequest(server), "a collector on HTTP must never ask for the session");
 	}
 
+	// The module's log folder (#2118): accepted, it reaches the server as a LogFolder command in a commands
+	// frame of its own, naming no host (the wrapper has no computer name); a blank folder is refused.
+	void ReportLogFolderReachesTheServer()
+	{
+		hsm::test::WebSocketTestServer server(SessionServerOptions());
+		hsm_wrapper::DataCollectorProxy proxy(kKey, "http://127.0.0.1", server.Port(), "WrapperTests");
+		auto sensor = proxy.CreateIntSensor("wrapper/log_folder_int", "an int");
+
+		Require(proxy.ReportLogFolder("C:\\Logs\\WrapperTests"), "the folder must be accepted");
+		Require(!proxy.ReportLogFolder("   "), "a blank folder must be refused");
+
+		proxy.Start();
+		const std::string element =
+			"[{\"Type\":1,\"ComputerName\":null,\"Module\":\"WrapperTests\",\"Folder\":\"C:\\\\Logs\\\\WrapperTests\",\"Key\":null,\"Path\":\"WrapperTests\"}]";
+		Require(WaitUntil([&] { return SessionRequests(server, "commands", element) >= 1; }),
+			"the log folder must arrive as a LogFolder command of a commands frame");
+		Require(SessionRequests(server, "commands", "wrapper/log_folder_int") >= 1, "the sensor must be registered");
+		for (const auto& request : server.SessionRequests())
+		{
+			if (FrameIsOp(request.frame, "commands") && request.frame.find("\"Type\":1") != std::string::npos)
+				Require(request.frame.find("\"Type\":0") == std::string::npos, "the log folder must go in a frame of its own");
+		}
+		proxy.Stop();
+	}
+
+	// The kinds a module declares (2.3.0, #2118): they reach the server in the folder's LogFolder command,
+	// in order, an empty start pattern or VRL as null; a kind without a mask refuses the call.
+	void ReportLogFolderWithKindsReachesTheServer()
+	{
+		hsm::test::WebSocketTestServer server(SessionServerOptions());
+		hsm_wrapper::DataCollectorProxy proxy(kKey, "http://127.0.0.1", server.Port(), "WrapperTests");
+
+		std::vector<hsm_wrapper::LogKind> kinds = {
+			{ "event", "*.log", "", "" },
+			{ "counters", "Core\\*.csv", "^\\d{4}-", ".kind = \"c\"" },
+		};
+		Require(proxy.ReportLogFolder("C:\\Logs\\WrapperTests", kinds), "the folder and kinds must be accepted");
+		Require(!proxy.ReportLogFolder("C:\\Logs\\Other", { { "event", "", "", "" } }), "a kind without a mask must be refused");
+
+		proxy.Start();
+		const std::string element =
+			"[{\"Type\":1,\"ComputerName\":null,\"Module\":\"WrapperTests\",\"Folder\":\"C:\\\\Logs\\\\WrapperTests\","
+			"\"Kinds\":[{\"Name\":\"event\",\"Mask\":\"*.log\",\"StartPattern\":null,\"Vrl\":null},"
+			"{\"Name\":\"counters\",\"Mask\":\"Core\\\\*.csv\",\"StartPattern\":\"^\\\\d{4}-\",\"Vrl\":\".kind = \\u0022c\\u0022\"}],"
+			"\"Key\":null,\"Path\":\"WrapperTests\"}]";
+		Require(WaitUntil([&] { return SessionRequests(server, "commands", element) >= 1; }),
+			"the kinds must arrive in the folder's LogFolder command");
+		proxy.Stop();
+	}
+
 	const std::map<std::string, void (*)()>& Cases()
 	{
 		static const std::map<std::string, void (*)()> cases = {
@@ -404,6 +454,8 @@ namespace
 			{ "wrapper_stop_async_from_a_callback_during_stop_finishes", &StopAsyncFromACallbackDuringStopFinishes },
 			{ "wrapper_table_sensor_delivers_on_the_default_transport", &TableSensorDeliversOnTheDefaultTransport },
 			{ "wrapper_table_sensor_is_unavailable_on_http", &TableSensorIsUnavailableOnHttp },
+			{ "wrapper_report_log_folder_reaches_the_server", &ReportLogFolderReachesTheServer },
+			{ "wrapper_report_log_folder_with_kinds_reaches_the_server", &ReportLogFolderWithKindsReachesTheServer },
 		};
 		return cases;
 	}

@@ -17,8 +17,8 @@ extern "C"
    returns the packed value at runtime; HSM_COLLECTOR_VERSION_STRING is the "MAJOR.MINOR.PATCH" form
    reported as the ".module/Collector version" sensor. */
 #define HSM_COLLECTOR_VERSION_MAJOR 0
-#define HSM_COLLECTOR_VERSION_MINOR 16
-#define HSM_COLLECTOR_VERSION_PATCH 2
+#define HSM_COLLECTOR_VERSION_MINOR 19
+#define HSM_COLLECTOR_VERSION_PATCH 0
 #define HSM_COLLECTOR_VERSION \
     ((HSM_COLLECTOR_VERSION_MAJOR * 10000) + (HSM_COLLECTOR_VERSION_MINOR * 100) + HSM_COLLECTOR_VERSION_PATCH)
 
@@ -759,6 +759,78 @@ hsm_result_t hsm_collector_create_enum_sensor_with_sensor_options(
    text read around description changes promptly. */
 size_t hsm_collector_registration_count(const hsm_collector_t* collector);
 hsm_result_t hsm_collector_get_registration_json(
+    const hsm_collector_t* collector,
+    size_t index,
+    const char** out_json);
+
+/* ---- The module's log folder (#2118, since 0.19.0) ------------------------------------------
+   Names the folder this module (the `module` option) writes its logs to, so the HSM server can read
+   them. The server keeps it per product (the access key's), host (the `computer_name` option; a
+   collector without one names no host, and the server then reads the folder on every host of the
+   product) and module. `folder` is an absolute folder of the host, sent as given (copied).
+   - HSM_RESULT_INVALID_ARGUMENT: NULL collector, NULL or whitespace-only folder.
+   - HSM_RESULT_INVALID_STATE: the collector has no module (empty or whitespace-only), or is disposed.
+   Every refusal is logged through the error channel (the logger and ".module/Collector errors", which
+   takes no values while the collector is stopped) and keeps the folder reported before. The last folder accepted is the one sent. Every Start sends it; a
+   call while the collector is starting goes with that Start, one while it is running is sent at once, one
+   while it is stopped is sent by the next Start. On the wire it is a LogFolder command (/api/sensors/commands, or the
+   session's `commands` frame), always in a request of its own, sent on a thread of its own: a server
+   that does not take it costs the report and nothing else. A refusal is final and logged as an error:
+   a 4xx (a server that predates the command answers 400), or the server's text for the module's node
+   in the body of a 200. No answer or a 5xx is retried after 15 s, then twice as long each time, up to 30 min, and logged once per status;
+   only the latest folder waits. Stop does not wait for a retry. Callable from any thread,
+   concurrently with Start and Stop; never throws across the boundary. */
+hsm_result_t hsm_collector_report_log_folder(hsm_collector_t* collector, const char* folder);
+
+/* A kind of logs the module declares in its folder (#2118, since 0.19.0): the shape of a kind of a
+   product type's tree on the server, with its parsing inline. All strings are UTF-8, read during the
+   call only (copied); the caller keeps ownership.
+   - name: required (not NULL, not whitespace-only); the value of the field `kind` of its lines.
+   - mask: required (not NULL, not whitespace-only); the files it reads, relative to the folder.
+   - start_pattern: optional, NULL for none; the regular expression a record starts with.
+   - vrl: optional, NULL for none; VRL run on the kind's lines.
+   Nothing is normalized: "" is sent as "", NULL as null. The server checks the rest (characters,
+   lengths, the caps) and refuses a bad kind alone. Elements of an array: no struct_size. */
+typedef struct hsm_log_kind_t
+{
+    const char* name;
+    const char* mask;
+    const char* start_pattern;
+    const char* vrl;
+} hsm_log_kind_t;
+
+/* hsm_collector_report_log_folder with the kinds the module declares (#2118, since 0.19.0): the
+   module's whole declaration, sent in the same LogFolder command as the folder ("Kinds", in the
+   order of the array) and replacing the one reported before. `kinds` may be NULL only when
+   kind_count is 0; a kind_count of 0 declares none, exactly as hsm_collector_report_log_folder (which
+   also declares none): the command then has no "Kinds" member. The last call accepted wins, folder
+   and kinds together, so a call without kinds takes back the kinds declared before; every Start and
+   every retry sends the kinds kept with the folder. The kinds are copied during the call; the
+   collector keeps the last declaration only, so its memory is that of one declaration however often
+   it is called.
+   - HSM_RESULT_INVALID_ARGUMENT: as hsm_collector_report_log_folder, or `kinds` NULL with a
+     kind_count above 0, or a kind whose name or mask is NULL or whitespace-only.
+   - HSM_RESULT_INVALID_STATE: as hsm_collector_report_log_folder.
+   A refusal is logged through the error channel and keeps the folder and kinds reported before. The
+   server's answer refusing some kinds (the folder taken) is logged as an error and not retried. The
+   wire is byte-identical to the managed collector's ReportLogFolder(folder, kinds). Callable from any
+   thread; never throws across the boundary. */
+hsm_result_t hsm_collector_report_log_folder_with_kinds(
+    hsm_collector_t* collector,
+    const char* folder,
+    const hsm_log_kind_t* kinds,
+    size_t kind_count);
+
+/* The recorded log folder reports, in the canonical text of the conformance corpus
+   ({"Command":"LogFolder","Path":..,"ComputerName":..|null,"Module":..,"Folder":..}, then
+   ,"Kinds":[{"Name":..,"Mask":..,"StartPattern":..|null,"Vrl":..|null},..] when it declares kinds): one per Start
+   with a folder and one per call accepted while starting or running, recorded when the report is due
+   to be sent (on any transport). The count is of every report recorded; the collector keeps the text
+   of the last two only, so the memory stays bounded however often it reports or starts: an older
+   index is HSM_RESULT_NOT_FOUND. The text behind a returned pointer stays valid until two more
+   reports are recorded, and at most until the collector is destroyed; copy it to keep it longer. */
+size_t hsm_collector_log_folder_report_count(const hsm_collector_t* collector);
+hsm_result_t hsm_collector_get_log_folder_report_json(
     const hsm_collector_t* collector,
     size_t index,
     const char** out_json);

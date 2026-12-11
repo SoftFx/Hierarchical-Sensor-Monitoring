@@ -46,6 +46,9 @@ namespace hsm::http
         // The ack's `body` as JSON text when it carried one that is not empty (the per-path errors
         // of a `commands` ack, which the table registrations read, #1848); empty otherwise.
         std::string body;
+        // The request was cancelled before its frame was given to the connection: the server cannot have got
+        // it, so sending it again cannot deliver it twice. False when the frame may have left.
+        bool cancelled_unsent = false;
 
         bool IsSuccess() const { return acked && status >= 200 && status < 300; }
     };

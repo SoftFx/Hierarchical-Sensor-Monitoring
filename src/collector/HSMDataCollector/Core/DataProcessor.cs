@@ -12,7 +12,9 @@ using HSMDataCollector.SyncQueue.Data;
 using HSMDataCollector.SyncQueue.SpecificQueue;
 using HSMDataCollector.Tables;
 using HSMDataCollector.Threading;
+using HSMDataCollector.Prototypes;
 using HSMSensorDataObjects;
+using HSMSensorDataObjects.SensorRequests;
 using HSMSensorDataObjects.SensorValueRequests;
 
 
@@ -95,8 +97,11 @@ namespace HSMDataCollector.Core
         /// </summary>
         internal object LifecycleGate => _lifecycleGate;
 
+        private readonly CollectorOptions _options;
+
         public DataProcessor(CollectorOptions options, CollectorLifecycle lifecycle, object lifecycleGate, ICollectorScheduler scheduler, LoggerManager logger)
         {
+            _options = options;
             _logger = logger;
             _lifecycle = lifecycle;
             _lifecycleGate = lifecycleGate ?? throw new ArgumentNullException(nameof(lifecycleGate));
@@ -110,6 +115,7 @@ namespace HSMDataCollector.Core
             _priorityQueue = new PriorityDataQueueProcessor(options, this, logger);
             _fileQueue     = new FileQueueProcessor(options, this, logger);
             _commandQueue  = new CommandQueueProcessor(options, this, logger);
+            _logFolderReporter = new LogFolderReporter(options.DataSender, logger, () => _commandQueue.QueueCount > 0, AddError);
             // An error reported while the collector takes no values (before Start, between a Stop and the next Start)
             // is kept and put into Collector errors when the collector runs (#1772); the log gets it at once either way.
             _pendingErrors = new PendingCollectorErrors(() => _lifecycle.CanAcceptData, CollectorErrorsSink, options.MaxDeduplicatedMessages);
@@ -167,6 +173,8 @@ namespace HSMDataCollector.Core
                 return false;
             }
 
+            _logFolderReporter.Start();
+
             // Never throws: a table pipeline that cannot start says so through its sensors and reports.
             Tables?.Start();
 
@@ -179,7 +187,127 @@ namespace HSMDataCollector.Core
         public async Task InitAsync()
         {
             await SensorStorage.InitAsync().ConfigureAwait(false);
+
+            // Every Start sends the module's log folder again, once its registrations are queued (#2118).
+            SendLogFolder();
+
             await SensorStorage.StartAsync().ConfigureAwait(false);
+        }
+
+
+        // === The module's log folder (#2118 part 4) ===
+
+        private readonly object _logFolderLock = new object();
+
+        // Delivers the report apart from the command queue, so one the server does not take holds nothing else.
+        private readonly LogFolderReporter _logFolderReporter;
+
+        internal LogFolderReporter LogFolderReporter => _logFolderReporter;
+
+        // The last folder accepted; null until one is.
+        private string _logFolder;
+
+        // The kinds declared with it (#2118 part 5b), copies the collector owns and never changes; null when it declares none.
+        private List<LogKindDeclaration> _logKinds;
+
+        /// <summary>
+        /// Keeps the module's log folder and the kinds it declares and, while the collector starts or runs, sends them at
+        /// once; a stopped collector sends them at its next Start. False, with the reason in the collector's errors, for a
+        /// call that is refused: no module, a null or blank folder, a null kind or one whose name or mask is null or blank, a
+        /// disposed collector. A refused call keeps the folder and kinds accepted before.
+        /// </summary>
+        internal bool ReportLogFolder(string folder, IEnumerable<LogKindDeclaration> kinds, string module)
+        {
+            string refusal = null;
+            List<LogKindDeclaration> copies = null;
+
+            if (string.IsNullOrWhiteSpace(module))
+                refusal = "the collector has no module (set the module of the collector options)";
+            else if (string.IsNullOrWhiteSpace(folder))
+                refusal = "the folder is empty";
+            else if (kinds != null)
+                refusal = CopyLogKinds(kinds, out copies);
+
+            if (refusal == null && _lifecycle.Status == CollectorStatus.Disposed)
+                refusal = "the collector is disposed";
+
+            if (refusal != null)
+            {
+                AddError($"The log folder was not reported: {refusal}.");
+                return false;
+            }
+
+            // Under the lock with the hand-over, so two calls reach the reporter in the order they changed the folder.
+            lock (_logFolderLock)
+            {
+                _logFolder = folder;
+                _logKinds = copies;
+
+                if (CanStartNewSensors)
+                    _logFolderReporter.Send(BuildLogFolderRequest(folder, copies));
+            }
+
+            return true;
+        }
+
+        // Copies the caller's kinds in their order (null for none), so a later change of the caller's objects changes nothing
+        // sent. The reason of a refusal, or null. Only what would make an obviously broken request is refused here; the server
+        // checks the rest and refuses a bad kind alone.
+        private static string CopyLogKinds(IEnumerable<LogKindDeclaration> kinds, out List<LogKindDeclaration> copies)
+        {
+            copies = null;
+            var list = new List<LogKindDeclaration>();
+            var index = 0;
+
+            foreach (var kind in kinds)
+            {
+                if (kind == null)
+                    return $"the declared kind {index} is null";
+
+                if (string.IsNullOrWhiteSpace(kind.Name))
+                    return $"the declared kind {index} has no name";
+
+                if (string.IsNullOrWhiteSpace(kind.Mask))
+                    return $"the declared kind {index} ({kind.Name}) has no mask";
+
+                list.Add(new LogKindDeclaration
+                {
+                    Name = kind.Name,
+                    Mask = kind.Mask,
+                    StartPattern = kind.StartPattern,
+                    Vrl = kind.Vrl,
+                });
+
+                ++index;
+            }
+
+            // Null, never empty: a report that declares no kind leaves the member out of the wire.
+            copies = list.Count == 0 ? null : list;
+            return null;
+        }
+
+        private void SendLogFolder()
+        {
+            lock (_logFolderLock)
+            {
+                if (_logFolder != null)
+                    _logFolderReporter.Send(BuildLogFolderRequest(_logFolder, _logKinds));
+            }
+        }
+
+        private LogFolderRequest BuildLogFolderRequest(string folder, List<LogKindDeclaration> kinds)
+        {
+            var computer = string.IsNullOrEmpty(_options.ComputerName) ? null : _options.ComputerName;
+
+            return new LogFolderRequest
+            {
+                ComputerName = computer,
+                Module = _options.Module,
+                Folder = folder,
+                // A list of its own per request; the kinds in it are the collector's copies, which nothing changes.
+                Kinds = kinds == null ? null : new List<LogKindDeclaration>(kinds),
+                Path = DefaultPrototype.BuildPath(computer, _options.Module),
+            };
         }
 
         public Task StopAsync() => StopAsync(ShutdownMode.GracefulStop);
@@ -289,7 +417,8 @@ namespace HSMDataCollector.Core
                         fileLoopOver.TrySetResult(true);
                     }
                 }, failures),
-                TryStopPhase(async () => commandStopped = await _commandQueue.StopAsync(mode).ConfigureAwait(false), failures)).ConfigureAwait(false);
+                TryStopPhase(async () => commandStopped = await _commandQueue.StopAsync(mode).ConfigureAwait(false), failures),
+                TryStopPhase(() => _logFolderReporter.StopAsync(mode.StopWaitTimeout(_options.RequestTimeout)), failures)).ConfigureAwait(false);
 
             // The large files' stop gives the routed values no begin was answered for back to the file queue once the file
             // queue's loop is over (#2013), and once the upload in progress, cut, is over (at most its stop bound, 1 s). The
@@ -366,7 +495,11 @@ namespace HSMDataCollector.Core
                 // The routed values given back are in the file queue (awaited above, before the budget); the close of the
                 // file connection is not waited for.
                 if (fileStopped)
-                    await FlushAndLogAsync(_fileQueue, drainBudget.Token, failures, valuesFailed).ConfigureAwait(false);
+                    valuesFailed = await FlushAndLogAsync(_fileQueue, drainBudget.Token, failures, valuesFailed).ConfigureAwait(false);
+
+                // Last, so a report takes no budget from a registration or a value; not to a server that has just failed one.
+                if (!valuesFailed)
+                    await TryStopPhase(() => _logFolderReporter.FlushAsync(budget), failures).ConfigureAwait(false);
 
                 await TryStopPhase(() => tablesDrain, failures).ConfigureAwait(false);
             }
@@ -413,6 +546,7 @@ namespace HSMDataCollector.Core
                 TryStopPhase(() => _priorityQueue.StopAsync(mode).AsTask(), failures),
                 TryStopPhase(() => _fileQueue.StopAsync(mode).AsTask(), failures),
                 TryStopPhase(() => _commandQueue.StopAsync(mode).AsTask(), failures),
+                TryStopPhase(() => _logFolderReporter.StopAsync(mode.StopWaitTimeout(_options.RequestTimeout)), failures),
                 TryStopPhase(() => Tables != null ? Tables.StopWithoutFlushAsync() : Task.CompletedTask, failures),
             };
             await Task.WhenAll(stopTasks).ConfigureAwait(false);

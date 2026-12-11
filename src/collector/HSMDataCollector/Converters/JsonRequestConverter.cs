@@ -37,6 +37,20 @@ namespace HSMDataCollector.Converters
                 }
             }
 
+            // A log folder report without declared kinds (#2118 part 5) leaves the member out in the same way: its bytes
+            // stay those of the collectors before it, which the native collector sends too.
+            if (value is HSMSensorDataObjects.SensorRequests.LogFolderRequest logFolder && logFolder.Kinds == null)
+            {
+                var node = JsonSerializer.SerializeToNode(logFolder, logFolder.GetType(), options) as System.Text.Json.Nodes.JsonObject;
+
+                if (node != null)
+                {
+                    node.Remove(nameof(HSMSensorDataObjects.SensorRequests.LogFolderRequest.Kinds));
+                    node.WriteTo(writer, options);
+                    return;
+                }
+            }
+
             JsonSerializer.Serialize(writer, value, value.GetType(), options);
         }
     }

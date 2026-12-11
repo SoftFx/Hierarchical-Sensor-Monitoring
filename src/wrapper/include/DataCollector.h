@@ -6,6 +6,7 @@
 #include <list>
 #include <chrono>
 #include <functional>
+#include <vector>
 
 #include "HSMSensor.h"
 #include "HSMBarSensor.h"
@@ -27,6 +28,19 @@ namespace hsm_wrapper
 	class DataCollectorImpl;
 	class DataCollectorProxy;
 
+	// A kind of logs the module declares in its log folder (since 2.3.0, #2118): `name` (the field `kind`
+	// of its lines) and `mask` (its files, relative to the folder) are required; `start_pattern` (the
+	// regular expression a record starts with) and `vrl` (VRL run on its lines) are optional, empty for
+	// none. A plain header-only struct (nothing exported); a vector of it crosses the DLL boundary by const
+	// reference to DataCollectorProxy::ReportLogFolder, as the std::string arguments of this header do.
+	struct LogKind
+	{
+		std::string name;
+		std::string mask;
+		std::string start_pattern;
+		std::string vrl;
+	};
+
 	class HSMWRAPPER_API DataCollectorImplWrapper
 	{
 	private:
@@ -39,6 +53,8 @@ namespace hsm_wrapper
 		void StopAsync();
 		void UseHttpTransport();
 		hsm::collector::Collector& Native();
+		bool ReportLogFolder(const std::string& folder);
+		bool ReportLogFolder(const std::string& folder, const std::vector<LogKind>& kinds);
 		void InitializeSystemMonitoring(bool is_cpu, bool is_free_ram, bool is_time_in_gc);
 		void InitializeDiskMonitoring(const std::string& target, bool is_free_space, bool is_free_space_prediction, bool is_active_time, bool is_queue_lenght, bool is_average_speed);
 		void InitializeAllDisksMonitoring(bool is_free_space, bool is_free_space_prediction, bool is_active_time, bool is_queue_lenght, bool is_average_speed);
@@ -138,6 +154,26 @@ namespace hsm_wrapper
 		// using the wrapper API. Include <hsm_collector/hsm_collector.hpp> to use the returned object.
 		// The wrapper owns the collector; the reference stays valid for the proxy's lifetime.
 		hsm::collector::Collector& Native();
+
+		// Names the folder this module (the `module` of the constructor) writes its logs to, so the HSM
+		// server can read them (since 2.3.0, #2118). True when accepted; false when the folder is empty or
+		// whitespace, the module is empty, or the collector is disposed (each refusal is logged through
+		// ".module/Collector errors"; the folder reported before is kept). The last folder accepted is sent
+		// by every Start, and at once when the collector is running. The wrapper has no
+		// computer name option, so its reports name no host: the server reads the folder on every host of
+		// the product. Needs an HSM server later than 3.46.0; an older one refuses the report (logged,
+		// nothing else is lost). Callable from any thread; never throws.
+		bool ReportLogFolder(const std::string& folder);
+
+		// The folder with the kinds of logs the module declares in it (since 2.3.0, #2118): the module's
+		// whole declaration, sent in the same report and replacing the one reported before; an empty
+		// `kinds` declares none, as ReportLogFolder(folder). The last call accepted wins, folder and kinds
+		// together, and every Start sends them again. Also false (logged, the folder and kinds reported
+		// before are kept) for a kind whose name or mask is empty or whitespace. An empty start_pattern or
+		// vrl is sent as none (null). The server checks the rest and refuses a bad kind alone, which is
+		// logged; it stores and shows the kinds, and reads the folder through them. Callable from any
+		// thread; never throws.
+		bool ReportLogFolder(const std::string& folder, const std::vector<LogKind>& kinds);
 
 		void InitializeSystemMonitoring(bool is_cpu = true, bool is_free_ram = true, bool is_time_in_gc = true);
 		void InitializeDiskMonitoring(const std::string& target, bool is_free_space = true, bool is_free_space_prediction = true, bool is_active_time = true, bool is_queue_lenght = true, bool is_average_speed = true);

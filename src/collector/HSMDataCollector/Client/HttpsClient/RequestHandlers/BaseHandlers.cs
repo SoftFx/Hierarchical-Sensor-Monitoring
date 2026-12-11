@@ -68,7 +68,8 @@ namespace HSMDataCollector.Client.HttpsClient
         }
 
 
-        internal virtual ValueTask HandleRequestResultAsync(HttpResponseMessage response, IEnumerable<T> values, CancellationToken token) => default;
+        /// <summary>Reads the answer of a batch; what the server refused in it by path, or null when the answer does not say.</summary>
+        internal virtual ValueTask<IReadOnlyDictionary<string, string>> HandleRequestResultAsync(HttpResponseMessage response, IEnumerable<T> values, CancellationToken token) => default;
         
         internal virtual ValueTask HandleRequestResultAsync(HttpResponseMessage response, T value, CancellationToken token) => default;
 
@@ -126,8 +127,10 @@ namespace HSMDataCollector.Client.HttpsClient
             {
                 using (var response = await PipelineFor(singleAttempt).ExecuteAsync(ExecutePipelineAsync, request, token).ConfigureAwait(false))
                 {
-                    await HandleRequestResultAsync(response, values, token).ConfigureAwait(false);
-                    return await BuildSendingInfoAsync(request.Length, response).ConfigureAwait(false);
+                    var pathErrors = await HandleRequestResultAsync(response, values, token).ConfigureAwait(false);
+                    var info = await BuildSendingInfoAsync(request.Length, response).ConfigureAwait(false);
+
+                    return pathErrors == null ? info : info.WithPathErrors(pathErrors);
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)

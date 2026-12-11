@@ -121,6 +121,13 @@ extern "C" const char* hsm_collector_test_wire_registration_json(
     int32_t enum_color,
     const char* path);
 extern "C" const char* hsm_sensor_test_wire_registration_json(hsm_sensor_t* sensor);
+#if defined(HSM_COLLECTOR_HTTP)
+extern "C" void hsm_collector_test_set_log_folder_retry(hsm_collector_t* collector, int64_t first_ms, int64_t max_ms);
+extern "C" int64_t hsm_collector_test_log_folder_retry_delay_ms(hsm_collector_t* collector, int failures);
+#endif
+extern "C" const char* hsm_collector_test_wire_log_folder_json(const char* computer_name, const char* module, const char* folder);
+extern "C" const char* hsm_collector_test_wire_log_folder_kinds_json(
+    const char* computer_name, const char* module, const char* folder, const hsm_log_kind_t* kinds, size_t kind_count);
 extern "C" const char* hsm_alert_test_wire_json(hsm_alert_t* alert);
 extern "C" const char* hsm_collector_test_default_sensor_wire_json(
     int32_t id,
@@ -455,6 +462,30 @@ namespace
         Require(
             hsm_collector_get_registration_json(collector, index, &json) == HSM_RESULT_OK && json != nullptr,
             "registration json was not found");
+        return json;
+    }
+
+    // The log folder reports recorded so far (#2118 part 4), polled like the registrations.
+    bool WaitForLogFolderReportCountEquals(hsm_collector_t* collector, size_t expected, int timeout_ms)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (hsm_collector_log_folder_report_count(collector) == expected)
+                return true;
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        return hsm_collector_log_folder_report_count(collector) == expected;
+    }
+
+    std::string LogFolderReportJson(hsm_collector_t* collector, size_t index)
+    {
+        const char* json = nullptr;
+        Require(
+            hsm_collector_get_log_folder_report_json(collector, index, &json) == HSM_RESULT_OK && json != nullptr,
+            "log folder report json was not found");
         return json;
     }
 
@@ -977,6 +1008,18 @@ namespace
         return values;
     }
 #endif
+
+    // The same rule for a log folder report index (expect_log_folder_report_contains, #2118 part 4).
+    size_t ResolveLogFolderReportIndex(ConformanceState& state, const std::string& token)
+    {
+        const auto count = static_cast<long long>(hsm_collector_log_folder_report_count(state.collector.value));
+        long long index = std::stoll(token);
+        if (index < 0)
+            index += count;
+
+        Require(index >= 0 && index < count, "log folder report index out of range");
+        return static_cast<size_t>(index);
+    }
 
     // A fixture payload index, where a NEGATIVE index counts back from the end (−1 = last) as the
     // DSL spec documents. A fixture whose tail length depends on scheduler timing can only address
@@ -3150,6 +3193,66 @@ namespace
             return;
         }
 
+        // A module's log folder (#2118 part 4). token:null passes a NULL folder.
+        if (action == "report_log_folder" || action == "expect_report_log_folder_refused")
+        {
+            Require(step.size() >= 2, (action + " requires folder").c_str());
+            const auto folder = ExpandTextToken(step[1]);
+            const char* folder_ptr = step[1] == "token:null" ? nullptr : folder.c_str();
+            const auto result = hsm_collector_report_log_folder(state.collector.value, folder_ptr);
+            if (action == "report_log_folder")
+                Require(result == HSM_RESULT_OK, ("report_log_folder was refused: " + std::string(hsm_collector_last_error(state.collector.value))).c_str());
+            else
+                Require(result != HSM_RESULT_OK, "report_log_folder was expected to be refused");
+            return;
+        }
+
+        // The folder with the kinds the module declares (#2118 part 5b): four text tokens per kind
+        // (name|mask|start_pattern|vrl), token:null a NULL pointer; none for a call that declares no kind.
+        if (action == "report_log_folder_with_kinds" || action == "expect_report_log_folder_with_kinds_refused")
+        {
+            Require(step.size() >= 2 && (step.size() - 2) % 4 == 0,
+                    (action + " requires folder and four args per kind (name|mask|start_pattern|vrl)").c_str());
+            std::vector<std::string> texts;
+            texts.reserve(step.size() - 1);
+            for (size_t i = 1; i < step.size(); ++i)
+                texts.push_back(ExpandTextToken(step[i]));
+            const auto pointer = [&](size_t i) { return step[i] == "token:null" ? nullptr : texts[i - 1].c_str(); };
+
+            std::vector<hsm_log_kind_t> kinds;
+            for (size_t i = 2; i < step.size(); i += 4)
+                kinds.push_back(hsm_log_kind_t{ pointer(i), pointer(i + 1), pointer(i + 2), pointer(i + 3) });
+
+            const auto result = hsm_collector_report_log_folder_with_kinds(state.collector.value, pointer(1), kinds.data(), kinds.size());
+            if (action == "report_log_folder_with_kinds")
+                Require(result == HSM_RESULT_OK,
+                        ("report_log_folder_with_kinds was refused: " + std::string(hsm_collector_last_error(state.collector.value))).c_str());
+            else
+                Require(result != HSM_RESULT_OK, "report_log_folder_with_kinds was expected to be refused");
+            return;
+        }
+
+        if (action == "expect_log_folder_report_count")
+        {
+            Require(step.size() >= 2, "expect_log_folder_report_count requires count");
+            const auto expected = static_cast<size_t>(ToInt(step[1]));
+            const auto timeout_ms = step.size() >= 3 ? ToInt(step[2]) * 1000 : 2000;
+
+            Require(
+                WaitForLogFolderReportCountEquals(state.collector.value, expected, timeout_ms),
+                ("log folder report count did not match: expected " + step[1] +
+                 ", got " + std::to_string(hsm_collector_log_folder_report_count(state.collector.value)))
+                    .c_str());
+            return;
+        }
+
+        if (action == "expect_log_folder_report_contains")
+        {
+            Require(step.size() >= 3, "expect_log_folder_report_contains requires index and substring");
+            Contains(LogFolderReportJson(state.collector.value, ResolveLogFolderReportIndex(state, step[1])), step[2]);
+            return;
+        }
+
         if (action == "expect_payload_contains")
         {
             Require(step.size() >= 3, "expect_payload_contains requires index and substring");
@@ -4224,7 +4327,8 @@ namespace
         // the build that has a session transport.
         if (action.rfind("session_server_", 0) == 0 || action.rfind("expect_session_", 0) == 0 || action == "create_collector_on_session" ||
             action == "expect_refused_upgrades_at_least" || action == "expect_no_http_requests" || action == "session_http_request" ||
-            action == "expect_directives_received" || action == "expect_directive_received" || action == "stop_waits_before_value_loops_for_list")
+            action == "expect_directives_received" || action == "expect_directive_received" || action == "stop_waits_before_value_loops_for_list" ||
+            action == "log_folder_retry_delays")
         {
 #if defined(HSM_COLLECTOR_HTTP)
             auto& server = SessionServer(state);
@@ -4340,6 +4444,26 @@ namespace
                 Require(step[1] == "list" || step[1] == "commands", ("session_server_ack: unknown op '" + step[1] + "'").c_str());
                 Require(ToInt(step[2]) > 0, "session_server_ack: 0 is no status; session_server_stay_silent leaves a request without an ack");
                 server.AckOpWith(step[1], ToInt(step[2]));
+                return;
+            }
+
+            if (action == "session_server_ack_containing")
+            {
+                Require(step.size() >= 5, "session_server_ack_containing requires an op, a text, a status and a count");
+                Require(step[1] == "list" || step[1] == "commands", ("session_server_ack_containing: unknown op '" + step[1] + "'").c_str());
+                Require(ToInt(step[3]) > 0, "session_server_ack_containing: 0 is no status");
+                Require(step.size() == 5 || (step.size() == 7 && ToInt(step[3]) == 200), "session_server_ack_containing: the per-path error is a path and a text, of a 200");
+                // The path and the text of the corpus hold nothing that JSON escapes.
+                server.AckContaining(step[1], step[2], ToInt(step[3]), ToInt(step[4]),
+                                     step.size() == 7 ? "{\"" + step[5] + "\":\"" + step[6] + "\"}" : "{}");
+                return;
+            }
+
+            // (#2118) The pauses between the attempts of a log folder report: the first and the longest, in ms.
+            if (action == "log_folder_retry_delays")
+            {
+                Require(step.size() >= 3, "log_folder_retry_delays requires a first and a longest delay in ms");
+                hsm_collector_test_set_log_folder_retry(state.collector.value, ToInt(step[1]), ToInt(step[2]));
                 return;
             }
 
@@ -10825,6 +10949,479 @@ namespace
         // registration is never sent again.
         Require(server.CountPath("/api/sensors/commands") == 3, "one runtime registration and two re-registrations");
     }
+
+    // ---- A module's log folder (#2118 part 4) -----------------------------------------------------
+
+    hsm_collector_options_t LogFolderOptions(int port)
+    {
+        auto options = StopDrainOptions(port, 20);
+        options.computer_name = "host-a";
+        options.module = "Api";
+        return options;
+    }
+
+    size_t LogsCount(LockedLogs& sink, const std::string& needle)
+    {
+        size_t count = 0;
+        for (const auto& entry : sink.Snapshot())
+            if (entry.second.find(needle) != std::string::npos)
+                ++count;
+        return count;
+    }
+
+    size_t LogFolderPosts(const hsm::test::HttpRecordingServer& server)
+    {
+        size_t count = 0;
+        for (const auto& request : server.Requests())
+            if (request.path == "/api/sensors/commands" && request.body.find("\"Type\":1") != std::string::npos)
+                ++count;
+        return count;
+    }
+
+    bool LogsContain(LockedLogs& sink, hsm_log_level_t level, const std::vector<std::string>& needles)
+    {
+        for (const auto& entry : sink.Snapshot())
+        {
+            if (entry.first != level)
+                continue;
+            bool all = true;
+            for (const auto& needle : needles)
+                all = all && entry.second.find(needle) != std::string::npos;
+            if (all)
+                return true;
+        }
+        return false;
+    }
+
+    // Start posts the registration batch, then the log folder in a request of its own, in the wire
+    // format; a folder reported while running goes at once, again alone.
+    void NativeHttpLogFolderReportGoesAloneAfterRegistrations()
+    {
+        hsm::test::HttpRecordingServer server;
+        CollectorHandle collector = CreateCollector(LogFolderOptions(server.Port()));
+        hsm_collector_test_install_http_sender(collector.value);
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/int");
+        Require(hsm_collector_report_log_folder(collector.value, "D:\\Logs\\Api") == HSM_RESULT_OK, "report before Start");
+        Require(server.Requests().empty(), "a report while stopped sends nothing");
+
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
+        const long folder = WaitForRequestWith(server, "/api/sensors/commands", { "\"Type\":1" });
+        Require(folder >= 0, "Start must post the log folder");
+        const long registration = FirstRequestWith(server, "/api/sensors/commands", { "\"Path\":\"host-a/Api/folder/int\"" });
+        Require(registration >= 0 && registration < folder, "the registration batch goes first");
+
+        const auto requests = server.Requests();
+        Require(requests[static_cast<size_t>(registration)].body.find("\"Type\":1") == std::string::npos,
+                "the registrations must not share a body with the log folder");
+        const std::string expected =
+            "[{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"D:\\\\Logs\\\\Api\",\"Key\":null,\"Path\":\"host-a/Api\"}]";
+        Require(requests[static_cast<size_t>(folder)].body == expected,
+                ("the log folder goes alone, in the wire format: " + requests[static_cast<size_t>(folder)].body).c_str());
+
+        Require(hsm_collector_report_log_folder(collector.value, "/var/log/api-2") == HSM_RESULT_OK, "report while running");
+        const long second = WaitForRequestWith(server, "/api/sensors/commands", { "\"Folder\":\"/var/log/api-2\"" });
+        Require(second > folder, "a folder reported while running goes at once");
+        Require(server.Requests()[static_cast<size_t>(second)].body.find("\"Type\":0") == std::string::npos, "alone again");
+
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
+        Require(LogFolderPosts(server) == 2, "a delivered folder is not posted again");
+        Require(hsm_collector_log_folder_report_count(collector.value) == 2, "both reports are recorded");
+    }
+
+    // A server that predates the command answers 400 (from HSMServer 3.43.0 on): final (posted once,
+    // logged as an error naming the status), and the registrations, which went in their own request, are
+    // not touched. A 200 whose per-path errors name the module's node is logged too, and not retried either.
+    void NativeHttpLogFolderRefusalIsFinalAndLogged()
+    {
+        hsm::test::HttpRecordingServer server;
+        server.AnswerBodyContaining("\"Type\":1", 400, -1);
+        LockedLogs sink;
+        CollectorHandle collector = CreateCollector(LogFolderOptions(server.Port()));
+        CaptureLockedLogs(collector.value, sink);
+        hsm_collector_test_install_http_sender(collector.value);
+        hsm_collector_test_set_log_folder_retry(collector.value, 20, 40);
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/kept");
+        Require(hsm_collector_report_log_folder(collector.value, "/var/log/api") == HSM_RESULT_OK, "report");
+
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
+        Require(WaitForRequestWith(server, "/api/sensors/commands", { "\"Type\":1" }) >= 0, "the folder is posted");
+        // Ten more cycles: a refused report is not posted again.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        SensorHandle runtime = CreateIntSensor(collector.value, "folder/runtime");
+        Require(WaitForRequestWith(server, "/api/sensors/commands", { "\"Path\":\"host-a/Api/folder/runtime\"" }) >= 0,
+                "registrations keep going");
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
+
+        Require(LogFolderPosts(server) == 1, "a log folder answered 400 is posted once");
+        for (const auto& request : server.Requests())
+            if (request.path == "/api/sensors/commands" && request.body.find("\"Type\":0") != std::string::npos)
+                Require(request.status == 200, "the registrations are answered on their own");
+        Require(LogsContain(sink, HSM_LOG_LEVEL_ERROR, { "log folder report of host-a/Api", "HTTP 400", "predates log folder reports" }),
+                "the refusal is logged as an error naming the status");
+
+        // A 200 that refuses the node by path: final, said once, in the words of the managed collector.
+        server.AnswerBodyContaining("\"Type\":1", 200, -1, "{\"host-a/Api\":\"the product has no such module\"}");
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "restart failed");
+        Require(WaitUntilFor([&] { return LogFolderPosts(server) == 2; }, 10000), "the restart posts the folder again");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "second stop failed");
+        Require(LogFolderPosts(server) == 2, "a folder the server refused by path is not posted again");
+        Require(LogsContain(sink, HSM_LOG_LEVEL_ERROR, { "The server refused the log folder report of host-a/Api: the product has no such module" }),
+                "the per-path refusal is logged");
+        Require(LogsCount(sink, "the product has no such module") == 1, "the per-path refusal is one line");
+    }
+
+    // What the report relies on: a cancelled request says whether anything of it may have left.
+    void NativeTransportsSayWhetherACancelledRequestLeft()
+    {
+        {
+            hsm::test::HttpKeepAliveServer server;
+            hsm::http::HttpTransport transport(5000, /*verify_peer=*/false);
+            transport.Cancel();
+            const auto refused = transport.Post("http://127.0.0.1:" + std::to_string(server.Port()) + "/api/sensors/commands", "[1]", {});
+            Require(!refused.transport_ok && refused.cancelled_unsent, "a POST started after Cancel() has not left");
+            Require(server.Requests().empty(), "and the server got nothing");
+        }
+
+        if (!WsAvailable("native_transports_say_whether_a_cancelled_request_left"))
+            return;
+
+        hsm::test::WebSocketTestServer server(SessionServerOptions());
+        hsm::http::SessionTransport transport(SessionTransportOptions(server));
+        transport.Start();
+        Require(WaitUntilFor([&] { return transport.IsUp(); }, 10000), "the session must come up");
+
+        server.StaySilent(true);
+        hsm::http::SessionResult left;
+        std::thread waiting([&] { left = transport.Request("commands", "[1]", 30000); });
+        const bool arrived = WaitUntilFor([&] { return SessionFrames(server, { "[1]" }) == 1; }, 10000);
+        transport.Cancel();
+        waiting.join();
+        Require(arrived, "the frame must arrive");
+        Require(!left.acked && !left.cancelled_unsent, "a frame that was written may have left");
+
+        const auto refused = transport.Request("commands", "[2]", 5000);
+        Require(!refused.acked && refused.cancelled_unsent, "a request made after Cancel() has not left");
+        transport.ResetCancel();
+        transport.Stop(1000);
+        Require(SessionFrames(server, { "[2]" }) == 0, "and the server got nothing");
+    }
+
+    // A report called right before a stop arrives once: the stop cuts its attempt, and one it cut before the
+    // frame was given to the connection counts as none, so the stop drain makes it. The pauses only move the
+    // stop over that window (the session thread takes a frame within its poll of 50 ms); every one must pass.
+    void NativeSessionLogFolderReportRightBeforeAStopArrivesOnce()
+    {
+        if (!WsAvailable("native_session_log_folder_report_right_before_a_stop_arrives_once"))
+            return;
+
+        hsm::test::WebSocketTestServer server(SessionServerOptions());
+        auto options = SessionCollectorOptions(server);
+        options.computer_name = "host-a";
+        options.module = "Api";
+        CollectorHandle collector = CreateCollector(options);
+        Require(hsm_collector_use_session_transport(collector.value) == HSM_RESULT_OK, "the session transport must install");
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/first");
+
+        std::string previous;
+        for (int round = 0; round < 30; ++round)
+        {
+            Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "collector start failed");
+            // The session is up and idle: the Start registered the sensor, or sent the folder it keeps.
+            if (previous.empty())
+                Require(WaitUntilFor([&] { return SessionFrames(server, { "\"op\":\"commands\"", "folder/first" }) >= 1; }, 15000), "the registration");
+            else
+                Require(WaitUntilFor([&] { return SessionFrames(server, { previous.c_str() }) == 2; }, 15000), "a Start sends the folder that is kept");
+
+            const std::string folder = "/var/log/round-" + std::to_string(round);
+            previous = "\"Folder\":\"" + folder + "\"";
+            Require(hsm_collector_report_log_folder(collector.value, folder.c_str()) == HSM_RESULT_OK, "report");
+            std::this_thread::sleep_for(std::chrono::milliseconds(round));
+            Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "collector stop failed");
+
+            const size_t sent = SessionFrames(server, { previous.c_str() });
+            Require(sent == 1, ("round " + std::to_string(round) + ": a report right before a stop must arrive once, got " + std::to_string(sent)).c_str());
+        }
+    }
+
+    // Reports a new folder from the Starting callback of every Start, which Start raises before it has made the
+    // session and posted the registrations, and gives a thread launched too early the time to show.
+    struct ReportWhileStarting
+    {
+        hsm_collector_t* collector = nullptr;
+        int starts = 0;
+        hsm_result_t result = HSM_RESULT_OK;
+
+        static std::string Folder(int start) { return "/var/log/start-" + std::to_string(start); }
+
+        static void OnStatus(hsm_collector_status_t status, void* user_data)
+        {
+            auto* self = static_cast<ReportWhileStarting*>(user_data);
+            if (status != HSM_COLLECTOR_STATUS_STARTING)
+                return;
+            const auto result = hsm_collector_report_log_folder(self->collector, Folder(++self->starts).c_str());
+            if (result != HSM_RESULT_OK)
+                self->result = result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    };
+
+    // A report made while the collector starts is launched by that Start, once the session of the run exists. Run
+    // under ThreadSanitizer: the report's thread must not read the session while Start makes it. The restart has a
+    // folder already and the session of the run before: the new folder goes, once, and the old one does not.
+    void NativeSessionLogFolderReportFromTheStartingCallbackArrivesOnce()
+    {
+        if (!WsAvailable("native_session_log_folder_report_from_the_starting_callback_arrives_once"))
+            return;
+
+        hsm::test::WebSocketTestServer server(SessionServerOptions());
+        auto options = SessionCollectorOptions(server);
+        options.computer_name = "host-a";
+        options.module = "Api";
+        ReportWhileStarting reporter;
+        CollectorHandle collector = CreateCollector(options);
+        reporter.collector = collector.value;
+        Require(hsm_collector_use_session_transport(collector.value) == HSM_RESULT_OK, "the session transport must install");
+        Require(hsm_collector_add_lifecycle_listener(collector.value, &ReportWhileStarting::OnStatus, &reporter) == HSM_RESULT_OK, "the listener must be added");
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/starting");
+
+        for (int start = 1; start <= 3; ++start)
+        {
+            Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "collector start failed");
+            const std::string folder = "\"Folder\":\"" + ReportWhileStarting::Folder(start) + "\"";
+            Require(WaitUntilFor([&] { return SessionFrames(server, { folder.c_str() }) >= 1; }, 20000), "the folder reported while starting must arrive");
+            Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "collector stop failed");
+            Require(reporter.result == HSM_RESULT_OK, "a report while starting must be accepted");
+            Require(SessionFrames(server, { "\"Folder\":" }) == static_cast<size_t>(start), "every start sends one report, the folder of its callback");
+        }
+    }
+
+    // Reports from another thread at every moment of a start and a stop. Run under ThreadSanitizer, like the case
+    // above; what it asserts itself is that nothing is refused or hangs and that a report still arrives, once.
+    void NativeSessionLogFolderReportsFromAnotherThreadWhileStartingAndStopping()
+    {
+        if (!WsAvailable("native_session_log_folder_reports_from_another_thread_while_starting_and_stopping"))
+            return;
+
+        hsm::test::WebSocketTestServer server(SessionServerOptions());
+        auto options = SessionCollectorOptions(server);
+        options.computer_name = "host-a";
+        options.module = "Api";
+        CollectorHandle collector = CreateCollector(options);
+        Require(hsm_collector_use_session_transport(collector.value) == HSM_RESULT_OK, "the session transport must install");
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/threads");
+
+        std::atomic<bool> done{ false };
+        std::atomic<int> refused{ 0 };
+        std::thread reporting([&] {
+            for (int i = 0; !done.load(); ++i)
+            {
+                if (hsm_collector_report_log_folder(collector.value, ("/var/log/loop-" + std::to_string(i)).c_str()) != HSM_RESULT_OK)
+                    refused.fetch_add(1);
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        });
+
+        bool cycled = true;
+        for (int i = 0; i < 20 && cycled; ++i)
+        {
+            cycled = hsm_collector_start(collector.value) == HSM_RESULT_OK;
+            std::this_thread::sleep_for(std::chrono::milliseconds(i % 4 * 10));
+            cycled = hsm_collector_stop(collector.value) == HSM_RESULT_OK && cycled;
+        }
+        done.store(true);
+        reporting.join();
+        Require(cycled, "every start and stop must succeed");
+        Require(refused.load() == 0, "no report may be refused");
+
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "collector start failed");
+        Require(hsm_collector_report_log_folder(collector.value, "/var/log/last") == HSM_RESULT_OK, "report");
+        Require(WaitUntilFor([&] { return SessionFrames(server, { "\"Folder\":\"/var/log/last\"" }) >= 1; }, 20000), "the last report must arrive");
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "collector stop failed");
+        Require(SessionFrames(server, { "\"Folder\":\"/var/log/last\"" }) == 1, "the last report must arrive once");
+    }
+
+    // Over HTTP the registrations are posted by Start itself: a report made while starting goes after them.
+    void NativeHttpLogFolderReportFromTheStartingCallbackGoesAfterTheRegistrations()
+    {
+        hsm::test::HttpRecordingServer server;
+        ReportWhileStarting reporter;
+        CollectorHandle collector = CreateCollector(LogFolderOptions(server.Port()));
+        reporter.collector = collector.value;
+        hsm_collector_test_install_http_sender(collector.value);
+        Require(hsm_collector_add_lifecycle_listener(collector.value, &ReportWhileStarting::OnStatus, &reporter) == HSM_RESULT_OK, "the listener must be added");
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/starting");
+
+        for (int start = 1; start <= 2; ++start)
+        {
+            Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
+            Require(WaitUntilFor([&] { return LogFolderPosts(server) >= static_cast<size_t>(start); }, 10000), "the folder is posted");
+            Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
+        }
+
+        Require(reporter.result == HSM_RESULT_OK, "a report while starting must be accepted");
+        std::string order;
+        for (const auto& request : server.Requests())
+            if (request.path == "/api/sensors/commands")
+                order += request.body.find("\"Type\":1") != std::string::npos ? "F" : "R";
+        Require(order == "RFRF", ("registrations first, then one folder, at every start; got " + order).c_str());
+    }
+
+    // After a 5xx the report is sent again until the server takes it, said once; the registrations are
+    // posted once.
+    void NativeHttpLogFolderIsRetriedAfter5xx(int status)
+    {
+        hsm::test::HttpRecordingServer server;
+        server.AnswerBodyContaining("\"Type\":1", status, 2);
+        LockedLogs sink;
+        CollectorHandle collector = CreateCollector(LogFolderOptions(server.Port()));
+        CaptureLockedLogs(collector.value, sink);
+        hsm_collector_test_install_http_sender(collector.value);
+        hsm_collector_test_set_log_folder_retry(collector.value, 20, 40);
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/retried");
+        Require(hsm_collector_report_log_folder(collector.value, "/var/log/api") == HSM_RESULT_OK, "report");
+
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
+        Require(WaitUntilFor([&] { return LogFolderPosts(server) >= 3; }, 10000), "two 5xx, then the folder lands");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
+
+        Require(LogFolderPosts(server) == 3, "posted until accepted, then never again");
+        std::vector<int> folder_statuses;
+        for (const auto& request : server.Requests())
+            if (request.path == "/api/sensors/commands" && request.body.find("\"Type\":1") != std::string::npos)
+                folder_statuses.push_back(request.status);
+        Require(folder_statuses == std::vector<int>({ status, status, 200 }), "two 5xx, then a 200");
+        size_t registrations = 0;
+        for (const auto& request : server.Requests())
+            if (request.body.find("\"Path\":\"host-a/Api/folder/retried\"") != std::string::npos)
+                ++registrations;
+        Require(registrations == 1, "the registration is posted once");
+        Require(LogsContain(sink, HSM_LOG_LEVEL_ERROR,
+                            { "The server did not take the log folder report of host-a/Api: HTTP " + std::to_string(status) + ". It is sent again" }),
+                "the 5xx is logged with the retry");
+        Require(LogsCount(sink, "log folder report") == 1, "two failures with one status are one line");
+    }
+
+    // A report the server never answers holds nothing: it waits on a thread of its own, so values and
+    // registrations go on meanwhile, and a stop cuts it.
+    void NativeHttpUnansweredLogFolderHoldsNothing()
+    {
+        hsm::test::HttpRecordingServer server;
+        server.AnswerBodyContaining("\"Type\":1", 0, -1);
+        auto options = LogFolderOptions(server.Port());
+        options.request_timeout_ms = 120000; // far beyond every wait of this test
+        CollectorHandle collector = CreateCollector(options);
+        hsm_collector_test_install_http_sender(collector.value);
+        Require(hsm_collector_report_log_folder(collector.value, "/var/log/api") == HSM_RESULT_OK, "report");
+
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
+        Require(WaitForRequestWith(server, "/api/sensors/commands", { "\"Type\":1" }) >= 0, "the folder is posted");
+
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/meanwhile");
+        Require(WaitForRequestWith(server, "/api/sensors/commands", { "\"Path\":\"host-a/Api/folder/meanwhile\"" }) >= 0,
+                "a registration goes while the report waits for its answer");
+        Require(hsm_sensor_add_int(sensor.value, 7, HSM_SENSOR_STATUS_OK, "meanwhile") == HSM_RESULT_OK, "value");
+        Require(WaitForRequestWith(server, "/api/sensors/list", { "\"Comment\":\"meanwhile\"" }) >= 0,
+                "a value goes while the report waits for its answer");
+
+        const auto before = std::chrono::steady_clock::now();
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
+        Require(std::chrono::steady_clock::now() - before < std::chrono::seconds(60), "the stop does not wait for the answer");
+    }
+
+    // The pauses between two attempts: 15 s, twice as long each time, at most 30 min (managed
+    // LogFolderReporterTests.The_pause_grows_from_15_s_to_30_min has the same list).
+    void NativeLogFolderRetryDelaysMatchNet()
+    {
+        hsm::test::HttpRecordingServer server;
+        CollectorHandle collector = CreateCollector(LogFolderOptions(server.Port()));
+        const std::vector<int64_t> expected = { 15, 30, 60, 120, 240, 480, 960, 1800, 1800 };
+        for (size_t i = 0; i < expected.size(); ++i)
+            Require(hsm_collector_test_log_folder_retry_delay_ms(collector.value, static_cast<int>(i) + 1) == expected[i] * 1000,
+                    ("the pause after failure " + std::to_string(i + 1)).c_str());
+        Require(hsm_collector_test_log_folder_retry_delay_ms(collector.value, 100000) == 1800000, "never longer");
+    }
+
+    // The kinds a module declares (#2118 part 5b) ride in the folder's request: posted with it, kept
+    // through a 5xx retry, and a later call without kinds posts the folder alone (the last call wins).
+    void NativeHttpLogFolderKindsTravelWithTheFolderAndSurviveARetry()
+    {
+        hsm::test::HttpRecordingServer server;
+        server.AnswerBodyContaining("\"Type\":1", 503, 1);
+        CollectorHandle collector = CreateCollector(LogFolderOptions(server.Port()));
+        hsm_collector_test_install_http_sender(collector.value);
+        hsm_collector_test_set_log_folder_retry(collector.value, 20, 40);
+        const hsm_log_kind_t kinds[] = {
+            { "event", "*.log", nullptr, nullptr },
+            { "counters", "Core\\*.csv", "^\\d", "" },
+        };
+        Require(hsm_collector_report_log_folder_with_kinds(collector.value, "/var/log/api", kinds, 2) == HSM_RESULT_OK, "report with kinds");
+
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
+        Require(WaitUntilFor([&] { return LogFolderPosts(server) >= 2; }, 10000), "a 503, then the folder and kinds land");
+        const std::string expected =
+            "[{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\","
+            "\"Kinds\":[{\"Name\":\"event\",\"Mask\":\"*.log\",\"StartPattern\":null,\"Vrl\":null},"
+            "{\"Name\":\"counters\",\"Mask\":\"Core\\\\*.csv\",\"StartPattern\":\"^\\\\d\",\"Vrl\":\"\"}],"
+            "\"Key\":null,\"Path\":\"host-a/Api\"}]";
+        std::vector<std::string> bodies;
+        for (const auto& request : server.Requests())
+            if (request.path == "/api/sensors/commands" && request.body.find("\"Type\":1") != std::string::npos)
+                bodies.push_back(request.body);
+        Require(bodies.size() == 2 && bodies[0] == expected && bodies[1] == expected,
+                ("the retry posts the same folder and kinds: " + (bodies.empty() ? std::string() : bodies.back())).c_str());
+
+        Require(hsm_collector_report_log_folder_with_kinds(collector.value, "/var/log/api", nullptr, 0) == HSM_RESULT_OK, "no kinds");
+        Require(WaitUntilFor([&] { return LogFolderPosts(server) >= 3; }, 10000), "the call without kinds is posted");
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
+        const auto requests = server.Requests();
+        std::string last;
+        for (const auto& request : requests)
+            if (request.path == "/api/sensors/commands" && request.body.find("\"Type\":1") != std::string::npos)
+                last = request.body;
+        Require(last == "[{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\",\"Key\":null,\"Path\":\"host-a/Api\"}]",
+                ("a call without kinds takes them back: " + last).c_str());
+
+        // A NULL array with a count is refused and keeps what was reported.
+        Require(hsm_collector_report_log_folder_with_kinds(collector.value, "/var/log/x", nullptr, 1) == HSM_RESULT_INVALID_ARGUMENT, "NULL kinds");
+        Require(hsm_collector_report_log_folder_with_kinds(nullptr, "/var/log/x", kinds, 2) == HSM_RESULT_INVALID_ARGUMENT, "NULL collector");
+    }
+
+    // On a collector session the report is a `commands` frame of its own; a 503 ack is retried and a
+    // 400 ack is final.
+    void NativeSessionLogFolderReportIsACommandsFrameOfItsOwn()
+    {
+        if (!WsAvailable("native_session_log_folder_report_is_a_commands_frame_of_its_own"))
+            return;
+
+        hsm::test::WebSocketTestServer server(SessionServerOptions());
+        // No sensor exists before Start, so the log folder frames are the first command frames.
+        server.AckNextCommandFramesWith({ 503, 400 });
+
+        auto options = SessionCollectorOptions(server);
+        options.computer_name = "host-a";
+        options.module = "Api";
+        CollectorHandle collector = CreateCollector(options);
+        Require(hsm_collector_use_session_transport(collector.value) == HSM_RESULT_OK, "the session transport must install");
+        hsm_collector_test_set_log_folder_retry(collector.value, 20, 40);
+        Require(hsm_collector_report_log_folder(collector.value, "/var/log/api") == HSM_RESULT_OK, "report");
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "collector start failed");
+
+        const char* element = "\"body\":[{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\",\"Key\":null,\"Path\":\"host-a/Api\"}]";
+        Require(WaitUntilFor([&] { return SessionFrames(server, { "\"op\":\"commands\"", element }) >= 2; }, 15000),
+                "the folder answered 503 must be posted again");
+
+        SensorHandle sensor = CreateIntSensor(collector.value, "session/after-folder");
+        Require(WaitUntilFor([&] { return SessionFrames(server, { "\"op\":\"commands\"", "\"Path\":\"host-a/Api/session/after-folder\"" }) >= 1; }, 15000),
+                "a sensor created while running is registered");
+        Require(SessionFrames(server, { "\"Path\":\"host-a/Api/session/after-folder\"", "\"Type\":1" }) == 0,
+                "a registration never shares a frame with the log folder");
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "collector stop failed");
+        Require(SessionFrames(server, { "\"op\":\"commands\"", "\"Type\":1" }) == 2, "a 400 ack is final");
+    }
 #endif
 
     void NativeWireTimeSpanAndVersionMatchNet()
@@ -11226,6 +11823,107 @@ namespace
                                                                               "\"EnumOptions\":[{\"Key\":1,\"Value\":\"v\",\"Description\":\"ed\",\"Color\":-16711936}],"
                                                                               "\"Key\":null,\"Path\":\"p/int\"}",
             "AddOrUpdateSensorRequest wire layout");
+    }
+
+    // A module's log folder (#2118 part 4): the LogFolderRequest wire, byte-identical to System.Text.Json
+    // with the default encoder (LogFolderRequest's members first, then BaseRequest's Key and Path).
+    void NativeWireLogFolderJsonMatchesNetByteLayout()
+    {
+        const auto wire = [](const char* computer, const char* module, const char* folder) {
+            return std::string(hsm_collector_test_wire_log_folder_json(computer, module, folder));
+        };
+        const auto expect = [](const std::string& actual, const std::string& expected, const char* what) {
+            Require(actual == expected, (std::string(what) + "\nExpected: " + expected + "\nActual:   " + actual).c_str());
+        };
+
+        expect(wire("host-a", "Api", "/var/log/api"),
+               "{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\",\"Key\":null,\"Path\":\"host-a/Api\"}",
+               "a Linux folder");
+        expect(wire("host-a", "Api", "D:\\Logs\\Api"),
+               "{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"D:\\\\Logs\\\\Api\",\"Key\":null,\"Path\":\"host-a/Api\"}",
+               "a Windows folder: each backslash escaped");
+        // No computer name: ComputerName null, the path is the module alone.
+        expect(wire(nullptr, "Api", "/var/log/api"),
+               "{\"Type\":1,\"ComputerName\":null,\"Module\":\"Api\",\"Folder\":\"/var/log/api\",\"Key\":null,\"Path\":\"Api\"}",
+               "no computer name");
+        // The default encoder's \uXXXX set: '+', '\'', '&', '<', '>' and every non-ASCII code point
+        // (U+00E9 here), uppercase hex; a quote is \u0022.
+        expect(wire("h\xC3\xA9", "A+B", "C:\\Logs\\it's <a&b> \"q\" \xC3\xA9"),
+               "{\"Type\":1,\"ComputerName\":\"h\\u00E9\",\"Module\":\"A\\u002BB\","
+               "\"Folder\":\"C:\\\\Logs\\\\it\\u0027s \\u003Ca\\u0026b\\u003E \\u0022q\\u0022 \\u00E9\","
+               "\"Key\":null,\"Path\":\"h\\u00E9/A\\u002BB\"}",
+               "the default encoder's escapes");
+
+        // Declared kinds (#2118 part 5b): "Kinds" after the folder, LogKindDeclaration's members in order,
+        // a NULL start pattern or VRL as null, "" as "", the default encoder's escapes inside. The managed
+        // Log_folder_report_with_kinds_matches_the_native_golden_bytes pins the same bytes.
+        const auto wire_kinds = [](const char* computer, const std::vector<hsm_log_kind_t>& kinds) {
+            return std::string(hsm_collector_test_wire_log_folder_kinds_json(computer, "Api", "/var/log/api", kinds.data(), kinds.size()));
+        };
+        expect(wire_kinds("host-a", { hsm_log_kind_t{ "event", "*.log", nullptr, nullptr } }),
+               "{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\","
+               "\"Kinds\":[{\"Name\":\"event\",\"Mask\":\"*.log\",\"StartPattern\":null,\"Vrl\":null}],"
+               "\"Key\":null,\"Path\":\"host-a/Api\"}",
+               "one kind without parsing");
+        expect(wire_kinds(nullptr,
+                          { hsm_log_kind_t{ "event", "Core\\*.log", "^\\d{4}-\\d{2} <a&b>", ".kind = \"e\"\n.n = 'x' + \"\xC3\xA9\"" },
+                            hsm_log_kind_t{ "counters", "*.csv", "", "" } }),
+               "{\"Type\":1,\"ComputerName\":null,\"Module\":\"Api\",\"Folder\":\"/var/log/api\","
+               "\"Kinds\":[{\"Name\":\"event\",\"Mask\":\"Core\\\\*.log\",\"StartPattern\":\"^\\\\d{4}-\\\\d{2} \\u003Ca\\u0026b\\u003E\","
+               "\"Vrl\":\".kind = \\u0022e\\u0022\\n.n = \\u0027x\\u0027 \\u002B \\u0022\\u00E9\\u0022\"},"
+               "{\"Name\":\"counters\",\"Mask\":\"*.csv\",\"StartPattern\":\"\",\"Vrl\":\"\"}],"
+               "\"Key\":null,\"Path\":\"Api\"}",
+               "two kinds in order, with parsing, empty texts and escapes");
+        expect(wire_kinds("host-a", {}),
+               "{\"Type\":1,\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\",\"Key\":null,\"Path\":\"host-a/Api\"}",
+               "no kinds: no member");
+    }
+
+    // The recorded log folder reports stay bounded (#2118 part 4): every report and every Start is
+    // counted, only the last two texts are kept (an older index is not found), and a pointer handed out
+    // for the last one survives the next report.
+    void NativeLogFolderReportsStayBounded()
+    {
+        CollectorHandle collector = CreateCollector();
+        Require(hsm_collector_report_log_folder(collector.value, "/var/log/api-0") == HSM_RESULT_OK, "a report before Start");
+
+        size_t expected = 0;
+        std::string last_folder = "/var/log/api-0";
+        for (int cycle = 0; cycle < 10; ++cycle)
+        {
+            Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start");
+            ++expected;
+            for (int i = 1; i <= 20; ++i)
+            {
+                last_folder = "/var/log/api-" + std::to_string(cycle * 100 + i);
+                Require(hsm_collector_report_log_folder(collector.value, last_folder.c_str()) == HSM_RESULT_OK, "a report while running");
+                ++expected;
+            }
+            Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop");
+        }
+
+        Require(hsm_collector_log_folder_report_count(collector.value) == expected, "every report recorded is counted");
+
+        const char* json = nullptr;
+        Require(hsm_collector_get_log_folder_report_json(collector.value, 0, &json) == HSM_RESULT_NOT_FOUND && json == nullptr,
+                "the first report is no longer kept");
+        Require(hsm_collector_get_log_folder_report_json(collector.value, expected - 3, &json) == HSM_RESULT_NOT_FOUND,
+                "only the last two are kept");
+        Require(hsm_collector_get_log_folder_report_json(collector.value, expected, &json) == HSM_RESULT_NOT_FOUND,
+                "past the count is not found");
+        Contains(LogFolderReportJson(collector.value, expected - 2), "\"Folder\":\"/var/log/api-919\"");
+
+        const char* last = nullptr;
+        Require(hsm_collector_get_log_folder_report_json(collector.value, expected - 1, &last) == HSM_RESULT_OK && last != nullptr,
+                "the last report is kept");
+        Contains(last, "\"Folder\":\"" + last_folder + "\"");
+
+        // The next Start records one more report; the pointer to the one before it is still the same text.
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start again");
+        Require(hsm_collector_log_folder_report_count(collector.value) == expected + 1, "the Start's report is counted");
+        Contains(last, "\"Folder\":\"" + last_folder + "\"");
+        Contains(LogFolderReportJson(collector.value, expected), "\"Folder\":\"" + last_folder + "\"");
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop again");
     }
 
     // Sensor move (#1724): hsm_sensor_set_previous_paths puts the member right after EnumOptions —
@@ -12663,11 +13361,28 @@ namespace
             { "native_http_connect_registration_is_retried_after_5xx", [](const std::string&) { NativeHttpConnectRegistrationIsRetriedAfter5xx(); } },
             { "native_http_restart_registration_is_retried_after_5xx", [](const std::string&) { NativeHttpRestartRegistrationIsRetriedAfter5xx(); } },
             { "native_http_recovery_log_credits_only_retried_registrations", [](const std::string&) { NativeHttpRecoveryLogCreditsOnlyRetriedRegistrations(); } },
+            { "native_http_log_folder_report_goes_alone_after_registrations", [](const std::string&) { NativeHttpLogFolderReportGoesAloneAfterRegistrations(); } },
+            { "native_http_log_folder_refusal_is_final_and_logged", [](const std::string&) { NativeHttpLogFolderRefusalIsFinalAndLogged(); } },
+            { "native_http_log_folder_is_retried_after_5xx", [](const std::string&) {
+                 NativeHttpLogFolderIsRetriedAfter5xx(503);
+                 NativeHttpLogFolderIsRetriedAfter5xx(500);
+             } },
+            { "native_http_unanswered_log_folder_holds_nothing", [](const std::string&) { NativeHttpUnansweredLogFolderHoldsNothing(); } },
+            { "native_http_log_folder_retry_delays_match_net", [](const std::string&) { NativeLogFolderRetryDelaysMatchNet(); } },
+            { "native_http_log_folder_kinds_travel_with_the_folder_and_survive_a_retry", [](const std::string&) { NativeHttpLogFolderKindsTravelWithTheFolderAndSurviveARetry(); } },
+            { "native_session_log_folder_report_is_a_commands_frame_of_its_own", [](const std::string&) { NativeSessionLogFolderReportIsACommandsFrameOfItsOwn(); } },
+            { "native_session_log_folder_report_from_the_starting_callback_arrives_once", [](const std::string&) { NativeSessionLogFolderReportFromTheStartingCallbackArrivesOnce(); } },
+            { "native_session_log_folder_reports_from_another_thread_while_starting_and_stopping", [](const std::string&) { NativeSessionLogFolderReportsFromAnotherThreadWhileStartingAndStopping(); } },
+            { "native_http_log_folder_report_from_the_starting_callback_goes_after_the_registrations", [](const std::string&) { NativeHttpLogFolderReportFromTheStartingCallbackGoesAfterTheRegistrations(); } },
+            { "native_transports_say_whether_a_cancelled_request_left", [](const std::string&) { NativeTransportsSayWhetherACancelledRequestLeft(); } },
+            { "native_session_log_folder_report_right_before_a_stop_arrives_once", [](const std::string&) { NativeSessionLogFolderReportRightBeforeAStopArrivesOnce(); } },
 #endif
             { "native_http_endpoint_routing_matches_net", [](const std::string&) { NativeHttpEndpointRoutingMatchesNet(); } },
             { "native_http_retry_policy_matches_net", [](const std::string&) { NativeHttpRetryPolicyMatchesNet(); } },
             { "native_wire_timespan_and_version_match_net", [](const std::string&) { NativeWireTimeSpanAndVersionMatchNet(); } },
             { "native_wire_registration_json_matches_net_byte_layout", [](const std::string&) { NativeWireRegistrationJsonMatchesNetByteLayout(); } },
+            { "native_wire_log_folder_json_matches_net_byte_layout", [](const std::string&) { NativeWireLogFolderJsonMatchesNetByteLayout(); } },
+            { "native_log_folder_reports_stay_bounded", [](const std::string&) { NativeLogFolderReportsStayBounded(); } },
             { "native_wire_registration_with_previous_paths_matches_net_byte_layout", [](const std::string&) { NativeWireRegistrationWithPreviousPathsMatchesNetByteLayout(); } },
             { "native_default_sensor_wire_matches_net", [](const std::string&) { NativeDefaultSensorWireMatchesNet(); } },
             { "native_default_sensor_group_composition", [](const std::string&) { NativeDefaultSensorGroupComposition(); } },
@@ -12679,26 +13394,16 @@ namespace
             { "native_metric_source_drives_default_bar_sensor", [](const std::string&) { NativeMetricSourceDrivesDefaultBarSensor(); } },
             { "native_metric_source_drives_custom_double_sensor", [](const std::string&) { NativeMetricSourceDrivesCustomDoubleSensor(); } },
             { "native_metric_sample_error_is_reported", [](const std::string&) { NativeMetricSampleErrorIsReported(); } },
-            { "native_metric_timespan_source_posts_typed_value",
-              [](const std::string&) { NativeMetricTimeSpanSourcePostsTypedValue(); } },
-            { "native_disk_prediction_calibrates_then_predicts",
-              [](const std::string&) { NativeDiskPredictionCalibratesThenPredicts(); } },
-            { "native_disk_prediction_decays_when_drain_stops",
-              [](const std::string&) { NativeDiskPredictionDecaysWhenDrainStops(); } },
-            { "native_disk_prediction_reports_growth_when_space_is_freed",
-              [](const std::string&) { NativeDiskPredictionReportsGrowthWhenSpaceIsFreed(); } },
-            { "native_disk_prediction_relaxes_when_free_space_flaps",
-              [](const std::string&) { NativeDiskPredictionRelaxesWhenFreeSpaceFlaps(); } },
-            { "native_disk_prediction_reports_no_drain_on_idle_disk",
-              [](const std::string&) { NativeDiskPredictionReportsNoDrainOnIdleDisk(); } },
-            { "native_disk_prediction_clamps_absurdly_slow_drain",
-              [](const std::string&) { NativeDiskPredictionClampsAbsurdlySlowDrain(); } },
-            { "native_disk_prediction_calibration_counts_measurements",
-              [](const std::string&) { NativeDiskPredictionCalibrationCountsMeasurements(); } },
-            { "native_disk_prediction_matches_the_reported_host",
-              [](const std::string&) { NativeDiskPredictionMatchesTheReportedHost(); } },
-            { "native_disk_prediction_barely_moves_on_a_ten_minute_burst",
-              [](const std::string&) { NativeDiskPredictionBarelyMovesOnATenMinuteBurst(); } },
+            { "native_metric_timespan_source_posts_typed_value", [](const std::string&) { NativeMetricTimeSpanSourcePostsTypedValue(); } },
+            { "native_disk_prediction_calibrates_then_predicts", [](const std::string&) { NativeDiskPredictionCalibratesThenPredicts(); } },
+            { "native_disk_prediction_decays_when_drain_stops", [](const std::string&) { NativeDiskPredictionDecaysWhenDrainStops(); } },
+            { "native_disk_prediction_reports_growth_when_space_is_freed", [](const std::string&) { NativeDiskPredictionReportsGrowthWhenSpaceIsFreed(); } },
+            { "native_disk_prediction_relaxes_when_free_space_flaps", [](const std::string&) { NativeDiskPredictionRelaxesWhenFreeSpaceFlaps(); } },
+            { "native_disk_prediction_reports_no_drain_on_idle_disk", [](const std::string&) { NativeDiskPredictionReportsNoDrainOnIdleDisk(); } },
+            { "native_disk_prediction_clamps_absurdly_slow_drain", [](const std::string&) { NativeDiskPredictionClampsAbsurdlySlowDrain(); } },
+            { "native_disk_prediction_calibration_counts_measurements", [](const std::string&) { NativeDiskPredictionCalibrationCountsMeasurements(); } },
+            { "native_disk_prediction_matches_the_reported_host", [](const std::string&) { NativeDiskPredictionMatchesTheReportedHost(); } },
+            { "native_disk_prediction_barely_moves_on_a_ten_minute_burst", [](const std::string&) { NativeDiskPredictionBarelyMovesOnATenMinuteBurst(); } },
             { "native_metric_bar_partial_posts_keep_open_time", [](const std::string&) { NativeMetricBarPartialPostsKeepOpenTime(); } },
             { "native_metric_bar_rolls_over_at_window_boundary", [](const std::string&) { NativeMetricBarRollsOverAtWindowBoundary(); } },
             { "native_metric_bar_flushes_partial_on_stop", [](const std::string&) { NativeMetricBarFlushesPartialOnStop(); } },
@@ -12706,78 +13411,47 @@ namespace
             { "native_built_in_push_bar_publishes_are_ordered", [](const std::string&) { NativeBuiltInPushBarPublishesAreOrdered(); } },
 #if defined(_WIN32)
             { "native_windows_metric_sources_produce_live_value", [](const std::string&) { NativeWindowsMetricSourcesProduceLiveValue(); } },
-            { "native_windows_disk_binds_only_lettered_rows",
-              [](const std::string&) { NativeWindowsDiskBindsOnlyLetteredRows(); } },
-            { "native_windows_process_metric_resolves_current_process",
-              [](const std::string&) { NativeWindowsProcessMetricResolvesCurrentProcess(); } },
-            { "native_windows_info_sensors_emit_values",
-              [](const std::string&) { NativeWindowsInfoSensorsEmitValues(); } },
-            { "native_service_status_sensor_emits_running_for_critical_service",
-              [](const std::string&) { NativeServiceStatusSensorEmitsRunningForCriticalService(); } },
-            { "native_service_status_sensor_reports_missing_service",
-              [](const std::string&) { NativeServiceStatusSensorReportsMissingService(); } },
-            { "native_linux_metric_sources_rejected_off_linux",
-              [](const std::string&) { NativeLinuxMetricSourcesRejectedOffLinux(); } },
+            { "native_windows_disk_binds_only_lettered_rows", [](const std::string&) { NativeWindowsDiskBindsOnlyLetteredRows(); } },
+            { "native_windows_process_metric_resolves_current_process", [](const std::string&) { NativeWindowsProcessMetricResolvesCurrentProcess(); } },
+            { "native_windows_info_sensors_emit_values", [](const std::string&) { NativeWindowsInfoSensorsEmitValues(); } },
+            { "native_service_status_sensor_emits_running_for_critical_service", [](const std::string&) { NativeServiceStatusSensorEmitsRunningForCriticalService(); } },
+            { "native_service_status_sensor_reports_missing_service", [](const std::string&) { NativeServiceStatusSensorReportsMissingService(); } },
+            { "native_linux_metric_sources_rejected_off_linux", [](const std::string&) { NativeLinuxMetricSourcesRejectedOffLinux(); } },
 #endif
 #if defined(__linux__)
-            { "native_linux_metric_sources_produce_live_value",
-              [](const std::string&) { NativeLinuxMetricSourcesProduceLiveValue(); } },
-            { "native_linux_process_metrics_produce_live_value",
-              [](const std::string&) { NativeLinuxProcessMetricsProduceLiveValue(); } },
-            { "native_linux_free_disk_binds_only_the_unix_row",
-              [](const std::string&) { NativeLinuxFreeDiskBindsOnlyTheUnixRow(); } },
-            { "native_linux_disk_prediction_produces_live_value",
-              [](const std::string&) { NativeLinuxDiskPredictionProducesLiveValue(); } },
+            { "native_linux_metric_sources_produce_live_value", [](const std::string&) { NativeLinuxMetricSourcesProduceLiveValue(); } },
+            { "native_linux_process_metrics_produce_live_value", [](const std::string&) { NativeLinuxProcessMetricsProduceLiveValue(); } },
+            { "native_linux_free_disk_binds_only_the_unix_row", [](const std::string&) { NativeLinuxFreeDiskBindsOnlyTheUnixRow(); } },
+            { "native_linux_disk_prediction_produces_live_value", [](const std::string&) { NativeLinuxDiskPredictionProducesLiveValue(); } },
 #endif
-            { "native_collector_self_monitoring_emits",
-              [](const std::string&) { NativeCollectorSelfMonitoringEmits(); } },
-            { "native_package_content_size_reports_kilobytes",
-              [](const std::string&) { NativePackageContentSizeReportsKilobytes(); } },
-            { "native_package_process_time_is_the_average_queue_wait",
-              [](const std::string&) { NativePackageProcessTimeIsTheAverageQueueWait(); } },
-            { "native_package_process_time_keeps_the_first_enqueue_across_a_retry",
-              [](const std::string&) { NativePackageProcessTimeKeepsTheFirstEnqueueAcrossARetry(); } },
-            { "native_requeue_drop_at_capacity_counts_as_overflow",
-              [](const std::string&) { NativeRequeueDropAtCapacityCountsAsOverflow(); } },
-            { "native_late_stop_drop_is_logged_and_not_inherited_by_the_next_run",
-              [](const std::string&) { NativeLateStopDropIsLoggedAndNotInheritedByTheNextRun(); } },
-            { "native_stop_overflow_log_without_the_queue_sensor_names_the_run",
-              [](const std::string&) { NativeStopOverflowLogWithoutTheQueueSensorNamesTheRun(); } },
-            { "native_queue_stat_descriptions_match_managed",
-              [](const std::string&) { NativeQueueStatDescriptionsMatchManaged(); } },
-            { "native_service_alive_beats_on_its_own_period",
-              [](const std::string&) { NativeServiceAliveBeatsOnItsOwnPeriod(); } },
-            { "native_self_monitoring_group_from_listener_does_not_deadlock",
-              [](const std::string&) { NativeSelfMonitoringGroupFromListenerDoesNotDeadlock(); } },
-            { "native_late_heartbeat_handle_wakes_the_sleeping_loop",
-              [](const std::string&) { NativeLateHeartbeatHandleWakesTheSleepingLoop(); } },
-            { "native_self_monitoring_added_after_start_arms_the_heartbeat",
-              [](const std::string&) { NativeSelfMonitoringAddedAfterStartArmsTheHeartbeat(); } },
-            { "native_self_monitor_handle_published_after_start_is_synchronized",
-              [](const std::string&) { NativeSelfMonitorHandlePublishedAfterStartIsSynchronized(); } },
-            { "native_service_alive_marks_the_first_beat",
-              [](const std::string&) { NativeServiceAliveMarksTheFirstBeat(); } },
-            { "native_version_sensor_marks_start_and_stop",
-              [](const std::string&) { NativeVersionSensorMarksStartAndStop(); } },
-            { "native_version_marker_is_emitted_once_per_run",
-              [](const std::string&) { NativeVersionMarkerIsEmittedOncePerRun(); } },
-            { "native_version_marker_added_while_running_marks_that_run",
-              [](const std::string&) { NativeVersionMarkerAddedWhileRunningMarksThatRun(); } },
+            { "native_collector_self_monitoring_emits", [](const std::string&) { NativeCollectorSelfMonitoringEmits(); } },
+            { "native_package_content_size_reports_kilobytes", [](const std::string&) { NativePackageContentSizeReportsKilobytes(); } },
+            { "native_package_process_time_is_the_average_queue_wait", [](const std::string&) { NativePackageProcessTimeIsTheAverageQueueWait(); } },
+            { "native_package_process_time_keeps_the_first_enqueue_across_a_retry", [](const std::string&) { NativePackageProcessTimeKeepsTheFirstEnqueueAcrossARetry(); } },
+            { "native_requeue_drop_at_capacity_counts_as_overflow", [](const std::string&) { NativeRequeueDropAtCapacityCountsAsOverflow(); } },
+            { "native_late_stop_drop_is_logged_and_not_inherited_by_the_next_run", [](const std::string&) { NativeLateStopDropIsLoggedAndNotInheritedByTheNextRun(); } },
+            { "native_stop_overflow_log_without_the_queue_sensor_names_the_run", [](const std::string&) { NativeStopOverflowLogWithoutTheQueueSensorNamesTheRun(); } },
+            { "native_queue_stat_descriptions_match_managed", [](const std::string&) { NativeQueueStatDescriptionsMatchManaged(); } },
+            { "native_service_alive_beats_on_its_own_period", [](const std::string&) { NativeServiceAliveBeatsOnItsOwnPeriod(); } },
+            { "native_self_monitoring_group_from_listener_does_not_deadlock", [](const std::string&) { NativeSelfMonitoringGroupFromListenerDoesNotDeadlock(); } },
+            { "native_late_heartbeat_handle_wakes_the_sleeping_loop", [](const std::string&) { NativeLateHeartbeatHandleWakesTheSleepingLoop(); } },
+            { "native_self_monitoring_added_after_start_arms_the_heartbeat", [](const std::string&) { NativeSelfMonitoringAddedAfterStartArmsTheHeartbeat(); } },
+            { "native_self_monitor_handle_published_after_start_is_synchronized", [](const std::string&) { NativeSelfMonitorHandlePublishedAfterStartIsSynchronized(); } },
+            { "native_service_alive_marks_the_first_beat", [](const std::string&) { NativeServiceAliveMarksTheFirstBeat(); } },
+            { "native_version_sensor_marks_start_and_stop", [](const std::string&) { NativeVersionSensorMarksStartAndStop(); } },
+            { "native_version_marker_is_emitted_once_per_run", [](const std::string&) { NativeVersionMarkerIsEmittedOncePerRun(); } },
+            { "native_version_marker_added_while_running_marks_that_run", [](const std::string&) { NativeVersionMarkerAddedWhileRunningMarksThatRun(); } },
             { "native_wire_registration_with_alerts_matches_net_byte_layout", [](const std::string&) { NativeWireRegistrationWithAlertsMatchesNetByteLayout(); } },
             { "native_wire_registration_full_options_matches_net_byte_layout", [](const std::string&) { NativeWireRegistrationFullOptionsMatchesNetByteLayout(); } },
             { "native_rate_options_parity", [](const std::string&) { NativeRateOptionsParity(); } },
             { "native_total_cpu_error_alert_attaches", [](const std::string&) { NativeTotalCpuErrorAlertAttaches(); } },
 #if defined(_WIN32)
             { "native_tcp_failure_rate_sensor_registers", [](const std::string&) { NativeTcpFailureRateSensorRegisters(); } },
-            { "native_tcp_failure_rate_repeated_enable_keeps_the_first_period",
-              [](const std::string&) { NativeTcpFailureRateRepeatedEnableKeepsTheFirstPeriod(); } },
+            { "native_tcp_failure_rate_repeated_enable_keeps_the_first_period", [](const std::string&) { NativeTcpFailureRateRepeatedEnableKeepsTheFirstPeriod(); } },
 #endif
-            { "tcp_failure_sampler_reports_when_neither_family_is_readable",
-              [](const std::string&) { TcpFailureSamplerReportsWhenNeitherFamilyIsReadable(); } },
-            { "tcp_failure_sampler_stays_quiet_when_one_family_is_readable",
-              [](const std::string&) { TcpFailureSamplerStaysQuietWhenOneFamilyIsReadable(); } },
-            { "tcp_failure_sampler_report_collapses_in_the_collector_error_channel",
-              [](const std::string&) { TcpFailureSamplerReportCollapsesInTheCollectorErrorChannel(); } },
+            { "tcp_failure_sampler_reports_when_neither_family_is_readable", [](const std::string&) { TcpFailureSamplerReportsWhenNeitherFamilyIsReadable(); } },
+            { "tcp_failure_sampler_stays_quiet_when_one_family_is_readable", [](const std::string&) { TcpFailureSamplerStaysQuietWhenOneFamilyIsReadable(); } },
+            { "tcp_failure_sampler_report_collapses_in_the_collector_error_channel", [](const std::string&) { TcpFailureSamplerReportCollapsesInTheCollectorErrorChannel(); } },
             { "tcp_failure_accumulator_seeds_baseline_first_tick", [](const std::string&) { TcpFailureAccumulatorSeedsBaselineFirstTick(); } },
             { "tcp_failure_accumulator_returns_delta_after_seed", [](const std::string&) { TcpFailureAccumulatorReturnsDeltaAfterSeed(); } },
             { "tcp_failure_accumulator_sums_both_families", [](const std::string&) { TcpFailureAccumulatorSumsBothFamilies(); } },
@@ -12829,8 +13503,7 @@ namespace
             { "native_add_after_collector_destroy_is_rejected", [](const std::string&) { NativeAddAfterCollectorDestroyIsRejected(); } },
             { "native_set_description_rebuilds_the_registration", [](const std::string&) { NativeSetDescriptionRebuildsTheRegistration(); } },
             { "native_sent_json_failure_reports_fresh_error", [](const std::string&) { NativeSentJsonFailureReportsFreshError(); } },
-            { "native_last_error_is_safe_under_concurrent_failures",
-              [](const std::string&) { NativeLastErrorIsSafeUnderConcurrentFailures(); } },
+            { "native_last_error_is_safe_under_concurrent_failures", [](const std::string&) { NativeLastErrorIsSafeUnderConcurrentFailures(); } },
             { "native_wrapper_sent_json_missing_throws_message", [](const std::string&) { NativeWrapperSentJsonMissingThrowsMessage(); } },
             { "native_wrapper_registration_matches_abi", [](const std::string&) { NativeWrapperRegistrationMatchesAbi(); } },
             { "native_wrapper_alert_builder_matches_abi", [](const std::string&) { NativeWrapperAlertBuilderMatchesAbi(); } },
@@ -12906,6 +13579,7 @@ namespace
             { "conformance_default_endpoint_contract", [](const std::string& path) { RunConformanceContract(path); } },
             { "conformance_tcp_failure_rate_contract", [](const std::string& path) { RunConformanceContract(path); } },
             { "conformance_table_sensor_contract", [](const std::string& path) { RunConformanceContract(path); } },
+            { "conformance_log_folder_contract", [](const std::string& path) { RunConformanceContract(path); } },
 #if defined(HSM_COLLECTOR_HTTP)
             // (#1751) Needs the HTTP transport, not WebSocket: it runs wherever this build does.
             { "conformance_stop_drain_registration_contract", [](const std::string& path) { RunConformanceContract(path); } },
@@ -12913,29 +13587,25 @@ namespace
             { "conformance_registration_order_contract", [](const std::string& path) { RunConformanceContract(path); } },
             // The session scenarios need a libcurl with WebSocket: without one they skip and say
             // so, unless HSM_REQUIRE_WEBSOCKET=1 makes that a failure (the CI HTTP lane).
-            { "conformance_session_transport_contract",
-              [](const std::string& path) {
-                  if (WsAvailable("conformance_session_transport_contract"))
-                      RunConformanceContract(path);
-              } },
-            { "meta_session_must_fail",
-              [](const std::string& path) {
-                  if (WsAvailable("meta_session_must_fail"))
-                      RunConformanceContractExpectFailure(path);
-              } },
+            { "conformance_session_transport_contract", [](const std::string& path) {
+                 if (WsAvailable("conformance_session_transport_contract"))
+                     RunConformanceContract(path);
+             } },
+            { "meta_session_must_fail", [](const std::string& path) {
+                 if (WsAvailable("meta_session_must_fail"))
+                     RunConformanceContractExpectFailure(path);
+             } },
             // The table connection of the session (#1848 part 4): the session scenarios' rule.
-            { "conformance_table_connection_contract",
-              [](const std::string& path) {
-                  if (WsAvailable("conformance_table_connection_contract"))
-                      RunConformanceContract(path);
-              } },
+            { "conformance_table_connection_contract", [](const std::string& path) {
+                 if (WsAvailable("conformance_table_connection_contract"))
+                     RunConformanceContract(path);
+             } },
 #if defined(HSM_COLLECTOR_LARGE_FILES)
             // Large file values (#1887): on the file connection of the session, the session scenarios' rule.
-            { "conformance_large_file_contract",
-              [](const std::string& path) {
-                  if (WsAvailable("conformance_large_file_contract"))
-                      RunConformanceContract(path);
-              } },
+            { "conformance_large_file_contract", [](const std::string& path) {
+                 if (WsAvailable("conformance_large_file_contract"))
+                     RunConformanceContract(path);
+             } },
 #endif
 #endif
             { "meta_must_fail", [](const std::string& path) { RunConformanceContractExpectFailure(path); } },

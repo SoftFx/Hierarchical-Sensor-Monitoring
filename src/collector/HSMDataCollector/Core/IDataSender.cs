@@ -22,6 +22,15 @@ namespace HSMDataCollector.Core
         ValueTask<PackageSendingInfo> SendFileAsync(FileSensorValue file, CancellationToken token);
     }
 
+    /// <summary>
+    /// A send cancelled before anything of it was given to the connection: the server cannot have got it, so sending it
+    /// again cannot deliver it twice. Any other cancelled send throws a plain <see cref="OperationCanceledException"/>.
+    /// </summary>
+    internal sealed class SendNotStartedException : OperationCanceledException
+    {
+        internal SendNotStartedException(CancellationToken token) : base(token) { }
+    }
+
     internal interface ICancelableDataSender
     {
         void CancelPendingRequests();

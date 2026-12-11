@@ -358,6 +358,20 @@ namespace hsm::test
             answer_ = answer;
         }
 
+        // The next `count` requests whose body contains `needle` (any path) are answered `status` with
+        // `body` (sent as application/json; empty: none); a negative count answers every such request so,
+        // and a status of 0 answers none (the request is recorded and held open).
+        // Checked before every other rule; a later call replaces the script (#2118 part 4: the log folder
+        // command answered apart from the registrations).
+        void AnswerBodyContaining(std::string needle, int status, int count, std::string body = {})
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            script_needle_ = std::move(needle);
+            script_status_ = status;
+            script_remaining_ = count;
+            script_body_ = std::move(body);
+        }
+
     private:
         friend class HttpKeepAliveServer; // reuses ReadRequest
 
@@ -407,6 +421,32 @@ namespace hsm::test
                 const bool reject = !reject_path_prefix_.empty() && recorded.path.rfind(reject_path_prefix_, 0) == 0;
                 bool fail = false;
                 Answer answer = Answer::Ok;
+                std::string scripted;
+                bool script_hangs = false;
+                {
+                    std::lock_guard<std::mutex> guard(mutex_);
+                    if (script_remaining_ != 0 && !script_needle_.empty() && recorded.body.find(script_needle_) != std::string::npos)
+                    {
+                        if (script_remaining_ > 0)
+                            --script_remaining_;
+                        recorded.status = script_status_;
+                        script_hangs = script_status_ == 0;
+                        scripted = "HTTP/1.1 " + std::to_string(script_status_) + " Scripted\r\nContent-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(script_body_.size()) + "\r\nConnection: close\r\n\r\n" + script_body_;
+                        requests_.push_back(std::move(recorded));
+                    }
+                }
+                if (!scripted.empty() && script_hangs)
+                {
+                    hung_.push_back(conn); // never answered; closed by the destructor
+                    continue;
+                }
+                if (!scripted.empty())
+                {
+                    send(conn, scripted.c_str(), static_cast<int>(scripted.size()), 0);
+                    closesocket(conn);
+                    continue;
+                }
                 {
                     std::lock_guard<std::mutex> guard(mutex_);
                     if (fail_remaining_ > 0 && recorded.path.rfind(fail_path_prefix_, 0) == 0)
@@ -507,6 +547,10 @@ namespace hsm::test
         std::string fail_path_prefix_; // guarded by mutex_
         int fail_remaining_ = 0;       // guarded by mutex_
         Answer answer_ = Answer::Ok;   // guarded by mutex_
+        std::string script_needle_;    // guarded by mutex_ (AnswerBodyContaining)
+        int script_status_ = 200;      // guarded by mutex_
+        int script_remaining_ = 0;     // guarded by mutex_
+        std::string script_body_;      // guarded by mutex_
     };
 
     // Keep-alive variant for the connection-reuse tests (#1653). Every request is answered 200

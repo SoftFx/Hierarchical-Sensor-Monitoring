@@ -56,6 +56,20 @@ The run-time DLLs are whatever vcpkg's app-local deployment puts next to `HSMCpp
   stop is dropped, logged and counted the same way. Over HTTP (1.x, or after `UseHttpTransport()`) files
   up to 10 MiB are posted (the server takes request bodies up to 50 MiB). Large files as a feature: epic
   [#1882](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/1882).
+- **The module's log folder (2.3.0, native collector 0.19.0).** `DataCollectorProxy::ReportLogFolder(folder)`
+  names the folder the module writes its logs to, so the HSM server can read them (#2118). It returns
+  false (and logs the refusal) for an empty folder or module; the last folder accepted is sent by every
+  `Start`, and at once while running, as a LogFolder command in a request of its own. The
+  wrapper has no computer name option, so the report names no host and the server reads the folder on
+  every host of the product. It needs an HSMServer later than 3.46.0; an older one refuses the report:
+  logged as an error, nothing else is lost. A new non-virtual member: the ABI only grew.
+- **The kinds a module declares (2.3.0, native collector 0.19.0).**
+  `DataCollectorProxy::ReportLogFolder(folder, kinds)` takes a `std::vector<hsm_wrapper::LogKind>` (`name`,
+  `mask`, `start_pattern`, `vrl`; the last two empty for none) and sends the kinds in the same report as the
+  folder (#2118). The last call wins, folder and kinds together; an empty vector declares none. A kind
+  without a name or mask is refused (false, logged; what was reported before is kept). The server checks
+  the rest, refuses a bad kind alone (logged), stores and shows the kinds, and reads the folder through
+  them. A new non-virtual overload and a header-only struct: the ABI only grew.
 - **Rollout:** update a server without sessions (before HSMServer 3.43.0, or with
   `CollectorSessions.MaxSessions` at zero) **before** a host with wrapper 2.0.0 talks to it, or have that
   host call `UseHttpTransport()`. Otherwise the host sends nothing to that server.
@@ -71,8 +85,8 @@ x64 configs, runs the in-process ABI smoke, and packs the bundle.
   so a Release asset is the clean cross-host channel):
 
   ```
-  git tag wrapper-v2.1.0
-  git push origin wrapper-v2.1.0
+  git tag wrapper-v2.3.0
+  git push origin wrapper-v2.3.0
   ```
 
 - **Dry-run bundle without a release** — run the workflow via **Actions -> hsm-wrapper-release ->
@@ -97,8 +111,8 @@ cmake -S src/wrapper -B build/wrapper `
   -DVCPKG_TARGET_TRIPLET=x64-windows
 cmake --build build/wrapper --config Release
 cmake --build build/wrapper --config Debug
-pwsh src/wrapper/packaging/pack.ps1 -BuildDir build/wrapper -Version 2.1.0
-# -> dist/HSMCppWrapper-2.1.0.zip
+pwsh src/wrapper/packaging/pack.ps1 -BuildDir build/wrapper -Version 2.3.0
+# -> dist/HSMCppWrapper-2.3.0.zip
 ```
 
 ## Versioning

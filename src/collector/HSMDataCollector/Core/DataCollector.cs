@@ -28,7 +28,7 @@ namespace HSMDataCollector.Core
     }
 
 
-    public sealed class DataCollector : IDataCollector, ICollectorRegistrationState, ILifecycleObservableCollector, ITableSensorCollector, ILargeFileCollector
+    public sealed class DataCollector : IDataCollector, ICollectorRegistrationState, ILifecycleObservableCollector, ITableSensorCollector, ILargeFileCollector, ILogFolderCollector
     {
         private readonly LoggerManager _logger = new LoggerManager();
 
@@ -83,6 +83,24 @@ namespace HSMDataCollector.Core
         public string ComputerName => _options?.ComputerName;
 
         public string Module => _options?.Module;
+
+
+        /// <inheritdoc/>
+        public bool ReportLogFolder(string folder) => ReportLogFolder(folder, null);
+
+        /// <inheritdoc/>
+        public bool ReportLogFolder(string folder, IEnumerable<HSMSensorDataObjects.SensorRequests.LogKindDeclaration> kinds)
+        {
+            try
+            {
+                return _dataProcessor.ReportLogFolder(folder, kinds, _options.Module);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error($"DataCollector could not report the log folder: {ex}");
+                return false;
+            }
+        }
 
 
         // Raised by LogAndRaise under _opLock, together with the transition, so subscribers see the
@@ -340,6 +358,9 @@ namespace HSMDataCollector.Core
         internal Task TickTablesAsync() => _dataProcessor.Tables?.TickAsync() ?? Task.CompletedTask;
 
         internal Tables.TablePipeline TablePipeline => _dataProcessor.Tables;
+
+        /// <summary>For tests: the delays of the log folder report's retries (#2118).</summary>
+        internal LogFolderReporter LogFolderReporter => _dataProcessor.LogFolderReporter;
 
         /// <summary>For tests (#2013): awaited by a stop with a drain right before the loops of the value queues are stopped.</summary>
         internal Func<Task> BeforeQueueLoopsStopForTests

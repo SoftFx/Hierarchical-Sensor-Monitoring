@@ -43,6 +43,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -57,6 +58,8 @@
 #include "hsm_http_transport.hpp"
 #include "hsm_session_transport.hpp"
 #include "hsm_ws_connection.hpp"
+// The answer to a log folder report (#2118 part 4) lists the commands the server refused by path.
+#include <nlohmann/json.hpp>
 #if defined(HSM_COLLECTOR_TABLES)
 #include "tables/hsm_session_table_channel.hpp" // the table connection of the session (#1848)
 #endif
@@ -2123,6 +2126,74 @@ namespace
         return result;
     }
 
+    // A module's log folder (#2118 part 4) is reported under the module's node: the computer and the
+    // module joined the way a sensor path joins them (empty parts skipped), e.g. "host-a/Api", or "Api"
+    // without a computer name.
+    std::string LogFolderNodePath(const std::string& computer_name, const std::string& module)
+    {
+        return JoinPathParts({ computer_name, module });
+    }
+
+    // A kind of logs the module declares with its folder (#2118 part 5b), copied from the caller's
+    // hsm_log_kind_t. A start pattern or VRL the caller gave as NULL is absent (null on the wire); ""
+    // stays "", as in the managed LogKindDeclaration.
+    struct LogKindDeclaration
+    {
+        std::string name;
+        std::string mask;
+        std::optional<std::string> start_pattern;
+        std::optional<std::string> vrl;
+    };
+
+    // The declared kinds of a log folder report, as the ",\"Kinds\":[...]" that follows the folder; ""
+    // when the module declares none (the managed JsonRequestConverter leaves a null Kinds out, and the
+    // collectors keep "no kinds" as null, never an empty list). `escape` is the wire's or the corpus'.
+    std::string BuildLogKindsMember(const std::vector<LogKindDeclaration>& kinds, std::string (*escape)(const std::string&))
+    {
+        if (kinds.empty())
+            return std::string();
+
+        const auto text_or_null = [escape](const std::optional<std::string>& text) {
+            return text.has_value() ? "\"" + escape(*text) + "\"" : std::string("null");
+        };
+
+        std::string member = ",\"Kinds\":[";
+        for (size_t i = 0; i < kinds.size(); ++i)
+        {
+            if (i != 0)
+                member += ",";
+            member += "{\"Name\":\"" + escape(kinds[i].name) + "\",\"Mask\":\"" + escape(kinds[i].mask) +
+                      "\",\"StartPattern\":" + text_or_null(kinds[i].start_pattern) + ",\"Vrl\":" + text_or_null(kinds[i].vrl) + "}";
+        }
+        return member + "]";
+    }
+
+    // Real wire JSON of LogFolderRequest (Command.LogFolder = "Type":1), byte-identical to net8
+    // System.Text.Json: the members of LogFolderRequest first (Kinds, LogKindDeclaration's Name, Mask,
+    // StartPattern, Vrl, after the folder and only when the module declares kinds), then BaseRequest's
+    // Key and Path. ComputerName is null when the collector has none; the folder and the kinds go as the
+    // caller gave them.
+    std::string BuildWireLogFolderJson(const std::string& computer_name, const std::string& module, const std::string& folder,
+                                       const std::vector<LogKindDeclaration>& kinds)
+    {
+        return std::string("{\"Type\":1,\"ComputerName\":") +
+               (computer_name.empty() ? std::string("null") : "\"" + EscapeJsonWire(computer_name) + "\"") +
+               ",\"Module\":\"" + EscapeJsonWire(module) +
+               "\",\"Folder\":\"" + EscapeJsonWire(folder) + "\"" + BuildLogKindsMember(kinds, &EscapeJsonWire) +
+               ",\"Key\":null,\"Path\":\"" + EscapeJsonWire(LogFolderNodePath(computer_name, module)) + "\"}";
+    }
+
+    // Canonical cross-language text of a log folder report (log_folder_contract.hsmtest): must stay
+    // byte-identical to the managed driver's text. Escaped with the corpus' EscapeJson.
+    std::string BuildLogFolderReportText(const std::string& computer_name, const std::string& module, const std::string& folder,
+                                         const std::vector<LogKindDeclaration>& kinds)
+    {
+        return "{\"Command\":\"LogFolder\",\"Path\":\"" + EscapeJson(LogFolderNodePath(computer_name, module)) +
+               "\",\"ComputerName\":" + (computer_name.empty() ? std::string("null") : "\"" + EscapeJson(computer_name) + "\"") +
+               ",\"Module\":\"" + EscapeJson(module) + "\",\"Folder\":\"" + EscapeJson(folder) + "\"" +
+               BuildLogKindsMember(kinds, &EscapeJson) + "}";
+    }
+
     struct SensorSnapshot
     {
         std::string path;
@@ -2884,6 +2955,7 @@ namespace
             response.status_code = result.status;
             response.error = result.error;
             response.body = result.body;
+            response.cancelled_unsent = result.cancelled_unsent;
             return response;
         }
 
@@ -2917,6 +2989,8 @@ namespace
             Retry,
             Rejected,
             Split,
+            // The log folder report only: the stop cut it before anything of it was given to the connection.
+            Unsent,
         };
 
         RegistrationPost PostRegistrationsWire(const std::vector<std::shared_ptr<NativeSensor>>& sensors, bool runtime = false)
@@ -3128,7 +3202,344 @@ namespace
                 LogMessage(HSM_LOG_LEVEL_INFO,
                            "Registered " + std::to_string(due_retried) + " sensor(s) after an earlier failed attempt.");
         }
+
+        // POST the module's log folder (#2118 part 4) as a LogFolder command, ALWAYS in a request of its
+        // own: a server that predates the command refuses the whole body (its deserializer throws on the
+        // unknown Type) and registrations in the same body would be lost with it. A 4xx is final. No answer
+        // or any 5xx is tried again later (SendLogFolderWhenDue): a 5xx is a server or its proxy that
+        // restarts, or an HSMServer before 3.43.0, which answers 500 to a command it does not know for good.
+        // Each status is said once per report (log_folder_said_). A 200 whose per-path errors name the
+        // module's node is a refusal of the server, logged (also when it took the folder and refused some
+        // declared kinds: its answer says which, and nothing is retried).
+        RegistrationPost PostLogFolderWire(const std::string& folder, const std::vector<LogKindDeclaration>& kinds)
+        {
+            const std::string node = LogFolderNodePath(computer_name_, module_);
+            if (use_session_ && (!session_transport_ || !session_transport_->IsUp()))
+            {
+                LogMessage(HSM_LOG_LEVEL_DEBUG, "The log folder of " + node + " was not reported: no collector session.");
+                return RegistrationPost::Retry;
+            }
+
+            const std::string body = "[" + BuildWireLogFolderJson(computer_name_, module_, folder, kinds) + "]";
+            const std::vector<hsm::http::HttpHeader> headers = {
+                { "Key", access_key_ },
+                { "ClientName", client_name_ },
+                { "Content-Type", "application/json" },
+            };
+
+            // Inside the stop drain the post gets only what is left of the stop budget, like a runtime
+            // registration flushed there.
+            int64_t timeout_ms = request_timeout_ms_;
+            if (stop_drain_active_)
+            {
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           stop_drain_deadline_ - std::chrono::steady_clock::now())
+                                           .count();
+                if (remaining <= 0)
+                    return RegistrationPost::Retry;
+                timeout_ms = (std::min<int64_t>)(timeout_ms, remaining);
+            }
+
+            const auto response = PostCommands(body, headers, timeout_ms);
+            if (!response.IsSuccess())
+            {
+                const std::string reason = response.status_code > 0
+                                               ? "HTTP " + std::to_string(response.status_code)
+                                               : "no answer (" + (response.error.empty() ? std::string("no response") : response.error) + ")";
+                const bool retry = response.status_code <= 0 || response.status_code >= 500;
+                if (!retry)
+                {
+                    LogError("The server refused the log folder report of " + node + ": " + reason +
+                             ". A server that predates log folder reports does not take them; it is not sent again until the next Start or report.");
+                    return RegistrationPost::Rejected;
+                }
+                if (log_folder_stopping_.load(std::memory_order_acquire))
+                    // Cut by the stop, which is no failure.
+                    return response.cancelled_unsent ? RegistrationPost::Unsent : RegistrationPost::Retry;
+                {
+                    std::lock_guard<std::mutex> guard(mutex_);
+                    if (!log_folder_said_.insert((std::max<int64_t>)(response.status_code, 0)).second)
+                        return RegistrationPost::Retry;
+                }
+                const std::string message = "The server did not take the log folder report of " + node + ": " + reason +
+                                            ". It is sent again, ever more rarely (up to every " +
+                                            std::to_string(log_folder_retry_max_ms_.load() / 60000) +
+                                            " min), until the server takes it; HSMServer before 3.43.0 never does.";
+                // On a session "no ack" is the state of the session, which it reports itself.
+                if (use_session_ && !response.transport_ok)
+                    LogMessage(HSM_LOG_LEVEL_DEBUG, message);
+                else
+                    LogError(message);
+                return RegistrationPost::Retry;
+            }
+
+            // The answer lists the commands the server refused, by path (an empty object, or nothing, when
+            // it took them all).
+            if (!response.body.empty())
+            {
+                const auto refused = nlohmann::json::parse(response.body, nullptr, /*allow_exceptions=*/false);
+                if (refused.is_object())
+                {
+                    const auto entry = refused.find(node);
+                    if (entry != refused.end())
+                    {
+                        LogError("The server refused the log folder report of " + node + ": " +
+                                 (entry->is_string() ? entry->get<std::string>() : entry->dump()));
+                        return RegistrationPost::Rejected;
+                    }
+                }
+            }
+
+            LogMessage(HSM_LOG_LEVEL_INFO, "Reported the log folder of " + node + ": " + folder +
+                                               (kinds.empty() ? std::string() : " with " + std::to_string(kinds.size()) + " declared kind(s)"));
+            return RegistrationPost::Accepted;
+        }
+
+        void SetLogFolderRetryForTests(int64_t first_ms, int64_t max_ms)
+        {
+            log_folder_retry_first_ms_.store(first_ms);
+            log_folder_retry_max_ms_.store(max_ms);
+        }
+
+        static int64_t SteadyMs()
+        {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+
+        // The pause after `failures` failed attempts (1 for the first): 15 s, then twice as long each time,
+        // up to 30 min. The managed collector has the same numbers (LogFolderReporter.DelayAfter).
+        int64_t LogFolderRetryDelayMs(int failures) const
+        {
+            const int64_t max = log_folder_retry_max_ms_.load();
+            int64_t delay = log_folder_retry_first_ms_.load();
+            for (int i = 1; i < failures && delay < max; ++i)
+                delay *= 2;
+            return (std::min)(delay, max);
+        }
+
+        // The pending report goes as soon as it may, on the report's own thread: the worker, and so the
+        // registrations and the values, never wait for the answer to it. The thread exists only in a
+        // collector that has reported a folder. Caller holds mutex_, with the state Starting or Running, so
+        // a stop, which leaves that state first, joins the thread afterwards; and with log_folder_may_launch_.
+        void LaunchLogFolderReportLocked()
+        {
+            log_folder_stopping_.store(false, std::memory_order_release);
+            log_folder_turn_ms_ = 0;
+            log_folder_due_ms_.store(SteadyMs(), std::memory_order_release);
+            log_folder_task_.Start();
+            log_folder_task_.Wake();
+        }
+
+        // One due attempt, on the report's thread. Only the latest folder and kinds are ever pending: a flag,
+        // not a queue, so an outage costs no memory however many reports come meanwhile; a newer report
+        // replaces the pending one and goes at once. An attempt needs a session where the collector is on
+        // one, and lets the registrations that wait go first, for kLogFolderRegistrationsWaitMs at most: one
+        // the server keeps refusing does not hold the report.
+        void SendLogFolderWhenDue()
+        {
+            const int64_t now = SteadyMs();
+            const int64_t poll = (std::max<int64_t>)(10, (std::min<int64_t>)(collect_period_ms_, 1000));
+            const bool session_down = use_session_ && (!session_transport_ || !session_transport_->IsUp());
+            bool registrations_wait = false;
+            {
+                std::lock_guard<std::mutex> guard(pending_registrations_mutex_);
+                registrations_wait = !pending_registrations_.empty();
+            }
+
+            std::string folder;
+            std::vector<LogKindDeclaration> kinds;
+            uint64_t version = 0;
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                if (!log_folder_post_pending_ || log_folder_stopping_.load(std::memory_order_acquire))
+                {
+                    log_folder_due_ms_.store(kLogFolderNotDue, std::memory_order_release);
+                    return;
+                }
+                if (session_down)
+                {
+                    log_folder_due_ms_.store(now + poll, std::memory_order_release);
+                    return;
+                }
+                if (log_folder_turn_ms_ == 0)
+                    log_folder_turn_ms_ = now;
+                if (registrations_wait && now - log_folder_turn_ms_ < kLogFolderRegistrationsWaitMs)
+                {
+                    log_folder_due_ms_.store(now + poll, std::memory_order_release);
+                    return;
+                }
+                folder = log_folder_;
+                kinds = log_kinds_;
+                version = log_folder_version_;
+                ++log_folder_attempts_;
+                // Until the answer; a report that comes meanwhile makes itself due.
+                log_folder_due_ms_.store(kLogFolderNotDue, std::memory_order_release);
+            }
+
+            const RegistrationPost outcome = PostLogFolderWire(folder, kinds);
+
+            std::lock_guard<std::mutex> guard(mutex_);
+            if (version != log_folder_version_)
+                return;
+            if (outcome == RegistrationPost::Unsent)
+            {
+                --log_folder_attempts_; // as it was before this attempt, for the stop drain
+                return;
+            }
+            if (outcome != RegistrationPost::Retry)
+            {
+                log_folder_post_pending_ = false;
+                return;
+            }
+            log_folder_turn_ms_ = 0;
+            log_folder_due_ms_.store(SteadyMs() + LogFolderRetryDelayMs(log_folder_attempts_), std::memory_order_release);
+        }
+
+        // The report's part of the stop drain, after the registrations and the values: one attempt for a
+        // report that has had none yet, within what is left of the budget. An attempt the stop cut before
+        // anything of it was given to the connection is none. A report that waits for a retry, or whose request
+        // may have left when the stop cut it, is left to the next Start, which sends the folder again in any
+        // case: it does not go twice in one stop, and a server that never answers it does not make the stop longer.
+        void FlushUntriedLogFolderReport()
+        {
+            std::string folder;
+            std::vector<LogKindDeclaration> kinds;
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                const bool untried = log_folder_post_pending_ && log_folder_attempts_ == 0;
+                log_folder_post_pending_ = false;
+                if (!untried)
+                    return;
+                folder = log_folder_;
+                kinds = log_kinds_;
+            }
+            PostLogFolderWire(folder, kinds);
+        }
+
+        // The folder that is kept becomes the report to deliver, in place of one that still waits.
+        void NewLogFolderReportLocked()
+        {
+            log_folder_post_pending_ = true;
+            ++log_folder_version_;
+            log_folder_attempts_ = 0;
+            log_folder_said_.clear();
+        }
 #endif
+
+        // hsm_collector_report_log_folder (#2118 part 4). The last folder accepted is kept (under mutex_)
+        // and sent by every Start; a call while the collector is starting or running is also recorded at
+        // once and, on a live transport, posted on the report's own thread (SendLogFolderWhenDue), apart
+        // from the worker; until Start has posted the registrations it is left to Start. A call while stopped (or stopping) only stores the folder. A refused call keeps
+        // the folder reported before, and every refusal is logged through the error channel (rule 8).
+        // hsm_collector_report_log_folder_with_kinds (#2118 part 5b) adds the kinds the module declares:
+        // copied here (outside the lock), kept with the folder and replaced with it, so the last call wins
+        // for both. No kinds (a count of 0) is "declares none", which takes back the kinds declared before.
+        hsm_result_t ReportLogFolder(const char* folder, const hsm_log_kind_t* kinds = nullptr, size_t kind_count = 0)
+        {
+            // The checks are in the managed collector's order, so one bad call says the same in both.
+            // Blank counts as none: the node's path skips a blank part, so the report would name no module.
+            if (IsBlank(module_))
+                return RefuseLogFolder(HSM_RESULT_INVALID_STATE, "the collector has no module (set the module of the collector options)");
+            if (folder == nullptr || IsBlank(folder))
+                return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT, "the folder is empty");
+            if (kinds == nullptr && kind_count != 0)
+                return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT, "the kinds are NULL with a count of " + std::to_string(kind_count));
+
+            // Only what would make an obviously broken request is refused here, in the managed collector's
+            // order and words; the server checks the rest and refuses a bad kind alone.
+            std::vector<LogKindDeclaration> copies;
+            copies.reserve(kind_count);
+            for (size_t i = 0; i < kind_count; ++i)
+            {
+                const hsm_log_kind_t& kind = kinds[i];
+                if (kind.name == nullptr || IsBlank(kind.name))
+                    return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT, "the declared kind " + std::to_string(i) + " has no name");
+                if (kind.mask == nullptr || IsBlank(kind.mask))
+                    return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT,
+                                           "the declared kind " + std::to_string(i) + " (" + kind.name + ") has no mask");
+
+                LogKindDeclaration copy;
+                copy.name = kind.name;
+                copy.mask = kind.mask;
+                if (kind.start_pattern != nullptr)
+                    copy.start_pattern = std::string(kind.start_pattern);
+                if (kind.vrl != nullptr)
+                    copy.vrl = std::string(kind.vrl);
+                copies.push_back(std::move(copy));
+            }
+
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                if (state_ != CollectorState::Disposed)
+                {
+                    log_folder_ = folder;
+                    log_kinds_ = std::move(copies);
+                    if (CanStartNewSensorsLocked())
+                    {
+                        RecordLogFolderReportLocked();
+#if defined(HSM_COLLECTOR_HTTP)
+                        if (send_wire_)
+                        {
+                            NewLogFolderReportLocked();
+                            // Not yet while Start is making the session (its thread would read it) or posting
+                            // the registrations, which go first: Start launches what is pending then.
+                            if (log_folder_may_launch_)
+                                LaunchLogFolderReportLocked();
+                        }
+#endif
+                    }
+                    ClearError();
+                    return HSM_RESULT_OK;
+                }
+            }
+            return RefuseLogFolder(HSM_RESULT_INVALID_STATE, "the collector is disposed");
+        }
+
+        // Caller holds no lock (LogError publishes on a sensor, which takes mutex_).
+        hsm_result_t RefuseLogFolder(hsm_result_t result, const std::string& reason)
+        {
+            const std::string message = "The log folder was not reported: " + reason + ".";
+            SetError(result, message);
+            LogError(message);
+            return result;
+        }
+
+        // Records the report of the current folder as due (caller holds mutex_): counted, and its text kept among
+        // the last kKeptLogFolderReports, so a collector that reports often or starts many times holds a bounded
+        // amount however long it runs.
+        void RecordLogFolderReportLocked()
+        {
+            log_folder_reports_.push_back(BuildLogFolderReportText(computer_name_, module_, log_folder_, log_kinds_));
+            ++log_folder_report_total_;
+            while (log_folder_reports_.size() > kKeptLogFolderReports)
+                log_folder_reports_.pop_front();
+        }
+
+        size_t LogFolderReportCount() const
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            return log_folder_report_total_;
+        }
+
+        hsm_result_t LogFolderReportJson(size_t index, const char** out_json) const
+        {
+            if (out_json == nullptr)
+                return HSM_RESULT_INVALID_ARGUMENT;
+
+            std::lock_guard<std::mutex> guard(mutex_);
+            const size_t first_kept = log_folder_report_total_ - log_folder_reports_.size();
+            if (index >= log_folder_report_total_ || index < first_kept)
+            {
+                *out_json = nullptr;
+                return SetError(HSM_RESULT_NOT_FOUND, index >= log_folder_report_total_
+                                                          ? "Log folder report was not found."
+                                                          : "Log folder report is no longer kept (only the last two are).");
+            }
+
+            *out_json = log_folder_reports_[index - first_kept].c_str();
+            ClearError();
+            return HSM_RESULT_OK;
+        }
 
         // Outgoing payload format selector. On the live HTTP path (send_wire_) values/bars serialize
         // to the .NET server WIRE format; otherwise the canonical/behavior-corpus format the
@@ -3425,6 +3836,9 @@ namespace
                 }
 
                 state_ = CollectorState::Starting;
+#if defined(HSM_COLLECTOR_HTTP)
+                log_folder_may_launch_ = false; // until this Start has made its session and posted the registrations
+#endif
                 ++start_epoch_; // opens a new run for the version markers (#1433)
                 ClearError();
 
@@ -3439,6 +3853,17 @@ namespace
                 // Take the one-shot Start values queued during pre-Start registration; enqueued below
                 // once the dispatcher is up (the state is Starting now, so the data gate accepts them).
                 start_values.swap(deferred_start_values_);
+
+                // Every Start sends the module's log folder when one was reported (#2118 part 4): recorded
+                // now, posted below after the registration batch, in a request of its own.
+                if (!log_folder_.empty())
+                {
+                    RecordLogFolderReportLocked();
+#if defined(HSM_COLLECTOR_HTTP)
+                    if (send_wire_)
+                        NewLogFolderReportLocked();
+#endif
+                }
             }
 
             NotifyLifecycle(CollectorState::Starting);
@@ -3488,7 +3913,15 @@ namespace
             StartSessionTransport();
 
             if (send_wire_)
+            {
                 PostRegistrationsOrRetry(sensors_snapshot, /*runtime=*/false);
+                // The log folder after the registrations, alone, on a thread of its own: the one kept, or one
+                // reported since this Start began. From here on a report launches itself.
+                std::lock_guard<std::mutex> guard(mutex_);
+                log_folder_may_launch_ = true;
+                if (log_folder_post_pending_)
+                    LaunchLogFolderReportLocked();
+            }
 #endif
 
             StartWorker();
@@ -6739,7 +7172,9 @@ namespace
 #if defined(HSM_COLLECTOR_HTTP)
             // Abort an in-flight POST so a worker blocked in libcurl wakes up (the send fails, the
             // batch re-enqueues, the stop drain retries it) and the join below stays bounded. The
-            // xfer-abort reads a lock-free atomic, so this is safe without the hang/queue locks.
+            // xfer-abort reads a lock-free atomic, so this is safe without the hang/queue locks. The same
+            // cancel ends an attempt of the log folder report in flight on its own thread.
+            log_folder_stopping_.store(true, std::memory_order_release);
             if (http_transport_)
                 http_transport_->Cancel();
             if (session_transport_)
@@ -6757,10 +7192,14 @@ namespace
                 worker_.join();
 
 #if defined(HSM_COLLECTOR_HTTP)
-            // #1432: the cancel is scoped to the join above, so re-arm the transport as soon as the
-            // worker is gone. A sticky cancel flag made everything sent afterwards fail before it
-            // left the process — the stop drain (partial bars, last values, the ".module/Version"
-            // Stop: post) and, on a restart, the registration batch Start POSTs before StartWorker.
+            log_folder_task_.Stop();
+            log_folder_stopping_.store(false, std::memory_order_release);
+
+            // #1432: the cancel is scoped to the joins above, so re-arm the transport as soon as the
+            // worker and the report's thread are gone. A sticky cancel flag made everything sent
+            // afterwards fail before it left the process — the stop drain (partial bars, last values, the
+            // ".module/Version" Stop: post) and, on a restart, the registration batch Start POSTs before
+            // StartWorker.
             // Nothing else can be mid-request here: the samplers that register at runtime are
             // stopped before StopWorker, and Stop/Dispose are serialized by op_mutex_, so the only
             // transport user left is the stop drain on this thread.
@@ -6847,6 +7286,13 @@ namespace
                 std::unique_lock<std::mutex> lock(queue_mutex_);
                 dropped = DispatchQueuedLocked(lock, /*clear_remainder_on_failure=*/true);
             }
+
+#if defined(HSM_COLLECTOR_HTTP)
+            // Last, so a report takes no budget from a registration or a value; not to a server that has
+            // just failed one.
+            if (send_wire_ && dropped == 0)
+                FlushUntriedLogFolderReport();
+#endif
 
             // Info, not Debug: since #1432 the drain really sends, so a drop here means the server
             // rejected the stop flush or never answered it and that data is gone. Rule #8 says loss
@@ -7390,6 +7836,36 @@ namespace
 #if defined(HSM_COLLECTOR_LARGE_FILES)
         bool data_folder_note_said_ = false;
 #endif
+        // The module's log folder (#2118 part 4), guarded by mutex_: the last folder accepted (empty: none);
+        // how many reports were recorded, and the texts of the last kKeptLogFolderReports (a deque: dropping
+        // the oldest leaves the pointers hsm_collector_get_log_folder_report_json handed out for the others
+        // valid); and whether the current folder is due for a post.
+        static constexpr size_t kKeptLogFolderReports = 2;
+        std::string log_folder_;
+        // The kinds declared with it (#2118 part 5b), in the order of the call; empty: none. Replaced with the
+        // folder, so only one declaration is ever held.
+        std::vector<LogKindDeclaration> log_kinds_;
+        size_t log_folder_report_total_ = 0;
+        std::deque<std::string> log_folder_reports_;
+#if defined(HSM_COLLECTOR_HTTP)
+        bool log_folder_post_pending_ = false;
+        bool log_folder_may_launch_ = false;          // set by Start once the session exists and the registrations were posted
+        uint64_t log_folder_version_ = 0;             // changes with every report to deliver
+        int log_folder_attempts_ = 0;                 // attempts made to deliver the pending report, one in flight included; not one cut unsent
+        std::unordered_set<int64_t> log_folder_said_; // the statuses already said for it; 0 for no answer
+        int64_t log_folder_turn_ms_ = 0;              // when the attempt due now began to wait for registrations; 0 not yet
+        // The delivery of the report (SendLogFolderWhenDue) on a thread of its own, started by the first
+        // report of a run and joined by StopWorker. The due time is read by that thread outside mutex_.
+        static constexpr int64_t kLogFolderNotDue = (std::numeric_limits<int64_t>::max)();
+        static constexpr int64_t kLogFolderRegistrationsWaitMs = 15000;
+        std::atomic<int64_t> log_folder_retry_first_ms_{ 15000 }; // a test shortens them
+        std::atomic<int64_t> log_folder_retry_max_ms_{ 1800000 };
+        std::atomic<int64_t> log_folder_due_ms_{ kLogFolderNotDue };
+        std::atomic<bool> log_folder_stopping_{ false };
+        ScheduledTask log_folder_task_{ [] { return SteadyMs(); }, [this] { return log_folder_due_ms_.load(std::memory_order_acquire); },
+                                        [this] { SendLogFolderWhenDue(); } };
+#endif
+
 #if defined(HSM_COLLECTOR_HTTP)
         std::unique_ptr<hsm::http::HttpTransport> http_transport_;
         // The collector session, when it is the transport (UseSessionTransport). Created by Start
@@ -8737,6 +9213,48 @@ extern "C" const char* hsm_collector_test_wire_registration_json(
     return buffer.c_str();
 }
 
+#if defined(HSM_COLLECTOR_HTTP)
+// The retry pauses of the log folder report (#2118): the first and the longest. Set before the report.
+extern "C" void hsm_collector_test_set_log_folder_retry(hsm_collector_t* collector, int64_t first_ms, int64_t max_ms)
+{
+    collector->impl->SetLogFolderRetryForTests(first_ms, max_ms);
+}
+
+extern "C" int64_t hsm_collector_test_log_folder_retry_delay_ms(hsm_collector_t* collector, int failures)
+{
+    return collector->impl->LogFolderRetryDelayMs(failures);
+}
+#endif
+
+// The LogFolderRequest wire of a collector with this computer name (NULL or "" = none) and module (#2118 part 4).
+extern "C" const char* hsm_collector_test_wire_log_folder_json(const char* computer_name, const char* module, const char* folder)
+{
+    static thread_local std::string buffer;
+    buffer = BuildWireLogFolderJson(computer_name != nullptr ? computer_name : "", module != nullptr ? module : "", folder != nullptr ? folder : "", {});
+    return buffer.c_str();
+}
+
+// The same with declared kinds (#2118 part 5b): NULL name or mask as "", NULL start pattern or VRL as none.
+extern "C" const char* hsm_collector_test_wire_log_folder_kinds_json(
+    const char* computer_name, const char* module, const char* folder, const hsm_log_kind_t* kinds, size_t kind_count)
+{
+    static thread_local std::string buffer;
+    std::vector<LogKindDeclaration> declared;
+    for (size_t i = 0; kinds != nullptr && i < kind_count; ++i)
+    {
+        LogKindDeclaration kind;
+        kind.name = kinds[i].name != nullptr ? kinds[i].name : "";
+        kind.mask = kinds[i].mask != nullptr ? kinds[i].mask : "";
+        if (kinds[i].start_pattern != nullptr)
+            kind.start_pattern = std::string(kinds[i].start_pattern);
+        if (kinds[i].vrl != nullptr)
+            kind.vrl = std::string(kinds[i].vrl);
+        declared.push_back(std::move(kind));
+    }
+    buffer = BuildWireLogFolderJson(computer_name != nullptr ? computer_name : "", module != nullptr ? module : "", folder != nullptr ? folder : "", declared);
+    return buffer.c_str();
+}
+
 // Wire registration JSON for a default-sensor id at its PROTOTYPE path (no collector prefix), so a
 // golden test can compare it against the managed prototype's `Get(null)` -> ToApi -> HttpRequest
 // bytes. process_name/disk_letter substitute the volatile path segments (NULL => "process"/"C").
@@ -9084,6 +9602,55 @@ hsm_result_t hsm_collector_get_registration_json(const hsm_collector_t* collecto
         return HSM_RESULT_INVALID_ARGUMENT;
 
     return collector->impl->RegistrationJson(index, out_json);
+}
+
+hsm_result_t hsm_collector_report_log_folder(hsm_collector_t* collector, const char* folder)
+{
+    if (collector == nullptr)
+        return HSM_RESULT_INVALID_ARGUMENT;
+
+    try
+    {
+        return collector->impl->ReportLogFolder(folder);
+    }
+    catch (...)
+    {
+        return HSM_RESULT_INTERNAL_ERROR;
+    }
+}
+
+hsm_result_t hsm_collector_report_log_folder_with_kinds(hsm_collector_t* collector, const char* folder, const hsm_log_kind_t* kinds, size_t kind_count)
+{
+    if (collector == nullptr)
+        return HSM_RESULT_INVALID_ARGUMENT;
+
+    try
+    {
+        return collector->impl->ReportLogFolder(folder, kinds, kind_count);
+    }
+    catch (...)
+    {
+        return HSM_RESULT_INTERNAL_ERROR;
+    }
+}
+
+size_t hsm_collector_log_folder_report_count(const hsm_collector_t* collector)
+{
+    if (collector == nullptr)
+        return 0;
+
+    return collector->impl->LogFolderReportCount();
+}
+
+hsm_result_t hsm_collector_get_log_folder_report_json(const hsm_collector_t* collector, size_t index, const char** out_json)
+{
+    if (out_json != nullptr)
+        *out_json = nullptr;
+
+    if (collector == nullptr)
+        return HSM_RESULT_INVALID_ARGUMENT;
+
+    return collector->impl->LogFolderReportJson(index, out_json);
 }
 
 static hsm_result_t CreateBarSensor(
