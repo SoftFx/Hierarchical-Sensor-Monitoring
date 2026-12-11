@@ -3261,10 +3261,13 @@ namespace
                     if (!log_folder_said_.insert((std::max<int64_t>)(response.status_code, 0)).second)
                         return RegistrationPost::Retry;
                 }
+                // The managed collector's words. After the stop drain nothing sends the report again but the next Start.
                 const std::string message = "The server did not take the log folder report of " + node + ": " + reason +
-                                            ". It is sent again, ever more rarely (up to every " +
-                                            std::to_string(log_folder_retry_max_ms_.load() / 60000) +
-                                            " min), until the server takes it; HSMServer before 3.43.0 never does.";
+                                            (stop_drain_active_
+                                                 ? std::string(". It is sent again at the next Start; HSMServer before 3.43.0 never takes it.")
+                                                 : ". It is sent again, ever more rarely (up to every " +
+                                                       std::to_string(log_folder_retry_max_ms_.load() / 60000) +
+                                                       " min), until the server takes it; HSMServer before 3.43.0 never does.");
                 // On a session "no ack" is the state of the session, which it reports itself.
                 if (use_session_ && !response.transport_ok)
                     LogMessage(HSM_LOG_LEVEL_DEBUG, message);
@@ -3300,6 +3303,9 @@ namespace
             log_folder_retry_first_ms_.store(first_ms);
             log_folder_retry_max_ms_.store(max_ms);
         }
+
+        // No attempt is made while the collector runs, so the stop drain makes the first one. Set before Start.
+        void HoldLogFolderReportForTests() { log_folder_held_for_tests_.store(true); }
 
         static int64_t SteadyMs()
         {
@@ -3356,7 +3362,7 @@ namespace
                     log_folder_due_ms_.store(kLogFolderNotDue, std::memory_order_release);
                     return;
                 }
-                if (session_down)
+                if (session_down || log_folder_held_for_tests_.load())
                 {
                     log_folder_due_ms_.store(now + poll, std::memory_order_release);
                     return;
@@ -3536,7 +3542,15 @@ namespace
                                                           : "Log folder report is no longer kept (only the last two are).");
             }
 
-            *out_json = log_folder_reports_[index - first_kept].c_str();
+            // This thread's copy, never a pointer into the collector: another thread may record two more reports and
+            // drop the text while the caller reads it, and the C++ wrapper copies it only after this call has
+            // returned. Two buffers in turn, as many as the texts kept, so a thread may hold both.
+            static thread_local std::string buffers[kKeptLogFolderReports];
+            static thread_local size_t last = 0;
+            const size_t next = (last + 1) % kKeptLogFolderReports;
+            buffers[next] = log_folder_reports_[index - first_kept];
+            last = next;
+            *out_json = buffers[next].c_str();
             ClearError();
             return HSM_RESULT_OK;
         }
@@ -7837,9 +7851,8 @@ namespace
         bool data_folder_note_said_ = false;
 #endif
         // The module's log folder (#2118 part 4), guarded by mutex_: the last folder accepted (empty: none);
-        // how many reports were recorded, and the texts of the last kKeptLogFolderReports (a deque: dropping
-        // the oldest leaves the pointers hsm_collector_get_log_folder_report_json handed out for the others
-        // valid); and whether the current folder is due for a post.
+        // how many reports were recorded, and the texts of the last kKeptLogFolderReports; and whether the
+        // current folder is due for a post.
         static constexpr size_t kKeptLogFolderReports = 2;
         std::string log_folder_;
         // The kinds declared with it (#2118 part 5b), in the order of the call; empty: none. Replaced with the
@@ -7860,6 +7873,7 @@ namespace
         static constexpr int64_t kLogFolderRegistrationsWaitMs = 15000;
         std::atomic<int64_t> log_folder_retry_first_ms_{ 15000 }; // a test shortens them
         std::atomic<int64_t> log_folder_retry_max_ms_{ 1800000 };
+        std::atomic<bool> log_folder_held_for_tests_{ false };
         std::atomic<int64_t> log_folder_due_ms_{ kLogFolderNotDue };
         std::atomic<bool> log_folder_stopping_{ false };
         ScheduledTask log_folder_task_{ [] { return SteadyMs(); }, [this] { return log_folder_due_ms_.load(std::memory_order_acquire); },
@@ -9220,6 +9234,12 @@ extern "C" void hsm_collector_test_set_log_folder_retry(hsm_collector_t* collect
     collector->impl->SetLogFolderRetryForTests(first_ms, max_ms);
 }
 
+// No attempt of the log folder report until the stop drain. Set before Start.
+extern "C" void hsm_collector_test_hold_log_folder_report(hsm_collector_t* collector)
+{
+    collector->impl->HoldLogFolderReportForTests();
+}
+
 extern "C" int64_t hsm_collector_test_log_folder_retry_delay_ms(hsm_collector_t* collector, int failures)
 {
     return collector->impl->LogFolderRetryDelayMs(failures);
@@ -9650,7 +9670,14 @@ hsm_result_t hsm_collector_get_log_folder_report_json(const hsm_collector_t* col
     if (collector == nullptr)
         return HSM_RESULT_INVALID_ARGUMENT;
 
-    return collector->impl->LogFolderReportJson(index, out_json);
+    try
+    {
+        return collector->impl->LogFolderReportJson(index, out_json);
+    }
+    catch (...)
+    {
+        return HSM_RESULT_INTERNAL_ERROR;
+    }
 }
 
 static hsm_result_t CreateBarSensor(

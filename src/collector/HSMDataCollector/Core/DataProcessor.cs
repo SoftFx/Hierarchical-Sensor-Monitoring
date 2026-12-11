@@ -213,8 +213,8 @@ namespace HSMDataCollector.Core
         /// <summary>
         /// Keeps the module's log folder and the kinds it declares and, while the collector starts or runs, sends them at
         /// once; a stopped collector sends them at its next Start. False, with the reason in the collector's errors, for a
-        /// call that is refused: no module, a null or blank folder, a null kind or one whose name or mask is null or blank, a
-        /// disposed collector. A refused call keeps the folder and kinds accepted before.
+        /// call that is refused: no module, a null or blank folder, a null kind or one whose name or mask is null or blank, kinds
+        /// whose enumeration throws, a disposed collector. A refused call keeps the folder and kinds accepted before.
         /// </summary>
         internal bool ReportLogFolder(string folder, IEnumerable<LogKindDeclaration> kinds, string module)
         {
@@ -226,7 +226,17 @@ namespace HSMDataCollector.Core
             else if (string.IsNullOrWhiteSpace(folder))
                 refusal = "the folder is empty";
             else if (kinds != null)
-                refusal = CopyLogKinds(kinds, out copies);
+            {
+                // The caller's code runs here: what it throws is the reason of a refusal like any other.
+                try
+                {
+                    refusal = CopyLogKinds(kinds, out copies);
+                }
+                catch (Exception ex)
+                {
+                    refusal = $"the kinds could not be read ({ex.GetType().Name}: {ex.Message})";
+                }
+            }
 
             if (refusal == null && _lifecycle.Status == CollectorStatus.Disposed)
                 refusal = "the collector is disposed";

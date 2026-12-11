@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -194,15 +195,135 @@ namespace HSMDataCollector.Tests
             }
         }
 
-        // The answer to the report of the stop drain comes after the values have gone, when the queues take none: the
-        // error is kept for the next Start (#1772). A server names a refusal in the per-path errors of a 200, or in a 400.
-        [Theory]
-        [InlineData(true, "The server refused the log folder report of logs-host/logs-module: no such kind")]
-        [InlineData(false, "The server refused the log folder report of logs-host/logs-module: HTTP 400.")]
-        public async Task A_refusal_of_the_report_the_drain_sends_is_logged_once_and_sent_once_by_the_next_Start(bool byPath, string refusal)
+        // The drain's attempt gets no answer within the time of the stop: said like any other failure, with the next Start as
+        // the time it is sent again.
+        [Fact]
+        public async Task A_report_the_drain_sends_without_an_answer_is_said_once_with_the_next_Start()
         {
+            // The stop cuts the first attempt before anything of it left, so the drain makes it; that one gets no answer.
+            var sender = new OldServerSender { HoldReportsUnsent = 1, HangReports = true };
+            var logger = new RecordingLogger();
+
+            using (var collector = CreateCollector(sender))
+            {
+                collector.AddCustomLogger(logger);
+                AddCollectorErrors(collector);
+                await collector.Start();
+                Assert.True(collector.ReportLogFolder("/var/log/api"));
+                Assert.True(await sender.WaitAsync(() => sender.HeldUnsent == 1, Timeout), sender.Describe());
+
+                await collector.Stop();
+
+                const string said = "The server did not take the log folder report of logs-host/logs-module: no answer. It is sent again at the next Start; ";
+
+                Assert.Equal(1, sender.ReportPackages);
+                Assert.StartsWith(said, Assert.Single(logger.Errors, e => e.Contains("log folder report")));
+
+                sender.HangReports = false;
+                sender.RefuseReports = false;
+                await collector.Start();
+
+                Assert.True(await sender.WaitAsync(() => sender.AcceptedReports == 1 && sender.CollectorErrors.Any(e => e.StartsWith(said)), Timeout), sender.Describe());
+
+                await collector.Stop();
+            }
+
+            Assert.Single(sender.CollectorErrors, e => e.Contains("log folder report"));
+        }
+
+        // The token source of a run is disposed once the loop of the run has ended: at the stop, or after it when the loop
+        // outlives the stop's wait (here a sender that ignores the cancellation), while the next run goes on with its own.
+        [Fact]
+        public async Task The_token_source_of_a_run_is_disposed_once_its_loop_has_ended()
+        {
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sender = new OldServerSender { RefuseReports = false, HoldReportUntil = release.Task };
+            var logger = new RecordingLogger();
+
+            using (var collector = CreateCollector(sender))
+            {
+                collector.AddCustomLogger(logger);
+                await collector.Start();
+                Assert.True(collector.ReportLogFolder("/var/log/api"));
+                Assert.True(await sender.WaitAsync(() => sender.ReportTokens.Count == 1, Timeout), "The report was never sent.");
+
+                await collector.Stop(); // does not see the loop end
+
+                var outlived = sender.ReportTokens[0];
+                Assert.True(outlived.IsCancellationRequested);
+                Assert.False(IsDisposed(outlived));
+
+                // The next run sends the folder, and its source goes with its stop, whatever the loop of the run before does.
+                sender.HoldReportUntil = null;
+                await collector.Start();
+                Assert.True(await sender.WaitAsync(() => sender.AcceptedReports == 1, Timeout), sender.Describe());
+
+                var next = sender.ReportTokens[1];
+                Assert.False(IsDisposed(next));
+                await collector.Stop();
+                Assert.True(await sender.WaitAsync(() => IsDisposed(next), Timeout), "The source of a run whose loop ended was not disposed.");
+                Assert.False(IsDisposed(outlived));
+
+                release.SetResult(true);
+                Assert.True(await sender.WaitAsync(() => IsDisposed(outlived), Timeout), "The source was not disposed when the loop that outlived its stop ended.");
+
+                // A run that ends with Dispose, its report waiting for a retry: a linked source of the pause is in use.
+                sender.RefuseReports = true;
+                sender.Refusal = HttpStatusCode.InternalServerError;
+                collector.LogFolderReporter.FirstRetryDelay = collector.LogFolderReporter.MaxRetryDelay = TimeSpan.FromHours(1);
+                await collector.Start();
+                Assert.True(await sender.WaitAsync(() => logger.Errors.Any(e => e.Contains("HTTP 500")), Timeout), sender.Describe());
+            }
+
+            Assert.True(await sender.WaitAsync(() => sender.ReportTokens.All(IsDisposed), Timeout), "The source of the disposed collector was not disposed.");
+            Assert.DoesNotContain(logger.Errors, e => e.Contains(nameof(ObjectDisposedException)) || e.Contains("The log folder report stopped"));
+        }
+
+        // A run that sends no report has a source too.
+        [Fact]
+        public async Task The_token_source_of_a_run_without_a_report_is_disposed_by_its_stop()
+        {
+            var reporter = new LogFolderReporter(new OldServerSender(), null, () => false, _ => { });
+            var run = typeof(LogFolderReporter).GetField("_run", BindingFlags.Instance | BindingFlags.NonPublic);
+
+            for (var i = 0; i < 2; i++)
+            {
+                reporter.Start();
+                var token = ((CancellationTokenSource)run.GetValue(reporter)).Token;
+                Assert.False(IsDisposed(token));
+
+                await reporter.StopAsync(Timeout);
+                await reporter.StopAsync(Timeout);
+                Assert.True(IsDisposed(token));
+            }
+        }
+
+        private static bool IsDisposed(CancellationToken token)
+        {
+            try
+            {
+                return token.WaitHandle == null;
+            }
+            catch (ObjectDisposedException)
+            {
+                return true;
+            }
+        }
+
+        // The answer to the report of the stop drain comes after the values have gone, when the queues take none: the
+        // error is kept for the next Start (#1772). A server names a refusal in the per-path errors of a 200, or in a 400. After
+        // a 5xx nothing sends the report again but the next Start, and the error says so.
+        [Theory]
+        [InlineData(HttpStatusCode.OK, "The server refused the log folder report of logs-host/logs-module: no such kind")]
+        [InlineData(HttpStatusCode.BadRequest, "The server refused the log folder report of logs-host/logs-module: HTTP 400.")]
+        [InlineData(HttpStatusCode.InternalServerError, "The server did not take the log folder report of logs-host/logs-module: HTTP 500. " +
+                                                        "It is sent again at the next Start; HSMServer before 3.43.0 never takes it. ")]
+        public async Task A_refusal_of_the_report_the_drain_sends_is_logged_once_and_sent_once_by_the_next_Start(HttpStatusCode answer, string refusal)
+        {
+            var byPath = answer == HttpStatusCode.OK;
+
             // The report waits for a connection until the stop, so the drain makes its first attempt, whatever the timing.
-            var sender = new SenderNotConnected { RefuseReports = !byPath, ReportsRefused = 1, PathError = byPath ? "no such kind" : null };
+            var sender = new SenderNotConnected { RefuseReports = !byPath, Refusal = answer, ReportsRefused = 1, PathError = byPath ? "no such kind" : null };
             var logger = new RecordingLogger();
 
             using (var collector = CreateCollector(sender))
@@ -382,13 +503,47 @@ namespace HSMDataCollector.Tests
             Assert.Contains(logger.Errors, e => e.Contains("The log folder was not reported") && e.Contains("the declared kind 0 is null"));
             Assert.Contains(logger.Errors, e => e.Contains("the declared kind 0 has no name"));
             Assert.Contains(logger.Errors, e => e.Contains("the declared kind 0 (event) has no mask"));
-            Assert.Contains(logger.Errors, e => e.Contains("could not report the log folder"));
+            Assert.Single(logger.Errors, e => e.Contains("enumeration"));
+            Assert.Contains(UnreadableKinds, logger.Errors);
+        }
 
-            IEnumerable<LogKindDeclaration> Throwing()
+        private const string UnreadableKinds = "The log folder was not reported: the kinds could not be read (InvalidOperationException: the caller's enumeration failed).";
+
+        private static IEnumerable<LogKindDeclaration> Throwing()
+        {
+            yield return new LogKindDeclaration { Name = "event", Mask = "*.log" };
+            throw new InvalidOperationException("the caller's enumeration failed");
+        }
+
+        // As any refusal: in the log and once on Collector errors, and the folder and kinds before are what the next Start sends.
+        [Fact]
+        public async Task Kinds_that_cannot_be_read_are_said_on_collector_errors_and_change_nothing()
+        {
+            var sender = new OldServerSender { RefuseReports = false };
+            var logger = new RecordingLogger();
+
+            using (var collector = CreateCollector(sender))
             {
-                yield return new LogKindDeclaration { Name = "event", Mask = "*.log" };
-                throw new InvalidOperationException("the caller's enumeration failed");
+                collector.AddCustomLogger(logger);
+                AddCollectorErrors(collector);
+                await collector.Start();
+
+                Assert.True(collector.ReportLogFolder("/var/log/api", new[] { new LogKindDeclaration { Name = "event", Mask = "*.log" } }));
+                Assert.True(await sender.WaitAsync(() => sender.AcceptedReports == 1, Timeout), sender.Describe());
+
+                Assert.False(collector.ReportLogFolder("/var/log/other", Throwing()));
+                Assert.True(await sender.WaitAsync(() => sender.CollectorErrors.Contains(UnreadableKinds), Timeout), "The refusal never reached Collector errors.");
+
+                await collector.Stop();
+                await collector.Start();
+                Assert.True(await sender.WaitAsync(() => sender.AcceptedReports == 2, Timeout), sender.Describe());
+                await collector.Stop();
             }
+
+            Assert.Equal(new[] { "/var/log/api", "/var/log/api" }, sender.Reports.Select(r => r.Folder));
+            Assert.All(sender.Reports, r => Assert.Equal("event", Assert.Single(r.Kinds).Name));
+            Assert.Single(sender.CollectorErrors, e => e.Contains("enumeration"));
+            Assert.Single(logger.Errors, e => e.Contains("enumeration"));
         }
 
         [Fact]
@@ -484,6 +639,21 @@ namespace HSMDataCollector.Tests
             // A report gets no answer until its send is cancelled.
             internal bool HangReports { get; set; }
 
+            // While set, a report is answered only once the task ends, cancelled or not.
+            internal Task HoldReportUntil { get; set; }
+
+            // The token of every send of a report.
+            internal List<CancellationToken> ReportTokens
+            {
+                get
+                {
+                    lock (_lock)
+                        return _reportTokens.ToList();
+                }
+            }
+
+            private readonly List<CancellationToken> _reportTokens = new List<CancellationToken>();
+
             // How many sends of a report are held, as by a busy connection, until they are cancelled: nothing of them leaves.
             internal int HoldReportsUnsent { get; set; }
 
@@ -577,6 +747,20 @@ namespace HSMDataCollector.Tests
             {
                 var list = commands.ToArray();
                 var isReport = list.Any(c => c is LogFolderRequest);
+
+                if (isReport)
+                {
+                    var hold = HoldReportUntil;
+
+                    lock (_lock)
+                        _reportTokens.Add(token);
+
+                    if (hold != null)
+                    {
+                        await hold.ConfigureAwait(false);
+                        return new PackageSendingInfo(list.Length, null, "No answer in time");
+                    }
+                }
 
                 if (isReport && HeldUnsent < HoldReportsUnsent)
                 {

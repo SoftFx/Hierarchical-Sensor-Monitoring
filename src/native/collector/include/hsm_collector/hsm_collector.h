@@ -827,8 +827,10 @@ hsm_result_t hsm_collector_report_log_folder_with_kinds(
    with a folder and one per call accepted while starting or running, recorded when the report is due
    to be sent (on any transport). The count is of every report recorded; the collector keeps the text
    of the last two only, so the memory stays bounded however often it reports or starts: an older
-   index is HSM_RESULT_NOT_FOUND. The text behind a returned pointer stays valid until two more
-   reports are recorded, and at most until the collector is destroyed; copy it to keep it longer. */
+   index is HSM_RESULT_NOT_FOUND. The text behind a returned pointer is the calling thread's own copy,
+   which no other thread and no report changes: it stays valid until the same thread has been given two
+   more texts by this function (of any collector), so a thread can hold both reports at once, and at
+   most until that thread ends; copy it to keep it longer or to hand it to another thread. */
 size_t hsm_collector_log_folder_report_count(const hsm_collector_t* collector);
 hsm_result_t hsm_collector_get_log_folder_report_json(
     const hsm_collector_t* collector,
