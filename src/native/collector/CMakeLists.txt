@@ -804,6 +804,17 @@ if(HSM_COLLECTOR_HTTP)
     add_test(NAME native_session_log_folder_report_is_a_commands_frame_of_its_own
         COMMAND hsm_collector_tests native_session_log_folder_report_is_a_commands_frame_of_its_own
     )
+    # A report made while the collector starts: launched by Start, once the session exists and the registrations
+    # were posted. The two session cases are for a ThreadSanitizer build with HTTP.
+    add_test(NAME native_session_log_folder_report_from_the_starting_callback_arrives_once
+        COMMAND hsm_collector_tests native_session_log_folder_report_from_the_starting_callback_arrives_once
+    )
+    add_test(NAME native_session_log_folder_reports_from_another_thread_while_starting_and_stopping
+        COMMAND hsm_collector_tests native_session_log_folder_reports_from_another_thread_while_starting_and_stopping
+    )
+    add_test(NAME native_http_log_folder_report_from_the_starting_callback_goes_after_the_registrations
+        COMMAND hsm_collector_tests native_http_log_folder_report_from_the_starting_callback_goes_after_the_registrations
+    )
     add_test(NAME native_transports_say_whether_a_cancelled_request_left
         COMMAND hsm_collector_tests native_transports_say_whether_a_cancelled_request_left
     )

@@ -616,9 +616,10 @@ server side (#2118) comes in a release later than HSMServer 3.46.0; an older ser
   reported before. While the collector is stopped, before its first Start included, that sensor takes no values,
   so such a refusal is in the logger only (the managed collector keeps it for the next Start, #1772). The folder
   itself is sent as given.
-- **When it is sent.** The last folder accepted is kept. Every Start sends it; a call while the
-  collector is starting or running is sent at once; a call while it is stopped (or stopping) is sent by the next
-  Start. It goes on a thread of its own, started by the first report, so the registrations and the values never
+- **When it is sent.** The last folder accepted is kept. Every Start sends it, after
+  it has posted the registrations; a call while the collector is running is sent at once, one while it is starting
+  goes with that Start, in place of the folder kept before; a call while it is stopped (or stopping) is sent by the
+  next Start. It goes on a thread of its own, started by the first report, so the registrations and the values never
   wait for the answer to it; registrations that wait go first, for 15 s at most (no strict order: do not count on
   it), and on the session transport it waits for a session. A stop cuts an attempt in flight and does not wait
   for a retry; its drain sends a report that has had no attempt yet, after the values and within the stop budget.

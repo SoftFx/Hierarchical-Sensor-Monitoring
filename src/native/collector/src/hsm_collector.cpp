@@ -3320,7 +3320,7 @@ namespace
         // The pending report goes as soon as it may, on the report's own thread: the worker, and so the
         // registrations and the values, never wait for the answer to it. The thread exists only in a
         // collector that has reported a folder. Caller holds mutex_, with the state Starting or Running, so
-        // a stop, which leaves that state first, joins the thread afterwards.
+        // a stop, which leaves that state first, joins the thread afterwards; and with log_folder_may_launch_.
         void LaunchLogFolderReportLocked()
         {
             log_folder_stopping_.store(false, std::memory_order_release);
@@ -3429,7 +3429,7 @@ namespace
         // hsm_collector_report_log_folder (#2118 part 4). The last folder accepted is kept (under mutex_)
         // and sent by every Start; a call while the collector is starting or running is also recorded at
         // once and, on a live transport, posted on the report's own thread (SendLogFolderWhenDue), apart
-        // from the worker. A call while stopped (or stopping) only stores the folder. A refused call keeps
+        // from the worker; until Start has posted the registrations it is left to Start. A call while stopped (or stopping) only stores the folder. A refused call keeps
         // the folder reported before, and every refusal is logged through the error channel (rule 8).
         // hsm_collector_report_log_folder_with_kinds (#2118 part 5b) adds the kinds the module declares:
         // copied here (outside the lock), kept with the folder and replaced with it, so the last call wins
@@ -3481,7 +3481,10 @@ namespace
                         if (send_wire_)
                         {
                             NewLogFolderReportLocked();
-                            LaunchLogFolderReportLocked();
+                            // Not yet while Start is making the session (its thread would read it) or posting
+                            // the registrations, which go first: Start launches what is pending then.
+                            if (log_folder_may_launch_)
+                                LaunchLogFolderReportLocked();
                         }
 #endif
                     }
@@ -3833,6 +3836,9 @@ namespace
                 }
 
                 state_ = CollectorState::Starting;
+#if defined(HSM_COLLECTOR_HTTP)
+                log_folder_may_launch_ = false; // until this Start has made its session and posted the registrations
+#endif
                 ++start_epoch_; // opens a new run for the version markers (#1433)
                 ClearError();
 
@@ -3909,8 +3915,10 @@ namespace
             if (send_wire_)
             {
                 PostRegistrationsOrRetry(sensors_snapshot, /*runtime=*/false);
-                // The log folder after the registrations, alone, on a thread of its own.
+                // The log folder after the registrations, alone, on a thread of its own: the one kept, or one
+                // reported since this Start began. From here on a report launches itself.
                 std::lock_guard<std::mutex> guard(mutex_);
+                log_folder_may_launch_ = true;
                 if (log_folder_post_pending_)
                     LaunchLogFolderReportLocked();
             }
@@ -7841,6 +7849,7 @@ namespace
         std::deque<std::string> log_folder_reports_;
 #if defined(HSM_COLLECTOR_HTTP)
         bool log_folder_post_pending_ = false;
+        bool log_folder_may_launch_ = false;          // set by Start once the session exists and the registrations were posted
         uint64_t log_folder_version_ = 0;             // changes with every report to deliver
         int log_folder_attempts_ = 0;                 // attempts made to deliver the pending report, one in flight included; not one cut unsent
         std::unordered_set<int64_t> log_folder_said_; // the statuses already said for it; 0 for no answer

@@ -11144,6 +11144,129 @@ namespace
         }
     }
 
+    // Reports a new folder from the Starting callback of every Start, which Start raises before it has made the
+    // session and posted the registrations, and gives a thread launched too early the time to show.
+    struct ReportWhileStarting
+    {
+        hsm_collector_t* collector = nullptr;
+        int starts = 0;
+        hsm_result_t result = HSM_RESULT_OK;
+
+        static std::string Folder(int start) { return "/var/log/start-" + std::to_string(start); }
+
+        static void OnStatus(hsm_collector_status_t status, void* user_data)
+        {
+            auto* self = static_cast<ReportWhileStarting*>(user_data);
+            if (status != HSM_COLLECTOR_STATUS_STARTING)
+                return;
+            const auto result = hsm_collector_report_log_folder(self->collector, Folder(++self->starts).c_str());
+            if (result != HSM_RESULT_OK)
+                self->result = result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    };
+
+    // A report made while the collector starts is launched by that Start, once the session of the run exists. Run
+    // under ThreadSanitizer: the report's thread must not read the session while Start makes it. The restart has a
+    // folder already and the session of the run before: the new folder goes, once, and the old one does not.
+    void NativeSessionLogFolderReportFromTheStartingCallbackArrivesOnce()
+    {
+        if (!WsAvailable("native_session_log_folder_report_from_the_starting_callback_arrives_once"))
+            return;
+
+        hsm::test::WebSocketTestServer server(SessionServerOptions());
+        auto options = SessionCollectorOptions(server);
+        options.computer_name = "host-a";
+        options.module = "Api";
+        ReportWhileStarting reporter;
+        CollectorHandle collector = CreateCollector(options);
+        reporter.collector = collector.value;
+        Require(hsm_collector_use_session_transport(collector.value) == HSM_RESULT_OK, "the session transport must install");
+        Require(hsm_collector_add_lifecycle_listener(collector.value, &ReportWhileStarting::OnStatus, &reporter) == HSM_RESULT_OK, "the listener must be added");
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/starting");
+
+        for (int start = 1; start <= 3; ++start)
+        {
+            Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "collector start failed");
+            const std::string folder = "\"Folder\":\"" + ReportWhileStarting::Folder(start) + "\"";
+            Require(WaitUntilFor([&] { return SessionFrames(server, { folder.c_str() }) >= 1; }, 20000), "the folder reported while starting must arrive");
+            Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "collector stop failed");
+            Require(reporter.result == HSM_RESULT_OK, "a report while starting must be accepted");
+            Require(SessionFrames(server, { "\"Folder\":" }) == static_cast<size_t>(start), "every start sends one report, the folder of its callback");
+        }
+    }
+
+    // Reports from another thread at every moment of a start and a stop. Run under ThreadSanitizer, like the case
+    // above; what it asserts itself is that nothing is refused or hangs and that a report still arrives, once.
+    void NativeSessionLogFolderReportsFromAnotherThreadWhileStartingAndStopping()
+    {
+        if (!WsAvailable("native_session_log_folder_reports_from_another_thread_while_starting_and_stopping"))
+            return;
+
+        hsm::test::WebSocketTestServer server(SessionServerOptions());
+        auto options = SessionCollectorOptions(server);
+        options.computer_name = "host-a";
+        options.module = "Api";
+        CollectorHandle collector = CreateCollector(options);
+        Require(hsm_collector_use_session_transport(collector.value) == HSM_RESULT_OK, "the session transport must install");
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/threads");
+
+        std::atomic<bool> done{ false };
+        std::atomic<int> refused{ 0 };
+        std::thread reporting([&] {
+            for (int i = 0; !done.load(); ++i)
+            {
+                if (hsm_collector_report_log_folder(collector.value, ("/var/log/loop-" + std::to_string(i)).c_str()) != HSM_RESULT_OK)
+                    refused.fetch_add(1);
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        });
+
+        bool cycled = true;
+        for (int i = 0; i < 20 && cycled; ++i)
+        {
+            cycled = hsm_collector_start(collector.value) == HSM_RESULT_OK;
+            std::this_thread::sleep_for(std::chrono::milliseconds(i % 4 * 10));
+            cycled = hsm_collector_stop(collector.value) == HSM_RESULT_OK && cycled;
+        }
+        done.store(true);
+        reporting.join();
+        Require(cycled, "every start and stop must succeed");
+        Require(refused.load() == 0, "no report may be refused");
+
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "collector start failed");
+        Require(hsm_collector_report_log_folder(collector.value, "/var/log/last") == HSM_RESULT_OK, "report");
+        Require(WaitUntilFor([&] { return SessionFrames(server, { "\"Folder\":\"/var/log/last\"" }) >= 1; }, 20000), "the last report must arrive");
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "collector stop failed");
+        Require(SessionFrames(server, { "\"Folder\":\"/var/log/last\"" }) == 1, "the last report must arrive once");
+    }
+
+    // Over HTTP the registrations are posted by Start itself: a report made while starting goes after them.
+    void NativeHttpLogFolderReportFromTheStartingCallbackGoesAfterTheRegistrations()
+    {
+        hsm::test::HttpRecordingServer server;
+        ReportWhileStarting reporter;
+        CollectorHandle collector = CreateCollector(LogFolderOptions(server.Port()));
+        reporter.collector = collector.value;
+        hsm_collector_test_install_http_sender(collector.value);
+        Require(hsm_collector_add_lifecycle_listener(collector.value, &ReportWhileStarting::OnStatus, &reporter) == HSM_RESULT_OK, "the listener must be added");
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/starting");
+
+        for (int start = 1; start <= 2; ++start)
+        {
+            Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
+            Require(WaitUntilFor([&] { return LogFolderPosts(server) >= static_cast<size_t>(start); }, 10000), "the folder is posted");
+            Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
+        }
+
+        Require(reporter.result == HSM_RESULT_OK, "a report while starting must be accepted");
+        std::string order;
+        for (const auto& request : server.Requests())
+            if (request.path == "/api/sensors/commands")
+                order += request.body.find("\"Type\":1") != std::string::npos ? "F" : "R";
+        Require(order == "RFRF", ("registrations first, then one folder, at every start; got " + order).c_str());
+    }
+
     // After a 5xx the report is sent again until the server takes it, said once; the registrations are
     // posted once.
     void NativeHttpLogFolderIsRetriedAfter5xx(int status)
@@ -13248,6 +13371,9 @@ namespace
             { "native_http_log_folder_retry_delays_match_net", [](const std::string&) { NativeLogFolderRetryDelaysMatchNet(); } },
             { "native_http_log_folder_kinds_travel_with_the_folder_and_survive_a_retry", [](const std::string&) { NativeHttpLogFolderKindsTravelWithTheFolderAndSurviveARetry(); } },
             { "native_session_log_folder_report_is_a_commands_frame_of_its_own", [](const std::string&) { NativeSessionLogFolderReportIsACommandsFrameOfItsOwn(); } },
+            { "native_session_log_folder_report_from_the_starting_callback_arrives_once", [](const std::string&) { NativeSessionLogFolderReportFromTheStartingCallbackArrivesOnce(); } },
+            { "native_session_log_folder_reports_from_another_thread_while_starting_and_stopping", [](const std::string&) { NativeSessionLogFolderReportsFromAnotherThreadWhileStartingAndStopping(); } },
+            { "native_http_log_folder_report_from_the_starting_callback_goes_after_the_registrations", [](const std::string&) { NativeHttpLogFolderReportFromTheStartingCallbackGoesAfterTheRegistrations(); } },
             { "native_transports_say_whether_a_cancelled_request_left", [](const std::string&) { NativeTransportsSayWhetherACancelledRequestLeft(); } },
             { "native_session_log_folder_report_right_before_a_stop_arrives_once", [](const std::string&) { NativeSessionLogFolderReportRightBeforeAStopArrivesOnce(); } },
 #endif
