@@ -94,7 +94,20 @@ namespace HSMServer.BackgroundServices
 
         public void AddRequestProcessed(string name, int value, int milliseconds)
         {
-             _queueStatistics.GetOrAdd(name, new CacheQueueStatistics(_collector, name)).AddRequestProcessed(value, milliseconds);
+            if (!_queueStatistics.TryGetValue(name, out var statistics))
+            {
+                // A stopping collector rejects new sensors with an ERROR (#2099). The server's stop
+                // saves the last state of every product through its update queue while the
+                // collector stops, so a queue seen for the first time then is skipped quietly:
+                // a rejected sensor would drop its sample anyway, and the sensors of the queue
+                // are created on its first request after the stop.
+                if (_collector is ICollectorRegistrationState { IsAcceptingRegistrations: false })
+                    return;
+
+                statistics = _queueStatistics.GetOrAdd(name, queueName => new CacheQueueStatistics(_collector, queueName));
+            }
+
+            statistics.AddRequestProcessed(value, milliseconds);
         }
 
         public void UpdateSensorsCount(int count) => _sensorsCount.AddValue(count);
