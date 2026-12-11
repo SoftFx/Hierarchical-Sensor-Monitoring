@@ -1035,7 +1035,7 @@ like the others (the C++ registers it from the table; no C++ change but the test
 (`linux-probe/feature.md` → *What Vector does not read*) does not apply; `file` and
 `windows_event_log` errors do.
 
-**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, 17 cases, the real library linked):
+**Tests.** `tests/product_logs_tests.cpp` (`hsm_agent_logs_tests`, the real library linked):
 the directive and its debounce, a failed fetch keeping what is in effect with the back-off, the 304 rule,
 `none`; the fetch through a real collector against a loopback HTTP server (path, key, `X-Agent-Platform`,
 `X-Agent-Version`, a 304, a body past 4 MiB refused); the handover write (a stale temp file not reused,
@@ -1044,7 +1044,7 @@ junction refused); the delivery JSON the library reads; the table equal to the g
 registered from it (alert, cap; `Not read` with its warning alert, 0.9.4); a failed post of `Errors` whose increments come with the next good post
 while `Discarded events`, posted, is not repeated (fail-first: with the baseline moved on regardless, 2
 instead of 7); the pass log names every undelivered file deleted, and every read-position folder removed (0.9.3); a whole run against a fake SCM and clock (open, prepare, fetch, handover,
-passes, posts); preparation only while Vector is stopped; disabled makes nothing; a library error
+passes, posts); a post in the step of a pass that took time, with every count kept (0.9.16); preparation only while Vector is stopped; disabled makes nothing; a library error
 reported, not thrown. Fail-first: with the 304 accepted unconditionally, the stale temp file reused, no
 debounce, or the plain `MoveFileExW` replace, the matching case fails. `agent_tests` adds
 `agent_product_logs_config_is_off_by_default`. The agent with Vector and a server on a machine: the
@@ -1134,6 +1134,15 @@ master's 0.19.0, whose log folder report no longer holds back a registration (th
 itself), plus `hsm_collector_server_get`, the GET the agent already used. From master's 0.6.9: one `--update`
 at a time on a machine, and a rollback that overwrites a failed binary it cannot move aside (both above).
 The shared library is the Linux agent's 0.18.15.
+
+0.9.16 (#2118): when the clock (`GetTickCount64`, which moves every 10 to 16 ms) moved on during a pass, the post of
+the `Product logs` sensors in the same step was skipped, with `the last good pass is 18446744073709551 s old:
+nothing is posted` in the agent's log, and the counts (`Errors`, `Discarded events`, `Undelivered files deleted`)
+from the post before it to the next good one were lost. The age of the last good pass (over 90 s nothing is posted) and the periods of the passes and posts
+are now measured between the starts of the worker's steps; the clock read after the pass is gone. A
+`log-configuration` directive that arrives while a step is under way waits its 2 s like any other; before, that
+step fetched it at once. The Linux agent has neither fault (its differences never go below zero), so it did not
+change.
 
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 
