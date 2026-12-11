@@ -123,6 +123,7 @@ extern "C" const char* hsm_collector_test_wire_registration_json(
 extern "C" const char* hsm_sensor_test_wire_registration_json(hsm_sensor_t* sensor);
 #if defined(HSM_COLLECTOR_HTTP)
 extern "C" void hsm_collector_test_set_log_folder_retry(hsm_collector_t* collector, int64_t first_ms, int64_t max_ms);
+extern "C" void hsm_collector_test_hold_log_folder_report(hsm_collector_t* collector);
 extern "C" int64_t hsm_collector_test_log_folder_retry_delay_ms(hsm_collector_t* collector, int failures);
 #endif
 extern "C" const char* hsm_collector_test_wire_log_folder_json(const char* computer_name, const char* module, const char* folder);
@@ -4328,7 +4329,7 @@ namespace
         if (action.rfind("session_server_", 0) == 0 || action.rfind("expect_session_", 0) == 0 || action == "create_collector_on_session" ||
             action == "expect_refused_upgrades_at_least" || action == "expect_no_http_requests" || action == "session_http_request" ||
             action == "expect_directives_received" || action == "expect_directive_received" || action == "stop_waits_before_value_loops_for_list" ||
-            action == "log_folder_retry_delays")
+            action == "log_folder_retry_delays" || action == "log_folder_report_waits_for_the_stop")
         {
 #if defined(HSM_COLLECTOR_HTTP)
             auto& server = SessionServer(state);
@@ -4464,6 +4465,13 @@ namespace
             {
                 Require(step.size() >= 3, "log_folder_retry_delays requires a first and a longest delay in ms");
                 hsm_collector_test_set_log_folder_retry(state.collector.value, ToInt(step[1]), ToInt(step[2]));
+                return;
+            }
+
+            // (#2118) No attempt while the collector runs: the stop drain makes the first one.
+            if (action == "log_folder_report_waits_for_the_stop")
+            {
+                hsm_collector_test_hold_log_folder_report(state.collector.value);
                 return;
             }
 
@@ -11330,6 +11338,42 @@ namespace
         Require(std::chrono::steady_clock::now() - before < std::chrono::seconds(60), "the stop does not wait for the answer");
     }
 
+    // The report of the stop drain that the server does not take (a 503, or no answer within what is left of the
+    // stop): logged once, and the line says that the next Start sends the folder again, in the managed
+    // collector's words, not that it is retried; the next Start does.
+    void NativeHttpLogFolderNotTakenInTheStopDrainWaitsForTheNextStart()
+    {
+        for (const int status : { 503, 0 })
+        {
+            hsm::test::HttpRecordingServer server;
+            server.AnswerBodyContaining("\"Type\":1", status, 1);
+            LockedLogs sink;
+            auto options = LogFolderOptions(server.Port());
+            options.request_timeout_ms = 1000;
+            CollectorHandle collector = CreateCollector(options);
+            CaptureLockedLogs(collector.value, sink);
+            hsm_collector_test_install_http_sender(collector.value);
+            hsm_collector_test_hold_log_folder_report(collector.value);
+
+            Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
+            Require(hsm_collector_report_log_folder(collector.value, "/var/log/api") == HSM_RESULT_OK, "report");
+            Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
+
+            Require(LogFolderPosts(server) == 1, "the stop drain posts the report once");
+            Require(LogsCount(sink, "did not take the log folder report") == 1, "the failure is one line");
+            Require(LogsContain(sink, HSM_LOG_LEVEL_ERROR,
+                                { "The server did not take the log folder report of host-a/Api: ", status == 0 ? "no answer" : "HTTP 503. ",
+                                  ". It is sent again at the next Start; HSMServer before 3.43.0 never takes it." }),
+                    "the line names the next Start");
+            Require(LogsCount(sink, "ever more rarely") == 0, "and no retry");
+
+            Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "restart failed");
+            Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "second stop failed");
+            Require(LogFolderPosts(server) == 2, "the next Start sends it again (held for its stop drain too)");
+            Require(LogsContain(sink, HSM_LOG_LEVEL_INFO, { "Reported the log folder of host-a/Api" }), "and the server takes it");
+        }
+    }
+
     // The pauses between two attempts: 15 s, twice as long each time, at most 30 min (managed
     // LogFolderReporterTests.The_pause_grows_from_15_s_to_30_min has the same list).
     void NativeLogFolderRetryDelaysMatchNet()
@@ -11924,6 +11968,78 @@ namespace
         Contains(last, "\"Folder\":\"" + last_folder + "\"");
         Contains(LogFolderReportJson(collector.value, expected), "\"Folder\":\"" + last_folder + "\"");
         Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop again");
+    }
+
+    // The text of a recorded report is the calling thread's own copy: the last two a thread was given stay as they
+    // are however many reports other threads make, and the C++ wrapper copies a whole text. For a ThreadSanitizer
+    // and an AddressSanitizer build above all.
+    void NativeLogFolderReportTextIsTheCallingThreadsOwn()
+    {
+        hsm::collector::CollectorOptions options;
+        options.access_key = "test-key";
+        options.server_address = "https://localhost";
+        options.computer_name = "host-a";
+        options.module = "Api";
+        hsm::collector::Collector collector(options);
+        const auto folder = [](size_t i) { return "/var/log/a-folder-with-a-name-of-some-length/api-" + std::to_string(i); };
+
+        collector.Start();
+        Require(collector.ReportLogFolder(folder(0)) && collector.ReportLogFolder(folder(1)), "two reports");
+
+        const char* older = nullptr;
+        const char* newer = nullptr;
+        Require(hsm_collector_get_log_folder_report_json(collector.handle(), 0, &older) == HSM_RESULT_OK, "the older of the two kept");
+        Require(hsm_collector_get_log_folder_report_json(collector.handle(), 1, &newer) == HSM_RESULT_OK, "the newer of the two kept");
+        const std::string older_text = older;
+        const std::string newer_text = newer;
+        Contains(older_text, "api-0\"");
+        Contains(newer_text, "api-1\"");
+
+        constexpr size_t kReports = 5000;
+        std::atomic<size_t> refused{ 0 };
+        std::atomic<bool> reported{ false };
+        std::thread reporter([&] {
+            for (size_t i = 2; i < kReports; ++i)
+            {
+                if (!collector.ReportLogFolder(folder(i)))
+                    ++refused;
+                const char* json = nullptr; // a read of this thread is its own, too
+                hsm_collector_get_log_folder_report_json(collector.handle(), collector.LogFolderReportCount() - 1, &json);
+            }
+            reported = true;
+        });
+
+        size_t changed = 0;
+        while (!reported)
+            changed += older_text == older && newer_text == newer ? 0 : 1;
+        reporter.join();
+        Require(refused == 0, "every report is taken");
+        Require(changed == 0, "the reports and reads of another thread leave the texts this thread was given");
+
+        reported = false;
+        std::thread again([&] {
+            for (size_t i = 0; i < kReports; ++i)
+                collector.ReportLogFolder(folder(i));
+            reported = true;
+        });
+        size_t broken = 0;
+        while (!reported)
+        {
+            std::string text;
+            try
+            {
+                text = collector.LogFolderReportJson(collector.LogFolderReportCount() - 1);
+            }
+            catch (const std::exception&)
+            {
+                continue; // two more reports came since the count was read: no longer kept
+            }
+            if (text.rfind("{\"Command\":\"LogFolder\"", 0) != 0 || text.find("/api-") == std::string::npos || text.back() != '}')
+                ++broken;
+        }
+        again.join();
+        Require(broken == 0, "a text read while another thread reports is whole");
+        collector.Stop();
     }
 
     // Sensor move (#1724): hsm_sensor_set_previous_paths puts the member right after EnumOptions —
@@ -13368,6 +13484,7 @@ namespace
                  NativeHttpLogFolderIsRetriedAfter5xx(500);
              } },
             { "native_http_unanswered_log_folder_holds_nothing", [](const std::string&) { NativeHttpUnansweredLogFolderHoldsNothing(); } },
+            { "native_http_log_folder_not_taken_in_the_stop_drain_waits_for_the_next_start", [](const std::string&) { NativeHttpLogFolderNotTakenInTheStopDrainWaitsForTheNextStart(); } },
             { "native_http_log_folder_retry_delays_match_net", [](const std::string&) { NativeLogFolderRetryDelaysMatchNet(); } },
             { "native_http_log_folder_kinds_travel_with_the_folder_and_survive_a_retry", [](const std::string&) { NativeHttpLogFolderKindsTravelWithTheFolderAndSurviveARetry(); } },
             { "native_session_log_folder_report_is_a_commands_frame_of_its_own", [](const std::string&) { NativeSessionLogFolderReportIsACommandsFrameOfItsOwn(); } },
@@ -13382,6 +13499,7 @@ namespace
             { "native_wire_timespan_and_version_match_net", [](const std::string&) { NativeWireTimeSpanAndVersionMatchNet(); } },
             { "native_wire_registration_json_matches_net_byte_layout", [](const std::string&) { NativeWireRegistrationJsonMatchesNetByteLayout(); } },
             { "native_wire_log_folder_json_matches_net_byte_layout", [](const std::string&) { NativeWireLogFolderJsonMatchesNetByteLayout(); } },
+            { "native_log_folder_report_text_is_the_calling_threads_own", [](const std::string&) { NativeLogFolderReportTextIsTheCallingThreadsOwn(); } },
             { "native_log_folder_reports_stay_bounded", [](const std::string&) { NativeLogFolderReportsStayBounded(); } },
             { "native_wire_registration_with_previous_paths_matches_net_byte_layout", [](const std::string&) { NativeWireRegistrationWithPreviousPathsMatchesNetByteLayout(); } },
             { "native_default_sensor_wire_matches_net", [](const std::string&) { NativeDefaultSensorWireMatchesNet(); } },

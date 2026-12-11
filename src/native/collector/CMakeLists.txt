@@ -791,6 +791,9 @@ if(HSM_COLLECTOR_HTTP)
     add_test(NAME native_http_unanswered_log_folder_holds_nothing
         COMMAND hsm_collector_tests native_http_unanswered_log_folder_holds_nothing
     )
+    add_test(NAME native_http_log_folder_not_taken_in_the_stop_drain_waits_for_the_next_start
+        COMMAND hsm_collector_tests native_http_log_folder_not_taken_in_the_stop_drain_waits_for_the_next_start
+    )
     add_test(NAME native_http_log_folder_retry_delays_match_net
         COMMAND hsm_collector_tests native_http_log_folder_retry_delays_match_net
     )
@@ -921,6 +924,7 @@ set(NATIVE_REGRESSION_TESTS
     native_wire_registration_json_matches_net_byte_layout
     native_wire_log_folder_json_matches_net_byte_layout
     native_log_folder_reports_stay_bounded
+    native_log_folder_report_text_is_the_calling_threads_own
     native_wire_registration_with_previous_paths_matches_net_byte_layout
     native_wire_registration_with_alerts_matches_net_byte_layout
     native_wire_registration_full_options_matches_net_byte_layout

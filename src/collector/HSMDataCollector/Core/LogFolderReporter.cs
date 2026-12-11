@@ -30,6 +30,8 @@ namespace HSMDataCollector.Core
         private static readonly TimeSpan RegistrationsWait = TimeSpan.FromSeconds(15);
         private static readonly TimeSpan RegistrationsPoll = TimeSpan.FromMilliseconds(50);
 
+        private const string DrainEnded = "The time of the stop ended first.";
+
         private readonly IDataSender _sender;
         private readonly ICollectorLogger _logger;
         private readonly Func<bool> _registrationsWaiting;
@@ -72,6 +74,9 @@ namespace HSMDataCollector.Core
         /// <summary>The longest pause between two attempts; tests replace it.</summary>
         internal TimeSpan MaxRetryDelay { get; set; } = DefaultMaxRetryDelay;
 
+        /// <summary>For tests: no attempt is made while the collector runs, so the stop drain makes the first one.</summary>
+        internal bool HoldAttemptsForTests { get; set; }
+
         /// <summary>The pause after <paramref name="failures"/> failed attempts (1 for the first).</summary>
         internal static TimeSpan DelayAfter(int failures, TimeSpan first, TimeSpan max)
         {
@@ -91,6 +96,7 @@ namespace HSMDataCollector.Core
                 _run = new CancellationTokenSource();
                 _pending = null; // the Start sends the folder that is kept again (DataProcessor.InitAsync)
                 _looping = false;
+                _loop = Task.CompletedTask; // a loop of an earlier run that outlived its stop is not this run's
             }
         }
 
@@ -139,6 +145,10 @@ namespace HSMDataCollector.Core
 
             run.Cancel();
 
+            // The loop uses the token until it ends (it makes linked sources from it), and it may outlive the wait below. An
+            // earlier loop of this run that is still saying its last answer uses it no more.
+            _ = loop.ContinueWith(_ => run.Dispose(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
             using (var waited = new CancellationTokenSource())
             {
                 await Task.WhenAny(loop, Task.Delay(timeout, waited.Token)).ConfigureAwait(false);
@@ -150,7 +160,8 @@ namespace HSMDataCollector.Core
         /// The report's part of the stop drain, after the registrations and the values: one attempt for a report that has
         /// had none yet, within the drain's budget. An attempt the stop cut before anything of it was given to the connection
         /// is none. A report that waits for a retry, or whose request may have left when the stop cut it, is left to the next
-        /// Start: it does not go twice in one stop, and a server that never answers it does not make the stop longer.
+        /// Start: it does not go twice in one stop, and a server that never answers it does not make the stop longer. One the
+        /// server does not take here waits for the next Start too, and the error says so.
         /// </summary>
         internal async Task FlushAsync(CancellationToken budget)
         {
@@ -166,18 +177,20 @@ namespace HSMDataCollector.Core
                 return;
 
             var attempt = SendOnceAsync(request, budget);
+            PackageSendingInfo info;
 
             // A sender that ignores the cancellation does not hold the stop; SendOnceAsync never throws.
             if (await Task.WhenAny(attempt, Task.Delay(Timeout.Infinite, budget)).ConfigureAwait(false) != attempt)
-                return;
-
-            if (!(await attempt.ConfigureAwait(false) is PackageSendingInfo info))
+                info = _sender is ICollectorTransport ? PackageSendingInfo.NotSent(DrainEnded) : new PackageSendingInfo(0, null, DrainEnded);
+            else if (await attempt.ConfigureAwait(false) is PackageSendingInfo answer)
+                info = answer;
+            else
                 return;
 
             SayPathRefusal(request, info);
 
-            if (info.Error != null && !budget.IsCancellationRequested)
-                Say(request, info);
+            if (info.Error != null)
+                Say(request, info, inStopDrain: true);
         }
 
 
@@ -279,6 +292,9 @@ namespace HSMDataCollector.Core
         // registrations that wait go first, for a bounded time: one the server keeps refusing does not hold the report.
         private async Task WaitForTurnAsync(CancellationToken token)
         {
+            if (HoldAttemptsForTests)
+                await Task.Delay(Timeout.Infinite, token).ConfigureAwait(false);
+
             if (_sender is ICollectorTransport transport)
                 await transport.WaitForConnectionAsync(token).ConfigureAwait(false);
 
@@ -317,7 +333,8 @@ namespace HSMDataCollector.Core
                 _reportError($"The server refused the log folder report of {request.Path}: {refusal}");
         }
 
-        private void Say(LogFolderRequest request, PackageSendingInfo info)
+        // The same words as the native collector's. After the stop drain nothing sends the report again but the next Start.
+        private void Say(LogFolderRequest request, PackageSendingInfo info, bool inStopDrain = false)
         {
             if (info.IsRejected)
             {
@@ -325,8 +342,10 @@ namespace HSMDataCollector.Core
                 return;
             }
 
-            var message = $"The server did not take the log folder report of {request.Path}: {(info.StatusCode is int status ? $"HTTP {status}" : "no answer")}. " +
-                          $"It is sent again, ever more rarely (up to every {MaxRetryDelay.TotalMinutes:0} min), until the server takes it; HSMServer before 3.43.0 never does. {info.Error}";
+            var again = inStopDrain
+                ? "It is sent again at the next Start; HSMServer before 3.43.0 never takes it."
+                : $"It is sent again, ever more rarely (up to every {MaxRetryDelay.TotalMinutes:0} min), until the server takes it; HSMServer before 3.43.0 never does.";
+            var message = $"The server did not take the log folder report of {request.Path}: {(info.StatusCode is int status ? $"HTTP {status}" : "no answer")}. {again} {info.Error}";
 
             // No session, or no ack on one: the session reports that itself.
             if (info.IsTransportDown)

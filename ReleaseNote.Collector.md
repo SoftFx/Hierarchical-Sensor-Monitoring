@@ -1,3 +1,12 @@
+# HSM DataCollector 5.3.1-preview
+
+Prerelease for testing. Fixes to the log folder report of 5.3.0-preview; the public API and the wire do not change.
+
+## Fixed
+* **`ReportLogFolder(folder, kinds)`**: when the enumeration of `kinds` throws, the reason is now on `Collector errors` as well as in the log, like any other refusal ("The log folder was not reported: ..."). The folder reported before is kept.
+* **The last report of a stop**: when the server does not take the folder that a `Stop` sends last, the error says that it is sent again at the next `Start`. It said that the collector keeps sending it, which a stopped collector does not do. No answer within the time of the stop is now said too.
+* Each `Start` / `Stop` of the collector left one `CancellationTokenSource` undisposed; it is disposed now.
+
 # HSM DataCollector 5.3.0-preview
 
 Prerelease for testing. New since 5.0.2-preview: a module reports its log folder; a collector that does not call it sends the same bytes as before.

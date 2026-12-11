@@ -634,7 +634,8 @@ server side (#2118) comes in a release later than HSMServer 3.46.0; an older ser
 - **Failures.** A 4xx: final, logged as an error naming the status and saying a server that predates log folder
   reports does not take them (HSMServer answers 400 to a command it does not know from 3.43.0 on). No answer or
   a 5xx: posted again after 15 s, then twice as long each time, up to 30 min, for as long as the collector runs,
-  and logged as an error once per status, not per attempt (HSMServer before 3.43.0 answers 500 for good). Only
+  and logged as an error once per status, not per attempt (HSMServer before 3.43.0 answers 500 for good). For the
+  attempt of the stop drain the error says that the folder is sent again at the next Start. Only
   the latest folder waits (no queue): a newer report replaces it and goes at once. A 200 whose per-path
   errors name the node: logged as an error with the server's text ("The server refused the log folder report of
   host-a/Api: ...", the words of the managed collector), not posted again. In each final case the next Start (or
@@ -644,8 +645,10 @@ server side (#2118) comes in a release later than HSMServer 3.46.0; an older ser
   sent (at Start with a folder; at a call while starting or running), on every build and transport, like the
   registrations, except that only the last two texts are kept, so a collector that reports often or starts many
   times holds a bounded amount: `hsm_collector_log_folder_report_count` counts every report, an older index is
-  `HSM_RESULT_NOT_FOUND`, and a pointer from `hsm_collector_get_log_folder_report_json` stays valid until two more
-  reports are recorded (at most until the collector is destroyed). Scenario: `tests/conformance/collector/log_folder_contract.hsmtest`.
+  `HSM_RESULT_NOT_FOUND`. A pointer from `hsm_collector_get_log_folder_report_json` is to the calling thread's own
+  copy, as with `hsm_collector_last_error`: no other thread and no report changes it, and it stays valid until the same
+  thread has been given two more texts by this function (of any collector), so a thread can hold both reports at once,
+  and at most until that thread ends. Scenario: `tests/conformance/collector/log_folder_contract.hsmtest`.
 - **Threads.** Callable from any thread, concurrently with Start and Stop; never throws across the boundary.
 
 ## The kinds a module declares (0.19.0)
