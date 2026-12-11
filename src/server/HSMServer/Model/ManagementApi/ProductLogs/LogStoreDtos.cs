@@ -17,7 +17,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // "off", "existing", "bundled".
         public string Mode { get; init; }
 
-        // How readers outside HSM reach the store, as the log catalog says: "store", "gate" (the bundled store, through
+        // How readers outside HSM reach the store: "store", "gate" (the bundled store, through
         // HSM's read gate), "none", "off" (no store).
         public string ReadPath { get; init; }
 

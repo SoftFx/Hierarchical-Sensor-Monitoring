@@ -460,50 +460,6 @@ namespace HSMServer.Core.Tests.LogSensors
         }
 
 
-        // A saved query of a product type (#2043) as the log catalog gives it per store: the store parses it, and it reads
-        // only the product's lines although the read sees the whole tenant; the filter and the query side by side (what a
-        // reader would compose without the parentheses) take the other product's 'panic' line in.
-        [VictoriaLogsFact]
-        public async Task ASavedQuery_LimitedToTheProduct_ParsesInTheStore_AndReadsOnlyTheProductsLines()
-        {
-            var name = Unique("saved");
-            var other = Unique("other");
-            var mark = Unique("case");
-            await store.WriteAsync(Tenant,
-            [
-                VictoriaLogsContainer.Line(name, "api", "main", Base, "error one", ("case", mark)),
-                VictoriaLogsContainer.Line(name, "api", "main", Base + TimeSpan.FromMinutes(1), "panic two", ("case", mark)),
-                VictoriaLogsContainer.Line(name, "api", "main", Base + TimeSpan.FromMinutes(2), "info three", ("case", mark)),
-                VictoriaLogsContainer.Line(other, "api", "main", Base + TimeSpan.FromMinutes(1), "panic four", ("case", mark)),
-                VictoriaLogsContainer.Line(other, "api", "main", Base + TimeSpan.FromMinutes(2), "error | five", ("case", mark)),
-            ]);
-
-            var filter = HSMServer.Core.ProductLogs.LogsQl.LogsQlFilter.NameFilter("product", LogStoreOptions.BundledStreamFields, [name]);
-            var query = $"case:\"{mark}\" error or case:\"{mark}\" panic";
-
-            async Task<IReadOnlyList<IReadOnlyDictionary<string, string>>> Read(string text)
-            {
-                var answer = await store.Client().QueryAsync(store.Target(), "_time:1d " + text, LogStoreScope.None, 100, TimeSpan.FromSeconds(30), default);
-                Assert.True(answer.IsOk, $"{text}: {answer.Status}: {answer.Message}");
-                return answer.Value.Rows;
-            }
-
-            var plain = await Read(HSMServer.Core.ProductLogs.LogsQl.LogsQlFilter.ScopeQuery(filter, query));
-            Assert.Equal(["error one", "panic two"], plain.Select(r => r["_msg"]).Order());
-            Assert.All(plain, r => Assert.Equal(name, r["product"]));
-
-            var counted = Assert.Single(await Read(HSMServer.Core.ProductLogs.LogsQl.LogsQlFilter.ScopeQuery(filter, query + " | stats count() lines")));
-            Assert.Equal("2", counted["lines"]);
-
-            // A pipe in a quoted string is text: the scope still holds.
-            var quoted = await Read(HSMServer.Core.ProductLogs.LogsQl.LogsQlFilter.ScopeQuery(filter,
-                $"case:\"{mark}\" \"error | five\" or case:\"{mark}\" panic | limit 10"));
-            Assert.Equal(["panic two"], quoted.Select(r => r["_msg"]));
-
-            var sideBySide = await Read($"{filter} {query}");
-            Assert.Contains(sideBySide, r => r["product"] == other);
-        }
-
         private static string Unique(string prefix) => $"{prefix}-{Guid.NewGuid():N}"[..20];
 
         private async Task<IReadOnlyList<IReadOnlyDictionary<string, string>>> QueryAsync(string query, string name, TimeSpan? timeout = null)
@@ -530,9 +486,6 @@ namespace HSMServer.Core.Tests.LogSensors
                 CancellationToken token) => inner.GetFieldValuesAsync(target, field, fromUtc, toUtc, limit, token);
 
             public Task<LogStoreResult<LogStoreDropCounters>> GetDropCountersAsync(LogStoreTarget target, CancellationToken token) => inner.GetDropCountersAsync(target, token);
-
-            public Task<LogStoreResult<LogStoreStreams>> GetStreamsAsync(LogStoreTarget target, DateTime fromUtc, DateTime toUtc, int limit, CancellationToken token) =>
-                inner.GetStreamsAsync(target, fromUtc, toUtc, limit, token);
 
             public async Task<LogStoreResult<LogStoreRows>> QueryAsync(LogStoreTarget target, string query, LogStoreScope scope, int maxRows, TimeSpan timeout,
                 CancellationToken token)

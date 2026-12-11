@@ -24,11 +24,6 @@ namespace HSMServer.Core.LogStore
         // per instance, not per tenant). An existing store's proxy must let the read login reach /metrics.
         Task<LogStoreResult<LogStoreDropCounters>> GetDropCountersAsync(LogStoreTarget target, CancellationToken token);
 
-        // The streams of the tenant's lines between from and to, each with its stream fields and line count, at most limit
-        // of them (VictoriaLogs /select/logsql/streams over every line). The observed stream inventory (#2042) reads them.
-        Task<LogStoreResult<LogStoreStreams>> GetStreamsAsync(LogStoreTarget target, DateTime fromUtc, DateTime toUtc, int limit,
-                                                              CancellationToken token);
-
         // A LogsQL query of the tenant's lines (the sensors from logs, #2041): POSTed as a form to /select/logsql/query
         // (no URL length limit, so long name lists fit), answered as NDJSON, one object per row. At most maxRows rows are
         // kept; one more makes the answer Truncated. The scope's filters go as extra_filters and extra_stream_filters,
@@ -124,14 +119,6 @@ namespace HSMServer.Core.LogStore
 
     // Truncated: the store returned as many values as were asked for, so there may be more.
     public sealed record LogStoreFieldValues(IReadOnlyList<LogStoreFieldValue> Values, bool Truncated);
-
-
-    // One stream: its stream fields by name, and how many lines it has in the window.
-    public sealed record LogStoreStream(IReadOnlyDictionary<string, string> Fields, long Hits);
-
-
-    // Truncated: the store returned as many streams as were asked for, so there may be more.
-    public sealed record LogStoreStreams(IReadOnlyList<LogStoreStream> Streams, bool Truncated);
 
 
     // Filters the store adds to every part of a query (VictoriaLogs extra_filters and extra_stream_filters): the scope a

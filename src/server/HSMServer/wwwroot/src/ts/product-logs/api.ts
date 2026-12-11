@@ -255,38 +255,6 @@ export interface TypeSensors {
     unchecked?: string[];
 }
 
-export interface SavedQuery {
-    id?: string | null;
-    name?: string | null;
-    description?: string | null;
-    language?: string | null;
-    query?: string | null;
-
-    [member: string]: unknown;
-}
-
-export interface TypeQueries {
-    productType: string;
-    queries: SavedQuery[];
-    revision: number;
-    unchecked?: string[];
-}
-
-export interface QueryLink {
-    class: string;
-    tenant: string;
-    query: string;
-    scope: string;
-    path: string | null;
-}
-
-export interface ProductQueryLinks {
-    productId: string;
-    productType: string | null;
-    queries: { id: string | null; name: string; links: QueryLink[] }[];
-    unreadableRows?: string[];
-}
-
 export interface StoreClass {
     name: string;
     retentionDays: number | null;

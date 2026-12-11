@@ -777,12 +777,6 @@ namespace HSMDatabase.DatabaseWorkCore
 
         public void RemoveLogTypeSensors(string typeName) => _environmentDatabase.RemoveLogTypeSensors(typeName);
 
-        public ProductLogsRows<LogTypeQueriesEntity> GetAllLogTypeQueries() => _environmentDatabase.ReadAllLogTypeQueries();
-
-        public void PutLogTypeQueries(LogTypeQueriesEntity entity) => _environmentDatabase.PutLogTypeQueries(entity);
-
-        public void RemoveLogTypeQueries(string typeName) => _environmentDatabase.RemoveLogTypeQueries(typeName);
-
         public LogSensorStateEntity GetLogSensorState() => _environmentDatabase.ReadLogSensorState();
 
         public void PutLogSensorState(LogSensorStateEntity entity) => _environmentDatabase.PutLogSensorState(entity);

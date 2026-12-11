@@ -1407,6 +1407,8 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
         // one "LogSettings_" row. Every key has a prefix no other key of this database starts with, and none is a bare guid
         // (the sensor-type walk takes those for sensors). Like the dump passwords: synced writes that propagate failures,
         // the parameterless serializer, and an unreadable row reported by its key and kept as it is.
+        // "LogTypeQueries_<type name>" is a taken prefix: earlier builds kept the saved queries of a product type there
+        // (#2043). Nothing here reads, rewrites or deletes those rows; do not use the prefix for anything else.
         private const string ProductLogsPrefix = "ProductLogs_";
         private const string LogProductTypePrefix = "LogProductType_";
         private const string FolderLogTenantPrefix = "FolderLogTenant_";
@@ -1486,24 +1488,6 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
         }
 
         public void RemoveLogTypeSensors(string typeName) => _database.DeleteSynced(Encoding.UTF8.GetBytes(LogTypeSensorsPrefix + typeName));
-
-        // The saved queries of a product type (#2043): "LogTypeQueries_<type name>".
-        private const string LogTypeQueriesPrefix = "LogTypeQueries_";
-
-        public ProductLogsRows<LogTypeQueriesEntity> ReadAllLogTypeQueries() =>
-            ReadRows<LogTypeQueriesEntity>(LogTypeQueriesPrefix, (key, row) => !string.IsNullOrEmpty(row.TypeName) && row.TypeName == key);
-
-        public void PutLogTypeQueries(LogTypeQueriesEntity entity)
-        {
-            ArgumentNullException.ThrowIfNull(entity);
-
-            if (string.IsNullOrEmpty(entity.TypeName))
-                throw new ArgumentException("The saved queries need the name of their product type.", nameof(entity));
-
-            _database.PutSynced(Encoding.UTF8.GetBytes(LogTypeQueriesPrefix + entity.TypeName), JsonSerializer.SerializeToUtf8Bytes(entity));
-        }
-
-        public void RemoveLogTypeQueries(string typeName) => _database.DeleteSynced(Encoding.UTF8.GetBytes(LogTypeQueriesPrefix + typeName));
 
         public LogSensorStateEntity ReadLogSensorState() =>
             _database.TryRead(LogSensorStateKey, out var value) ? JsonSerializer.Deserialize<LogSensorStateEntity>(value) : null;

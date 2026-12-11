@@ -1,6 +1,6 @@
 // The product logs administration page (#2043; the tabs modules and kinds are the simple path of #2118): reads the page's JSON block, starts its tabs and keeps the address in
 // step with the open tab, product, type and section, so ?tab=products&product=<id>, ?tab=names and
-// ?tab=types&type=<name>&section=rules|sources|masking|sensors|queries, ?tab=store and
+// ?tab=types&type=<name>&section=rules|sources|masking|sensors, ?tab=store and
 // ?tab=hosts&product=<id>&platform=<p>&state=<s> and ?tab=deletion deep-link. Runs only on that page.
 
 import { PageData } from './api';

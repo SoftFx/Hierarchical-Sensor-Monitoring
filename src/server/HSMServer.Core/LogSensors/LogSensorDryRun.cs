@@ -10,9 +10,8 @@ using NLog;
 namespace HSMServer.Core.LogSensors
 {
     /// <summary>
-    /// What the store's check of the log-based sensors (or the saved queries) found: the queries it refused (keyed
-    /// <c>sensors[i].filter</c>, or <c>queries[i].query</c>), and the names of those it could not check (the store away, busy
-    /// or slow, or past the check's deadline), saved unchecked.
+    /// What the store's check of the log-based sensors found: the queries it refused (keyed <c>sensors[i].filter</c>), and
+    /// the names of those it could not check (the store away, busy or slow, or past the check's deadline), saved unchecked.
     /// </summary>
     public sealed record LogSensorDryRunResult(IDictionary<string, string[]> Refused, IReadOnlyList<string> Unchecked);
 
@@ -24,8 +23,7 @@ namespace HSMServer.Core.LogSensors
     /// <see cref="Deadline"/>, so a slow store holds the save for that long at most. A query the store refuses (400: a filter
     /// it cannot parse, a field it cannot take a statistic of) makes the save a 422 under <c>sensors[i].filter</c>. Any other
     /// failure, or no answer by the deadline, does not block the save: the sensor is saved unchecked, the answer names it, and
-    /// its runs report the store's answer then. The saved queries of a type (#2043) take the same check
-    /// (<see cref="CheckQueriesAsync"/>).
+    /// its runs report the store's answer then.
     /// </summary>
     public sealed class LogSensorDryRun
     {
@@ -61,21 +59,6 @@ namespace HSMServer.Core.LogSensors
         public Task<LogSensorDryRunResult> CheckAsync(IReadOnlyList<LogSensorDefinition> definitions, CancellationToken token) =>
             RunAsync(definitions, d => d.Name, (target, d, from, to) => LogSensorQueries.Definition(target.NameField, d, from, to),
                      i => $"sensors[{i}].filter", "The log store refused the query of this sensor: ", "log-based sensor", "Sensors from logs", token);
-
-        /// <summary>
-        /// The same check of the saved queries of a type (#2043), under the same scope, window, parallel limit and deadline:
-        /// each query is sent as written with one row at most (<see cref="SavedQueryProbe"/>); a query the store refuses is
-        /// keyed <c>queries[i].query</c>, and the names of those it could not check are in <c>Unchecked</c>.
-        /// </summary>
-        public Task<LogSensorDryRunResult> CheckQueriesAsync(IReadOnlyList<HSMServer.Core.ProductLogs.LogSavedQuery> queries, CancellationToken token) =>
-            RunAsync(queries, q => q.Name, (_, q, _, _) => SavedQueryProbe(q.Query),
-                     i => $"queries[{i}].query", "The log store refused this query: ", "saved query", "Product logs", token);
-
-        /// <summary>
-        /// A saved query as the check sends it: as written, then <c>| limit 1</c> on a line of its own (a comment on the
-        /// query's last line ends there), so that even a query that returns lines returns one at most; the scope reads none.
-        /// </summary>
-        public static string SavedQueryProbe(string query) => query + "\n| limit 1";
 
 
         private async Task<LogSensorDryRunResult> RunAsync<T>(IReadOnlyList<T> items, Func<T, string> nameOf,

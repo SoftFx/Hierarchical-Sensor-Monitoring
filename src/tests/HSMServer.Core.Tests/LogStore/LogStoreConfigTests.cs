@@ -589,11 +589,11 @@ namespace HSMServer.Core.Tests.LogStore
         }
 
         /// <summary>
-        /// From the settings to what the log catalog publishes (#2042): QueryUrl wins, else ReadUrl; a class with only
-        /// WriteUrl publishes no address, because its ingest address would reach every viewer of a product.
+        /// From the settings to the address given to readers outside HSM (#2042): QueryUrl wins, else ReadUrl; a class with only
+        /// WriteUrl has no such address: its ingest address is never given to a reader.
         /// </summary>
         [Fact]
-        public void TheCatalogAddress_IsQueryUrlElseReadUrl_NeverTheWriteUrl()
+        public void TheReadersAddress_IsQueryUrlElseReadUrl_NeverTheWriteUrl()
         {
             var config = Bind("""
                 { "LogStore": { "Mode": "Existing", "Existing": { "Classes": [

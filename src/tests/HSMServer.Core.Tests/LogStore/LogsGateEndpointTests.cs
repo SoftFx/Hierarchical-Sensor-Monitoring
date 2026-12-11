@@ -294,7 +294,7 @@ namespace HSMServer.Core.Tests.LogStore
         [Fact]
         public async Task AnExistingStoreOrNoStore_HasNoGate()
         {
-            var existing = LogCatalogBuilderTests.StandardStore();
+            var existing = LogQueryAddressesTests.ExistingStore();
 
             foreach (var options in new[] { existing, LogStoreOptions.Off })
             {

@@ -3,8 +3,8 @@ using System;
 namespace HSMServer.Core.LogStore
 {
     /// <summary>
-    /// Where a reader outside HSM (a person, an AI agent with the log catalog, #2042) queries one class and tenant of the
-    /// store, and with what access. Never a write address, never a login.
+    /// Where a reader outside HSM (a person, an AI agent, #2042) queries one class and tenant of the store, and with what
+    /// access. Never a write address, never a login.
     /// </summary>
     public sealed record LogQueryAddress
     {
@@ -29,7 +29,7 @@ namespace HSMServer.Core.LogStore
 
     /// <summary>
     /// The query addresses readers are given (#2042). <see cref="StoreQueryAddresses"/> gives the store's own address; for
-    /// the bundled store <see cref="LogGateQueryAddresses"/> gives HSM's read gate (#2039). The catalog's shape is the same.
+    /// the bundled store <see cref="LogGateQueryAddresses"/> gives HSM's read gate (#2039).
     /// </summary>
     public interface ILogQueryAddresses
     {

@@ -137,9 +137,6 @@ namespace HSMServer.Core.Tests.Mcp
             "set_log_product_type_modules",
             "set_product_log_modules",
 
-            // The log catalog (#2042).
-            "get_log_catalog",
-
             // Sensors from logs (#2041).
             "get_log_product_type_sensors",
             "get_product_log_sensors",
@@ -154,10 +151,6 @@ namespace HSMServer.Core.Tests.Mcp
 
             // Deletion by filter: the preview only, without a token (#2043, step 8.7).
             "preview_log_deletion",
-
-            // The saved queries of a product type (#2043).
-            "get_log_product_type_queries",
-            "set_log_product_type_queries",
         ];
 
 
@@ -633,32 +626,6 @@ namespace HSMServer.Core.Tests.Mcp
         }
 
 
-        /// <summary>
-        /// The log catalog (#2042) over the wire: a viewer's token calls it and gets the guide and an empty page with its
-        /// paging echo as structured content (the stubbed model holds no product whose logs are in use).
-        /// </summary>
-        [Fact]
-        public async Task Wire_GetLogCatalog_AnswersTheGuide_AsStructuredContent()
-        {
-            using var host = BuildHost();
-            host.Start();
-
-            await using var client = await ConnectAsync(host);
-
-            var result = await client.CallToolAsync("get_log_catalog", new Dictionary<string, object> { ["limit"] = 5 });
-
-            Assert.NotEqual(true, result.IsError);
-            Assert.True(result.StructuredContent.HasValue);
-
-            var structured = result.StructuredContent.Value;
-            Assert.Equal("off", structured.GetProperty("readPath").GetString());
-            Assert.Equal(HSMServer.Model.ManagementApi.LogCatalog.LogCatalogGuide.Version, structured.GetProperty("guideVersion").GetString());
-            Assert.Equal("each-store", structured.GetProperty("guide")[0].GetProperty("id").GetString());
-            Assert.Equal(0, structured.GetProperty("totalFound").GetInt32());
-            Assert.Equal(5, structured.GetProperty("limit").GetInt32());
-        }
-
-
         [Fact]
         public async Task Wire_ChatSetupGuide_AnswersTheSteps_AndRefusesAnUnknownChannelUnderItsField()
         {
@@ -824,7 +791,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(85, tools.Count);
+                Assert.Equal(82, tools.Count);
 
                 foreach (var tool in tools)
                 {
@@ -1193,12 +1160,9 @@ namespace HSMServer.Core.Tests.Mcp
                         services.AddSingleton(new Mock<HSMServer.Notifications.Chats.IChatSensorUsageCalculator>().Object);
                         services.AddSingleton(new ApiTokensConfig { Enabled = true });
                         services.AddSingleton<ApiTokenInvalidAttemptLimiter>();
-                        // #2042: the log catalog's engine over a model with no stored rows and no store.
+                        // #2043: the product-logs tools over a model with no stored rows, without a store.
                         services.AddSingleton(_ => new HSMServer.Core.ProductLogs.ProductLogsService(EmptyLogsDatabase(), _cache.Object,
                             _journalServiceMock.Object, null));
-                        services.AddScoped(sp => new HSMServer.Model.ManagementApi.LogCatalog.LogCatalogReadService(_cache.Object,
-                            _authorization.Object, sp.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>(), null, null, null));
-                        // #2043: the product-logs tools over the same model, without a store.
                         services.AddScoped(sp => new HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService(
                             sp.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>(), new HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames(),
                             new HSMServer.Core.ProductLogs.UnconfiguredLogStore(), new HSMServer.Core.ProductLogs.UnconfiguredLogStore(), _foldersManager.Object,
@@ -1233,8 +1197,6 @@ namespace HSMServer.Core.Tests.Mcp
                 HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.FolderLogTenantEntity>([], []));
             database.Setup(d => d.GetAllLogTypeSensors()).Returns(new HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.ProductLogsRows<
                 HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.LogTypeSensorsEntity>([], []));
-            database.Setup(d => d.GetAllLogTypeQueries()).Returns(new HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.ProductLogsRows<
-                HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.LogTypeQueriesEntity>([], []));
 
             return database.Object;
         }

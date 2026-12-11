@@ -156,8 +156,6 @@ namespace HSMServer.Core.ProductLogs
 
         public static string TypeSensorsRowKey(string name) => "LogTypeSensors_" + name;
 
-        public static string TypeQueriesRowKey(string name) => "LogTypeQueries_" + name;
-
         private static string UnreadableMessage(string key) =>
             $"The stored row {key} cannot be read: it is kept as it is, and not replaced or removed until an administrator has repaired or removed it in the database.";
 
@@ -180,9 +178,6 @@ namespace HSMServer.Core.ProductLogs
 
         // The log-based sensors of each type that has any (#2041), from their own rows.
         private readonly Dictionary<string, LogTypeSensors> _typeSensors = new(StringComparer.Ordinal);
-
-        // The saved queries of each type that has any (#2043), from their own rows.
-        private readonly Dictionary<string, LogTypeQueries> _typeQueries = new(StringComparer.Ordinal);
 
         // The name and the folder of every root product as this service last saw them: a rename and a folder move are
         // told apart from other updates by them.
@@ -956,19 +951,6 @@ namespace HSMServer.Core.ProductLogs
                     }
                 }
 
-                // So do its saved queries (#2043); a row that cannot be read is left as it is.
-                if (_typeQueries.Remove(name))
-                {
-                    try
-                    {
-                        _database.RemoveLogTypeQueries(name);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.Error(ex, $"The saved queries of the deleted product type {name} could not be removed: they come back with a type of that name");
-                    }
-                }
-
                 return ProductLogsResult<LogProductType>.Ok(current);
             }
         }
@@ -1420,93 +1402,6 @@ namespace HSMServer.Core.ProductLogs
             }
         }
 
-        // === Saved queries of product types (#2043) ===
-
-        /// <summary>
-        /// The saved queries of a type (revision 0 and none while it has none). NotFound for an unknown type; a conflict
-        /// naming the row while the type's row or its queries' row cannot be read.
-        /// </summary>
-        public ProductLogsResult<LogTypeQueries> GetTypeQueries(string name)
-        {
-            lock (_lock)
-            {
-                if (UnreadableTypeQueries<LogTypeQueries>(name) is { } unreadable)
-                    return unreadable;
-
-                if (name is null || !_types.ContainsKey(name))
-                    return ProductLogsResult<LogTypeQueries>.NotFound();
-
-                return ProductLogsResult<LogTypeQueries>.Ok(_typeQueries.GetValueOrDefault(name) ?? LogTypeQueries.Empty(name));
-            }
-        }
-
-        /// <summary>
-        /// Replaces the saved queries of a type as a whole: checked here (at most 50, names, ids, 4 KB, no SECRET[), ids
-        /// given where missing, written to the type's own queries row and journaled. The type's row and its revision are not
-        /// touched, so no host configuration changes. Pass expectedRevision (of the queries) to refuse a change made over a
-        /// newer one. The store's own check of the queries (the dry run) is the caller's, before this.
-        /// </summary>
-        public ProductLogsResult<LogTypeQueries> SetTypeQueries(string name, IReadOnlyList<LogSavedQuery> queries, long? expectedRevision,
-            InitiatorInfo initiator)
-        {
-            var errors = new ProductLogsValidator.Errors();
-            var normalized = LogSavedQueryValidator.Normalize(queries ?? [], errors);
-
-            if (errors.Any)
-                return ProductLogsResult<LogTypeQueries>.Invalid(errors.ToDictionary());
-
-            lock (_lock)
-            {
-                if (UnreadableTypeQueries<LogTypeQueries>(name) is { } unreadable)
-                    return unreadable;
-
-                if (name is null || !_types.ContainsKey(name))
-                    return ProductLogsResult<LogTypeQueries>.NotFound();
-
-                var current = _typeQueries.GetValueOrDefault(name) ?? LogTypeQueries.Empty(name);
-
-                if (expectedRevision is { } expected && expected != current.Revision)
-                    return ProductLogsResult<LogTypeQueries>.Conflict(
-                        $"The saved queries of the product type '{name}' changed meanwhile (revision {current.Revision}, the request expected {expected}): read them again.");
-
-                var changes = new List<JournalAppender.Change>();
-                AddRuleChange(changes, "Saved queries", current.Queries, normalized);
-
-                if (changes.Count == 0)
-                    return ProductLogsResult<LogTypeQueries>.Ok(current);
-
-                var next = new LogTypeQueries(name, normalized, current.Revision + 1);
-
-                try
-                {
-                    _database.PutLogTypeQueries(LogSavedQueryEntityMapper.ToEntity(next));
-                }
-                catch (Exception ex)
-                {
-                    _logger.Error(ex, $"The saved queries of the product type {name} could not be saved");
-                    return ProductLogsResult<LogTypeQueries>.Conflict("The saved queries could not be saved: the database refused the change.");
-                }
-
-                _typeQueries[name] = next;
-                Journal(TypeEntityId(name), null, $"product type {name}", initiator, changes);
-
-                return ProductLogsResult<LogTypeQueries>.Ok(next);
-            }
-        }
-
-        // Under the lock: the conflict of a type whose row or queries' row cannot be read, null otherwise.
-        private ProductLogsResult<T> UnreadableTypeQueries<T>(string name)
-        {
-            if (name is null)
-                return null;
-
-            foreach (var key in new[] { TypeRowKey(name), TypeQueriesRowKey(name) })
-                if (_unreadableRows.Contains(key))
-                    return ProductLogsResult<T>.Conflict(UnreadableMessage(key));
-
-            return null;
-        }
-
         // Under the lock: the conflict of a type whose row or sensors' row cannot be read, null otherwise.
         private ProductLogsResult<T> UnreadableTypeSensors<T>(string name)
         {
@@ -1664,19 +1559,13 @@ namespace HSMServer.Core.ProductLogs
             var types = _database.GetAllLogProductTypes();
             var tenants = _database.GetAllFolderLogTenants();
             var typeSensors = _database.GetAllLogTypeSensors();
-            var typeQueries = _database.GetAllLogTypeQueries();
 
-            foreach (var key in products.UnreadableKeys.Concat(types.UnreadableKeys).Concat(tenants.UnreadableKeys).Concat(typeSensors.UnreadableKeys)
-                                        .Concat(typeQueries.UnreadableKeys))
+            foreach (var key in products.UnreadableKeys.Concat(types.UnreadableKeys).Concat(tenants.UnreadableKeys).Concat(typeSensors.UnreadableKeys))
                 _unreadableRows.Add(key);
 
             foreach (var row in typeSensors.Rows)
                 if (TryParseRow(TypeSensorsRowKey(row.TypeName), () => LogSensorEntityMapper.FromEntity(row), out var sensors))
                     _typeSensors[row.TypeName] = sensors;
-
-            foreach (var row in typeQueries.Rows)
-                if (TryParseRow(TypeQueriesRowKey(row.TypeName), () => LogSavedQueryEntityMapper.FromEntity(row), out var queries))
-                    _typeQueries[row.TypeName] = queries;
 
             // A row that reads but does not parse is unreadable like one that does not read: kept, never written over.
             foreach (var row in types.Rows)

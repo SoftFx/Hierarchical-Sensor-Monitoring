@@ -52,7 +52,7 @@ namespace HSMServer.Core.Tests.LogStore
         [Fact]
         public void NoBundledStore_NoLinks()
         {
-            var existing = new LogsUiLinks(HSMServer.Core.Tests.ProductLogs.LogCatalogBuilderTests.StandardStore(), null);
+            var existing = new LogsUiLinks(LogQueryAddressesTests.ExistingStore(), null);
             var off = new LogsUiLinks(LogStoreOptions.Off, null);
 
             Assert.Empty(existing.ForProduct(Guid.NewGuid()));

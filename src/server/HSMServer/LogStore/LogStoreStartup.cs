@@ -127,8 +127,8 @@ namespace HSMServer.LogStore
             services.AddSingleton(options);
             services.AddSingleton<ILogStoreSecrets>(_ => new LogStoreSecretFolder(SecretsFolder));
 
-            // The log catalog (#2042): the addresses readers are given and the streams found in the store. The bundled store
-            // is read through HSM's read gate (#2039), which exists only for it; an existing store keeps its own access.
+            // The addresses readers are given (#2042): the links of the sensors from logs use them. The bundled store is read
+            // through HSM's read gate (#2039), which exists only for it; an existing store keeps its own access.
             if (options.Mode == LogStoreMode.Bundled)
             {
                 services.AddSingleton<ILogQueryAddresses>(_ => new LogGateQueryAddresses(options));
@@ -136,8 +136,6 @@ namespace HSMServer.LogStore
             }
             else
                 services.AddSingleton<ILogQueryAddresses>(_ => new StoreQueryAddresses(options));
-
-            services.AddSingleton<LogStreamInventory>();
 
             // Each call has its own timeout (VictoriaLogsClient); the client's own is off.
             services.AddHttpClient<ILogStoreClient, VictoriaLogsClient>(client => client.Timeout = Timeout.InfiniteTimeSpan)
@@ -150,7 +148,6 @@ namespace HSMServer.LogStore
             {
                 services.AddHostedService<LogStoreStartupCheck>();
                 services.AddHostedService<LogStoreSensorsService>();
-                services.AddHostedService<LogStreamInventoryService>();
 
                 // The sensors from logs (#2041): statistics queries of the store, posted into the products' sensors.
                 var sensorOptions = config.LogStore.SensorOptions ?? LogSensorOptions.Default;

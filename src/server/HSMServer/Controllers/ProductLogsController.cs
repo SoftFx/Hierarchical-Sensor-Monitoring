@@ -101,12 +101,6 @@ namespace HSMServer.Controllers
         public IActionResult ProductTypeSensors(string name) => _service.GetProductTypeSensors(name, CurrentUser, Access).ToActionResult();
 
         [HttpGet]
-        public IActionResult ProductTypeQueries(string name) => _service.GetProductTypeQueries(name, CurrentUser, Access).ToActionResult();
-
-        [HttpGet]
-        public IActionResult ProductQueryLinks(Guid productId) => _service.GetProductQueryLinks(productId, CurrentUser, Access).ToActionResult();
-
-        [HttpGet]
         public IActionResult HostRules(Guid productId) => _service.GetHostRules(productId, CurrentUser, Access).ToActionResult();
 
         [HttpGet]
@@ -197,11 +191,6 @@ namespace HSMServer.Controllers
         [ValidateAntiForgeryToken]
         public async Task<IActionResult> SetProductTypeSensors(string name, [FromBody] SetLogProductTypeSensorsRequestDto request, CancellationToken token) =>
             (await _service.SetProductTypeSensorsAsync(name, request, CurrentUser, token, Access)).ToActionResult();
-
-        [HttpPost]
-        [ValidateAntiForgeryToken]
-        public async Task<IActionResult> SetProductTypeQueries(string name, [FromBody] SetLogProductTypeQueriesRequestDto request, CancellationToken token) =>
-            (await _service.SetProductTypeQueriesAsync(name, request, CurrentUser, token, Access)).ToActionResult();
 
 
         // === Deletion by filter (step 8.7): preview, run with its token, list, stop ===

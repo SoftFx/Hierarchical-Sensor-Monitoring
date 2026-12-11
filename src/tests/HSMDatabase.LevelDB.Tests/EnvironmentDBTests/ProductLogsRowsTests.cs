@@ -188,7 +188,7 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
             _worker.PutLogSettings(new LogSettingsEntity { Revision = 1 });
             _worker.PutFolderLogTenant(new FolderLogTenantEntity { FolderId = Guid.NewGuid(), Tenant = "0:1" });
             _worker.PutLogTypeSensors(new LogTypeSensorsEntity { TypeName = "gateway", Revision = 1 });
-            _worker.PutLogTypeQueries(new LogTypeQueriesEntity { TypeName = "gateway", Revision = 1 });
+            _adapter.Put("LogTypeQueries_gateway"u8.ToArray(), """{"TypeName":"gateway","Queries":[],"Revision":1}"""u8.ToArray());
             _worker.PutLogSensorState(new LogSensorStateEntity());
 
             Assert.Equal(before, _worker.GetSensorTypes().Count);
@@ -242,52 +242,6 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
 
             Assert.Empty(rows.Rows);
             Assert.Equal(["LogTypeSensors_broken", "LogTypeSensors_gateway"], rows.UnreadableKeys.Order());
-        }
-
-        // === The saved queries of a type (#2043) ===
-
-        [Fact]
-        public void TheSavedQueriesOfAType_ReadBackAsWritten_AndAreRemoved()
-        {
-            _worker.PutLogTypeQueries(new LogTypeQueriesEntity
-            {
-                TypeName = "gateway",
-                Revision = 3,
-                Queries =
-                [
-                    new LogSavedQueryEntity { Id = "query-1", Name = "Errors", Description = "d", Language = "logsql", Query = "level:=error | stats count()" },
-                    new LogSavedQueryEntity { Id = "slow", Name = "Slow", Language = "logsql", Query = "latency:>500" },
-                ],
-            });
-            _worker.PutLogTypeSensors(new LogTypeSensorsEntity { TypeName = "gateway", Revision = 1 });
-
-            var row = Assert.Single(_worker.ReadAllLogTypeQueries().Rows);
-
-            Assert.Equal(("gateway", 3L), (row.TypeName, row.Revision));
-            Assert.Equal(["query-1", "slow"], row.Queries.Select(q => q.Id));
-            Assert.Equal(("Errors", "d", "logsql", "level:=error | stats count()"), (row.Queries[0].Name, row.Queries[0].Description, row.Queries[0].Language, row.Queries[0].Query));
-            Assert.Null(row.Queries[1].Description);
-
-            // The rows of the type's sensors are not taken for queries, nor the other way round.
-            Assert.Equal(1, Assert.Single(_worker.ReadAllLogTypeSensors().Rows).Revision);
-
-            _worker.RemoveLogTypeQueries("gateway");
-
-            Assert.Empty(_worker.ReadAllLogTypeQueries().Rows);
-            Assert.Single(_worker.ReadAllLogTypeSensors().Rows);
-        }
-
-        [Fact]
-        public void ASavedQueriesRow_OfAnotherType_OrThatDoesNotRead_IsReportedByItsKey()
-        {
-            _adapter.Put(Encoding.UTF8.GetBytes("LogTypeQueries_gateway"), JsonSerializer.SerializeToUtf8Bytes(new LogTypeQueriesEntity { TypeName = "other" }));
-            _adapter.Put(Encoding.UTF8.GetBytes("LogTypeQueries_broken"), [0x7B, 0xFF]);
-
-            var rows = _worker.ReadAllLogTypeQueries();
-
-            Assert.Empty(rows.Rows);
-            Assert.Equal(["LogTypeQueries_broken", "LogTypeQueries_gateway"], rows.UnreadableKeys.Order());
-            Assert.Throws<ArgumentException>(() => _worker.PutLogTypeQueries(new LogTypeQueriesEntity()));
         }
 
         [Fact]

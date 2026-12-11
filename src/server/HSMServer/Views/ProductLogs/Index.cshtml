@@ -19,8 +19,8 @@
 
 @*
     The product logs administration page (#2043). Everything that comes from outside (log names, store names, source
-    paths, descriptions, type names, rule text, patterns, sensor and query names and text) reaches the page in the JSON block below or from the JSON actions, and the scripts
-    (wwwroot/src/ts/product-logs) write it as text only.
+    paths, descriptions, type names, rule text, patterns, sensor names and filters) reaches the page in the JSON block below
+    or from the JSON actions, and the scripts (wwwroot/src/ts/product-logs) write it as text only.
 *@
 <div id="productLogsPage" class="mx-auto py-3 px-3" style="max-width: 1300px;">
     @Html.AntiForgeryToken()
@@ -29,7 +29,7 @@
     <h4 class="mb-1">Product logs</h4>
     <p class="text-muted small">
         The log names, sources and product type of each product, the names the log store holds, and the product types with their
-        sources, rules, masking, sensors from logs and saved queries. Every change is recorded in the Journal.
+        sources, rules, masking and sensors from logs. Every change is recorded in the Journal.
     </p>
 
     <div id="plBanner" class="alert alert-warning d-none" role="alert"></div>
@@ -358,7 +358,6 @@
                             <li class="nav-item"><button class="nav-link" type="button" data-pl-section="sources">Sources</button></li>
                             <li class="nav-item"><button class="nav-link" type="button" data-pl-section="masking">Masking</button></li>
                             <li class="nav-item"><button class="nav-link" type="button" data-pl-section="sensors">Sensors from logs</button></li>
-                            <li class="nav-item"><button class="nav-link" type="button" data-pl-section="queries">Saved queries</button></li>
                         </ul>
 
                         <div id="plRulesConflict" class="alert alert-warning d-none" role="alert">
@@ -516,44 +515,6 @@
                                         <span id="plSensorsDirty" class="text-muted small ms-2 d-none">Unsaved changes</span>
                                     </div>
                                     <div id="plSensorsResult" class="small mt-2 d-none" role="status"></div>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div id="plSectionQueries" data-pl-section-pane="queries" class="d-none">
-                            <div class="card mb-3" id="plQueriesCard">
-                                <div class="card-body">
-                                    <h6 class="card-title">Saved queries</h6>
-                                    <p class="text-muted small mb-2">LogsQL queries the readers of the type's products open from the log catalog. The store checks each once when they are saved.</p>
-                                    <div id="plQueriesBanner" class="alert alert-warning d-none" role="alert"></div>
-                                    <div id="plQueriesConflict" class="alert alert-warning d-none" role="alert">
-                                        <span id="plQueriesConflictText"></span>
-                                        <button id="plQueriesReload" class="btn btn-sm btn-outline-secondary ms-2" type="button">Reload (drops the draft)</button>
-                                    </div>
-                                    <div id="plQueriesSummary" class="alert alert-danger d-none" role="alert"></div>
-                                    <div id="plQueries" data-error-key="queries"></div>
-                                    <button id="plAddQuery" class="btn btn-sm btn-outline-secondary mb-3" type="button">Add query</button>
-                                    <div>
-                                        <button id="plQueriesSave" class="btn btn-sm btn-primary" type="button">Save queries</button>
-                                        <span id="plQueriesDirty" class="text-muted small ms-2 d-none">Unsaved changes</span>
-                                    </div>
-                                    <div id="plQueriesResult" class="small mt-2 d-none" role="status"></div>
-                                </div>
-                            </div>
-
-                            <div class="card mb-3">
-                                <div class="card-body">
-                                    <h6 class="card-title">Where the saved queries open</h6>
-                                    <p class="text-muted small mb-1">For a product of the type: the query to run on each of its stores, limited to the product (scope product) or as written (scope type).</p>
-                                    <div class="input-group input-group-sm mb-2" style="max-width: 500px;">
-                                        <select id="plQueryLinksProduct" class="form-select" aria-label="Product of the type"></select>
-                                        <button id="plQueryLinksShow" class="btn btn-outline-secondary" type="button">Show</button>
-                                    </div>
-                                    <div id="plQueryLinksBanner" class="alert alert-warning d-none" role="alert"></div>
-                                    <table class="table table-sm mb-0">
-                                        <thead><tr><th>Query</th><th>Store</th><th>Scope</th><th>Runs</th><th></th></tr></thead>
-                                        <tbody id="plQueryLinks"></tbody>
-                                    </table>
                                 </div>
                             </div>
                         </div>
