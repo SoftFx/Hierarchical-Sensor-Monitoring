@@ -3,10 +3,10 @@
     <PackageId>HSMDataCollector.HSMDataCollector</PackageId>
     <TargetFrameworks>net8.0;net472</TargetFrameworks>
     <OutputType>Library</OutputType>
-    <AssemblyVersion>5.0.1</AssemblyVersion>
-    <AssemblyFileVersion>5.0.1</AssemblyFileVersion>
-    <ProductVersion>5.0.1</ProductVersion>
-    <Version>5.0.1-preview</Version>
+    <AssemblyVersion>5.0.2</AssemblyVersion>
+    <AssemblyFileVersion>5.0.2</AssemblyFileVersion>
+    <ProductVersion>5.0.2</ProductVersion>
+    <Version>5.0.2-preview</Version>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <Authors>HSM team</Authors>
     <Company>Soft-FX</Company>
@@ -30,6 +30,14 @@
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
       <PackageCopyToOutput>true</PackageCopyToOutput>
     </Content>
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Refuses .NET (Core) projects older than 8.0 at build time, which would otherwise get the net472
+         build through NuGet's fallback and send nothing (#2019). Only with the net472 assets, the ones
+         such projects get: a framework-neutral build/ folder would count as a compatible asset for every
+         framework and switch the fallback off. Included explicitly: the outer build of a multi-targeting
+         project has no default None items, and pack reads the outer build. -->
+    <None Include="NuGet\HSMDataCollector.HSMDataCollector.targets" Pack="true" PackagePath="build\net472\;buildTransitive\net472\" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.CSharp" Version="4.7.0" />

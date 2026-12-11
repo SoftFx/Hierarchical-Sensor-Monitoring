@@ -869,9 +869,19 @@ namespace HSMDataCollector.Tests.Transport
         {
             var logger = new RecordingLogger();
 
-            using (var server = new ScriptedSessionServer { MaxFrameBytes = 2048 })
+            // Since 4.2.0 a file above a quarter of the frame is offered to the file connection first (ADR-0022 point 21),
+            // on the large file uploader's thread. That thread runs below normal priority, and on a saturated CPU Windows
+            // lets it run a quantum every few seconds: the way back to the ordinary path took 20 to 40 s there (#2023).
+            // This test is not about that priority, so its uploader runs at normal priority. And this server has no file
+            // connections and says so in its session's hello (no sessionId): the collector knows it without a file
+            // upgrade, so no answer on the network can come after the collector's open timeout and be asked for again.
+            // The refused upgrade itself is LargeFileSessionTests.A_server_without_file_connections_is_reported_and_the_file_waits.
+            using (var server = new ScriptedSessionServer { MaxFrameBytes = 2048, SendSessionId = false })
             {
-                using (var collector = new DataCollector(OptionsFor(server)))
+                var options = OptionsFor(server);
+                options.LargeFileTimings = new NormalPriorityUploader();
+
+                using (var collector = new DataCollector(options))
                 {
                     collector.AddCustomLogger(logger);
                     var file = collector.CreateFileSensor("session/huge-file", "report");
@@ -886,19 +896,22 @@ namespace HSMDataCollector.Tests.Transport
                     Assert.True(await WaitForAsync(() => server.Accepted.Any(r => r.Op == "list" && r.Body.Contains("\"Value\":[97,102,116,101,114]"))),
                                 "The file after the dropped one never arrived.");
 
-                    // Since 4.2.0 a file above a quarter of the frame is offered to the file connection first (ADR-0022
-                    // point 21); this server has none, so it comes back to the ordinary path, where it is dropped.
+                    // The file connection took the value, found the server has none and gave it back to the ordinary
+                    // path, where it is dropped.
                     Assert.True(await WaitForAsync(() => logger.Errors.Any(e => e.Contains("session/huge-file") && e.Contains("larger than a collector session frame"))),
                                 "The file larger than a frame was not dropped.");
+
+                    Assert.Equal(1, collector.LargeFileService.RoutesTaken);
 
                     await collector.Stop();
                 }
 
-                Assert.Equal(1, server.RefusedFileUpgrades);
+                Assert.Equal(0, server.RefusedFileUpgrades);
                 Assert.DoesNotContain(server.Requests, r => r.Frame.Contains("120,120,120,120"));
                 Assert.DoesNotContain(server.Requests, r => r.Frame.Length > 2048);
             }
 
+            Assert.Contains(logger.Errors, e => e.Contains("The server does not take large files") && e.Contains("no sessionId"));
             Assert.Contains(logger.Errors, e => e.Contains("session/huge-file") && e.Contains("larger than a collector session frame"));
             Assert.Contains(logger.Errors, e => e.Contains("1 value(s) dropped from the full send queue"));
         }
@@ -1610,6 +1623,12 @@ namespace HSMDataCollector.Tests.Transport
 
             private static ValueTask<PackageSendingInfo> Accepted() =>
                 new ValueTask<PackageSendingInfo>(new PackageSendingInfo(1, 200, null));
+        }
+
+        // The large file uploader at normal priority: real time and waits, only not starved by a saturated CPU (#2023).
+        private sealed class NormalPriorityUploader : HSMDataCollector.LargeFiles.LargeFileTimings
+        {
+            internal override ThreadPriority UploaderPriority => ThreadPriority.Normal;
         }
 
         private sealed class RecordingLogger : ICollectorLogger

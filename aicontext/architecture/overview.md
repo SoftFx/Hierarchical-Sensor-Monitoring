@@ -36,7 +36,7 @@ Key internals:
 - `HsmHttpsClient` — HTTP client with configurable timeout and optional TLS certificate bypass
 - `MessageDeduplicator` — bounds error log volume from recurring exceptions
 
-Target frameworks: `net8.0` + `net472` (`net6.0` until 4.x, #1975).
+Target frameworks: `net8.0` + `net472` (`net6.0` until 4.x, #1975). Apps on .NET 6 and 7 stay on 4.x: the package refuses them at build time (error HSMDC0001, #2019; `../features/collector/overview.md`).
 
 ## HSMServer (web application)
 

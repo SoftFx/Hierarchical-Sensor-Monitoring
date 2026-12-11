@@ -64,12 +64,20 @@ namespace HSMDataCollector.DefaultSensors
             _dataProcessor = options.DataProcessor ?? throw new ArgumentNullException(nameof(DataProcessor));
         }
 
-        public void SendValue(SensorValueBase value)
+        public void SendValue(SensorValueBase value) => SendValueRefusedByStoppedCollector(value);
+
+        /// <summary>
+        /// <see cref="SendValue(SensorValueBase)"/> that says whether the value was refused because the collector or
+        /// its queue no longer takes values (a Stop came between the caller's check and this send). False for every
+        /// other outcome, a failure included (it is reported as an exception of this sensor). For the
+        /// <c>Collector errors</c> sensor, which keeps such an error for the next Start (#1772).
+        /// </summary>
+        internal bool SendValueRefusedByStoppedCollector(SensorValueBase value)
         {
             try
             {
                 if (value == null)
-                    return;
+                    return false;
 
                 value.Path = SensorPath;
 
@@ -84,17 +92,15 @@ namespace HSMDataCollector.DefaultSensors
                 if (value is FileSensorValue file)
                 {
                 _dataProcessor.AddFile(this, file);
-                    return;
+                    return false;
                 }
 
-                if (IsProiritySensor)
-                    _dataProcessor.AddPriorityData(this, value);
-                else
-                    _dataProcessor.AddData(this, value);
+                return !_dataProcessor.AddValue(this, value, IsProiritySensor).IsAccepted;
             }
             catch (Exception ex) 
             {
                 HandleException(ex);
+                return false;
             }
         }
 

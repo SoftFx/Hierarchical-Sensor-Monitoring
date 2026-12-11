@@ -110,11 +110,34 @@ namespace HSMDataCollector.Core
             _priorityQueue = new PriorityDataQueueProcessor(options, this, logger);
             _fileQueue     = new FileQueueProcessor(options, this, logger);
             _commandQueue  = new CommandQueueProcessor(options, this, logger);
+            // An error reported while the collector takes no values (before Start, between a Stop and the next Start)
+            // is kept and put into Collector errors when the collector runs (#1772); the log gets it at once either way.
+            _pendingErrors = new PendingCollectorErrors(() => _lifecycle.CanAcceptData, CollectorErrorsSink, options.MaxDeduplicatedMessages);
             _messageDeduplicator = new MessageDeduplicator(scheduler,
-                                                           (msg) => { _logger.Error(msg);
-                                                                      DefaultSensors?.CollectorErrors?.SendCollectorError(msg);
-                                                                    }, options.ExceptionDeduplicatorWindow, options.MaxDeduplicatedMessages);
+                                                           (msg, count) => { _logger.Error(MessageDeduplicator.BuildMessage(msg, count));
+                                                                             _pendingErrors.Report(msg, count);
+                                                                           }, options.ExceptionDeduplicatorWindow, options.MaxDeduplicatedMessages);
         }
+
+        private readonly PendingCollectorErrors _pendingErrors;
+
+        // The send of the Collector errors sensor, or null while the host has not added it. It returns true when a
+        // stopped collector refused the value.
+        private Func<string, bool> CollectorErrorsSink()
+        {
+            var sensor = DefaultSensors?.CollectorErrors;
+
+            return sensor == null ? null : new Func<string, bool>(sensor.SendCollectorErrorRefusedByStoppedCollector);
+        }
+
+        /// <summary>For tests (#1772): the errors kept until the collector runs.</summary>
+        internal PendingCollectorErrors PendingErrors => _pendingErrors;
+
+        /// <summary>
+        /// Called by the collector right after it has become Running (under its lifecycle gate, once its sensors are
+        /// registered): sends to <c>Collector errors</c> the errors reported while it took no values (#1772). Never throws.
+        /// </summary>
+        internal void OnRunning() => _pendingErrors.Deliver();
 
 
         public bool Start()
@@ -484,6 +507,7 @@ namespace HSMDataCollector.Core
 
             Tables?.Dispose();
             _messageDeduplicator?.Dispose();
+            _pendingErrors?.Dispose();
             SensorStorage?.Dispose();
             _dataQueue?.Dispose();
             _priorityQueue?.Dispose();
@@ -512,6 +536,30 @@ namespace HSMDataCollector.Core
         public void AddData(ISensor sender, IEnumerable<SensorValueBase> items)
         {
             HandleEnqueueResult(sender, EnqueueGated(_dataQueue, items), _dataQueue.QueueName);
+        }
+
+        /// <summary>
+        /// A value of a sensor into the data or the priority queue, with the outcome: what <see cref="AddData(ISensor, SensorValueBase)"/>
+        /// and <see cref="AddPriorityData(ISensor, SensorValueBase)"/> do, for a caller that must know a refusal (#1772).
+        /// </summary>
+        internal EnqueueResult AddValue(ISensor sender, SensorValueBase data, bool priority)
+        {
+            EnqueueResult result;
+            string queueName;
+
+            if (priority)
+            {
+                result = EnqueueGated(_priorityQueue, data);
+                queueName = _priorityQueue.QueueName;
+            }
+            else
+            {
+                result = EnqueueGated(_dataQueue, data);
+                queueName = _dataQueue.QueueName;
+            }
+
+            HandleEnqueueResult(sender, result, queueName);
+            return result;
         }
 
         public void AddPriorityData(ISensor sender, SensorValueBase data)
