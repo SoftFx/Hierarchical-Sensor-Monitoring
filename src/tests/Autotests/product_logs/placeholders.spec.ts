@@ -5,7 +5,7 @@ import { type Locator, type Page } from '@playwright/test';
 
 // #2118: the two simple tabs draw the rest of the first version as placeholders. Each is disabled, carries the class
 // pl-not-yet, aria-disabled="true", a title and a visible mark, and a click on it sends nothing to the server. Remove on
-// a row a module reported is no placeholder any more: it works (reported_rows.spec.ts); only the example row's stays one.
+// a row a module reported is no placeholder: it works (reported_rows.spec.ts).
 // Override on a kind an application declares is no placeholder either since part 5d, nor its Switch off since part 5e
 // (reported_rows.spec.ts).
 test.describe.configure({ mode: 'serial' });
@@ -85,7 +85,7 @@ test.describe('Product logs page: placeholders of the first version', () => {
     await write(page, 'SetProductModules', `productId=${productId}`, { modules: [{ module: 'Worker', folder: 'E:\\Work\\Logs' }], expectedRevision: modules.revision });
   });
 
-  test('Logs of a product: a sample reported row and Open logs are drawn disabled; the working controls stay', async ({ adminPage: page }) => {
+  test('Logs of a product: Open logs is drawn disabled, the working controls stay, and no example row is drawn', async ({ adminPage: page }) => {
     await page.goto('/ProductLogs?tab=modules');
     await page.locator('#plModProductSelect').selectOption(productId);
     await expect(page.locator('#plModProductName')).toHaveText(productName);
@@ -96,15 +96,9 @@ test.describe('Product logs page: placeholders of the first version', () => {
     await expect(adminRow.locator('button:not([data-pl-not-yet])', { hasText: 'Remove' })).toBeEnabled();
     await expect(adminRow.locator('button.pl-not-yet', { hasText: 'Open logs' })).toBeDisabled();
 
-    // No module reported its folder here: the example row shows one set by the application, with Remove and Open logs.
-    // Its Remove is a placeholder because the example is not stored; a reported row's Remove is not one.
-    await expect(page.locator('#plModRows tr[data-pl-reported]')).toHaveCount(0);
-    const sample = page.locator('#plModRows tr.pl-not-yet');
-    await expect(sample).toHaveCount(1);
-    await expect(sample).toContainText('Application');
-    await expect(sample).toContainText('not working yet');
-    await expect(sample.locator('button.pl-not-yet', { hasText: 'Remove' })).toBeDisabled();
-    await expect(sample.locator('button.pl-not-yet', { hasText: 'Open logs' })).toBeDisabled();
+    // No module reported its folder here: one sentence says that an application can.
+    await expect(page.locator('#plModRows tr')).toHaveCount(1);
+    await expect(page.locator('#plModNoneReported')).toContainText('ReportLogFolder');
 
     await expectInert(page, page.locator('#pl-pane-modules [data-pl-not-yet]'));
     await expect(page.locator('#plModDirty')).toBeHidden();

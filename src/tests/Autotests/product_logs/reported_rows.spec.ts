@@ -111,8 +111,8 @@ test.describe('Product logs page: removing a reported row', () => {
     await expect(remove).not.toHaveAttribute('aria-disabled', 'true');
     await expect(row.locator('button.pl-not-yet', { hasText: 'Remove' })).toHaveCount(0);
     await expect(row.locator('button.pl-not-yet', { hasText: 'Open logs' })).toBeDisabled();
-    // While a module reported its folder, no example row is drawn.
-    await expect(page.locator('#plModRows tr.pl-not-yet')).toHaveCount(0);
+    // While a module reported its folder, the page does not say that one can.
+    await expect(page.locator('#plModNoneReported')).toBeHidden();
 
     // Dismissed: nothing is sent, the row stays.
     const sent: string[] = [];
@@ -136,9 +136,9 @@ test.describe('Product logs page: removing a reported row', () => {
     expect(message).toContain(host);
     expect(message).toContain('If the module reports its folder again, the row comes back.');
 
-    // The table is read again: the row is gone, and the example row is drawn instead.
+    // The table is read again: the row is gone, and the page says how one comes.
     await expect(reportedRow(page)).toHaveCount(0);
-    await expect(page.locator('#plModRows tr.pl-not-yet')).toHaveCount(1);
+    await expect(page.locator('#plModNoneReported')).toBeVisible();
     await expect(page.locator('#plModDirty')).toBeHidden();
     await expect(page.locator('#plModSummary')).toBeHidden();
   });
