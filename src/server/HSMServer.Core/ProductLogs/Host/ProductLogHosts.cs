@@ -16,7 +16,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
     /// <summary>
     /// A host whose agent ships the product's logs (#2118 part 6d), of the product itself or of another product (part 6c).
-    /// <see cref="Host"/>: the computer name; null when the agent reports none (a Linux agent by default).
+    /// <see cref="Host"/>: the host's name; null when the agent does not say it (a Linux agent before 0.18.16).
     /// <see cref="Text"/>: one of the fixed sentences of <see cref="ProductLogHosts"/>, never the agent's words.
     /// <see cref="Platform"/>: whose configuration it names; null when not known. <see cref="Shared"/>: the agent of
     /// another product, which reports no state per source. <see cref="RefusedFolders"/>: the module folders of this product

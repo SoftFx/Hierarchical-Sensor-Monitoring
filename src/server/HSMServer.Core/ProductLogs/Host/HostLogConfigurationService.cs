@@ -69,9 +69,10 @@ namespace HSMServer.Core.ProductLogs.Host
     /// <see cref="Platform"/>: the platform whose configuration has the version reported (the one composed now, else the
     /// one last delivered with that version); null when no platform's has it. <see cref="Local"/>: the host's line about
     /// its <c>local</c> Vector folder (#2118 part 8), the comment of <c>Configuration</c>; null when the agent sends none.
+    /// <see cref="Name"/>: the host's name (<see cref="Host"/> is the agent's path); null when the agent does not say it.
     /// </summary>
     public sealed record HostReportedState(string Host, string Version, bool Applied, string Problem, string Text, SensorStatus Status, DateTime At,
-        IReadOnlyList<HostReportedSource> Sources, HostPlatform? Platform = null, HostLocalConfig Local = null);
+        IReadOnlyList<HostReportedSource> Sources, HostPlatform? Platform = null, HostLocalConfig Local = null, string Name = null);
 
     /// <summary>
     /// The <c>local</c> folder beside the one HSM writes on a host (#2118 part 8): a Vector configuration made by hand on
@@ -139,6 +140,9 @@ namespace HSMServer.Core.ProductLogs.Host
 
         // Where an agent posts what it ships of other products (#2118 parts 6a and 6c), in its own product's tree only.
         public const string ReportOtherProducts = "Other products";
+
+        // Where the Linux agent posts its host's name (#2118, its product_logs.rs): it has no computer name in its path by default.
+        public const string ReportHost = "Host";
 
         // The secret (in the store's secret folder) that keeps the version key across restarts; Caddy loads only logs-* files.
         public const string VersionKeySecret = "host-configuration-version-key";
@@ -416,7 +420,7 @@ namespace HSMServer.Core.ProductLogs.Host
                         .ToList();
 
                     hosts.Add(new HostReportedState(host, version, applied, problem, text, value?.Status ?? SensorStatus.Ok, value?.LastUpdateTime ?? DateTime.MinValue, sources,
-                        PlatformOf(version, compositions, deliveries), HostLocalConfig.Parse(value?.Comment)));
+                        PlatformOf(version, compositions, deliveries), HostLocalConfig.Parse(value?.Comment), HostNameOf(report.Parent)));
                 }
             }
 
@@ -444,7 +448,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 return ProductLogHosts.Of(host, report, platform is { } known ? [compositions[known]] : [.. compositions.Values], platform, shared, modules, at, now);
             }
 
-            var rows = states.Hosts.Select(h => Row(ComputerOf(h.Host), h.Applied ? new(AgentLogReportKind.Applied, h.Version)
+            var rows = states.Hosts.Select(h => Row(h.Name, h.Applied ? new(AgentLogReportKind.Applied, h.Version)
                 : string.IsNullOrEmpty(h.Problem) ? new(AgentLogReportKind.Unreadable)
                 : new(AgentLogReportKind.NotApplied, h.Version is { Length: 16 } ? h.Version : null, $"not fully applied: {h.Problem}"), states.Compositions, false, h.At)).ToList();
 
@@ -471,7 +475,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 // Posted on a change and after the hourly key check; the agent's own configuration every minute.
                 var own = sensors.FirstOrDefault(s => $"{ReportFolder}/{s.DisplayName}" == ReportConfiguration)?.LastValue?.LastUpdateTime ?? DateTime.MinValue;
 
-                rows.Add(Row(ComputerOf(folder.Parent.Path), report, additional.Value, true, own > said.LastUpdateTime ? own : said.LastUpdateTime));
+                rows.Add(Row(HostNameOf(folder), report, additional.Value, true, own > said.LastUpdateTime ? own : said.LastUpdateTime));
             }
 
             return [.. rows.GroupBy(r => r.Host ?? Guid.NewGuid().ToString(), StringComparer.OrdinalIgnoreCase)
@@ -490,9 +494,20 @@ namespace HSMServer.Core.ProductLogs.Host
                         yield return found;
         }
 
-        // The computer name of an agent's path "<computer>/<module>"; null for "<module>" alone (a Linux agent by default has
-        // no computer name): a module's name is the agent's, not the host's.
-        private static string ComputerOf(string path) => path.IndexOf('/') is var slash and > 0 ? path[..slash] : null;
+        // The name of the host of an agent's report folder: the computer name of its path "<computer>/<module>". For
+        // "<module>" alone (a Linux agent by default; a module's name is the agent's, not the host's) what the agent says in
+        // that same folder, which is untrusted text: only a host name is taken. Null: not known.
+        private static string HostNameOf(ProductModel folder)
+        {
+            var path = folder.Parent.Path;
+
+            if (path.IndexOf('/') is var slash and > 0)
+                return path[..slash];
+
+            var said = (folder.Sensors.Values.FirstOrDefault(s => s.DisplayName == ReportHost)?.LastValue as StringValue)?.Value;
+
+            return ProductLogsValidator.IsHostName(said) ? said : null;
+        }
 
         // The platform whose configuration has the version a host reports: the one composed now, else the last one delivered
         // with it (a host that has not applied the newest one yet).

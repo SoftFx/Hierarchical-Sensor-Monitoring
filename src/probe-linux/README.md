@@ -1242,9 +1242,10 @@ defence is its input.
 | `…/Undelivered files deleted` | Int, per minute | files deleted without being delivered, after their retention (0.18.0); Error with the last file, its size, age and why in the comment when above 0; alert above 0, hourly |
 | `…/Not read` | Int | sources and containers Vector does not read now (0.18.4, #2101): a source whose errors of one kind grew by 10 or more in one 30 s pass, or in two passes in a row (a single error, such as one on a log rotation, counts only in `Errors`), kept for 60 s so the probe sees it, and each container held; status Ok, `<source>: <detail>; …` in the comment (20 at most); alert above 0, hourly, warning |
 | `…/Configuration` | String | `<version> applied`, or Error with what was not applied: not fetched (and what is in effect), not taken by the helper, or refused in part |
+| `…/Host` | String | this host's name, as its log lines carry it in `host` (0.18.16, #2118): the server shows it as the host that ships the product's logs, the probe having no computer name in its path by default; no value when the name is empty or cannot be read |
 | `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted` (until the next deletion pass), `not applied`, `error`; the file or reason in the comment |
 
-A missing or stale status (older than 90 s) posts nothing, so `Vector running` turns to Timeout.
+A missing or stale status (older than 90 s) posts nothing but `Host`, so `Vector running` turns to Timeout.
 
 **Troubleshooting: a container that is not read (#2101).** When Docker cannot read a container's
 log (a json-file log with NUL bytes after a crash, say), it answers each request of Vector's with

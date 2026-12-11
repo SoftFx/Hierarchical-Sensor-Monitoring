@@ -322,7 +322,7 @@ export interface ProductHosts {
 
 // A host that ships the product's logs, in plain words (ProductLogShippingHostDto, #2118 part 6d).
 export interface ShippingHost {
-    // null: the agent reports no computer name.
+    // null: the agent does not say its host's name.
     host: string | null;
     // applied, waiting or refused.
     state: string;

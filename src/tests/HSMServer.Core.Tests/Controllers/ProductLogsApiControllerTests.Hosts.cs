@@ -44,7 +44,7 @@ namespace HSMServer.Core.Tests.Controllers
                 LocalBroken);
             await AddReportAsync(keyB, b, "old-1/.module/Product logs/Configuration", "0123456789abcdef applied");
             // #2101: a source Vector does not read is reported error with the container named; an ok one is not listed.
-            const string NotRead = "container lingua-seq (a864bf6c3b0f) is not read: Docker cannot read its log and answers with an error line";
+            const string NotRead = "container shop-seq (5d20c97e41ab) is not read: Docker cannot read its log and answers with an error line";
             await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Sources/src-containers", "error", NotRead);
             await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Sources/src-app", "ok");
             // A source the host no longer reports (removed or renamed; the server keeps its sensor) is not listed.
@@ -160,14 +160,24 @@ namespace HSMServer.Core.Tests.Controllers
 
             await AddReportAsync(key, infra, "shared-9/secret-module/Product logs/Other products", $"serves also: {billing.DisplayName}; {billing.DisplayName}: applied {version}");
 
+            // Linux agents, which say their host's name in their report folder: one a name, one something else. A name
+            // anywhere else in the agent's tree is not taken.
+            foreach (var (module, said) in new[] { ("secret-linux", "shared-8.example.com"), ("secret-other", $"secret host of {hidden.DisplayName}") })
+            {
+                await AddReportAsync(key, infra, $"{module}/Product logs/Other products", $"serves also: {billing.DisplayName}; {billing.DisplayName}: applied {version}");
+                await AddReportAsync(key, infra, $"{module}/Product logs/Host", said);
+                await AddReportAsync(key, infra, $"{module}/Host", "secret-host-1");
+                await AddReportAsync(key, infra, $"{module}/Product logs/Sources/Host", "secret-host-2");
+            }
+
             var answer = Assert.IsType<ProductLogHostsDto>(BodyOf(Controller(hosts: hosts).GetProductLogHosts(billing.Id)));
 
-            Assert.Equal(["shared-0", "shared-1", "shared-2", "shared-3", "shared-4", "shared-9"], answer.ShippingHosts.Select(h => h.Host));
-            Assert.Equal(["refused", "refused", "refused", "refused", "refused", "applied"], answer.ShippingHosts.Select(h => h.State));
+            Assert.Equal(["shared-0", "shared-1", "shared-2", "shared-3", "shared-4", "shared-8.example.com", "shared-9", null], answer.ShippingHosts.Select(h => h.Host));
+            Assert.Equal(["refused", "refused", "refused", "refused", "refused", "applied", "applied", "applied"], answer.ShippingHosts.Select(h => h.State));
             Assert.All(answer.ShippingHosts, h => Assert.True(h.LastReport is not null && !h.Silent && h.Text.Length > 0));
 
             var modules = JsonSerializer.Serialize(BodyOf(Controller(hosts: hosts).GetProductLogModules(billing.Id)));
-            Assert.All(answer.ShippingHosts, h => Assert.Contains(h.Host, modules));
+            Assert.All(answer.ShippingHosts.Where(h => h.Host is not null), h => Assert.Contains(h.Host, modules));
 
             string[] secrets = [infra.DisplayName, infra.Id.ToString(), hidden.DisplayName, hidden.Id.ToString(), .. tags, "secret", "00000000000000cc", "readRoots", "/etc/"];
             Assert.All(new[] { JsonSerializer.Serialize(answer), modules }, json => Assert.All(secrets, secret => Assert.DoesNotContain(secret, json, StringComparison.OrdinalIgnoreCase)));
