@@ -1,20 +1,23 @@
 using System;
 using System.Collections.Generic;
 using System.Net.Http;
+using System.Security.Claims;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using HSMServer.Controllers;
 using HSMServer.Core.Cache;
 using HSMServer.Core.Journal;
 using HSMServer.Core.Model;
+using HSMServer.Core.Tests.Infrastructure;
 using HSMServer.Folders;
 using HSMServer.Model.Configuration;
 using HSMServer.Notifications;
-using HSMServer.Notifications.Channels;
 using HSMServer.Notifications.Chats;
 using HSMServer.ServerConfiguration;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Moq;
 using Telegram.Bot;
 using Telegram.Bot.Requests.Abstractions;
@@ -100,6 +103,25 @@ namespace HSMServer.Core.Tests.Notifications
         }
 
 
+        // A token made of spaces is an empty field: it clears the stored token, as an empty field
+        // does, and asks for the bot's stop (#2100). Stored as typed, it was a token of spaces,
+        // and the bot kept running until a Restart that could not start on it.
+        [Fact]
+        public async Task Save_ATokenMadeOfSpacesOnly_ClearsTheStoredToken_AndAsksForTheStop()
+        {
+            var stopped = false;
+
+            await Save(new TelegramSettingsViewModel { BotName = "hsm_alerts_bot", BotToken = "   ", IsEnabled = true },
+                () => { stopped = true; return Task.FromResult(string.Empty); });
+
+            Assert.Equal(string.Empty, _telegram.BotToken);
+            Assert.True(stopped);
+
+            var record = Assert.Single(_records);
+            Assert.Equal(("Bot token", "set", "removed"), (record.PropertyName, record.OldValue, record.NewValue));
+        }
+
+
         // ---- the issue's steps: Save, then Restart ---------------------------------------
 
         // Save stores the trimmed token and stops nothing — a replaced token leaves the running
@@ -136,7 +158,9 @@ namespace HSMServer.Core.Tests.Notifications
         // ---- what the page shows after the save -----------------------------------------
 
         // The page is drawn again from the save's answer, and it shows the settings as they were
-        // saved. Answered as typed, it kept showing the spaces the save had just removed.
+        // saved. A field is drawn from the model state first, where a post keeps what the form
+        // sent, and from the model only when the post's value is taken out: with the trimmed
+        // settings in the model alone, the page went on showing the spaces the save had removed.
         [Fact]
         public async Task SaveTelegramSettings_AnswersThePageWithTheSettingsAsStored()
         {
@@ -148,22 +172,38 @@ namespace HSMServer.Core.Tests.Notifications
             using var mattermost = new HttpClient();
             await using var notifications = new NotificationsCenter(chats.Object, folders.Object, new Mock<ITreeValuesCache>().Object, _config.Object,
                 new SlackNotificationChannel(chats.Object, slack), new MattermostNotificationChannel(chats.Object, mattermost));
+            var posted = new TelegramSettingsViewModel { BotName = " hsm_oncall_bot ", BotToken = $" {OtherToken} ", IsEnabled = true };
             var controller = new ConfigurationController(_config.Object, notifications, null, null, null, _journal)
             {
                 ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
             };
 
-            var answer = await controller.SaveTelegramSettings(new TelegramSettingsViewModel
+            // What model binding and validation make of the post, before the action runs: the
+            // posted values, each marked valid as an entry without an error is left.
+            foreach (var (key, value) in new[] { (nameof(TelegramSettingsViewModel.BotName), posted.BotName), (nameof(TelegramSettingsViewModel.BotToken), posted.BotToken) })
             {
-                BotName = " hsm_oncall_bot ", BotToken = $" {OtherToken} ", IsEnabled = true,
-            });
+                controller.ViewData.ModelState.SetModelValue(key, value, value);
+                controller.ViewData.ModelState[key].ValidationState = ModelValidationState.Valid;
+            }
 
-            var shown = Assert.IsType<TelegramSettingsViewModel>(Assert.IsType<PartialViewResult>(answer).ViewData.Model);
-            Assert.Equal(("hsm_oncall_bot", OtherToken), (shown.BotName, shown.BotToken));
+            Assert.True(controller.ViewData.ModelState.IsValid);
+
+            var answer = Assert.IsType<PartialViewResult>(await controller.SaveTelegramSettings(posted));
+
+            // The partial as the action answers it — its model and its model state — rendered as
+            // the MVC pipeline renders it.
+            var html = await ViewRenderer.RenderAsync("~/Views/Configuration/_Telegram.cshtml", answer.ViewData.Model, new ClaimsPrincipal(),
+                viewData: data => data.ModelState.Merge(answer.ViewData.ModelState));
+
+            Assert.Equal(("hsm_oncall_bot", OtherToken), (ValueOf(html, "BotName"), ValueOf(html, "BotToken")));
 
             // What the page shows is what is stored.
-            Assert.Equal((shown.BotName, shown.BotToken), (_telegram.BotName, _telegram.BotToken));
+            Assert.Equal(("hsm_oncall_bot", OtherToken), (_telegram.BotName, _telegram.BotToken));
         }
+
+        // The value a field is drawn with.
+        private static string ValueOf(string html, string id) =>
+            Regex.Match(Regex.Match(html, $"<input\\b[^>]*\\bid=\"{id}\"[^>]*>").Value, "\\bvalue=\"([^\"]*)\"").Groups[1].Value;
 
 
         // The save as ConfigurationController.SaveTelegramSettings runs it: the posted form
